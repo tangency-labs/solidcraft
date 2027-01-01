@@ -42,7 +42,7 @@ use crate::nurbs::crv_common::DEFAULT_ANGLE_TOL;
 
 mod crossing;
 
-pub use crossing::{loop_crosses, near_miss};
+pub use crossing::{loop_crosses, loops_meet, near_miss};
 pub use crossing::{on_arc, on_seg};
 
 const OP_CURVE: &str = "prism::profile::curve_on_frame";

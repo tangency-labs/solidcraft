@@ -1,0 +1,12 @@
+# CanvasKind wire names. Amend docs/design/ui-architecture.md under D8 for changes.
+axis_compass
+chart
+hole_figure
+manipulation_set
+material_sphere
+motion_plot
+preference_figure
+sketch_dimension
+timeline_strip
+view_navigator
+weld_figure

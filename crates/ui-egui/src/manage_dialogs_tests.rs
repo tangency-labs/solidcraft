@@ -621,13 +621,19 @@ fn a_configuration_that_fails_to_rebuild_says_so_under_its_activate_button_until
     h.frames(3);
     assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"));
     assert!(h.widget(&warning).is_some(), "still failing: it has not been rebuilt");
+    assert!(h.widget("Not rebuilt since the last change").is_none(), "nothing changed (#37784)");
     // Its value fixed, it is still marked until it is rebuilt; Rebuild All does that.
     h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"4 mm"}})).unwrap();
     h.frames(3);
     assert!(h.widget(&warning).is_some());
+    assert!(h.widget("Rows not rebuilt since the last change").is_some());
+    assert!(h.widget("Not rebuilt since the last change").is_some());
+    assert!(scenario::rect_of("config:unchecked:Inside out").is_some(), "under the row whose value changed");
     h.step(&json!({"click":{"handle":"config:rebuild_all"}})).unwrap();
     h.frames(3);
     assert!(h.widget(&warning).is_none(), "it builds now");
+    assert!(h.widget("Rows not rebuilt since the last change").is_none(), "and every row is built");
+    assert!(h.widget("Not rebuilt since the last change").is_none());
     assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"), "Rebuild All changes nothing");
 }
 
@@ -709,6 +715,67 @@ fn configuration_add_column_menu_filters_as_typed_and_resets_on_close() {
     assert!(h.widget(&format!("Suppress {feature}")).is_none(), "an added column leaves the menu");
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.dialog.is_some(), "menu Escape leaves the card open");
+}
+
+/// The name the design gave a feature's or a sketch dimension's parameter (`d7`), by its value in mm.
+fn parameter_with_value(h: &Harness, mm: &str) -> String {
+    let named: Vec<_> = h.app.session.doc.all_param_exprs().into_iter().filter(|(_, e, _)| e.trim_end_matches(" mm") == mm).collect();
+    let [(name, ..)] = named.as_slice() else { panic!("one parameter is {mm} mm: {named:?}") };
+    name.clone()
+}
+
+#[test]
+fn configuration_columns_say_which_feature_and_input_a_parameter_sets() {
+    // "d7" alone doesn't tell which parameter it is: the Add Column menu shows the feature or
+    // sketch it belongs to and what it sets there, and so does the column's heading (#35952).
+    let mut h = fixture();
+    h.app.run("solid.box", json!({"corner":[20,0,0],"length":21,"width":22,"height":23,"name":"Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[30,40]})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":31})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let (height, length) = (parameter_with_value(&h, "23"), parameter_with_value(&h, "31"));
+    h.app.run("config.configure", json!({"params":["width"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    let plate = format!("{height} (Plate, Height)");
+    let line = format!("{length} (Sketch1, Line length, l1)");
+    assert!(h.widget(&plate).is_some(), "a feature's input");
+    assert!(h.widget(&line).is_some(), "a sketch dimension");
+    assert!(h.widget(&format!("{height} (parameter)")).is_none());
+    // The filter finds it by its feature and input; Enter picks the one match.
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Column:filter"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text":"plate, hei"})).unwrap();
+    h.frames(2);
+    assert!(h.widget(&plate).is_some());
+    assert!(h.widget(&line).is_none(), "the sketch dimension does not match");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.columns.last(), Some(&solidcraft_engine::doc::config::Column::Param(height.clone())));
+
+    let headed = |label: &str| scenario::rect_of(&format!("dialog:column:configuration_table:{label}"));
+    assert!(headed(&plate).is_some(), "its column is headed the same way");
+    assert!(headed("width").is_some(), "a user parameter keeps its own name");
+    // A change of language words the labels again, without a change to the design.
+    h.app.preferences.language = "de".into();
+    h.frames(4);
+    let german = solidcraft_ui_text::Locale::for_language("de").label("Height").to_owned();
+    assert_ne!(german, "Height");
+    assert!(headed(&format!("{height} (Plate, {german})")).is_some(), "the input is named in the interface's language");
+    h.app.preferences.language = "en".into();
+    // A name the user chose says what it is by itself.
+    h.app.run("parameters.rename", json!({"name":height,"new_name":"plate_height"})).unwrap();
+    h.frames(4);
+    assert!(headed("plate_height").is_some());
+
+    // With the configurations as columns, the parameter's row is headed as its column is.
+    h.app.run("config.column", json!({"param":length})).unwrap();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(4);
+    assert!(scenario::rect_of(&format!("dialog:cell:{line}")).is_some());
 }
 
 #[test]
@@ -902,6 +969,57 @@ fn configuration_and_appearance_open_at_top_and_retain_user_scroll() {
         h.app.start(command);
         h.frames(8);
         assert_card_top(&h);
+    }
+}
+
+/// A tool's window opens at its first row, also to edit a feature, wherever the last one was
+/// scrolled to; an open one stays where the user scrolled it.
+#[test]
+fn a_tool_window_opens_at_its_top_and_retains_user_scroll() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1280,"height":520}));
+    h.app.run("solid.chamfer", json!({"edges":[[5,0,10]],"distance":1})).unwrap();
+    let open = |h: &mut Harness, edit: bool| {
+        if edit {
+            h.call("ui.editFeature", json!({"feature":"Chamfer1"}));
+        } else {
+            h.app.start("solid.chamfer");
+        }
+        h.frames(8);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some() == edit));
+        scenario::count_of("dialog:body:scroll_y")
+    };
+    for (first, then) in [(false, true), (true, false), (false, false)] {
+        assert_eq!(open(&mut h, first), Some(0.0), "editing {first}");
+        scroll_card(&mut h, -400.0);
+        let offset = scenario::count_of("dialog:body:scroll_y").unwrap();
+        assert!(offset > 0.0, "the form must be taller than its window");
+        h.frames(8);
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(offset));
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        assert_eq!(open(&mut h, then), Some(0.0), "editing {then} after {first}");
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    }
+}
+
+/// Move/Copy starts over when its Object changes between bodies and faces: at its first row too.
+#[test]
+fn move_copy_goes_to_its_top_when_its_object_changes() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1280,"height":420}));
+    h.app.start("solid.move");
+    h.frames(8);
+    for object in ["Faces", "Bodies"] {
+        // Little enough that the Object row stays in view.
+        scroll_card(&mut h, -12.0);
+        let offset = scenario::count_of("dialog:body:scroll_y").unwrap();
+        assert!(offset > 0.0, "{object}: the form must be taller than its window");
+        h.step(&json!({"click":{"handle":"dialog:Object"}})).unwrap();
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(offset), "{object}: opening the list moves nothing");
+        h.step(&json!({"click":{"handle":format!("dialog:Object:{object}")}})).unwrap();
+        h.frames(8);
+        assert_eq!(h.app.dialog.as_ref().is_some_and(crate::dialogs_move::moving_faces), object == "Faces");
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(0.0), "{object}");
     }
 }
 

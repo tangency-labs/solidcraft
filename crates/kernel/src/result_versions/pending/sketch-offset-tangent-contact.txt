@@ -1,1 +1,0 @@
-sketch: an offset line tangent to a curve it ends on takes that curve's side and meets its offset, #32583

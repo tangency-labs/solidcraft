@@ -1,1 +1,0 @@
-split: a face tool on a bounded surface (a B-spline) whose cut ends inside what it cuts is continued straight past those edges (#32917)

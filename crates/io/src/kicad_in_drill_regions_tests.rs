@@ -122,12 +122,51 @@ fn drill(x: f64, y: f64, d: f64) -> KicadDrill {
     KicadDrill { center: [x, y], size: [d, d], angle: 0.0, plated: true }
 }
 
+/// The old scan and the new agree on every drill that reaches no cutout's or island's edge. One
+/// that does now opens into the cutout (`a_hole_across_a_cutouts_edge_opens_into_it`) and cuts both
+/// sides of the gap round an island (`a_hole_over_a_gap_cuts_both_sides`), so it is left out here.
+/// So is one that runs into a drill before it, with which it is now one hole
+/// (`overlapping_holes_are_one_hole_in_any_order`); one just like it still changes nothing.
+/// And so is one the old scan named in a note, which it kept as a hole across the edge: it is now cut
+/// there (`half_holes_that_cut_the_board_into_pieces_keep_them_all`).
 fn same(loops: Vec<Loop2>, drills: &[KicadDrill]) {
-    let (mut n_old, mut n_new) = (Vec::new(), Vec::new());
-    let old = regions_from_loops_noted_ref(loops.clone(), Some(drills), &mut n_old);
-    let new = regions_from_loops_noted(loops, Some(drills), &mut n_new);
+    let board = regions_from_loops(loops.clone(), None);
+    let holds = |r: &Region2, p: Vec2| r.holes.iter().any(|hole| hole.contains(p));
+    let islands: Vec<&Loop2> = board.iter().map(|r| &r.outer).filter(|outer| board.iter().any(|r| holds(r, outer.centroid()))).collect();
+    let at_cutout = |d: &KicadDrill| {
+        let (center, reach) = (Vec2::new(d.center[0], d.center[1]), drill_reach(d));
+        board.iter().flat_map(|r| &r.holes).chain(islands.iter().copied()).any(|hole| distance_to_loop(hole, center).is_some_and(|away| away < reach))
+    };
+    let meets = |a: &KicadDrill, b: &KicadDrill| {
+        let away = (a.center[0] - b.center[0]).det_hypot(a.center[1] - b.center[1]);
+        drill_key(a) != drill_key(b) && away < drill_reach(a) + drill_reach(b)
+    };
+    let mut compared: Vec<KicadDrill> = Vec::new();
+    for drill in drills.iter().filter(|d| !at_cutout(d)) {
+        if !compared.iter().any(|earlier| meets(earlier, drill)) {
+            compared.push(drill.clone());
+        }
+    }
+    assert!(drills.is_empty() || !compared.is_empty(), "nothing left to compare");
+    let old = loop {
+        // The counts are those of the last scan alone.
+        REF_TESTS.with(|c| c.set(0));
+        let mut noted = Vec::new();
+        let old = regions_from_loops_noted_ref(loops.clone(), Some(&compared), &mut noted);
+        if noted.is_empty() {
+            break old;
+        }
+        let before = compared.len();
+        compared.retain(|d| {
+            let at = format!("({:.3}, {:.3})", d.center[0], -d.center[1]);
+            !noted.iter().any(|note| note.contains(&at))
+        });
+        assert!(compared.len() < before, "a note names no drill: {noted:?}");
+    };
+    let mut n_new = Vec::new();
+    let new = regions_from_loops_noted(loops, Some(&compared), &mut n_new);
     assert_eq!(format!("{old:?}"), format!("{new:?}"));
-    assert_eq!(n_old, n_new);
+    assert!(n_new.is_empty(), "{n_new:?}");
 }
 
 /// A panel of `n` x `n` boards, a third with a cutout, a few round.
@@ -176,16 +215,17 @@ fn random_panels_give_the_same_regions() {
 #[test]
 fn a_drill_at_the_tolerance_and_duplicates_match() {
     let loops = vec![rect(0.0, 0.0, 10.0, 10.0), rect(20.0, 0.0, 10.0, 10.0), rect(3.0, 3.0, 2.0, 2.0)];
-    let mut drills = Vec::new();
     for off in [0.0, 1e-9, 1e-7, 9.9e-7, 1e-6, 1.1e-6, 1e-5, 1e-4, 2e-4, 5e-4] {
-        drills.push(drill(10.0 + off, 5.0, 0.4));
-        drills.push(drill(-off, 5.0, 0.4));
-        drills.push(drill(5.0, 10.0 + off, 0.4));
-        drills.push(drill(5.0, -off, 0.4));
-        drills.push(drill(5.0, -off, 0.4));
-        drills.push(drill(4.0, 4.0, 0.2));
+        let drills = [
+            drill(10.0 + off, 5.0, 0.4),
+            drill(-off, 5.0, 0.4),
+            drill(5.0, 10.0 + off, 0.4),
+            drill(5.0, -off, 0.4),
+            drill(5.0, -off, 0.4),
+            drill(4.0, 4.0, 0.2),
+        ];
+        same(loops.clone(), &drills);
     }
-    same(loops, &drills);
 }
 
 #[test]

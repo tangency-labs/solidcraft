@@ -1532,8 +1532,7 @@ fn gen_op(rng: &mut Rng) -> OpIn {
                 // result has an end multiplicity above degree + 1.
                 let (first, first_p) = curves
                     .first()
-                    .map(|c| (c.u.clone(), c.p))
-                    .unwrap_or_default();
+                    .map_or_default(|c| (c.u.clone(), c.p));
                 if let Some(c) = curves.get_mut(1) {
                     if c.u.len() == first.len() && c.p == first_p {
                         c.u = first;

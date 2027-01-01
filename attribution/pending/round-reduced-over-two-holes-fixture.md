@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/round-reduced-over-two-holes-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with an arc side and two holes, rounded, shelled and saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

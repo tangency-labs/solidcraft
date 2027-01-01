@@ -133,11 +133,15 @@ pub enum Kind {
 
 impl Kind {
     fn of(path: &Path) -> Option<Kind> {
+        if path.to_str().is_some_and(solidcraft_engine::io::is_step_file_path) {
+            return Some(Kind::Step);
+        }
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         Some(match ext.as_str() {
             e if solidcraft_engine::io::DESIGN_EXTS.contains(&e) => Kind::Design,
-            "step" | "stp" => Kind::Step,
-            "stl" | "3mf" | "obj" | "glb" | "gltf" => Kind::Mesh,
+            _ if solidcraft_engine::io::formats::target_of(&format!("a.{ext}")) == Some(solidcraft_engine::io::formats::ImportTarget::Mesh) => {
+                Kind::Mesh
+            }
             _ => return None,
         })
     }
@@ -231,7 +235,7 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
         }
         let kind = if is_dir { Some(Kind::Folder) } else { Kind::of(&path) };
         if let Some(kind) = kind {
-            let shown = if kind == Kind::Folder { name } else { path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().to_string()) };
+            let shown = if kind == Kind::Folder { name } else { part_name(&path) };
             let count = if kind == Kind::Folder { parts_in(&path) } else { 0 };
             // A link's own time and length stay as they are when the part it points to is saved
             // again: the stamp is of the file the picture is drawn from.
@@ -247,6 +251,13 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
     }
     out.sort_by(|a, b| (a.kind != Kind::Folder).cmp(&(b.kind != Kind::Folder)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(out)
+}
+
+/// A part's name on its card: its file's name without the extension (`pin.step.gz` is "pin").
+fn part_name(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let name = Path::new(solidcraft_engine::io::step_package::unpacked_name(&path));
+    name.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string())
 }
 
 /// `entries` in the library's sort order (#23334): folders first, then by name or by date
@@ -323,9 +334,11 @@ fn root(app: &SolveApp) -> Option<PathBuf> {
 
 /// Show the library from `folder` (kept in the preferences).
 pub fn set_folder(app: &mut SolveApp, folder: &str) {
-    app.preferences.library_folder = folder.to_string();
+    crate::prefs::remember_send_choice(app, |p| {
+        folder.clone_into(&mut p.library_folder);
+        p.library_subfolder.clear();
+    });
     app.preferences.library_open = true;
-    app.preferences.library_subfolder.clear();
     app.parts_library.current = None;
     app.parts_library.listed = None;
     app.parts_library.entries.clear();
@@ -360,8 +373,8 @@ fn current(app: &SolveApp) -> Option<PathBuf> {
 
 /// Browse into `dir` (the library folder or one inside it) and remember it.
 fn enter(app: &mut SolveApp, ctx: &egui::Context, dir: PathBuf) {
-    app.preferences.library_subfolder =
-        root(app).and_then(|r| dir.strip_prefix(&r).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+    let sub = root(app).and_then(|r| dir.strip_prefix(&r).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+    crate::prefs::remember_send_choice(app, |p| sub.clone_into(&mut p.library_subfolder));
     app.parts_library.current = Some(dir);
     app.parts_library.entries.clear();
     app.parts_library.error = None;
@@ -426,7 +439,7 @@ fn take_listing(app: &mut SolveApp, (dir, listing): Listing) {
         }
         Err(_) if app.parts_library.current.is_none() && !app.preferences.library_subfolder.is_empty() => {
             // The remembered subfolder is gone: the library folder instead.
-            app.preferences.library_subfolder.clear();
+            crate::prefs::remember_send_choice(app, |p| p.library_subfolder.clear());
             app.parts_library.listed = None;
         }
         Err(e) => {
@@ -554,7 +567,7 @@ fn spawn_pictures(l: &LibraryState, keys: Vec<String>) -> Option<std::sync::mpsc
         })
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("library pictures".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("library pictures").spawn(move || {
         for (key, stamp) in keys {
             let img = std::panic::catch_unwind(|| crate::home::part_picture(&key)).ok().flatten();
             if tx.send((key, stamp, img)).is_err() {
@@ -602,10 +615,9 @@ fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> 
 /// a design on a server share is the user's choice and its server is allowed for the insert,
 /// as Insert Design's file dialog allows it.
 pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
-    let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path.to_string_lossy()).into_iter().collect();
     if Kind::of(path) == Some(Kind::Design) {
         let mut request = crate::file_load::Request::new(&path.to_string_lossy(), crate::file_load::Kind::InsertDesign);
-        request.allow_hosts = hosts;
+        request.picked = true;
         request.options.insert("translate".into(), json!([at.x, at.y, at.z]));
         request.options.insert("reuse".into(), json!(true));
         request.choose_configuration = true;
@@ -614,18 +626,15 @@ pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
         request.note = Some(tr!(app, "parts_library.inserted", name = &name));
         return crate::file_load::begin_request(app, request);
     }
-    insert_allowing(app, path, at, &hosts)
+    insert_now(app, path, at)
 }
 
-/// [`insert`], allowing only the servers in `hosts` (none for `ui.library`, whose folder the
-/// caller may have set: a share then needs the server allowed as any other path does).
-fn insert_allowing(app: &mut SolveApp, path: &Path, at: Vec3, hosts: &[String]) -> Result<(), String> {
+/// [`insert`] without waiting, for `ui.library`, whose folder the caller may have set: a share
+/// needs the server allowed as any other path does.
+fn insert_now(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
     let p = path.to_string_lossy().to_string();
     match Kind::of(path) {
-        Some(Kind::Design) => solidcraft_engine::io::vfs::allowing_hosts(hosts, || {
-            app.run("component.insert_design", json!({"path": p, "translate": [at.x, at.y, at.z], "reuse": true}))
-        })
-        .map(|_| ()),
+        Some(Kind::Design) => app.run("component.insert_design", json!({"path": p, "translate": [at.x, at.y, at.z], "reuse": true})).map(|_| ()),
         Some(Kind::Step | Kind::Mesh) => {
             app.insert_path_async(&p);
             Ok(())
@@ -662,7 +671,7 @@ pub fn view_drop(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, proj: &cra
 /// The status after a part is dropped on the view. The part's file name is shown as it is: the
 /// status translator would rewrite a name that holds an English engine sentence.
 fn say_inserted(app: &mut SolveApp, part: &Path) {
-    let name = part.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_string());
+    let name = part_name(part);
     app.set_localized_status(tr!("parts_library.inserted", name = &name), false);
 }
 
@@ -1069,7 +1078,7 @@ fn size_menu(app: &mut SolveApp, ui: &mut egui::Ui, at: egui::Rect) {
                 ..Default::default()
             },
         ) {
-            app.preferences.library_size = LibrarySize::ALL[size];
+            crate::prefs::remember_send_choice(app, |p| p.library_size = LibrarySize::ALL[size]);
         }
     });
     crate::scenario::publish_handle("library:size", menu.response.rect.center());
@@ -1300,13 +1309,15 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         app.preferences.library_open = b;
     }
     if let Some(v) = p.get("size") {
-        app.preferences.library_size = v.as_str().and_then(LibrarySize::from_id).ok_or("`size` must be small, medium, large or list")?;
+        let size = v.as_str().and_then(LibrarySize::from_id).ok_or("`size` must be small, medium, large or list")?;
+        crate::prefs::remember_send_choice(app, |p| p.library_size = size);
     }
     if let Some(v) = p.get("sort") {
-        app.preferences.library_sort = v
+        let sort = v
             .as_str()
             .and_then(LibrarySort::from_id)
             .ok_or("`sort` must be name_ascending, name_descending, modified_descending or modified_ascending")?;
+        crate::prefs::remember_send_choice(app, |p| p.library_sort = sort);
     }
     if let Some(sub) = p.get("subfolder").and_then(serde_json::Value::as_str) {
         let root = root(app).ok_or("no library folder set")?;
@@ -1316,7 +1327,8 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         if !plain || !dir.is_dir() {
             return Err(format!("{sub} is not a folder in the library"));
         }
-        app.preferences.library_subfolder = sub.replace('\\', "/");
+        let sub = sub.replace('\\', "/");
+        crate::prefs::remember_send_choice(app, |p| sub.clone_into(&mut p.library_subfolder));
         app.parts_library.current = Some(dir.clone());
         take_listing(app, (dir.clone(), list(&dir)));
     }
@@ -1346,7 +1358,7 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
                 )
             })
             .unwrap_or(Vec3::ZERO);
-        insert_allowing(app, &e.path, at, &[])?;
+        insert_now(app, &e.path, at)?;
     }
     let kind = |k: Kind| match k {
         Kind::Folder => "folder",
@@ -1368,6 +1380,11 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sprutcam_drawings_are_mesh_parts() {
+        assert_eq!(Kind::of(Path::new("Quill.OSD")), Some(Kind::Mesh));
+    }
 
     /// A folder of parts: two designs, a STEP file, a subfolder, and files the library leaves out.
     fn parts(dir: &Path) {
@@ -1392,16 +1409,29 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(h.dir.join("part").join("dir1").join("sp.step"), "x").unwrap();
         std::fs::write(h.dir.join("part").join("dir1").join("sp2.stl"), "x").unwrap();
-        std::fs::write(deep.join("deep.step"), "x").unwrap();
+        std::fs::write(h.dir.join("part").join("dir1").join("sp3.step.gz"), "x").unwrap();
+        std::fs::write(deep.join("deep.stpZ"), "x").unwrap();
         std::fs::write(deep.join("notes.txt"), "x").unwrap();
+        std::fs::write(deep.join("notes.gz"), "x").unwrap();
         std::fs::write(deep.join(".hidden.step"), "x").unwrap();
         let entries = list(&h.dir).unwrap();
         let part = entries.iter().find(|e| e.name == "part").unwrap();
-        assert_eq!(part.count, 3, "the folder holds only a subfolder, which holds three parts in all");
+        assert_eq!(part.count, 4, "the folder holds only a subfolder, which holds four parts in all");
         let inner = list(&h.dir.join("part")).unwrap();
-        assert_eq!(inner[0].count, 3, "dir1 counts its own two and the one in dir2");
+        assert_eq!(inner[0].count, 4, "dir1 counts its own three and the one in dir2");
         let deepest = list(&h.dir.join("part").join("dir1")).unwrap();
+        let shown: Vec<&str> = deepest.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(shown, ["dir2", "sp", "sp2", "sp3"], "a packed STEP file is named as the file inside it");
         assert_eq!(deepest.iter().find(|e| e.name == "dir2").unwrap().count, 1);
+    }
+
+    /// Every mesh format opened as one is a part, whatever its case; a scan is not.
+    #[test]
+    fn every_mesh_format_is_a_part() {
+        for name in ["a.stl", "a.3mf", "a.obj", "a.GLB", "a.gltf", "a.usdz"] {
+            assert_eq!(Kind::of(Path::new(name)), Some(Kind::Mesh), "{name}");
+        }
+        assert_eq!(Kind::of(Path::new("scan.ply")), None);
     }
 
     /// The count leaves out what the listing leaves out, treats `assembly.step/` as a folder, and

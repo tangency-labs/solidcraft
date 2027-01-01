@@ -36,6 +36,13 @@ fn no_errors(s: &Session) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+fn reopened_from(doc: &Value) -> Session {
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    t
+}
+
 fn reopened(s: &Session) -> Session {
     let mut t = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     t.refresh();
@@ -370,6 +377,103 @@ fn the_end_faces_of_a_pipe_take_a_sketch_that_follows_the_pipe() {
     }
 }
 
+/// #19178: the flat ends of a coil, made with its own round section or from a sketch's profile,
+/// take a sketch that attaches by the end's history name and survives a save.
+#[test]
+fn the_ends_of_a_coil_take_a_sketch() {
+    use solidcraft_kernel::api::record::Vec3;
+    let mut s = crate::session();
+    // As in the report: 20 mm across, 5 turns of 4 mm, a round section of 2 mm. It starts at
+    // (10, 0, 0) and ends 20 mm above.
+    run(&mut s, "solid.coil", json!({"diameter": 20, "revolutions": 5, "pitch": 4, "section": "circular", "section_size": 2, "body_name": "Spring"}));
+    // A coil from a 1 mm square on the YZ plane, centred 18.5 mm off the axis: 3 turns of 8 mm.
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Groove"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [18, 1], "p1": [19, 2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.coil", json!({"sketch": "Groove", "revolutions": 3, "pitch": 8, "operation": "new", "body_name": "Thread"}));
+    no_errors(&s);
+    let ends = [
+        ("SpringStart", ":start", Vec3::new(10., 0., 0.)),
+        ("SpringEnd", ":end", Vec3::new(10., 0., 20.)),
+        ("ThreadStart", ":start", Vec3::new(0., 18.5, 1.5)),
+        ("ThreadEnd", ":end", Vec3::new(0., 18.5, 25.5)),
+    ];
+    for (name, _, at) in ends {
+        sketch_on(&mut s, [at.x, at.y, at.z], name);
+    }
+    for (name, role, at) in ends {
+        let FaceAttachmentStatus::Healthy { plane, target, .. } = status(&s, name) else { panic!("{name}: {:?}", status(&s, name)) };
+        assert_eq!(target.certificate, Some(FaceCertificate::Lineage), "{name}");
+        assert!(target.name.ends_with(role), "{name}: {}", target.name);
+        assert!((at - plane.origin).dot(plane.normal()).abs() < 1e-9, "{name}: {plane:?}");
+    }
+    let t = reopened(&s);
+    for (name, ..) in ends {
+        healthy(&t, name);
+    }
+}
+
+/// A round on the edge of a coil's end, saved under the names builds before #19178 gave the
+/// coil's ends (`F1:face:<k>`, the face's number in the body the coil built) and opened again:
+/// the same edge is rounded.
+#[test]
+fn a_round_on_a_coil_saved_under_numbered_names_opens() {
+    let mut s = crate::session();
+    // A 4 mm square section 20 mm off the axis: its start's outer edge runs up x = 22 at y = 0.
+    run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 1.5, "pitch": 8, "section": "square", "section_size": 4, "body_name": "Coil"}));
+    let names = solidcraft_doc::naming::face_names(&s.model.state().bodies[0]).to_vec();
+    let coil = names.iter().find(|name| name.ends_with(":start")).and_then(|name| name.split_once(':')).unwrap().0.to_string();
+    let mut renames: Vec<(String, String)> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| name.ends_with(":start") || name.ends_with(":end"))
+        .map(|(k, name)| (name.clone(), format!("{coil}:face:{k}")))
+        .collect();
+    assert_eq!(renames.len(), 2, "{names:?}");
+    renames.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    run(&mut s, "solid.fillet", json!({"edges": [[22, 0, 0]], "radius": 0.5, "name": "Round"}));
+    no_errors(&s);
+    let measure = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap();
+    let made = measure(&s);
+
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
+    let edge = round["edge_names"][0].as_str().unwrap().to_string();
+    let old = renames.iter().fold(edge.clone(), |e, (name, old)| e.replace(name.as_str(), old));
+    assert!(old != edge && !old.contains(":start"), "{edge} -> {old}");
+    round["edge_names"][0] = json!(old);
+
+    let t = reopened_from(&doc);
+    let opened = measure(&t);
+    assert!((opened.volume - made.volume).abs() < 1e-6, "the same edge is rounded");
+    assert!((opened.centroid - made.centroid).len() < 1e-6, "{:?} is not {:?}", opened.centroid, made.centroid);
+}
+
+/// `coil-joined-and-cut-rounds-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: `Post`, a
+/// cylinder with a coil joined to it and a 0.5 mm round on an edge of the coil's start, and `Rod`,
+/// one with such a coil cut from it and a round on an edge of the cut's start. A joined or cut
+/// coil's faces are numbered by their places in the finished body (`F2:face:11|F2:face:9` is the
+/// first round's edge), which the coil alone can't give, so they keep those names: both rounds
+/// build again and the bodies are as they were saved (bherbruck on #34715).
+#[test]
+fn rounds_on_a_joined_and_a_cut_coil_saved_by_0_69_0_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/coil-joined-and-cut-rounds-0.69.0.sc");
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let volumes = |s: &Session| -> Vec<(String, f64)> {
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
+    };
+    let saved = volumes(&s);
+    assert_eq!(saved.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Post", "Rod"]);
+    let said = s.settle_recheck(true).join(" ");
+    no_errors(&s);
+    assert!(!said.contains("came out differently"), "{said}");
+    for ((name, was), (_, now)) in saved.iter().zip(volumes(&s)) {
+        assert!((now - was).abs() < 1e-6 * was, "{name}: {now} mm³, saved {was} mm³");
+    }
+}
+
 /// A round on the edge between a pipe's end and its wall, saved under the names builds before
 /// #14897 gave the pipe's faces (`F2:face:<k>`, the face's number in the body the pipe built) and
 /// opened again: the round is on the same end. `operation` is how the pipe is made; with no body
@@ -616,6 +720,71 @@ fn a_fillet_and_a_sketch_on_rib_walls_saved_under_numbered_names_open() {
         solidcraft_doc::naming::locate_face(&state, &old_minus, solidcraft_kernel::api::record::Vec3::new(10., 20., 1.)).is_none(),
         "the floor is no face of the rib"
     );
+}
+
+/// #40981: the level tops of blocks a Combine joins are one face. 0.18.2 named it by its number
+/// among the Combine's faces (`F8:face:5`) or after another of the blocks than today. A design
+/// saved so opens: the face is the one the saved point lies on, and so is an edge of it. A face a
+/// later feature made is none of the Combine's.
+#[test]
+fn a_combines_merged_face_saved_under_its_old_name_opens() {
+    let block = |s: &mut Session, name: &str, points: Value| {
+        run(s, "sketch.create", json!({"plane": "XY"}));
+        run(s, "sketch.line", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"distance": 11, "operation": "new", "body_name": name, "name": name}));
+    };
+    let mut s = crate::session();
+    block(&mut s, "A", json!([[0, 0], [15, 0], [15, 8], [0, 8], [0, 0]]));
+    block(&mut s, "B", json!([[0, 8], [7.2, 8], [7.2, 21], [0, 14], [0, 8]]));
+    block(&mut s, "C", json!([[8.4, 8], [16.7, 8], [16.7, 21.7], [8.4, 14], [8.4, 8]]));
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [[15, 4, 11]], "radius": 1}));
+    run(&mut s, "solid.combine", json!({"target": "C", "tools": ["A", "B"], "operation": "join", "name": "Joined"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [7.5, 4], "radius": 0.2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"to": [7.5, 4, 11], "direction": "positive", "operation": "new", "body_name": "Pin", "name": "Pin"}));
+    run(&mut s, "solid.fillet", json!({"body": "C", "edges": [[7.5, 0, 11]], "radius": 0.5, "name": "Round"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [3, 11, 11], "face_body": "C"}}));
+    run(&mut s, "sketch.circle.center", json!({"center": [3, 11], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "join", "targets": ["C"], "name": "Boss"}));
+    no_errors(&s);
+    let volumes = |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().map(|b| b.volume().unwrap()).collect() };
+    let made = volumes(&s);
+    assert!(made.iter().any(|v| (v - std::f64::consts::PI * 0.04 * 11.).abs() < 1e-6), "the pin ends on the top: {made:?}");
+
+    let id = |name: &str| s.doc.find_feature(name).unwrap().id;
+    let (joined, boss, a, b) = (id("Joined"), id("Boss"), id("A"), id("B"));
+    let doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let at = |name: &str| doc["features"].as_array().unwrap().iter().position(|f| f["name"] == name).unwrap();
+    let today = doc["features"][at("Pin")]["face_names"][0].as_str().unwrap().to_string();
+    let edge = doc["features"][at("Round")]["edge_names"][0].as_str().unwrap().to_string();
+    assert!(edge.contains(&today), "the round's edge is on the top: {edge} {today}");
+    let others: Vec<String> = [a, b].iter().map(|f| format!("F{f}:top")).filter(|n| *n != today).collect();
+    assert!(!others.is_empty(), "{today}");
+    for old in others.into_iter().chain([format!("F{joined}:face:5")]) {
+        let mut doc = doc.clone();
+        doc["features"][at("Pin")]["face_names"][0] = json!(old);
+        if old.contains(":face:") {
+            doc["features"][at("Round")]["edge_names"][0] = json!(edge.replace(&today, &old));
+        }
+        let mut t = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+        t.refresh();
+        no_errors(&t);
+        for (now, was) in volumes(&t).iter().zip(&made) {
+            assert!((now - was).abs() < 1e-6, "{old}: {now} for {was}");
+        }
+    }
+    let state = s.model.state();
+    let find = |x: f64, y: f64, z: f64| {
+        let p = solidcraft_kernel::api::record::Vec3::new(x, y, z);
+        let hit = solidcraft_doc::naming::locate_face(&state, &format!("F{joined}:face:5"), p)?;
+        Some(solidcraft_doc::naming::face_names(&state.bodies[hit.body])[hit.face].clone())
+    };
+    assert!(find(12., 4., 11.).is_some_and(|n| !n.starts_with(&format!("F{boss}:"))), "a point of the top");
+    assert_eq!(find(3., 11., 13.), None, "the top of the boss joined later");
+    assert_eq!(find(12., 4., 10.), None, "a point on no face");
 }
 
 /// A plate with a boss patterned 3 times along x, `pitch` apart.
@@ -1449,4 +1618,189 @@ fn a_numbered_face_of_a_mirrored_rib_is_found_at_its_saved_point() {
     let now = face_at_middle(&mut s, at);
     let gone = format!("F{}:face:999", mirror["feature"]);
     assert_eq!(found_face(&s, &gone, at), Some(now));
+}
+
+/// A 40 x 30 x 10 block, its top edges at x = 40 and x = 0 rounded 2 mm, the round at x = 40 cut in
+/// two by a slot (x from 35, y 14 to 16, 5 deep), and `Copy`, an Offset of 0 mm of the face at
+/// `pick`, whose saved name is then `saved`.
+fn copy_beside_a_round(pick: [f64; 3], saved: &str) -> Value {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "long", "width": 30, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10], [0, 15, 10]], "radius": 2}));
+    let slot = json!({"corner": [35, 14, 5], "length": 30, "width": 2, "height": 10, "operation": "cut", "targets": ["Body1"]});
+    run(&mut s, "solid.box", slot);
+    run(&mut s, "surface.offset", json!({"faces": [pick], "distance": 0, "body": "Body1", "body_name": "Copy", "name": "Copied"}));
+    no_errors(&s);
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let copied = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Copied").unwrap();
+    assert!(copied["face_names"][0].is_string(), "{copied}");
+    copied["face_names"] = json!([saved]);
+    doc
+}
+
+fn copy_area(s: &Session) -> f64 {
+    let state = s.model.state();
+    solidcraft_kernel::measure(&state.body("Copy").unwrap().body).unwrap().area
+}
+
+/// [`copy_beside_a_round`] opened from a file with no bodies, which an older build saved.
+fn opened_without_bodies(pick: [f64; 3], saved: &str) -> Session {
+    open_as_older(copy_beside_a_round(pick, saved))
+}
+
+/// `doc` opened from a file with no bodies, which an older build saved.
+fn open_as_older(mut doc: Value) -> Session {
+    doc["rounds_named_before"] = json!(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.json");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// #36528: 0.70.0 could name a face beside a round as a numbered piece of that round. With no saved
+/// body to tell the face by, its saved point does where the name finds nothing: the top between the
+/// two rounds less the slot, 36 x 30 - 3 x 2 mm², not a piece of a round, pi / 2 x 2 x 14 mm² =
+/// 44.0 mm². The step has the top's name then, and a longer block's top is copied, 10 mm longer.
+#[test]
+fn a_face_saved_as_a_piece_of_the_round_beside_it_is_found_at_its_saved_point() {
+    let top = [20.0, 15.0, 10.0];
+    let mut s = opened_without_bodies(top, "F2:blend(F1:+x|F1:+z)#3");
+    no_errors(&s);
+    assert!((copy_area(&s) - 1074.0).abs() < 1e-6, "{}", copy_area(&s));
+    assert_eq!(s.doc.find_feature("Copied").unwrap().face_names, ["F1:+z"]);
+    assert!(!s.is_dirty() && s.undo.is_empty(), "nothing unsaved and nothing to undo");
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "50 mm"}));
+    no_errors(&s);
+    // The slot stays at x = 35 to 65: it cuts the top from there to its round at x = 48.
+    assert!((copy_area(&s) - (46.0 * 30.0 - 13.0 * 2.0)).abs() < 1e-6, "{}", copy_area(&s));
+    // A name that finds a piece of the round keeps it, also at a point on the top: the piece from
+    // the slot to the end of the edge, a quarter circle of 2 mm, 14 mm long.
+    let kept = opened_without_bodies(top, "F2:blend(F1:+x|F1:+z)#[F1:+y]");
+    no_errors(&kept);
+    assert!((copy_area(&kept) - 14.0 * std::f64::consts::PI).abs() < 1e-3, "{}", copy_area(&kept));
+    // A name that fits, at a point on no face: the name stands.
+    let piece = "F2:blend(F1:+x|F1:+z)#[F1:+y,F3:+y]";
+    let half = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let kept = opened_without_bodies([38.0 + half, 22.0, 8.0 + half], piece);
+    no_errors(&kept);
+    assert_eq!(kept.doc.find_feature("Copied").unwrap().face_names, [piece]);
+}
+
+/// Fixture `file`, opened and rebuilt: shown at once as 0.70.0 saved it and rebuilt beside the window,
+/// and rebuilt before it is shown. A body that comes out otherwise now is kept as it was saved, with a
+/// step to undo: that is undone, so each has every body as rebuilt.
+fn both_opens(file: &str) -> [Session; 2] {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut window = crate::session();
+    window.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut window, "doc.open", json!({"path": path.to_string_lossy()}));
+    window.settle_recheck(true);
+    let mut rebuilt = crate::session();
+    run(&mut rebuilt, "doc.open", json!({"path": path.to_string_lossy()}));
+    [window, rebuilt].map(|mut s| {
+        if s.undo.is_empty() {
+            assert!(!s.is_dirty(), "a new name for a face is nothing unsaved");
+        } else {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert!(s.undo.is_empty(), "a new name for a face is nothing to undo");
+        no_errors(&s);
+        s
+    })
+}
+
+/// `post-side-named-after-its-rim-round-0.70.0.sc` was saved by SolidCraft 0.70.0: a 20 x 20 mm
+/// post with a side boss whose foot is rounded 4 mm, both rims rounded 2 mm, and `Copy`, an Offset
+/// of 0 mm of the post's side, 549.938 mm², which 0.70.0 named as piece 6 of the rims' round
+/// (#36528). The copy is still the side, not the piece of the round beside it, 21.472 mm².
+#[test]
+fn a_posts_side_saved_as_a_piece_of_its_rim_round_by_0_70_0_stays_the_side() {
+    for s in both_opens("post-side-named-after-its-rim-round-0.70.0.sc") {
+        assert!((copy_area(&s) - 549.938).abs() < 5e-3, "{} mm²", copy_area(&s));
+    }
+}
+
+/// `post-rim-round-piece-0.70.0.sc` was saved by SolidCraft 0.70.0: the same post, and `Copy`, an
+/// Offset of 0 mm of the piece of the lower rim's round under the boss, 21.472 mm². `post-shelled-0.70.0.sc`
+/// has rims rounded 2.3 mm and is shelled 1 mm through the boss's end, and the piece is 25.947 mm²;
+/// its body holds faces 0.70.0 did not check. `post-shelled-smaller-rims-0.70.0.sc` has rims rounded
+/// 1.7 mm, and the piece is 17.155 mm². The copies are still those pieces, whatever pieces the
+/// round has now.
+#[test]
+fn a_rim_rounds_piece_picked_in_0_70_0_is_still_that_piece() {
+    for (file, saved) in [
+        ("post-rim-round-piece-0.70.0.sc", 21.472_437_723),
+        ("post-shelled-0.70.0.sc", 25.946_966),
+        ("post-shelled-smaller-rims-0.70.0.sc", 17.155_207_452),
+    ] {
+        for s in both_opens(file) {
+            // Two builds may fit the piece's ends a micrometre apart.
+            assert!((copy_area(&s) - saved).abs() < 5e-3, "{file}: {} mm²", copy_area(&s));
+        }
+    }
+}
+
+/// The area of one piece of the chamfer of the disc of radius 20 mm in
+/// `disc-chamfer-piece-0.70.0.sc`, in mm².
+const CHAMFER_PIECE: f64 = 133.051_755_019;
+
+/// The area of that piece where the disc's radius is 22 mm.
+///
+/// The piece runs from the slot's wall, 1 mm beside the axis, to the chamfer's seam, a plane through
+/// the axis that no edit turns. At radius r it is so r (`turn` - asin(1 / r)) long, and r asin(1 / r) is
+/// 1 + 1 / 6r² to within 1e-6. Over the chamfer, from radius R - 2 to R and sqrt 2 long per mm of that,
+/// its area is sqrt 2 ((2R - 2) `turn` - 2 - (1 / (R - 2) - 1 / R) / 6).
+fn chamfer_piece_of_the_larger_disc() -> f64 {
+    let slope = std::f64::consts::SQRT_2;
+    let slot = |radius: f64| 2.0 + (1.0 / (radius - 2.0) - 1.0 / radius) / 6.0;
+    let turn = (CHAMFER_PIECE / slope + slot(20.0)) / 38.0;
+    slope * (42.0 * turn - slot(22.0))
+}
+
+/// `disc-chamfer-piece-0.70.0.sc` was saved by SolidCraft 0.70.0: a disc of radius 20 mm (`D`) and
+/// height 12 mm (`H`), its upper rim chamfered 2 mm and cut by a slot 2 mm wide, and `K`, an Offset of
+/// 0 mm of one piece of the chamfer, 133.052 mm². A disc of radius 22 mm and height 11 mm has its top at
+/// the point the piece was picked at, 588 mm²: the copy is still the chamfer's piece.
+#[test]
+fn a_chamfers_piece_picked_in_0_70_0_stays_it_when_the_top_comes_to_its_point() {
+    let larger = chamfer_piece_of_the_larger_disc();
+    let area = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("K").unwrap().body).unwrap().area;
+    for mut s in both_opens("disc-chamfer-piece-0.70.0.sc") {
+        assert!((area(&s) - CHAMFER_PIECE).abs() < 1e-3, "{} mm²", area(&s));
+        run(&mut s, "parameters.change", json!({"name": "D", "expression": "22 mm"}));
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "11 mm"}));
+        no_errors(&s);
+        assert!((area(&s) - larger).abs() < 1e-3, "{} mm², not {larger}", area(&s));
+    }
+}
+
+/// The same disc and copy, made larger before it was saved by an older build with no bodies. The top
+/// is at the picked point then, and the copy is still the chamfer's piece.
+#[test]
+fn a_chamfers_piece_keeps_its_name_where_the_top_came_to_its_point_before_the_save() {
+    let mut s = crate::session();
+    for (name, size) in [("D", "20 mm"), ("H", "12 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": size}));
+    }
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": "D", "height": "H", "body_name": "Body1"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[20, 0, 12]], "distance": 2}));
+    let slot = json!({"corner": [-60, -1, 7], "length": 120, "width": 2, "height": 50, "operation": "cut", "targets": ["Body1"]});
+    run(&mut s, "solid.box", slot);
+    let copy = json!({"faces": [[0, 19, 11]], "distance": 0, "body": "Body1", "body_name": "Copy", "name": "Copied"});
+    run(&mut s, "surface.offset", copy);
+    run(&mut s, "parameters.change", json!({"name": "D", "expression": "22 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "11 mm"}));
+    no_errors(&s);
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let copied = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Copied").unwrap();
+    // As 0.70.0 names the piece.
+    copied["face_names"] = json!(["F2:blend(F1:side|F1:top)#[F3:+y]#1"]);
+
+    let s = open_as_older(doc);
+    no_errors(&s);
+    let want = chamfer_piece_of_the_larger_disc();
+    assert!((copy_area(&s) - want).abs() < 1e-3, "{} mm², not {want}", copy_area(&s));
 }

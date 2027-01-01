@@ -487,12 +487,13 @@ fn drop_pen_touches(raw: &mut RawInput, pen_touches: &[usize]) {
     raw.events = kept;
 }
 
-/// A pen tap at `p`, while the Line tool's chain has drawn a segment, ends the chain when nothing
-/// snaps under the pen: no sketch point, crossing, midpoint or model snap point. The grid and
-/// horizontal or vertical alignment don't count, so a tap off the drawing ends it, and a tap on a
-/// point still draws to it, so an outline can close.
-pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
-    is_pen_release(app.pen_release, p)
+/// A pen tap let go at `release` and landing at `p` (where it was pressed, when the pen only
+/// drifted), while the Line tool's chain has drawn a segment, ends the chain when nothing snaps
+/// at `p`: no sketch point, crossing, midpoint or model snap point. The grid and horizontal or
+/// vertical alignment don't count, so a tap off the drawing ends it, and a tap on a point still
+/// draws to it, so an outline can close.
+pub(crate) fn tap_ends_chain(app: &SolveApp, proj: &Proj, release: Pos2, p: Pos2) -> bool {
+    is_pen_release(app.pen_release, release)
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" && !t.pts.is_empty() && t.chain.drawn())
         && crate::viewport::sketch_point_at(app, proj, p).is_some_and(|(_, snapped)| snapped.is_none())
         && !crate::viewport::pick_for_tool(app, proj, p).iter().any(|hit| matches!(hit, Hit::Vertex { .. }))

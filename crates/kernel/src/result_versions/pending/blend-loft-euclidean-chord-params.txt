@@ -1,1 +1,0 @@
-blend: skinned fillet surfaces compute chord-length parameters from Euclidean distances between rational control points (#33625)

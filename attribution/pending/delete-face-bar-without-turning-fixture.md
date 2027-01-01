@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/delete-face-bar-without-turning-refused-0.72.0.sc | SolidCraft contributors | an L section swept without turning, built from the script in issue 38595 and saved by the SolidCraft 0.72.0 release; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

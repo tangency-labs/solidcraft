@@ -32,10 +32,27 @@ pub fn separator(header: &str) -> char {
     if semicolon && !comma { ';' } else { ',' }
 }
 
-/// A text field, quoted only when it needs quotes.
+/// `text` with the line ends of "CSV (Macintosh)", a carriage return alone, read as line feeds.
+/// A carriage return before a line feed, or inside quotes, stays as it is.
+pub fn line_feeds(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    let mut out = String::with_capacity(text.len());
+    while let Some(c) = chars.next() {
+        quoted ^= c == '"';
+        out.push(if c == '\r' && !quoted && chars.peek() != Some(&'\n') { '\n' } else { c });
+    }
+    Cow::Owned(out)
+}
+
+/// A text field, quoted only when it needs quotes. Spaces at its ends need them too: a reader may
+/// take them off a field without quotes, as the parameter import does.
 pub fn field(text: &str) -> String {
     let text = guard(text);
-    if text.contains(NEEDS_QUOTES) { quote(&text) } else { text.into_owned() }
+    if text.contains(NEEDS_QUOTES) || text.trim() != text { quote(&text) } else { text.into_owned() }
 }
 
 /// A text field, always in quotes.

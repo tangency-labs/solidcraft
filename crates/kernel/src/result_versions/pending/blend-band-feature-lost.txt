@@ -1,1 +1,0 @@
-blend: a constant round that would lose a hole or boss inside its band is refused, naming it, instead of dropping it (#34293)

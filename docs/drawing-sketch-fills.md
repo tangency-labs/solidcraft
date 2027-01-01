@@ -50,7 +50,7 @@ Choose an original built-in with either request:
 Import PAT text with `kind: "pat"`, `source`, optional `units: "mm"` or
 `"inches"`, and optional positive `scale` (default 1). PAT angles are degrees;
 stored angles are radians. Lengths are converted once to paper millimetres.
-The parser requires a final blank physical line after the last family.
+The last family may end the text: no blank line or newline has to follow it.
 
 ```json
 {
@@ -129,6 +129,6 @@ refreshes at most 128 filled sketches across the affected drawings.
 PAT input is at most 1 MiB. A pattern has at most 64 families and six dash entries
 per family. Generation retains its independent caps: 10,000 candidate lines,
 2,000,000 work units, 65,536 clipping events, 200,000 dash visits and 40,000 marks.
-Unsafe numeric progress, ambiguous contacts, unsupported geometry or exhausted
-budgets return complete errors. These bounds are admission and work policies,
-not accuracy certificates.
+Unsafe numeric progress, a dash end or dot that rounding cannot tell from the
+boundary, unsupported geometry or exhausted budgets return complete errors. These
+bounds are admission and work policies, not accuracy certificates.

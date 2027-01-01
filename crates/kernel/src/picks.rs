@@ -11,7 +11,9 @@ use solidcraft_kernel_api::FacePicks;
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
 
-pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides};
+pub use solidcraft_kernel_api::picks::{
+    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, FlatHoleSupport, PieceSides,
+};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -50,6 +52,18 @@ pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
         Which::Solidcore => Solidcore.cylinder_between_rims(b, face),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("cylinder_between_rims", None),
+    }
+}
+
+/// The flat face reached from the hole wall's rim nearest `near`, across widening internal
+/// cones, or directly when no cone is present. Reads exact topology and whole circular rims.
+#[must_use]
+pub fn flat_hole_support(b: &Body, face: usize, near: Vec3) -> Option<FlatHoleSupport> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.flat_hole_support(b, face, near),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("flat_hole_support", None),
     }
 }
 
@@ -96,6 +110,19 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
         Which::Solidcore => Solidcore.cone_face(b, face),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("cone_face", None),
+    }
+}
+
+/// The cone the end of a thread's crest (the circle of `radius` about `axis`, the way out of the
+/// part, at `centre`) runs out into: one rim that circle, the other further out along the axis,
+/// wider in a `bore`, narrower on a shaft. `None` where there is none.
+#[must_use]
+pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<EndOpening> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.end_opening(b, centre, axis, radius, bore),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("end_opening", None),
     }
 }
 
@@ -164,6 +191,21 @@ pub fn edge_distance(b: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> {
         Which::Solidcore => Solidcore.edge_distance(b, edge, at),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("edge_distance: {NO_KERNEL}"))),
+    }
+}
+
+/// How edge `edge` of `b` runs beside `at`: which way, how far off across it, its line or circle
+/// continued past its ends, and how far past its end. `None` for an edge that is not there or has
+/// no direction where it is nearest `at`.
+///
+/// # Errors
+/// The kernel's refusal: a body it cannot read exactly, a point not finite.
+pub fn edge_beside(b: &Body, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.edge_beside(b, edge, at),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("edge_beside: {NO_KERNEL}"))),
     }
 }
 

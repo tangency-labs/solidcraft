@@ -4,14 +4,18 @@
 //! never meets the floor's own edge there, which runs on along the seam), so the fillet
 //! executive refuses it. [`seam_ends_set_apart`] splits each such face square to the seam at
 //! that end and sets aside the pieces that hold no seam, so the seam ends as it does on a floor
-//! that ends where the wall does, where the blend ends on the open edges. The caller blends
+//! that ends where the wall does, where the blend ends on the open edges. Where that split would
+//! part another seam the same face carries (an arch standing on both its feet, one of them
+//! ending short of the other), the face is split between the two seams first. The caller blends
 //! what is kept, and [`seam_ends_rejoined`] sews the pieces back to the result and joins each
 //! face split here into one again.
 
 use std::collections::BTreeSet;
 
-use solidcore_ops::seam_ends::faces_running_on;
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::seam_ends::{RunsOn, faces_running_on};
 use solidcore_record::Plane;
+use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::history::{BodyHistory, EdgeOrigin, FaceOrigin, History};
@@ -22,11 +26,15 @@ const MOST_CUTS: usize = 64;
 
 /// A sewn body ([`seam_ends_set_apart`]) with each face that runs on past an end of a seam split
 /// square to the seam there: the pieces along the seams (`kept`, to blend) and the pieces set
-/// aside. Both have histories over `[sewn]`.
+/// aside, whose history is over `[sewn]`.
 #[derive(Clone, Debug)]
 pub struct SeamEndsSetApart {
-    /// The sewn body less the pieces set aside: every seam ends on open edges.
+    /// The sewn body less the pieces set aside: every seam ends on open edges. Its history is over
+    /// the sewn body twice, once for each surface in it: a face's operand is the one the stitch
+    /// had its surface as.
     pub kept: Body,
+    /// The history of what is kept over the sewn body.
+    kept_from: History,
     /// The pieces set aside, one surface body.
     aside: Body,
     /// The faces of the sewn body that were split.
@@ -50,9 +58,73 @@ fn faces_of(r: &solidcore_record::brep::Brep, e: usize) -> Vec<usize> {
 }
 
 /// The first face beside a seam (`seams`, the body's own edge numbers) that runs on past the
-/// seam's end, and the plane through that end square to the seam ([`faces_running_on`]).
-fn next_cut(body: &Body, seams: &BTreeSet<usize>) -> Option<(usize, Plane)> {
-    faces_running_on(body.record(), seams).into_iter().next().map(|cut| (cut.face, cut.square))
+/// seam's end, with the plane through that end square to the seam ([`faces_running_on`]).
+fn next_cut(body: &Body, seams: &BTreeSet<usize>) -> Option<RunsOn> {
+    faces_running_on(body.record(), seams).into_iter().next()
+}
+
+/// The edges of `seams` joined to edge `e` through shared vertices, `e` among them: the one seam
+/// it is of.
+fn seam_of(r: &solidcore_record::brep::Brep, seams: &BTreeSet<usize>, e: usize) -> BTreeSet<usize> {
+    let ends = |k: usize| r.edges.get(k).map(|x| x.vertices).unwrap_or_default();
+    let mut seam = BTreeSet::from([e]);
+    let mut next = vec![e];
+    while let Some(k) = next.pop() {
+        let at = ends(k);
+        for &g in seams {
+            if !seam.contains(&g) && ends(g).iter().any(|v| at.contains(v)) {
+                seam.insert(g);
+                next.push(g);
+            }
+        }
+    }
+    seam
+}
+
+/// How many even steps of an edge's own interval [`parted_by`] reads it at, its ends among them.
+const STEPS: u32 = 8;
+
+/// Whether `plane` parts edge `e` of `body`: points of the edge lie farther than `touch` from it
+/// on both sides. An edge that only ends on the plane, or lies in it, is not parted.
+fn parted_by(body: &Body, e: usize, plane: &Plane, touch: f64) -> bool {
+    let Some(edge) = body.record().edges.get(e) else { return false };
+    let Ok(curve) = ExactCurve::read(edge.parameters()) else { return false };
+    let (mut above, mut below) = (false, false);
+    for k in 0..=STEPS {
+        let Some((p, _)) = curve.at(edge.interval, f64::from(k) / f64::from(STEPS)) else { continue };
+        let off = plane.height(p);
+        above = above || off > touch;
+        below = below || off < -touch;
+    }
+    above && below
+}
+
+/// Where the cut `on` (square to a seam, at its end) would part another seam of the same face,
+/// the plane midway between the two seams, square to the shortest way across from one to the
+/// other: split there first, each seam is on a piece of its own, and the cut takes only its own.
+/// `None` where the cut parts no other seam's edge.
+fn between_seams(body: &Body, seams: &BTreeSet<usize>, on: &RunsOn) -> Result<Option<Between>> {
+    let touch = body.size() * 1e-6 + 1e-9;
+    let r = body.record();
+    let own = seam_of(r, seams, on.edge);
+    let beside = crate::surface_kind::face_edge_indices(body, on.face);
+    let parted: Vec<usize> =
+        beside.iter().copied().filter(|g| seams.contains(g) && !own.contains(g) && parted_by(body, *g, &on.square, touch)).collect();
+    if parted.is_empty() {
+        return Ok(None);
+    }
+    let own: Vec<usize> = own.into_iter().filter(|e| beside.contains(e)).collect();
+    let across = crate::distance::edges_closest(body, &own, body, crate::distance::Members::Edges(&parted))?;
+    let plane = across.filter(|c| c.distance > touch).and_then(|c| Plane::from_normal((c.from + c.to) * 0.5, c.to - c.from));
+    Ok(Some(plane.map_or(Between::Touching, Between::Plane)))
+}
+
+/// Two seams of a face, one of which a cut at the other's end would part ([`between_seams`]).
+enum Between {
+    /// The plane midway between them.
+    Plane(Plane),
+    /// They touch: no plane lies between them.
+    Touching,
 }
 
 /// The edges of a body whose history (`h`, over the sewn body) says they come from an edge of
@@ -87,7 +159,8 @@ fn over(body: &Body, inner: &History) -> Result<History> {
 /// the seam at that end, and the pieces that hold no seam set aside: what is kept has every seam
 /// ending on open edges, as on a floor that ends where the wall does. `None` where no face runs on
 /// past a seam's end, and where a cut would cross a seam. Each split is by the plane through the
-/// end square to the seam there.
+/// end square to the seam there; where that would part another seam of the same face, the face is
+/// split between the two first ([`between_seams`]).
 ///
 /// # Errors
 /// The seams' reading ([`crate::sewn_seams`]), a split that fails, or a step that leaves no
@@ -106,7 +179,12 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
             return Err(crate::watch::cancelled_error("setting a seam's ends apart"));
         }
         let here = edges_from(&h, &seams);
-        let Some((f, plane)) = next_cut(&body, &here) else { break };
+        let Some(on) = next_cut(&body, &here) else { break };
+        let (f, plane) = match between_seams(&body, &here, &on)? {
+            None => (on.face, on.square),
+            Some(Between::Plane(between)) => (on.face, between),
+            Some(Between::Touching) => return Ok(None),
+        };
         let Some((cut, _)) = crate::splitface::split_if_crossed(&body, &[f], &SplitTool::Plane(plane))? else { break };
         let ch = over(&cut, &h)?;
         if let Some(from) = face_from(&h, f) {
@@ -134,11 +212,18 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
     }
     let counts = record::counts(&[sewn]);
     let kept = crate::surfaces::faces_taken_away(&body, &aside)?;
-    let kept_h = over(&kept, &h)?;
+    let kept_from = over(&kept, &h)?;
+    let mut by_surface = History { operands: 2, ..kept_from.clone() };
+    for origin in by_surface.faces.iter_mut().flat_map(|f| f.origins.iter_mut()) {
+        if let FaceOrigin::Face { operand, face } = origin {
+            *operand = crate::blend::sewn_from(sewn, *face).map_or(0, |(surface, _)| surface);
+        }
+    }
+    let kept = kept.with_history_counts(by_surface, &record::counts(&[sewn, sewn]))?;
     let picked: Vec<(usize, bool)> = aside.iter().map(|&f| (f, false)).collect();
     let set = crate::surfaces::taken(&body, r, &picked)?;
     let set_h = over(&set, &h)?;
-    Ok(Some(SeamEndsSetApart { kept: kept.with_history_counts(kept_h, &counts)?, aside: set.with_history_counts(set_h, &counts)?, split, counts }))
+    Ok(Some(SeamEndsSetApart { kept, kept_from, aside: set.with_history_counts(set_h, &counts)?, split, counts }))
 }
 
 /// `blended` (what [`seam_ends_set_apart`] kept, blended along its seams, with its history over
@@ -150,9 +235,8 @@ pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
 /// # Errors
 /// The stitch, a step that leaves no history, or a history that does not compose.
 pub fn seam_ends_rejoined(apart: &SeamEndsSetApart, blended: &Body) -> Result<Body> {
-    let kept_h = apart.kept.history().ok_or_else(|| failed("the kept pieces have no history"))?;
     let aside_h = apart.aside.history().ok_or_else(|| failed("the pieces set aside have no history"))?;
-    let blended_h = over(blended, kept_h)?;
+    let blended_h = over(blended, &apart.kept_from)?;
     let joined = crate::stitch(&[blended, &apart.aside], 0.0)?;
     let joined_h = joined
         .history()

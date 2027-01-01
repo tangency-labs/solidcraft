@@ -11,7 +11,9 @@ use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plai
 mod controls;
 pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
 
-/// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
+/// 2 adds the `controls` widget: a tree of the app's own UI kit controls. 3 is a tree of calls to the
+/// kit's functions. The app can draw it, but it isn't offered yet: `ui-provider.describe` can't return
+/// a `controls` widget, so none of such a panel's entries would run (#36013).
 pub const UI_VERSION: u32 = 2;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
@@ -51,6 +53,9 @@ pub struct PanelSpec {
     /// its own bounds, and the user's resizing wins afterwards. Without it the host's default holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_height: Option<f32>,
+    /// Read-only entry invoked on each opening, under panel listener restrictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_show: Option<String>,
     pub layout: Layout,
 }
 fn shown() -> bool {
@@ -502,6 +507,11 @@ impl Declarations {
             if panel.default_height.is_some_and(|height| !(height.is_finite() && height > 0.0)) {
                 return Err(invalid("runtime.ui.panels.default_height", "a positive number of points required"));
             }
+            if let Some(hook) = &panel.on_show
+                && !runtime.entries.iter().any(|entry| entry.name == *hook && entry.kind == EntryKind::Command && entry.effect == Effect::Read)
+            {
+                return Err(invalid("runtime.ui.panels.on_show", "on_show must name a declared read-only command entry"));
+            }
             panel.layout.validate(runtime)?;
             let controls = panel.layout.nodes.iter().filter(|node| matches!(node.widget, Widget::Controls(_))).count();
             if controls > 0 && self.ui_version < CONTROLS_SINCE {
@@ -889,7 +899,7 @@ pub(crate) fn resolve_layout_files(manifest: &mut Value, read: &mut impl FnMut(&
             if total > MAX_LAYOUT_FILES_BYTES {
                 return Err(refuse("plugin layout files exceed 1 MiB in total".into()));
             }
-            let value: Value = serde_json::from_slice(&bytes).map_err(|e| refuse(e.to_string()))?;
+            let value: Value = serde_json::from_slice(crate::without_byte_order_mark(&bytes)).map_err(|e| refuse(e.to_string()))?;
             // Report a malformed layout against its file, before manifest deserialization.
             serde_json::from_value::<Layout>(value.clone()).map_err(|e| refuse(e.to_string()))?;
             files.insert(file.clone(), value.clone());

@@ -58,9 +58,9 @@ impl Snap {
 }
 
 /// Snap distances, in screen pixels.
-const POINT_PX: f64 = 8.0;
+pub(crate) const POINT_PX: f64 = 8.0;
 const CURVE_PX: f64 = 6.0;
-const ALIGN_PX: f64 = 6.0;
+pub(crate) const ALIGN_PX: f64 = 6.0;
 /// Maximum distance from the mouse cursor for a drag snap candidate to activate.
 const CURSOR_PX: f64 = 24.0;
 
@@ -474,7 +474,8 @@ pub fn moving_points<'a>(sk: &Sketch, entities: impl IntoIterator<Item = &'a str
                 vec![p]
             } else {
                 match sk.curve_index(entity).and_then(|c| sk.curves.get(c)) {
-                    // Only lines slide whole; a circle or arc grabbed on its edge changes its radius.
+                    // Only lines slide whole; a circle or arc grabbed on its edge changes its radius (or,
+                    // with the radius held, moves its centre, which is not snapped here).
                     Some(c) if matches!(c.kind, CurveKind::Line { .. }) => c.kind.point_ids(),
                     _ => Vec::new(),
                 }
@@ -556,7 +557,7 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         Target::Mid(id) | Target::On(id) | Target::Tangent { target: id, .. } => {
             if let Some(ci) = ss.sketch.curve_index(id) {
                 let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
-                crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+                crate::tools::highlight_curve(app, &ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
             }
         }
         Target::Align => {
@@ -691,7 +692,7 @@ mod tests {
 
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let proj = crate::viewport::projection(&h.app, rect);
-        h.app.viewport.point_drag = Some(("p3".into(), 0, None, Vec2::ZERO, true));
+        h.app.viewport.point_drag = Some(("p3".into(), crate::undo_merge::GestureStart::of(&[]), None, Vec2::ZERO, true));
         CURRENT.with(|c| {
             *c.borrow_mut() = Some(Snap {
                 point: "p3".into(),

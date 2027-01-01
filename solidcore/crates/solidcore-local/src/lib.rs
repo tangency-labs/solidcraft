@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cone_plug;
+pub mod flat_cap;
 pub mod gap_wedge;
 pub mod line_layers;
 pub mod line_split;

@@ -45,7 +45,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.living_hinge", "
 fn length_now(s: &Session, e: &Expr, key: &str, cmd: &str) -> Result<f64> {
     check_expr(s, e, Kind::Length, cmd, key)?;
     let typed: Expr = s.doc.with_design_unit(e, Kind::Length).into();
-    let v = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+    let v = crate::cmd::features::typed_value(&s.doc, &typed, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
     if !v.is_finite() || v.abs() > MAX_SIZE {
         return Err(bad(cmd, format!("`{key}` must be a finite length of at most {MAX_SIZE} mm, not {v} mm")));
     }

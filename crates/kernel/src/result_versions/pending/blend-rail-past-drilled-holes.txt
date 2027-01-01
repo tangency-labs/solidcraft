@@ -1,1 +1,0 @@
-blend: a contact line that runs past its face's end checks a circle or another conic on the way on its exact spline form, so a drilled hole there no longer refuses the round (#22150)

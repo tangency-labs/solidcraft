@@ -119,7 +119,9 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::geom::dist_cpt_cpt;
 use crate::nurbs::knots::{Side, MAX_DEGREE};
 use crate::nurbs::math::{CPoint, NOW, NOZ};
-use crate::nurbs::nurbs_crv::{allocate_nurb_curve, is_ncrv_degenerate, to_euclid};
+use crate::nurbs::nurbs_crv::{
+    allocate_nurb_curve, create_bez_segments, is_ncrv_degenerate, to_euclid,
+};
 use crate::topology::database_io::{DatabaseReader, DatabaseWriter, FileType, InputStream};
 
 /// `SmCrvOnSurf_TYPE` (`CURV_BASE_TYPE + 48`).
@@ -216,6 +218,151 @@ fn curve_is_line(
     tol: f64,
 ) -> Result<Option<(Point3, Vec3)>> {
     crate::curve::curve::p5::is_line_base(curve, num_samples, tol)
+}
+
+/// The most halvings [`stays_on_line`] makes of one span before it stops telling.
+const MAX_LINE_HALVINGS: u32 = 24;
+
+/// How many rounding steps of its largest coordinate a control point may lie off a line and still
+/// be on it for [`stays_on_line`]. Control points fitted through evenly spaced points of a line
+/// are off it by up to 4; through unevenly spaced ones the fit's equations magnify the points' own
+/// rounding, measured to 2200 over 350 random fits of up to 40 points. At 20 000 from the origin
+/// this many steps are 2e-8, still far under any bump that is drawn.
+const LINE_ROUNDING_STEPS: f64 = 4096.0;
+
+/// Whether `curve` strays from the line through `start` along `base` by no more than `tol`
+/// anywhere (not upstream: tangency-labs/solidcraft#36318, where the few points
+/// `Curve::is_linear` looks at missed a narrow bump between them). A piece of positive weights lies within its control
+/// points' hull, and the distance to a line is largest over a hull at one of them, so a piece
+/// whose control points are all within `tol` is; one whose end point, a point of the curve, is
+/// past `tol` is not; any other is halved. A piece neither has settled after
+/// [`MAX_LINE_HALVINGS`] strays by `tol` to rounding and counts as within. One that runs along
+/// the line past its own ends still lies on it: `true`. `tol` is taken as no less than
+/// [`LINE_ROUNDING_STEPS`] of the largest coordinate: far from the origin a straight curve's
+/// points are off their line by that much. A weight that is not
+/// positive says nothing of the hull, and a curve without control points or whose spans cannot
+/// be taken out shows nothing more: `true`, the points looked at before standing.
+///
+/// # Errors
+///
+/// A cancelled or unported step of the spans' extraction.
+pub(crate) fn stays_on_line(
+    curve: &BSplineCurve,
+    start: Point3,
+    base: Vec3,
+    tol: f64,
+) -> Result<bool> {
+    let length = base.length();
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(true);
+    }
+    let along = base / length;
+    let off = |p: Vec3| {
+        let d = p - start;
+        (d - along * d.dot(along)).length()
+    };
+    let nurb = match curve.nurb_ref() {
+        Err(e) if !e.is_unported_or_cancelled() => return Ok(true),
+        r => r?,
+    };
+    let homogeneous = |c: &CPoint| {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        (Vec3::new(c.x, c.y, z), w)
+    };
+    let whole: Vec<(Vec3, f64)> = nurb.cpts().iter().map(homogeneous).collect();
+    let largest = whole
+        .iter()
+        .map(|&(p, w)| p / w)
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let tol = tol.max(LINE_ROUNDING_STEPS * f64::EPSILON * largest);
+    let within = |cp: &[(Vec3, f64)]| cp.iter().all(|&(p, w)| off(p / w) <= tol);
+    if whole
+        .iter()
+        .any(|&(p, w)| !(w > 0.0 && w.is_finite() && p.length_squared().is_finite()))
+        || within(&whole)
+    {
+        return Ok(true);
+    }
+    let spans = match create_bez_segments(nurb) {
+        Err(e) if !e.is_unported_or_cancelled() => return Ok(true),
+        r => r?,
+    };
+    let mut todo: Vec<(Vec<(Vec3, f64)>, u32)> = spans
+        .iter()
+        .map(|span| (span.cpts().iter().map(homogeneous).collect(), 0))
+        .collect();
+    while let Some((cp, depth)) = todo.pop() {
+        if within(&cp) {
+            continue;
+        }
+        let ends = [cp.first(), cp.last()];
+        if ends.into_iter().flatten().any(|&(p, w)| off(p / w) > tol) {
+            return Ok(false);
+        }
+        if depth >= MAX_LINE_HALVINGS {
+            continue;
+        }
+        let mut level = cp;
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        while let (Some(&first), Some(&last)) = (level.first(), level.last()) {
+            left.push(first);
+            right.push(last);
+            level = level
+                .iter()
+                .zip(level.iter().skip(1))
+                .map(|(&(p, w), &(q, v))| ((p + q) * 0.5, (w + v) * 0.5))
+                .collect();
+        }
+        right.reverse();
+        todo.push((left, depth + 1));
+        todo.push((right, depth + 1));
+    }
+    Ok(true)
+}
+
+/// Whether `curve` runs along the straight line between its ends at an even pace over its whole
+/// length, to `tol` (not upstream: tangency-labs/solidcraft#38068). [`BSplineCurve::is_line`]
+/// asks that at a few points, which a curve that is uneven only between two of them passes. A
+/// caller that puts the line in the curve's place at the same parameter needs this too.
+///
+/// The even line's own control points are its points at the Greville abscissae, the means of
+/// `degree` neighbouring knots, and the basis functions are positive and sum to one, so the
+/// curve is nowhere farther from the line than one of its control points is from the line's.
+/// `tol` is taken as no less than [`LINE_ROUNDING_STEPS`] of the largest coordinate, as
+/// [`stays_on_line`] takes it. A curve with weights that differ is not shown even: `false`.
+///
+/// # Errors
+///
+/// `SM_ERR` without a NURB.
+pub(crate) fn runs_evenly(curve: &BSplineCurve, tol: f64) -> Result<bool> {
+    if !curve.is_polynomial()? {
+        return Ok(false);
+    }
+    let nurb = curve.nurb_ref()?;
+    let (degree, knots) = (nurb.degree(), nurb.knots());
+    let interval = curve.natural_interval();
+    let ends = curve.ends()?;
+    let base = ends.end - ends.start;
+    let points: Vec<Vec3> = nurb.cpts().iter().map(|&c| to_euclid(c)).collect();
+    let largest = points
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let tol = tol.max(LINE_ROUNDING_STEPS * f64::EPSILON * largest);
+    Ok(points.iter().enumerate().all(|(i, &p)| {
+        let Some(inner) = i
+            .checked_add(1)
+            .and_then(|from| knots.get(from..from.checked_add(degree)?))
+        else {
+            return false;
+        };
+        let greville = inner.iter().sum::<f64>() / degree as f64;
+        let along = (greville - interval.min()) / interval.length();
+        // (a distance that is not a number shows nothing)
+        (p - (ends.start + base * along)).length() <= tol
+    }))
 }
 
 /// `SmCurve::IsDegenerate` of `curve` over `interval`.
@@ -1016,7 +1163,22 @@ impl BSplineCurve {
     /// different dimension or degree; `SM_ERR` without a NURB, for a zero end weight or
     /// when degree elevation or the canonical construction fails.
     pub fn create_by_joining(segments: &mut [Self], senses: Option<&[bool]>) -> Result<Self> {
-        Self::join(segments, senses, None)
+        Self::join(segments, senses, None, false)
+    }
+
+    /// [`BSplineCurve::create_by_joining`] for a path to sweep along: a straight segment whose
+    /// start is moved onto the end of the one before it stays straight (not upstream,
+    /// tangency-labs/solidcraft#36175). The plain join moves the start point alone, which bends
+    /// the segment by about the gap, and a sweep then takes it for part of the bend beside it.
+    ///
+    /// Only for such a path. Rounds, shells and booleans join their edges too, and moved by less
+    /// than a tolerance they still end elsewhere: a shell that 0.71.0 builds was refused.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineCurve::create_by_joining`].
+    pub fn create_path_by_joining(segments: &mut [Self]) -> Result<Self> {
+        Self::join(segments, None, None, true)
     }
 
     /// [`BSplineCurve::create_by_joining`], also returning where each segment lies in
@@ -1034,7 +1196,7 @@ impl BSplineCurve {
         senses: Option<&[bool]>,
     ) -> Result<(Self, Vec<f64>)> {
         let mut breaks = Vec::new();
-        let joined = Self::join(segments, senses, Some(&mut breaks))?;
+        let joined = Self::join(segments, senses, Some(&mut breaks), false)?;
         Ok((joined, breaks))
     }
 
@@ -1048,11 +1210,13 @@ impl BSplineCurve {
         last.distance(first) <= scaled_zero
     }
 
-    /// `CreateByJoining`, recording the segments' breaks in `breaks` when asked.
+    /// `CreateByJoining`, recording the segments' breaks in `breaks` when asked, and keeping
+    /// straight segments straight with `keep_straight` ([`BSplineCurve::create_path_by_joining`]).
     fn join(
         segments: &mut [Self],
         senses: Option<&[bool]>,
         mut breaks: Option<&mut Vec<f64>>,
+        keep_straight: bool,
     ) -> Result<Self> {
         let mut ctrl_pts: Vec<Point3> = Vec::new();
         let mut weights: Vec<f64> = Vec::new();
@@ -1095,6 +1259,7 @@ impl BSplineCurve {
 
         // For every curve, add knots and weights to joined curve arrays
         for (ii, seg) in segments.iter_mut().enumerate() {
+            let orig_rational = seg.is_rational()?;
             // 1st make all curves the same degree
             if seg.degree()? < max_degree {
                 seg.degree_elevate(max_degree)?;
@@ -1217,6 +1382,38 @@ impl BSplineCurve {
             // Make sure end-points are the same
             if !Self::ends_meet_for_join(last_point, first_pt) {
                 return Err(invalid(OP_JOIN, "segments not end to end"));
+            }
+
+            // Keep a straight first Bézier span collinear when its start point is
+            // snapped to the previous segment's end: replacing only seg_pts[0] on a
+            // degree-elevated straight segment leaves the interior control points on
+            // the unshifted line and introduces a spurious bend (tangency-labs/solidcraft#36175).
+            // Checking the control polygon geometrically keeps repeated joins on the
+            // same in-place-elevated segments identical.
+            if keep_straight && ii > 0 && !orig_rational && seg_deg > 1 {
+                let delta = last_point - first_pt;
+                if delta.length() > 0.0
+                    && seg_pts.len() > seg_deg
+                    && seg_knot_mult.get(1).copied().unwrap_or(0) >= seg_deg
+                {
+                    if let Some(&span_end) = seg_pts.get(seg_deg) {
+                        let span_scale = 1.0 + first_pt.length() + span_end.length();
+                        let straight_tol = 1e-10 * span_scale;
+                        let first_span_linear = (1..seg_deg).all(|k| {
+                            seg_pts.get(k).is_some_and(|&pt| {
+                                let frac = k as f64 / seg_deg as f64;
+                                let on_line = first_pt + (span_end - first_pt) * frac;
+                                (pt - on_line).length() <= straight_tol
+                            })
+                        });
+                        if first_span_linear {
+                            for (k, pt) in seg_pts.iter_mut().enumerate().take(seg_deg).skip(1) {
+                                let weight = (seg_deg - k) as f64 / seg_deg as f64;
+                                *pt += delta * weight;
+                            }
+                        }
+                    }
+                }
             }
 
             // make sure end-weights are the same
@@ -2358,6 +2555,97 @@ mod tests {
         assert!(cubic().is_line(3, 1e-9).unwrap().is_none());
     }
 
+    /// #36318: a cubic along x from 0 to 8 whose control points are evenly spaced but for one
+    /// raised `h` where no sampled point sees it. A cubic B-spline's basis function at an inner
+    /// even knot reaches 2/3, so the curve rises to `2 h / 3`: a line within any tolerance over
+    /// that, not within one under it.
+    #[test]
+    fn a_narrow_bump_between_the_sampled_points_is_not_linear() {
+        let n = 200_usize;
+        let curve = |h: f64| {
+            // clamped, its inner knots even; control points at the Greville abscissae, so a
+            // flat one is the line at constant speed
+            let last = n - 3;
+            let mut knots = vec![0.0; 3];
+            knots.extend((0..=last).map(|i| 8.0 * i as f64 / last as f64));
+            knots.extend([8.0; 3]);
+            let points: Vec<CPoint> = (0..n)
+                .map(|i| {
+                    let x = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                    CPoint::new(x, if i == 71 { h } else { 0.0 }, 0.0, NOW)
+                })
+                .collect();
+            BSplineCurve::from_nurb(Curve::new(points, 3, knots).unwrap(), 3, false)
+        };
+        let k = Kernel::default();
+        let linear = |h: f64, tol: f64, deviation: bool| {
+            let c = crate::curve::curve::p2::Curve::from(curve(h));
+            c.is_linear(&k, tol, deviation).unwrap().linear
+        };
+        for deviation in [false, true] {
+            assert!(linear(0.0, 1e-9, deviation));
+            for h in [0.3, 1e-3] {
+                assert!(!linear(h, 0.66 * h, deviation), "{h}");
+                assert!(linear(h, 0.67 * h, deviation), "{h}");
+            }
+        }
+        // (the samples alone still take it for one that may be a line)
+        for h in [0.0, 0.3, 1e-3] {
+            let c = crate::curve::curve::p2::Curve::from(curve(h));
+            assert!(c.may_be_linear(&k, 1e-9).unwrap(), "{h}");
+        }
+    }
+
+    /// A straight cubic far from the origin, turned: rounding leaves its control points off its
+    /// line by about a rounding step of a coordinate (1.8e-12 at 10 000 to 16 000), over a
+    /// tolerance of 1e-12. It is linear all the same; one raised 0.003, far over the rounding, is
+    /// not, there or further out.
+    #[test]
+    fn a_straight_spline_far_from_the_origin_is_linear() {
+        let (s, c) = (cad_geom::det::sin(0.7), cad_geom::det::cos(0.7));
+        let k = Kernel::default();
+        let mut off = 0.0_f64;
+        for far in [0.0, 5000.0, 20_000.0, 200_000.0] {
+            for h in [0.0, 0.003] {
+                let points: Vec<CPoint> = (0..40)
+                    .map(|i| {
+                        let (x, y) = (f64::from(i) / 3.0, if i == 17 { h } else { 0.0 });
+                        CPoint::new(c * x - s * y - far, s * x + c * y + 0.3 * far, 0.0, NOW)
+                    })
+                    .collect();
+                let mut knots = vec![0.0; 4];
+                knots.extend((1..37).map(f64::from));
+                knots.extend([37.0; 4]);
+                let (first, last) = (&points[0], &points[39]);
+                let start = Vec3::new(first.x, first.y, 0.0);
+                let base = Vec3::new(last.x, last.y, 0.0) - start;
+                if h == 0.0 {
+                    let unit = base / base.length();
+                    for p in &points {
+                        let d = Vec3::new(p.x, p.y, 0.0) - start;
+                        off = off.max((d - unit * d.dot(unit)).length());
+                    }
+                }
+                let b = BSplineCurve::from_nurb(Curve::new(points, 3, knots).unwrap(), 3, false);
+                assert_eq!(
+                    stays_on_line(&b, start, base, 1e-12).unwrap(),
+                    h == 0.0,
+                    "{far} {h}"
+                );
+                let whole = crate::curve::curve::p2::Curve::from(b);
+                assert_eq!(
+                    whole.is_linear(&k, 1e-9, false).unwrap().linear,
+                    h == 0.0,
+                    "{far} {h}"
+                );
+            }
+        }
+        assert!(
+            off > 1e-12,
+            "the points are off their line by rounding: {off:e}"
+        );
+    }
+
     #[test]
     fn unique_knots_and_c0() {
         let c = cubic();
@@ -2409,6 +2697,62 @@ mod tests {
         ];
         assert!(BSplineCurve::create_by_joining(&mut gap, None).is_err());
         assert!(BSplineCurve::create_by_joining(&mut [], None).is_err());
+    }
+
+    #[test]
+    fn join_keeps_elevated_line_collinear_across_small_endpoint_offset() {
+        let eps = 3.0e-7_f64;
+        let arc = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &[
+                Point3::new(0.0, -3.8, 0.0),
+                Point3::new(2.1, -3.8, 0.0),
+                Point3::new(3.8, -2.1, 0.0),
+                Point3::new(3.8 - eps, 0.0, 0.0),
+            ],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[4, 4],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let straight = line(Point3::new(3.8, 0.0, 0.0), Point3::new(3.8, 30.0, 0.0));
+        let mut segs = vec![arc, straight];
+        // The plain join moves the start point alone: half way along, an eighth of the gap.
+        let plain = BSplineCurve::create_by_joining(&mut segs.clone(), None).unwrap();
+        let mid = plain.evaluate_point(1.5).unwrap();
+        assert!((mid.x - (3.8 - 0.125 * eps)).abs() < 1e-12, "{mid:?}");
+        assert!((mid.y - 15.0).abs() < 1e-12, "{mid:?}");
+        let joined = BSplineCurve::create_path_by_joining(&mut segs).unwrap();
+        let nl = joined.gw_nurb().unwrap();
+        let lsegs = nl.linear_segs(1e-7).unwrap();
+        assert_eq!(lsegs.len(), 2, "straight span must stay linear: {lsegs:?}");
+        assert!(!lsegs[0].linear);
+        assert!(lsegs[1].linear);
+        let mid = joined.evaluate_point(1.5).unwrap();
+        assert!((mid.x - (3.8 - 0.5 * eps)).abs() < 1e-12, "{mid:?}");
+        assert!((mid.y - 15.0).abs() < 1e-12, "{mid:?}");
+
+        // Calling `create_path_by_joining` a second time on the same segments (now already
+        // degree-elevated in place) must preserve the exact same straight geometry.
+        assert_eq!(segs[1].degree().unwrap(), 3);
+        let joined_again = BSplineCurve::create_path_by_joining(&mut segs).unwrap();
+        let nl_again = joined_again.gw_nurb().unwrap();
+        let lsegs_again = nl_again.linear_segs(1e-7).unwrap();
+        assert_eq!(lsegs_again.len(), 2);
+        assert!(lsegs_again[1].linear);
+        for i in 0_u32..=20 {
+            let t = 2.0 * f64::from(i) / 20.0;
+            let p1 = joined.evaluate_point(t).unwrap();
+            let p2 = joined_again.evaluate_point(t).unwrap();
+            assert!(
+                p1.distance(p2) < 1e-13,
+                "t={t}: repeated join diverged: {p1:?} vs {p2:?}"
+            );
+        }
     }
 
     /// #33569: the quartic Bezier x(t) = t - 27 t (t - 1/3)(t - 2/3)(t - 1), with x control

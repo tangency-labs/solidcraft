@@ -13,8 +13,6 @@
   },
   "fr": {
     "cmd.browser_toggle_notes": "Afficher/Masquer les notes",
-    "ui.annotations_hide_notes": "Masquer les notes",
-    "ui.annotations_show_notes": "Afficher les notes",
     "ui.notes_still_hidden": "Notes encore masquées : {count}. La note elle-même, son dossier Annotations ou son plan d’annotation est masqué."
   },
   "he": {

@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.annotation.zone": "فحص منطقة التفاوت"
+  },
+  "de": {
+    "cmd.annotation.zone": "Toleranzzone prüfen"
+  },
+  "en": {
+    "cmd.annotation.zone": "Inspect Tolerance Zone"
+  },
+  "he": {
+    "cmd.annotation.zone": "בדיקת אזור הסבולת"
+  },
+  "ja": {
+    "cmd.annotation.zone": "公差域を調べる"
+  },
+  "ko": {
+    "cmd.annotation.zone": "공차역 검사"
+  },
+  "vi": {
+    "cmd.annotation.zone": "Kiểm tra vùng dung sai"
+  },
+  "zh": {
+    "cmd.annotation.zone": "检查公差带"
+  }
+}

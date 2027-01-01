@@ -14,11 +14,12 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
+    assert_keys(input_schema_for::<super::BodyStylesParams>(), &["enabled"]);
     assert_keys(input_schema_for::<AngleReadoutParams>(), &["enabled"]);
     assert_keys(input_schema_for::<super::OriginAxesAcrossViewParams>(), &["enabled"]);
     assert_keys(input_schema_for::<super::ScaleBarParams>(), &["enabled"]);
     assert_keys(input_schema_for::<StandardViewParams>(), &["camera"]);
-    assert_keys(input_schema_for::<NormalToParams>(), &["camera"]);
+    assert_keys(input_schema_for::<NormalToParams>(), &["camera", "section"]);
     assert_keys(input_schema_for::<LayoutParams>(), &["mode"]);
     assert_keys(input_schema_for::<HistoryLayoutParams>(), &["collapsed", "dock", "width"]);
     assert_keys(input_schema_for::<GraphicsPresetParams>(), &["preset"]);
@@ -490,6 +491,7 @@ fn replies_match_the_output_schemas() {
         ("view.history_layout", json!({}), output_schema_for::<HistoryLayoutResult>()),
         ("view.history_layout", json!({"width": 250.5, "dock": "left", "collapsed": true}), output_schema_for::<HistoryLayoutResult>()),
         ("view.graphics_preset", json!({"preset": "quality"}), output_schema_for::<GraphicsPresetResult>()),
+        ("view.graphics_preset", json!({"preset": "default"}), output_schema_for::<GraphicsPresetResult>()),
         ("view.graphics_preset", json!({"preset": "performance"}), output_schema_for::<GraphicsPresetResult>()),
         ("view.ambient_occlusion", json!({"enabled": true}), output_schema_for::<AmbientOcclusionResult>()),
         ("view.navigate", nav(json!({"direction": [1, 1, 1]})), output_schema_for::<NavigateResult>()),
@@ -736,6 +738,30 @@ fn call(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     Value::Object(p)
 }
 
+#[test]
+fn view_body_styles_requires_a_boolean_and_leaves_saved_styles_alone() {
+    let cmd = "view.body_styles";
+    assert!(!crate::find_command(cmd).unwrap().undoable);
+    for level in ParamCheck::ALL {
+        let mut s = crate::schema::tests::session_at(level);
+        s.execute("solid.box", &json!({"length":10,"width":8,"height":3,"body_name":"Plate"})).unwrap();
+        s.execute("body.visual_style", &json!({"body":"Plate","style":"wireframe"})).unwrap();
+        let before = (s.doc.to_json(), s.undo.len());
+        let described = s.execute("engine.describe", &json!({"command":cmd})).unwrap();
+        assert_eq!(described["input"]["required"], json!(["enabled"]));
+        for enabled in [false, true] {
+            let params = json!({"enabled":enabled});
+            let reply = s.execute(cmd, &params).unwrap();
+            assert_eq!(reply, params);
+            assert!(conforms(&described["output"], &described["output"], &reply));
+            assert_eq!((s.doc.to_json(), s.undo.len()), before);
+        }
+        for bad in [json!({}), json!({"enabled":null}), json!({"enabled":1}), json!({"enabled":"true"}), json!({"enabled":true,"other":true})] {
+            assert!(s.execute(cmd, &bad).is_err(), "{bad}");
+        }
+    }
+}
+
 /// The viewport display toggles read their one optional flag the same way
 /// (`cmd/view_navigation.rs`'s `view_toggle`), so one contract and one result type describe each
 /// of their calls: the flag is a boolean or absent, and the reply is the flag it was given. A
@@ -809,7 +835,7 @@ fn the_mode_commands_publish_contracts_and_schemas() {
         assert!(tools.contains(&format!("\"{name}\"")), "tool {name}: {tools}");
     }
     let styles = serde_json::to_string(&described("view.visual_style")["input"]).unwrap();
-    for name in ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges"] {
+    for name in ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges", "shaded_with_sharp_edges", "shaded_with_faint_tangents"] {
         assert!(styles.contains(&format!("\"{name}\"")), "style {name}: {styles}");
     }
 }
@@ -829,7 +855,14 @@ fn mode_replies_are_todays_json() {
         assert!(conforms(tool, tool, &reply), "{reply} doesn't match {tool}");
         assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
     }
-    for (name, index) in [("shaded_with_edges", 0), ("shaded", 1), ("wireframe", 2), ("shaded_with_hidden_edges", 3)] {
+    for (name, index) in [
+        ("shaded_with_edges", 0),
+        ("shaded", 1),
+        ("wireframe", 2),
+        ("shaded_with_hidden_edges", 3),
+        ("shaded_with_sharp_edges", 4),
+        ("shaded_with_faint_tangents", 5),
+    ] {
         let p = json!({"style": name});
         let reply = s.execute("view.visual_style", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert_eq!(reply, json!({"style": name, "index": index}), "{p}");
@@ -889,25 +922,24 @@ fn the_render_panels_answer_with_their_own_schemas() {
     assert!(conforms(out, out, &json!({"visible": true, "param_warnings": ["a key the command doesn't take"]})), "{out}");
 }
 
-/// A flag that isn't a boolean and a key the command doesn't take keep the messages the handler has
-/// always used with the check off and in warn; in strict the contract speaks first and names them
-/// the way the published schema does.
+/// A flag that isn't a boolean is refused by name and value with the check off and in warn, and a
+/// key the command doesn't take keeps the message the handler has always used; in strict the
+/// contract speaks first and names them the way the published schema does.
 #[test]
 fn render_panel_refusals_stay_the_handlers_below_strict() {
     for id in ["view.render_inspector", "view.shots_strip"] {
-        // The flag is required: no level lets a call without one through. The message is the one the
-        // handler's private struct gave before these types, because the parameters are read the same
-        // way; in strict the contract speaks first and names the key the way the schema does.
+        // The flag is required: no level lets a call without one through. The message names the key
+        // in the contract's words; in strict the contract speaks first.
         for level in [ParamCheck::Off, ParamCheck::Warn] {
             let mut s = crate::schema::tests::session_at(level);
             let e = s.execute(id, &json!({})).err().unwrap_or_else(|| panic!("{id} with no flag runs with the check {level:?}"));
-            assert_eq!(e.to_string(), format!("invalid parameters for `{id}`: missing field `visible`"), "{id}");
+            assert_eq!(e.to_string(), format!("invalid parameters for `{id}`: `visible` is required"), "{id}");
         }
         let strict = crate::schema::tests::session_at(ParamCheck::Strict).execute(id, &json!({}));
         let e = strict.err().unwrap_or_else(|| panic!("{id} with no flag runs in strict"));
         assert!(e.to_string().contains("`visible`"), "{id}: {e}");
         let bad_flag = call([("visible", json!("false"))]);
-        let handler = format!(r#"invalid parameters for `{id}`: invalid type: string "false", expected a boolean"#);
+        let handler = format!(r#"invalid parameters for `{id}`: `visible` must be true or false (got "false")"#);
         for level in [ParamCheck::Off, ParamCheck::Warn] {
             let mut s = crate::schema::tests::session_at(level);
             let e = s.execute(id, &bad_flag).err().unwrap_or_else(|| panic!("{id} {bad_flag} runs with the check {level:?}"));
@@ -1016,18 +1048,21 @@ fn the_render_stage_takes_one_of_the_four_stages() {
     for level in [ParamCheck::Off, ParamCheck::Warn] {
         let mut checked = crate::schema::tests::session_at(level);
         let e = checked.execute("view.render_stage", &json!({})).err().unwrap_or_else(|| panic!("no stage runs with the check {level:?}"));
-        assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: missing field `stage`", "no stage");
+        assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: `stage` is required", "no stage");
     }
     let e = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.render_stage", &json!({}));
     let e = e.err().unwrap_or_else(|| panic!("no stage runs in strict"));
     assert!(e.to_string().contains("`stage`"), "no stage in strict: {e}");
-    // A stage that isn't a name: the handler asks its caller for a string, the contract for one of
-    // the four names, so the words differ on purpose.
+    // A stage that isn't a name: the handler's refusal is the contract's, with the value given.
     let not_a_name = json!({"stage": 3});
     for level in [ParamCheck::Off, ParamCheck::Warn] {
         let mut checked = crate::schema::tests::session_at(level);
         let e = checked.execute("view.render_stage", &not_a_name).err().unwrap_or_else(|| panic!("{not_a_name} runs with the check {level:?}"));
-        assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: invalid type: integer `3`, expected a string", "{not_a_name}");
+        assert_eq!(
+            e.to_string(),
+            "invalid parameters for `view.render_stage`: `stage`: expected look, light, frame or output (got 3)",
+            "{not_a_name}"
+        );
     }
     let e = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.render_stage", &not_a_name);
     let e = e.err().unwrap_or_else(|| panic!("{not_a_name} runs in strict"));

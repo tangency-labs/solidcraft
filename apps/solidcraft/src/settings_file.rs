@@ -1,17 +1,16 @@
-//! The settings file (`app.ron`, a RON map of strings) as our own runner reads and writes it.
+//! The settings file (`app.ron`, a RON map of strings) as the window runner (`own_runner`) reads and writes it.
 //!
 //! A save goes to a temporary file beside the settings, is synced and renamed over them, so the
 //! file always holds one whole save, the last one written (#4164): two windows saving at once each
 //! truncated and wrote the same file, and a shorter save left a longer one's tail behind it.
-//! eframe's runner (safe graphics mode) writes the same file with its own copy of this.
 
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::Path;
 
-/// Writes `kv` to `path` as one whole save. Failures are logged; the settings are never left
-/// half-written and no temporary file stays behind.
-pub fn save(path: &Path, kv: &HashMap<String, String>) {
+/// Writes `kv` to `path` as one whole save; whether `path` holds it now. Failures are logged; the
+/// settings are never left half-written and no temporary file stays behind.
+pub fn save(path: &Path, kv: &HashMap<String, String>) -> bool {
     if let Some(parent) = path.parent()
         && !parent.exists()
         && let Err(err) = std::fs::create_dir_all(parent)
@@ -26,7 +25,7 @@ pub fn save(path: &Path, kv: &HashMap<String, String>) {
         Ok(file) => file,
         Err(err) => {
             log::warn!("Failed to create file {}: {err}", tmp.display());
-            return;
+            return false;
         }
     };
     let mut writer = std::io::BufWriter::new(file);
@@ -39,11 +38,15 @@ pub fn save(path: &Path, kv: &HashMap<String, String>) {
     if let Err(err) = written {
         log::warn!("Failed to serialize app state: {err}");
         std::fs::remove_file(&tmp).ok();
+        false
     } else if let Err(err) = with_retries(|| std::fs::rename(&tmp, path), |_| true) {
         // Windows refuses to replace a file another process has open, as a second window does
         // while it reads or saves the settings; that passes in moments (150 ms at most here).
         log::warn!("Failed to replace {}: {err}", path.display());
         std::fs::remove_file(&tmp).ok();
+        false
+    } else {
+        true
     }
 }
 

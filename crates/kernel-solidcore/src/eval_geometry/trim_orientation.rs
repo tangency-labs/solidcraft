@@ -15,7 +15,7 @@ pub(super) fn positive_loop(face: &b::Face, _body: &Body) -> Result<usize> {
         if edges.is_empty() {
             return Err(invalid("empty face trim"));
         }
-        let uses: Vec<_> = edges.iter().map(|use_| (&use_.pcurve, use_.forward)).collect();
+        let uses: Vec<_> = edges.iter().map(|use_| (&*use_.pcurve, use_.forward)).collect();
         match solidcore_ops::pcurve::loop_is_clockwise(&uses) {
             Ok(Some(false)) if outer.is_none() => outer = Some(i),
             Ok(Some(false)) => return Err(invalid("face has multiple positively oriented exterior trims")),

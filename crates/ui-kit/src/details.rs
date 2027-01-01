@@ -287,7 +287,8 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
             .show(ui, |ui| {
                 if !description.settings.is_empty() {
                     heading(ui, solidcraft_ui_text::tr_by_id("ui.details_settings"));
-                    super::settings_form(ui, t.form_label_width, |ui| {
+                    let labels: Vec<&str> = description.settings.iter().filter(|field| !field.stacked).map(|field| field.label.as_str()).collect();
+                    super::fitted_form(ui, &labels, |ui| {
                         for field in &description.settings {
                             ui.push_id(&field.id, |ui| {
                                 if let Some(event) = setting(ui, field, focus == Some(field.id.as_str())) {
@@ -299,8 +300,8 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                 }
                 if !description.key.is_empty() {
                     heading(ui, solidcraft_ui_text::tr_by_id("ui.details_key"));
-                    for row in &description.key {
-                        ui.horizontal(|ui| {
+                    for (index, row) in description.key.iter().enumerate() {
+                        let shown = ui.horizontal(|ui| {
                             patterned_swatch(ui, row.colour, row.pattern, row.pattern_colour);
                             let label = RichText::new(&row.label);
                             ui.label(if row.numeric { label.monospace() } else { label });
@@ -308,6 +309,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                                 ui.label(RichText::new(&row.value).monospace());
                             });
                         });
+                        solidcraft_ui_registry::publish_rect(&format!("details:key:{index}"), shown.response.rect);
                     }
                 }
                 if !description.findings.is_empty() {

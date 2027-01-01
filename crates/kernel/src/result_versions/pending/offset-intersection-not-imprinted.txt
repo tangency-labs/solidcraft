@@ -1,1 +1,0 @@
-offset: a Boolean whose meeting curve could not be imprinted at any piece is refused where it gave an operand back (#33616)

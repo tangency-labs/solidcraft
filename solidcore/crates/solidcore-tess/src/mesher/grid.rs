@@ -3,8 +3,15 @@
 //! each side by a zipped strip (after Cadium's structured and zipped grids: the larger side
 //! fans into the smaller one, so the edge nodes are used exactly as they are).
 
-/// Most grid points of one face.
+use solidcore::Vec3;
+
+/// Most grid points of one trimmed or blended face (`coons`, `cut_grid`).
 pub(crate) const MAX_FACE_GRID: usize = 150_000;
+
+/// Most grid points of a structured four-sided parameter-box quad (`grid::structured`),
+/// so long high-aspect-ratio swept faces (such as multi-turn helical pipes) hold fine chords
+/// without letting trimmed/Coons faces expand past [`MAX_FACE_GRID`].
+pub(crate) const MAX_STRUCTURED_GRID: usize = 750_000;
 
 /// Keep at most `cap` grid points (`us` × `vs`) by taking evenly spaced lines in both
 /// directions, the ends kept.
@@ -144,6 +151,53 @@ pub(crate) fn quad(boundary: &[[f64; 2]]) -> Option<Quad> {
     Some(Quad { sides, bbox })
 }
 
+/// A face straight along direction `1 − d` (an extruded side, the spline along `d`) as its
+/// columns: each node of one side along `d` joined straight to the node at the same parameter on
+/// the other, so no triangle reaches past one segment of the edges. Returns the interior
+/// parameters (none unless the sides across have nodes of their own) and the triangles, `None`
+/// where the boundary is no such box or its two sides along `d` differ. `fixed`: as
+/// [`structured`] takes it.
+pub(crate) fn columns(boundary: &[[f64; 2]], fixed: &[Vec3], d: usize) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+    let q = quad(boundary)?;
+    let along = aligned_lines(boundary, &q, d)?;
+    if let Some(t) = strip(boundary, &q, d) {
+        return Some((Vec::new(), t));
+    }
+    let e = 1 - d;
+    let across = aligned_lines(boundary, &q, e).unwrap_or_default();
+    let (along, across) = (interior(along, *q.bbox.get(d)?), interior(across, *q.bbox.get(e)?));
+    let (us, vs) = if d == 0 { (along, across) } else { (across, along) };
+    structured(boundary, fixed, &q, &us, &vs)
+}
+
+/// What the two sides of a parameter box running along `d` lack of each other's nodes, so that
+/// with them put in both carry the same ([`columns`]): for each such node the segment of the other
+/// side it falls in, as its two boundary nodes, and the fraction along it from the first. None
+/// where the sides agree, to the rounding [`aligned_lines`] allows, or the boundary is no box.
+pub(crate) fn unmatched(boundary: &[[f64; 2]], d: usize) -> Vec<(usize, usize, f64)> {
+    let mut out = Vec::new();
+    let Some(q) = quad(boundary) else { return out };
+    let Some(eps) = tie(&q, d) else { return out };
+    let [vmin, umax, vmax, umin] = &q.sides;
+    let (a, b) = if d == 0 { (vmin, vmax) } else { (umax, umin) };
+    let at = |i: &u32| boundary.get(*i as usize).and_then(|p| p.get(d)).copied();
+    for (own, other) in [(a, b), (b, a)] {
+        let mut k = 0;
+        for x in other.iter().filter_map(at) {
+            // The last node of the side at or before `x`: both sides run up along `d`.
+            while own.get(k + 1).and_then(at).is_some_and(|y| y <= x + eps) {
+                k += 1;
+            }
+            let (Some(i), Some(j)) = (own.get(k), own.get(k + 1)) else { continue };
+            let (Some(from), Some(to)) = (at(i), at(j)) else { continue };
+            if x - from > eps {
+                out.push((*i as usize, *j as usize, (x - from) / (to - from)));
+            }
+        }
+    }
+    out
+}
+
 /// Lines along direction `d` taken from the boundary, when the two sides running along `d`
 /// carry the same parameters (as opposite iso-lines of one surface sampled alike do): the grid
 /// then meets both sides node for node. Interior values only.
@@ -177,7 +231,7 @@ pub(crate) fn strip(boundary: &[[f64; 2]], q: &Quad, d: usize) -> Option<Vec<[u3
         return None;
     }
     let mut tris = Vec::new();
-    zip(boundary, q.sides.get(low)?, q.sides.get(high)?, d, tie(q, d)?, d == 1, &mut tris)?;
+    zip(boundary, q.sides.get(low)?, q.sides.get(high)?, d, tie(q, d)?, false, d == 1, &mut tris)?;
     for t in &tris {
         if !(signed_area(boundary, *t)? > 0.0) {
             return None;
@@ -196,10 +250,10 @@ pub(crate) fn interior(lines: Vec<f64>, (a, b): (f64, f64)) -> Vec<f64> {
 /// Triangulate a [`Quad`] face: boundary vertices are `0..boundary.len()`; the interior grid
 /// (`us` × `vs`, strictly inside the box) follows, row by row. Returns the interior
 /// parameters and the triangles (counter-clockwise in (u, v)), or `None` if a strip would
-/// fold over.
-pub(crate) fn structured(boundary: &[[f64; 2]], q: &Quad, us: &[f64], vs: &[f64]) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
+/// fold over. `fixed`: the boundary vertices in space, by which a side is a pole.
+pub(crate) fn structured(boundary: &[[f64; 2]], fixed: &[Vec3], q: &Quad, us: &[f64], vs: &[f64]) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
     let (nu, nv) = (us.len(), vs.len());
-    if nu == 0 || nv == 0 || nu.checked_mul(nv)? > MAX_FACE_GRID {
+    if nu == 0 || nv == 0 || nu.checked_mul(nv)? > MAX_STRUCTURED_GRID {
         return None;
     }
     let n = u32::try_from(boundary.len()).ok()?;
@@ -229,7 +283,10 @@ pub(crate) fn structured(boundary: &[[f64; 2]], q: &Quad, us: &[f64], vs: &[f64]
         // The strip lies inside the box from its side: below the top and left of the right
         // side its triangles come out clockwise.
         let flip = matches!(side, Side::VMax | Side::UMin);
-        zip(&uv, outer, &inner, side.along(), tie(q, side.along())?, flip, &mut tris)?;
+        // The side both strips of this direction start from, one point in space where it is a pole.
+        let start = q.sides.get(if side.along() == 0 { 3 } else { 0 })?;
+        let from_pole = start.windows(2).all(|w| matches!(w, [a, b] if fixed.get(*a as usize) == fixed.get(*b as usize)));
+        zip(&uv, outer, &inner, side.along(), tie(q, side.along())?, from_pole, flip, &mut tris)?;
     }
     // Every triangle counter-clockwise: one that is not has folded over.
     for t in &tris {
@@ -259,14 +316,21 @@ fn tie(q: &Quad, d: usize) -> Option<f64> {
 /// along the side stand at the same parameter, and the outer chain advances first there: the
 /// two nodes of a moved copy differ in the last bits, and an exact comparison would then split
 /// the quad they close along its other diagonal, as it does not on the original.
-fn zip(uv: &[[f64; 2]], outer: &[u32], inner: &[u32], d: usize, eps: f64, flip: bool, tris: &mut Vec<[u32; 3]>) -> Option<()> {
+///
+/// `from_pole`: the outer chain starts at a pole, and so does the one of the strip across the
+/// face, at the other copy of the same point. The outer chain's first segment then goes first, so
+/// the pole is joined to the inner chain's first node alone. Joined to more of them (a segment
+/// longer than the inner lines' spacing), the pole's two copies would make the same triangles
+/// both ways round, a fold with no area in space.
+#[allow(clippy::too_many_arguments)] // two chains, how they run and where they start
+fn zip(uv: &[[f64; 2]], outer: &[u32], inner: &[u32], d: usize, eps: f64, from_pole: bool, flip: bool, tris: &mut Vec<[u32; 3]>) -> Option<()> {
     let mut push = |a: u32, b: u32, c: u32| tris.push(if flip { [a, c, b] } else { [a, b, c] });
     let coord = |chain: &[u32], k: usize| chain.get(k).and_then(|i| uv.get(*i as usize)).and_then(|p| p.get(d).copied());
     let (mut a, mut b) = (0usize, 0usize);
     while a + 1 < outer.len() || b + 1 < inner.len() {
         let advance_outer = if a + 1 >= outer.len() {
             false
-        } else if b + 1 >= inner.len() {
+        } else if b + 1 >= inner.len() || (from_pole && a == 0) {
             true
         } else {
             coord(outer, a + 1)? <= coord(inner, b + 1)? + eps
@@ -304,6 +368,11 @@ mod tests {
         b
     }
 
+    /// The boundary's nodes in space, on the plane z = 0.
+    fn flat(b: &[[f64; 2]]) -> Vec<Vec3> {
+        b.iter().map(|p| Vec3::new(p[0], p[1], 0.0)).collect()
+    }
+
     fn area(uv: &[[f64; 2]], tris: &[[u32; 3]]) -> f64 {
         tris.iter().map(|t| signed_area(uv, *t).unwrap_or(f64::NAN) * 0.5).sum()
     }
@@ -313,7 +382,7 @@ mod tests {
         for (k, us, vs) in [(1, vec![0.5], vec![0.5]), (5, vec![0.3, 0.6], vec![0.2, 0.4, 0.8]), (13, vec![0.5], vec![0.1, 0.9])] {
             let b = square(k);
             let Some(q) = quad(&b) else { panic!("a quad") };
-            let Some((extra, tris)) = structured(&b, &q, &us, &vs) else { panic!("meshes") };
+            let Some((extra, tris)) = structured(&b, &flat(&b), &q, &us, &vs) else { panic!("meshes") };
             let mut uv = b.clone();
             uv.extend(extra);
             assert!((area(&uv, &tris) - 1.0).abs() < 1e-12, "k = {k}");
@@ -333,7 +402,9 @@ mod tests {
         // A triangle-like patch whose top side is a pole (two copies of one point in 3D).
         let b = vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let Some(q) = quad(&b) else { panic!("a quad") };
-        let Some((extra, tris)) = structured(&b, &q, &[0.5], &[0.5]) else { panic!("meshes") };
+        let mut fixed = flat(&b);
+        fixed[3] = fixed[4];
+        let Some((extra, tris)) = structured(&b, &fixed, &q, &[0.5], &[0.5]) else { panic!("meshes") };
         // One grid node, (0.5, 0.5), fanned to each of the five boundary segments: one triangle
         // each, the pole's single segment among them, every one of positive area, tiling the box.
         assert_eq!(extra, [[0.5, 0.5]]);
@@ -342,6 +413,38 @@ mod tests {
         uv.extend(extra);
         assert!(tris.iter().all(|t| signed_area(&uv, *t).is_some_and(|a| a > 0.0)));
         assert!((area(&uv, &tris) - 1.0).abs() < 1e-12);
+    }
+
+    /// The pole's two copies are joined to the first inner node alone, whichever side of the box
+    /// is the pole, and each other side in space is shared by two triangles.
+    #[test]
+    fn a_pole_is_joined_to_the_nearest_inner_node_alone() {
+        let b = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let Some(q) = quad(&b) else { panic!("a quad") };
+        // Lines crowded towards the pole, which is the side between the nodes `i` and `j`.
+        let (near_0, near_1) = (vec![0.125, 0.25, 0.5], vec![0.5, 0.75, 0.875]);
+        for (i, j, us, vs) in
+            [(0, 3, &near_0[..], &[0.5][..]), (1, 2, &near_1, &[0.5]), (0, 1, &[0.5], &near_0), (2, 3, &[0.5], &near_1)]
+        {
+            let mut fixed = flat(&b);
+            fixed[j] = fixed[i];
+            let Some((extra, tris)) = structured(&b, &fixed, &q, us, vs) else { panic!("meshes") };
+            let mut uv = b.clone();
+            uv.extend(extra);
+            assert!((area(&uv, &tris) - 1.0).abs() < 1e-12, "pole {i}-{j}");
+            // The second copy named as the first, triangles on both copies left out.
+            let one = |k: u32| if k == j as u32 { i as u32 } else { k };
+            let mut sides: std::collections::HashMap<(u32, u32), i32> = std::collections::HashMap::new();
+            for t in tris.iter().map(|t| t.map(one)).filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]) {
+                for e in 0..3 {
+                    let (a, c) = (t[e], t[(e + 1) % 3]);
+                    *sides.entry((a.min(c), a.max(c))).or_default() += 1;
+                }
+            }
+            // The boundary's three other segments are sides of one triangle.
+            assert_eq!(sides.values().filter(|n| **n == 1).count(), 3, "pole {i}-{j}: {sides:?}");
+            assert!(sides.values().all(|n| *n <= 2), "pole {i}-{j}: {sides:?}");
+        }
     }
 
     #[test]
@@ -358,6 +461,25 @@ mod tests {
         let Some(tris) = strip(&t, &q, 1) else { panic!("a strip") };
         assert!((area(&t, &tris) - 1.0).abs() < 1e-12);
         assert!(strip(&b, &q, 0).is_none() || strip(&t, &q, 0).is_none());
+    }
+
+    /// #38082: two sides along the box with other nodes name what each lacks of the other, and
+    /// with those put in they agree and the face is its columns.
+    #[test]
+    fn two_sides_with_other_nodes_take_each_others() {
+        // The bottom at 0, 0.25, 0.5 and 1, the top at 0, 0.5, 0.75 and 1.
+        let b = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.75, 1.0], [0.5, 1.0], [0.0, 1.0]];
+        assert!(columns(&b, &flat(&b), 0).is_none(), "the sides differ");
+        // The top's 0.75 is half way from the bottom's 0.5 to 1; its 0.25 half way from the top's 0 to 0.5.
+        assert_eq!(unmatched(&b, 0), [(2, 3, 0.5), (7, 6, 0.5)]);
+        let turned: Vec<[f64; 2]> = b.iter().map(|p| [1.0 - p[1], p[0]]).collect();
+        assert_eq!(unmatched(&turned, 1), [(2, 3, 0.5), (7, 6, 0.5)], "the sides along v");
+        let both = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.0], [0.75, 0.0], [1.0, 0.0], [1.0, 1.0], [0.75, 1.0], [0.5, 1.0], [0.25, 1.0], [0.0, 1.0]];
+        assert!(unmatched(&both, 0).is_empty());
+        let Some((inner, tris)) = columns(&both, &flat(&both), 0) else { panic!("columns") };
+        assert!(inner.is_empty());
+        assert_eq!(tris.len(), 8, "two to each of the four columns");
+        assert!((area(&both, &tris) - 1.0).abs() < 1e-12);
     }
 
     /// A strip whose two long sides carry the same parameters (a cylinder wall along its axis)

@@ -1,1 +1,0 @@
-blend: an extended edge lifted onto its offset surface is fitted in pieces broken at the edge's own ends, and a blend built through that offset uses the same pieces (#33282)

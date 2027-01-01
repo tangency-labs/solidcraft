@@ -1,1 +1,0 @@
-make: a drafted extrude whose reflex corner reaches the wall across its section splits the section in two loops, instead of running the walls through each other (#33619)

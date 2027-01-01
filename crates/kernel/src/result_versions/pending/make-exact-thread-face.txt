@@ -1,1 +1,0 @@
-make: thread face picks and axial limits use exact trimmed B-rep boundaries instead of display tessellation; circular rims retain their analytic heights.

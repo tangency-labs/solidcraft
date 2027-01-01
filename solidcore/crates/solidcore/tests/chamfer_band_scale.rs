@@ -409,25 +409,25 @@ fn chamfer_block_top(
 /// from y = 6.000000000000001 to 8, as a cut leaves an edge, is 1.9999999999999991 wide
 /// there, and the two bands, compared exactly, read as overlapping by 9e-16. That is no
 /// overlap: the block builds with the volume of the exact one, 30 * 2 * 10 less two right
-/// triangles of legs 1 along 30, 570, and its top face is used up. A face narrower than the
-/// two chamfers by more than rounding (1e-9) is still refused, naming the size that fits.
+/// triangles of legs 1 along 30, 570, and its top face is used up. So does a face 1e-9
+/// narrower: an overlap within the edges' tolerance is the bands meeting (the one coincidence
+/// rule), and the roof it builds is 30 * (10 w - 1) = 570 - 3e-7, within 1e-9 of 570. A face
+/// narrower by more than the tolerance (1e-3) is still refused, naming the size at which the
+/// bands meet, 1 - 5e-4.
 #[test]
 fn equal_chamfers_that_exactly_use_up_a_face_build_whatever_its_rounding() {
     for (y0, width) in [
         (0.0, 2.0_f64),
         (6.000_000_000_000_001, 1.999_999_999_999_999_1),
+        (0.0, 2.0 - 1e-9),
     ] {
-        assert!(
-            (2.0 - width).abs() < 1e-15,
-            "{width}: 2 wide to its rounding"
-        );
         let (result, _, volume, top) = chamfer_block_top(y0, width, 1.0);
         assert!(result.is_ok(), "{y0} {width}: {result:?}");
         assert!((volume - 570.0).abs() <= 1e-9 * 570.0, "{y0}: {volume}");
         assert!(top <= 1e-9, "{y0}: the top face is {top} wide");
     }
-    let (result, fit, _, _) = chamfer_block_top(0.0, 2.0 - 1e-9, 1.0);
-    assert!(result.is_err(), "built on a face 1e-9 too narrow");
+    let (result, fit, _, _) = chamfer_block_top(0.0, 2.0 - 1e-3, 1.0);
+    assert!(result.is_err(), "built on a face 1e-3 too narrow");
     let fit = fit.expect("the refusal names a size");
     assert!(fit < 1.0 && fit > 0.99, "{fit}");
 }

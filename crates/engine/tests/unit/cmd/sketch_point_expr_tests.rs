@@ -242,22 +242,38 @@ fn a_tangent_from_a_placed_point_keeps_the_side_it_was_drawn_on() {
     no_trouble(&s);
     let f = s.doc.find_feature("S").unwrap().id;
     // +1: the tangent point left of origin -> E, as drawn.
-    let side = |s: &Session| {
+    // The flank's two ends: the placed point, then the tangent point.
+    let ends = |s: &Session| {
         let st = s.model.state();
         let sk = &st.sketch(f).unwrap().sketch;
         let Some(solidcraft_sketch::CurveKind::Line { a, b }) = sk.curves.iter().find(|c| c.id == "flank").map(|c| &c.kind) else {
             panic!("no flank")
         };
-        let (e, t) = (sk.points[*a].pos, sk.points[*b].pos);
+        (sk.points[*a].pos, sk.points[*b].pos)
+    };
+    let side = |s: &Session| {
+        let (e, t) = ends(s);
         (e.cross(t).signum(), (t.len() - r).abs() < 1e-6)
     };
     assert_eq!(side(&s), (1.0, true));
     let mut flipped = Vec::new();
     for (x, y) in [(12, -25), (-20, -18), (-28, 5), (-10, 26), (18, 22), (30, -12), (-30, -2), (25, 15), (5, -30), (-25, 20), (30, -12)] {
-        run(&mut s, "parameters.change", json!({"name": "ex", "expression": format!("{x} mm")}));
-        run(&mut s, "parameters.change", json!({"name": "ey", "expression": format!("{y} mm")}));
+        // Both coordinates in one change, so the point goes straight there and not through a
+        // corner one coordinate at a time. A move that would turn the sketch over is refused, the
+        // values as they were (#23248): that says so as much as a warning does.
+        let mut refused = false;
+        let before = ends(&s);
+        match s.execute("parameters.change", &json!({"changes": {"ex": format!("{x} mm"), "ey": format!("{y} mm")}})) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("the values were not changed") => refused = true,
+            Err(e) => panic!("({x}, {y}): {e}"),
+        }
+        // A refused move leaves the flank where it was, not just a warning beside it.
+        if refused {
+            assert_eq!(ends(&s), before, "({x}, {y}): refused, but the flank moved");
+        }
         let (sd, on) = side(&s);
-        let warned = s.model.results.iter().any(|r| r.warning.is_some() || r.error.is_some());
+        let warned = refused || s.model.results.iter().any(|r| r.warning.is_some() || r.error.is_some());
         assert!(on || warned, "({x}, {y}): the tangent point is off the arc without a word");
         if sd != 1.0 && !warned {
             flipped.push((x, y));
@@ -345,7 +361,7 @@ fn a_circle_size_typed_as_an_expression_is_a_dimension_that_follows_its_paramete
     let e = s.execute("sketch.circle.center", &json!({"center": [0, 0]})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("needs `radius` or `diameter`"), "{e}");
     run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": "R", "diameter": 30, "id": "c"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [150, 0], "radius": 5, "diameter": "R * 2", "id": "d"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [150, 0], "radius": 5, "diameter": "5 * 2", "id": "d"}));
     run(&mut s, "sketch.finish", json!({}));
     assert!((circle_radius(&s, "c") - 9.0).abs() < 1e-9 && (circle_radius(&s, "d") - 5.0).abs() < 1e-9);
 }

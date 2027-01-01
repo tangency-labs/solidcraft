@@ -715,7 +715,8 @@ fn footer(app: &mut SolveApp, ui: &mut egui::Ui, width: f32) {
     let measure = |s: &str| ui.painter().layout_no_wrap(s.into(), font.clone(), t.text).size().x;
     let reset_width = measure(tr!(app, "app_bar.reset"));
     let check_width = measure(tr!(app, "app_bar.check_hint"));
-    let keys_width = measure(tr!(app, "app_bar.keyboard_hint"));
+    let keys_hint = crate::tool_modifiers::mac_key_names(ui.ctx(), tr!(app, "app_bar.keyboard_hint")).into_owned();
+    let keys_width = measure(&keys_hint);
     let (row, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
     let flank = reset_width.max(check_width).min(width / 3.0);
     let reset_rect = Rect::from_min_max(row.min, pos2(row.left() + reset_width.min(flank), row.bottom()));
@@ -726,7 +727,7 @@ fn footer(app: &mut SolveApp, ui: &mut egui::Ui, width: f32) {
     }
     let keys_rect = Rect::from_center_size(row.center(), vec2(keys_width.min((width - flank * 2.0 - t.space_16).max(0.0)), row.height()));
     let check_rect = Rect::from_min_max(pos2(row.right() - check_width.min(flank), row.top()), row.max);
-    ui_kit::paint_text(ui, keys_rect, tr!(app, "app_bar.keyboard_hint"), font.clone(), t.form_dim, false);
+    ui_kit::paint_text(ui, keys_rect, &keys_hint, font.clone(), t.form_dim, false);
     ui_kit::paint_text(ui, check_rect, tr!(app, "app_bar.check_hint"), font, t.form_dim, false);
     crate::scenario::publish_rect("appbar:footer:keys", keys_rect);
     crate::scenario::publish_rect("appbar:footer:check", check_rect);

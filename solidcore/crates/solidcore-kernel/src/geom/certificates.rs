@@ -21,7 +21,9 @@
 //! made by this kernel build (the build's own stamp, as a model cache is), since a kernel whose
 //! proofs changed may prove another answer for the same numbers.
 //!
-//! Only a proof that finished is kept, never a refusal or a cancel, and [`Kernel::memoize_curve_caches`]
+//! Only a proof that finished is kept as an answer, never a refusal or a cancel. That a proof ran to
+//! its end and did not prove its numbers is kept apart ([`Certificates::refuse`]), so that it is not
+//! run again on them. [`Kernel::memoize_curve_caches`]
 //! off (the full, uncached verify mode) neither reads nor keeps anything.
 //!
 //! Two different contents of at most `n` four-byte coefficients share a digest with probability
@@ -30,7 +32,7 @@
 //!
 //! Upstream: none (solidcore's own).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::Result;
@@ -109,12 +111,37 @@ pub enum Proof {
     /// the face beyond), as a verdict. A round is asked several times over, with each way its
     /// overflow is handled and with its edge split at a seam, and met the same face each time.
     OffsetUnfolded = 7,
+    /// One span of a blend's net, between two stations of its definition, bounded against the
+    /// definition (`blend::fillet_section::recertify`'s `spans_of_definition`): what an extension
+    /// or an offset of a round is made of. A shell tried several ways extends and offsets the same
+    /// rounds by the same distances each time.
+    BlendSpan = 8,
+    /// A blend's net recertified against its definition by the content of both
+    /// (`blend::fillet_section::recertify`), for a blend that has no record yet
+    /// ([`Self::ProceduralBlend`]): the offset of a round, made again by each try of a shell.
+    BlendNet = 9,
+    /// A UV trim's image on its surface (or a curve in space) certified to clear a radius of
+    /// curvature or a speed over a range of the trim (`nurbs::b_spline_curve::trim_image`), with
+    /// the times its pieces polled the kernel's stop: the read's trims, the body check and the
+    /// heals ask it of the same trims again. Its value is `2 polls + verdict`, exact below
+    /// `2^52` polls.
+    TrimImage = 10,
+    /// Whether a NURBS surface lies on an analytic surface (`surface::implicit::lies_on`), as a
+    /// verdict. Every blend face of a body asks it of its supports and its net whenever the
+    /// body is written to its record or read back from it, so each feature of a design asked it
+    /// again of every round made before it.
+    OnImplicit = 11,
+    /// Whether the revolved arc of a circle-class round reads back as a torus from its NURBS
+    /// form (`surface::procedural_blend::convert`), as a verdict: asked of each such face
+    /// whenever its body is written to its record.
+    TorusForm = 12,
 }
 
 /// The kernel's store of answers (see the module documentation).
 #[derive(Debug, Default)]
 pub struct Certificates {
     kept: HashMap<ContentId, Certificate>,
+    refused: HashSet<ContentId>,
     hits: u64,
     proofs: u64,
 }
@@ -163,6 +190,23 @@ impl Certificates {
             self.kept.clear();
         }
         self.kept.insert(key, cert);
+    }
+
+    /// Whether a certifying proof of `key` ran to its end and did not prove it
+    /// ([`Self::refuse`]). An answer kept for `key` ([`Self::get`]) is asked first.
+    #[must_use]
+    pub fn refuses(&self, key: ContentId) -> bool {
+        self.refused.contains(&key)
+    }
+
+    /// Keeps that a certifying proof of `key` ran to its end and did not prove it: the same
+    /// numbers under the same kernel inputs would only fail again. Not for a cancel or a budget
+    /// spent, which say nothing of the numbers. Not written out ([`Self::entries`]).
+    pub fn refuse(&mut self, key: ContentId) {
+        if self.refused.len() >= MOST_ENTRIES {
+            self.refused.clear();
+        }
+        self.refused.insert(key);
     }
 
     /// Every answer kept, to write out beside a model ([`Self::adopt`] reads them back).

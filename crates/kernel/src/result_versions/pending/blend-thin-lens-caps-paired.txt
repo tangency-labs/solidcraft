@@ -1,1 +1,0 @@
-blend: a blend whose internal Boolean meets a face lying on the other solid over its whole extent deletes the pair where it was refused (#33442)

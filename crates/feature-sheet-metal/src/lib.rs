@@ -27,6 +27,7 @@ pub use crate::data::BeadOutline;
 pub use crate::data::BeadPart;
 pub use crate::data::BeadSection;
 pub use crate::data::Bend;
+pub use crate::data::ConvertedEdge;
 pub use crate::data::Corner;
 pub use crate::data::CornerRelief;
 pub use crate::data::Cut;
@@ -77,6 +78,7 @@ pub use crate::route::edge_fractions;
 pub use crate::route::flat_hole_masses;
 pub use crate::route::hermite;
 pub use crate::route::hole_masses;
+pub use crate::route::join_stretches;
 pub use crate::route::offset_contour;
 pub use crate::route::overlap_across;
 pub use crate::route::profile_frame;
@@ -89,6 +91,7 @@ pub use crate::route::set_back_past_to_line;
 pub use crate::route::set_back_past_to_line_with_history;
 pub use crate::route::set_back_past_with_history;
 pub use crate::route::shared_edge_ways;
+pub use crate::route::shared_sides;
 pub use crate::route::shift_along;
 pub use crate::route::tear_slit;
 pub use crate::route::zone_middle;
@@ -135,6 +138,8 @@ impl From<Refusal> for DevelopError {
             Refusal::Rule(RuleRefusal::Thickness) => DevelopError::Rule("the thickness must be more than 0"),
             Refusal::Rule(RuleRefusal::KFactor) => DevelopError::Rule("the K-factor must be between 0 and 1"),
             Refusal::Roots(n) => DevelopError::Roots(n),
+            #[cfg(feature = "test-support")]
+            Refusal::SwitchedOff => DevelopError::Rule("this test has switched the flat off"),
         }
     }
 }
@@ -199,5 +204,8 @@ pub const SHEETMETAL_REFERENCE: &str = include_str!(concat!(env!("OUT_DIR"), "/p
 pub const SHEETMETAL_REFERENCE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills/solidcraft-sheetmetal/reference.md");
 pub mod data;
 pub mod flat;
+#[cfg(feature = "test-support")]
+pub use flat::{folds_so_far, the_flat_fails_from_now_on};
 pub mod ops;
 pub mod route;
+pub mod split;

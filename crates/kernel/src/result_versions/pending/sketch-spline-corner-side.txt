@@ -1,1 +1,0 @@
-sketch: the signed distance from a point to a control spline, where the nearest point is a corner of the spline, has the side the spline turns away from there; it had the side of the tangent of the span searched first (#33568)

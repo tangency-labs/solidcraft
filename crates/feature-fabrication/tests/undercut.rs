@@ -1,0 +1,908 @@
+//! Undercut checks of whole bodies, against areas worked out by hand (mm²).
+#![allow(clippy::unwrap_used)]
+
+use std::f64::consts::PI;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use cad_geom::det::DetMath;
+use cad_geom::vec_geom::Vec3Geom;
+use cad_values::Vec3;
+use solidcraft_feature_fabrication::undercut::{FaceUndercut, Reason, Undercuts, report_body};
+use solidcraft_kernel::ops::transform;
+use solidcraft_kernel::query::Query;
+use solidcraft_kernel::{
+    Body, BoolOp, FaceSurface, KernelError, Stop, as_surface, boolean, box_solid, cylinder, face_surface, join_apart, mesh_body, sphere, step_import,
+};
+use solidcraft_kernel_api::watch::{Watch, watching};
+
+const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+fn v(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+/// The box with its least corner at `at`.
+fn block(at: [f64; 3], size: [f64; 3]) -> Body {
+    box_solid(at.into(), v(at[0] + size[0], at[1] + size[1], at[2] + size[2])).unwrap()
+}
+
+/// An upright cylinder from `z` up.
+fn rod(x: f64, y: f64, z: [f64; 2], radius: f64) -> Body {
+    cylinder(v(x, y, z[0]), Vec3::Z, radius, z[1] - z[0]).unwrap()
+}
+
+fn cut(a: &Body, b: &Body) -> Body {
+    boolean(a, b, BoolOp::Cut).unwrap().unwrap()
+}
+
+fn join(a: &Body, b: &Body) -> Body {
+    boolean(a, b, BoolOp::Union).unwrap().unwrap()
+}
+
+fn groups(f: &FaceUndercut) -> [f64; 7] {
+    [f.side_a, f.side_b, f.straight, f.undercut, f.possible, f.sealed, f.unchecked]
+}
+
+/// What must hold for every report: each face's groups add up to the kernel's area, no number is
+/// negative or not finite, blockers are in order, and a place is given with every undercut.
+fn sound(body: &Body, report: &Undercuts) {
+    assert_eq!(report.faces.len(), body.face_count());
+    assert_eq!(report.free_tolerance, 0.004);
+    for (i, f) in report.faces.iter().enumerate() {
+        assert!(groups(f).iter().chain(&f.error).chain(&f.area).chain(f.at.iter().flatten()).all(|n| n.is_finite()), "face {i}: {f:?}");
+        assert!(groups(f).iter().chain(&f.error).all(|n| *n >= 0.0), "face {i}: {f:?}");
+        let sum: f64 = groups(f).iter().sum();
+        assert_eq!(f.area, body.face_area(i).unwrap(), "face {i}");
+        assert!((sum - f.area.unwrap_or(0.0)).abs() <= 1e-9 * f.area.unwrap_or(0.0), "face {i}: {sum}, {f:?}");
+        assert!(f.blocked_by.is_sorted_by(|a, b| a < b) && f.blocked_by.iter().all(|b| *b < body.face_count()), "face {i}: {f:?}");
+        let found = f.undercut > 0.0 || f.possible > 0.0;
+        assert_eq!((f.at.is_some(), !f.blocked_by.is_empty()), (found, found), "face {i}: {f:?}");
+        assert_eq!(f.reason.is_some(), f.unchecked > 0.0 || f.area.is_none(), "face {i}: {f:?}");
+        assert!(f.approximate || f.error.is_none_or(|e| e == 0.0), "face {i}: {f:?}");
+    }
+}
+
+fn checked(body: &Body, pull: [f64; 3], limit: Option<u64>) -> Undercuts {
+    let report = report_body(body, pull, limit).unwrap();
+    sound(body, &report);
+    report
+}
+
+fn check(body: &Body, pull: [f64; 3]) -> Undercuts {
+    let report = checked(body, pull, None);
+    assert!(!report.limit_reached && report.steps > 0);
+    report
+}
+
+/// Side A, side B, straight, undercut, possible, sealed and unchecked, over all faces.
+fn totals(report: &Undercuts) -> [f64; 7] {
+    report.faces.iter().map(groups).fold([0.0; 7], |sum, g| std::array::from_fn(|i| sum[i] + g[i]))
+}
+
+/// The areas against `want`, within 0.05% of each and nothing at all where 0 is wanted.
+fn areas(report: &Undercuts, want: [f64; 7]) {
+    let got = totals(report);
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() <= 5e-4 * w, "{got:?}, not {want:?}");
+    }
+}
+
+fn near(got: f64, want: f64, within: f64) {
+    assert!((got - want).abs() <= within, "{got}, not {want}");
+}
+
+/// The faces for which `is` holds.
+fn faces(report: &Undercuts, is: impl Fn(&FaceUndercut) -> bool) -> Vec<usize> {
+    (0..report.faces.len()).filter(|&i| is(&report.faces[i])).collect()
+}
+
+/// Whether nothing is known of the face but its area, for `reason`.
+fn wholly(f: &FaceUndercut, reason: Reason) -> bool {
+    f.reason == Some(reason) && f.area == Some(f.unchecked)
+}
+
+/// Box 40 × 20 × 30 with a hole of radius 3 along Z.
+fn crossed() -> Body {
+    cut(&block([0.0; 3], [40.0, 20.0, 30.0]), &rod(20.0, 10.0, [-5.0, 35.0], 3.0))
+}
+
+/// A base, a post at its end and a roof on the post, reaching over the base.
+fn arm() -> Body {
+    let post = join(&block([0.0; 3], [40.0, 30.0, 10.0]), &block([0.0, 0.0, 10.0], [10.0, 30.0, 10.0]));
+    join(&post, &block([0.0, 0.0, 20.0], [30.0, 30.0, 5.0]))
+}
+
+const ARM: [f64; 7] = [1200.0, 1200.0, 2500.0, 1500.0, 0.0, 0.0, 0.0];
+
+/// Box 60 × 30 × 20 with a hole of radius 4 at 45° through its middle.
+fn slanted() -> Body {
+    cut(&block([0.0; 3], [60.0, 30.0, 20.0]), &cylinder(v(0.0, 15.0, -20.0), v(1.0, 0.0, 1.0), 4.0, 90.0).unwrap())
+}
+
+/// A cylinder with a round cavity, closed all round.
+fn hollow() -> Body {
+    cut(&rod(0.0, 0.0, [0.0, 40.0], 20.0), &rod(0.0, 0.0, [5.0, 35.0], 12.0))
+}
+
+/// The same with a narrow neck through its top.
+fn jar() -> Body {
+    cut(&hollow(), &rod(0.0, 0.0, [30.0, 45.0], 4.0))
+}
+
+/// `side` × `side` posts with a cap each, on a plate.
+fn posts(side: usize) -> Body {
+    let mut tools = Vec::new();
+    for i in 0..side * side {
+        let [x, y] = [i % side, i / side].map(|n| 17.0 + 14.0 * n as f64);
+        tools.push(join(&rod(x, y, [4.0, 15.0], 2.0), &rod(x, y, [15.0, 18.0], 5.0)));
+    }
+    let tools = join_apart(&tools).unwrap().unwrap();
+    join(&block([0.0; 3], [300.0, 300.0, 5.0]), &tools)
+}
+
+fn fixture(path: &str) -> String {
+    std::fs::read_to_string(format!("{}/../../{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// The only body of a STEP text.
+fn import(text: &str) -> Body {
+    let mut bodies = step_import(text).unwrap().bodies;
+    assert_eq!(bodies.len(), 1);
+    bodies.remove(0).body
+}
+
+#[test]
+fn a_cross_hole_is_undercut() {
+    let body = crossed();
+    let report = check(&body, [0.0, 1.0, 0.0]);
+    // 40 × 30 twice; 2 × 20 × 30 + 2 (40 × 20 - 9π); 2π × 3 × 30.
+    areas(&report, [1200.0, 1200.0, 2743.45, 565.49, 0.0, 0.0, 0.0]);
+    let hole = faces(&report, |f| f.undercut > 0.0);
+    let [i] = hole[..] else { panic!("{hole:?}") };
+    let f = &report.faces[i];
+    assert_eq!((f.blocked_by.as_slice(), f.approximate, f.error, Some(f.undercut)), (&[i][..], false, Some(0.0), f.area));
+    let at = f.at.unwrap();
+    near((at[0] - 20.0).det_hypot(at[1] - 10.0), 3.0, 1e-6);
+    assert!((0.0..=30.0).contains(&at[2]));
+}
+
+#[test]
+fn the_same_hole_is_free_along_its_axis() {
+    // 2 (800 - 9π); the four sides 2 × 60 × 30, and the hole.
+    let end = 800.0 - 9.0 * PI;
+    areas(&check(&crossed(), Z), [end, end, 3600.0 + 180.0 * PI, 0.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn an_arm_is_undercut_under_its_roof() {
+    let report = check(&arm(), Z);
+    areas(&report, ARM);
+    assert!(report.faces.iter().all(|f| !f.approximate && f.error == Some(0.0)));
+}
+
+#[test]
+fn turning_the_pull_round_swaps_the_sides() {
+    for body in [arm(), jar(), slanted()] {
+        let [a, b, straight, undercut, ..] = totals(&check(&body, Z));
+        let turned = totals(&check(&body, [0.0, 0.0, -1.0]));
+        for (got, want) in turned.iter().zip([b, a, straight, undercut, 0.0, 0.0, 0.0]) {
+            near(*got, want, 1e-6 * want);
+        }
+    }
+}
+
+#[test]
+fn a_part_turned_with_its_pull_measures_the_same() {
+    // A turn by `angle` about X takes Z to (0, -sin, cos).
+    for (body, want) in [(arm(), ARM), (jar(), totals(&check(&jar(), Z))), (slanted(), totals(&check(&slanted(), Z)))] {
+        for angle in [0.7f64, 2.0] {
+            let turned = transform(&body, v(3.0, -4.0, 5.0), v(1.0, 2.0, 3.0), Vec3::X, angle).unwrap();
+            areas(&check(&turned, [0.0, -angle.det_sin(), angle.det_cos()]), want);
+        }
+    }
+}
+
+#[test]
+fn a_flat_sided_slot_under_a_slit_is_exact() {
+    // Box 60 × 40 × 30; a slot 2 wide through it along Y, z 5–25, open to the top by a slit
+    // as wide over y 0–10.
+    let slotted = cut(&block([0.0; 3], [60.0, 40.0, 30.0]), &block([29.0, -5.0, 5.0], [2.0, 50.0, 20.0]));
+    let body = cut(&slotted, &block([29.0, -5.0, 20.0], [2.0, 15.0, 20.0]));
+    let report = check(&body, Z);
+    // Stuck over y 10–40: the two walls 30 × 20 each, the floor and the roof 2 × 30 each.
+    // Side A: the top less the slit, 2400 - 20, and the floor under it, 20.
+    // Straight: outside 2 × 40 × 30 + 2 × (60 × 30 - 2 × 20) less the slit's mouth 2 × 5;
+    // inside, the walls under and in the slit 2 × 10 × 25, and the slit's end 2 × 5.
+    areas(&report, [2400.0, 2400.0, 5920.0 - 10.0 + 500.0 + 10.0, 1320.0, 0.0, 0.0, 0.0]);
+    assert!(report.faces.iter().all(|f| !f.approximate && f.error == Some(0.0)));
+    assert_eq!(faces(&report, |f| f.undercut > 0.0 && f.straight > 0.0).len(), 2);
+}
+
+#[test]
+fn a_thin_lug_shades_the_plate() {
+    let plate = join(&block([0.0; 3], [100.0, 100.0, 10.0]), &block([0.0, 0.0, 10.0], [2.0, 100.0, 20.0]));
+    let body = join(&plate, &block([2.0, 50.3, 25.0], [18.0, 0.5, 0.5]));
+    // The lug's underside and its shadow, 18 × 0.5 each, and the wall under it, 0.5 × 15.
+    near(totals(&check(&body, Z))[3], 25.5, 25.5 * 5e-4);
+}
+
+#[test]
+fn a_slanted_hole_says_it_is_approximate() {
+    let report = check(&slanted(), Z);
+    // The hole is 2π × 4 × 20√2 = 710.86. From each half, ∫ 4 √2 (8√2 sin t) dt over 0..π =
+    // 128 gets out.
+    let want = 710.861 - 256.0;
+    near(totals(&report)[3], want, 0.3);
+    let hole = faces(&report, |f| f.undercut > 0.0);
+    let [i] = hole[..] else { panic!("{hole:?}") };
+    let f = &report.faces[i];
+    let error = f.error.unwrap();
+    assert!(f.approximate && error < 1.0 && (f.undercut - want).abs() <= error, "{f:?}");
+}
+
+#[test]
+fn a_jar_traps_all_but_its_neck() {
+    let report = check(&jar(), Z);
+    // The cavity's wall 2π × 12 × 30, and its floor and roof π (144 - 16) each.
+    near(totals(&report)[3], 3066.19, 3066.19 * 5e-4);
+    assert_eq!(totals(&report)[4..], [0.0; 3]);
+}
+
+#[test]
+fn a_sealed_hollow_is_its_own_group() {
+    let ball = cut(&block([0.0; 3], [40.0; 3]), &sphere(v(20.0, 20.0, 20.0), 8.0).unwrap());
+    // 2π × 12 × 30 + 2π × 144, and 4π × 64.
+    for (body, want) in [(hollow(), 3166.73), (ball, 804.25)] {
+        let report = check(&body, Z);
+        near(totals(&report)[5], want, want * 5e-4);
+        assert_eq!([totals(&report)[3], totals(&report)[4], totals(&report)[6]], [0.0; 3]);
+    }
+}
+
+#[test]
+fn everything_inside_a_sealed_hollow_is_sealed() {
+    let cube = |half: f64| block([-half; 3], [2.0 * half; 3]);
+    let shell = cut(&cube(50.0), &cube(40.0));
+    let body = cut(&join(&cube(20.0), &shell), &cube(10.0));
+    // 6 × (80² + 40² + 20²).
+    areas(&check(&body, Z), [10_000.0, 10_000.0, 40_000.0, 0.0, 0.0, 50_400.0, 0.0]);
+}
+
+#[test]
+fn solids_pressed_together_are_stuck_there() {
+    let body = join_apart(&[block([0.0; 3], [10.0; 3]), block([10.0, 0.0, 0.0], [10.0; 3])]).unwrap().unwrap();
+    assert_eq!(body.material_region_count(), 2);
+    areas(&check(&body, Z), [200.0, 200.0, 600.0, 200.0, 0.0, 0.0, 0.0]);
+}
+
+/// A face 100 high and 5e-6 off the pull looks 0.0005 thin from there. It is stuck all the same,
+/// whichever way it looks.
+#[test]
+fn a_steep_face_under_a_roof_is_stuck_whichever_way_it_leans() {
+    let body = join(&block([0.0; 3], [100.0; 3]), &block([-50.0, 0.0, 100.0], [200.0, 100.0, 10.0]));
+    for angle in [0.0f64, 0.6, 0.25 * PI, 0.5 * PI, 2.5] {
+        let turned = transform(&body, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+        let report = check(&turned, [5e-6 * angle.det_cos(), 5e-6 * angle.det_sin(), 1.0]);
+        // The wall 100 × 100; the roof's band over it is 100 × 0.0005.
+        near(totals(&report)[3], 10_000.0, 0.1);
+        assert_eq!(faces(&report, |f| f.undercut > 9999.0).len(), 1);
+    }
+}
+
+/// A block 40 × 30 × 20, narrower above: each of its four walls leans in by 1°.
+fn drafted() -> Body {
+    let (low, high, lean) = (-60.0, 140.0, PI / 180.0);
+    let outside = [
+        (block([40.0, low, low], [50.0, high, high]), v(40.0, 0.0, 0.0), Vec3::Y, -lean),
+        (block([-50.0, low, low], [50.0, high, high]), Vec3::ZERO, Vec3::Y, lean),
+        (block([low, 30.0, low], [high, 50.0, high]), v(0.0, 30.0, 0.0), Vec3::X, lean),
+        (block([low, -50.0, low], [high, 50.0, high]), Vec3::ZERO, Vec3::X, -lean),
+    ];
+    outside.iter().fold(block([0.0; 3], [40.0, 30.0, 20.0]), |body, (tool, at, axis, angle)| {
+        cut(&body, &transform(tool, Vec3::ZERO, *at, *axis, *angle).unwrap())
+    })
+}
+
+/// Steep walls make much of any small width, so what comes free must still read so.
+#[test]
+fn drafted_walls_come_free() {
+    let clear = |body: &Body, pull: [f64; 3]| {
+        let report = check(body, pull);
+        assert_eq!(totals(&report)[3..], [0.0; 4], "{pull:?}: {report:#?}");
+    };
+    let plate = block([-30.0, -30.0, -5.0], [100.0, 90.0, 5.0]);
+    let on_a_plate = join(&plate, &drafted());
+    // 1° is 0.01745, so the walls stay on their sides.
+    for pull in [Z, [1e-5, 0.0, 1.0], [2e-5, -3e-5, 1.0], [0.003, 0.002, 1.0], [0.0, 0.01, 1.0]] {
+        clear(&drafted(), pull);
+        clear(&on_a_plate, pull);
+    }
+    // A round boss half sunk into the wall that starts at x = 40, once higher and once lower
+    // than it; and one beside it, 0.5 off its foot.
+    for (x, top) in [(41.0, 30.0), (41.0, 12.0), (45.5, 30.0)] {
+        let body = join(&on_a_plate, &rod(x, 15.0, [-1.0, top], 5.0));
+        clear(&body, Z);
+        for angle in [0.6, 0.5 * PI] {
+            clear(&transform(&body, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap(), Z);
+        }
+    }
+}
+
+/// The coarser pass has coarser outlines, so it must not count what is as narrow as their error:
+/// it would find the same slivers beside a hole that leans, and make them sure.
+#[test]
+fn the_coarser_pass_does_not_confirm_a_sliver() {
+    let tube = cut(&rod(0.0, 0.0, [0.0, 30.0], 20.0), &rod(0.0, 0.0, [-1.0, 39.0], 3.0));
+    let report = check(&tube, [0.05, 0.02, 1.0]);
+    // The hole is stuck in part. Nothing lies over the two flat ends.
+    let stuck = faces(&report, |f| f.undercut > 0.0);
+    let [hole] = stuck[..] else { panic!("{stuck:?}: {report:#?}") };
+    near(report.faces[hole].area.unwrap(), 180.0 * PI, 1e-6);
+}
+
+/// A wall that is not quite upright is looked up from its outermost corner, so at its other end
+/// "free" is as much coarser as it leans.
+#[test]
+fn a_tall_wall_that_leans_makes_free_coarser() {
+    let tall = block([0.0; 3], [10.0, 10.0, 3400.0]);
+    let free = |body: &Body, pull: [f64; 3]| report_body(body, pull, None).unwrap().free_tolerance;
+    // 0.004 + 0.9e-6 × 3400.
+    near(free(&tall, [0.9e-6, 0.0, 1.0]), 0.00706, 1e-8);
+    assert_eq!(free(&tall, Z), 0.004);
+    assert_eq!(free(&crossed(), [0.0, 1.0, 0.0]), 0.004);
+}
+
+#[test]
+fn a_face_a_hair_off_the_pull_is_never_free() {
+    let body = join(&block([0.0; 3], [100.0; 3]), &block([0.0, -50.0, 100.0], [100.0, 200.0, 10.0]));
+    let report = check(&body, [0.0, 5e-6, 1.0]);
+    let wall = |y: f64| {
+        let found: Vec<_> = (0..body.face_count())
+            .filter(|&f| {
+                let b = body.face_boxes().unwrap()[f];
+                (b.min.y - y).abs() < 1e-3 && (b.max.y - y).abs() < 1e-3 && b.min.z < 50.0
+            })
+            .collect();
+        let [f] = found[..] else { panic!("{found:?}") };
+        &report.faces[f]
+    };
+    // y = 100 faces up by a hair, under the roof; y = 0 faces down.
+    let (up, down) = (wall(100.0), wall(0.0));
+    near(up.undercut + up.possible + up.unchecked, 10_000.0, 1e-3);
+    near(down.side_b + down.unchecked, 10_000.0, 1e-3);
+}
+
+/// A channel 18 wide with a rod of radius 10 in it, which touches the floor along a line and
+/// is joined to both walls. Along Y, or along X when `turned`.
+fn rod_in_a_channel(turned: bool) -> Body {
+    let along = |a: f64, b: f64, c: f64| if turned { [b, a, c] } else { [a, b, c] };
+    let slot = cut(&block(along(-20.0, 0.0, -10.0), along(40.0, 50.0, 30.0)), &block(along(-9.0, -1.0, 0.0), along(18.0, 52.0, 30.0)));
+    let [x, y, z] = along(0.0, 0.0, 10.0);
+    join(&slot, &cylinder(v(x, y, z), if turned { Vec3::X } else { Vec3::Y }, 10.0, 50.0).unwrap())
+}
+
+/// Halfway across the floor the rod touches it, and beside that line all of the floor is stuck.
+#[test]
+fn a_floor_under_a_rod_that_touches_it_is_stuck() {
+    for turned in [false, true] {
+        let body = rod_in_a_channel(turned);
+        let report = check(&body, Z);
+        // The floor, 18 × 50, the rod's underside between the walls, 2 × asin(0.9) × 10 × 50, and
+        // both walls up to where the rod meets them, 10 − √(10² − 9²).
+        near(totals(&report)[3], 900.0 + 1119.77 + 564.11, 1.0);
+    }
+}
+
+/// The halves of a lying rod come free one each way: π × 10 × 30.
+#[test]
+fn a_lying_rod_comes_free_both_ways() {
+    let body = cylinder(v(0.0, 0.0, 0.0), Vec3::Y, 10.0, 30.0).unwrap();
+    let report = check(&body, Z);
+    areas(&report, [942.478, 942.478, 200.0 * PI, 0.0, 0.0, 0.0, 0.0]);
+    // With one flat side the two differ.
+    let flat = cut(&body, &block([-20.0, -5.0, -20.0], [40.0, 40.0, 15.0]));
+    let round = check(&flat, Z);
+    let ([up, down, ..], width) = (totals(&round), 2.0 * 75f64.sqrt());
+    near(up, 942.478, 0.5);
+    // The flat, and the two strips of the rod under its middle: 2 × asin(0.5) × 10 × 30.
+    near(down, width * 30.0 + PI * 100.0, 0.5);
+}
+
+/// Pulled along its length the arm has nothing in the way.
+#[test]
+fn an_arm_is_free_along_its_side() {
+    let report = check(&arm(), [0.0, 1.0, 0.0]);
+    assert_eq!(totals(&report)[3..], [0.0; 4]);
+}
+
+/// A ball over a plate leaves only what its box covers unchecked, however small that is.
+#[test]
+fn a_small_curved_face_leaves_its_shadow_unchecked() {
+    let body = join_apart(&[block([0.0; 3], [100.0, 100.0, 5.0]), sphere(v(50.0, 50.0, 10.0), 1.0).unwrap()]).unwrap().unwrap();
+    let report = check(&body, Z);
+    let behind = faces(&report, |f| f.reason == Some(Reason::BehindUnchecked));
+    // The plate's top: the ball isn't in the way of its underside.
+    let [top] = behind[..] else { panic!("{report:#?}") };
+    near(report.faces[top].unchecked, 4.0, 0.05);
+}
+
+#[test]
+fn one_solid_shades_another() {
+    let body = join(&block([0.0; 3], [20.0, 20.0, 5.0]), &block([5.0, 5.0, 10.0], [10.0, 10.0, 5.0]));
+    assert_eq!(body.material_region_count(), 2);
+    areas(&check(&body, Z), [400.0, 400.0, 600.0, 200.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn moving_the_body_changes_nothing() {
+    let body = jar();
+    let moved = transform(&body, v(1e4, -2e4, 5e3), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+    for (got, want) in totals(&check(&moved, Z)).iter().zip(totals(&check(&body, Z))) {
+        near(*got, want, 1e-3 * want);
+    }
+}
+
+#[test]
+fn a_longer_pull_is_the_same_pull() {
+    let body = arm();
+    assert_eq!(check(&body, [0.0, 0.0, 5.0]), check(&body, Z));
+}
+
+/// Its square is not a finite number, or is 0, but it has a direction.
+#[test]
+fn a_huge_or_a_tiny_pull_is_a_pull() {
+    let body = arm();
+    assert_eq!(check(&body, [1e308; 3]), check(&body, [1.0; 3]));
+    assert_eq!(check(&body, [0.0, 0.0, 1e-300]), check(&body, Z));
+}
+
+#[test]
+fn bad_input_is_refused() {
+    let refused = |body: &Body, pull: [f64; 3], why: &str| match report_body(body, pull, None) {
+        Err(KernelError::Invalid(said)) => assert!(said.contains(why), "{said}"),
+        other => panic!("{why}: {other:?}"),
+    };
+    let solid = block([0.0; 3], [10.0; 3]);
+    refused(&solid, [0.0; 3], "direction");
+    refused(&solid, [f64::NAN, 0.0, 1.0], "direction");
+    refused(&solid, [0.0, f64::INFINITY, 1.0], "direction");
+    let corners = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)];
+    refused(&mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap(), Z, "mesh");
+    refused(&as_surface(&solid).unwrap(), Z, "surface");
+    // One face, open all round.
+    let sheet = import(&fixture("tests/step-regressions/thread_crest_band.step"));
+    assert!(sheet.is_surface() && sheet.face_count() == 1);
+    refused(&sheet, Z, "surface");
+}
+
+/// Two damaged files. One has lost two of its box's faces, so it is open. The other is closed: a
+/// block 40 × 30 × 10 with a pocket 20 × 10 and 0.3 deep, whose floor has the pocket's rim for its
+/// outline and no walls round it. Across the pull the floor is a flat face; along it, a wall that
+/// is stuck but, looked up from its outline, has nothing in its way. That the outline lies beside
+/// the plane shows only against the kernel's own point of the plane, not against a corner.
+#[test]
+fn a_damaged_import_is_never_clear() {
+    let open = import(&fixture("crates/kernel-solidcore/tests/fixtures/loose_step_part.step"));
+    match report_body(&open, Z, None) {
+        Err(KernelError::Invalid(why)) => assert!(why.contains("surface body"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+
+    let body = import(&fixture("tests/step-regressions/cr_edgetol_0001.step"));
+    for pull in [Z, [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]] {
+        let report = check(&body, pull);
+        let floor = faces(&report, |f| wholly(f, Reason::NotCovered));
+        let [floor] = floor[..] else { panic!("{report:#?}") };
+        near(report.faces[floor].unchecked, 200.0, 1e-6);
+        // It may be anywhere in its box, which lies partly over the top, 40 × 30 - 20 × 10.
+        let top = faces(&report, |f| f.reason == Some(Reason::BehindUnchecked));
+        let [top] = top[..] else { panic!("{report:#?}") };
+        let top = &report.faces[top];
+        near(top.area.unwrap(), 1000.0, 1e-6);
+        if pull == Z {
+            let b = body.face_boxes().unwrap()[floor];
+            near(top.unchecked, (b.max.x - b.min.x) * (b.max.y - b.min.y) - 200.0, 1e-6);
+        }
+        assert!(top.unchecked > 0.0);
+        assert_eq!(totals(&report)[3..6], [0.0; 3]);
+    }
+}
+
+#[test]
+fn an_import_with_loose_edges_still_adds_up() {
+    let body = import(&fixture("crates/kernel-solidcore/tests/fixtures/edges-off-their-faces.step"));
+    assert_eq!(totals(&check(&body, Z))[3..], [0.0; 4]);
+}
+
+/// A block 20 × 10 × 30 with one edge 0.002 off, twice what may lie between two edges that meet.
+#[test]
+fn an_outline_with_a_gap_is_unreadable() {
+    let report = check(&import(&fixture("tests/step-regressions/block_edge_off_its_face.step")), Z);
+    let gapped = faces(&report, |f| wholly(f, Reason::Unreadable));
+    assert_eq!(gapped.len(), 2, "{report:#?}");
+    assert_eq!(totals(&report)[3..6], [0.0; 3]);
+}
+
+#[test]
+fn a_curved_face_is_unchecked_not_fine() {
+    let plate = join(&block([0.0; 3], [60.0, 60.0, 5.0]), &rod(30.0, 30.0, [4.0, 30.0], 3.0));
+    let body = join(&plate, &sphere(v(30.0, 30.0, 30.0), 10.0).unwrap());
+    let report = check(&body, Z);
+    let [a, b, _, undercut, possible, sealed, _] = totals(&report);
+    near(a, 3200.0, 1.6);
+    near(b, 3600.0, 1.8);
+    assert_eq!([undercut, possible, sealed], [0.0; 3]);
+    // The plate under the ball's box 20 × 20, less the post.
+    let plate = faces(&report, |f| f.side_a > 0.0 && f.unchecked > 0.0);
+    let [plate] = plate[..] else { panic!("{plate:?}") };
+    assert_eq!(report.faces[plate].reason, Some(Reason::BehindUnchecked));
+    near(report.faces[plate].unchecked, 400.0 - 9.0 * PI, 0.2);
+    assert_eq!(faces(&report, |f| wholly(f, Reason::CurvedFace)).len(), 1);
+    // The post's wall, 6π (25 - √91) … up to the ball.
+    let wall = faces(&report, |f| wholly(f, Reason::BehindUnchecked));
+    let [wall] = wall[..] else { panic!("{wall:?}") };
+    near(report.faces[wall].unchecked, 6.0 * PI * (25.0 - 91f64.sqrt()), 0.01);
+}
+
+#[test]
+fn four_hundred_posts_are_all_checked() {
+    let body = posts(20);
+    assert_eq!(body.face_count(), 1606);
+    let report = check(&body, Z);
+    // Each: the cap's underside and its shadow, π (25 - 4), and the wall 2π × 2 × 10.
+    let want = 400.0 * (2.0 * 21.0 * PI + 40.0 * PI);
+    near(totals(&report)[3], want, want * 5e-4);
+    assert_eq!(totals(&report)[6], 0.0);
+}
+
+struct Cancelled;
+
+impl Watch for Cancelled {
+    fn cancelled(&self) -> bool {
+        true
+    }
+    fn progress(&self, _: &'static str, _: usize, _: usize) {}
+}
+
+#[test]
+fn a_stopped_check_ends_without_a_result() {
+    let body = posts(3);
+    let stop = Stop::new();
+    let within = stop.within(|| report_body(&body, Z, None));
+    assert!(within.is_ok());
+    stop.stop();
+    for stopped in [stop.within(|| report_body(&body, Z, None)), watching(Arc::new(Cancelled), || report_body(&body, Z, None))] {
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+    }
+    assert_eq!(within.unwrap(), check(&body, Z));
+}
+
+/// Says to stop from the `after`-th time it is asked.
+struct StopsLater {
+    after: usize,
+    asked: AtomicUsize,
+}
+
+impl StopsLater {
+    fn new(after: usize) -> Arc<StopsLater> {
+        Arc::new(StopsLater { after, asked: 0.into() })
+    }
+
+    /// Whether it has said so.
+    fn said(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) > self.after
+    }
+}
+
+impl Watch for StopsLater {
+    fn cancelled(&self) -> bool {
+        self.asked.fetch_add(1, Ordering::Relaxed) >= self.after
+    }
+    fn progress(&self, _: &'static str, _: usize, _: usize) {}
+}
+
+/// Wherever the stop comes, in either pass, no half result is given.
+#[test]
+fn a_stop_at_any_time_gives_no_result() {
+    let body = slanted();
+    let (full, mut stops) = (check(&body, Z), 0);
+    for after in 0.. {
+        let watch = StopsLater::new(after);
+        match watching(watch.clone(), || report_body(&body, Z, None)) {
+            Err(KernelError::Stopped(_)) => stops += 1,
+            Ok(report) => {
+                assert_eq!(report, full);
+                break;
+            }
+            other => panic!("{after}: {other:?}"),
+        }
+    }
+    assert!(stops > 10, "{stops}");
+}
+
+/// Asked to stop and out of steps at once, the check was stopped.
+#[test]
+fn a_stop_wins_over_a_spent_limit() {
+    let body = arm();
+    let full = check(&body, Z).steps;
+    for limit in [0, 1, full / 8, full / 2, full - 1] {
+        let mut stops = 0;
+        for after in 0.. {
+            let watch = StopsLater::new(after);
+            match watching(watch.clone(), || report_body(&body, Z, Some(limit))) {
+                Err(KernelError::Stopped(_)) => stops += 1,
+                Ok(report) => {
+                    assert!(report.limit_reached && !watch.said(), "limit {limit}, stop {after}");
+                    break;
+                }
+                other => panic!("{after}: {other:?}"),
+            }
+        }
+        // With no steps at all it asks once for each face's area, once at the first step, and
+        // once more when the limit has ended the work.
+        if limit == 0 {
+            assert_eq!(stops, body.face_count() + 2);
+        }
+    }
+}
+
+#[test]
+fn a_spent_limit_leaves_whole_faces_unchecked() {
+    let body = arm();
+    let full = check(&body, Z);
+    let none = checked(&body, Z, Some(0));
+    assert!(none.limit_reached && none.faces.iter().all(|f| wholly(f, Reason::WorkLimit)));
+    let mut mixed = false;
+    for eighth in 1..8 {
+        let limit = Some(full.steps * eighth / 8);
+        let part = checked(&body, Z, limit);
+        assert!(part.limit_reached);
+        assert!(part.faces.iter().zip(&full.faces).all(|(got, want)| got == want || wholly(got, Reason::WorkLimit)));
+        assert_eq!(part, checked(&body, Z, limit));
+        let left = faces(&part, |f| f.reason == Some(Reason::WorkLimit)).len();
+        mixed |= left > 0 && left < body.face_count();
+    }
+    assert!(mixed, "no limit ended the check between two faces");
+    assert_eq!(checked(&body, Z, Some(full.steps)), full);
+}
+
+/// Why a face isn't measured is known as soon as it is looked at, whatever ends the check later.
+#[test]
+fn a_limit_keeps_the_reasons_already_found() {
+    let body = join_apart(&[sphere(v(0.0, 0.0, 0.0), 5.0).unwrap(), block([20.0, 0.0, 0.0], [10.0; 3])]).unwrap().unwrap();
+    assert!(wholly(&check(&body, Z).faces[0], Reason::CurvedFace));
+    // One step is enough to look at the ball, the first face, and not at the next.
+    let report = checked(&body, Z, Some(1));
+    assert!(report.limit_reached && wholly(&report.faces[0], Reason::CurvedFace), "{report:#?}");
+    assert!(report.faces[1..].iter().all(|f| wholly(f, Reason::WorkLimit)));
+}
+
+/// A sealed face needs no work, so a limit takes nothing from it.
+#[test]
+fn a_spent_limit_keeps_what_is_sealed() {
+    let report = checked(&hollow(), Z, Some(0));
+    near(totals(&report)[5], 3166.73, 1.6);
+    assert_eq!(faces(&report, |f| wholly(f, Reason::WorkLimit)).len(), 3);
+}
+
+#[test]
+fn a_limit_spent_on_the_error_pass_is_told() {
+    let body = slanted();
+    let full = check(&body, Z);
+    let short = checked(&body, Z, Some(full.steps - 1));
+    assert!(short.limit_reached);
+    assert_eq!(totals(&short), totals(&full));
+    assert_eq!(totals(&short)[4], 0.0);
+    let hole = faces(&short, |f| f.undercut > 0.0);
+    assert_eq!(hole.len(), 1);
+    assert_eq!((short.faces[hole[0]].approximate, short.faces[hole[0]].error), (true, None));
+}
+
+/// Cells across each parameter of a face that rays are sent from.
+const CELLS: usize = 40;
+
+/// A point of a face, the normal there out of the material and the area it stands for.
+struct Sample {
+    point: Vec3,
+    normal: Vec3,
+    area: f64,
+}
+
+/// The middles of a grid over face `f`'s parameters that lie inside its trims. `None` if the
+/// kernel can't answer somewhere.
+fn samples(body: &Body, f: usize) -> Option<Vec<Sample>> {
+    let found = body.with_trimmed_face(f, |surface| {
+        let [[u0, u1], [v0, v1]] = surface.uv_bounds();
+        let [du, dv] = [u1 - u0, v1 - v0].map(|d| d / CELLS as f64);
+        let mut found = Vec::new();
+        for i in 0..CELLS {
+            let u = u0 + du * (i as f64 + 0.5);
+            let spans = surface.v_spans(u)?;
+            for j in 0..CELLS {
+                let v = v0 + dv * (j as f64 + 0.5);
+                if spans.iter().any(|&[from, to]| from <= v && v <= to) {
+                    let s = surface.sample([u, v])?;
+                    found.push(Sample { point: s.point.into(), normal: s.normal.into(), area: s.jacobian * du * dv });
+                }
+            }
+        }
+        Some(found)
+    });
+    found.unwrap().flatten()
+}
+
+/// Whether the ray may meet face `f`, a plane or a round one. `false` is a proof: nothing of the
+/// ray lies on the face's surface inside its box and, on a round face, between its two ends.
+fn may_meet(body: &Body, query: &Query<'_>, f: usize, from: Vec3, d: Vec3) -> bool {
+    let (met, axial) = match face_surface(body, f) {
+        Some(FaceSurface::Plane { normal, point }) => {
+            let n = normal.vec();
+            let across = n.dot(d);
+            if across.abs() < 1e-12 {
+                return true;
+            }
+            (vec![n.dot(point - from) / across], None)
+        }
+        Some(FaceSurface::Cylinder { origin, axis, radius }) => {
+            let axis = axis.vec();
+            let flat = |p: Vec3| p - axis * p.dot(axis);
+            let [o, e] = [flat(from - origin), flat(d)];
+            let [a, b, c] = [e.dot(e), o.dot(e), o.dot(o) - radius * radius];
+            if a < 1e-12 {
+                return true;
+            }
+            // Its ends are only a proof when they are known this closely.
+            let Some(ends) = query.cylinder_axial_extent(f, 1e-6).filter(|ends| ends.within_tolerance) else { return true };
+            let square = b * b - a * c;
+            let met = if square < 0.0 { Vec::new() } else { [-1.0, 1.0].map(|side| (-b + side * square.sqrt()) / a).to_vec() };
+            (met, Some((origin, axis, ends.range)))
+        }
+        _ => return true,
+    };
+    let around = body.face_boxes().unwrap()[f];
+    met.into_iter().any(|t| {
+        let p = from + d * t;
+        let [low, high, p3] = [around.min, around.max, p].map(<[f64; 3]>::from);
+        t > 0.0
+            && (0..3).all(|i| low[i] - 1e-4 <= p3[i] && p3[i] <= high[i] + 1e-4)
+            && axial.is_none_or(|(origin, axis, [lo, hi])| {
+                let h = (p - origin).dot(axis);
+                lo - 1e-4 <= h && h <= hi + 1e-4
+            })
+    })
+}
+
+/// Whether the ray from `from` along `d` meets the body again, passing through a face there and
+/// not only touching it. `None` if there is no clear answer.
+fn meets(body: &Body, query: &Query<'_>, from: Vec3, d: Vec3) -> Option<bool> {
+    let (hits, untested) = query.ray_known(from, d, 1e-6, f64::INFINITY);
+    // Only the first face the kernel couldn't answer for is named, so it and all after it are
+    // looked at. The kernel gives no answer for some rays that pass well clear of a slanted hole.
+    let mut unclear = untested.is_some_and(|first| (first..body.face_count()).any(|f| may_meet(body, query, f, from, d)));
+    for (_, face, point) in hits {
+        match query.face_uv(face, point, 1e-6).and_then(|uv| query.face_normal(face, uv)) {
+            Some(n) if n.dot(d).abs() > 1e-6 => return Some(true),
+            Some(_) => {}
+            None => unclear = true,
+        }
+    }
+    (!unclear).then_some(false)
+}
+
+/// Whether the area at a sample can't come free along the unit pull `d` or against it.
+fn blocked(body: &Body, query: &Query<'_>, s: &Sample, d: Vec3) -> Option<bool> {
+    let from = s.point + s.normal * 1e-3;
+    let across = s.normal.dot(d);
+    if across > 1e-6 {
+        meets(body, query, from, d)
+    } else if across < -1e-6 {
+        meets(body, query, from, -d)
+    } else {
+        // A wall comes free if either way is open.
+        match (meets(body, query, from, d), meets(body, query, from, -d)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// The samples' normals must point out of the material, also where the surface's own normal
+/// does not: the top of a block, and the wall of a round cavity.
+fn assert_normals_point_out() {
+    let top = block([0.0; 3], [10.0; 3]);
+    let up = (0..top.face_count()).filter(|&f| samples(&top, f).unwrap().iter().all(|s| (s.point.z - 10.0).abs() < 1e-9));
+    let up: Vec<usize> = up.collect();
+    let [up] = up[..] else { panic!("{up:?}") };
+    assert!(samples(&top, up).unwrap().iter().all(|s| s.normal.z > 0.999));
+    let cavity = hollow();
+    let mut walls = 0;
+    for f in 0..cavity.face_count() {
+        let found = samples(&cavity, f).unwrap();
+        let radius = |s: &Sample| s.point.x.det_hypot(s.point.y);
+        if found.iter().all(|s| (radius(s) - 12.0).abs() < 1e-6) {
+            assert!(found.iter().all(|s| s.normal.x * s.point.x + s.normal.y * s.point.y < -11.0));
+            walls += 1;
+        }
+    }
+    assert!(walls > 0);
+}
+
+/// A block with two slanted holes and a slanted rod standing out of its top, all apart.
+fn drilled() -> Body {
+    let first = cylinder(v(-10.0, 12.0, -20.0), v(1.0, 0.0, 1.0), 4.0, 90.0).unwrap();
+    let second = cylinder(v(20.0, 17.0, -10.0), v(0.0, 0.5, 1.0), 4.0, 70.0).unwrap();
+    let pin = cylinder(v(35.0, 30.0, 35.0), v(0.5, -0.3, 1.0), 6.0, 22.0).unwrap();
+    join(&cut(&cut(&block([0.0; 3], [60.0, 50.0, 40.0]), &first), &second), &pin)
+}
+
+/// The report against rays sent from a grid on every face, which share nothing with its method.
+#[test]
+fn undercuts_agree_with_rays() {
+    assert_normals_point_out();
+    let (mut compared, mut with_undercut, mut unchecked) = (0, 0, 0);
+    let (mut skipped, mut wrong, mut table) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, body) in [("arm", arm()), ("jar", jar()), ("drilled", drilled())] {
+        let query = Query::of(&body);
+        for pull in [Z, [0.3, 0.2, 1.0], [0.01, 0.005, 1.0]] {
+            let report = check(&body, pull);
+            let d = Vec3::from(pull).normalized().unwrap();
+            let (mut here, mut undercut_here, mut worst) = (0, 0, 0.0f64);
+            for (f, found) in report.faces.iter().enumerate() {
+                let at = format!("{name}, pull {pull:?}, face {f}");
+                let Some(points) = samples(&body, f) else {
+                    skipped.push(format!("{at}: its points can't be read"));
+                    continue;
+                };
+                let area = body.face_area(f).unwrap().unwrap();
+                let (mut sampled, mut stuck, mut unclear) = (0.0, 0.0, 0.0);
+                for s in &points {
+                    sampled += s.area;
+                    match blocked(&body, &query, s, d) {
+                        Some(true) => stuck += s.area,
+                        Some(false) => {}
+                        None => unclear += s.area,
+                    }
+                }
+                // A grid cell is in or out by its middle, so a slanted or round trim is off by
+                // part of a cell in each of the 40 lines: well within 2%.
+                if (sampled - area).abs() > 0.02 * area {
+                    wrong.push(format!("{at}: only {sampled} of {area} mm² sampled"));
+                    continue;
+                }
+                if unclear > 0.005 * sampled {
+                    skipped.push(format!("{at}: no clear answer for {unclear} of {sampled} mm²"));
+                    continue;
+                }
+                let rays = stuck / sampled;
+                let said = (found.undercut + found.possible) / area;
+                let line = format!("{at}: rays {rays:.4}, report {said:.4}, unchecked {:.4}", found.unchecked / area);
+                // A face with an unchecked part may differ. One without, blocked for the rays by over
+                // 5%, can't pass with a report of nothing.
+                if found.unchecked > 0.0 {
+                    unchecked += 1;
+                    continue;
+                }
+                if (rays - said).abs() > 0.05 {
+                    wrong.push(line);
+                }
+                here += 1;
+                undercut_here += usize::from(rays > 0.05);
+                worst = worst.max((rays - said).abs());
+            }
+            table.push(format!("{name}, pull {pull:?}: {} faces, {here} compared, {undercut_here} undercut, worst {worst:.4}", body.face_count()));
+            compared += here;
+            with_undercut += undercut_here;
+        }
+    }
+    println!("{}\nunchecked: {unchecked}; skipped: {skipped:#?}", table.join("\n"));
+    assert!(wrong.is_empty(), "{wrong:#?}\nskipped: {skipped:#?}");
+    // By hand the parts have 10, 7 and 10 faces, 81 over the three pulls, of which 2 may be skipped. Each
+    // part and pull traps at least 3 faces (the arm: under its roof, the top below it and the post's
+    // side; the jar: the cavity's wall, floor and roof; the third: both holes and the rod), 27 in all.
+    assert!(
+        compared >= 79 && with_undercut >= 27,
+        "{compared} compared, {with_undercut} undercut, {unchecked} unchecked: {table:#?}\nskipped: {skipped:#?}"
+    );
+}

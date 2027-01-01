@@ -94,7 +94,9 @@ use crate::nurbs::b_spline_surface::{
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cone::Cone;
 use crate::surface::procedural_sweep::ScrewAxialLift;
-use crate::surface::procedural_sweep::{ProceduralSweep, RadialLaw, ScrewMotion};
+use crate::surface::procedural_sweep::{
+    NormalOffsetSource, ProceduralSweep, RadialLaw, ScrewMotion,
+};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p8::{self, FaceBuildEnv};
 use crate::topology::{Brep, FaceId};
@@ -642,6 +644,31 @@ pub fn offset_screw_support(
     )
 }
 
+/// The affine source of a straight screw wall moved by `distance` along its face's normal:
+/// the source keeps its line, and its distance is measured in the source's own profile and
+/// turn orientation, which the face's chart may reverse.
+///
+/// # Errors
+/// Refuses a non-affine screw profile, a singular face chart, and a distance that is not finite
+/// or takes the source's own past the finite numbers.
+pub fn moved_screw_source(
+    definition: &ProceduralSweep,
+    distance: f64,
+) -> Result<NormalOffsetSource> {
+    let mut source = definition
+        .affine_screw_source()?
+        .ok_or_else(|| bad("a normal screw offset requires an affine polynomial source"))?;
+    let ([a, c], [b, d], swapped) = definition.definition_map();
+    if ![a, b, c, d].into_iter().all(f64::is_finite) || b == 0.0 || d == 0.0 {
+        return Err(bad("a screw offset needs a nonsingular face chart"));
+    }
+    source.distance += distance * b.signum() * d.signum() * if swapped { -1.0 } else { 1.0 };
+    if !source.distance.is_finite() {
+        return Err(bad("a screw offset needs a finite distance"));
+    }
+    Ok(source)
+}
+
 /// Make a normal screw support with a selected axial lift representation.
 ///
 /// # Errors
@@ -663,14 +690,7 @@ pub fn offset_screw_support_with_lift(
         .screw()
         .and_then(ScrewMotion::invariant_motion)
         .ok_or_else(|| bad("expected an invariant screw motion"))?;
-    let mut source = definition
-        .affine_screw_source()?
-        .ok_or_else(|| bad("a normal screw offset requires an affine polynomial source"))?;
-    let ([a, c], [b, d], swapped) = definition.definition_map();
-    if ![a, b, c, d].into_iter().all(f64::is_finite) || b == 0.0 || d == 0.0 {
-        return Err(bad("a screw offset needs a nonsingular face chart"));
-    }
-    source.distance += distance * b.signum() * d.signum() * if swapped { -1.0 } else { 1.0 };
+    let source = moved_screw_source(definition, distance)?;
     let domain = definition.profile().natural_interval();
     let (profile, _) = source.section(&motion)?.approximate_profile(
         source.parameters,
@@ -2175,6 +2195,113 @@ fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> 
     Ok(section)
 }
 
+/// The profile with each spline that has a straight side along the axis cut into its pieces
+/// between knots of full multiplicity, and each curve's index in `profile` (#37418, not the
+/// fork's). Such a side is a wall of its own on a cylinder, as a profile line draws it: left in
+/// one wall with the curved rest, the wall lies on a rod's cylinder over a strip only, which the
+/// intersection does not find, so a join or a cut left the coil out. The side becomes a line;
+/// every other piece keeps its own control points.
+fn split_axial_sides(
+    k: &Kernel,
+    profile: Vec<Curve>,
+    m: &Screw,
+    tolerance: f64,
+) -> Result<(Vec<Curve>, Vec<usize>)> {
+    let mut curves = Vec::new();
+    let mut sources = Vec::new();
+    for (source, curve) in profile.into_iter().enumerate() {
+        if let Some(pieces) = axial_side_pieces(k, &curve, m, tolerance)? {
+            sources.extend(std::iter::repeat_n(source, pieces.len()));
+            curves.extend(pieces);
+        } else {
+            sources.push(source);
+            curves.push(curve);
+        }
+    }
+    Ok((curves, sources))
+}
+
+/// `curve`'s pieces between its knots of full multiplicity (where it may turn a corner), its
+/// straight sides along the axis as lines; `None` for a curve that is not a spline of several
+/// such pieces, has no such side, or has a piece no longer than `tolerance`.
+fn axial_side_pieces(
+    k: &Kernel,
+    curve: &Curve,
+    m: &Screw,
+    tolerance: f64,
+) -> Result<Option<Vec<Curve>>> {
+    if !matches!(curve.kind(), CurveKind::BSpline(_)) {
+        return Ok(None);
+    }
+    let spline = bspline_of(curve)?;
+    let degree = spline.degree()?;
+    let (knots, multiplicities) = spline.knots(None)?;
+    let interval = curve.natural_interval();
+    let mut breaks = vec![interval.min()];
+    breaks.extend(
+        knots
+            .iter()
+            .zip(&multiplicities)
+            .filter(|&(&t, &n)| n >= degree && t > interval.min() && t < interval.max())
+            .map(|(&t, _)| t),
+    );
+    if breaks.len() < 2 {
+        return Ok(None);
+    }
+    breaks.push(interval.max());
+    let mut pieces = Vec::new();
+    let mut found = false;
+    for pair in breaks.windows(2) {
+        let [from, to] = *pair else {
+            continue;
+        };
+        let piece = arc_curve(k, curve, from, to)?;
+        let nurbs = nurbs_of(&piece)?;
+        let Some(&start) = nurbs.points.first() else {
+            return Ok(None);
+        };
+        if !nurbs
+            .points
+            .iter()
+            .any(|&p| (p - start).length() > tolerance)
+        {
+            return Ok(None);
+        }
+        match axial_side(k, &nurbs, m, tolerance)? {
+            Some(line) => {
+                found = true;
+                pieces.push(line);
+            }
+            None => pieces.push(piece),
+        }
+    }
+    Ok(found.then_some(pieces))
+}
+
+/// The line `piece` runs along when it is straight and sweeps a cylinder ([`axial_radius`]):
+/// every control point within a thousandth of `tolerance` of the segment between its ends, none
+/// behind the one before it, and every weight above zero.
+fn axial_side(k: &Kernel, piece: &Nurbs, m: &Screw, tolerance: f64) -> Result<Option<Curve>> {
+    let (Some(&a), Some(&b)) = (piece.points.first(), piece.points.last()) else {
+        return Ok(None);
+    };
+    let along = b - a;
+    let length2 = along.dot(along);
+    if !(length2 > tolerance * tolerance) || piece.weights.iter().any(|&w| !(w > 0.0)) {
+        return Ok(None);
+    }
+    let mut last = 0.0;
+    for &p in &piece.points {
+        let t = (p - a).dot(along) / length2;
+        if !(t >= last && t <= 1.0 && (p - a - along * t).length() <= 1e-3 * tolerance) {
+            return Ok(None);
+        }
+        last = t;
+    }
+    let line = Curve::from(Line::create_line_segment(3, a, b, None)?);
+    Ok((axial_radius(k, m, &line, tolerance)? > 0.0).then_some(line))
+}
+
 /// `screw_sweep` of the fork: both entry points, the motion `m` set but for its radial
 /// direction. Where the turns of the section meet ([`overlap`]), the union is built by
 /// [`sweep_meeting_turns`]; otherwise each wall is built as it always was.
@@ -2189,6 +2316,7 @@ fn sweep(
         return Err(bad("empty profile"));
     }
     let section = section_seam(k, profile, m)?;
+    let (section, sources) = split_axial_sides(k, section, m, tolerance)?;
     let profile = section.as_slice();
     // Each profile curve's wall is built from the motion itself (Stations, screw_wall):
     // turned exactly, lifted within |pitch| / (2 pi) * lift_error(h) of the screw
@@ -2248,8 +2376,13 @@ fn sweep(
     } else {
         overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
     };
-    let split_edges_with_vertices =
-        (meeting.is_none() && walls_layout == Walls::Joined) || axial.iter().any(|&a| a);
+    // Turns that overlap share stretches of wall. Where the sweep makes fewer turns than the
+    // section's height spans, those stretches are cut at different points, and the stitch joins
+    // them only by splitting each edge at the other's vertices.
+    let split_edges_with_vertices = match &meeting {
+        None => walls_layout == Walls::Joined,
+        Some(section) => section.needs_edge_splits(),
+    } || axial.iter().any(|&a| a);
     // Well-separated non-meeting turns keep the standard stitch. Near-meeting turns (within a few
     // tolerances of touching) stitch strictly within `0.5 * tol_b` so separate turns never fuse
     // across `tol_a + tol_b`. Meeting turns with dropped cuts (`<= tol_b`) can leave up to
@@ -2304,7 +2437,12 @@ fn sweep(
     };
     stitch(k, &mut brep, stitch_tol, split_edges_with_vertices)?;
     brep.refresh_cached_topology();
-    Ok(ScrewSweep { brep, walls: faces })
+    // each wall's curve as the caller numbered them, not as the profile was cut
+    let walls = faces
+        .into_iter()
+        .map(|(face, c)| Ok((face, *at(&sources, c)?)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ScrewSweep { brep, walls })
 }
 
 /// A screw sweep's solid and the wall faces it was built from, each with the index in the

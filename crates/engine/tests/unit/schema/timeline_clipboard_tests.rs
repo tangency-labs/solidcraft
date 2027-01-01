@@ -123,6 +123,25 @@ fn paste_strict_keeps_todays_errors() {
     }
 }
 
+/// A hole pasted to the side of the plate it is in still changes that plate alone (#39383), and
+/// the reply says which body that is: the plate it now lies over is left whole.
+#[test]
+fn a_paste_moved_off_its_body_says_which_body_it_changes() {
+    let mut s = warn_session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [100, 0, 0], "body_name": "Side"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "direction": [0, 0, -1], "diameter": 5, "body": "Plate", "name": "Hole"}));
+    run(&mut s, "timeline.copy", json!({"features": ["Hole"]}));
+    let reply = run(&mut s, "timeline.paste", json!({"translate": [100, 0, 0]}));
+    matches(output_schema_for::<PasteResult>(), "timeline.paste", &reply);
+    assert_eq!(reply["errors"], json!([]));
+    assert_eq!(reply["notices"], json!(["Hole (2) changes only the bodies Hole does: Plate"]));
+    let side = s.model.state().body("Side").map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap();
+    assert!((side - 16000.0).abs() < 1e-6, "{side}");
+    // Pasted in place it says nothing: it lies where its original does.
+    assert_eq!(run(&mut s, "timeline.paste", json!({}))["notices"], json!([]));
+}
+
 /// The types read each key as the handlers do: what the handler's reader takes the type takes,
 /// and a refusal has the handler's message.
 #[test]

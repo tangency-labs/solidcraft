@@ -53,6 +53,11 @@ fn out_of_memory_is_reported_before_secondary_validation_errors() {
     let picked = preferred_error([validation()]).map(|e| describe_error(&e));
     assert!(picked.is_some_and(|m| m.contains("invalid buffer")));
     assert!(preferred_error([]).is_none());
+    // A refused buffer keeps that kind, with the same message as before.
+    let refused = GpuError::refused(&oom());
+    assert!(matches!(refused, GpuError::OutOfMemory));
+    assert_eq!(refused.to_string(), GpuError::Render(describe_error(&oom())).to_string());
+    assert!(matches!(GpuError::refused(&validation()), GpuError::Render(m) if m.contains("invalid buffer")));
     let Ok((_, device, _)) = open_headless(test_env::policy()) else { return };
     let buffer = buffer_init(&device, "test", &[1, 2, 3], wgpu::BufferUsages::VERTEX);
     assert_eq!(buffer.map(|b| b.size()).map_err(|e| e.to_string()), Ok(wgpu::COPY_BUFFER_ALIGNMENT));
@@ -319,4 +324,19 @@ fn the_window_device_request_fits_the_adapter_and_opens() {
         assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
         assert!(view::reversed_depth(Some(depth)));
     }
+}
+
+/// Metal's slope-scaled depth bias is weaker than the other backends' (an edge on a face turned
+/// 60° lost half its width on an Apple GPU), so a Metal pipeline takes twice the slope; the
+/// others, and the bias's constant steps and clamp, stay as written.
+#[test]
+fn a_metal_pipeline_takes_twice_the_slope_scale_and_no_other_backend_does() {
+    let bias = view::FACE_BIAS;
+    for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Dx12, wgpu::Backend::Gl, wgpu::Backend::BrowserWebGpu, wgpu::Backend::Noop] {
+        let same = view::with_slope_gain(bias, view::slope_gain(backend));
+        assert_eq!((same.constant, same.slope_scale, same.clamp), (bias.constant, bias.slope_scale, bias.clamp), "{backend:?}");
+    }
+    let metal = view::with_slope_gain(bias, view::slope_gain(wgpu::Backend::Metal));
+    assert_eq!(metal.slope_scale, 2.0 * bias.slope_scale);
+    assert_eq!((metal.constant, metal.clamp), (bias.constant, bias.clamp));
 }

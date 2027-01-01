@@ -1,0 +1,1 @@
+blend: equal chamfer on a leaning flat on a shaft builds the requested chamfer instead of overcutting or leaving only the chip (#44030)

@@ -132,7 +132,7 @@ fn screen_where(h: &Harness, from: Vec3, to: Vec3, want: impl Fn(&crate::viewpor
 #[test]
 fn an_edge_marks_an_edge_empty_space_marks_the_view_and_go_there_reads_degrees() {
     let mut h = reviewed_box();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     let b = h.app.session.world_state().unwrap().bodies.first().unwrap().body.exact_bounds().unwrap();
     // The top front edge: an edge markup, and Select picks that edge, not its body.
     let (front_left, front_right) = (Vec3::new(b.min.x, b.min.y, b.max.z), Vec3::new(b.max.x, b.min.y, b.max.z));

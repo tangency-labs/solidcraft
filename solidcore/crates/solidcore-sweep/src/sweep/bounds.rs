@@ -41,7 +41,7 @@ pub fn one_signed(x: Ivl) -> bool {
 }
 
 /// `C(n, k)`, exact while it is below 2^53.
-fn binomial(n: usize, k: usize) -> f64 {
+pub(crate) fn binomial(n: usize, k: usize) -> f64 {
     let k = k.min(n - k.min(n));
     (1..=k).fold(1.0, |c, i| (c * (n + 1 - i) as f64 / i as f64).round())
 }

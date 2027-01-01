@@ -100,6 +100,7 @@ const SLICERS: &[&str] = &[
     "ideamaker",
     "lychee",
     "qidi",
+    "snapmaker",
     "chitubox",
     "creatware",
     "slic3r",
@@ -1635,6 +1636,27 @@ mod tests {
         assert!(!next.app.preferences.show_discord_button);
     }
 
+    /// N7: a company's profile with a weld preset brings it at a person's first start; one deleted since stays deleted at the next.
+    #[test]
+    fn a_settings_profile_brings_the_company_s_weld_presets_at_first_start_n7() {
+        use serde_json::json;
+        crate::i18n::install();
+        let dir = scratch("profile-welds");
+        let presets = json!([{"name": "Frame", "settings": {"weld_type": "fillet", "size": {"a": 5.0}}}]);
+        let path = profile_file(&dir, json!({ "weld_presets": presets }));
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(&json!({ "SettingsProfile": path }).to_string());
+        apply_settings_profile(&mut h.app);
+        assert_eq!(json!(h.app.preferences.weld_presets)[0]["name"], json!("Frame"));
+        h.app.preferences.weld_presets = Default::default();
+        h.frames(2);
+        let saved = h.app.prefs();
+        let mut next = crate::scenario::Harness::new();
+        next.app.policy = h.app.policy.clone();
+        next.app.load_prefs(&saved);
+        assert_eq!(json!(next.app.preferences.weld_presets).as_array().map(Vec::len), Some(0));
+    }
+
     #[test]
     fn a_missing_or_invalid_settings_profile_changes_nothing() {
         use serde_json::json;
@@ -1953,7 +1975,7 @@ mod tests {
         assert!(h.widget("Set by your organization").is_some(), "the dialog says who set the tolerance");
         // Another tolerance reaching the export is replaced by the organization's and not saved.
         h.app.services.pick_save = Some(Box::new(|_, _| Box::pin(std::future::ready(None))));
-        crate::dialogs_view_dxf::run(&mut h.app, false, 0.5, false).unwrap();
+        crate::dialogs_view_dxf::run(&mut h.app, false, 0.5, false, false).unwrap();
         h.frame();
         assert_eq!(h.app.preferences.view_dxf_tolerance, 0.005);
         assert_eq!(saved(&h.app)["view_dxf_tolerance"], json!(0.1));

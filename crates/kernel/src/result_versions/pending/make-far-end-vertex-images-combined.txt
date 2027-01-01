@@ -1,1 +1,0 @@
-make: the merge's relate step makes one vertex of two images of one point (a sliver edge between two images of one proto vertex, an edge's end beside the crossing its mate ends at), so a merge that refused there now builds (solidcore#3514)

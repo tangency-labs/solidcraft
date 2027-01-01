@@ -143,6 +143,7 @@ use crate::surface::surface::p2::{
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::{BezierPatch, SurfaceCache};
 
+pub(crate) mod side_arcs;
 mod tangent_contacts;
 
 const OP_SING: &str =
@@ -657,7 +658,8 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
     /// normals at least 2 degrees apart and which is not on a curve found already.
     /// The curves are appended to `out`. A candidate below either angle (but at least
     /// `2 tol / modelSize` radians) is traced on probation and kept only as a closed
-    /// transversal loop larger than twice the tolerance (see the module deviations).
+    /// transversal loop larger than twice the tolerance (see the module deviations), or as
+    /// the arc a domain side cuts a proved crossing loop into ([`side_arcs`]).
     ///
     /// # Errors
     ///
@@ -705,6 +707,9 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
         // then rejected (and those start points), with their drop caches; later
         // low-angle start points on them are not traced again.
         let mut rejected_curves: Vec<Curve> = Vec::new();
+        // (a boolean's second try) where a crossing is proved to run, but could not be followed: the
+        // place it is known by, and points along its trace
+        let mut lost: Vec<(side_arcs::Place, Vec<Point3>)> = Vec::new();
         let mut rejected_caches = DropPointCaches::default();
         // The smallest normal angle worth tracing from: on a transversal loop of radius
         // r between surfaces of relative curvature radius R the normals differ by about
@@ -834,13 +839,49 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
             trace_both_ways(k, &mut self.base, start_tsp, &out.curves_3d)?;
 
             // a low-angle start point only yields output when it traced a closed
-            // loop that is not a single point within tolerance
-            let keep_curve = !low_angle_start || self.probation_loop_is_large()?;
+            // loop that is not a single point within tolerance, or an arc of a
+            // crossing that is proved to be one ([`side_arcs`])
+            let mut proved_crossing = None;
+            let mut keep_curve = if !low_angle_start || self.probation_loop_is_large()? {
+                true
+            } else {
+                match side_arcs::find(k, &self.base, &out.curves_3d, &mut drop_caches)? {
+                    side_arcs::Found::Nothing => {}
+                    // (dropped, as a trace that is not proved)
+                    side_arcs::Found::Lost(_) if !k.caches.side_pieces.are_joined() => {}
+                    side_arcs::Found::Lost(place) => {
+                        lost.push((place, side_arcs::samples(&self.base)?));
+                    }
+                    side_arcs::Found::Arc(arc, place) => {
+                        side_arcs::take_as_trace(&mut self.base, arc);
+                        proved_crossing = Some((place, side_arcs::samples(&self.base)?));
+                    }
+                }
+                proved_crossing.is_some()
+            };
 
             // turn m_vCurvePoints into an intersection curve
             let num_curves = out.curves_3d.len();
-            flush_curve(k, &mut self.base, out)?;
+            match flush_curve(k, &mut self.base, out) {
+                // an arc no curve can be made of is dropped like one that is not proved
+                Err(e) if proved_crossing.is_some() && !e.is_unported_or_cancelled() => {
+                    keep_curve = false;
+                }
+                flushed => flushed?,
+            }
             self.base.start_point = None;
+
+            // the surfaces change sides across a proved crossing, whatever the angle at its
+            // first point says
+            if let Some(crossing) = proved_crossing {
+                if keep_curve && out.curves_3d.len() > num_curves {
+                    if let Some(t @ TsectCurveType::Tangent) = out.curve_types.last_mut() {
+                        *t = TsectCurveType::NearTangent;
+                    }
+                } else if k.caches.side_pieces.join(true) {
+                    lost.push(crossing);
+                }
+            }
 
             // drop a probationary curve that is not a transversal loop, and remember it
             // and its start point so nearby start points are not traced again
@@ -878,6 +919,12 @@ impl<'s, 't, O: SolutionObject + 't> AdvSurfaceIntersector<'s, 't, O> {
                 rejected_curves.push(Curve::from(BSplineCurve::create_degenerate_curve(
                     3, surf_pnt,
                 )?));
+            }
+        }
+
+        for (place, trace) in lost {
+            if !place.is_on(k, &out.curves_3d, &mut drop_caches)? {
+                k.caches.side_pieces.lose(trace);
             }
         }
 

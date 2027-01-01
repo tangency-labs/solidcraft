@@ -15,6 +15,16 @@ pub const PREFIX: &str = "/disk/";
 pub const OPFS_PREFIX: &str = "/opfs/";
 /// Paths written here are handed to the user as downloads.
 pub const DOWNLOADS_PREFIX: &str = "/downloads/";
+pub const UPLOAD_PREFIX: &str = "/upload/";
+
+/// The autosave of unsaved work (in OPFS: `recovery.sc` and `recovery.json`), named with
+/// `solidcraft_engine::io::DESIGN_EXT`.
+pub const RECOVERY: &str = "recovery.sc";
+/// The autosaves earlier releases kept, newest first, one per entry of
+/// `solidcraft_engine::io::LEGACY_DESIGN_EXTS` (compatibility shim, docs/compatibility.md): the
+/// newest is recovered when there is no current one.
+pub const LEGACY_RECOVERY: [&str; 1] = ["recovery.solidcraft"];
+pub const RECOVERY_META: &str = "recovery.json";
 
 /// Where what a command wrote to an engine path goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +58,7 @@ pub fn route(path: &str) -> WriteTo {
 pub fn design_save_route(path: &str) -> Result<WriteTo, &'static str> {
     let target = route(path);
     let valid = match target {
-        WriteTo::Opfs => path.strip_prefix(OPFS_PREFIX).is_some_and(|name| !name.is_empty() && !name.contains('/')),
+        WriteTo::Opfs => path.strip_prefix(OPFS_PREFIX).is_some_and(|name| !name.is_empty() && !name.contains('/') && !own_file(name)),
         WriteTo::Disk | WriteTo::Download => true,
         WriteTo::Memory => false,
     };
@@ -228,6 +238,39 @@ pub fn apple_touch(user_agent: &str, touch_points: i32) -> bool {
     ["iPhone", "iPad", "iPod"].iter().any(|d| user_agent.contains(d)) || (user_agent.contains("Macintosh") && touch_points > 1)
 }
 
+/// How much of what only passes through the page (see [`passes_through`]) stays in its memory.
+pub const PASSING_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether the engine's file at `path` was only on its way: an export already handed to the
+/// browser as a download, or a mesh or STEP file (and a glTF file's buffers) that an import has
+/// read into the design. Images, environments, point clouds and designs (one saved as a download
+/// too) are read again by the commands that name them, so they are not counted.
+pub fn passes_through(path: &str) -> bool {
+    (path.starts_with(DOWNLOADS_PREFIX) && !solidcraft_engine::io::is_design_path(path))
+        || (path.starts_with(UPLOAD_PREFIX)
+            && (solidcraft_engine::io::is_step_path(path)
+                || solidcraft_engine::io::is_mesh_path(path)
+                || std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("bin"))))
+}
+
+/// Which files that only pass through to let go of, oldest first, so that those left hold at most
+/// `limit` bytes. The newest stays whatever its size. `held` is (when it was last written, path,
+/// bytes) for each file the page holds, in any order.
+pub fn passing_to_drop(mut held: Vec<(u64, String, u64)>, limit: u64) -> Vec<String> {
+    held.sort_unstable();
+    let mut total = held.iter().map(|(_, _, bytes)| *bytes).fold(0, u64::saturating_add);
+    held.pop();
+    let mut dropped = Vec::new();
+    for (_, path, bytes) in held {
+        if total <= limit {
+            break;
+        }
+        total = total.saturating_sub(bytes);
+        dropped.push(path);
+    }
+    dropped
+}
+
 /// The largest file an upload for `extensions` reads: images go into a canvas, which has a size
 /// limit, so a bigger one is refused before it is read. `None`: the importer checks the file.
 pub fn upload_limit(extensions: &[&str]) -> Option<usize> {
@@ -256,6 +299,33 @@ pub fn is_abort(error_name: &str) -> bool {
     error_name == "AbortError"
 }
 
+/// How a browser's file-dialog error reads for saving: the user closed the dialog, the browser
+/// refused to show it here (no fresh user gesture, a managed policy, an embedded view), or another
+/// failure. Only a refusal falls back to a download; other failures stay errors to show (#28017).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerError {
+    Cancelled,
+    Refused,
+    Failed,
+}
+
+/// What a file-dialog error with this `name` means for saving.
+pub fn picker_error(error_name: &str) -> PickerError {
+    if is_abort(error_name) {
+        PickerError::Cancelled
+    } else if matches!(error_name, "NotAllowedError" | "SecurityError") {
+        PickerError::Refused
+    } else {
+        PickerError::Failed
+    }
+}
+
+/// Where a design is saved when the browser refuses its save dialog: a download of `name`, through
+/// the same route as Download design. The user gets a file on their computer, never nothing (#28017).
+pub fn refused_save_path(name: &str) -> String {
+    format!("{DOWNLOADS_PREFIX}{name}")
+}
+
 /// Why a design stored in the browser can't take the name `name` (trimmed), if it can't: a name
 /// with a slash, `.` or `..` (which the browser's storage refuses), or one SolidCraft keeps for its
 /// own files: `reserved` (the recovered design) and the kept copies.
@@ -267,9 +337,81 @@ pub fn stored_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
         return Some(format!("`{name}` is not a file name"));
     }
     if reserved.contains(&name) || crate::keep::parse_name(name).is_some() {
-        return Some(format!("`{name}` is a name SolidCraft keeps for its own files"));
+        return Some(own_name(name));
     }
     None
+}
+
+fn own_name(name: &str) -> String {
+    format!("`{name}` is a name SolidCraft keeps for its own files")
+}
+
+/// Why a command may not write `path`, if so: it is the recovered design or a kept copy in the
+/// browser's storage, and writing it would lose unsaved work (#35267).
+pub fn own_file_refusal(path: &str) -> Option<String> {
+    let name = path.strip_prefix(OPFS_PREFIX)?;
+    own_file(name).then(|| own_name(name))
+}
+
+/// The stored name of a design saved or brought in as `name`, one the browser's storage takes
+/// and SolidCraft doesn't use for its own files. A design's name may hold slashes, and may be
+/// the autosave's.
+pub fn stored_name(name: &str) -> String {
+    let name = name.replace(['/', '\\'], "-");
+    if !own_file(&name) {
+        return name;
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
+    format!("{stem} design.{ext}")
+}
+
+/// The stored path for `name` that no stored file has (`taken`): `name`, else `name (2)`,
+/// `name (3)`…
+pub fn free_path(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(stem, ext)| (stem, format!(".{ext}")));
+    let first = format!("{OPFS_PREFIX}{name}");
+    if !taken(&first) {
+        return first;
+    }
+    // The stored files are finite, so one of these is free.
+    (2_u64..).map(|i| format!("{OPFS_PREFIX}{stem} ({i}){ext}")).find(|path| !taken(path)).unwrap_or(first)
+}
+
+/// Where Save As puts the design `name` in the browser's storage, where no dialog asks before a
+/// file is replaced: under its own name ([`stored_name`]) when no file has it (`taken`) or the
+/// file is one of the design's `own`, else under the first free numbered name.
+pub fn save_as_path(name: &str, own: &[String], taken: impl Fn(&str) -> bool) -> String {
+    let name = stored_name(name);
+    let path = format!("{OPFS_PREFIX}{name}");
+    if own.contains(&path) { path } else { free_path(&name, taken) }
+}
+
+/// The most names looked up in the browser's storage for one save.
+const MAX_LOOKUPS: usize = 10_000;
+
+/// [`save_as_path`], passing over names the browser's storage itself holds too: another tab may
+/// have stored a file since this one listed its files. `stored` looks a path up in the storage.
+pub async fn unused_save_path<F: std::future::Future<Output = Result<bool, String>>>(
+    name: &str,
+    own: &[String],
+    taken: impl Fn(&str) -> bool,
+    mut stored: impl FnMut(String) -> F,
+) -> Result<String, String> {
+    let mut found: Vec<String> = Vec::new();
+    while found.len() < MAX_LOOKUPS {
+        let path = save_as_path(name, own, |path| taken(path) || found.iter().any(|f| f == path));
+        // `taken` again: this tab may have queued a write to the path during the lookup.
+        if own.contains(&path) || (!stored(path.clone()).await? && !taken(&path)) {
+            return Ok(path);
+        }
+        found.push(path);
+    }
+    Err(format!("{name}: no free name in the browser's storage"))
+}
+
+/// Is `name` a file SolidCraft keeps in the browser's storage for itself?
+fn own_file(name: &str) -> bool {
+    [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).any(|own| own == name) || crate::keep::parse_name(name).is_some()
 }
 
 /// Does a stored-design rename still being stored (`pending`, as old and new names) involve `name`?
@@ -321,7 +463,10 @@ mod web {
     use wasm_bindgen_futures::{JsFuture, spawn_local};
     use web_sys::{FileSystemFileHandle, FileSystemHandle, IdbDatabase, IdbObjectStore, IdbOpenDbRequest, IdbRequest, IdbTransactionMode};
 
-    use super::{HANDLE_MAX_AGE_MS, is_abort, make_id, parse, path, picker_extensions, plan_prune, same_file_repeats, same_name_pairs, save_type};
+    use super::{
+        HANDLE_MAX_AGE_MS, PickerError, make_id, parse, path, picker_error, picker_extensions, plan_prune, refused_save_path, same_file_repeats,
+        same_name_pairs, save_type,
+    };
     use crate::files::{Files, err, read_handle};
 
     const DB: &str = "solidcraft-disk-handles";
@@ -335,12 +480,20 @@ mod web {
     /// Why a dialog gave no file.
     enum Pick {
         Cancelled,
+        /// The browser refused to show the dialog here (no fresh user gesture, a managed policy, an
+        /// embedded view). Saving falls back to a download; opening still reports the error.
+        Refused(String),
         Failed(String),
     }
 
     fn failed(e: JsValue) -> Pick {
         let name = Reflect::get(&e, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_default();
-        if is_abort(&name) { Pick::Cancelled } else { Pick::Failed(err(e)) }
+        let message = err(e);
+        match picker_error(&name) {
+            PickerError::Cancelled => Pick::Cancelled,
+            PickerError::Refused => Pick::Refused(message),
+            PickerError::Failed => Pick::Failed(message),
+        }
     }
 
     /// Can this page show the browser's file dialogs and write to the files they pick?
@@ -392,8 +545,8 @@ mod web {
     }
 
     /// "Save to computer…" for a design kept in the browser: write a copy of `bytes` to a file the
-    /// user picks (call in the click), or download it where the browser can't pick one. The design
-    /// itself stays where it is.
+    /// user picks (call in the click), or download it where the browser can't pick one or refuses
+    /// to. The design itself stays where it is.
     pub fn save_copy(files: &Rc<Files>, name: &str, bytes: Vec<u8>) {
         if !supported() {
             if let Err(e) = crate::files::download(name, &bytes) {
@@ -401,7 +554,8 @@ mod web {
             }
             return;
         }
-        let promise = start_picker("showSaveFilePicker", &save_options(name));
+        let name = name.to_string();
+        let promise = start_picker("showSaveFilePicker", &save_options(&name));
         let files = files.clone();
         spawn_local(async move {
             let r = async {
@@ -413,15 +567,26 @@ mod web {
             match r.await {
                 Ok(saved) => files.say(format!("Saved a copy to {saved}"), false),
                 Err(Pick::Cancelled) => {}
+                Err(Pick::Refused(e)) => {
+                    // The browser won't show its save dialog here: hand over the copy as a download.
+                    log::warn!("the browser refused its save dialog: {e}; saving {name} as a download instead");
+                    match crate::files::download(&name, &bytes) {
+                        Ok(()) => files.say(format!("Saved a copy as a download: {name}"), false),
+                        Err(error) => files.say(format!("save to computer: {e}; saving a download failed: {error}"), true),
+                    }
+                }
                 Err(Pick::Failed(e)) => files.say(format!("save to computer: {e}"), true),
             }
         });
     }
 
     /// Save As, step one: show the browser's save dialog (call in the click). The answer is the
-    /// engine path the design is saved to, `None` when the dialog was closed.
+    /// engine path the design is saved to, `None` when the dialog was closed. If the browser
+    /// refuses to show it here, the answer is a download path instead (#28017).
     pub fn pick_save(files: &Rc<Files>, name: &str) -> impl std::future::Future<Output = Option<String>> + use<> {
-        let promise = start_picker("showSaveFilePicker", &save_options(name));
+        let fallback = refused_save_path(name);
+        let name = name.to_string();
+        let promise = start_picker("showSaveFilePicker", &save_options(&name));
         let files = files.clone();
         async move {
             let handle = match promise {
@@ -434,6 +599,13 @@ mod web {
             match handle {
                 Ok(h) => Some(register(&h)),
                 Err(Pick::Cancelled) => None,
+                Err(Pick::Refused(e)) => {
+                    // The browser won't show its save dialog here: write the design as a download, so
+                    // the save is kept. The existing Save As flow marks it saved once that write ends.
+                    log::warn!("the browser refused its save dialog: {e}; saving {name} as a download instead");
+                    files.say(format!("The browser did not allow its save dialog here; saving {name} as a download instead."), false);
+                    Some(fallback)
+                }
                 Err(Pick::Failed(e)) => {
                     files.say(format!("save: {e}"), true);
                     None
@@ -459,6 +631,11 @@ mod web {
             match r.await {
                 Ok((h, bytes)) => Some(arrive(&h, bytes)),
                 Err(Pick::Cancelled) => None,
+                Err(Pick::Refused(e)) => {
+                    // Opening has no download fallback: a refused Open dialog is still an error.
+                    files.say(format!("open: {e}"), true);
+                    None
+                }
                 Err(Pick::Failed(e)) => {
                     files.say(format!("open: {e}"), true);
                     None
@@ -714,6 +891,42 @@ mod web {
 mod tests {
     use super::*;
 
+    #[test]
+    fn files_that_only_pass_through_are_let_go_oldest_first() {
+        let drop = |files: &[(u64, &str, u64)]| passing_to_drop(files.iter().map(|(at, p, n)| (*at, p.to_string(), *n)).collect(), 100);
+        assert!(drop(&[]).is_empty());
+        assert!(drop(&[(1, "/upload/z.stl", 40)]).is_empty());
+        assert!(drop(&[(2, "/upload/a.stl", 40), (1, "/upload/z.stl", 40)]).is_empty());
+        // 120 bytes, all seen for the first time: the first one in goes, not the first by name.
+        assert_eq!(drop(&[(3, "/downloads/b.stl", 40), (2, "/upload/a.stl", 40), (1, "/upload/z.stl", 40)]), ["/upload/z.stl"]);
+        // One larger than the limit stays while it is the newest, and takes the others' place.
+        assert_eq!(
+            drop(&[(3, "/downloads/b.stl", 40), (2, "/upload/a.stl", 40), (4, "/upload/large.step", 500)]),
+            ["/upload/a.stl", "/downloads/b.stl"]
+        );
+        // Written again, a file is the newest: the one exported in between goes.
+        assert!(drop(&[(1, "/downloads/a.step", 10), (2, "/downloads/b.step", 20)]).is_empty());
+        assert_eq!(drop(&[(3, "/downloads/a.step", 90), (2, "/downloads/b.step", 20)]), ["/downloads/b.step"]);
+    }
+
+    #[test]
+    fn only_exports_and_imported_geometry_pass_through() {
+        for path in ["/downloads/part.step", "/upload/part.stl", "/upload/part.STEP", "/upload/scene.bin"] {
+            assert!(passes_through(path), "{path}");
+        }
+        for path in [
+            "/upload/part.sc",
+            "/downloads/part.sc",
+            "/upload/sky.hdr",
+            "/upload/photo.png",
+            "/opfs/part.sc",
+            "/disk/18f-2a/part.sc",
+            "/linked/part.stl",
+        ] {
+            assert!(!passes_through(path), "{path}");
+        }
+    }
+
     /// A renamed design is refused a name the browser's storage can't hold or the app keeps for
     /// its own files, so the rename can't lose it.
     #[test]
@@ -727,6 +940,89 @@ mod tests {
         for name in ["Bracket v2.sc", "..sc", ".hidden.sc", "recovery copy.sc", "keep-notes.sc"] {
             assert_eq!(stored_name_refusal(name, &reserved), None, "`{name}` is a design's own name");
         }
+    }
+
+    /// Save As into the browser's storage and a design brought in from the computer take their
+    /// name from the design: one the storage can't hold, or one SolidCraft keeps for its own
+    /// files, would fail to save, or be taken for the autosave and deleted with it.
+    #[test]
+    fn a_design_is_stored_under_a_name_of_its_own() {
+        let kept = crate::keep::design_file("p1-a1");
+        for (given, stored) in [
+            ("1/4 bracket.sc", "1-4 bracket.sc"),
+            ("a\\b.sc", "a-b.sc"),
+            ("recovery.sc", "recovery design.sc"),
+            ("recovery.solidcraft", "recovery design.solidcraft"),
+            ("recovery.json", "recovery design.json"),
+            (kept.as_str(), "keep-p1-a1 design.sc"),
+            ("Bracket.sc", "Bracket.sc"),
+            ("recovery.scprt", "recovery.scprt"),
+            ("keep-notes.sc", "keep-notes.sc"),
+        ] {
+            assert_eq!(stored_name(given), stored, "{given}");
+            let path = format!("{OPFS_PREFIX}{}", stored_name(given));
+            assert_eq!(design_save_route(&path), Ok(WriteTo::Opfs), "{given} is saved");
+        }
+        for own in ["recovery.sc", "recovery.json", "recovery.solidcraft", kept.as_str()] {
+            assert!(design_save_route(&format!("{OPFS_PREFIX}{own}")).is_err(), "a design is never saved over {own}");
+        }
+    }
+
+    /// #35267: an export to `/opfs/recovery.sc` replaced the recovered design.
+    #[test]
+    fn a_command_does_not_write_the_files_the_app_keeps_for_itself() {
+        let (kept, kept_meta) = (crate::keep::design_file("p1-a1"), crate::keep::meta_file("p1-a1"));
+        for name in ["recovery.sc", "recovery.json", "recovery.solidcraft", &kept, &kept_meta] {
+            assert!(own_file_refusal(&format!("{OPFS_PREFIX}{name}")).is_some_and(|why| why.contains(name)), "`{name}` is refused");
+        }
+        // Only those names, and only in the browser's storage.
+        for path in [
+            "/opfs/plate.sc",
+            "/opfs/recovery design.sc",
+            "/opfs/keep-notes.sc",
+            "/downloads/recovery.sc",
+            "/upload/recovery.sc",
+            "/disk/18f-2a/recovery.sc",
+        ] {
+            assert_eq!(own_file_refusal(path), None, "{path}");
+        }
+    }
+
+    /// The browser's storage has no dialog to ask before a file is replaced, and every new
+    /// design is named Untitled: Save As takes a name only its own file has.
+    #[test]
+    fn save_as_does_not_replace_another_stored_design() {
+        let stored = ["/opfs/Untitled.sc", "/opfs/Untitled (2).sc", "/opfs/Bracket.sc"].map(String::from);
+        let taken = |path: &str| stored.iter().any(|s| s == path);
+        assert_eq!(save_as_path("Untitled.sc", &[], taken), "/opfs/Untitled (3).sc");
+        assert_eq!(save_as_path("Plate.sc", &[], taken), "/opfs/Plate.sc");
+        // The design's own file, and a drawing's, are saved over.
+        let own = ["/opfs/Bracket.sc".to_string()];
+        assert_eq!(save_as_path("Bracket.sc", &own, taken), "/opfs/Bracket.sc");
+        assert_eq!(save_as_path("Untitled.sc", &own, taken), "/opfs/Untitled (3).sc");
+    }
+
+    /// A file another tab stored is not in this tab's list: Save As looks in the storage itself.
+    #[test]
+    fn save_as_does_not_replace_a_design_another_tab_stored() {
+        fn now<T>(future: impl std::future::Future<Output = T>) -> T {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::pin::pin!(future).poll(&mut context) {
+                std::task::Poll::Ready(out) => out,
+                std::task::Poll::Pending => panic!("the lookup here never waits"),
+            }
+        }
+        let others = ["/opfs/Untitled.sc", "/opfs/Untitled (2).sc", "/opfs/Bracket.sc"];
+        let stored = |path: String| std::future::ready(Ok::<_, String>(others.contains(&path.as_str())));
+        let unlisted = |_: &str| false;
+        assert_eq!(now(unused_save_path("Untitled.sc", &[], unlisted, stored)).as_deref(), Ok("/opfs/Untitled (3).sc"));
+        assert_eq!(now(unused_save_path("Plate.sc", &[], unlisted, stored)).as_deref(), Ok("/opfs/Plate.sc"));
+        let own = ["/opfs/Bracket.sc".to_string()];
+        assert_eq!(now(unused_save_path("Bracket.sc", &own, unlisted, stored)).as_deref(), Ok("/opfs/Bracket.sc"));
+        let listed = |path: &str| path == "/opfs/Untitled (3).sc";
+        assert_eq!(now(unused_save_path("Untitled.sc", &[], listed, stored)).as_deref(), Ok("/opfs/Untitled (4).sc"));
+        let blocked = |_: String| std::future::ready(Err::<bool, _>("blocked".to_string()));
+        assert_eq!(now(unused_save_path("Plate.sc", &[], unlisted, blocked)), Err("blocked".to_string()));
     }
 
     /// While A.sc is being renamed to C.sc, nothing else may rename to or from either name, or
@@ -949,5 +1245,25 @@ mod tests {
         assert!(is_abort("AbortError"));
         assert!(!is_abort("NotAllowedError"));
         assert!(!is_abort("SecurityError"));
+    }
+
+    /// #28017: the browser refusing its save dialog falls back to a download, while closing the
+    /// dialog stays a cancel and any other failure stays an error to show.
+    #[test]
+    fn a_refused_save_dialog_falls_back_to_a_download() {
+        use PickerError::{Cancelled, Failed, Refused};
+        assert_eq!(picker_error("NotAllowedError"), Refused);
+        assert_eq!(picker_error("SecurityError"), Refused);
+        assert_eq!(picker_error("AbortError"), Cancelled);
+        assert_eq!(picker_error("InvalidStateError"), Failed);
+        assert_eq!(picker_error(""), Failed);
+
+        let drawing = format!("Plan.{}", solidcraft_engine::io::DRAWING_EXT);
+        for name in ["Untitled.sc", "Plate.solidcraft", "Frame.scprt", "Frame.scasm", drawing.as_str()] {
+            let path = refused_save_path(name);
+            assert_eq!(path, format!("/downloads/{name}"));
+            assert_eq!(route(&path), WriteTo::Download, "{name} is a download");
+            assert_eq!(design_save_route(&path), Ok(WriteTo::Download), "{name} is saved as a download");
+        }
     }
 }

@@ -1459,6 +1459,17 @@ fn tail_curve_curve<O: ClassObject, S: Copy>(
         solution.start.solution_value = ci.deviation;
         *solution.start.param_mut(0)? = ci.my_param;
         *solution.start.param_mut(1)? = ci.other_param;
+        // Where the curves run along each other, as at the top of a bar a plane touches,
+        // the solve can end far along them from the surf/surf/surf point. The curves are
+        // cut at the solution, so the point goes there too, or the two edges would share
+        // the stretch between.
+        if out.sss_point_flag {
+            if let Some(p) = ignored(src_curve.evaluate_point(k, ci.my_param))? {
+                if p.distance(out.sss_point) > 0.5 * xsect_tol_3d {
+                    out.sss_point = p;
+                }
+            }
+        }
     }
     // (else upstream only warns: refined curve/edge intersection failed)
     Ok(true)

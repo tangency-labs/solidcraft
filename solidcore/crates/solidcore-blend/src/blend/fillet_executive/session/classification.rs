@@ -8,7 +8,8 @@ use crate::intersect::curve_class::p5::ClassGeometryMut;
 use crate::intersect::point_class::ClassGeometry;
 use crate::math::Point3;
 use crate::query::face::p2::{
-    curve_on_classify_mut, CurveOnClassifyBrep, CurveOnClassifyObjects, FaceBrep,
+    curve_on_classify_mut, curve_on_classify_mut_keeping, CurveOnClassifyBrep,
+    CurveOnClassifyObjects, FaceBrep, FaceClassifyCaches,
 };
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
@@ -344,6 +345,10 @@ impl CurveOnClassifyObjects<FilletClassObject> for ObjectsMut<'_> {
             _ => None,
         }
     }
+    /// The target's vertices, edges and faces are read from the target itself.
+    fn direct_brep_boundary(&self) -> bool {
+        true
+    }
 }
 
 impl CurveOnClassifyBrep<FilletClassObject> for ObjectsMut<'_> {
@@ -389,21 +394,16 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for Context<'_> 
     ) -> crate::error::Result<
         Vec<crate::intersect::curve_class::p1::CurveInterval<FilletClassObject>>,
     > {
-        let mut cc = crate::intersect::curve_class::p1::CurveClassification::new(k);
-        cc.reset(
+        classify_free_curve_on_face(
             k,
-            &crate::intersect::curve_class::p2::ResetOptions {
-                curve: Some(FilletClassObject::FreeCurve(0)),
-                interval: Some(interval),
-                uv_curve: uv_curve.map(|_| FilletClassObject::FreeCurve(1)),
-                zone_tol_3d,
-                ..crate::intersect::curve_class::p2::ResetOptions::default()
-            },
-        )?;
-        let mut objects = ObjectsMut::new(target, pseudo);
-        objects.free = [Some(curve), uv_curve];
-        curve_on_classify_mut(k, face, &mut objects, true, &mut cc, true, false, true)?;
-        Ok(cc.intervals().to_vec())
+            target,
+            pseudo,
+            face,
+            curve,
+            interval,
+            uv_curve,
+            zone_tol_3d,
+        )
     }
     fn corner_type(
         &self,
@@ -426,6 +426,59 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for Context<'_> 
     fn corners(&self) -> crate::blend::fillet_geom::p1::CornerLookup<'_> {
         crate::blend::fillet_geom::p1::CornerLookup::table(self.corners)
     }
+}
+
+/// Classifies an attached rail against `face` of `target`, keeping in `faces` what it reads of
+/// the whole face for the next rail (#36542). Pinned by
+/// `rails_on_one_face_meet_only_the_vertices_near_them`: without it each rail is classified
+/// against every vertex and edge of the face.
+///
+/// # Errors
+/// Those of [`curve_on_classify_mut`].
+pub(super) fn classify_rail(
+    k: &crate::kernel::Kernel,
+    target: &mut Brep,
+    pseudo: &Brep,
+    face: FaceId,
+    cc: &mut crate::intersect::curve_class::p1::CurveClassification<FilletClassObject>,
+    faces: &mut FaceClassifyCaches,
+) -> crate::error::Result<()> {
+    let mut objects = ObjectsMut::new(target, pseudo);
+    curve_on_classify_mut_keeping(k, face, &mut objects, true, cc, true, false, true, faces)
+        .map(|_| ())
+}
+
+/// Classifies a free 3D curve (and optional face UV curve) against `face` of `target`.
+///
+/// # Errors
+/// Those of [`curve_on_classify_mut`] and [`CurveClassification::reset`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_free_curve_on_face(
+    k: &crate::kernel::Kernel,
+    target: &mut Brep,
+    pseudo: &Brep,
+    face: FaceId,
+    curve: &Curve,
+    interval: crate::geom::extent1d::Extent1d,
+    uv_curve: Option<&Curve>,
+    zone_tol_3d: f64,
+) -> crate::error::Result<Vec<crate::intersect::curve_class::p1::CurveInterval<FilletClassObject>>>
+{
+    let mut cc = crate::intersect::curve_class::p1::CurveClassification::new(k);
+    cc.reset(
+        k,
+        &crate::intersect::curve_class::p2::ResetOptions {
+            curve: Some(FilletClassObject::FreeCurve(0)),
+            interval: Some(interval),
+            uv_curve: uv_curve.map(|_| FilletClassObject::FreeCurve(1)),
+            zone_tol_3d,
+            ..crate::intersect::curve_class::p2::ResetOptions::default()
+        },
+    )?;
+    let mut objects = ObjectsMut::new(target, pseudo);
+    objects.free = [Some(curve), uv_curve];
+    curve_on_classify_mut(k, face, &mut objects, true, &mut cc, true, false, true)?;
+    Ok(cc.intervals().to_vec())
 }
 
 #[cfg(test)]

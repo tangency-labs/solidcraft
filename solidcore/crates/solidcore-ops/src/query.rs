@@ -178,6 +178,14 @@ impl<'a> Query<'a> {
         self.inner.edge_distance(e, vec3(p), sag)
     }
 
+    /// As [`Query::edge_distance`], from `points`, the edge's own [`Query::edge_points`] taken
+    /// once by a caller measuring many points from one edge: the same answer, bit for bit.
+    #[must_use]
+    pub fn edge_distance_from(&self, e: usize, points: &[(f64, Vec3)], p: Vec3) -> Option<f64> {
+        self.inner
+            .edge_distance_from(e, points.iter().map(|(t, q)| (*t, vec3(*q))), vec3(p))
+    }
+
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     #[must_use]
     pub fn face_uv(&self, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]> {
@@ -194,6 +202,20 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
         self.inner.face_point(f, uv).map(record_vec3)
+    }
+
+    /// The foot of `p` on face `f`'s surface sought from `near`, and how far `p` lies from it
+    /// (the kernel's projection, however far `p` lies); `None` where it does not settle.
+    #[must_use]
+    pub fn face_foot(&self, f: usize, p: Vec3, near: [f64; 2]) -> Option<([f64; 2], f64)> {
+        self.inner.face_foot(f, vec3(p), near)
+    }
+
+    /// Whether face `f` holds its parameters `uv` (the kernel's exact even–odd rule on its
+    /// pcurves); `None` where the rule does not answer (`uv` within rounding of a loop).
+    #[must_use]
+    pub fn face_holds_uv(&self, f: usize, uv: [f64; 2]) -> Option<bool> {
+        self.inner.face_holds_uv(f, uv)
     }
 
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
@@ -300,6 +322,14 @@ impl<'a> Query<'a> {
             .inner
             .closest_in_ball_known(vec3(center), radius, accept);
         (best.map(|(d, f, q)| (d, f, record_vec3(q))), untested)
+    }
+
+    /// Whether manifold edge `e` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians
+    /// ([`k::Query::sharp_edge_side`]).
+    #[must_use]
+    pub fn sharp_edge_side(&self, e: usize, min_angle_rad: f64, accept: f64) -> Option<bool> {
+        self.inner.sharp_edge_side(e, min_angle_rad, accept)
     }
 
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by

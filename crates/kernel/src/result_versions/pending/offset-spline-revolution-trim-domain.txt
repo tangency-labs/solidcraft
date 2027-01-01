@@ -1,1 +1,0 @@
-offset: Delete Face heals a revolved face on a spline profile, with its window in another period, over the profile's own knot domain (#28946)

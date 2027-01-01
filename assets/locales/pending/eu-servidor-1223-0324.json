@@ -1,0 +1,30 @@
+{
+  "eu": {
+    "config.parameter_origin": "{parameter} ({feature}, {input})",
+    "radial.add": "Gehitu tresna bat",
+    "radial.context": "Menua",
+    "radial.down": "Mugitu behera",
+    "radial.empty": "Ez da tresnarik hautatu",
+    "radial.filter": "Iragazi tresnak",
+    "radial.limit": "Gehienez zortzi tresna. Modeloaren eta bozetoaren menuak bereizita gordetzen dira.",
+    "radial.model": "Modeloa",
+    "radial.remove": "Kendu",
+    "radial.restore": "Berrezarri tresna lehenetsiak",
+    "radial.sketch": "Bozetoa",
+    "radial.title": "Pertsonalizatu testuinguru-menu erradiala",
+    "radial.tools": "Tresnak, goitik erlojuaren orratzen noranzkoan",
+    "radial.up": "Mugitu gora",
+    "ui.loft_section_curves_one": "{source}, {count} kurba",
+    "ui.loft_section_curves_other": "{source}, {count} kurba",
+    "ui.loft_section_edges_one": "{source}, {count} ertz",
+    "ui.loft_section_edges_other": "{source}, {count} ertz",
+    "ui.loft_section_face": "{body}, aurpegia",
+    "ui.loft_section_move_up": "Mugitu gora",
+    "ui.loft_section_move_up_joins": "Gora mugituta, sekzio hau eta ondoko bat bozeto berean daude, ondoz ondo, eta sekzio bakar bihurtzen dira",
+    "ui.loft_section_point": "{sketch}, puntua",
+    "ui.loft_section_profiles_one": "{source}, profil {count}",
+    "ui.loft_section_profiles_other": "{source}, {count} profil",
+    "ui.loft_sections": "Sekzioak",
+    "ui.loft_sections_reverse": "Alderantzikatu ordena"
+  }
+}

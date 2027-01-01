@@ -363,6 +363,9 @@ impl JsonSchema for InsidePlane {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CreateKeys {
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
     /// Open Model view to edit in; defaults to the focused or most recent Model view.
     #[serde(default)]
     #[schemars(range(min = 1, max = 9007199254740992_u64))]
@@ -461,7 +464,7 @@ impl<'de> Deserialize<'de> for CreateParams {
         if !face && let Some(keys) = value.as_object_mut() {
             keys.remove("project_edges");
         }
-        serde_path_to_error::deserialize(&value).map(CreateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(CreateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -578,8 +581,8 @@ pub struct ConstructionResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Delete curves, points and constraints (dimensions too) from a sketch, by id; a sketch's
-/// wires and linked geometry too. The sketch origin cannot be deleted. One undo step.
+/// Delete curves, points, constraints (dimensions too) and sketch patterns from a sketch, by id;
+/// a sketch's wires and linked geometry too. The sketch origin cannot be deleted. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = entities_required)]
 pub struct DeleteParams {
@@ -589,7 +592,8 @@ pub struct DeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
-    /// What to delete: curve, point, constraint, wire, link or group ids. A group's id, or its
+    /// What to delete: curve, point, constraint, wire, link, group or sketch pattern ids.
+    /// A pattern goes with its copies; its sources stay. A group's id, or its
     /// axis line, ungroups the group (its curves stay); deleting a group's last member deletes
     /// the group and its axis.
     #[serde(default, deserialize_with = "entities", skip_serializing_if = "Option::is_none")]
@@ -611,6 +615,10 @@ pub struct DeleteResult {
     /// what remained of each is normal geometry now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken_links: Vec<BrokenLink>,
+    /// The ids of the sketch patterns the delete released: the copies left are ordinary geometry
+    /// now, and no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -918,7 +926,8 @@ fn drag_required(schema: &mut Schema) {
 /// Drag a sketch point or curve from where it was grabbed to a position: points and the
 /// material point grabbed on a line move toward it within the design constraints, and when exact
 /// placement is impossible, bounded feasible steps minimize the cursor distance. Splines slide
-/// by `to` minus `from`; a circle or arc grabbed on its edge takes the radius to `to`. Long
+/// by `to` minus `from`; a circle or arc grabbed on its edge takes the radius to `to`, or moves by `to` minus `from`
+/// when the constraints hold its radius. Long
 /// moves keep the solution branch, and arcs cannot sweep through their starts. With
 /// `live: true` (one frame of a drag; such calls are not checked against this schema yet), later
 /// features stay stale until `sketch.drag_end`, and `dof` stays from before the drag.
@@ -1080,7 +1089,7 @@ impl<'de> Deserialize<'de> for DimensionTextParams {
         {
             keys.remove("at");
         }
-        serde_path_to_error::deserialize(&value).map(DimensionTextParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(DimensionTextParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

@@ -1,1 +1,0 @@
-blend: equal-radius rounds at slot mouths keep the wall foot and its ends together and build tangent runouts (solidcore #3750)

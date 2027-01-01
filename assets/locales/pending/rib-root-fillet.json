@@ -1,0 +1,10 @@
+{
+  "ar": { "ui.rib_root_fillet": "تقويس القاعدة" },
+  "de": { "ui.rib_root_fillet": "Fußrundung" },
+  "en": { "ui.rib_root_fillet": "Root fillet" },
+  "he": { "ui.rib_root_fillet": "עיגול בבסיס" },
+  "ja": { "ui.rib_root_fillet": "根元のフィレット" },
+  "ko": { "ui.rib_root_fillet": "밑면 필렛" },
+  "vi": { "ui.rib_root_fillet": "Bo chân gân" },
+  "zh": { "ui.rib_root_fillet": "根部圆角" }
+}

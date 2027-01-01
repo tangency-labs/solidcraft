@@ -1,1 +1,0 @@
-exchange: a short-edge heal edit that is kept no longer carries the missing UV trims and edge tolerance raises that the checks of the body before it made; they are kept only when the edit is refused (#32995)

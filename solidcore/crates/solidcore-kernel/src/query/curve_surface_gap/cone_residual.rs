@@ -943,6 +943,25 @@ impl Setup<'_> {
             a1 + EFF_ZERO_DEG - 2.0 * e,
             a0 + 360.0 - EFF_ZERO_DEG + 2.0 * e,
         ];
+        // `PolarConverter::convert_to_polar_parameter` (#34632) shifts an angle wrapped above
+        // `a1` down by 360° whenever `a0 - (x - 360) < x - a1`, keeping it on the nearer side
+        // of `[a0, a1]` (so linear clamping in `Cone::evaluate_step_into` clamps to `a0` instead
+        // of jumping across the arc to `a1`). Split `outside` at its midpoint with slack `s_mid`
+        // so both branches remain soundly enclosed near the tie.
+        let mid_gap = 0.5 * (a1 + a0 + 360.0);
+        let s_mid = slack(a0.abs() + a1.abs() + 360.0);
+        let outside_ranges: [[f64; 2]; 2] = if outside[0] <= outside[1] && mid_gap.is_finite() {
+            let hi = [outside[0], outside[1].min(mid_gap + s_mid)];
+            let lo_start = outside[0].max(mid_gap - s_mid);
+            let lo = if lo_start <= outside[1] {
+                [lo_start - 360.0 - e, outside[1] - 360.0 + e]
+            } else {
+                [1.0, 0.0]
+            };
+            [hi, lo]
+        } else {
+            [outside, [1.0, 0.0]]
+        };
         for &[lo, hi] in &scratch.vs {
             let (ilo, ihi) = (lo.max(a0 - z), hi.min(a1 + z));
             if ilo <= ihi {
@@ -953,7 +972,9 @@ impl Setup<'_> {
             for part in [below, above] {
                 if part[0] <= part[1] {
                     representatives(part, [a0 - z, a1 + z], &mut scratch.xs);
-                    representatives(part, outside, &mut scratch.xs);
+                    for range in outside_ranges {
+                        representatives(part, range, &mut scratch.xs);
+                    }
                 }
             }
         }
@@ -3403,12 +3424,53 @@ mod tests {
             "within={within} bound_exact={bound_exact:?}"
         );
         assert!(
-            !within,
-            "before-trim must match TrimPair residual on r=1e-4 cylinder"
+            within,
+            "the exact ruling lies on the r=1e-4 cylinder, bound={bound_exact:?}"
         );
         assert!(
-            bound_nudged.is_some_and(|b| b > tol),
+            bound_nudged.is_some_and(|b| b <= tol),
             "nudged trim bound={bound_nudged:?}"
         );
+    }
+
+    /// #34632: a tiny partial cylinder (`r = 1e-4`, `[0°, 90°]`) far from the origin or at
+    /// large coordinates must not have its polar conversion wrap an angle just below `a0` to
+    /// `a0 + 360°` and clamp to `a1` (jumping across the entire 90° arc, `r * pi/2 = 1.57e-4`).
+    #[test]
+    fn tiny_partial_cylinder_far_from_origin_keeps_tight_residual() {
+        use crate::surface::surface::{Surface, SurfaceKind};
+        let k = Kernel::default();
+        for (label, origin) in [
+            ("60 m", Vec3::new(57_000.0, 37_000.0, 12_500.0)),
+            ("far origin", Vec3::new(100_003.0, -199_997.0, 50_000.0)),
+        ] {
+            for (s0, s1) in [(0.0, 90.0), (270.0, 360.0), (-45.0, 45.0)] {
+                let mut cyl = Cone::new_cylinder_bounded(
+                    origin,
+                    Vec3::X,
+                    Vec3::Y,
+                    1.0e-4,
+                    s0,
+                    s1,
+                    22.0,
+                    false,
+                    false,
+                    true,
+                );
+                cyl.make_nurb(&k).unwrap();
+                let s = Surface::from(cyl);
+                let SurfaceKind::Cone(c) = s.kind() else {
+                    unreachable!()
+                };
+                let (net, _) = nets(&k, &s, 1.0e-5);
+                let bound = super::cone_net_residual(&k, c, &net)
+                    .unwrap()
+                    .expect("bound must exist");
+                assert!(
+                    bound < 1.0e-6,
+                    "{label} [{s0}, {s1}]: residual {bound:e} jumped across the arc"
+                );
+            }
+        }
     }
 }
