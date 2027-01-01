@@ -17195,6 +17195,79 @@ fn a_ball_with_its_seam_off_the_sphere_stays_sound_in_our_own_export() {
     }
 }
 
+/// So does one with a flat across that seam, whose seam our own export leaves out too: the face is then
+/// bounded by the flat's rim and the lone pole vertex.
+#[test]
+fn a_ball_with_a_flat_across_its_loose_seam_stays_sound_in_our_own_export() {
+    let (r, accuracy) = (10.0_f64, 1e-3);
+    // The flat is the disc of radius 6 at x = 8; the seam runs in the plane y = 0 from pole to pole.
+    for off in [3e-4, 4e-4] {
+        let far = r + off;
+        let mut text = format!(
+            "{HEAD}#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=DIRECTION('',(0.,0.,1.));
+#3=DIRECTION('',(1.,0.,0.));
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5=SPHERICAL_SURFACE('',#4,{r:?});
+#6=CARTESIAN_POINT('',(0.,0.,{far:?}));
+#7=VERTEX_POINT('',#6);
+#8=CARTESIAN_POINT('',(0.,0.,-{far:?}));
+#9=VERTEX_POINT('',#8);
+#10=CARTESIAN_POINT('',(8.,0.,6.));
+#11=VERTEX_POINT('',#10);
+#12=CARTESIAN_POINT('',(8.,0.,-6.));
+#13=VERTEX_POINT('',#12);
+#14=DIRECTION('',(0.,1.,0.));
+#15=AXIS2_PLACEMENT_3D('',#1,#14,#2);
+#16=CIRCLE('',#15,{far:?});
+#17=EDGE_CURVE('',#7,#11,#16,.T.);
+#18=EDGE_CURVE('',#13,#9,#16,.T.);
+#19=CARTESIAN_POINT('',(8.,0.,0.));
+#20=DIRECTION('',(-1.,0.,0.));
+#21=AXIS2_PLACEMENT_3D('',#19,#20,#2);
+#22=CIRCLE('',#21,6.);
+#23=EDGE_CURVE('',#11,#13,#22,.T.);
+#24=EDGE_CURVE('',#13,#11,#22,.T.);
+#25=ORIENTED_EDGE('',*,*,#17,.T.);
+#26=ORIENTED_EDGE('',*,*,#23,.T.);
+#27=ORIENTED_EDGE('',*,*,#18,.T.);
+#28=ORIENTED_EDGE('',*,*,#18,.F.);
+#29=ORIENTED_EDGE('',*,*,#24,.T.);
+#30=ORIENTED_EDGE('',*,*,#17,.F.);
+#31=EDGE_LOOP('',(#25,#26,#27,#28,#29,#30));
+#32=FACE_OUTER_BOUND('',#31,.T.);
+#33=ADVANCED_FACE('',(#32),#5,.T.);
+#34=AXIS2_PLACEMENT_3D('',#19,#3,#2);
+#35=PLANE('',#34);
+#36=ORIENTED_EDGE('',*,*,#24,.F.);
+#37=ORIENTED_EDGE('',*,*,#23,.F.);
+#38=EDGE_LOOP('',(#36,#37));
+#39=FACE_OUTER_BOUND('',#38,.T.);
+#40=ADVANCED_FACE('',(#39),#35,.T.);
+#41=CLOSED_SHELL('',(#33,#40));
+#42=MANIFOLD_SOLID_BREP('Ball',#41);
+#43=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#44=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#45=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#46=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({accuracy:?}),#43,'distance_accuracy_value','');
+#47=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#46))GLOBAL_UNIT_ASSIGNED_CONTEXT((#43,#44,#45))REPRESENTATION_CONTEXT('',''));
+#48=SHAPE_REPRESENTATION('',(#42),#47);
+{TAIL}"
+        );
+        // The ball less the cap of height 2 beyond the flat.
+        let want = std::f64::consts::PI * (4.0 / 3.0 * r * r * r - 4.0 * (3.0 * r - 2.0) / 3.0);
+        for trip in 0..3 {
+            let imp = step_import(&text).unwrap();
+            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed && imp.bodies[0].refused.is_none(), "{off}, trip {trip}: {:?}", imp.warnings);
+            let body = &imp.bodies[0].body;
+            assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{off}, trip {trip}: {:?}", imp.warnings);
+            assert!(rel(measure(body).unwrap().volume, want) < 1e-3, "{off}, trip {trip}");
+            text = step_export(&[body], "ball").unwrap();
+            assert_eq!(text.matches("VERTEX_LOOP(").count(), 1, "{off}, trip {trip}: {text}");
+        }
+    }
+}
+
 /// Writes the CLOSED_SHELL of a prism to `s`, its entities numbered on from `next`: `corners` is its
 /// outline at the bottom, counter-clockwise from above, then at the top, each side a PLANE, but the one
 /// from corner `round.0` a quarter round about the point `round.1`.

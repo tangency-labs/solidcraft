@@ -163,8 +163,9 @@ const STATED_GAP_MARGIN: f64 = 1.02;
 /// check asks: `own`, or more where a vertex lies off its edges' ends, or a lone vertex loop's off
 /// its face, by a gap the reader covers only up to the stated accuracy ([`cover_use_ends`]). A
 /// use ends at the nearest point of its face's surface here: the reader makes the pcurves again.
-/// A whole ball's seam may be left out of the file, so its ends count by their distance from the
-/// poles alone, not by what the seam's own gap would cover.
+/// A ball's seam may be left out of the file, a whole ball's or that of one with holes across it, so
+/// its ends at the poles count by their distance from them alone, not by what the seam's own gap
+/// would cover.
 pub(crate) fn accuracy_for_vertices(brep: &Brep, own: f64) -> f64 {
     let nearest = |surface: &SurfaceEval, p: Vec3, near: Option<[f64; 2]>| surface.project(p, near, f64::INFINITY).and_then(|q| surface.point(q));
     let at_ends =
@@ -175,12 +176,7 @@ pub(crate) fn accuracy_for_vertices(brep: &Brep, own: f64) -> f64 {
         let surface = SurfaceEval::new(face.parameters()).ok()?;
         Some(least_vertex_tolerance(nearest(&surface, p, None)?.dist(p), p))
     });
-    let poles = brep.faces.iter().filter_map(|face| ball_seam(brep, face)).flat_map(|(ends, poles)| {
-        ends.into_iter().filter_map(move |v| {
-            let p = v3(brep.vertices.get(v as usize)?.point);
-            Some(least_vertex_tolerance(poles.iter().map(|q| q.dist(p)).fold(f64::INFINITY, f64::min), p))
-        })
-    });
+    let poles = brep.faces.iter().flat_map(|face| seam_poles(brep, face)).map(|(off, p)| least_vertex_tolerance(off, p));
     at_ends.chain(alone).chain(poles).filter(|least| *least > own).map(|least| STATED_GAP_MARGIN * least).fold(own, f64::max)
 }
 
@@ -196,16 +192,33 @@ pub(crate) fn accuracy_for_closed_edges(brep: &Brep, own: f64, loosest: f64) -> 
     gaps.filter(|gap| *gap <= loosest).map(|gap| (STATED_GAP_MARGIN * gap).min(loosest)).fold(own, f64::max)
 }
 
-/// The ends of the one edge that bounds a face on a whole sphere, run there and back, and the
-/// sphere's two poles.
-fn ball_seam(brep: &Brep, face: &Face) -> Option<([u32; 2], [Vec3; 2])> {
-    let (BSurface::Sphere { frame, radius }, [Loop::Edges { edges }]) = (&face.surface, face.loops.as_slice()) else { return None };
-    let [first, second] = edges.as_slice() else { return None };
-    if first.edge != second.edge {
-        return None;
-    }
+/// The ends at a pole of the edges a loop of a face on a sphere runs there and back, which the writer
+/// may leave out as the seam: each one's distance from its pole, and its place. An end is at a pole
+/// that its vertex or the edge reaches by its tolerance; the others are on the rim of a hole.
+fn seam_poles(brep: &Brep, face: &Face) -> Vec<(f64, Vec3)> {
+    let BSurface::Sphere { frame, radius } = &face.surface else {
+        return Vec::new();
+    };
     let (o, z) = (v3(frame.origin), v3(frame.x_axis).cross(v3(frame.y_axis)));
-    Some((brep.edges.get(first.edge as usize)?.vertices, [o + z * *radius, o - z * *radius]))
+    let poles = [o + z * *radius, o - z * *radius];
+    let mut out = Vec::new();
+    for l in &face.loops {
+        let Loop::Edges { edges } = l else { continue };
+        let back: HashSet<u32> = edges.iter().filter(|u| !u.forward).map(|u| u.edge).collect();
+        for u in edges.iter().filter(|u| u.forward && back.contains(&u.edge)) {
+            let Some(edge) = brep.edges.get(u.edge as usize) else {
+                continue;
+            };
+            for vertex in edge.vertices.iter().filter_map(|v| brep.vertices.get(*v as usize)) {
+                let p = v3(vertex.point);
+                let off = poles.iter().map(|q| q.dist(p)).fold(f64::INFINITY, f64::min);
+                if off <= vertex.tolerance.max(edge.tolerance).max(brep.tolerance) {
+                    out.push((off, p));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Each vertex of a finished record covers its gaps at the ends of the edge uses it bounds, as the

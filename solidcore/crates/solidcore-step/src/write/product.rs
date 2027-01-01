@@ -1549,6 +1549,53 @@ mod tests {
         assert!((0.004..0.0042).contains(&stated), "{stated}");
     }
 
+    /// The seam of a ball with a hole across it is left out of the file, so its end at the pole asks for
+    /// four times its own gap, whatever the seam's gap would cover. Its end on the hole's rim is far
+    /// from the pole and asks for nothing.
+    #[test]
+    fn a_drilled_balls_pole_states_four_times_its_gap() {
+        use solidcore_record::brep::{Curve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, Surface};
+        let off = 3e-4;
+        let mut record = box_record();
+        record.tolerance = 1e-3;
+        // The seam in the plane y = 0, from the pole to a rim at x = 8, z = 6, off the sphere.
+        let pole = record.vertices.len() as u32;
+        for point in [[0.0, 0.0, 10.0 + off], [8.0, 0.0, 6.0]] {
+            let mut vertex = record.vertices[0].clone();
+            (vertex.point, vertex.tolerance) = (point, 0.01);
+            record.vertices.push(vertex);
+        }
+        let seam = record.edges.len() as u32;
+        // atan(8 / 6)
+        let angle = 0.927_295_218_001_612_2;
+        let meridian = Frame { origin: [0.0; 3], x_axis: [0.0, 0.0, 1.0], y_axis: [1.0, 0.0, 0.0] };
+        record.edges.push(Edge {
+            curve: Curve::Circle { frame: meridian, radius: 10.0 + off },
+            nurbs: None,
+            interval: [0.0, angle],
+            vertices: [pole, pole + 1],
+            tolerance: 2e-3,
+            uses: Vec::new(),
+        });
+        let north = std::f64::consts::FRAC_PI_2;
+        let used = |forward| OrientedEdge {
+            edge: seam,
+            forward,
+            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, angle, angle], points: vec![[0.0, north], [0.0, north - angle]] }.into(),
+        };
+        record.faces.push(Face {
+            surface: Surface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 10.0 },
+            nurbs: None,
+            domain: [[0.0, std::f64::consts::TAU], [-north, north]],
+            loops: vec![Loop::Edges { edges: vec![used(true), used(false)] }],
+        });
+        let stated = accuracy(&record);
+        assert!((4.0 * off..4.2 * off).contains(&stated), "{stated}");
+        // On the pole it asks for nothing.
+        record.vertices[pole as usize].point[2] = 10.0;
+        assert_eq!(accuracy(&record), 1e-3);
+    }
+
     /// `levels` products in a chain, each placing the next twice (a shared child), the last
     /// holding a box.
     fn shared_chain(record: &Brep, levels: usize) -> Vec<ExportProduct<'_>> {
