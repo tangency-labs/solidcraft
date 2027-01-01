@@ -909,7 +909,7 @@ pub(super) fn eval(
             let mut doubts = Doubts::default();
             let edges: Vec<Vec3> = match into_sheet {
                 Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
-                None => followed(&[&mb], Held::of(f, 0, edges.len()), edges, &mut doubts)?,
+                None => followed(&[&mb], Held::of(f, 0, edges.len()).of_free_edges(), edges, &mut doubts)?,
             };
             doubts.refuse_gone(&mb)?;
             doubts.say(warning);
