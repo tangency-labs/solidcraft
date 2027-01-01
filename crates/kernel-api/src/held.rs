@@ -1616,33 +1616,33 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The face of the surface `body` picked by the points `faces`, rebuilt so that its side nearest
-    /// the chain of `target`'s edges at the points `edges` lies on that chain and continues the
-    /// target's shape across it up to `order`. The opposite side stays where it is, and the face's
-    /// holes and the trims clear of the moved side are cut in it again. It faces as the target does
-    /// at the seam: with `turned_side` as the target's face shows itself, else as that face's surface
-    /// runs, whichever way round it is used. Where the match closes the sheet, its faces all face
+    /// the chain of `target`'s edges at the points `edges` lies on that chain. Across it the face
+    /// does what `seam` says: it continues the target's shape up to an order, or it leaves the mirror
+    /// plane the chain lies in square, whatever the target does there. The opposite side stays where
+    /// it is, and the face's holes and the trims clear of the moved side are cut in it again. The
+    /// other faces of `body` stay, joined to the rebuilt one wherever it still runs along their
+    /// shared edges.
+    ///
+    /// It faces as the target's face shows itself at the seam; a mirror plane has no face to go by,
+    /// so there it keeps the side it showed. Where the match closes the sheet, its faces all face
     /// outwards instead.
     ///
-    /// With `keep_others` the other faces of `body` stay, joined to the rebuilt one wherever it still
-    /// runs along their shared edges. Without, the result is the rebuilt face alone, and of several
-    /// faces of `body` on one surface the first is rebuilt, not the one nearest the points. Both
-    /// choices are saved in designs. An order the target doesn't hold at its edges is an error.
+    /// An order the target doesn't hold at its edges is an error. So is a chain that doesn't lie in
+    /// the mirror plane, and a straight one with no plane given, as it lies in many.
     ///
     /// The text is a warning for the user, where there is one to give: a trim that couldn't be kept,
     /// a face no longer joined to the rebuilt one or crossed by it, a face that faces the other way
     /// than the target or than before, or a pick that could mean another face. Both bodies are ones this kernel
     /// holds, and so is the result, with its history over `[body, target]`: the rebuilt face the
     /// body's, modified, the others kept. `None`: the router runs solidcore's.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     fn match_surface(
         &self,
         _body: &dyn HeldBody,
         _faces: &[crate::Vec3],
         _target: &dyn HeldBody,
         _edges: &[crate::Vec3],
-        _order: crate::Continuity,
-        _turned_side: bool,
-        _keep_others: bool,
+        _seam: crate::op_values::MatchSeam,
     ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Option<String>), BackendError>> {
         None
     }

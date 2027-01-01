@@ -824,8 +824,11 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
 /// warning names a trim at the kept side the match could not keep, and a face of the sheet no
 /// longer joined to the rebuilt one or crossed by it. `keep_others` off gives the rebuilt face
 /// alone, for a match saved before the others were kept. `seam` is an order, or a mirror plane the
-/// seam lies in, which the face leaves square (#40202). Asked first of the kernel holding both
-/// bodies, adopted over `[body, target]`; else solidcore's.
+/// seam lies in, which the face leaves square (#40202).
+///
+/// Asked first of the kernel holding both bodies, adopted over `[body, target]`; else solidcore's.
+/// With `turned_side` or `keep_others` off no other kernel is asked: only a match saved before
+/// there was the one or the other, or a script, turns them off, and solidcore makes it as it was.
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(
     body: &Body,
@@ -842,12 +845,13 @@ pub fn match_surface(
     let check = || solidcraft_kernel_solidcore::checks::match_surface(body.is_surface(), faces, target_pick);
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
         let [body, target] = held else { return None };
-        // The entry takes an order; a mirror plane stays solidcore's.
-        let MatchSeam::Continue(order) = seam else { return None };
-        k.match_surface(*body, faces, *target, target_pick, order, turned_side, keep_others)
+        k.match_surface(*body, faces, *target, target_pick, seam)
     };
     let adopt = |(made, warning)| Ok((adopt::made_of(made, &[body, target])?, warning));
-    if let Some(made) = crate::surface_ops::held_as(&[body, target], op.name(), check, ask, adopt) {
+    // A match saved before #42459, or before the other faces were kept, is solidcore's.
+    if !(turned_side && keep_others) {
+        crate::held_kernel::only_solidcore(&[body, target], op.name())?;
+    } else if let Some(made) = crate::surface_ops::held_as(&[body, target], op.name(), check, ask, adopt) {
         return made;
     }
     crate::held_kernel::reran(op.name(), || {
@@ -1582,9 +1586,7 @@ mod tests {
                 _: &[Vec3],
                 _: &dyn HeldBody,
                 _: &[Vec3],
-                _: Continuity,
-                _: bool,
-                _: bool,
+                _: MatchSeam,
             ) -> Made<(Held, Option<String>)> {
                 self.decline()
             }
