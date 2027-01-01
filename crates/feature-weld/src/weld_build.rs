@@ -11636,6 +11636,46 @@ fn round_legs(foot: &RoundFoot, size: FilletSize, face: FilletFace) -> Option<[f
     None
 }
 
+/// The most the height or depth of `face` may be at its toes on the legs of [`round_legs`] ([`direct::height_room`], from the foot), on the
+/// wall as it goes there: a ball bulges out past its leg.
+fn round_room(foot: &RoundFoot, [on_round, on_flat]: [f64; 2], face: FilletFace) -> Option<f64> {
+    let [up, out] = foot.leg_end(on_round)?;
+    let [down, inward] = foot.way_down([up, out]);
+    let (toes, back) = ([[0.0, on_flat, 0.0], [up, out - foot.radius, 0.0]], [[0.0, -1.0, 0.0], [down, inward, 0.0]]);
+    direct::height_room_on(toes, back, !matches!(face, FilletFace::Concave { .. }))
+}
+
+/// The most the height or depth of `face` may be on the bead of [`round_fillet`] round a ball at `size`. The legs of a throat grow with the
+/// depth of a concave face, and what fits with them, by half the depth at most: the depth that its own legs just take is found in steps.
+/// `None` for any other joint (a cone's is told by the kernel's builder).
+fn most_round_a_ball(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+) -> Option<f64> {
+    let (foot, _) = round_joint(pair, on, parts).filter(|(foot, _)| matches!(foot.wall, RoundWall::Ball { .. }))?;
+    let fits = |by: f64| {
+        let face = match face {
+            FilletFace::Flat => return None,
+            FilletFace::Convex { .. } => FilletFace::Convex { height: by },
+            FilletFace::Concave { .. } => FilletFace::Concave { depth: by },
+        };
+        round_room(&foot, round_legs(&foot, size, face)?, face)
+    };
+    // (the steps come from below, so the last but one fits for sure)
+    let mut most = fits(0.0)?;
+    for _ in 0..64 {
+        let next = fits(most)?;
+        if next - most <= 1e-9 * most {
+            return Some(most);
+        }
+        most = next;
+    }
+    None
+}
+
 /// The section of [`round_fillet`]'s bead (`x` up the axis from the face, `y` out from it), with the foot it runs round: every check
 /// the bead makes on the joint and its size, which [`sphere_takes`] asks too. `None` where the joint is left to the others.
 fn round_section(
@@ -11668,13 +11708,11 @@ fn round_section(
     }
     // the kernel's bound on a convex or a concave face's height at its toes (from the root, as its straight joint has it): past
     // it the kernel names the height that fits, so the joint is left to it
-    let (height, convex) = match face {
-        FilletFace::Flat => (0.0, true),
-        FilletFace::Convex { height } => (height, true),
-        FilletFace::Concave { depth } => (depth, false),
-    };
-    let from_root = [[0.0, on_flat, 0.0], [up, out - foot.radius, 0.0]];
-    if !matches!(face, FilletFace::Flat) && !direct::height_room(from_root, convex).is_some_and(|room| height <= direct::BOUND_SHARE * room) {
+    // (round a ball, where no other builder lays this bead, up to the most itself: [`most_round_a_ball`])
+    let share = if let RoundWall::Ball { .. } = foot.wall { 1.0 } else { direct::BOUND_SHARE };
+    if let FilletFace::Convex { height } | FilletFace::Concave { depth: height } = face
+        && !round_room(&foot, [on_round, on_flat], face).is_some_and(|room| height <= share * room)
+    {
         return None;
     }
     let root = Vec2::new(0.0, foot.radius);
@@ -11717,10 +11755,11 @@ pub(super) fn sphere_takes(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
         return false;
     }
     let (Ok(size), Ok(line)) = (fillet_size(s), picked(s, "line", parts)) else { return false };
-    let face = fillet_face(s);
     let joints = fillet_joints(&line, parts).0;
+    // (a face too high or too deep for a joint is laid as high or deep as fits it, [`face_fit::lowered`])
+    let face = |pick: &FilletPick| face_fit::own(pick, parts, size, fillet_face(s)).map_or_else(|| fillet_face(s), |(lower, _)| lower);
     !joints.is_empty()
-        && joints.iter().all(|pick| joint_faces(pick, parts).is_some_and(|(pair, on)| round_section(pair, on, parts, size, face).is_some()))
+        && joints.iter().all(|pick| joint_faces(pick, parts).is_some_and(|(pair, on)| round_section(pair, on, parts, size, face(pick)).is_some()))
 }
 
 /// Whether the joint `pick` names stands on a ball (its faces, one a sphere).

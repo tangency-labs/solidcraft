@@ -924,14 +924,19 @@ fn height_fits(c: &StraightCorner, face: FilletFace) -> bool {
 /// That most: the height at which a convex face stands square on a part at one of the `toes` (each from
 /// the root), or the depth at which a concave one runs along it there.
 pub(super) fn height_room(toes: [[f64; 3]; 2], convex: bool) -> Option<f64> {
+    height_room_on(toes, toes.map(|toe| vscale(toe, -1.0)), convex)
+}
+
+/// [`height_room`] on parts that go `back` from each toe to the root, where a part is not straight there (a ball).
+pub(super) fn height_room_on(toes: [[f64; 3]; 2], back: [[f64; 3]; 2], convex: bool) -> Option<f64> {
     let chord = vsub(toes[1], toes[0]);
     let half = 0.5 * dot(chord, chord).sqrt();
-    let at = |toe: [f64; 3], to: [f64; 3]| {
-        let angle = dot(vunit(vscale(toe, -1.0))?, vunit(to)?).clamp(-1.0, 1.0).det_acos();
+    let at = |back: [f64; 3], to: [f64; 3]| {
+        let angle = dot(vunit(back)?, vunit(to)?).clamp(-1.0, 1.0).det_acos();
         let room = if convex { std::f64::consts::FRAC_PI_2 - angle } else { angle };
         Some(half * (0.5 * room).det_tan())
     };
-    Some(at(toes[0], chord)?.min(at(toes[1], vscale(chord, -1.0))?))
+    Some(at(back[0], chord)?.min(at(back[1], vscale(chord, -1.0))?))
 }
 
 /// Whether the leg from the corner `c` to `toe` (from its root) can be laid on face `face` of `body` along

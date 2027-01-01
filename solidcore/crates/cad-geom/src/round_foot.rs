@@ -182,6 +182,19 @@ impl RoundFoot {
         (up > LEAST && out > LEAST).then_some([up, out])
     }
 
+    /// The unit way back down the wall to the foot from the place `from` on it, both `[up, out]`: straight down a cone's, and
+    /// along the tangent of a ball's, which bulges out past the chord there.
+    #[must_use]
+    pub fn way_down(&self, from: [f64; 2]) -> [f64; 2] {
+        match self.wall {
+            RoundWall::Cone { grow } => {
+                let long = det::hypot(1.0, grow);
+                [-1.0 / long, -grow / long]
+            }
+            RoundWall::Ball { radius, up } => [-from[1] / radius, (from[0] - up) / radius],
+        }
+    }
+
     /// The arc of a ball's wall from its place `from` (`[up, out]`) down to the foot: where it starts and how far it turns
     /// (radians) about the ball's middle, which lies `up` on the axis. `None` for a cone, whose wall is straight.
     #[must_use]
@@ -248,6 +261,8 @@ mod tests {
         assert!(near(foot.leg_angle(9.0), foot.angle()) && near(foot.length(), 40.0 * PI));
         let [up, out] = foot.leg_end(1.04_f64.sqrt()).unwrap();
         assert!(near(up, 1.0) && near(out, 19.8) && near(foot.wall_at(1.0).unwrap(), 19.8));
+        let [down, outward] = foot.way_down([up, out]).map(|x| x * 1.04_f64.sqrt());
+        assert!(near(down, -1.0) && near(outward, 0.2), "down the leg");
         assert!(
             foot.looks_out([25.0, 7.0, 8.0], [1.0, 0.0, 0.2])
                 && !foot.looks_out([25.0, 7.0, 8.0], [-1.0, 0.0, -0.2])
@@ -276,6 +291,11 @@ mod tests {
             // (the leg's own angle, off the way straight up from the foot)
             let leans = (y - foot.radius).det_atan2(x);
             assert!(near(foot.leg_angle(6.0), FRAC_PI_2 - leans));
+            // down the ball again: square to its radius, and off the leg by half the arc's angle
+            let [down, out] = foot.way_down([x, y]);
+            assert!(near(down * (x - up) + out * y, 0.0) && near(det::hypot(down, out), 1.0));
+            let back = -(down * x + out * (y - foot.radius)) / 6.0;
+            assert!(near(back, (1.0 - 9.0 / 4900.0_f64).sqrt()), "{back}");
             let [start, turn] = foot.arc_down([x, y]).unwrap();
             let end = start + turn;
             assert!(

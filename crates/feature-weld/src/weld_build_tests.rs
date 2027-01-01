@@ -428,6 +428,75 @@ fn a_typed_face_height_round_a_dome_is_the_same_bead_w208() {
     assert!(low > flat && low < convex, "{flat} flat, {low} at 0.3, {convex} at 1");
 }
 
+/// W208: a face too high or too deep for the bead round a dome is laid as high or deep as fits it and told, as between two flat faces, and
+/// one that just fits as asked. The old builder took over there, with legs as at 90 degrees: on the cap past its middle 1703.8 for a face
+/// 1 mm high, not 908.15. By hand, on the legs of the throat (a hollow face's is measured to it), both chords: a proud face stands square on
+/// a part at one toe at c / 2 tan((90 - b) / 2), a hollow one runs along it at c / 2 tan(b / 2), c from toe to toe and b its angle there to the
+/// plate or to the ball, which bulges out past the leg. What does not fit is laid 2 % under that.
+#[test]
+fn a_face_too_high_for_a_dome_is_laid_as_high_as_fits_w208() {
+    for (r, rho, over, face, asked, by_hand) in [
+        (30.0_f64, 24.0_f64, 1.0, "convex", 1.0, [0.39569, 908.154]),
+        (20.0, 20.0, 0.0, "convex", 1.5, [1.5, 2285.635]),
+        (20.0, 20.0, 0.0, "convex", 1.6, [1.47368, 2266.86]),
+        (20.0, 20.0, 0.0, "concave", 1.0, [1.0, 1548.843]),
+        (20.0, 20.0, 0.0, "concave", 2.5, [1.38787, 1600.662]),
+        (70.0, 60.0, -1.0, "concave", 2.5, [1.89745, 8022.096]),
+    ] {
+        let (d, convex) = (over * (r * r - rho * rho).sqrt(), face == "convex");
+        // two legs alike from the root, along the plate and up the ball, whose chord turns by twice the arcsine of its share of 2 r
+        let toes = |leg: f64| {
+            let t = rho.det_atan2(-d) - 2.0 * (leg / (2.0 * r)).det_asin();
+            [[0.0, leg], [d + r * t.det_cos(), r * t.det_sin() - rho]]
+        };
+        let length = |v: [f64; 2]| (v[0] * v[0] + v[1] * v[1]).sqrt();
+        let halved = |low: f64, high: f64, under: &dyn Fn(f64) -> bool| {
+            (0..80).fold([low, high], |[lo, hi], _| if under(0.5 * (lo + hi)) { [0.5 * (lo + hi), hi] } else { [lo, 0.5 * (lo + hi)] })[0]
+        };
+        let legs = |by: f64| {
+            let off = |leg: f64| {
+                let [a, b] = toes(leg);
+                (a[0] * b[1] - a[1] * b[0]).abs() / length([b[0] - a[0], b[1] - a[1]])
+            };
+            halved(1.0, 14.0, &|leg| off(leg) < if convex { 3.0 } else { 3.0 + by })
+        };
+        let room = |by: f64| {
+            let [a, b] = toes(legs(by));
+            let chord = [b[0] - a[0], b[1] - a[1]];
+            // (from the ball's toe back to the foot: its tangent there)
+            let down = [-(b[1] + rho) / r, (b[0] - d) / r];
+            let at = |back: [f64; 2], way: f64| {
+                let angle = (way * (back[0] * chord[0] + back[1] * chord[1]) / length(chord)).det_acos();
+                0.5 * length(chord) * (0.5 * if convex { std::f64::consts::FRAC_PI_2 - angle } else { angle }).det_tan()
+            };
+            at([0.0, -1.0], 1.0).min(at(down, -1.0))
+        };
+        let most = halved(0.0, 3.0, &|by| room(by) > by);
+        let laid = if asked <= most { asked } else { 0.98 * most };
+        let want = turned_by_hand(&ball_section_by_hand(r, d, rho, [legs(laid); 2], if convex { laid } else { -laid }));
+        assert!((laid - by_hand[0]).abs() < 1e-5 && (want - by_hand[1]).abs() < 0.01, "ball {r}, foot {rho}, {face}: {laid} and {want} by hand");
+        let [plate, dome] = domed(r, d);
+        let q = [0.0, rho, 8.0];
+        let edge = dome.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0;
+        let s = saved("fillet", &[("a", 3.0), ("h", asked)], vec![("line", vec![edge_pick("dome", edge, q)])], |s| {
+            (s.face, s.all_around) = (face.into(), true);
+        });
+        let got = build_weld(&s, &[("plate", &plate), ("dome", &dome)]).unwrap_or_else(|e| panic!("{e}"));
+        let [bead] = &got.bodies[..] else { panic!("{} bodies, {:?}", got.bodies.len(), got.notices) };
+        let v = bead.volume_at(1e-9).unwrap();
+        assert!((v - want).abs() < 1e-5 * want, "ball {r}, foot {rho}, {face} {asked}: {v} for {want} by hand");
+        let told = got.notices.iter().find_map(|n| match *n {
+            WeldNotice::FaceHeightReduced { asked, height } if convex => Some([asked, height]),
+            WeldNotice::FaceDepthReduced { asked, depth } if !convex => Some([asked, depth]),
+            _ => None,
+        });
+        match told {
+            None => assert!(laid == asked, "{laid} laid for {asked}, and nothing told"),
+            Some(told) => assert!(told[0] == asked && (told[1] - laid).abs() < 1e-6 && laid < asked, "{told:?}, {laid} by hand"),
+        }
+    }
+}
+
 /// W208: two legs typed for a dome lie as the kernel's builder laid them, the first up the dome whichever face is picked first, and on
 /// each of two domes. And a foot with a notch in it is no whole ring, though the circles of both toes are whole: the notch is 1 high and
 /// 2 wide, at 22.5 degrees.
