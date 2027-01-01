@@ -13,8 +13,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cad_values::Vec3;
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, ModelBody, ModelState, WorldNames, apply_point, mat_inverse, mat_mul};
+use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{Link, LinkPlacement, LinkSource};
 
+use crate::cmd::sketch::face::anchor;
 use crate::cmd::sketch_project::rename_placed;
 
 /// How far (mm) a point of a solid may lie from the same solid where it is looked for.
@@ -34,7 +36,8 @@ struct Solid {
     frame: Mat,
     faces: usize,
     edges: usize,
-    /// The middles of its edges, in its shape's frame.
+    /// Its box and the middles of its edges, in its shape's frame.
+    bounds: Option<Aabb3>,
     middles: Vec<Vec3>,
     /// For each placement of the linked component, the way down to that and what the world called
     /// the solid there.
@@ -45,17 +48,19 @@ struct Solid {
 #[derive(Clone)]
 pub(super) struct Now {
     /// What the world calls it.
-    pub name: String,
+    name: String,
     body: String,
     path: Vec<u64>,
     /// From the frame its shape was in to the one it is in now.
-    moved: Mat,
+    pub moved: Mat,
 }
 
 /// Where the solids of a link that something reads are now.
 pub(super) struct Switched {
+    /// The linked component.
+    top: u64,
     /// By the name the world gave them.
-    pub names: HashMap<String, Now>,
+    names: HashMap<String, Now>,
     /// By their body and the way down to it.
     placed: HashMap<(String, Vec<u64>), Now>,
     /// The names of those that are not where they were, which no body has now.
@@ -136,7 +141,8 @@ impl Copies {
             }
             let edges = b.body.edge_count();
             let middles = (0..edges.min(COMPARED_EDGES)).filter_map(|edge| solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()).collect();
-            read.push(Solid { body: body.to_string(), below, frame, faces: b.body.face_count(), edges, middles, called });
+            let (faces, bounds) = (b.body.face_count(), b.body.exact_bounds().ok());
+            read.push(Solid { body: body.to_string(), below, frame, faces, edges, bounds, middles, called });
         }
         Self(read)
     }
@@ -144,7 +150,7 @@ impl Copies {
     /// Where they are in `d`, whose components are changed by now, and in `made`, the bodies the
     /// link's Import makes now.
     pub(super) fn now(&self, d: &Document, made: &ModelState, top: u64, feature: u64) -> Switched {
-        let mut switched = Switched { names: HashMap::new(), placed: HashMap::new(), gone: HashSet::new() };
+        let mut switched = Switched { top, names: HashMap::new(), placed: HashMap::new(), gone: HashSet::new() };
         if self.0.is_empty() {
             return switched;
         }
@@ -177,9 +183,19 @@ impl Solid {
     /// Whether `b` is this solid, `moved` leading from the frame of its shape to that of `b`'s: it has
     /// as many faces and edges, and the middle of each edge is on it.
     fn is(&self, b: &ModelBody, moved: &Mat) -> bool {
+        // Most copies of a part are told apart by their boxes, without asking for a face.
+        let apart = |was: &Aabb3| {
+            b.body.exact_bounds().is_ok_and(|mut now| {
+                let reach = Vec3::new(ON_SOLID, ON_SOLID, ON_SOLID);
+                now.add(now.min - reach);
+                now.add(now.max + reach);
+                !was.image_bounds(|p| apply_point(moved, p)).meets(&now)
+            })
+        };
         !self.middles.is_empty()
             && b.body.face_count() == self.faces
             && b.body.edge_count() == self.edges
+            && !self.bounds.as_ref().is_some_and(apart)
             && self.middles.iter().all(|middle| b.body.face_at(apply_point(moved, *middle), ON_SOLID).is_some())
     }
 }
@@ -189,13 +205,24 @@ impl Switched {
     /// `attached` to the link's faces a name can mean the placement the sketch is on, so their names
     /// are left to [`super::faces`]. Returns what is no longer there to read: the feature and the name.
     pub(super) fn apply(&self, d: &mut Document, attached: &HashSet<u64>) -> Vec<(String, String)> {
-        let renames: HashMap<String, String> =
-            self.names.iter().filter(|(was, now)| **was != now.name).map(|(was, now)| (was.clone(), now.name.clone())).collect();
-        let by_name = |f: &Feature| !attached.contains(&f.id) && read_by_name(f).into_iter().any(|name| renames.contains_key(name));
+        let first = d.first_path(self.top);
+        let renames = |f: &Feature| -> HashMap<String, String> {
+            if attached.contains(&f.id) {
+                return HashMap::new();
+            }
+            // A sketch on a face sees the model from the placement of its component it was made in.
+            let on = match &f.kind {
+                FeatureKind::Sketch { plane, .. } => anchor(plane).map(|on| on.author_path.as_slice()),
+                _ => None,
+            };
+            let read = |name: &str| Some((name.to_string(), self.read(name, f.component, on.unwrap_or(&first))?.1));
+            read_by_name(f).into_iter().filter_map(read).filter(|(was, now)| was != now).collect()
+        };
         let by_place = |f: &Feature| placed_links(f).any(|(source, at)| self.placement_of(source, at).is_some());
         // A reference to change copies the features, so only where there is something to change.
-        let reading: Vec<u64> = d.features.iter().filter(|f| by_name(f) || by_place(f)).map(|f| f.id).collect();
-        for id in reading {
+        let reading: Vec<(u64, HashMap<String, String>)> =
+            d.features.iter().map(|f| (f, renames(f))).filter(|(f, renames)| !renames.is_empty() || by_place(f)).map(|(f, r)| (f.id, r)).collect();
+        for (id, renames) in reading {
             let Some(f) = d.feature_mut(id) else { continue };
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
                 for link in &mut sketch.links {
@@ -206,9 +233,7 @@ impl Switched {
                     at.seen = at.seen.and_then(|seen| Some(mat_mul(&seen, &mat_inverse(&now.moved)?)));
                 }
             }
-            if !attached.contains(&id) {
-                rename_placed(f, &renames);
-            }
+            rename_placed(f, &renames);
         }
         if self.gone.is_empty() {
             return Vec::new();
@@ -217,6 +242,16 @@ impl Switched {
             read_by_name(f).into_iter().filter(|name| self.gone.contains(*name)).map(|name| (f.name.clone(), name.to_string())).collect()
         };
         d.features.iter().filter(|f| !attached.contains(&f.id)).flat_map(gone).collect()
+    }
+
+    /// The solid that a feature of component `author`, seen from the placement `at` of it, calls `name`,
+    /// and what it is to call it now. To a feature of the linked component itself, the names of its own
+    /// bodies mean those of the placement it is seen from, not of the first one.
+    pub(super) fn read(&self, name: &str, author: u64, at: &[u64]) -> Option<(&Now, String)> {
+        let inside = author == self.top;
+        let own = inside.then(|| self.placed.get(&(name.to_string(), at.to_vec()))).flatten();
+        let now = own.or_else(|| self.names.get(name))?;
+        Some((now, if inside && now.path == at { now.body.clone() } else { now.name.clone() }))
     }
 
     /// Where the solid is that a link reads as `source` from the placement `at`.

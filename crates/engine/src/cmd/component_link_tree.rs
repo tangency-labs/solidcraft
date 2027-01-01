@@ -1369,6 +1369,15 @@ pub(super) fn sync(
                     warnings.push(format!("{top_name}: feature {} now fails: {e}", r.name));
                 }
             }
+            // So does one that reads them otherwise now: a Combine keeps a tool that is one of several
+            // placements, and a projection whose body is gone keeps its last shape.
+            for r in s.model.results.iter().filter(|r| r.id != feature && r.error.is_none()) {
+                if let (Some(on_faces), Some(w)) = (on_faces, &r.warning)
+                    && on_faces.warned.get(&r.id) != Some(w)
+                {
+                    warnings.push(format!("{top_name}: feature {} now warns: {w}", r.name));
+                }
+            }
         } else {
             s.set_doc(d);
         }

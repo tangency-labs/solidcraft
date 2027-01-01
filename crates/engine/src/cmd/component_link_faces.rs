@@ -36,6 +36,8 @@ pub(super) struct LinkFaces {
     attached: Vec<Attached>,
     /// The features that failed then: any other that fails once the link has changed is said.
     pub(super) failing: BTreeSet<u64>,
+    /// What the features warned of then: anything else they warn of once the link has changed is said.
+    pub(super) warned: HashMap<u64, String>,
     /// The Import feature that makes the bodies.
     link_feature: u64,
     /// What is read from the bodies by name.
@@ -148,6 +150,7 @@ impl LinkFaces {
     pub(super) fn of(s: &Session, top: u64, feature: u64) -> Self {
         let d = &*s.doc;
         let failing = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
+        let warned = s.model.results.iter().filter_map(|r| Some((r.id, r.warning.clone()?))).collect();
         let tops: HashSet<u64> = d.occurrences.iter().filter(|o| o.component == top).map(|o| o.id).collect();
         let mut attached = Vec::new();
         let made = s.model.result(feature);
@@ -162,7 +165,7 @@ impl LinkFaces {
                 }
             }
         }
-        Self { attached, failing, link_feature: feature, copies }
+        Self { attached, failing, warned, link_feature: feature, copies }
     }
 
     /// Gives each attachment the names its face has in `d`, whose components are changed by now, and
@@ -338,20 +341,18 @@ impl Attached {
         let renames = HashMap::from([(anchor.target.body.clone(), own.clone()), (self.called.clone(), own.clone())]);
         let mut reads = Reads { renames, pinned: HashMap::new() };
         for (name, at) in &self.reads {
-            match switched.names.get(name) {
-                Some(now) if now.name == *own => {
+            let (called, there) = match switched.read(name, self.author, &anchor.author_path) {
+                Some((now, called)) if called == *own => {
                     reads.pinned.insert(name, (now, at));
+                    continue;
                 }
-                Some(now) => {
-                    reads.renames.insert(name.clone(), now.name.clone());
-                }
-                None => {
-                    let there = placed.seen(d, state, &found.anchor, self.author, name)?;
-                    if name == own || !same_place(&there, at) {
-                        return None;
-                    }
-                }
+                Some((now, called)) => (called, solidcraft_doc::mat_mul(at, &solidcraft_doc::mat_inverse(&now.moved)?)),
+                None => (name.clone(), *at),
+            };
+            if called == *own || !same_place(&placed.seen(d, state, &found.anchor, self.author, &called)?, &there) {
+                return None;
             }
+            reads.renames.insert(name.clone(), called);
         }
         Some(reads)
     }
