@@ -103,6 +103,15 @@ fn the_harness_takes_english_as_the_system_language() {
     assert_eq!(solidcraft_ui_text::effective_language(&h.app.preferences.language), "en");
 }
 
+/// A window finds the commands of the families that live in crates of their own (`solid.cam` is in
+/// crates/engine-cam). The UI crate doesn't install them, so this fails when the binary that
+/// opens the window didn't.
+#[test]
+fn a_window_finds_a_command_of_a_family_in_its_own_crate() {
+    let _h = harness();
+    assert!(solidcraft_engine::find_command("solid.cam").is_some(), "solid.cam is not registered: the command families were not installed");
+}
+
 #[test]
 fn every_dialog_opens_at_the_right_within_its_width_limits() {
     let mut bad = Vec::new();

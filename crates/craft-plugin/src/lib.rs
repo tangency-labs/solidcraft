@@ -228,12 +228,14 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("panel-on-show", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
     ("themes", (0, 1)),
     ("ui", (0, 1)),
     ("user-storage", (0, 1)),
+    ("view", (0, 1)),
 ];
 /// Older versions of [`CAPABILITIES`] the host still serves: plugins built against
 /// `craft:plugin@0.1.0` ([`WIT_0_1`]) run unchanged.
@@ -1223,14 +1225,17 @@ impl RuntimeManifest {
             let entry = self.entries.iter().find(|entry| entry.name == listener.entry);
             let mut events = BTreeSet::new();
             let valid_events = !listener.on.is_empty()
-                && listener.on.iter().all(|event| matches!(event.as_str(), "design.changed" | "design.links_changed") && events.insert(event));
+                && listener
+                    .on
+                    .iter()
+                    .all(|event| matches!(event.as_str(), "design.changed" | "design.links_changed" | "view.changed") && events.insert(event));
             if !listeners.insert(&listener.entry)
                 || !valid_events
                 || entry.is_none_or(|entry| entry.kind != EntryKind::Command || entry.effect != Effect::Read)
             {
                 return Err(invalid(
                     "runtime.listeners",
-                    "distinct read command entries listening to a nonempty, unique selection of design.changed and design.links_changed are required",
+                    "distinct read command entries listening to a nonempty, unique selection of design.changed, design.links_changed, and view.changed are required",
                 ));
             }
         }
@@ -1757,10 +1762,25 @@ pub fn parse_manifest_with_layouts(
         }
         runtime.validate()?;
     }
-    if manifest.runtime.as_ref().is_some_and(|runtime| !runtime.listeners.is_empty())
+    if manifest
+        .runtime
+        .as_ref()
+        .is_some_and(|runtime| runtime.listeners.iter().any(|listener| listener.on.iter().any(|on| on.starts_with("design."))))
         && !granted.iter().any(|capability| capability.starts_with("design@"))
     {
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
+    }
+    if manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some_and(|ui| ui.panels.iter().any(|panel| panel.on_show.is_some()))
+        && !granted
+            .iter()
+            .any(|capability| parse_capability(capability, "capabilities").is_ok_and(|(name, version)| name == "panel-on-show" && version == (0, 1)))
+    {
+        return Err(invalid("runtime.ui.panels.on_show", "on_show requires capability panel-on-show@0.1"));
+    }
+    if manifest.runtime.as_ref().is_some_and(|runtime| runtime.listeners.iter().any(|listener| listener.on.iter().any(|on| on == "view.changed")))
+        && !granted.iter().any(|capability| parse_capability(capability, "capabilities").ok() == Some(("view", (0, 1))))
+    {
+        return Err(invalid("runtime.listeners", "view listeners require capability view@0.1"));
     }
     check_storage(&manifest)?;
     check_screens(&manifest)?;

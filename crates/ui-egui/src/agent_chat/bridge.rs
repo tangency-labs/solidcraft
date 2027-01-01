@@ -537,10 +537,10 @@ fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan:
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
     if matches!(plan, Plan::Start) {
-        start_turn_with_on(chat, session, target_tab, text, false, at, Vec::new(), None, None, None);
+        start_turn_with_on(chat, session, target_tab, text.into(), false, at, Vec::new(), None, None, None);
     } else {
         let request = typed_request(&text);
-        chat.queued = Some((text, false, at, Vec::new(), request));
+        chat.queued = Some((text.into(), false, at, Vec::new(), request));
     }
     at
 }
@@ -783,14 +783,7 @@ fn resolve_agent<'a>(entries: &'a [agents::Entry], wanted: &str) -> Result<&'a a
 /// Clear conversation history and state on `chat` (leaving the person's unsent composer draft,
 /// picks and attachments untouched) and either switch to `switch_agent` or start a fresh session
 /// on the live backend.
-fn clear_conversation(
-    chat: &mut AgentChat,
-    session: &mut Session,
-    running: bool,
-    allow_paths: &[std::path::PathBuf],
-    instructions: &str,
-    switch_agent: Option<String>,
-) {
+fn clear_conversation(chat: &mut AgentChat, session: &mut Session, running: bool, instructions: &str, switch_agent: Option<String>) {
     chat.confirm_new = false;
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -841,7 +834,6 @@ fn clear_conversation(
         if let Some(b) = chat.backend.as_mut() {
             b.set_instructions(instructions);
             chat.synced_instructions = Some(instructions.to_owned());
-            b.set_allow_paths(allow_paths);
             b.new_session();
         }
     } else if chat.backend.is_none() && matches!(chat.state(), State::Failed | State::Exited) {
@@ -867,7 +859,6 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         Some(wanted) => Some(resolve_agent(&entries, wanted)?.id.clone()),
         None => None,
     };
-    let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
     let instructions = app.preferences.agent_instructions.clone();
     let default_agent = app.preferences.agent_default.clone();
     if tab.active || shared {
@@ -885,11 +876,11 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         let taken_back = take_back_running_call(app);
         end_turn(app);
         if tab.active {
-            clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
+            clear_conversation(&mut app.agent_chat, &mut app.session, running, &instructions, switch_agent);
         } else {
             let SolveApp { agent_chat, docs, .. } = app;
             let Some(slot) = docs.slot_mut(tab.index) else { return Err(gone()) };
-            clear_conversation(agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+            clear_conversation(agent_chat, &mut slot.session, running, &instructions, switch_agent);
         }
         if let Some(text) = taken_back {
             app.agent_chat.notice(text, false);
@@ -910,7 +901,7 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
             slot.clear_forms();
         }
         end_turn_on(&mut slot.agent_chat, &mut slot.session);
-        clear_conversation(&mut slot.agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+        clear_conversation(&mut slot.agent_chat, &mut slot.session, running, &instructions, switch_agent);
         if let Some(text) = taken_back {
             slot.agent_chat.notice(text, false);
         }
@@ -1418,7 +1409,7 @@ mod tests {
         let held = send_to(&mut app, &ctx, None, "when ready").expect("held");
         assert_eq!(held["status"], "waiting_for_agent", "{held}");
         assert!(probe.calls().is_empty());
-        assert!(matches!(&app.agent_chat.queued, Some((text, ..)) if text == "when ready"));
+        assert!(matches!(&app.agent_chat.queued, Some((prompt, ..)) if prompt.words == "when ready"));
         let error = send_to(&mut app, &ctx, None, "another").expect_err("one message waits already");
         assert!(error.contains("already waits"), "{error}");
         // Stop takes the waiting prompt back: nothing runs when the agent is ready.

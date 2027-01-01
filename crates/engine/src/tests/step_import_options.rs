@@ -123,6 +123,31 @@ fn imported_rigid_groups_do_not_reuse_released_ids() {
     assert!(group.id < s.doc.next_id, "import did not reserve its group's id");
 }
 
+/// `doc.open {unlocked: true}` leaves an assembly's parts free: a post is dragged at once, and one
+/// undo puts it back. Without it they are held as before, also when the import is taken from the
+/// cache the unlocked open wrote (#25335).
+#[test]
+fn an_assembly_opened_unlocked_has_its_parts_free() {
+    let path = frame_file("open-unlocked");
+    let mut s = Session::default();
+    let drag = json!({"occurrence": "Post-2", "at": [28, 20, 10], "point": [48, 20, 10]});
+    for (unlocked, held) in [(Some(true), false), (None, true), (Some(false), true), (Some(true), false)] {
+        let opened = run(&mut s, "doc.open", json!({"path": path, "unlocked": unlocked}));
+        assert_eq!(opened["rigid_members"], if held { json!(3) } else { json!(null) }, "{opened}");
+        assert_eq!(s.doc.assembly.rigid_groups.len(), usize::from(held));
+        assert_eq!(json!(s.active_component), opened["component"], "the assembly is the active component");
+        let moved = s.execute("occurrence.drag", &drag);
+        assert_eq!(moved.is_err(), held, "{moved:?}");
+        if !held {
+            assert!(near(extent(&s).1, [50.0, 34.0, 20.0]), "the post went 20 mm along X: {:?}", extent(&s));
+            run(&mut s, "edit.undo", json!({}));
+            assert!(near(extent(&s).1, [40.0, 34.0, 20.0]), "and back: {:?}", extent(&s));
+        }
+    }
+    let refused = s.execute("doc.open", &json!({"path": path, "unlocked": "yes"}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("unlocked")));
+}
+
 /// `up: "y"` turns the file's bodies a quarter turn about X, Y becoming Z: the frame's height
 /// lies along Z, and what was its depth now runs towards -Y.
 #[test]
@@ -1240,27 +1265,43 @@ fn a_mesh_takes_the_name_of_the_body_it_stands_in_for_only() {
 /// other in one list (`hollow_first`: the hollow's before the cube's).
 fn cube_with_a_hollow_as_a_surface_model(dir: &std::path::Path, hollow_first: bool) -> std::path::PathBuf {
     let path = dir.join(format!("hollow-{hollow_first}.step"));
+    let order: &[usize] = if hollow_first { &[1, 0] } else { &[0, 1] };
+    std::fs::write(&path, cube_with_hollows_as_a_surface_model(&[([3, 3, 3], 5)], false, order)).unwrap();
+    path
+}
+
+/// The STEP text of a 20 mm cube with a hollow of 3 x 3 mm at the corner and of the height of each of
+/// `hollows`, written as a surface model that lists its shells in `order`: 0 the cube's, then the
+/// hollows'. `chamfered`: with a 2 mm chamfer on the cube's upright edge at (20, 20).
+fn cube_with_hollows_as_a_surface_model(hollows: &[([i32; 3], i32)], chamfered: bool, order: &[usize]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("solid.step");
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "P"}));
-    run(&mut s, "solid.box", json!({"corner": [3, 3, 3], "length": 3, "width": 3, "height": 5, "operation": "cut"}));
+    for (corner, height) in hollows {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 3, "width": 3, "height": height, "operation": "cut"}));
+    }
+    if chamfered {
+        run(&mut s, "solid.chamfer", json!({"edges": [[20, 20, 10]], "distance": 2}));
+    }
     run(&mut s, "file.export", json!({"path": path}));
     let text = std::fs::read_to_string(&path).unwrap();
-    // `#n=BREP_WITH_VOIDS('P',#outer,(#oriented));`, with `#oriented` naming the hollow's own shell
+    // `#n=BREP_WITH_VOIDS('P',#outer,(#oriented,...));`, each `#oriented` naming a hollow's own shell
     let between = |from: &str, a: &str, b: &str| {
         let rest = &from[from.find(a).unwrap_or_else(|| panic!("{a} in {from}")) + a.len()..];
         rest[..rest.find(b).unwrap()].to_string()
     };
     let solid = between(&text, "BREP_WITH_VOIDS('P',", ";");
-    let (outer, oriented) = (between(&solid, "", ","), between(&solid, "(", ")"));
-    let hollow = between(&between(&text, &format!("\n{oriented}=ORIENTED_CLOSED_SHELL("), ";"), "*,", ",");
-    let shells = if hollow_first { format!("{hollow},{outer}") } else { format!("{outer},{hollow}") };
-    let text = text
-        .replace(&format!("BREP_WITH_VOIDS('P',{solid}"), &format!("SHELL_BASED_SURFACE_MODEL('P',({shells}))"))
+    let mut shells = vec![between(&solid, "", ",")];
+    for oriented in between(&solid, "(", ")").split(',') {
+        shells.push(between(&between(&text, &format!("\n{oriented}=ORIENTED_CLOSED_SHELL("), ";"), "*,", ","));
+    }
+    assert_eq!((shells.len(), order.len()), (hollows.len() + 1, hollows.len() + 1), "{solid}");
+    let listed: Vec<&str> = order.iter().map(|k| shells[*k].as_str()).collect();
+    text.replace(&format!("BREP_WITH_VOIDS('P',{solid}"), &format!("SHELL_BASED_SURFACE_MODEL('P',({}))", listed.join(",")))
         .replace("ADVANCED_BREP_SHAPE_REPRESENTATION", "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
         // in a file of ours, a closed surface model is a surface body
-        .replace("'SolidCraft','SolidCraft'", "'other','other'");
-    std::fs::write(&path, text).unwrap();
-    path
+        .replace("'SolidCraft','SolidCraft'", "'other','other'")
 }
 
 /// #42564: the hollow of a surface model is no material, so what is made of the part is what is
@@ -1296,6 +1337,233 @@ fn a_hollow_in_a_surface_model_stays_a_hollow_in_what_is_made_of_it() {
             assert!((got - want).abs() < 1e-6, "{what}, hollow first {hollow_first}: {got} against {want}");
         }
     }
+}
+
+/// `text` with the faces of every closed shell listed the other way round.
+fn faces_reversed(text: &str) -> String {
+    let line = |line: &str| {
+        let Some((head, faces)) = line.split_once("=CLOSED_SHELL(").and_then(|(id, rest)| Some((id, rest.split_once(",(")?))) else {
+            return line.to_string();
+        };
+        let listed: Vec<&str> = faces.1.trim_end_matches("));").split(',').rev().collect();
+        format!("{head}=CLOSED_SHELL({},({}));", faces.0, listed.join(","))
+    };
+    text.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// The linked cube of [`cube_with_a_hollow_as_a_surface_model`] in versions that list the hollow
+/// first or last (`true`: first) and the faces of each shell one way or the other (`true`: the other).
+struct HollowLink {
+    dir: tempfile::TempDir,
+    s: Session,
+}
+
+impl HollowLink {
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.path().join("linked.step")
+    }
+
+    fn text((hollow_first, reversed): (bool, bool)) -> String {
+        let order: &[usize] = if hollow_first { &[1, 0] } else { &[0, 1] };
+        let text = cube_with_hollows_as_a_surface_model(&[([3, 3, 3], 5)], false, order);
+        if reversed { faces_reversed(&text) } else { text }
+    }
+
+    fn new(version: (bool, bool)) -> Self {
+        Self::of(&Self::text(version))
+    }
+
+    /// A link to a file that holds `text`.
+    fn of(text: &str) -> Self {
+        let mut link = Self { dir: tempfile::tempdir().unwrap(), s: Session::default() };
+        let path = link.path();
+        std::fs::write(&path, text).unwrap();
+        run(&mut link.s, "file.insert_step", json!({"path": path}));
+        link
+    }
+
+    /// Update Links once the file holds `text`.
+    fn update_to(&mut self, text: &str) -> Value {
+        std::fs::write(self.path(), text).unwrap();
+        run(&mut self.s, "component.update_links", json!({}))
+    }
+
+    /// Each body's name, a thousand times its volume in mm3, and the names of its faces.
+    fn named(&self) -> Vec<(String, i64, Vec<String>)> {
+        assert!(self.s.model.results.iter().all(|r| r.error.is_none()), "{:?}", self.s.model.results);
+        let named = |b: &solidcraft_doc::ModelBody| {
+            let mut names = solidcraft_doc::naming::face_names(b).to_vec();
+            names.sort();
+            (b.name.clone(), (b.body.volume_at(1e-6).unwrap() * 1000.0).round() as i64, names)
+        };
+        self.s.model.state().bodies.iter().map(named).collect()
+    }
+
+    /// A round on an outer edge, a block of 1 x 1 x 2 mm on the floor of the hollow, and a round on an
+    /// upright edge of the hollow, which is saved by the names of both its faces.
+    fn pick_outside_and_inside(&mut self) {
+        run(&mut self.s, "solid.fillet", json!({"edges": [[20, 20, 10]], "radius": 2}));
+        run(&mut self.s, "sketch.create", json!({"plane": {"face": [4.5, 4.5, 3]}, "name": "InHollow"}));
+        run(&mut self.s, "sketch.rectangle.two_point", json!({"p0": [4, 4], "p1": [5, 5]}));
+        run(&mut self.s, "sketch.finish", json!({}));
+        run(&mut self.s, "solid.extrude", json!({"sketch": "InHollow", "distance": 2, "operation": "new"}));
+        run(&mut self.s, "solid.fillet", json!({"edges": [[6, 6, 5.5]], "radius": 0.5}));
+    }
+
+    fn update(&mut self, version: (bool, bool)) -> Value {
+        self.update_to(&Self::text(version))
+    }
+
+    /// The volume of the cube less its hollow and the outer round, the block in the hollow, and what the
+    /// round fills in the hollow's corner.
+    fn volume() -> f64 {
+        let corner = 1.0 - std::f64::consts::FRAC_PI_4;
+        8000.0 - 45.0 - 20.0 * 4.0 * corner + 2.0 + 5.0 * 0.25 * corner
+    }
+
+    /// The rounds and the block are where they were picked.
+    fn check(&mut self, what: &str) {
+        assert!(self.s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", self.s.model.results);
+        let state = self.s.model.state();
+        let inside = |p: [f64; 3]| state.bodies.iter().any(|b| matches!(b.body.classify_point(p.into()), Ok(solidcraft_kernel::PointClass::Inside)));
+        assert!(!inside([19.8, 19.8, 10.0]), "{what}: the round");
+        assert!(inside([19.8, 0.2, 10.0]) && inside([0.2, 19.8, 10.0]), "{what}: the sharp edges");
+        let volume = run(&mut self.s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - Self::volume()).abs() < 1e-6, "{what}: {volume} against {}", Self::volume());
+        assert!(inside([5.95, 5.95, 5.5]), "{what}: the round in the hollow");
+        assert!(!inside([3.05, 3.05, 5.5]) && !inside([5.95, 3.05, 5.5]) && !inside([3.05, 5.95, 5.5]), "{what}: the hollow's sharp edges");
+        let block: Vec<_> = state.bodies.iter().map(|b| b.body.exact_bounds().unwrap()).filter(|b| b.max.x - b.min.x < 2.0).collect();
+        assert!(block.len() == 1 && (block[0].min.z - 3.0).abs() < 1e-6 && (block[0].max.z - 5.0).abs() < 1e-6, "{what}: {block:?}");
+    }
+}
+
+/// #39268 with #42564: what is picked on the outside and in the hollow of a linked surface model
+/// stays on its face through one update after another, wherever each version lists the hollow and
+/// in whatever order its faces.
+#[test]
+fn picks_on_a_linked_hollow_part_stay_when_the_file_lists_its_shells_and_faces_anew() {
+    let (first, last) = (true, false);
+    let versions = [
+        // in one place, the faces the other way round and back
+        vec![(first, false), (first, true), (first, false)],
+        vec![(last, false), (last, true), (last, false)],
+        // elsewhere, and a second update after that
+        vec![(first, false), (last, false), (last, true), (first, true)],
+        vec![(last, false), (first, false), (first, true), (last, true)],
+        vec![(first, true), (last, false), (last, false), (first, false)],
+    ];
+    for versions in versions {
+        let mut link = HollowLink::new(versions[0]);
+        link.pick_outside_and_inside();
+        link.check(&format!("{versions:?} as picked"));
+        for (k, version) in versions.iter().enumerate().skip(1) {
+            let update = link.update(*version);
+            assert_eq!(update["warnings"], json!([]), "{versions:?}, update {k}: {update}");
+            link.check(&format!("{versions:?}, update {k}"));
+            link.s = Session::new(solidcraft_doc::Document::from_json(&link.s.doc.to_json()).unwrap());
+            link.check(&format!("{versions:?}, update {k}, opened again"));
+        }
+    }
+}
+
+/// #39268 with #42564: a design that names the hollow's faces by their numbers alone, as releases
+/// before `within:<number>` saved them, keeps its picks through an update too.
+#[test]
+fn a_pick_in_a_linked_hollow_saved_by_its_number_alone_stays_through_an_update() {
+    let mut link = HollowLink::new((true, false));
+    link.pick_outside_and_inside();
+    let text = link.s.doc.to_json();
+    assert!(text.contains(":within:"), "the floor of the hollow is named so");
+    link.s = Session::new(solidcraft_doc::Document::from_json(&text.replace(":within:", ":face:")).unwrap());
+    link.check("saved by number");
+    for version in [(true, true), (false, false), (true, false)] {
+        let update = link.update(version);
+        assert_eq!(update["warnings"], json!([]), "{version:?}: {update}");
+        link.check(&format!("{version:?}"));
+    }
+}
+
+/// #39268 with #42564: a Shell also puts a wall round the hollow, a body of its own. After an update
+/// that lists the hollow elsewhere the outside still keeps the part's name.
+#[test]
+fn a_shelled_linked_hollow_part_keeps_its_name_through_updates() {
+    for start in [true, false] {
+        let mut link = HollowLink::new((start, false));
+        run(&mut link.s, "solid.shell", json!({"faces": [], "thickness": 1}));
+        let bodies = |s: &mut Session| -> Vec<(String, i64)> {
+            let measured = run(s, "inspect.measure", json!({}));
+            let body = |b: &Value| (b["name"].as_str().unwrap().to_string(), b["volume_mm3"].as_f64().unwrap().round() as i64);
+            measured["bodies"].as_array().unwrap().iter().map(body).collect()
+        };
+        let before = bodies(&mut link.s);
+        assert_eq!(before.iter().map(|(_, volume)| *volume).collect::<Vec<_>>(), [2168, 130]);
+        for version in [(!start, false), (!start, true), (start, true)] {
+            link.update(version);
+            assert_eq!(bodies(&mut link.s), before, "from {start} to {version:?}");
+        }
+    }
+}
+
+/// #39268 with #42564: a new face on the outside, whose number is past those of the hollow, renames
+/// neither the wall a Shell put round the hollow nor the round on that wall.
+#[test]
+fn a_new_face_on_the_outside_of_a_shelled_linked_part_renames_nothing_round_its_hollow() {
+    let text = |chamfered| cube_with_hollows_as_a_surface_model(&[([3, 3, 3], 5)], chamfered, &[0, 1]);
+    let mut link = HollowLink::of(&text(false));
+    run(&mut link.s, "solid.shell", json!({"faces": [], "thickness": 1}));
+    run(&mut link.s, "solid.fillet", json!({"edges": [[7, 7, 5.5]], "radius": 0.5}));
+    let before = link.named();
+    // 5 x 5 x 7 round the hollow of 45, less the round on an edge 7 mm long
+    let wall = ((130.0 - 7.0 * 0.25 * (1.0 - std::f64::consts::FRAC_PI_4)) * 1000.0_f64).round() as i64;
+    assert_eq!(before.iter().map(|(_, volume, _)| *volume).collect::<Vec<_>>(), [2_168_000, wall]);
+    for chamfered in [true, false, true] {
+        let update = link.update_to(&text(chamfered));
+        assert_eq!(update["warnings"], json!([]), "{update}");
+        let now = link.named();
+        assert_eq!(now[1..], before[1..], "chamfered {chamfered}");
+        assert_eq!((now[0].0.as_str(), now[0].1 > 2_000_000), (before[0].0.as_str(), true), "chamfered {chamfered}");
+    }
+}
+
+/// #39268 with #42564: two hollows a new version of the file lists the other way round, or before
+/// the outside, keep the names of the walls a Shell put round them, and a round on one of these.
+#[test]
+fn two_hollows_of_a_shelled_linked_part_keep_their_names_in_any_order() {
+    let text = |order: &[usize]| cube_with_hollows_as_a_surface_model(&[([3, 3, 3], 5), ([12, 12, 11], 4)], false, order);
+    let orders: [[usize; 3]; 4] = [[0, 1, 2], [0, 2, 1], [2, 0, 1], [1, 2, 0]];
+    for start in 0..orders.len() {
+        let mut link = HollowLink::of(&text(&orders[start]));
+        run(&mut link.s, "solid.shell", json!({"faces": [], "thickness": 1}));
+        run(&mut link.s, "solid.fillet", json!({"edges": [[7, 7, 5.5]], "radius": 0.5}));
+        let before = link.named();
+        assert_eq!((before.len(), before[0].1), (3, 2_168_000), "{:?}", orders[start]);
+        for step in 1..=orders.len() {
+            let order = orders[(start + step) % orders.len()];
+            let update = link.update_to(&text(&order));
+            assert_eq!(update["warnings"], json!([]), "{:?} to {order:?}: {update}", orders[start]);
+            assert_eq!(link.named(), before, "{:?} to {order:?}", orders[start]);
+        }
+    }
+}
+
+/// #39268: a copied import of a linked file keeps the numbers an update gave its faces, so the
+/// round copied with it stays on its edge.
+#[test]
+fn a_copy_of_an_updated_linked_part_keeps_its_face_numbers() {
+    let mut link = HollowLink::new((true, false));
+    link.pick_outside_and_inside();
+    link.update((false, true));
+    let numbers = link.s.doc.features[0].link_face_numbers.clone();
+    assert!(!numbers.is_empty());
+    let (count, names) = (link.s.doc.features.len(), link.s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>());
+    run(&mut link.s, "timeline.copy", json!({"features": names}));
+    run(&mut link.s, "timeline.paste", json!({}));
+    let copy = &link.s.doc.features[count];
+    assert_eq!(copy.link_face_numbers, numbers);
+    assert!(link.s.model.results.iter().all(|r| r.error.is_none()), "{:?}", link.s.model.results);
+    let volume = run(&mut link.s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let want = 2.0 * HollowLink::volume();
+    assert!((volume - want).abs() < 1e-6, "{volume} against {want}");
 }
 
 /// #42564: `hollow-first-0.75.0.sc` was saved by SolidCraft 0.75.0: the import of the cube of
@@ -1358,4 +1626,22 @@ fn a_wall_of_a_hollow_keeps_its_colour() {
             assert!((low - 3.0).abs() < 1e-3 && (high - 3.0).abs() < 1e-3 && (tall - 5.0).abs() < 1e-3, "{low} {high} {tall}");
         }
     }
+}
+
+/// #43651: one face of a torus (radii 12.934 and 0.551 mm) whose curve on the surface was trimmed at
+/// both ends. The second trim asked for the start the first had moved up to a knot, 1.1e-9 outside
+/// the curve, and the face was refused. It is 24.693 mm^2.
+#[test]
+fn a_torus_face_trimmed_a_hair_outside_its_curve_is_imported() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-torus-trim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("face.step");
+    std::fs::write(&path, include_str!("fixtures/torus-trim-a-hair-outside.step")).unwrap();
+    let mut session = Session::default();
+    let reply = run(&mut session, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let m = run(&mut session, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{reply} {m}");
+    let area = m["bodies"][0]["area_mm2"].as_f64().unwrap();
+    assert!((area - 24.693).abs() < 1e-2, "{reply} {m}");
+    std::fs::remove_dir_all(dir).unwrap();
 }

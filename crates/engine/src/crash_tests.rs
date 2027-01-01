@@ -261,6 +261,19 @@ fn child() {
             }
             assert_eq!(s.doc.features.len(), 1, "the design is unchanged");
         }
+        // A design with a kernel of its own, beside a program on solidcore: a panic in a command,
+        // then the process dies in a command on the design, or in one on a copy of it.
+        "own_kernel" | "own_kernel_copy" => {
+            let probe = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+            let mut doc = (*s.doc).clone();
+            doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::only(probe);
+            s.doc = std::sync::Arc::new(doc);
+            assert!(s.execute("diagnostics.crash_test", &json!({"mode": "panic"})).is_err());
+            if mode == "own_kernel_copy" {
+                s = s.scratch();
+            }
+            let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
         "drawing" => {
             s.execute("drawing.create", &json!({"name": "Broken"})).unwrap();
             let mut doc = (*s.doc).clone();
@@ -782,6 +795,23 @@ fn different_exit_codes_between_commands_keep_separate_reports() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A crash report names the kernel of the design it happened in, whatever the program runs on:
+/// for a panic caught in a command, and for a run that died in a command on the design or on a
+/// copy of it.
+#[test]
+fn a_crash_report_names_the_kernel_of_the_design() {
+    for mode in ["own_kernel", "own_kernel_copy"] {
+        let d = fresh_dir(mode);
+        assert!(!run_child(&d, mode).1, "the child aborted");
+        assert!(run_child(&d, "none").1);
+        let kernels: std::collections::BTreeMap<String, Value> =
+            list(&d).into_iter().map(|s| (s.kind.clone(), read(&d, &s.id).unwrap()["kernel"]["route"].clone())).collect();
+        let want = ["command_panic", "unclean_exit"].map(|kind| (kind.to_string(), json!("all probe")));
+        assert_eq!(kernels, want.into(), "{mode}");
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
 #[test]
 fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     let d = fresh_dir("abort");
@@ -1129,7 +1159,7 @@ fn startup_steps_survive_a_rebase_and_running_ends_startup() {
     let mut j = Journal::open(&d, &build(), now());
     j.phase = Some(json!({"phase": "first frame", "ms": 5}).to_string());
     j.environment = Some(json!({"environment": "Renderer: X"}).to_string());
-    j.rebase(&json!("new"), 1, None);
+    j.start_at(&json!("new"), 1, None, None);
     // Read through the journal's own handle, as `read_live_journal` does: Windows refuses a
     // second handle on a live journal's locked range (#1448).
     let r = read_journal_file(j.file.as_ref().unwrap().try_clone().unwrap());
@@ -1273,6 +1303,16 @@ fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
     assert!(!graphics_device_lost("called `Result::unwrap()` on an `Err` value: OutOfMemory", linux, None));
     assert!(!graphics_device_lost("Error in Queue::submit: Validation Error", linux, None));
     assert!(!graphics_device_lost(lost, "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.1/src/api/queue.rs:1", None));
+    // egui-wgpu's panic when a frame of the UI gets no staging buffer, which the window's painter
+    // catches (`window-gpu`'s `upload_buffers`) on the thread that draws the windows (#42766).
+    let refused = "Failed to create staging buffer for index data. Index count: 140949. Required index buffer size: 563796. Actual size 1126536 and capacity: 1126536 (bytes)";
+    let vendored = r"vendor\egui\crates\egui-wgpu\src\renderer.rs:1095";
+    let main = Some("main");
+    assert!(graphics_device_lost(refused, vendored, main));
+    assert!(graphics_device_lost(&refused.replace("index", "vertex"), "vendor/egui/crates/egui-wgpu/src/renderer.rs:1142", main));
+    assert!(!graphics_device_lost(refused, vendored, Some("picture")), "a thread that doesn't survive it");
+    assert!(!graphics_device_lost(refused, "crates/viewport-gpu/src/view.rs:10", main), "not inside egui-wgpu");
+    assert!(!graphics_device_lost("index out of bounds", vendored, main), "another panic there");
     // wgpu's panic for a lost device's poll, on the thread that releases it and survives it
     // (#27752). The same panic on another thread (a frame, a plugin screen's poll) ends the app
     // and is still a crash, as are wgpu's other fatal errors.

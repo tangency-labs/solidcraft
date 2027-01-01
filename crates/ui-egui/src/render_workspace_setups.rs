@@ -529,6 +529,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 renamed_faces: _,
                 pieces_never_asked: _,
                 tangents_estimated: _,
+                unsure_picks: _,
+                threads_as_symbols: _,
                 joins_saved_as_one: _,
                 weld_touches: _,
                 copied_bodies: _,
@@ -537,9 +539,12 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 remade_log: _,
                 container_generator: _,
                 kernel: _,
+                kept_on_solidcore: _,
                 deleted_feature_names: _,
                 // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
                 kept_faces: _,
+                // Which bodies a kept body holds, for when their feature comes back: draws nothing now.
+                kept_pieces: _,
                 user_parameter_groups: _,
                 // Design notes record changes; they draw nothing. Nor do kept measurements.
                 design_notes: _,
@@ -559,6 +564,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         name,
         units,
         certify_geometry,
+        runs_on,
         metadata,
         params,
         text_params,
@@ -614,6 +620,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         bend_notes,
         visibility,
         hidden_sketch_copies,
+        placement_orders,
         weld_sequence,
         plugin_data,
         plugin_data_omissions,

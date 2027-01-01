@@ -209,16 +209,18 @@ pub fn chain_curve_through(
 /// Bridge: the points of the rings between two openings that `strands` join with `segments`
 /// rows of faces, ring by ring from the first opening, one point per strand. Each strand's
 /// points lie on a curve that leaves and arrives the way the cage's `faces` reach its two ends,
-/// by the share `blend` from 0 (straight strands) to 1.
+/// by the share `blend` from 0 (straight strands) to 1. `joined` are the edges of the two sides
+/// where they are runs of edges and not whole openings.
 pub fn bridge_rings(
     points: &[Vec3],
     faces: &[Vec<usize>],
     strands: &[[usize; 2]],
+    joined: &[[usize; 2]],
     segments: usize,
     blend: f64,
 ) -> solidcore::Result<Vec<Vec3>> {
     let points = checked_controls(points)?;
-    let rings = kernel::bridge::bridge_rings(&points, faces, strands, segments, blend)?;
+    let rings = kernel::bridge::bridge_rings(&points, faces, strands, joined, segments, blend)?;
     Ok(rings.into_iter().map(record_vec3).collect())
 }
 
@@ -315,6 +317,12 @@ pub fn offset_limit(
     let aims = aims.iter().copied().map(vec3).collect::<Vec<_>>();
     kernel::offset_limit(&points, rows, &aims, distance)
         .map(|result| result.into_iter().map(record_vec3).collect())
+}
+
+/// Whether two runs of edges, each given by its two ends in the order in which a bridge joins
+/// them, face opposite ways, so that the bridge would cross itself.
+pub fn face_opposite_ways(first: [Vec3; 2], second: [Vec3; 2]) -> bool {
+    kernel::bridge::face_opposite_ways(first.map(vec3), second.map(vec3))
 }
 
 /// Whether a face's corners lie on one line, so that it has no area (to within a millionth of
