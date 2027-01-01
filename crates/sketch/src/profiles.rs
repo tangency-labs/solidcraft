@@ -2964,6 +2964,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         _ => false,
     };
     let grid = Grid::new(&boxes);
+    // The corners where a side drawn twice is not cut ([`ends_beside_double`]).
+    let mut beside_double: HashSet<usize> = HashSet::new();
     // Each cut's parameter, and how it merges with the cuts next to it ([`Cut`]).
     let mut cuts: Vec<Vec<(f64, Cut)>> = vec![Vec::new(); shapes.len()];
     // End points of other curves lying on each shape.
@@ -2972,8 +2974,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         end_cells.entry(grid.cell(*p)).or_default().push(k);
     }
     let all_ends: Vec<usize> = (0..ends.len()).collect();
-    // The corners where a side drawn twice is not cut ([`ends_beside_double`]).
-    let mut beside_double: HashSet<usize> = HashSet::new();
     for (i, (_, sh)) in shapes.iter().enumerate() {
         let Some(b) = boxes.get(i) else { continue };
         let cand: Vec<usize> = match grid.cells(b) {
@@ -2987,15 +2987,14 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             // curve would keep a piece from the cut to its end that starts and ends at one
             // corner, and no loop gets past it. An end that merely lies near stays a cut, so a
             // line overshooting a corner keeps the short piece open.
-            let end = end_corners.get(k).copied().flatten();
-            if touches_own_end(end, own) {
+            if touches_own_end(end_corners.get(k).copied().flatten(), own) {
                 continue;
             }
-            if let Some((corner, ..)) = end
-                && ends_beside_double(end, own)
+            if let Some(there) = end_corners.get(k).copied().flatten()
+                && ends_beside_double(Some(there), own)
             {
                 if ends.get(k).is_some_and(|p| sh.param_on(*p, tol).is_some()) {
-                    beside_double.insert(corner);
+                    beside_double.insert(there.0);
                 }
                 continue;
             }
@@ -3363,8 +3362,28 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             }
         }
     }
-    let edge_count = edges.len();
+    // A piece no longer than the end join tolerance that runs beside another piece between the
+    // same two nodes is a point: its ends become one node. A split next to where a line touches
+    // an arc leaves such pairs, and the hairline face they close hides the profile around them
+    // (#14512). A short piece with no such partner is a gap the sketch keeps open, so it stays.
+    let mut between = std::collections::HashMap::<(usize, usize), usize>::new();
+    for e in &edges {
+        *between.entry((e.u.min(e.v), e.u.max(e.v))).or_default() += 1;
+    }
     let mut short: Vec<usize> = (0..nodes.len()).collect();
+    let edge_count = edges.len();
+    edges.retain(|e| {
+        let length = match e.seg {
+            Seg2::Line { a, b } => a.dist(b),
+            Seg2::Arc { radius, sweep, .. } => radius * sweep.abs(),
+            _ => f64::INFINITY,
+        };
+        if length > ENDPOINT_JOIN_TOL || e.u == e.v || between[&(e.u.min(e.v), e.u.max(e.v))] < 2 {
+            return true;
+        }
+        union(&mut short, e.u, e.v);
+        false
+    });
     // A hair is what a cut leaves at an end of a line or arc, no longer than the ends joined into one
     // corner can lie apart. Beside a side drawn twice it is a point: its ends become one node. It
     // would leave its corner on one side of a line there and come back on the other, and the walk
@@ -3400,26 +3419,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             false
         });
     }
-    // A piece no longer than the end join tolerance that runs beside another piece between the
-    // same two nodes is a point: its ends become one node. A split next to where a line touches
-    // an arc leaves such pairs, and the hairline face they close hides the profile around them
-    // (#14512). A short piece with no such partner is a gap the sketch keeps open, so it stays.
-    let mut between = std::collections::HashMap::<(usize, usize), usize>::new();
-    for e in &edges {
-        *between.entry((e.u.min(e.v), e.u.max(e.v))).or_default() += 1;
-    }
-    edges.retain(|e| {
-        let length = match e.seg {
-            Seg2::Line { a, b } => a.dist(b),
-            Seg2::Arc { radius, sweep, .. } => radius * sweep.abs(),
-            _ => f64::INFINITY,
-        };
-        if length > ENDPOINT_JOIN_TOL || e.u == e.v || between[&(e.u.min(e.v), e.u.max(e.v))] < 2 {
-            return true;
-        }
-        union(&mut short, e.u, e.v);
-        false
-    });
     // The longer of a side drawn twice, left uncut at the corner, runs to its own end, and the
     // corner may take its place there. A line cut where another end of the corner lies on it
     // would then stop at a node of its own, a hair beside the corner, with nothing between the
