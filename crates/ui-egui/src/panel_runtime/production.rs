@@ -469,6 +469,18 @@ impl Product {
                             pressed: None,
                         }
                     })
+                    // No header button, which would push the others out of the title's row: a row of the ⋯ menu.
+                    // A host with no file manager, such as the browser, has nothing to open the folder in.
+                    .chain(app.services.show_in_folder.is_some().then(|| {
+                        let enabled = crate::parts_library::has_folder(app);
+                        RuntimeAction {
+                            id: ControlId(crate::parts_library::OPEN_FOLDER.into()),
+                            label: tr!("parts_library.open_folder").into(),
+                            enabled,
+                            disabled_reason: (!enabled).then(|| tr!("parts_library.choose").into()),
+                            pressed: None,
+                        }
+                    }))
                     .collect()
             }
             Self::RenderShots | Self::SketchOptions | Self::Bom | Self::DrawingInspector => Vec::new(),

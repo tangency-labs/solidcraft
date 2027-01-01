@@ -124,7 +124,7 @@ fn read_else_make<T>(
 
 /// Unit density over every material region, with no per-entity mass attribute (the attribute
 /// store is empty): the request [`Body::mass_properties`] measures.
-fn centroidal_properties(
+pub(crate) fn centroidal_properties(
     measure: impl FnOnce(&PropertyAttributes<'_>) -> solidcore::Result<EstimatedMassProperties>,
 ) -> solidcore::Result<EstimatedMassProperties> {
     let store = AttributeStore::default();
@@ -1646,6 +1646,28 @@ impl Body {
         Ok([lo, hi])
     }
 
+    /// Outer radii of exact sections normal to the axis, in runs of `[height, radius]`.
+    /// `None` if a tilted body exceeds the exact section budget.
+    ///
+    /// # Errors
+    /// An invalid axis or a failed section or distance query.
+    pub fn radial_profile(
+        &self,
+        origin: [f64; 3],
+        direction: [f64; 3],
+        intervals: u16,
+        tolerance: f64,
+    ) -> Result<Option<Vec<Vec<[f64; 2]>>>> {
+        let origin = point(origin)?;
+        let direction = point(direction)?;
+        measure_body("radial_profile", self, |k, b| {
+            let axis = solidcore::geom::datum::Line::new(origin, direction)?;
+            solidcore::topology::brep::planar_section::radial_profile(
+                k, b, axis, intervals, tolerance,
+            )
+        })
+    }
+
     /// The samples of the kernel's edge/face gap for record edge `edge` and record face `face`
     /// (`order`): the edge's curve over its interval against the face's surface over that
     /// surface's own domain. Each sample gives its points, their distance and, where the kernel
@@ -1810,7 +1832,7 @@ impl Body {
         measure_body("check_solid", self, |k, b| {
             Ok(match outward_solid_failure(k, b)? {
                 None => Ok(()),
-                Some(test) => Err(Error::NotSolidBecause(test)),
+                Some(test) => Err(Error::NotSolidBecause(test, None)),
             })
         })?
     }
@@ -1826,7 +1848,7 @@ impl Body {
         measure_body("check_solid_allowing_kinks", self, |k, b| {
             Ok(match solid_allowing_kinks_failure(k, b)? {
                 None => Ok(()),
-                Some(test) => Err(Error::NotSolidBecause(test)),
+                Some(test) => Err(Error::NotSolidBecause(test, None)),
             })
         })?
     }
@@ -2468,8 +2490,10 @@ impl Body {
     /// unit ray. `None` where the ray meets nothing. At a tie the lowest-dimensional entity is
     /// the answer, so a ray through an edge names the edge, not one of its faces. A ray through
     /// a vertex names the vertex also where the vertex's edges and faces put the ray's start in
-    /// different regions, which the point classification refuses: the start's region is not
-    /// read here. The kernel's solve may add UV trim curves to the body, as a point
+    /// different regions, and a ray that reaches an edge along one of the edge's faces, or tangent
+    /// to the edge, names the edge. The point classification refuses those rays: the start's
+    /// region is not read here. A ray that runs along a face it starts on is answered with what it
+    /// meets next, not with that face. The kernel's solve may add UV trim curves to the body, as a point
     /// classification does.
     ///
     /// [`Body::face_hit_by_ray`] answers the first face alone, with the point and its (u, v);
@@ -2489,8 +2513,8 @@ impl Body {
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
     /// as [`Ray::new`] refuses them) or a hit the conversion's [`Order`] does not hold; the
-    /// kernel's refusal of a ray that starts on the body (its nearest hit at the start); any
-    /// other kernel error.
+    /// kernel's refusal of a ray that starts on the body (its nearest hit at the start) and runs
+    /// along none of the faces there; any other kernel error.
     pub fn fire_ray(
         &self,
         order: &Order,

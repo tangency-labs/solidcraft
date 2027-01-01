@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.weld.done_waits": "{weld} is still being built and may be on this joint. This weld is placed once that is known."
+  },
+  "de": {
+    "ui.weld.done_waits": "{weld} wird noch berechnet und liegt vielleicht an dieser Stelle. Diese Naht wird danach gesetzt."
+  },
+  "ar": {
+    "ui.weld.done_waits": "ما زال {weld} قيد الحساب وقد يكون على هذه الوصلة. يوضع هذا اللحام بعده."
+  },
+  "he": {
+    "ui.weld.done_waits": "{weld} עדיין מחושב וייתכן שהוא על חיבור זה. ריתוך זה ימוקם לאחר מכן."
+  },
+  "ja": {
+    "ui.weld.done_waits": "{weld} は計算中で、この継手にある可能性があります。この溶接はその後に配置されます。"
+  },
+  "vi": {
+    "ui.weld.done_waits": "{weld} vẫn đang được tính và có thể nằm trên mối ghép này. Mối hàn này được đặt sau đó."
+  },
+  "zh": {
+    "ui.weld.done_waits": "{weld} 仍在计算中，可能位于此接头上。此焊缝将在其后放置。"
+  }
+}

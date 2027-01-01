@@ -130,6 +130,8 @@ enum Cancel {
     Agent,
     /// A save being written: it stops unless the file is already being replaced.
     Save,
+    /// A Save All that waits for a move, which waits for a weld's bead.
+    SaveAllWaits,
     /// A drawing being read for the Insert SVG/DXF window: its answer is dropped.
     DrawingRead,
     /// The request held behind the agent's command that has this [`ControlRequest::serial`].
@@ -275,6 +277,11 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check"))
         });
     }
+
+    for (path, _) in &app.animations {
+        let file = std::path::Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        rows.push(Row::new(format!("animation:{path}"), format!("{} {file}", command_name("motion.export_animation"))));
+    }
     if let Some(saving) = &app.saving {
         let command = saving.command();
         let (steps, percent) = work_steps(&saving.progress).map_or((None, false), |(steps, percent)| (Some(steps), percent));
@@ -360,7 +367,14 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         });
     }
     for (n, (id, _, serial)) in app.deferred_queue.iter().enumerate() {
-        rows.push(Row { queued: true, cancel: Some(Cancel::HistoryQueued(n)), ..Row::new(format!("history:{serial}"), command_name(id)) });
+        // (the first one waiting for a weld's bead says for which)
+        let text = (n == 0).then(|| crate::weld_wait::reason(app)).flatten();
+        let label = command_name(crate::weld_wait::label(id));
+        rows.push(Row { queued: text.is_none(), text, cancel: Some(Cancel::HistoryQueued(n)), ..Row::new(format!("history:{serial}"), label) });
+    }
+    if app.save_all_waits {
+        let (text, label) = (crate::weld_wait::save_all_reason(app), command_name("file.save_all"));
+        rows.push(Row { queued: text.is_none(), text, cancel: Some(Cancel::SaveAllWaits), ..Row::new("save_all_waits".into(), label) });
     }
     if app.agent_computing().is_some() && !app.agent_quiet() {
         let steps = app.agent_steps();
@@ -520,22 +534,34 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         Cancel::FileWaiting(serial) => crate::file_load::cancel_waiting(app, serial),
         Cancel::FileQueued(n) => app.file_load.cancel_queued(n),
         // Dropping the job stops its worker; the dialog stays open with its inputs.
-        Cancel::Apply => app.applying = None,
+        Cancel::Apply => {
+            app.applying = None;
+            crate::weld_wait::failed(app);
+        }
         Cancel::History => {
             if let Some(job) = app.deferred.take() {
                 app.redefine_after_finish.take_if(|(serial, _, _)| *serial == job.serial);
             }
             app.start_after_roll = None;
+            crate::weld_wait::failed(app);
         }
         Cancel::HistoryQueued(n) => {
             if n < app.deferred_queue.len() {
-                let (_, _, removed) = app.deferred_queue.remove(n);
+                let (id, _, removed) = app.deferred_queue.remove(n);
                 app.redefine_after_finish.take_if(|(serial, _, _)| *serial == removed);
+                // (nor is a design saved or closed without the command cancelled)
+                if crate::weld_wait::is_save(&id) {
+                    crate::documents::save_dropped(app);
+                } else {
+                    crate::weld_wait::failed(app);
+                }
             }
         }
+        Cancel::SaveAllWaits => app.save_all_waits = false,
         Cancel::DeleteCheck => {
             if let Some(check) = app.delete_check.take() {
                 check.progress.cancel();
+                crate::weld_wait::failed(app);
             }
         }
         // It stops at its next check: the import stays as read, nothing it found is kept.

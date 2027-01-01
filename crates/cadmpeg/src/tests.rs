@@ -53,10 +53,10 @@ const EMPTY_PRT: &[u8] = include_bytes!("fixtures/creo/empty_part.prt");
 
 /// cadmpeg's example model, a 10 mm cube from the origin to (10, 10, 10), written by cadmpeg's
 /// writer for `codec` at `target`.
-fn cube_written(codec: cadmpeg_registry::Format, target: &str) -> Vec<u8> {
+fn cube_written(codec: &dyn cadmpeg_ir::codec::write::Encoder, target: &str) -> Vec<u8> {
     use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
     let ir = cadmpeg_ir::examples::unit_cube().unwrap();
-    let plan = cadmpeg_registry::build_encoder(codec).plan(EncodeInput::new(&ir, None).with_target(TargetRequest::Explicit(target))).unwrap();
+    let plan = codec.plan(EncodeInput::new(&ir, None).with_target(TargetRequest::Explicit(target))).unwrap();
     let mut out = Vec::new();
     plan.write_to(&mut out).unwrap();
     out
@@ -73,7 +73,7 @@ fn box_iges() -> Vec<u8> {
 }
 
 fn cube_usda() -> Vec<u8> {
-    cube_written(cadmpeg_registry::Format::Usd, "usda")
+    cube_written(&cadmpeg_codec_usd::UsdCodec, "usda")
 }
 
 /// The bodies `imported`'s records build, each with its volume and its faces, edges and vertices.
@@ -170,14 +170,14 @@ fn detects_each_format_from_its_contents() {
     assert_eq!(detect(&cube_usda()), Some(Format::Usd));
     assert_eq!(detect(TETRA_PRT), Some(Format::Creo));
     assert_eq!(detect(MEMBERS_ASM), Some(Format::Creo));
-    let step = cube_written(cadmpeg_registry::Format::Step, "ap242e1");
+    let step = cube_written(&cadmpeg_codec_step::StepCodec::default(), "ap242e1");
     assert_eq!(detect(&step), None, "STEP is read by our own reader");
     assert_eq!(detect(b"not a CAD file"), None);
     assert_eq!(detect(&[]), None);
 }
 
 /// A FreeCAD file's box: one solid of 6000 mm³, written by FreeCAD, under a root named after the
-/// file. FreeCAD's object label does not come through cadmpeg, so the body has no name.
+/// file.
 #[test]
 fn a_freecad_box_reads_as_one_solid() {
     let imported = import(BLOCK_FCSTD, Format::FreeCad, &ImportOptions::new("dir/block.FCStd")).unwrap();
@@ -240,6 +240,40 @@ fn an_unread_freecad_entry_is_linked_to_the_document() {
     assert_eq!(checked("fcstd:native:archive-span#999"), (Ok(()), true));
     let (refused, relinked) = checked("fcstd:native:object#999");
     assert!(refused.is_err() && !relinked, "{refused:?}");
+}
+
+/// Each body of a FreeCAD file is named after its object's label, not the object's internal name: a
+/// PartDesign Body called "Body" inside the file is "Bracket" in FreeCAD's tree (#16160).
+#[test]
+fn freecad_bodies_are_named_by_their_objects_labels() {
+    let named = |bytes: &[u8], file: &str| {
+        let imported = import(bytes, Format::FreeCad, &ImportOptions::new(file)).unwrap();
+        let mut names: Vec<(String, bool)> = imported.records.bodies.iter().map(|b| (b.name.clone(), b.hidden)).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(named(BLOCK_FCSTD, "part.FCStd"), [("Block".to_string(), false)]);
+    let based = include_bytes!("../../io/src/native_cad/fixtures/based.FCStd");
+    let want = [("Bar", false), ("Blank", true), ("Bracket", false), ("Stock", false)].map(|(n, hidden)| (n.to_string(), hidden));
+    assert_eq!(named(based, "part.FCStd"), want);
+}
+
+/// A label is read as FreeCAD writes it, with its accents and escaped characters; an object with
+/// no label, a blank one or XML that breaks off has none.
+#[test]
+fn a_freecad_label_is_read_from_the_objects_own_property() {
+    let object = |properties: &str| format!("<Object name=\"Box\"><Properties Count=\"2\">{properties}</Properties></Object>");
+    let label = |value: &str| format!("<Property name=\"Label\" type=\"App::PropertyString\"><String value=\"{value}\"/></Property>");
+    let other = "<Property name=\"Label2\" type=\"App::PropertyString\"><String value=\"a note\"/></Property>";
+    let read = |xml: String| decode::object_label(&xml);
+    assert_eq!(
+        read(object(&format!("{other}{}", label("Hülse Ø8 &amp; &quot;Deckel&quot; &lt;2&gt;")))).as_deref(),
+        Some("Hülse Ø8 & \"Deckel\" <2>")
+    );
+    assert_eq!(read(object(&label("  lid ").replace("/>", "></String>"))).as_deref(), Some("lid"));
+    for none in [object(other), object(&label(" ")), object(&label("&nosuch;")), "<Object><Property name=\"Label\"".to_string(), String::new()] {
+        assert_eq!(read(none.clone()), None, "{none}");
+    }
 }
 
 /// A Rhino file's box: one solid of 6000 mm³ that keeps its object's name.
@@ -784,10 +818,8 @@ const PLATE_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/plat
 /// compare with the records: cadmpeg's STEP writer (AP214), then SolidCraft's STEP reader. Returns the
 /// import, or why there is none, and the writer's losses.
 fn by_step_text(ir: &cadmpeg_ir::document::CadIr) -> (Result<solidcraft_kernel::StepImport, String>, Vec<String>) {
-    use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
-    let plan = match cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step)
-        .plan(EncodeInput::new(ir, None).with_target(TargetRequest::Explicit("ap214")))
-    {
+    use cadmpeg_ir::codec::write::{EncodeInput, Encoder, target::TargetRequest};
+    let plan = match cadmpeg_codec_step::StepCodec::default().plan(EncodeInput::new(ir, None).with_target(TargetRequest::Explicit("ap214"))) {
         Ok(plan) => plan,
         Err(e) => return (Err(e.to_string()), Vec::new()),
     };

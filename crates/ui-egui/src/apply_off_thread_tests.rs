@@ -896,6 +896,37 @@ fn imported_mesh_for_conversion() -> Harness {
     h
 }
 
+/// Check Mesh picked in the command search repairs a copy of the mesh, which takes seconds on a
+/// large scan: beside the window too. The window's run then finds the report kept.
+#[test]
+fn check_mesh_picked_in_the_window_is_computed_beside_it() {
+    let mut h = imported_mesh_for_conversion();
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.app.start("mesh.check");
+    assert!(h.app.computing_since().is_some(), "computing beside the window");
+    for _ in 0..3000 {
+        if h.app.session.has_mesh_check("Mesh") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.session.has_mesh_check("Mesh"), "repaired by the worker");
+    assert!(h.app.computing_since().is_some(), "the window waits for it");
+    finish.send(()).unwrap();
+    for _ in 0..3000 {
+        h.frames(1);
+        if h.app.computing_since().is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.computing_since().is_none(), "done");
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+}
+
 /// Convert Mesh has no preview but takes seconds on a large mesh: OK computes it beside the
 /// window, which goes on drawing, and applies it once it is in, without evaluating it again.
 #[test]
