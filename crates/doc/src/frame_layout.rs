@@ -860,7 +860,7 @@ pub(crate) fn planned(
 pub(crate) struct LoneCrossing {
     pub point: Vec3,
     /// The two lines (indices into `segments`), the one laid first first, each with whether nothing else meets it
-    /// between the point and its start, and its end.
+    /// between the point and its start, that end included, and its end.
     pub lines: [(usize, [bool; 2]); 2],
 }
 
@@ -871,14 +871,21 @@ pub(crate) fn lone_crossings(segments: &[(String, Vec3, Vec3)], planes: &[Member
     let finite = |m: usize| segments.get(m).is_some_and(|(_, a, b)| a.is_finite() && b.is_finite() && a.dist(*b).is_finite());
     let mut points = Points::default();
     let lines = graph(segments, &laid.iter().map(|r| r.member).filter(|&m| finite(m)).collect::<Vec<_>>(), &mut points);
+    let at_node: BTreeMap<usize, Vec<usize>> = node_lines(&lines).into_iter().collect();
+    // An end another line meets stays where it is: the two make their own corner there.
+    let alone = |node: Option<&usize>| node.and_then(|n| at_node.get(n)).is_some_and(|ks| ks.len() == 1);
     let mut out = Vec::new();
-    for (n, ks) in node_lines(&lines).into_iter().collect::<BTreeMap<_, _>>() {
+    for (&n, ks) in &at_node {
         let [i, j] = ks.as_slice() else { continue };
         let of = |k: usize| {
             let l = lines.get(k)?;
             let (at, last) = (l.nodes.iter().position(|&x| x == n)?, l.nodes.len().checked_sub(1)?);
             let &(place, group) = place.get(&l.member)?;
-            (at > 0 && at < last && group < xs.len()).then_some((place, group, (l.member, [at == 1, at + 1 == last])))
+            (at > 0 && at < last && group < xs.len()).then_some((
+                place,
+                group,
+                (l.member, [at == 1 && alone(l.nodes.first()), at + 1 == last && alone(l.nodes.last())]),
+            ))
         };
         let (Some(a), Some(b), Some(&point)) = (of(*i), of(*j), points.at.get(n)) else { continue };
         if a.1 == b.1 {

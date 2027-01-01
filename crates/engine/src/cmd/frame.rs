@@ -624,13 +624,15 @@ pub fn member_section_view(s: &Session, p: &Value) -> Result<frame::SectionView>
 fn feature_in_active(s: &Session, cmd: &str, kind: &FeatureKind) -> Result<Feature> {
     let mut laid = kind.clone();
     super::component::to_active_frame(s, &mut laid);
+    // An edited frame keeps the rule it is built with (#43691).
+    let ends_inside_join = s.redefining.and_then(|id| s.doc.feature(id)).is_none_or(|f| f.ends_inside_join);
     let mut v = serde_json::to_value(&laid).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(o) = v.as_object_mut() {
         o.extend([
             ("id".to_string(), json!(0)),
             ("name".to_string(), json!("")),
             ("component".to_string(), json!(s.active_component)),
-            ("ends_inside_join".to_string(), json!(true)),
+            ("ends_inside_join".to_string(), json!(ends_inside_join)),
         ]);
     }
     serde_json::from_value(v).map_err(|e| bad(cmd, e.to_string()))

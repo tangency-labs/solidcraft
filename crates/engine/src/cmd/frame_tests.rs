@@ -2894,6 +2894,66 @@ fn a_tube_ending_inside_another_can_be_flipped_and_older_frames_keep_their_piece
     assert_eq!(boxes(&mut s).len(), 3, "{:?}", boxes(&mut s));
 }
 
+/// #43691: an end inside another tube that a third tube starts at stays there, so the corner of the two, and its own
+/// override, are made as in a frame saved before.
+#[test]
+fn an_end_inside_another_tube_that_a_third_starts_at_stays() {
+    let mut wrong = Vec::new();
+    for corner in ["auto", "butt", "mitre"] {
+        for order in [["long", "short", "third"], ["short", "long", "third"]] {
+            for corners in [json!([]), json!([{"members": ["long", "third"], "kind": "mitre", "gap": 2}])] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+                for id in order {
+                    let points = match id {
+                        "long" => [[200.0, -400.0], [200.0, 10.0]],
+                        "short" => [[80.0, 0.0], [320.0, 0.0]],
+                        _ => [[200.0, 10.0], [400.0, 210.0]],
+                    };
+                    run(&mut s, "sketch.line", json!({"points": points, "ids": [id]}));
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                let p = json!({"sketch": "F", "profile": square_tube(), "corner": corner, "corners": corners, "fit_ends": true});
+                let made = s.execute("frame.member", &p);
+                let Some(fid) = made.as_ref().ok().and_then(|m| m["feature"].as_u64()) else {
+                    wrong.push(format!("{corner} {order:?} {corners}: {made:?}"));
+                    continue;
+                };
+                let new = boxes(&mut s);
+                s.doc_mut().feature_mut(fid).unwrap().ends_inside_join = false;
+                s.refresh();
+                let old = boxes(&mut s);
+                if new != old {
+                    wrong.push(format!("{corner} {order:?} {corners}: {new:?}, not {old:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// #43691: a frame saved before is edited by the rule it is built with: a corner given with no Flip leaves the tube
+/// whole that was whole.
+#[test]
+fn an_older_frame_given_an_unflipped_corner_keeps_its_pieces() {
+    for corner in ["auto", "butt", "mitre"] {
+        for short_first in [true, false] {
+            let extra = json!({"corner": corner});
+            let (mut s, fid) = two_tubes([[80.0, 0.0], [320.0, 0.0]], [[200.0, -400.0], [200.0, 10.0]], short_first, extra);
+            s.doc_mut().feature_mut(fid).unwrap().ends_inside_join = false;
+            s.refresh();
+            let before = boxes(&mut s);
+            let profile = json!({"kind": "rect_tube", "width": 40, "height": 60, "wall": 3, "outer_radius": 0});
+            let corners = json!([{"members": ["short", "long"], "kind": "auto", "flip": false}]);
+            let params = json!({"sketch": "F", "profile": profile, "corner": corner, "corners": corners, "fit_ends": true,
+                "names": {"short": "S", "long": "L"}});
+            run(&mut s, "timeline.redefine", json!({"feature": fid, "command": "frame.member", "params": params}));
+            assert!(!s.doc.feature(fid).unwrap().ends_inside_join);
+            assert_eq!(boxes(&mut s), before, "{corner}, short first {short_first}");
+        }
+    }
+}
+
 /// #43691: tubes drawn a little past each corner of a rectangle make the rectangle, with a tube across it that ends
 /// inside two sides and one across both it and them. A line wholly inside another tube makes none, as before.
 #[test]
