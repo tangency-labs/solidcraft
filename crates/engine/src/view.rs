@@ -1788,7 +1788,7 @@ fn build_scene(
             let look = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?;
             if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
         };
-        let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
+        let first_line = sc.lines.len();
         let thickness = matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
             .then(|| s.thickness_map(body))
             .flatten()
@@ -1838,18 +1838,25 @@ fn build_scene(
                 sides: sides.get(i).copied().flatten(),
             });
         }
-        // The outline of the body where each section plane cuts what the section keeps, and
-        // where two planes' cuts meet.
+        // Only this body's planes can trim its cut outline or form creases on it.
+        let planes = crate::section_for_body(&s.section_scopes, &section, &body.name);
         let mut segments = Vec::new();
-        for (i, c) in section.iter().enumerate() {
+        for (i, c) in planes.iter().enumerate() {
             let cut = section_segments(&mesh, c.origin, c.normal);
-            let creases = if section.len() > 1 { section_creases(&cut, &section, i, section_nudge(&mesh)) } else { Vec::new() };
-            for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &section, i)).chain(creases) {
+            let creases = if planes.len() > 1 { section_creases(&cut, &planes, i, section_nudge(&mesh)) } else { Vec::new() };
+            for (a, b) in cut.into_iter().filter_map(|(a, b)| outline_part(a, b, &planes, i)).chain(creases) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: shown, width: 1.6, on_top: false, motion_slot: 0, sides: None });
                 segments.push((a, b));
             }
         }
-        if cut_solid && !segments.is_empty() {
+        let skip = crate::section_clip_skip(&s.section_scopes, &section, &body.name);
+        if skip != 0 {
+            sc.mesh_clip_skip.resize(at, 0);
+            sc.mesh_clip_skip.push(skip);
+            sc.line_clip_skip.resize(first_line, 0);
+            sc.line_clip_skip.resize(sc.lines.len(), skip);
+        }
+        if !segments.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH {
             cuts.push((at, solidcraft_viewport::hatch::seed(&body.name), segments));
         }
     }
@@ -1867,17 +1874,25 @@ fn build_scene(
         return Ok(sc);
     }
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
-    for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
-        tracked_ok = false;
-        sc.lines.push(SceneLine {
-            points: line.points.clone(),
-            color: p.isocurve,
-            alpha: 1.0,
-            width: 1.4,
-            on_top: false,
-            motion_slot: 0,
-            sides: None,
-        });
+    for (body, lines) in s.isocurve_lines_by_body(solidcraft_doc::display_quality::current()) {
+        let skip = crate::section_clip_skip(&s.section_scopes, &section, body);
+        let first = sc.lines.len();
+        for line in lines.iter() {
+            tracked_ok = false;
+            sc.lines.push(SceneLine {
+                points: line.points.clone(),
+                color: p.isocurve,
+                alpha: 1.0,
+                width: 1.4,
+                on_top: false,
+                motion_slot: 0,
+                sides: None,
+            });
+        }
+        if skip != 0 {
+            sc.line_clip_skip.resize(first, 0);
+            sc.line_clip_skip.resize(sc.lines.len(), skip);
+        }
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);
@@ -1938,13 +1953,13 @@ pub fn section_segments(m: &solidcraft_geom::Mesh, o: Vec3, n: Vec3) -> Vec<(Vec
 }
 
 /// The middle of what `plane` cuts, on the plane: of the box, in the plane's axes, around the
-/// outlines of its cut through every body on show, whatever other planes hide. Where Look At
-/// centres the view on a section; none when the plane cuts no body.
-pub fn section_middle(s: &Session, plane: &SectionPlane) -> Option<Vec3> {
+/// outlines of its cut through every body on show that `scope` lets it cut, whatever other planes
+/// hide. Where Look At centres the view on a section; none when the plane cuts no body.
+pub fn section_middle(s: &Session, plane: &SectionPlane, scope: &solidcraft_doc::saved_sections::SectionScope) -> Option<Vec3> {
     let on = Plane::from_normal(plane.origin, plane.normal)?;
     let state = s.world_state().ok()?;
     let mut cut: Vec<[f64; 3]> = Vec::new();
-    for (_, body) in visible_body_meshes(s, &state) {
+    for (_, body) in visible_body_meshes(s, &state).filter(|(_, body)| scope.cuts(&body.name)) {
         let lines = section_segments(&body.mesh(), plane.origin, plane.normal);
         cut.extend(lines.into_iter().flat_map(|(a, b)| [on.to_local(a), on.to_local(b)]).map(|p| [p.x, p.y, 0.0]));
     }
@@ -2794,6 +2809,44 @@ mod tests {
         for l in &both {
             assert!(on(l, |p| p.y < 10.0 + 1e-2 && p.z < 10.0 + 1e-2), "outside what is kept: {:?}", l.points);
         }
+    }
+
+    #[test]
+    fn scoped_sections_keep_the_curves_of_an_excluded_body() {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius":10, "height":40, "body_name":"Shaft"})).unwrap();
+        s.execute("inspect.isocurve", &json!({"faces":[[10,0,20]],"count":5})).unwrap();
+        s.execute("inspect.section", &json!({"plane":"XY","at":20,"scope":{"exclude":["Shaft"]}})).unwrap();
+        let sc = scene(&s, &home_camera(&s).unwrap()).unwrap();
+        let curves: Vec<_> = sc.lines.iter().enumerate().filter(|(_, l)| l.color == colors::ISOCURVE).collect();
+        assert_eq!(curves.len(), 10);
+        assert!(curves.iter().all(|(i, _)| sc.line_clip_skip.get(*i) == Some(&1)));
+    }
+
+    #[test]
+    fn scoped_sections_cut_only_their_own_bodies_and_edges() {
+        let mut s = Session::default();
+        for (x, name) in [(0, "A"), (30, "B")] {
+            s.execute("solid.box", &json!({"length":20, "width":20, "height":20, "corner":[x,0,0], "operation":"new", "body_name":name})).unwrap();
+        }
+        s.execute("inspect.section", &json!({"plane":"XY", "at":10, "scope":{"include":["A"]}})).unwrap();
+        s.execute("inspect.section", &json!({"plane":"XY", "at":5, "add":true, "scope":{"exclude":["A"]}})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        let sc = scene(&s, &cam).unwrap();
+        assert_eq!(sc.mesh_clip_skip, [2, 1]);
+        let mut outlines = [false; 2];
+        for (i, line) in sc.lines.iter().enumerate().filter(|(_, l)| l.color == colors::EDGE) {
+            let body = usize::from(line.points[0].x > 25.0);
+            assert_eq!(sc.line_clip_skip[i], sc.mesh_clip_skip[body]);
+            if line.width == 1.6 {
+                let z = [10.0, 5.0][body];
+                assert!(line.points.iter().all(|p| (p.z - z).abs() < 1e-2), "{:?}", line.points);
+                outlines[body] = true;
+            }
+        }
+        assert_eq!(outlines, [true; 2]);
+        let copy = picture_shown(&s, &json!({"hide":["A"]})).unwrap().unwrap();
+        assert_eq!(scene_with_section(&copy, &cam, &s.section_cuts()).unwrap().mesh_clip_skip, [1]);
     }
 
     /// The surface analysis shades the headless scene too, in the palette's colours.

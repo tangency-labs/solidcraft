@@ -11,6 +11,14 @@ pub(super) struct Entry {
     pub detached_companion: bool,
 }
 impl Entry {
+    /// The planes of the section that cut this entry: a body of the design keeps its own choice.
+    pub(super) fn section<'a>(
+        &self,
+        scopes: &solidcraft_engine::SectionScopes,
+        planes: &'a [solidcraft_engine::SectionPlane],
+    ) -> std::borrow::Cow<'a, [solidcraft_engine::SectionPlane]> {
+        self.name.as_ref().map_or(std::borrow::Cow::Borrowed(planes), |name| solidcraft_engine::section_for_body(scopes, planes, name))
+    }
     pub(super) fn display_color(&self, tokens: &Tokens) -> egui::Color32 {
         if self.detached_companion {
             return tokens.body_selected.to_opaque();
@@ -454,8 +462,9 @@ pub(super) fn render_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
 /// Boolean replacement meshes include the authored Form/cutter itself: its editing
 /// handles retain their existing overlay semantics, rather than guessing triangle ownership.
 pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64) -> bool {
-    let section = crate::viewport::section_planes(app);
+    let (section, scopes) = (crate::viewport::section_planes(app), crate::viewport::section_scopes(app));
     retained_entries(app).any(|entry| {
+        let section = entry.section(&scopes, &section);
         let Some((hit, _)) = entry.index.as_ref().and_then(|index| super::surface::kept_hit(&section, index, &entry.mesh, origin, direction)) else {
             return false;
         };
@@ -737,6 +746,14 @@ mod tests {
             super::super::live_cad::install_occlusion_for_test(&mut app, mesh);
             let seen = super::super::region_geometry::snapshot_visible_for_test(&app, &above, &points);
             assert_eq!(seen, kept);
+            // Cut away below the points, the support no longer hides them from below, unless the
+            // section leaves it whole.
+            for (scope, seen) in [(json!("all"), true), (json!({"exclude": ["Support"]}), false)] {
+                let below = json!({"origin": [0, 0, 2.2 + offset.z], "normal": [0, 0, -1]});
+                app.session.execute("inspect.section", &json!({"plane": below, "scope": scope})).unwrap();
+                assert!(points.into_iter().all(|p| surface::visible(&app, &bottom, p) == seen), "{scope}");
+                assert_eq!(super::super::region_geometry::snapshot_visible_for_test(&app, &bottom, &points), [seen; 2], "{scope}");
+            }
             app.session.execute("inspect.section", &json!({"clear": true})).unwrap();
             // The edit-only switch removes the same occluder for drawing and picking
             // without changing the support's visibility in the document.

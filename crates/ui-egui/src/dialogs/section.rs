@@ -341,7 +341,8 @@ pub(crate) fn shift_click(app: &mut SolveApp, sel: &Sel, held: crate::tool_modif
     true
 }
 
-/// Apply starts the next cut square to its support, turning about the view's centre.
+/// Apply starts the next cut square to its support, turning about the view's centre, through every
+/// body.
 pub(super) fn reset_after_apply(d: &mut Dialog) {
     if let Kind::Section { rx, ry, placement, .. } = &mut d.kind {
         **placement = Default::default();
@@ -350,6 +351,7 @@ pub(super) fn reset_after_apply(d: &mut Dialog) {
         for key in ["turn0", "pivot", "pivot_grab"] {
             d.extra.remove(key);
         }
+        super::load_section_scope(d, None);
     }
 }
 
@@ -515,7 +517,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
 /// A ghost is deliberately separate from the clipping state. Clipping a bore on
 /// hover could remove the very rim under the pointer before the click arrives.
 pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
-    if d.list_hover.is_some() || !offers_picks(d) {
+    if d.list_hover.is_some() || !d.places_section() || !offers_picks(d) {
         return None;
     }
     d.candidate(&app.session, app.viewport.hover.as_ref()?)
@@ -680,6 +682,7 @@ pub(super) fn pivot_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBod
         [uv.x, uv.y].map(|v| crate::length_input::precise(&s.doc, v))
     });
     let old = current.clone();
+    let target = placement.target;
     let [x, y] = &mut current;
     let enter = render(
         host,
@@ -699,6 +702,10 @@ pub(super) fn pivot_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBod
             ],
         )],
     );
+    if placement.target != target {
+        // The next pick is a point of the plane, not one of the bodies to cut.
+        d.active = 0;
+    }
     if old != current {
         placement.xy = Some(current);
         refresh_pivot(s, d);

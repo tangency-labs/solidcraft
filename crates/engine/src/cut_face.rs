@@ -14,14 +14,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cad_values::{Plane, Vec2, Vec3};
-use solidcraft_doc::{ModelBody, ModelState, kernel_stamp::RunsOn};
+use solidcraft_doc::{Document, ModelBody, ModelState, kernel_stamp::RunsOn};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{
     self as kernel, Body,
     api::record::{Loop2, Region2, Seg2},
 };
 
-use crate::{SectionPlane, SectionState, Sel, Session, section_cuts};
+use crate::{SectionPlane, SectionScopes, SectionState, Sel, Session, section_cuts, section_for_body};
 
 /// How closely a section's curves must meet to close a loop (mm), as `inspect.section.measure`.
 pub(crate) const SECTION_JOIN: f64 = 1e-6;
@@ -285,12 +285,12 @@ fn planes_at(cuts: &[SectionPlane], id: u64, point: Vec3) -> Result<(SectionPlan
 }
 
 /// Whether the pick `sel` of a cut is let go as the section's half-spaces go from `before` to
-/// `now`: its plane moved, turned, was hidden or went, or another plane hides the place now. A
-/// pick never points at another cut.
-pub fn let_go(sel: &Sel, before: &[SectionPlane], now: &[SectionPlane]) -> bool {
-    let Some((_, plane, point)) = sel.cut() else { return false };
+/// `now`, which cut the bodies `scopes` says: its plane moved, turned, was hidden or went, or cuts
+/// its body no more, or another plane hides the place now. A pick never points at another cut.
+pub fn let_go(sel: &Sel, before: &[SectionPlane], now: &[SectionPlane], scopes: &SectionScopes) -> bool {
+    let Some((body, plane, point)) = sel.cut() else { return false };
     let walls = |cuts: &[SectionPlane]| cuts.iter().filter(|c| c.id == plane).copied().collect::<Vec<_>>();
-    walls(before) != walls(now) || planes_at(now, plane, point).is_err()
+    walls(before) != walls(now) || planes_at(&section_for_body(scopes, now, body), plane, point).is_err()
 }
 
 impl Session {
@@ -310,7 +310,13 @@ impl Session {
             _ => Part::Face,
         };
         let Some((body, plane, point)) = sel.cut() else { return Err("not a cut face".into()) };
-        let (at, others) = planes_at(&self.section_cuts(), plane, point)?;
+        let cuts = self.section_cuts();
+        let own = section_for_body(&self.section_scopes, &cuts, body);
+        let on_it = |c: &SectionPlane| c.id == plane;
+        if cuts.iter().any(on_it) && !own.iter().any(on_it) {
+            return Err(format!("the section's plane {plane} doesn't cut `{body}`"));
+        }
+        let (at, others) = planes_at(&own, plane, point)?;
         let state = self.world_state().map_err(|e| e.to_string())?;
         let b = state.body(body).ok_or_else(|| format!("no body `{body}`"))?;
         if b.body.is_mesh() {
@@ -351,20 +357,21 @@ impl Session {
         a == b || faces && matches!((self.cut_face_ready(a), self.cut_face_ready(b)), (Some(Ok(a)), Some(Ok(b))) if a.same(&b))
     }
 
-    /// The section's plane a cut face picked at `point` lies in: for a slice, its wall there.
-    pub(crate) fn cut_plane_at(&self, plane: u64, point: Vec3) -> Option<SectionPlane> {
-        planes_at(&self.section_cuts(), plane, point).ok().map(|(at, _)| at)
+    /// The section's plane a cut face of `body` picked at `point` lies in: for a slice, its wall there.
+    pub(crate) fn cut_plane_at(&self, body: &str, plane: u64, point: Vec3) -> Option<SectionPlane> {
+        planes_at(&section_for_body(&self.section_scopes, &self.section_cuts(), body), plane, point).ok().map(|(at, _)| at)
     }
 
-    /// Drop the picked cut faces the section let go of since `before` ([`let_go`]).
-    pub(crate) fn drop_moved_cut_faces(&mut self, before: &SectionState) {
+    /// Drop the picked cut faces the section let go of since `before`, as it was in `design`
+    /// ([`let_go`]). A body with a new name is cut as before, and its pick follows the name later.
+    pub(crate) fn drop_moved_cut_faces(&mut self, before: &SectionState, design: &Document) {
         if !self.selection.iter().any(|x| x.cut().is_some()) {
             return;
         }
         let (old, new) = (section_cuts(&before.planes, &before.slices), self.section_cuts());
         // A copy a command is computed on has no section ([`Session::scratch`]), and what is picked.
-        if old != new {
-            self.selection.retain(|x| !let_go(x, &old, &new));
+        if old != new || !self.cuts_same_bodies(&before.scopes, design) {
+            self.selection.retain(|x| !let_go(x, &old, &new, &self.section_scopes));
         }
     }
 }

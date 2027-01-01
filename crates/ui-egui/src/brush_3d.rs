@@ -102,14 +102,15 @@ impl Depth {
     fn resolve(&self, app: &SolveApp) -> Option<Vec3> {
         let Self::Face { point, body, face, ray: (origin, direction) } = self else { return Some(self.point()) };
         let world = crate::open_meshing::shown_world(app);
-        let body = &world.body(body)?.body;
-        if body.is_mesh() {
+        let shape = &world.body(body)?.body;
+        if shape.is_mesh() {
             return Some(*point);
         }
-        body.planar_face(*face)
+        shape
+            .planar_face(*face)
             .and_then(|plane| points::line_plane_point(&plane, *origin, *direction))
-            .or_else(|| body.fire_ray(*origin, *direction).ok().flatten().map(|hit| hit.point))
-            .filter(|&point| crate::view_pick::section_keeps(&viewport::section_planes(app), point))
+            .or_else(|| shape.fire_ray(*origin, *direction).ok().flatten().map(|hit| hit.point))
+            .filter(|&point| crate::view_pick::body_keeps(&viewport::section_scopes(app), &viewport::section_planes(app), body, point))
     }
 }
 

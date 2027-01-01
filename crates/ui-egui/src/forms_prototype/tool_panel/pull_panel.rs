@@ -187,7 +187,7 @@ pub(super) fn pointer(app: &SolveApp, ui: &egui::Ui, proj: &Proj, input: &crate:
                     let name = entry.name.as_ref()?;
                     let source = supports.iter().position(|(body, _)| body == name)?;
                     let (depth, Some(face)) = super::super::surface::kept_hit(
-                        &crate::viewport::section_planes(app),
+                        &entry.section(&crate::viewport::section_scopes(app), &crate::viewport::section_planes(app)),
                         entry.index.as_ref()?,
                         &entry.mesh,
                         origin,

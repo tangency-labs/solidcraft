@@ -4761,6 +4761,7 @@ fn apply_feature_body_renames(
 
     let first_ref: BTreeMap<&str, usize> = pairs.iter().map(|(old, _)| (old.as_str(), first_reference(s, at, old, &split))).collect();
 
+    let previous = s.doc.clone();
     let d = s.doc_mut();
     for ((id, made, kept, left_out, layout), pins) in later.iter().zip(later_pins) {
         if let Some(f) = d.feature_mut(*id) {
@@ -4946,6 +4947,7 @@ fn apply_feature_body_renames(
     logged.extend(pairs.iter().cloned());
     logged.extend(renamed_copies);
     d.note_body_renames(logged);
+    s.remap_section_bodies(&previous, st, renames);
     for id in remapped_inactive {
         s.forget_noted_pattern(id);
     }

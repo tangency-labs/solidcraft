@@ -12228,6 +12228,94 @@ fn a_picked_cut_face_goes_with_its_section() {
     assert!(matches!(&s.selection[..], [Sel::CutFace { body, .. }] if body == "Plate"), "{:?}", s.selection);
 }
 
+/// Each plane of a section can cut chosen bodies only, and a cut face is of the planes that cut its
+/// body: a 20 mm cube cut at Z = 10 shows 20 x 20 = 400 mm², 80 mm round, though a plane that cuts
+/// the other cube alone passes at X = 5. It goes once one of the planes takes its place.
+#[test]
+fn a_cut_face_is_of_the_planes_that_cut_its_body() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name": name, "length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+    }
+    let level = |scope: Value| json!({"plane": "XY", "at": 10, "scope": scope, "replace": 1});
+    let upright = |scope: Value| json!({"plane": "YZ", "at": 5, "scope": scope, "replace": 2});
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10, "scope": {"include": ["A"]}}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 5, "scope": {"include": ["B"]}, "add": true}));
+    let cut = |body: &str, x: f64| json!({"type": "cut_face", "body": body, "plane": 1, "point": [x, 10, 10]});
+    let pick = |s: &mut Session| {
+        run(s, "select.set", json!({"items": [cut("A", 10.0)]}));
+        assert_eq!(s.selection.len(), 1);
+    };
+    pick(&mut s);
+    let (area, round) = cut_face_size(&s, cut("A", 10.0));
+    assert!((area - 400.0).abs() < 1e-6 && (round - 80.0).abs() < 1e-6, "{area} mm², {round} mm");
+    run(&mut s, "view.normal_to", json!({}));
+    let back = s.camera.expect("a camera").back();
+    assert!(back.dist(Vec3::Z) < 2e-6, "{back:?}");
+    let e = s.execute("select.set", &json!({"items": [cut("B", 40.0)]})).unwrap_err().to_string();
+    assert!(e.contains("plane 1 doesn't cut `B`"), "{e}");
+
+    run(&mut s, "body.rename", json!({"body": "A", "name": "Housing"}));
+    assert!(matches!(&s.selection[..], [Sel::CutFace { body, .. }] if body == "Housing"), "{:?}", s.selection);
+    run(&mut s, "edit.undo", json!({}));
+    for (gone, back) in
+        [(level(json!({"exclude": ["A"]})), level(json!({"include": ["A"]}))), (upright(json!("all")), upright(json!({"include": ["B"]})))]
+    {
+        pick(&mut s);
+        run(&mut s, "inspect.section", gone.clone());
+        assert!(s.selection.is_empty(), "{gone}: {:?}", s.selection);
+        run(&mut s, "inspect.section", back);
+    }
+}
+
+/// The edges and corners of a cut face are of the planes that cut its body too: a 20 mm cube cut at
+/// Z = 10 keeps its whole 20 mm edge and its far corner, though a plane that cuts the other cube
+/// alone passes at X = 5. They go once that plane cuts every body: the corner lies past it.
+#[test]
+fn the_edges_and_corners_of_a_cut_are_of_the_planes_that_cut_its_body() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name": name, "length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10, "scope": {"include": ["A"]}}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 5, "scope": {"include": ["B"]}, "add": true}));
+    let on = |kind: &str, body: &str, x: f64| json!({"type": kind, "body": body, "plane": 1, "point": [x, 0, 10]});
+    run(&mut s, "select.set", json!({"items": [on("cut_edge", "A", 10.0), on("cut_vertex", "A", 20.0)]}));
+    assert_eq!(s.selection.len(), 2);
+    let edge = serde_json::from_value::<Sel>(on("cut_edge", "A", 10.0)).unwrap();
+    let r = s.measure_items(&[edge]);
+    assert!((r["items"][0]["length_mm"].as_f64().unwrap_or(f64::NAN) - 20.0).abs() < 1e-6, "{r}");
+    for wrong in [on("cut_edge", "B", 40.0), on("cut_vertex", "B", 50.0)] {
+        assert!(s.execute("select.set", &json!({"items": [wrong]})).is_err(), "{wrong}");
+    }
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 5, "scope": "all", "replace": 2}));
+    assert!(s.selection.is_empty(), "{:?}", s.selection);
+}
+
+/// A section box cuts every body. It takes no `scope`, drops the bodies chosen for the planes it
+/// replaces, and three slices that cut chosen bodies only are no box.
+#[test]
+fn a_section_box_has_no_choice_of_bodies() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name": name, "length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10, "scope": {"include": ["A"]}}));
+    let (before, whole) = (s.section_state(), json!({"min": [5, 5, 5], "max": [15, 15, 15]}));
+    let why = s.execute("inspect.section", &json!({"box": whole, "scope": {"include": ["A"]}})).unwrap_err().to_string();
+    assert!(why.contains("without `scope`"), "{why}");
+    assert_eq!(s.section_state(), before);
+    let made = run(&mut s, "inspect.section", json!({"box": whole}));
+    assert!(s.section_scopes.is_empty(), "{:?}", s.section_scopes);
+    assert_eq!(made["box"]["size"], json!([10.0, 10.0, 10.0]));
+
+    let slice = |plane: &str, scope: Value, k: u64| json!({"plane": plane, "at": 10, "slice": 10, "scope": scope, "replace": k});
+    let chosen = run(&mut s, "inspect.section", slice("YZ", json!({"include": ["A"]}), 1));
+    assert_eq!(chosen["box"], Value::Null, "{chosen}");
+    let every = run(&mut s, "inspect.section", slice("YZ", json!("all"), 1));
+    assert_eq!(every["box"]["size"], json!([10.0, 10.0, 10.0]), "{every}");
+}
+
 /// Moving a slice by its thickness puts the opposite wall at the picked point (#41997).
 #[test]
 fn editing_the_plane_of_a_slice_drops_the_old_cut_face() {
@@ -12355,6 +12443,25 @@ fn look_at_faces_a_section_squarely() {
     assert_eq!(s.execute("view.normal_to", &json!({})).unwrap().get("cuts"), None);
 }
 
+/// Look At centres on what the plane cuts: of two 20 mm cubes 10 mm apart the cut at Z = 10 has its
+/// middle at X = 25, through the first alone at X = 10. With neither chosen it cuts nothing.
+#[test]
+fn look_at_centres_on_the_bodies_a_section_cuts() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name": name, "length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+    }
+    for (scope, x) in [(json!("all"), Some(25.0)), (json!({"include": ["A"]}), Some(10.0)), (json!({"exclude": ["A", "B"]}), None)] {
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10, "scope": scope, "save": "Middle"}));
+        for section in [json!(1), json!("Middle")] {
+            let made = run(&mut s, "view.normal_to", json!({"section": section}));
+            assert_eq!(made["cuts"], json!(x.is_some()), "{scope} {section}");
+            let target = s.camera.unwrap().target;
+            assert!(x.is_none_or(|x| target.dist(Vec3::new(x, 10.0, 10.0)) < 1e-6), "{scope} {section}: {target:?}");
+        }
+    }
+}
+
 /// Look At on a section that isn't there, or isn't named as one, is refused and leaves the view.
 #[test]
 fn look_at_refuses_a_section_it_cannot_find() {
@@ -12425,6 +12532,109 @@ fn saved_sections_are_kept_switched_and_saved_with_the_design() {
     assert!(again.section.len() == 1 && (again.section[0].origin.z - 5.0).abs() < 1e-9, "{:?}", again.section);
     assert!(again.doc.saved_sections.is_empty());
     assert!(!serde_json::to_string(&*again.doc).unwrap().contains("saved_sections"));
+}
+
+/// A plane through two cubes leaves one cube whole. The saved cut, its edits and the exact
+/// pick all use the same bodies, including after the plane takes a different id.
+#[test]
+fn section_scope_follows_the_plane() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name":name, "length":20, "width":20, "height":20, "corner":[x,0,0]}));
+    }
+    let check = |s: &mut Session, left: f64, right: f64| {
+        let ray = |x| json!({"origin":[x,10,50],"dir":[0,0,-1]});
+        let hits = run(s, "view.pick", json!({"rays":[ray(10),ray(40)]}));
+        for (i, z) in [left, right].into_iter().enumerate() {
+            let hit = &hits["hits"][i];
+            assert_eq!(hit["point"][2].as_f64(), Some(z), "{hits}");
+            assert_eq!(hit["section_cap"] == true, z < 20.0, "{hits}");
+        }
+    };
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":{"include":["A"]},"save":"Middle"}));
+    check(&mut s, 10.0, 20.0);
+    run(&mut s, "body.rename", json!({"body":"A","name":"Housing"}));
+    check(&mut s, 10.0, 20.0);
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Middle");
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, 10.0, 20.0);
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":8,"replace":1}));
+    check(&mut s, 8.0, 20.0);
+    run(&mut s, "inspect.section", json!({"hide":1}));
+    check(&mut s, 20.0, 20.0);
+    run(&mut s, "inspect.section", json!({"show":1}));
+    check(&mut s, 8.0, 20.0);
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":{"exclude":["A"]}}));
+    check(&mut s, 20.0, 10.0);
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], Value::Null);
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, 8.0, 20.0);
+    let mut s = Session::new(serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap());
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":12,"scope":{"exclude":["A"]}}));
+    let shown = run(&mut s, "inspect.section.show", json!({"section":"Middle","add":true}));
+    assert_eq!(shown["planes"][1]["scope"], json!({"include":["A"]}));
+    check(&mut s, 10.0, 12.0);
+    run(&mut s, "inspect.section.save", json!({"name":"Both"}));
+    run(&mut s, "inspect.section", json!({"clear":true}));
+    run(&mut s, "inspect.section.show", json!({"section":"Both"}));
+    check(&mut s, 10.0, 12.0);
+    run(&mut s, "inspect.section.delete", json!({"section":"Middle"}));
+    check(&mut s, 20.0, 12.0);
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":"all","replace":1}));
+    check(&mut s, 10.0, 10.0);
+    for scope in [json!({"include":[]}), json!({"exclude":["missing"]}), json!({"include":["A"],"exclude":["B"]}), json!("none")] {
+        assert!(s.execute("inspect.section", &json!({"plane":"XZ","scope":scope})).is_err(), "{scope}");
+    }
+    check(&mut s, 10.0, 10.0);
+}
+
+#[test]
+fn section_scope_follows_a_computed_rename_through_undo() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name":"A","length":20,"width":20,"height":20}));
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":{"include":["A"]},"save":"Middle"}));
+    let rename = [("body.rename".into(), json!({"body":"A","name":"Housing"}))];
+    let live = s.section_state();
+    s.set_section_state(Default::default());
+    let computed = s.scratch().compute_commands(&rename, None).unwrap();
+    // The operator shows the section while the rename is still on the worker.
+    s.set_section_state(live);
+    s.accept_commands(computed).unwrap();
+    for (command, name) in [(None, "Housing"), (Some("edit.undo"), "A"), (Some("edit.redo"), "Housing")] {
+        if let Some(command) = command {
+            run(&mut s, command, json!({}));
+        }
+        assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Middle");
+        assert_eq!(serde_json::to_value(&s.section_scopes[&1]).unwrap(), json!({"include":[name]}));
+        let hits = run(&mut s, "view.pick", json!({"rays":[{"origin":[10,10,50],"dir":[0,0,-1]}]}));
+        assert_eq!(hits["hits"][0]["point"][2].as_f64(), Some(10.0), "{hits}");
+    }
+}
+
+#[test]
+fn section_scope_follows_a_suppressed_body_in_its_own_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Pin"}));
+    run(&mut s, "solid.box", json!({"name":"Stock","body_name":"Block","length":20,"width":20,"height":20}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component":"Pin","translate":[30,0,0]}))["occurrence"].as_u64().unwrap();
+    let before = s.occurrence_bodies(&[copy], false).unwrap();
+    assert_eq!(before.len(), 1);
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":{"exclude":before},"save":"Middle"}));
+    run(&mut s, "timeline.suppress", json!({"feature":"Stock","suppressed":true}));
+    assert!(s.model.state().bodies.is_empty());
+    let rename = [("component.rename".into(), json!({"component":"Pin","name":"Post"}))];
+    let computed = s.scratch().compute_commands(&rename, None).unwrap();
+    s.accept_commands(computed).unwrap();
+    run(&mut s, "timeline.suppress", json!({"feature":"Stock","suppressed":false}));
+    let after = s.occurrence_bodies(&[copy], false).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(serde_json::to_value(&s.section_scopes[&1]).unwrap(), json!({"exclude":after}));
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Middle");
+    let ray = |x| json!({"origin":[x,10,50],"dir":[0,0,-1]});
+    let hits = run(&mut s, "view.pick", json!({"rays":[ray(10),ray(40)]}));
+    assert_eq!(hits["hits"][0]["point"][2].as_f64(), Some(10.0), "{hits}");
+    assert_eq!(hits["hits"][1]["point"][2].as_f64(), Some(20.0), "{hits}");
 }
 
 /// A box in one step is the section its three slices make one by one (#39286): the block 60 x 40 x
@@ -12716,6 +12926,105 @@ fn attached_section_retains_direction_owner_and_position_across_views() {
     assert_eq!(s.section.len(), 2);
 }
 
+/// Two boxes, `A` and `B`, and two planes through both, `Low` at Z = 5 and `High` at Z = 15.
+fn two_boxes_and_two_planes() -> Session {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name":name,"corner":[x,0,0],"length":20,"width":20,"height":20}));
+    }
+    for (name, z) in [("Low", 5), ("High", 15)] {
+        run(&mut s, "construct.plane.offset", json!({"name":name,"base":"XY","offset":z}));
+    }
+    s
+}
+
+/// Four saved sections in one place, which follow the plane or are fixed there and cut one box or
+/// the other: each is found as itself on show, each has a plane of its own beside the others, and
+/// deleting one takes its own plane.
+#[test]
+fn saved_sections_in_one_place_are_told_apart_by_reference_and_bodies() {
+    let mut s = two_boxes_and_two_planes();
+    let all = [("Follows, A", true, "A"), ("Follows, B", true, "B"), ("Fixed, A", false, "A"), ("Fixed, B", false, "B")];
+    for (name, follow, body) in all {
+        run(&mut s, "inspect.section", json!({"plane":"Low","follow":follow,"scope":{"include":[body]},"save":name}));
+    }
+    for (name, ..) in all {
+        run(&mut s, "inspect.section.show", json!({"section":name}));
+        assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], name);
+    }
+    run(&mut s, "inspect.section", json!({"clear":true}));
+    for _ in 0..2 {
+        for (name, ..) in all {
+            run(&mut s, "inspect.section.show", json!({"section":name,"add":true}));
+        }
+        assert_eq!((s.section.len(), s.section_scopes.len(), s.section_sources.len()), (4, 4, 2));
+    }
+    run(&mut s, "inspect.section.delete", json!({"section":"Fixed, A"}));
+    let left: Vec<_> = s.section.iter().map(|c| (s.section_sources.contains_key(&c.id), s.section_scopes[&c.id].cuts("A"))).collect();
+    assert_eq!(left, [(true, true), (true, false), (false, false)]);
+}
+
+/// A plane that follows a reference keeps the bodies it cuts when it is saved as a copy, attached
+/// to another plane, and let go.
+#[test]
+fn a_plane_keeps_its_bodies_as_its_reference_changes() {
+    let mut s = two_boxes_and_two_planes();
+    let only_a = solidcraft_doc::saved_sections::SectionScope::Include(["A".to_string()].into());
+    let kept = |s: &Session, name: &str| {
+        let plane = &s.doc.saved_sections.iter().find(|x| x.name == name).unwrap().planes[0];
+        (plane.origin.z, plane.attachment.is_some(), plane.scope.clone())
+    };
+    run(&mut s, "inspect.section", json!({"plane":"Low","follow":true,"scope":{"include":["A"]},"save":"Inside"}));
+    run(&mut s, "inspect.section.save", json!({"name":"Copy"}));
+    assert_eq!(kept(&s, "Copy"), (5., true, only_a.clone()));
+    for (follow, what) in [(true, "attached to another plane"), (false, "let go")] {
+        run(&mut s, "inspect.section", json!({"plane":"High","follow":follow,"replace":1,"save":"Inside"}));
+        assert_eq!(kept(&s, "Inside"), (15., follow, only_a.clone()), "{what}");
+        assert_eq!((s.section_scopes.get(&1), s.section_sources.contains_key(&1)), (Some(&only_a), follow), "{what}");
+        assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Inside", "{what}");
+    }
+    assert_eq!(kept(&s, "Copy"), (5., true, only_a));
+}
+
+#[test]
+fn a_section_that_follows_a_plane_and_cuts_one_body_keeps_both() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"station","expression":"10 mm"}));
+    for (name, x) in [("A", 0), ("B", 30)] {
+        run(&mut s, "solid.box", json!({"body_name":name,"corner":[x,0,0],"length":20,"width":20,"height":20}));
+    }
+    run(&mut s, "construct.plane.offset", json!({"name":"Datum","base":"XY","offset":"station"}));
+    run(&mut s, "inspect.section", json!({"plane":"Datum","follow":true,"scope":{"include":["A"]},"save":"Inside"}));
+    let id = s.doc.saved_sections[0].id;
+    let check = |s: &mut Session, name: &str, body: &str, z: f64| {
+        assert_eq!(run(s, "inspect.section.list", json!({}))["shown"], name);
+        assert_eq!(s.section[0].origin.z, z);
+        assert_eq!(s.section_sources[&1], (id, 1));
+        assert_eq!(serde_json::to_value(&s.section_scopes[&1]).unwrap(), json!({"include":[body]}));
+        let kept = s.saved_section_plane(id, 1).unwrap();
+        assert!(!kept.attachment.as_ref().unwrap().stale);
+        assert_eq!(serde_json::to_value(&kept.scope).unwrap(), json!({"include":[body]}));
+    };
+    check(&mut s, "Inside", "A", 10.);
+    run(&mut s, "parameters.change", json!({"name":"station","expression":"12 mm"}));
+    run(&mut s, "body.rename", json!({"body":"A","name":"Housing"}));
+    run(&mut s, "inspect.section.rename", json!({"section":"Inside","name":"Bore"}));
+    check(&mut s, "Bore", "Housing", 12.);
+    // The same place, but fixed or cutting every body, is another cut.
+    run(&mut s, "inspect.section", json!({"plane":"Datum","scope":{"include":["Housing"]},"save":"Fixed"}));
+    run(&mut s, "inspect.section.show", json!({"section":"Bore","add":true}));
+    run(&mut s, "inspect.section.show", json!({"section":"Bore","add":true}));
+    assert_eq!((s.section.len(), s.section_scopes.len(), s.section_sources.len()), (2, 2, 1));
+    // Deleting one takes its own plane, reference and body choice along; undo brings them back.
+    run(&mut s, "inspect.section.delete", json!({"section":"Bore"}));
+    assert_eq!((s.section.len(), s.section_scopes.len(), s.section_sources.len()), (1, 1, 0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.section.len(), s.section_scopes.len(), s.section_sources.len()), (2, 2, 1));
+    let mut s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap());
+    run(&mut s, "inspect.section.show", json!({"section":"Bore"}));
+    check(&mut s, "Bore", "Housing", 12.);
+}
+
 #[test]
 fn attached_section_picks_one_of_two_outputs_of_the_same_pattern() {
     let mut s = Session::default();
@@ -12743,6 +13052,45 @@ fn save_plane_names_a_plane_of_the_saved_section_being_saved() {
     ] {
         assert!(s.execute("inspect.section", &params).is_err(), "{params}");
         assert_eq!((s.doc.saved_sections.clone(), s.section[0].origin.z), before, "{params}");
+    }
+}
+
+/// Each plane of a saved section has its own choice of bodies: the plane saved again takes its new
+/// one, and the others keep theirs, on show or not.
+#[test]
+fn save_plane_keeps_the_bodies_the_other_planes_cut() {
+    use solidcraft_doc::saved_sections::SectionScope;
+    let of = |s: &Session| -> Vec<(f64, Value)> {
+        let planes = &s.doc.saved_sections[0].planes;
+        planes.iter().map(|p| (p.origin.y + p.origin.z, serde_json::to_value(&p.scope).unwrap())).collect()
+    };
+    let scope = |name: &str| serde_json::to_value(SectionScope::Include([name.to_string()].into())).unwrap();
+    for shown in [true, false] {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            run(&mut s, "solid.box", json!({"body_name": name, "length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]}));
+        }
+        run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"scope":{"include":["A"]}}));
+        run(&mut s, "inspect.section", json!({"plane":{"origin":[0,8,0],"normal":[0,1,0]},"add":true,"scope":{"include":["B"]}}));
+        run(&mut s, "inspect.section.save", json!({"name":"Pair"}));
+        assert_eq!(of(&s), [(10.0, scope("A")), (8.0, scope("B"))]);
+        let ids: Vec<u64> = s.doc.saved_sections[0].planes.iter().map(|p| p.id).collect();
+        let (first, second) = if shown {
+            (json!({"replace":s.section[0].id}), json!({"replace":s.section[1].id}))
+        } else {
+            run(&mut s, "inspect.section", json!({"clear":true}));
+            (json!({"add":true}), json!({"add":true}))
+        };
+        let save = |s: &mut Session, at: Value, plane: Value, id: u64, scope: Value| {
+            let mut p = json!({"plane":plane,"save":"Pair","save_plane":id,"scope":scope});
+            p.as_object_mut().unwrap().extend(at.as_object().unwrap().clone());
+            run(s, "inspect.section", p);
+        };
+        save(&mut s, first, json!({"origin":[0,0,12],"normal":[0,0,1]}), ids[0], json!({"include":["B"]}));
+        assert_eq!(of(&s), [(12.0, scope("B")), (8.0, scope("B"))], "shown {shown}: the first plane");
+        save(&mut s, second, json!({"origin":[0,6,0],"normal":[0,1,0]}), ids[1], json!("all"));
+        let all = serde_json::to_value(SectionScope::All).unwrap();
+        assert_eq!(of(&s), [(12.0, scope("B")), (6.0, all)], "shown {shown}: the second plane");
     }
 }
 
@@ -13082,6 +13430,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         normal,
         hidden: false,
         slice: None,
+        scope: Default::default(),
     };
     for (name, planes) in [
         ("zero normal", vec![plane(1, cad_values::Vec3::ZERO)]),

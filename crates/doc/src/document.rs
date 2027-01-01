@@ -9648,7 +9648,7 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_view: Option<NamedView>,
     /// Named Section Analyses: sets of cutting planes that can be shown again (#20649).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::saved_sections::storage")]
     pub saved_sections: Vec<crate::saved_sections::SavedSection>,
     /// Kept measurements (#39287): what is measured again when it is asked for, never the number.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -406,7 +406,7 @@ fn pick_target(s: &Session, selection: &Sel) -> Option<(cad_values::Vec3, cad_va
         }
         // The section's own plane, its normal towards the side it hides: that is where its cut
         // face is seen from.
-        Sel::CutFace { plane, point, .. } => Some((*point, s.cut_plane_at(*plane, *point)?.normal)),
+        Sel::CutFace { body, plane, point } => Some((*point, s.cut_plane_at(body, *plane, *point)?.normal)),
         Sel::Edge { body, index, point } if s.active_sketch.is_none() && point.is_finite() => {
             let shape = &state.body(body)?.body;
             // A line has no unique supporting plane. Sight along it instead. For an
@@ -485,7 +485,7 @@ fn status_details(s: &mut Session, p: &Value) -> Result<Value> {
 fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.normal_to";
     let section = p.get("section").filter(|v| !v.is_null()).map(|v| super::section::faced_plane(s, v, cmd)).transpose()?;
-    let picked = match section {
+    let picked = match &section {
         Some(_) => None,
         None => Some(normal_target(s).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?),
     };
@@ -494,8 +494,8 @@ fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(cmd, "invalid camera"))?;
     // A section hides its normal's side, so its cut is seen from there. A plane that cuts nothing
     // keeps the view where it looked, on the plane.
-    let middle = section.and_then(|c| crate::view::section_middle(s, &c));
-    let faced = section.map(|c| {
+    let middle = section.as_ref().and_then(|(c, scope)| crate::view::section_middle(s, c, scope));
+    let faced = section.as_ref().map(|(c, _)| {
         let looked_at = || cad_values::Plane::from_normal(c.origin, c.normal).map_or(cam.target, |on| on.to_world(on.to_local(cam.target)));
         (middle.unwrap_or_else(looked_at), c.normal)
     });

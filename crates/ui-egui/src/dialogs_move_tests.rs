@@ -6011,6 +6011,27 @@ fn move_picks_a_cylinder_axis_midpoint_and_filters_visible_targets() {
     assert!(matches!(from.as_slice(), [Sel::Vertex { point, .. }] if point.dist(Vec3::new(0., 0., 20.)) < 1e-9), "{from:?}");
 }
 
+/// A section between the lower end and the middle takes the axis midpoint away with one of its two
+/// sides. A plane that leaves the cylinder whole takes it away with neither.
+#[test]
+fn a_section_takes_an_axis_midpoint_away_only_from_a_body_it_cuts() {
+    for (scope, picked) in [(json!("all"), 1), (json!({"exclude":["Body1"]}), 2)] {
+        let mut taken = 0;
+        for flip in [false, true] {
+            let mut h = cylinder_picking_from();
+            h.app.run("solid.box", json!({"corner":[60,0,0],"length":5,"width":5,"height":40,"operation":"new_body","body_name":"Other"})).unwrap();
+            h.app.run("inspect.section", json!({"plane":"XY","at":10,"flip":flip,"scope":scope})).unwrap();
+            h.settle();
+            h.app.viewport.hover = Some(face_hit(&h, Vec3::new(8., 0., 20.)));
+            crate::snap_wake::update(&mut h.app, &[], false, None);
+            h.step(&json!({"click":{"world":[0,0,20]}})).unwrap();
+            let from = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+            taken += usize::from(matches!(from.as_slice(), [Sel::Vertex { point, .. }] if point.dist(Vec3::new(0., 0., 20.)) < 1e-9));
+        }
+        assert_eq!(taken, picked, "{scope}");
+    }
+}
+
 /// #14205: Shift-click picks the front body by default, even over a held marker.
 /// Reaching the point behind it requires both the Move option and the hold.
 #[test]

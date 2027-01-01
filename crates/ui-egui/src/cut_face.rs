@@ -14,7 +14,7 @@ use solidcraft_engine::cut_face::CutFace;
 use solidcraft_engine::doc::{Mat, joints::PlacedPose};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::{SectionPlane, Sel, Session};
+use solidcraft_engine::{SectionPlane, SectionScopes, Sel, Session};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -35,9 +35,9 @@ pub struct Finder {
     gave_up: Option<Sought>,
     /// The cut faces the pointer was on: their edges and corners can be picked, too.
     found: Vec<Sel>,
-    /// The session last seen and what its section cut with, to let go of what an open window has
-    /// picked of a cut that moved.
-    cuts: Option<(u64, Vec<SectionPlane>)>,
+    /// The session last seen, what its section cut with and which bodies, to let go of what an open
+    /// window has picked of a cut that moved.
+    cuts: Option<(u64, Vec<SectionPlane>, SectionScopes)>,
 }
 
 impl Finder {
@@ -148,11 +148,12 @@ fn unknown(s: &Session, sel: &Sel) -> bool {
     }
 }
 
-/// Where a cut is made in the design: what the section cuts with, and where the parts show, which a
-/// preview or a drag moves.
+/// Where a cut is made in the design: what the section cuts with, which bodies its planes cut, and
+/// where the parts show, which a preview or a drag moves.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CutBy {
     planes: Vec<SectionPlane>,
+    scopes: SectionScopes,
     moves: [BTreeMap<u64, Mat>; 2],
     poses: Option<Vec<PlacedPose>>,
 }
@@ -162,6 +163,7 @@ pub struct CutBy {
 pub(crate) fn cut_by(s: &Session, items: &[Sel]) -> Option<CutBy> {
     items.iter().any(|x| x.cut().is_some()).then(|| CutBy {
         planes: s.section_cuts(),
+        scopes: s.section_scopes.clone(),
         moves: [s.pending_moves.clone(), s.drag_moves().clone()],
         poses: s.pending_poses.clone(),
     })
@@ -300,12 +302,13 @@ fn settle(app: &mut SolveApp) {
 /// does with the selection.
 fn let_go_moved(app: &mut SolveApp) {
     let now = app.session.section_cuts();
-    let Some((uid, before)) = app.cut_faces.cuts.replace((app.session.uid, now.clone())) else { return };
-    if uid != app.session.uid || before == now {
+    let scopes = app.session.section_scopes.clone();
+    let Some((uid, before, scoped)) = app.cut_faces.cuts.replace((app.session.uid, now.clone(), scopes.clone())) else { return };
+    if uid != app.session.uid || (before == now && scoped == scopes) {
         return;
     }
     for input in app.dialog.iter_mut().flat_map(|d| &mut d.inputs) {
-        input.items.retain(|x| !solidcraft_engine::cut_face::let_go(x, &before, &now));
+        input.items.retain(|x| !solidcraft_engine::cut_face::let_go(x, &before, &now, &scopes));
     }
 }
 
@@ -333,8 +336,11 @@ fn drop_gone(app: &mut SolveApp) {
 /// where neither the section clips them nor the cut's own fill covers them.
 pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32, edge: Color32) {
     let Some((face, mesh)) = known(&app.session, sel) else { return };
-    let fill = sc.color(crate::viewport::c4(fill));
-    let edge = sc.color(crate::viewport::c4(edge));
+    // The section's other planes clip it as they clip its body.
+    let body = sel.cut().map_or("", |(body, ..)| body);
+    let skip = solidcraft_engine::section_clip_skip(&crate::viewport::section_scopes(app), &crate::viewport::section_planes(app), body);
+    let palette = Arc::make_mut(&mut sc.palette);
+    let [fill, edge] = [fill, edge].map(|c| palette.intern_scoped(crate::viewport::c4(c), 0, skip));
     let mut draw = |line: &[Vec3], width: f32| {
         for pair in line.windows(2) {
             sc.line(pair[0].to_f32(), pair[1].to_f32(), edge, width, false);

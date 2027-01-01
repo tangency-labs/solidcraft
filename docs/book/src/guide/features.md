@@ -972,12 +972,13 @@ command to move it).
 
 ## Section Analysis
 
-Section Analysis cuts the view, not the design: what lies beyond the section's planes is hidden
-and the cut faces are hatched (Hatch off draws them in each body's own colour). It changes no
-geometry and is not saved with the design, but each change to it is a step in the undo history:
-Undo brings back the section as it was. A section has up to six planes, and each hides what lies
-beyond it: the view keeps only what every plane keeps, so two planes square to each other cut an
-L-shaped piece away and keep a quarter, and three keep an eighth. As on a drawing, each plane's cut faces are hatched their own way, by the plane's number:
+Section Analysis hides part of the model so you can see inside. The geometry stays intact.
+Turn **Hatch** off to draw the cut faces in each body's own colour. Undo brings back the previous
+section. To keep a section with the design, save it under a name.
+
+A section can have up to six planes. Each body keeps the part that lies on the visible side of
+every plane that cuts it. Two planes at right angles can leave a quarter of a body visible,
+and three can leave an eighth. As on a drawing, each plane's cut faces are hatched their own way, by the plane's number:
 45° on Section 1, 135° on Section 2, then 30°, 60°, 120° and 150°, measured on the plane as seen
 from the side it cuts away (upright on a wall, along X on a floor), so where two planes' cut faces
 meet each keeps its own. A plane added after one is removed takes the lowest free number, so no
@@ -993,6 +994,11 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Cut** starts at **All bodies** for each plane. To look inside a housing while leaving its shaft
+  whole, choose **Only selected** and pick the housing, or **All except selected** and pick the
+  shaft. You can pick several bodies. When picking a component, **Include children** also adds
+  bodies in its subcomponents. A saved section keeps the bodies picked at the time. Adding a new
+  child later leaves the list unchanged.
 - **Cut with: Box** hides everything outside a box instead. Pick the parts to put it **Around**
   (none picked means the whole design) and the **Space** left between; the box takes the parts'
   exact size. Then move single sides, in their X, Y and Z fields or by the arrow on each side in
@@ -1036,6 +1042,11 @@ plane ids, `folder: false` and `folder: true` hide and show the Analysis folder,
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
 
+To leave the shaft whole, pass `{"plane":"XY","at":10,"scope":{"exclude":["Shaft"]}}`.
+Use `"scope":{"include":["Housing"]}` to cut only the housing. The lists take placed body names.
+Moving a plane with `replace` keeps its list unless you supply another scope. Use `"scope":"all"`
+to cut all bodies again.
+
 `box` hides everything outside a box in one step: `{"box": {"around": ["Bearing seat"], "space": 5}}`
 puts it around the named bodies or components, by their exact size, with 5 mm between on every
 side, and `{"box": {"min": [20, 15, 10], "max": [40, 25, 20]}}` gives its corners in mm. Without
@@ -1074,6 +1085,11 @@ to rename or delete a section.
 Scripts use `inspect.section.save` (`name`),
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
+
+If any saved section selects bodies, older versions warn that they cannot read
+`saved_sections` and keep the whole list out of view. Saving other work preserves the list.
+Saving a new section in an older version replaces the list, so use a version that supports
+**Cut** to edit saved sections.
 
 ### Following a reference
 

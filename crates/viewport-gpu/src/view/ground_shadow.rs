@@ -442,7 +442,7 @@ struct Mask { u: vec4<f32>, v: vec4<f32>, clip: array<vec4<f32>, CLIP_PLANES>, m
 @group(0) @binding(0) var<uniform> mask: Mask;
 @group(1) @binding(1) var pal: texture_2d<u32>;
 @group(1) @binding(7) var motions: texture_2d<f32>;
-struct M { @builtin(position) pos: vec4<f32>, @location(0) wp: vec3<f32>, @location(1) a:f32 };
+struct M { @builtin(position) pos: vec4<f32>, @location(0) wp: vec3<f32>, @location(1) a:f32, @location(2) @interpolate(flat) skip:u32 };
 fn projected(p: vec3<f32>, c: u32, placement: u32) -> M {
     let entry = textureLoad(pal, vec2<i32>(i32(c & 2047u), i32(c >> 11u)), 0).xy;
     let slot = select((entry.y >> 8u) & 0xffffu, placement, placement != 0u);
@@ -457,7 +457,7 @@ fn projected(p: vec3<f32>, c: u32, placement: u32) -> M {
     let q = mask.model * vec4<f32>(moved,1.0); var o: M;
     let color = entry.x;
     o.pos = vec4<f32>(dot(mask.u,q)*2.0-1.0, dot(mask.v,q)*2.0-1.0, 0.0, 1.0);
-    o.wp=q.xyz; o.a=f32((color >> 24u) & 255u) / 255.0; return o;
+    o.wp=q.xyz; o.a=f32((color >> 24u) & 255u) / 255.0; o.skip=(entry.y >> 24u) & 63u; return o;
 }
 @vertex fn vs_mask(@location(0) p: vec3<f32>, @location(2) c:u32) -> M {
     return projected(p, c, 0u);
@@ -468,6 +468,7 @@ fn projected(p: vec3<f32>, c: u32, placement: u32) -> M {
 }
 @fragment fn fs_mask(i:M) -> @location(0) vec4<f32> {
     for (var k = 0u; k < CLIP_PLANES; k++) {
+        if ((i.skip & (1u << k)) != 0u) { continue; }
         let clip = mask.clip[k];
         if (length(clip.xyz)>0.5 && dot(clip.xyz,i.wp)>clip.w) { discard; }
     }

@@ -243,6 +243,8 @@ pub(super) fn rows(s: &Session, d: &mut Dialog, host: &mut impl ToolBody) {
     if change {
         placement.reattach = true;
         placement.target = 0;
+        // The next pick is the support, not one of the bodies to cut.
+        d.active = 0;
         d.error = None;
     } else if fixed {
         detach(d);

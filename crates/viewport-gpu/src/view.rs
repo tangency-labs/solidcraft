@@ -103,11 +103,13 @@ pub const HOVER_FLAG: u32 = 1 << 31;
 #[derive(Clone, Debug, Default)]
 pub struct Palette {
     entries: Vec<[u8; 4]>,
-    /// The interned entries by colour and motion slot.
+    /// The interned entries by colour, motion slot and planes to skip.
     lookup: std::collections::HashMap<([u8; 4], u32), u32, std::hash::BuildHasherDefault<PaletteHasher>>,
     stable_len: usize,
     /// Per entry, 1 + its body's hatch, or 0 for the cap's own (empty: 0 for every entry).
     hatches: Vec<u8>,
+    /// A bit per section plane to leave this entry whole. Missing entries skip no planes.
+    clip_skip: Vec<u8>,
     /// Per entry, the slot of the motion its body is drawn moved by ([`Motions`]); entries past
     /// its end have none ([`UNMOVED_SLOT`]).
     motions: Vec<u32>,
@@ -183,15 +185,7 @@ impl Material {
 impl Palette {
     /// A palette whose entries are all stable (the model scene's body/face slots).
     pub fn with_stable(entries: Vec<[u8; 4]>) -> Palette {
-        Palette {
-            stable_len: entries.len(),
-            entries,
-            lookup: Default::default(),
-            hatches: Vec::new(),
-            motions: Vec::new(),
-            materials: Vec::new(),
-            solid: Vec::new(),
-        }
+        Palette { stable_len: entries.len(), entries, ..Default::default() }
     }
 
     /// This palette with each entry's motion slot by index (entries past `motions` have none).
@@ -201,12 +195,7 @@ impl Palette {
         motions.iter_mut().filter(|slot| **slot >= MAX_MOTIONS).for_each(|slot| *slot = UNMOVED_SLOT);
         self.motions = motions;
         // Interned colours are looked up by their slot too: keyed by the slots they now have.
-        let slots = &self.motions;
-        self.lookup = self
-            .lookup
-            .values()
-            .filter_map(|i| Some(((*self.entries.get(*i as usize)?, slots.get(*i as usize).copied().unwrap_or(UNMOVED_SLOT)), *i)))
-            .collect();
+        self.lookup = self.lookup.values().filter_map(|&i| Some(((*self.entries.get(i as usize)?, self.slot_key(PaletteIndex(i))), i))).collect();
         self
     }
 
@@ -222,24 +211,56 @@ impl Palette {
         if at >= self.entries.len() || slot >= MAX_MOTIONS {
             return false;
         }
-        let was = self.motion(i);
-        if was == slot {
+        if self.motion(i) == slot {
             return true;
         }
+        let was = self.slot_key(i);
         if self.motions.len() <= at {
             self.motions.resize(at + 1, UNMOVED_SLOT);
         }
         let Some(held) = self.motions.get_mut(at) else { return false };
         *held = slot;
-        // An interned entry is found again under the slot it now names, not the one it had.
-        if at >= self.stable_len
-            && let Some(rgba) = self.entries.get(at).copied()
+        self.rekey(i, was);
+        true
+    }
+
+    /// Which section planes leave entry `i` whole, in the order of [`Frame::clip`].
+    pub fn clip_skip(&self, i: PaletteIndex) -> u8 {
+        self.clip_skip.get(i.0 as usize).copied().unwrap_or(0)
+    }
+
+    /// Skip plane `k` for this entry when bit `k` is set. Zero cuts with every plane.
+    pub fn set_clip_skip(&mut self, i: PaletteIndex, skip: u8) -> bool {
+        let at = i.0 as usize;
+        if at >= self.entries.len() {
+            return false;
+        }
+        let skip = skip & CLIP_BITS;
+        if self.clip_skip(i) == skip {
+            return true;
+        }
+        let was = self.slot_key(i);
+        if self.clip_skip.len() <= at {
+            self.clip_skip.resize(at + 1, 0);
+        }
+        let Some(held) = self.clip_skip.get_mut(at) else { return false };
+        *held = skip;
+        self.rekey(i, was);
+        true
+    }
+
+    fn slot_key(&self, i: PaletteIndex) -> u32 {
+        slot_key(self.motion(i), self.clip_skip(i))
+    }
+
+    fn rekey(&mut self, i: PaletteIndex, was: u32) {
+        if i.0 as usize >= self.stable_len
+            && let Some(rgba) = self.entries.get(i.0 as usize).copied()
             && self.lookup.get(&(rgba, was)) == Some(&i.0)
         {
             self.lookup.remove(&(rgba, was));
-            self.lookup.insert((rgba, slot), i.0);
+            self.lookup.insert((rgba, self.slot_key(i)), i.0);
         }
-        true
     }
 
     /// This palette with PBR `materials` by index.
@@ -309,14 +330,14 @@ impl Palette {
     pub fn set(&mut self, i: PaletteIndex, rgba: [u8; 4]) -> bool {
         let at = i.0 as usize;
         let ephemeral = at >= self.stable_len;
-        let motion = self.motion(i);
+        let key = self.slot_key(i);
         let Some(slot) = self.entries.get_mut(at) else { return false };
         if ephemeral {
-            self.lookup.remove(&(*slot, motion));
+            self.lookup.remove(&(*slot, key));
         }
         *slot = rgba;
         if ephemeral {
-            self.lookup.insert((rgba, motion), i.0);
+            self.lookup.insert((rgba, key), i.0);
         }
         true
     }
@@ -333,18 +354,22 @@ impl Palette {
     /// the first entry stands in, as for `intern`: its geometry is then drawn as that entry's is
     /// (a palette whose first entry names no slot, as the model's is, draws it unmoved).
     pub fn intern_moved(&mut self, rgba: [u8; 4], slot: u32) -> PaletteIndex {
+        self.intern_scoped(rgba, slot, 0)
+    }
+
+    /// Like [`Palette::intern_moved`], but lines and faces of the same colour can belong to
+    /// bodies cut by different planes. See [`Palette::set_clip_skip`].
+    pub fn intern_scoped(&mut self, rgba: [u8; 4], slot: u32, skip: u8) -> PaletteIndex {
         let slot = if slot < MAX_MOTIONS { slot } else { UNMOVED_SLOT };
-        if let Some(&i) = self.lookup.get(&(rgba, slot)) {
+        let key = slot_key(slot, skip);
+        if let Some(&i) = self.lookup.get(&(rgba, key)) {
             return PaletteIndex(i);
         }
-        if self.entries.len() >= MAX_PALETTE {
-            return PaletteIndex(0);
-        }
-        let i = u32::try_from(self.entries.len()).unwrap_or(0);
-        self.entries.push(rgba);
-        self.lookup.insert((rgba, slot), i);
-        self.set_motion(PaletteIndex(i), slot);
-        PaletteIndex(i)
+        let Some(i) = self.own_entry(rgba) else { return PaletteIndex(0) };
+        self.set_motion(i, slot);
+        self.set_clip_skip(i, skip);
+        self.lookup.insert((rgba, key), i.0);
+        i
     }
 
     /// Give stable entry `i` (a body's colour) that body's section hatch; `false` when `i` is not
@@ -393,13 +418,24 @@ impl Palette {
     }
 
     /// Entry `i` as the shader's `Rg32Uint` texel: the rgba bytes packed little-endian, then
-    /// 1 + its hatch (0: the cap's own) in the low byte with its motion slot above it.
+    /// 1 + its hatch (0: the cap's own) in the low byte, its motion and plane mask above it, and
+    /// whether it draws a solid body's edges in the top bit.
     fn texel(&self, i: usize) -> [u32; 2] {
         let colour = self.entries.get(i).map_or(0, |[r, g, b, a]| u32::from_le_bytes([*r, *g, *b, *a]));
-        let motion = self.motions.get(i).copied().unwrap_or(UNMOVED_SLOT);
         let solid = u32::from(self.solid.get(i).copied().unwrap_or(false)) << 31;
-        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8) | solid]
+        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (self.slot_key(PaletteIndex(i as u32)) << 8) | solid]
     }
+}
+
+const CLIP_BITS: u8 = (1 << MAX_SECTION_PLANES) - 1;
+const _: () = assert!(MAX_MOTIONS <= 1 << 16);
+// The texel's top bit is taken ([`Palette::set_solid`]).
+const _: () = assert!(MAX_SECTION_PLANES < 8);
+
+/// One word for interning and upload. The middle two bytes of the texel's second word hold
+/// the motion. Its high byte holds the planes to skip, below the bit of a solid body's edges.
+fn slot_key(motion: u32, skip: u8) -> u32 {
+    motion | (u32::from(skip & CLIP_BITS) << 16)
 }
 
 /// The width slot of a lifted line ([`GpuScene::lifted_line`]): the top bit set (a plain line's
@@ -1708,8 +1744,8 @@ pub struct GpuImage {
     /// and up the left edge). A decal's face, without a hole cut after it (#25562). `None`: the
     /// whole quad.
     pub region: Option<Arc<Vec<[[f32; 5]; 3]>>>,
-    /// The motion slot of the body under each triangle of `region`, in their order: a picture on a
-    /// body the frame draws moved ([`Frame::motions`]) moves with it. Empty: none of it moves.
+    /// Per triangle of `region`, the owning body's motion in the low 16 bits and the section
+    /// planes to skip above it. Missing entries are stationary and cut by every plane.
     pub moved_by: Vec<u32>,
     /// The picture repeats along its width past `s` 0 to 1 (a weld bead's texture,
     /// [`bead_texture`]), drawn with mip levels so it fades, not shimmers, as it gets smaller.
@@ -1717,12 +1753,25 @@ pub struct GpuImage {
     pub tiled: bool,
 }
 
+impl GpuImage {
+    /// Bodies sharing a picture may move independently and be cut by different planes.
+    pub fn add_body_region(&mut self, mut triangles: Vec<[[f32; 5]; 3]>, motion: u32, skip: u8) {
+        let motion = if motion < MAX_MOTIONS { motion } else { UNMOVED_SLOT };
+        self.moved_by.resize(self.region.as_ref().map_or(0, |r| r.len()), 0);
+        self.moved_by.extend(std::iter::repeat_n(slot_key(motion, skip), triangles.len()));
+        match &mut self.region {
+            Some(r) => Arc::make_mut(r).append(&mut triangles),
+            None => self.region = Some(Arc::new(triangles)),
+        }
+    }
+}
+
 /// Texture dimensions are adapter limits, independently of the source image's tracing grid.
 fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
     w != 0 && h != 0 && w <= limit && h <= limit && (w as usize).checked_mul(h as usize).and_then(|pixels| pixels.checked_mul(4)) == Some(bytes)
 }
 
-/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32), motion slot (u32).
+/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32), motion and section mask (u32).
 const IMG_SIZE: usize = 28;
 
 /// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad on its four
@@ -3816,10 +3865,51 @@ struct Cut {
     /// lies on the cut face draws over it: depth only, as `fill` drew its colour (#6728), from
     /// the same closed bodies.
     cap: wgpu::RenderPipeline,
+    /// When different bodies can have different cuts, preserve nearer caps from earlier passes.
+    ranked_cap: wgpu::RenderPipeline,
     /// Elsewhere, the faces as they are drawn without a section, pushed back by
     /// `FACE_BIAS` so their edges draw over them (#1434); a back face there is an open body's
     /// inside, lit, not hatched.
     rest: wgpu::RenderPipeline,
+}
+
+/// One pass of a section's count and caps: which entry plane along the ray it is for.
+struct SectionPass {
+    rank: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+}
+
+/// When different bodies can have different entry planes along the same ray, count and
+/// shade the nearest plane first, then the next. Zero means all bodies share one entry.
+/// Each buffer starts as zero and gets its rank through the queue with the first frame
+/// ([`Renderer::prepare`]): one mapped while the pipelines compile makes Safari wait for them.
+fn section_passes(device: &wgpu::Device) -> (wgpu::BindGroupLayout, Vec<SectionPass>) {
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sc_section_pass"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        }],
+    });
+    let passes = (0..=MAX_SECTION_PLANES)
+        .map(|_| {
+            let rank = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sc_section_pass"),
+                size: 4,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sc_section_pass"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry { binding: 4, resource: rank.as_entire_binding() }],
+            });
+            SectionPass { rank, bind }
+        })
+        .collect();
+    (layout, passes)
 }
 
 /// The viewport's pipelines and the scenes uploaded to one device, for one kind of target.
@@ -4003,6 +4093,9 @@ pub struct Renderer {
     /// The scene target's stencil set to [`STENCIL_BASE`] before a section's crossing count
     /// ([`Cut`]); depth and colour untouched.
     section_stencil: Option<wgpu::RenderPipeline>,
+    section_passes: Vec<SectionPass>,
+    /// Whether [`SectionPass::rank`] holds each pass's rank yet.
+    section_ranks_written: bool,
     /// The new resolve textures [`clear_resolve_targets`] has cleared (tests count them).
     #[cfg(test)]
     resolve_clears: u32,
@@ -4803,6 +4896,12 @@ impl Renderer {
             bind_group_layouts: &[Some(&bgl), Some(&access_bgl), Some(&ao_layout)],
             immediate_size: 0,
         });
+        let (section_pass_layout, section_passes) = section_passes(device);
+        let cut_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sc_section"),
+            bind_group_layouts: &[Some(&bgl), Some(&section_pass_layout)],
+            immediate_size: 0,
+        });
         let ground_ao = || {
             create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_ground_ao"),
@@ -4830,13 +4929,19 @@ impl Renderer {
         let evaluated = [Some(planned_layout()), Some(color_layout())];
         let placed = [Some(shared_layout()), Some(instance_layout())];
         // `colour`: whether the pipeline writes colour (the cap's depth pass writes none).
-        let solid_writes = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource, colour: bool| {
+        let solid_writes = |label: &str,
+                            fs: &str,
+                            cull: Option<wgpu::Face>,
+                            ds: Option<wgpu::DepthStencilState>,
+                            source: TriSource,
+                            colour: bool,
+                            layout: &wgpu::PipelineLayout| {
             let fs = source.fragment(fs);
             let (ds, push) = split_push(ds);
             let push = face_push(push);
             create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&solid_layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some(source.entry()),
@@ -4865,7 +4970,7 @@ impl Renderer {
             })
         };
         let solid = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource| {
-            solid_writes(label, fs, cull, ds, source, true)
+            solid_writes(label, fs, cull, ds, source, true, &solid_layout)
         };
         // While a section is shown, the depth states of the crossing count and the cap (see `Cut`,
         // drawn with the stencil reference `STENCIL_BASE`), where the depth buffer has a stencil.
@@ -4886,10 +4991,12 @@ impl Renderer {
             let fill = wgpu::DepthStencilState {
                 depth_write_enabled: Some(true),
                 depth_compare: Some(depth_compare(reversed, wgpu::CompareFunction::Less)),
-                stencil: inside.clone(),
+                stencil: inside,
                 ..count.clone()
             };
-            let cap = wgpu::DepthStencilState { depth_write_enabled: Some(true), stencil: inside, ..count.clone() };
+            // A shared cut must replace the wall depth from `fill` even where the pushed
+            // cap is just behind it. Keeping the wall depth there hides the cut outline.
+            let cap = wgpu::DepthStencilState { depth_compare: Some(Always), ..fill.clone() };
             let outside = stencil(face(GreaterEqual, Keep), face(GreaterEqual, Keep), 0);
             let rest = pushed(wgpu::CompareFunction::Less, true, FACE_BIAS).map(|d| wgpu::DepthStencilState { stencil: outside, ..d });
             (count, fill, rest, cap)
@@ -4898,8 +5005,8 @@ impl Renderer {
         let marks = |source: TriSource| {
             cut_states.as_ref().map(|(count, fill, rest, _)| {
                 (
-                    solid_writes("sc_tris_count", "fs_section_count", None, Some(count.clone()), source, false),
-                    solid("sc_tris_fill", "fs_section_fill", Some(wgpu::Face::Front), Some(fill.clone()), source),
+                    solid_writes("sc_tris_count", "fs_section_count", None, Some(count.clone()), source, false, &cut_layout),
+                    solid_writes("sc_tris_fill", "fs_section_fill", Some(wgpu::Face::Front), Some(fill.clone()), source, true, &cut_layout),
                     solid("sc_tris_rest", "fs_solid_open", None, rest.clone(), source),
                 )
             })
@@ -4908,13 +5015,15 @@ impl Renderer {
         // one drawn paint the cut, other bodies behind it included (their colours and outlines
         // showed through it, #6328).
         let cap = |source: TriSource| {
-            cut_states
-                .as_ref()
-                .map(|(_, _, _, cap)| solid_writes("sc_tris_cap", "fs_solid_cut", Some(wgpu::Face::Front), Some(cap.clone()), source, false))
+            cut_states.as_ref().map(|(_, fill, _, cap)| {
+                let pipeline = |label, state| solid_writes(label, "fs_solid_cut", Some(wgpu::Face::Front), Some(state), source, false, &cut_layout);
+                (pipeline("sc_tris_cap", cap.clone()), pipeline("sc_tris_ranked_cap", fill.clone()))
+            })
         };
         type Marks = (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline);
-        let cut =
-            |marks: Option<Marks>, cap: Option<wgpu::RenderPipeline>| marks.zip(cap).map(|((count, fill, rest), cap)| Cut { count, fill, cap, rest });
+        let cut = |marks: Option<Marks>, caps: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>| {
+            marks.zip(caps).map(|((count, fill, rest), (cap, ranked_cap))| Cut { count, fill, cap, ranked_cap, rest })
+        };
         let access_bind = access_texture(device, None, &access_bgl, 1, &[]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_image"),
@@ -5231,6 +5340,8 @@ impl Renderer {
                 ground_ao: ground_ao.join(),
                 depth_reset,
                 section_stencil,
+                section_passes,
+                section_ranks_written: false,
                 #[cfg(test)]
                 resolve_clears: 0,
                 target: GpuTarget { oit: oit.is_some(), edges: edge_pipes.is_some(), ..t },
@@ -6132,6 +6243,11 @@ impl Renderer {
             res.pic.ground_ao_for = cb.ground;
         }
         res.prepare_shadow(device, queue, encoder, cb);
+        if !std::mem::replace(&mut res.section_ranks_written, true) {
+            for (rank, pass) in (0u32..).zip(&res.section_passes) {
+                queue.write_buffer(&pass.rank, 0, &rank.to_le_bytes());
+            }
+        }
         queue.write_buffer(
             &res.uniform,
             0,
@@ -6494,13 +6610,28 @@ impl Renderer {
                         tris(pass, pick(cut), &pv.open_tris);
                     }
                 };
+                let scoped =
+                    [Some(m), Some(pv), moving].into_iter().flatten().any(|b| b.palette.as_ref().is_some_and(|p| !p.palette.clip_skip.is_empty()));
+                let planes = cb.clip.iter().filter(|c| c[..3].iter().any(|v| *v != 0.0)).count();
+                let ranked = scoped && planes > 1;
+                let ranks = if ranked { 1..=planes } else { 0..=0 };
                 pass.set_stencil_reference(STENCIL_BASE);
-                pass.set_pipeline(base);
-                pass.draw(0..3, 0..1);
-                tally.call();
-                all(pass, |c| &c.count, true);
-                all(pass, |c| &c.fill, true);
-                all(pass, |c| &c.cap, true);
+                for rank in ranks.filter_map(|k| res.section_passes.get(k)) {
+                    pass.set_pipeline(base);
+                    pass.draw(0..3, 0..1);
+                    tally.call();
+                    pass.set_bind_group(1, &rank.bind, &[]);
+                    all(pass, |c| &c.count, true);
+                    all(pass, |c| &c.fill, true);
+                    all(pass, if ranked { |c| &c.ranked_cap } else { |c| &c.cap }, true);
+                }
+                // With a shared cut the cap is always foremost. With a scope, an uncut
+                // body can lie in front of it. Let depth settle that even on cap pixels.
+                if scoped {
+                    pass.set_stencil_reference(0xff);
+                }
+                pass.set_bind_group(1, &res.access_bind, &[]);
+                pass.set_bind_group(2, &res.ao.maps.bind, &[]);
                 all(pass, |c| &c.rest, false);
             }
             _ => {
@@ -7532,6 +7663,27 @@ mod tests {
             assert_eq!(palette.intern_moved(rgba, slot).0, want);
         }
         assert_eq!(palette.entries(), entries.as_slice());
+    }
+
+    #[test]
+    fn scoped_sections_keep_the_motion_and_hatch_in_the_palette() {
+        use super::{Palette, PaletteIndex};
+        let rgba = [85, 40, 50, 255];
+        let mut palette = Palette::with_stable(vec![rgba]);
+        let body = PaletteIndex(0);
+        assert!(palette.set_hatch(body, solidcraft_viewport::hatch::Hatch(2)));
+        assert!(palette.set_motion(body, 65535));
+        assert!(palette.set_clip_skip(body, 0b100001));
+        assert_eq!(palette.texel(0)[1], 0x21ff_ff03);
+        assert!(!palette.set_clip_skip(PaletteIndex(u32::MAX), 1));
+        let a = palette.intern_scoped(rgba, 4, 1);
+        let b = palette.intern_scoped(rgba, 4, 2);
+        assert_ne!(a, b);
+        assert_ne!(a, palette.intern_moved(rgba, 4));
+        assert!(palette.set_clip_skip(a, 3));
+        assert!(palette.set_motion(a, 5));
+        assert_eq!(palette.intern_scoped(rgba, 5, 3), a);
+        assert_ne!(palette.intern_scoped(rgba, 4, 1), a);
     }
 
     /// A palette at its cap gives no entry of its own: the colour is drawn with the entry it
@@ -8696,6 +8848,18 @@ mod tests {
         assert!(super::image_vertices(&img).is_empty(), "a decal whose face is gone from under it draws nothing");
     }
 
+    #[test]
+    fn scoped_sections_keep_each_textured_triangles_motion_and_cut() {
+        let mut img = image(1);
+        let tri = [[0.0; 5]; 3];
+        img.add_body_region(vec![tri], 9, 0);
+        img.add_body_region(vec![tri, tri], 65535, 2);
+        img.add_body_region(vec![tri], 0, 1);
+        let bytes = super::image_vertices(&img);
+        let words = bytes.as_chunks::<{ super::IMG_SIZE }>().0.iter().map(|v| u32::from_le_bytes(v[24..].try_into().unwrap())).collect::<Vec<_>>();
+        assert_eq!(words, [[9; 3], [0x2ffff; 3], [0x2ffff; 3], [0x10000; 3]].concat());
+    }
+
     fn access(version: u64) -> super::AccessMap {
         super::AccessMap { version, size: 2, depth: std::sync::Arc::new(vec![0.0; 4]), u: [1.0, 0.0, 0.0, 0.0], v: [0.0, 1.0, 0.0, 0.0], scale: 1.0 }
     }
@@ -9499,11 +9663,29 @@ mod glass_tests {
         assert!(unknown.iter().flatten().all(|x| x.is_nan()), "a box of no finite size stays one: {unknown:?}");
     }
 
+    /// The planes that leave a body whole stand between its motion slot and the mark of a solid
+    /// body's edges: neither changes the other.
+    #[test]
+    fn a_palette_entry_keeps_its_skipped_planes_beside_the_solid_mark() {
+        let mut p = Palette::with_stable(vec![[1, 2, 3, 255], [4, 5, 6, 255]]).with_motions(vec![0, super::MAX_MOTIONS - 1]);
+        let i = PaletteIndex(1);
+        assert!(p.set_hatch(i, solidcraft_viewport::hatch::Hatch(2)));
+        p.set_solid(i, true);
+        assert!(p.set_clip_skip(i, 0b10_0101));
+        let rest = 3 | ((super::MAX_MOTIONS - 1) << 8);
+        assert_eq!(p.texel(1)[1], rest | (0b10_0101 << 24) | (1 << 31));
+        p.set_solid(i, false);
+        assert_eq!((p.texel(1)[1], p.clip_skip(i)), (rest | (0b10_0101 << 24), 0b10_0101));
+        p.set_solid(i, true);
+        assert!(p.set_clip_skip(i, 0));
+        assert_eq!((p.texel(1)[1], p.is_solid(i)), (rest | (1 << 31), true));
+    }
+
     /// #25519: the eye looks down on an edge at an inner corner of a face that looks down, as where
     /// a boss meets the underside of a plate. Its body hides it, so it is not drawn, from a block
     /// and from a part's shared edges alike. It is where the edge's colour does not say the body is
     /// drawn solid, where a section may open the body, and where the part is placed mirrored, its
-    /// face looking up. Skipped without a GPU, unless one is required.
+    /// face looking up. A section that leaves the body whole does not open it. Skipped without a GPU, unless one is required.
     #[test]
     fn an_edge_its_solid_body_hides_is_not_drawn() {
         let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
@@ -9563,6 +9745,11 @@ mod glass_tests {
         assert!(!drawn(block(true), false), "hidden by its body");
         assert!(drawn(block(false), false), "a body not drawn solid");
         assert!(drawn(block(true), true), "with a section");
+        let uncut = |mut scene: GpuScene| {
+            assert!(Arc::make_mut(&mut scene.palette).set_clip_skip(PaletteIndex(1), 1));
+            scene
+        };
+        assert!(!drawn(uncut(block(true)), true), "with a section that leaves its body whole");
         if !edges {
             eprintln!("skipping the shared edges: this device does not draw them");
             return;
@@ -9570,6 +9757,7 @@ mod glass_tests {
         assert!(!drawn(placed(true, 1.0), false), "a placement's edge hidden by its body");
         assert!(drawn(placed(false, 1.0), false), "a placement not drawn solid");
         assert!(drawn(placed(true, 1.0), true), "a placement with a section");
+        assert!(!drawn(uncut(placed(true, 1.0)), true), "a placement a section leaves whole");
         assert!(drawn(placed(true, -1.0), false), "mirrored, its face looks up");
     }
 
@@ -11818,6 +12006,69 @@ mod glass_tests {
             frame.pv_hide = true;
             assert_eq!(middle(render_frame(&mut r, &device, &queue, &frame, true)), Some(bare), "a hidden preview's stock is not drawn, OIT {oit}");
         }
+    }
+
+    /// Two solids overlap. The blue cut is closer, even though its far wall is farther
+    /// away. A whole sheet and an edge in front of both must still cover the cap.
+    #[test]
+    fn scoped_sections_compare_cap_depths_and_leave_foreground_details_whole() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth, samples: 1, tess: false, oit: false, edges: false }, None);
+        let blue = [20, 40, 240, 255];
+        let red = [210, 10, 0, 255];
+        let mut solids = [(red, 2, -3.0), (blue, 1, -6.0)];
+        for key in 1..=2 {
+            let mut scene = GpuScene::default();
+            for (colour, skip, far) in solids {
+                let slot = Arc::make_mut(&mut scene.palette).intern_scoped(colour, 0, skip);
+                for p in [[-9.0, -9.0, 5.0], [9.0, -9.0, 5.0], [0.0, 9.0, 5.0]] {
+                    scene.tri(p, [0.0, 0.0, 1.0], slot);
+                }
+                for p in [[-9.0, -9.0, far], [0.0, 9.0, far], [9.0, -9.0, far]] {
+                    scene.tri(p, [0.0, 0.0, -1.0], slot);
+                }
+            }
+            let sheet = Arc::make_mut(&mut scene.palette).intern_scoped([0, 230, 0, 255], 0, 3);
+            for p in [[-9.0, -9.0, 7.0], [9.0, -9.0, 7.0], [0.0, 0.0, 7.0]] {
+                scene.open_tri(p, [0.0, 0.0, 1.0], sheet);
+            }
+            let edge = Arc::make_mut(&mut scene.palette).intern_scoped(red, 0, 3);
+            scene.line([-3.0, 0.0, 8.0], [3.0, 0.0, 8.0], edge, 3.0, false);
+            let mut frame = test_frame(scene, 1.0);
+            frame.key = key;
+            frame.clip[0] = [0.0, 0.0, 1.0, 0.0];
+            frame.clip[1] = [0.0, 0.0, 1.0, 2.0];
+            let pixels = render_frame(&mut renderer, &device, &queue, &frame, true);
+            let pixel = |y: usize| &pixels[(y * 64 + 32) * 4..][..4];
+            assert_eq!(pixel(24), blue, "nearest cap");
+            assert_eq!(pixel(32), red, "uncut edge");
+            assert!(pixel(40)[1] > pixel(40)[2], "uncut sheet");
+            solids.reverse();
+        }
+        // The whole solid is behind both planes. At the middle pixel their crossings
+        // differ by 0.0001. Taking the tolerance at each wall put them in opposite
+        // orders, so the two walls counted in different passes and left a false cap.
+        let mut scene = GpuScene::default();
+        let body = Arc::make_mut(&mut scene.palette).intern_scoped(blue, 0, 2);
+        for p in [[-9.0, -9.0, -1.0], [9.0, -9.0, -1.0], [0.0, 9.0, -1.0]] {
+            scene.tri(p, [0.0, 0.0, 1.0], body);
+        }
+        for p in [[-9.0, -9.0, -20.0], [0.0, 9.0, -20.0], [9.0, -9.0, -20.0]] {
+            scene.tri(p, [0.0, 0.0, -1.0], body);
+        }
+        let mut frame = test_frame(scene, 1.0);
+        frame.key = 3;
+        frame.clip[0] = [0.0, 0.0, 1.0, 0.0];
+        let before = render_frame(&mut renderer, &device, &queue, &frame, true);
+        frame.clip[1] = [0.8660254, 0.0, 0.5, 0.8660254 * 0.15625 - 0.00005];
+        let after = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(before, after, "a skipped plane cannot change the cap");
     }
 
     /// A section caps the cut of a closed see-through body the live preview draws as it caps the

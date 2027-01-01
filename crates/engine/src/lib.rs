@@ -1332,6 +1332,7 @@ pub struct SectionState {
     pub folder: Option<Vec<u64>>,
     /// Slice thickness by plane id ([`Session::section_slices`]).
     pub slices: std::collections::BTreeMap<u64, f64>,
+    pub scopes: SectionScopes,
     pub sources: std::collections::BTreeMap<u64, (u64, u64)>,
 }
 
@@ -2481,6 +2482,8 @@ pub struct Session {
     /// The section's slices, by plane id: such a plane hides both sides and keeps only a slab
     /// that thick (mm) about it (`inspect.section`'s `slice`); see [`section_cuts`].
     pub section_slices: std::collections::BTreeMap<u64, f64>,
+    /// Body choices for planes that do not cut every body, including hidden planes.
+    pub section_scopes: SectionScopes,
     /// Attached display slot → (saved section identity, original slot), including hidden planes.
     pub section_sources: std::collections::BTreeMap<u64, (u64, u64)>,
     /// Component identification colours are enabled when present; view state only.
@@ -2845,6 +2848,29 @@ pub struct SectionPlane {
     pub normal: Vec3,
 }
 
+/// Body choices by plane id. An absent id cuts every body.
+pub type SectionScopes = std::collections::BTreeMap<u64, doc::saved_sections::SectionScope>;
+
+/// One bit per displayed cut (not plane id). Both walls of a slice use its plane's choice.
+pub fn section_clip_skip(scopes: &SectionScopes, planes: &[SectionPlane], body: &str) -> u8 {
+    if scopes.is_empty() {
+        return 0;
+    }
+    planes
+        .iter()
+        .take(view::MAX_SECTION_PLANES)
+        .enumerate()
+        .fold(0, |mask, (k, c)| if scopes.get(&c.id).is_some_and(|scope| !scope.cuts(body)) { mask | (1 << k) } else { mask })
+}
+
+/// The cuts through one placed body, borrowing the usual all-body section unchanged.
+pub fn section_for_body<'a>(scopes: &SectionScopes, planes: &'a [SectionPlane], body: &str) -> std::borrow::Cow<'a, [SectionPlane]> {
+    if scopes.is_empty() {
+        return std::borrow::Cow::Borrowed(planes);
+    }
+    std::borrow::Cow::Owned(planes.iter().copied().filter(|c| scopes.get(&c.id).is_none_or(|scope| scope.cuts(body))).collect())
+}
+
 /// Thinnest slab a slice keeps: a slice of thickness 0 keeps this much, so its cut still draws.
 pub const SLICE_MIN_MM: f64 = 0.01;
 
@@ -2949,6 +2975,7 @@ impl Session {
             hatch: self.section_hatch,
             folder: self.section_folder.clone(),
             slices: self.section_slices.clone(),
+            scopes: self.section_scopes.clone(),
             sources: self.section_sources.clone(),
         }
     }
@@ -2959,13 +2986,18 @@ impl Session {
     }
 
     /// The box the section is, its hidden planes counted: [`section_box`] of every plane it has.
+    /// None where a plane leaves a body whole, as a box hides everything outside it.
     pub fn section_box(&self) -> Option<geom::Aabb3> {
+        if !self.section_scopes.is_empty() {
+            return None;
+        }
         let planes: Vec<SectionPlane> = self.section.iter().chain(&self.section_hidden).copied().collect();
         section_box(&planes, &self.section_slices)
     }
 
     pub fn set_section_state(&mut self, state: SectionState) {
         let was_on = !self.section.is_empty();
+        self.section_scopes = state.scopes;
         self.section_sources = state.sources;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) =
             (state.planes, state.hidden, state.hatch, state.folder, state.slices);
@@ -3271,7 +3303,8 @@ impl Session {
         self.surface_types = state.surface_types;
         // Passive view swaps restore the complete cut without publishing a display edit or
         // changing the shared window's status ordering on every tile paint.
-        let SectionState { planes, hidden, hatch, folder, slices, sources } = state.section;
+        let SectionState { planes, hidden, hatch, folder, slices, scopes, sources } = state.section;
+        self.section_scopes = scopes;
         self.section_sources = sources;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) = (planes, hidden, hatch, folder, slices);
         if !current || state.moves != self.pending_moves {
@@ -3857,6 +3890,7 @@ impl Session {
             section_hidden: Vec::new(),
             section_folder: None,
             section_slices: Default::default(),
+            section_scopes: Default::default(),
             section_sources: Default::default(),
             section_hatch: true,
             colored_components: None,
@@ -8150,7 +8184,7 @@ impl Session {
         self.prune_drawing_selection();
         // A refused command puts the section back, and leaves what is picked of it.
         if r.is_ok() {
-            self.drop_moved_cut_faces(&section_before);
+            self.drop_moved_cut_faces(&section_before, &before.doc);
         }
         let crash_outcome = if outermost && crash::enabled() {
             let failed = r.as_ref().err().map(ToString::to_string);
@@ -9150,6 +9184,7 @@ impl Session {
             section_hidden: Vec::new(),
             section_folder: None,
             section_slices: Default::default(),
+            section_scopes: Default::default(),
             section_sources: Default::default(),
             section_hatch: true,
             colored_components: None,
@@ -9277,6 +9312,7 @@ impl Session {
         copy.thickness_request = self.thickness_request;
         copy.thickness_limits.clone_from(&self.thickness_limits);
         copy.section_hatch = self.section_hatch;
+        copy.section_scopes.clone_from(&self.section_scopes);
         copy.isocurves.clone_from(&self.isocurves);
         copy.surface_types = self.surface_types;
         copy.colored_components = self.colored_components;
@@ -9474,6 +9510,7 @@ impl Session {
             section_hidden: Vec::new(),
             section_folder: None,
             section_slices: Default::default(),
+            section_scopes: Default::default(),
             section_sources: Default::default(),
             section_hatch: true,
             colored_components: None,
@@ -10419,6 +10456,9 @@ impl Session {
         self.control_nets = std::mem::take(&mut computed.control_nets);
         self.bodies_hidden_together = std::mem::take(&mut computed.bodies_hidden_together);
         self.comb = computed.comb.take();
+        if !self.section_scopes.is_empty() && (!same_names || computed.undo.len() > 1) {
+            self.accept_section_renames(&mut computed, &state, &renames);
+        }
         computed.selection = selection;
         let started =
             if same_names { start.hidden_bodies.clone() } else { computed.remapped_hidden(start.hidden_bodies.clone(), &self.doc, &state, &renames) };
@@ -10606,9 +10646,10 @@ impl Session {
         self.kept_sketches = computed.kept_sketches;
         if !self.section_sources.is_empty() {
             // The scratch copy has no section. Only the live view can tell which picked cuts moved.
-            let section_before = self.section_state();
+            // The section and what is picked already go by the names of the accepted design.
+            let (section_before, design) = (self.section_state(), self.doc.clone());
             self.sync_section_sources();
-            self.drop_moved_cut_faces(&section_before);
+            self.drop_moved_cut_faces(&section_before, &design);
         }
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;

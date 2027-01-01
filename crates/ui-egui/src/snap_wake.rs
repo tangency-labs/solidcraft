@@ -455,8 +455,9 @@ fn in_reach(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
         _ => false,
     };
     let Some((at, _)) = shown.iter().find(|(_, p)| p.kind == SnapKind::Centre) else { return false };
-    let cut = own_cut(app);
-    if shown_rims(app).into_iter().any(|(c, rim)| crate::view_pick::section_keeps(&cut, c) && inside(c, rim)) {
+    let kept = own_cut(app);
+    let body = woken_body(app);
+    if shown_rims(app).into_iter().any(|(c, rim)| kept(body, c) && inside(c, rim)) {
         return true;
     }
     let centre = proj.to_screen(*at);
@@ -485,11 +486,21 @@ fn in_model(app: &SolveApp, item: &Sel) -> Sel {
     }
 }
 
-/// What an open Section Analysis cuts away: it offers no point there (#44065). Empty for every
-/// other dialog and tool, and while nothing is awake.
-fn own_cut(app: &SolveApp) -> Vec<solidcraft_engine::SectionPlane> {
+/// Whether an open Section Analysis keeps a point of a body: it offers none in what it cuts away
+/// (#44065). True for every other dialog and tool, and while nothing is awake.
+fn own_cut(app: &SolveApp) -> impl Fn(&str, Vec3) -> bool {
     let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
-    if section && !app.viewport.woken.points.is_empty() { crate::viewport::section_planes(app) } else { Vec::new() }
+    let cut = (section && !app.viewport.woken.points.is_empty())
+        .then(|| (crate::viewport::section_scopes(app).into_owned(), crate::viewport::section_planes(app)));
+    move |body, p| cut.as_ref().is_none_or(|(scopes, planes)| crate::view_pick::body_keeps(scopes, planes, body, p))
+}
+
+/// The body whose edge or face woke the points, or nothing for one of a sketch.
+fn woken_body(app: &SolveApp) -> &str {
+    match &app.viewport.woken.item {
+        Some(Sel::Edge { body, .. } | Sel::Face { body, .. }) => body,
+        _ => "",
+    }
 }
 
 /// The woken points where they show: a point of a body a Move dialog moves is where the move
@@ -504,11 +515,8 @@ pub fn shown(app: &SolveApp) -> Vec<(Vec3, &SnapPoint)> {
         Some((bodies, m)) if bodies.contains(&p.body) => solidcraft_engine::doc::apply_point(m, p.at),
         _ => p.at,
     };
-    let cut = own_cut(app);
-    visible_markers(app, app.dialog.as_ref().filter(|d| placement(d)))
-        .map(|p| (at(p), p))
-        .filter(|(at, _)| crate::view_pick::section_keeps(&cut, *at))
-        .collect()
+    let kept = own_cut(app);
+    visible_markers(app, app.dialog.as_ref().filter(|d| placement(d))).map(|p| (at(p), p)).filter(|(at, p)| kept(&p.body, *at)).collect()
 }
 
 /// The hint, the drawing and hit testing must agree when a filter changes or an
@@ -529,10 +537,7 @@ fn visible_markers<'a>(app: &'a SolveApp, dialog: Option<&Dialog>) -> impl Itera
 /// points: on the body a Move dialog moves, where the move so far draws it.
 fn shown_rims(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
     let w = &app.viewport.woken;
-    let body = match &w.item {
-        Some(Sel::Edge { body, .. } | Sel::Face { body, .. }) => body.as_str(),
-        _ => "",
-    };
+    let body = woken_body(app);
     match crate::dialogs_move::chained(app) {
         Some((bodies, m)) if bodies.iter().any(|b| b == body) => {
             let at = |p: Vec3| solidcraft_engine::doc::apply_point(&m, p);

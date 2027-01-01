@@ -465,6 +465,8 @@ pub(super) struct Snapshot {
     tree: Option<Tree>,
     /// The section view's planes: what they cut away is not selected (#43453).
     section: Vec<solidcraft_engine::SectionPlane>,
+    /// The planes that cut each source after the Form, when the section chooses its bodies.
+    scoped: Vec<Vec<solidcraft_engine::SectionPlane>>,
     own_rays: Mutex<OwnRayMemo>,
     #[cfg(test)]
     memo_bypass: std::sync::atomic::AtomicBool,
@@ -478,6 +480,8 @@ impl Snapshot {
         }
         let mut sources = vec![Source { mesh, index, own: true }];
         let mut triangles = sources[0].mesh.triangle_count();
+        let (section, scopes) = (crate::viewport::section_planes(app), crate::viewport::section_scopes(app));
+        let mut scoped = Vec::new();
         for entry in context::retained_entries(app) {
             let Some(index) = &entry.index else { continue };
             triangles = triangles.saturating_add(entry.mesh.triangle_count());
@@ -485,6 +489,9 @@ impl Snapshot {
                 return Err("Form occlusion snapshot exceeds its geometry budget".into());
             }
             sources.push(Source { mesh: entry.mesh.clone(), index: index.clone(), own: false });
+            if !scopes.is_empty() {
+                scoped.push(entry.section(&scopes, &section).into_owned());
+            }
         }
         Ok(Self {
             proj: *proj,
@@ -492,7 +499,8 @@ impl Snapshot {
             sources,
             fit: controls::tolerance(app).unwrap_or(0.01),
             tree: None,
-            section: crate::viewport::section_planes(app),
+            section,
+            scoped,
             own_rays: Default::default(),
             #[cfg(test)]
             memo_bypass: Default::default(),
@@ -672,12 +680,13 @@ impl Snapshot {
             return Ok(false);
         }
         let (origin, direction, depth) = visibility.context_ray();
-        for source in self.sources.iter().skip(1) {
+        for (i, source) in self.sources.iter().skip(1).enumerate() {
             charge(budget, 1)?;
-            let hit = if self.section.is_empty() {
+            let section = self.scoped.get(i).unwrap_or(&self.section);
+            let hit = if section.is_empty() {
                 source.index.raycast_bounded(&source.mesh, origin, direction, budget).map_err(str::to_owned)?.map(|(hit, _)| hit)
             } else {
-                super::super::surface::kept_hit(&self.section, &source.index, &source.mesh, origin, direction).map(|(hit, _)| hit)
+                super::super::surface::kept_hit(section, &source.index, &source.mesh, origin, direction).map(|(hit, _)| hit)
             };
             if let Some(hit) = hit
                 && solidcraft_kernel::form_maths::occludes(origin, depth, hit)
@@ -1922,6 +1931,7 @@ mod tests {
             fit: 0.01,
             tree: None,
             section: Vec::new(),
+            scoped: Vec::new(),
             own_rays: Default::default(),
             memo_bypass: Default::default(),
         };
@@ -2636,6 +2646,7 @@ mod tests {
             fit: 0.01,
             tree: None,
             section: Vec::new(),
+            scoped: Vec::new(),
             own_rays: Default::default(),
             memo_bypass: Default::default(),
         };
