@@ -1,1 +1,0 @@
-offset: a flat face moved away from the chamfer of a slanted rim that ends on it takes the chamfer along at its own size, instead of carrying its fitted surface on in straight lines (#39442)

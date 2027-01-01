@@ -503,7 +503,8 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, m: &mut Member, inpu
         }
     }
     bounds.max.x = (dialog.left() - gap).max(bounds.left());
-    let reserve = crate::viewport::axis_view_size(crate::view_gizmo::style(app)) + 2.0 * t.space_4;
+    let view = app.viewport.rect.unwrap_or_else(|| ctx.content_rect());
+    let reserve = crate::viewport::navigator(app, ctx, view).extent() + 2.0 * t.space_4;
     if crate::navigation_bar_view::canvas_caps(app).orbit && bounds.width() - reserve >= MIN_W {
         bounds.min.x += reserve;
     }

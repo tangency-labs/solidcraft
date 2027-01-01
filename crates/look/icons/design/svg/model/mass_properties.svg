@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Mass properties</title>
+  <circle cx="32" cy="17.5" r="9" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M21.6 28L42.4 28Q45 28 45.98 30.6L54.52 53.4Q55.5 56 52.9 56L11.1 56Q8.5 56 9.48 53.4L18.02 30.6Q19 28 21.6 28Z" fill="#b8c3cf"/>
+  <path d="M35 28L42.4 28Q45 28 45.98 30.6L54.52 53.4Q55.5 56 52.9 56L45.5 56Z" fill="#8e9faf"/>
+  <path d="M21.6 28L42.4 28Q45 28 45.98 30.6L54.52 53.4Q55.5 56 52.9 56L11.1 56Q8.5 56 9.48 53.4L18.02 30.6Q19 28 21.6 28Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

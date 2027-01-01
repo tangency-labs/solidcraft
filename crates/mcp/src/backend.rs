@@ -135,6 +135,11 @@ pub trait Backend {
     fn in_process(&self) -> bool {
         false
     }
+    /// Toggle deferred edit refreshes on an in-process session (`coalesce_edits: true`). Returns
+    /// `true` when supported by this backend.
+    fn set_defer_edit_refreshes(&mut self, _on: bool) -> bool {
+        false
+    }
     /// A line every tool result carries (a session that is not what the user expects).
     fn notice(&self) -> Option<String> {
         None
@@ -262,7 +267,7 @@ pub struct Headless {
 
 impl Default for Headless {
     fn default() -> Self {
-        Headless::new(Session::default())
+        Headless::new(Session::new_design("Untitled"))
     }
 }
 
@@ -426,6 +431,11 @@ impl Headless {
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
                 solidcraft_engine::io::vfs::check(path).map_err(|e| solidcraft_engine::io::vfs::named(path, &e))?;
+                if solidcraft_engine::io::holds_solidcraft_file(path) {
+                    return Err(format!(
+                        "ui.render: `path`: {path} is a SolidCraft design or drawing file, or cannot be read to tell, and the picture would replace it; give a .png name"
+                    ));
+                }
                 // Bodies this picture hides, isolates or fades: drawn from a copy, the design
                 // and its undo history stay as they are.
                 let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
@@ -532,6 +542,10 @@ impl Backend for Headless {
         self.session.path.clone()
     }
     fn in_process(&self) -> bool {
+        true
+    }
+    fn set_defer_edit_refreshes(&mut self, on: bool) -> bool {
+        self.session.set_defer_edit_refreshes(on);
         true
     }
     fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {

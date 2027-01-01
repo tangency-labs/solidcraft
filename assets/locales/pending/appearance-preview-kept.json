@@ -1,0 +1,26 @@
+{
+  "en": {
+    "appearance.preview_kept": "Other changes followed the preview, so the appearance stays. Use Undo to take it back."
+  },
+  "ar": {
+    "appearance.preview_kept": "تلت المعاينةَ تغييراتٌ أخرى، لذلك يبقى المظهر. استخدم التراجع لإزالته."
+  },
+  "de": {
+    "appearance.preview_kept": "Nach der Vorschau gab es weitere Änderungen, daher bleibt das Erscheinungsbild. Mit Rückgängig nehmen Sie es zurück."
+  },
+  "he": {
+    "appearance.preview_kept": "בוצעו שינויים נוספים אחרי התצוגה המקדימה, ולכן המראה נשאר. אפשר להסיר אותו באמצעות ביטול פעולה."
+  },
+  "ja": {
+    "appearance.preview_kept": "プレビューの後に別の変更があるため、外観は残ります。元に戻すで取り消せます。"
+  },
+  "ko": {
+    "appearance.preview_kept": "미리보기 뒤에 다른 변경이 있어 모양은 그대로 남습니다. 실행 취소로 되돌릴 수 있습니다."
+  },
+  "vi": {
+    "appearance.preview_kept": "Đã có thay đổi khác sau bản xem trước nên diện mạo được giữ lại. Dùng Hoàn tác để bỏ nó."
+  },
+  "zh": {
+    "appearance.preview_kept": "预览之后还有其他更改，因此外观保留。可用撤销将其去掉。"
+  }
+}

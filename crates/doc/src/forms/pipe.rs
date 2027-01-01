@@ -319,7 +319,7 @@ impl PipeSource {
     }
     /// The sketch in `state` whose plane every curve of the source is drawn in. CAD edges and
     /// the 3D curves of a sketch have no such plane.
-    fn drawn_in<'a>(&self, state: &'a ModelState) -> Option<&'a SolvedSketch> {
+    pub(crate) fn drawn_in<'a>(&self, state: &'a ModelState) -> Option<&'a SolvedSketch> {
         let Self::Sketch { sketch, curves } = self else { return None };
         let solved = state.sketch(sketch.0)?;
         curves.iter().all(|id| solved.sketch.curve_index(id).is_some()).then_some(solved)

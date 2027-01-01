@@ -117,16 +117,20 @@ applies what you typed, and **Up/Down** picks one of them first. A unit right af
 (`10 mm`) is left alone; anywhere else a unit is a prefix like any other, so `rad` followed by
 **Enter** gives `radius`.
 
-Turn on **Preferences › Design › Step values with arrows and wheel** to adjust plain numbers.
-Use **Up/Down** in the field you are editing. For the mouse wheel, choose **On hover** to step
-the number under the pointer, or **Focused only** to require a click or **Tab** into that field first.
-With **Focused only**, scrolling over another field leaves its value alone.
+In **Preferences › Design**, turn on **Show arrow buttons in value fields**. Hover over or
+focus a field containing a plain number to see buttons on the right when space allows.
+**Up/Down** also step the number when no suggestions are open. In fields you can drag
+to change the value, **Up/Down** still work with this option off.
 
-In an expression field, each step changes the number by 1 in its written unit. For example,
+Turn on **Change values with the mouse wheel** separately, with or without the buttons. Then choose
+**On hover** to step the number under the pointer, or **Focused only** to require a click or
+**Tab** into that field first. With **Focused only**, scrolling over another field leaves its value
+alone. Both settings start off.
+
+In an expression field, each step changes a plain number by 1 in its written unit. For example,
 `20 mm` becomes `21 mm`. Hold **Shift** for 10 or **Alt/Option** for 0.1. **Key for fine steps**,
-below the stepping option, chooses another key for 0.1: with **Shift**, **Alt/Option** makes the steps
-of 10. The preview follows each step. An expression such as `width / 2` stays as typed. When suggestions are open, the
-arrow keys move through the list.
+below the arrow buttons' setting, chooses another key for 0.1: with **Shift**, **Alt/Option** makes
+the steps of 10. The preview follows each step. An expression such as `width / 2` stays as typed.
 
 Expressions are unit-aware: `2 * width + 5 mm`, `angle / 2`, `sqrt(area)`, `1 in + 3 mm`, using
 `+ - * / ^ %`, parentheses, `sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh sqrt
@@ -253,6 +257,17 @@ editing, asks for a name first, suggesting one from the sketch and what the dime
 (`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
 it, or Esc to go back to the value without it.
 
+To skip the prompt, turn on **Auto-name driven dimensions** in the Sketch panel while the
+Dimension tool runs. It is off by default and stays as you set it. Each driven dimension the tool
+places then gets the name the prompt would suggest, and clicking an unnamed one while you type a
+value names it and inserts the name. Nothing else in a design is renamed, and you can rename any of
+them at any time. A name that an expression still uses, though its dimension is deleted, is not given
+to another dimension.
+
+**Start names with sketch_** appears below it while it is on. It is for sketches you renamed: in a
+sketch named `Base plate`, `base_plate_length` becomes `sketch_base_plate_length`. A name that
+already starts with `sketch`, such as `sketch1_length`, stays as it is.
+
 ## Checking a design across a parameter's range
 
 **Parameter Sweep** (`inspect.parameter_sweep`) rebuilds a copy of the design at each of a
@@ -282,9 +297,31 @@ over to the next. For example, compare a pair of bracket sizes:
 ]}}
 ```
 
-The command accepts up to 12 variants with up to 16 existing parameters each. It returns
+A variant can also switch features on or off, with `suppress` beside `set` or instead of it. Name
+each feature, or give its id as text: `true` suppresses it, `false` brings it back. This tells you
+whether a suppressed feature would build before you switch it on in the design:
+
+```json
+{"command": "inspect.parameter_variants", "params": {"variants": [
+  {"name": "With the fillet", "suppress": {"Fillet3": false}},
+  {"name": "Wide, no rib", "set": {"Width": "60 mm"}, "suppress": {"Rib1": true}}
+]}}
+```
+
+A feature behind the history marker isn't built, so a variant can't switch it on: move the marker
+past it first.
+
+The parameters change first, so `suppress` wins over a configuration rule that switches the same
+feature.
+
+The command accepts up to 12 variants with up to 16 existing parameters and 16 existing features each. It returns
 the baseline's volume, mass and body counts, then one result per variant in input order.
 The result reports new feature, joint or sketch regressions using the same checks as
-Parameter Sweep. A refused expression is an error for that variant; later variants still
+Parameter Sweep. A refused expression or feature switch is an error for that variant; later variants still
 run. A variant with a rebuild regression has no metrics. Open bodies do not count toward
 volume or mass. The design and its undo history are unchanged.
+
+To export one variant as STL, 3MF or both, give `export` the variant's name and one or
+two output paths. For example, add `"export": {"variant": "Wide", "paths": ["wide.stl",
+"wide.3mf"]}` to the parameters above. Both files come from the same rebuild. The selected
+variant reports which files were written and any write errors.

@@ -88,6 +88,24 @@ fn the_matched_part_of_a_name_is_marked() {
     assert_eq!(span("*:1", "Bolt M20:1"), None);
 }
 
+/// A name can hold an accent as a mark of its own (macOS often stores file names that way, and
+/// names taken from files keep them), while typing gives the one composed letter.
+#[test]
+fn accents_stored_as_separate_marks_are_found() {
+    let name = "Geha\u{308}use 1"; // "Gehäuse 1", decomposed
+    for text in ["häuse", "GEHÄUSE", "geh?use*", "ha\u{308}use"] {
+        assert!(pattern(text).matches(name), "{text}");
+    }
+    assert!(!pattern("gehause").matches(name), "an accent still counts");
+    assert!(pattern("a\u{308}").matches("Gehäuse"), "a decomposed query finds a composed name");
+    assert_eq!(pattern("häu").span(name), Some(2..7));
+    assert_eq!(pattern("se 1").span(name), Some(7..11));
+    // Hangul kept as its jamo.
+    let jamo = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}"; // "한글"
+    assert!(pattern("한글").matches(jamo));
+    assert_eq!(pattern("글").span(jamo), Some(9..18));
+}
+
 #[test]
 fn wildcards_match_the_whole_name() {
     let p = pattern("*:1");
@@ -244,12 +262,12 @@ fn every_kind_is_counted_whatever_is_listed() {
     // `bolt`: six placements, six shanks, the Bolt holes sketch, the Bolt line plane, no joint, no canvas.
     let counts = |search: &crate::browser_find::Search| Kind::ALL.map(|k| search.count(k));
     let all = find(&s, Some(&pattern("bolt")), &[]);
-    assert_eq!(counts(&all), [6, 6, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(counts(&all), [6, 6, 1, 1, 0, 0, 0, 0, 0, 0]);
     let bodies = find(&s, Some(&pattern("bolt")), &[Kind::Body]);
-    assert_eq!((bodies.total, counts(&bodies)), (6, [6, 6, 1, 1, 0, 0, 0, 0]));
-    assert_eq!(counts(&find_within(&s, Some(&pattern("bolt")), &[Kind::Sketch], 0, usize::MAX)), [6, 6, 1, 1, 0, 0, 0, 0]);
+    assert_eq!((bodies.total, counts(&bodies)), (6, [6, 6, 1, 1, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(counts(&find_within(&s, Some(&pattern("bolt")), &[Kind::Sketch], 0, usize::MAX)), [6, 6, 1, 1, 0, 0, 0, 0, 0, 0]);
     // No text: every kind the design has.
-    assert_eq!(counts(&find(&s, None, &[Kind::Joint])), [9, 10, 1, 1, 1, 0, 10, 0]);
+    assert_eq!(counts(&find(&s, None, &[Kind::Joint])), [9, 10, 1, 1, 1, 0, 10, 0, 0, 0]);
 }
 
 #[test]
@@ -335,7 +353,8 @@ fn browser_find_checks_its_params() {
         json!({"kinds": "body"}),
         json!({"kinds": ["bodies"]}),
         json!({"kinds": [1]}),
-        json!({"kinds": ["body", "body", "body", "body", "body", "body", "body", "body", "body"]}),
+        // one more than there are kinds
+        json!({"kinds": ["body", "body", "body", "body", "body", "body", "body", "body", "body", "body", "body"]}),
         json!({"text": null, "kinds": null}),
         json!({"text": "bolt", "kinds": [null]}),
     ] {
@@ -454,6 +473,45 @@ fn canvases_are_found_counted_and_filtered_by_kind() {
     assert_eq!(listed["found"][0]["name"], "Side blueprint");
     assert_eq!(listed["found"][0]["key"], side.to_string());
     assert!(listed["found"][0].get("item").is_none());
+}
+
+/// Welds and their symbols are found by number, by type and by label, in the group that holds them;
+/// a symbol deleted from the model is not.
+#[test]
+fn welds_and_their_symbols_are_found_by_number_type_and_label() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let mut spot = |x: u32| {
+        let picks = json!({"point": [{"point": [x, 20, 30]}]});
+        run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": picks}))["id"].as_u64().unwrap()
+    };
+    let (one, two) = (spot(20), spot(60));
+    let group = run(&mut s, "browser.group", json!({"folder": "welds", "name": "Frame", "items": [two.to_string()]}))["group"].as_u64().unwrap();
+    let found = |s: &Session, text: &str| -> Vec<(Kind, u64)> {
+        find(s, Pattern::new(text).as_ref(), &[]).found.iter().map(|f| (f.kind, f.key.parse().unwrap())).collect()
+    };
+    let both = |id: u64| vec![(Kind::Weld, id), (Kind::WeldSymbol, id)];
+    // The Welds folder's rows, then the Weld Symbols'.
+    assert_eq!(found(&s, "spot"), [(Kind::Weld, one), (Kind::Weld, two), (Kind::WeldSymbol, one), (Kind::WeldSymbol, two)]);
+    assert_eq!(found(&s, "w2"), both(two));
+    assert_eq!(found(&s, "w2 spot"), both(two));
+    // A weld that holds a weld-on part is found by the part and its size (W207), no longer by its type.
+    let as_it_was = s.doc.welds[1].settings.clone();
+    s.doc_mut().welds[1].settings.weld_type = "stud".into();
+    s.doc_mut().welds[1].settings.on_part = Some(serde_json::from_value(json!({"what": "nut", "name": "M8 ISO 21670"})).unwrap());
+    assert_eq!(found(&s, "nut m8"), both(two));
+    assert!(found(&s, "w2 stud").is_empty());
+    s.doc_mut().welds[1].settings = as_it_was;
+    // A weld with a label is listed under it, and still found by its number.
+    s.doc_mut().welds[1].label = Some("Rail".into());
+    assert_eq!(found(&s, "rail"), both(two));
+    assert_eq!(found(&s, "w2"), both(two));
+    run(&mut s, "weld.symbol.delete", json!({"ids": [one]}));
+    assert_eq!(found(&s, "w1"), [(Kind::Weld, one)]);
+    let listed = run(&mut s, "browser.find", json!({"text": "rail", "kinds": ["weld", "weld_symbol"]}));
+    assert_eq!(listed["total"], 2);
+    assert_eq!(listed["found"][0]["groups"], json!([group]));
+    assert!(listed["found"][1].get("groups").is_none(), "the symbols have groups of their own");
 }
 
 #[test]

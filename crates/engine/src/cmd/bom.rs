@@ -98,7 +98,12 @@ pub static COMMANDS: &[CommandSpec] = &[
          mass_g, what one of the row's parts weighs in grams with what is placed inside it, except what the list shows as rows of \
          their own beside it (in parts only a part's contents are rows of their own, but not a folded part's or a purchased one's, \
          and of an inseparable one's only its purchased parts are), so the rows add up to the assembly; a reference placement \
-         adds nothing; null when nothing in it has a body, a body can't be measured or the row's definitions differ); path?: write \
+         adds nothing; null when nothing in it has a body, a body can't be measured or the row's definitions differ); welds?: true (the design's or the component's welds too, \
+         the part rows unchanged: welds: {rows, types (as weld.export gives them with report table), parts_mass_g, weld_mass_g, \
+         total_mass_g, in_parts (the numbers of welds that are bodies now, weighed with the parts), without_mass (the numbers of \
+         those in no mass), linked? (the welds of each linked design, read from its own file: {design, quantity, rows, types, \
+         weld_mass_g (of one), in_parts, without_mass}, in weld_mass_g and total_mass_g quantity times), linked_unread? (the linked \
+         designs whose welds could not be read, and why)}; with a .csv path they go in a second file, <name>-welds.csv → welds_path); path?: write \
          a .csv (columns item, part_number, description, revision, count, definition, material, quantity, finish, and mass_g with mass) or .json file (children as \
          items 1.1, 1.2…); format?: csv|json (default from the path). Each placement counts as \
          its occurrence's bom_type, else its component's: phantom has no row (what it holds counts here; its own bodies, \
@@ -113,7 +118,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          one)}] sorted by part number, total_occurrences (children included), total_mass_g (with mass: \
          what the assembly weighs, measured from the design rather than added up from rows; null when unknown), numbered \
          (the view's item numbers are saved: assembly.bom.renumber), warnings? (older links whose suppressed parts may be \
-         counted until Update Links reads them). In a numbered view each level is listed by item number \
+         counted until Update Links reads them; with mass, the first few bodies weighed at the default density, as \
+         no usable material is assigned to them and no mass is given). In a numbered view each level is listed by item number \
          and a row says provisional (its number not saved yet: a row added since shows the next number at its level, saved \
          by the next change), locked and duplicate when true",
         ),
@@ -514,12 +520,156 @@ fn csv(list: &Bom, mass: bool) -> String {
     out
 }
 
+/// How deep links inside linked designs are followed for their welds.
+const DEEPEST_LINK: usize = 16;
+/// How many linked designs' weld tables are kept, read again only once their file has changed.
+const KEPT_TABLES: usize = 32;
+static TABLES: std::sync::Mutex<Vec<(String, [String; 2])>> = std::sync::Mutex::new(Vec::new());
+
+/// The welds of a linked design, as its own file has them.
+struct LinkedWelds {
+    /// Its component's name, behind those of the linked designs it is in.
+    design: String,
+    /// How many times it is placed.
+    quantity: u64,
+    /// Its weld table, as JSON and as CSV.
+    table: Value,
+    csv: String,
+}
+
+/// How many times component `component` is placed in component `source` (0: the design).
+fn placed(doc: &solidcraft_doc::Document, source: u64, component: u64, deep: usize) -> u64 {
+    if component == source {
+        return 1;
+    }
+    // (deeper only in a design whose components hold each other)
+    if deep > doc.components.len() {
+        return 0;
+    }
+    doc.occurrences.iter().filter(|o| o.component == component).map(|o| placed(doc, source, o.parent, deep + 1)).sum()
+}
+
+/// Adds to `found` the welds of the designs linked in component `source` of `s`, and of those linked in them; to `unread` the
+/// designs that cannot be read, and why. `open`: the files being read.
+fn linked_welds(s: &Session, source: u64, open: &mut Vec<std::path::PathBuf>, found: &mut Vec<LinkedWelds>, unread: &mut Vec<String>) {
+    use super::design_link::{link_stat, resolve, same_file};
+    // (a linked assembly's own components are read with its file)
+    let trees = s.doc.links.values().filter_map(|link| link.tree.as_ref());
+    let inside: std::collections::BTreeSet<u64> = trees.flat_map(|tree| tree.components.values().copied()).collect();
+    for (&component, link) in s.doc.links.iter().filter(|(component, link)| link.is_design() && !inside.contains(*component)) {
+        let quantity = placed(&s.doc, source, component, 0);
+        if quantity == 0 {
+            continue;
+        }
+        let design = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
+        let file = resolve(s.path.as_deref(), &link.path);
+        if open.len() >= DEEPEST_LINK || open.iter().any(|f| same_file(f, &file)) {
+            unread.push(format!("{design}: it links back to a design it is in, or lies too deep"));
+            continue;
+        }
+        let stamp = link_stat(&file, s.path.as_deref()).2;
+        let built = (&link.configuration, &link.configuration_identity, &link.parameters);
+        let key = stamp.map(|stamp| format!("{}|{stamp:?}|{built:?}", file.display()));
+        let kept = key.as_ref().and_then(|key| TABLES.lock().ok()?.iter().find(|(of, _)| of == key).map(|(_, texts)| texts.clone()));
+        if let Some([table, csv]) = kept {
+            found.push(LinkedWelds { design, quantity, table: serde_json::from_str(&table).unwrap_or_default(), csv });
+            continue;
+        }
+        let mut part = match super::component_link::opened_for_welds(s, link) {
+            Ok(Some(part)) => part,
+            Ok(None) => continue,
+            Err(why) => {
+                unread.push(format!("{design}: {why}"));
+                continue;
+            }
+        };
+        if !part.doc.welds.is_empty() {
+            let read = super::weld_export::table_of(&mut part, 0).and_then(|table| Ok((table, super::weld_export::table_csv(&mut part, 0)?)));
+            match read {
+                Ok((table, csv)) => {
+                    // (one that links others changes with their files as well)
+                    if let Some(key) = key.filter(|_| part.doc.links.is_empty())
+                        && let Ok(mut kept) = TABLES.lock()
+                    {
+                        if kept.len() >= KEPT_TABLES {
+                            kept.remove(0);
+                        }
+                        kept.push((key, [table.to_string(), csv.clone()]));
+                    }
+                    found.push(LinkedWelds { design: design.clone(), quantity, table, csv });
+                }
+                Err(why) => unread.push(format!("{design}: {why}")),
+            }
+        }
+        let (first, first_unread) = (found.len(), unread.len());
+        open.push(file);
+        linked_welds(&part, 0, open, found, unread);
+        open.pop();
+        for inner in found.iter_mut().skip(first) {
+            inner.design = format!("{design} / {}", inner.design);
+            inner.quantity *= quantity;
+        }
+        unread.iter_mut().skip(first_unread).for_each(|why| *why = format!("{design} / {why}"));
+    }
+}
+
+/// The weld table `own` as CSV with the rows of `linked` under it, each with its design and how many times that is placed.
+fn csv_with_linked(own: &str, linked: &[LinkedWelds]) -> String {
+    let mut lines = own.lines();
+    let mut out = format!("{},linked_design,quantity\n", lines.next().unwrap_or_default());
+    lines.for_each(|line| out.push_str(&format!("{line},,1\n")));
+    for part in linked {
+        let of = format!("{},{}", solidcraft_doc::csv::quoted(&part.design), part.quantity);
+        part.csv.lines().skip(1).for_each(|line| out.push_str(&format!("{line},{of}\n")));
+    }
+    out
+}
+
+/// The welds of component `source` (0: the design) as `assembly.bom` gives them with `welds`: the weld table, and what the
+/// parts and the weld metal weigh, each on its own and together; and those of the designs linked in it.
+fn welds_of(s: &mut Session, source: u64) -> Result<(Value, Vec<LinkedWelds>)> {
+    let table = super::weld_export::table_of(s, source)?;
+    let state = s.model.state();
+    let parts = match Tree::new(&s.doc, &state).component(source) {
+        Ok((Mass::Grams(grams), _)) => Some(grams),
+        _ => None,
+    };
+    let weight = &table["weight"];
+    let metal_of = |weight: &Value| weight["weld_metal_kg"].as_f64().map(|kg| kg * 1000.0);
+    let (mut linked, mut unread) = (Vec::new(), Vec::new());
+    linked_welds(s, source, &mut Vec::new(), &mut linked, &mut unread);
+    let of_linked = linked.iter().filter_map(|part| Some(metal_of(&part.table["weight"])? * part.quantity as f64));
+    let metal = metal_of(weight).into_iter().chain(of_linked).reduce(|a, b| a + b);
+    let total = parts.map(|parts| parts + metal.unwrap_or(0.0));
+    let mut welds = json!({"rows": table["welds"], "types": table["types"], "parts_mass_g": parts, "weld_mass_g": metal, "total_mass_g": total,
+        "in_parts": weight["welds_in_parts"], "without_mass": weight["welds_without_mass"]});
+    if !linked.is_empty() {
+        let part = |part: &LinkedWelds| {
+            let (table, weight) = (&part.table, &part.table["weight"]);
+            json!({"design": part.design, "quantity": part.quantity, "rows": table["welds"], "types": table["types"],
+                "weld_mass_g": metal_of(weight), "in_parts": weight["welds_in_parts"], "without_mass": weight["welds_without_mass"]})
+        };
+        welds["linked"] = linked.iter().map(part).collect();
+    }
+    if !unread.is_empty() {
+        welds["linked_unread"] = json!(unread);
+    }
+    Ok((welds, linked))
+}
+
 fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.bom";
     let request = request(s, p, cmd)?;
     let state = s.model.state();
-    let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
+    let mut tree = Tree::new(&s.doc, &state);
+    let list = bom::list(&mut tree, &request).map_err(|e| bad(cmd, e.to_string()))?;
+    let unmade = if request.mass { super::drawing_check::no_material(&tree.at_default_density_in(request.source)) } else { None };
     let rows = rows_json(&list, request.view, request.mass);
+    let (welds, linked) = match p.get("welds") {
+        None | Some(Value::Null | Value::Bool(false)) => (None, Vec::new()),
+        Some(Value::Bool(true)) => welds_of(s, request.source).map(|(welds, linked)| (Some(welds), linked))?,
+        Some(_) => return Err(bad(cmd, "`welds` is true or false")),
+    };
     let mut out = Map::new();
     out.insert("component".into(), json!(request.source));
     out.insert("levels".into(), json!(request.view.as_str()));
@@ -528,10 +678,17 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     out.insert("show_purchased_contents".into(), json!(request.purchased_contents));
     out.insert("show_suppressed_parts".into(), json!(request.suppressed_parts));
     out.insert("mass".into(), json!(request.mass));
+    let mut warnings = Vec::new();
+    // A drawing prints no mass for a body without a material (#22084), so the list says what its number is worth (#44557).
+    if let Some(why) = unmade {
+        warnings.push(format!(
+            "{why}: weighed at the default density, {} g/cm³. A new drawing prints no mass where a body has no material (material.assign).",
+            solidcraft_doc::DEFAULT_DENSITY
+        ));
+    }
     if !request.suppressed_parts && s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.missing_suppressions()) {
         // Only warn for linked parts in this view. A list of another component may have none.
         let listed: std::collections::HashSet<_> = list.rows_deep().into_iter().flat_map(|(_, row)| row.components.iter().copied()).collect();
-        let mut warnings = Vec::new();
         for component in &s.doc.components {
             let Some(tree) = s.doc.links.get(&component.id).and_then(|link| link.tree.as_ref()) else { continue };
             if tree.missing_suppressions() && tree.components.values().any(|id| listed.contains(id)) {
@@ -541,9 +698,9 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         }
-        if !warnings.is_empty() {
-            out.insert("warnings".into(), json!(warnings));
-        }
+    }
+    if !warnings.is_empty() {
+        out.insert("warnings".into(), json!(warnings));
     }
     if let Some(path) = str_(p, "path") {
         let format = match str_(p, "format").map(str::to_ascii_lowercase) {
@@ -559,11 +716,25 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
                 if request.mass {
                     file["total_mass_g"] = grams(list.total.mass);
                 }
+                if let Some(welds) = &welds {
+                    file["welds"] = welds.clone();
+                }
                 serde_json::to_string_pretty(&file).map_err(|e| bad(cmd, e.to_string()))?
             }
             other => return Err(bad(cmd, format!("unknown format `{other}` (csv or json)"))),
         };
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        // (parts and welds share no columns)
+        if welds.is_some() && format == "csv" {
+            let beside = format!("{}-welds.csv", std::path::Path::new(path).with_extension("").to_string_lossy());
+            if linked.is_empty() {
+                super::weld_export::table_to(s, request.source, &beside)?;
+            } else {
+                let text = csv_with_linked(&super::weld_export::table_csv(s, request.source)?, &linked);
+                solidcraft_io::vfs::write(&beside, text.as_bytes()).map_err(|e| EngineError::Other(format!("{beside}: {e}")))?;
+            }
+            out.insert("welds_path".into(), json!(beside));
+        }
         out.insert("path".into(), json!(path));
         out.insert("format".into(), json!(format));
     }
@@ -573,6 +744,9 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
         out.insert("total_mass_g".into(), grams(list.total.mass));
     }
     out.insert("numbered".into(), json!(list.numbered));
+    if let Some(welds) = welds {
+        out.insert("welds".into(), welds);
+    }
     Ok(Value::Object(out))
 }
 

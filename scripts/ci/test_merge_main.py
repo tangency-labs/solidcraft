@@ -101,6 +101,26 @@ class MergeMain(unittest.TestCase):
                 self.commit("c", name, 1)
                 self.assertEqual(self.merge(TRY_BASE_SHA=tip), (0, tip, tip))
 
+    def test_a_pull_request_with_a_newer_main_takes_the_tip(self):
+        disk = self.commit("b", "2\n", 3)
+        newer = self.commit("c", "3\n", 2)
+        self.git("checkout", "-q", "pr")
+        self.git("merge", "-q", "--no-edit", newer)
+        self.head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        tip = self.commit("d", "4\n", 1)
+        self.assertEqual(self.merge(TRY_BASE_SHA=disk), (0, tip, tip))
+        self.assertEqual(self.merge(TRY_BASE_SHA=newer), (0, newer, newer))
+
+    def test_a_new_package_takes_the_tip(self):
+        for name in ("crates/new/Cargo.toml", "solidcore/crates/new/Cargo.toml"):
+            with self.subTest(name):
+                disk = self.commit("b", name, 2)
+                tip = self.commit(name, "[package]\n", 1)
+                self.assertEqual(self.merge(TRY_BASE_SHA=disk), (0, tip, tip))
+                self.commit(name, "[package]\nx = 1\n", 1)
+                self.assertEqual(self.merge(TRY_BASE_SHA=tip), (0, tip, tip))
+
     def test_other_lint_levels_take_the_tip(self):
         disk = self.commit("b", "2\n", 2)
         tip = self.commit("Cargo.toml", CARGO.format(1, "warn", 1), 1)

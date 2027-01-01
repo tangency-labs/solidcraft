@@ -746,9 +746,23 @@ fn a_larger_drag_arrow_is_longer_on_a_small_value() {
             *thickness = "0.1 mm".into();
         }
         h.frames_after_preview(3);
-        let (at, _) = anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-        let base = h.at(&json!({"world": [at.x, at.y, at.z]})).map(|p| egui::pos2(p[0] as f32, p[1] as f32)).unwrap();
-        (crate::scenario::handle_at("arrow").expect("the wall's arrow") - base).length()
+        let tip = crate::scenario::handle_at("arrow").expect("the wall's arrow");
+        // The head stands on the wall's face, 0.1 mm from the old one, and the rest of the arrow
+        // sticks out behind (#41260): its length is the painted line's, not from the old face on.
+        let lengths: Vec<f32> = h
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points: [tail, head], stroke }
+                    if head.distance(tip) < 0.1 && (stroke.width - 2.0 * scale).abs() < 1e-3 =>
+                {
+                    Some(tail.distance(*head))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lengths.len(), 1, "one line ends at the arrow's head: {lengths:?}");
+        lengths[0]
     });
     assert!(usual > 5.0 && (large - 2.0 * usual).abs() < 1.0, "{usual} and {large}");
 }

@@ -643,7 +643,7 @@ pub fn calc_vertex_face_gap(
         // keep equivalent vertexuses synchronized
         for &x in core::iter::once(&vu).chain(&siblings) {
             if b.vertexuse(x)?.vertex_face_gap != VertexFaceGap::new() {
-                b.vertexuse_mut(x)?.vertex_face_gap.reset();
+                b.vertex_face_gap_mut(x)?.reset();
             }
         }
     }

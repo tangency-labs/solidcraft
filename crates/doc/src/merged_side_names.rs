@@ -356,6 +356,12 @@ impl ModelBody {
     pub fn picked_edge_name(&self, index: usize, p: Vec3) -> Option<String> {
         crate::naming::edge_name_index(self).names.get(index).filter(|name| !name.is_empty()).map(|name| named_by_line_at(self, name, p))
     }
+
+    /// The name a pick at `p` of edge `index` keeps: by the edge's place around the rim of a sheet
+    /// (#40131), else [`picked_edge_name`](Self::picked_edge_name).
+    pub(crate) fn edge_pick_name(&self, index: usize, p: Vec3) -> Option<String> {
+        crate::naming::edge_name_index(self).rim_name(index).cloned().or_else(|| self.picked_edge_name(index, p))
+    }
 }
 
 /// `name`, a face or an edge of `b`, picked at `p`, with a side made from several sketch lines named
@@ -483,10 +489,7 @@ fn one_of<T: PartialEq>(found: Option<T>, next: T) -> Option<Option<T>> {
 pub(crate) fn all_lines_under(b: &ModelBody) -> Vec<LinesUnder> {
     let names = crate::naming::names(b);
     let mut all: Vec<LinesUnder> = Vec::new();
-    for (face, (name, info)) in names.faces.iter().zip(&names.info).enumerate() {
-        if info.synonyms.is_empty() || !name.contains(":side:") {
-            continue;
-        }
+    for &face in names.merged_sides() {
         let Some((drawn, moved)) = lines_under(b, face) else { continue };
         match all.iter_mut().find(|(_, m, lines)| *m == moved && *lines == drawn) {
             Some((faces, ..)) => faces.push(face),

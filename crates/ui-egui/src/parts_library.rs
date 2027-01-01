@@ -334,9 +334,11 @@ fn root(app: &SolveApp) -> Option<PathBuf> {
 
 /// Show the library from `folder` (kept in the preferences).
 pub fn set_folder(app: &mut SolveApp, folder: &str) {
-    app.preferences.library_folder = folder.to_string();
+    crate::prefs::remember_send_choice(app, |p| {
+        folder.clone_into(&mut p.library_folder);
+        p.library_subfolder.clear();
+    });
     app.preferences.library_open = true;
-    app.preferences.library_subfolder.clear();
     app.parts_library.current = None;
     app.parts_library.listed = None;
     app.parts_library.entries.clear();
@@ -371,8 +373,8 @@ fn current(app: &SolveApp) -> Option<PathBuf> {
 
 /// Browse into `dir` (the library folder or one inside it) and remember it.
 fn enter(app: &mut SolveApp, ctx: &egui::Context, dir: PathBuf) {
-    app.preferences.library_subfolder =
-        root(app).and_then(|r| dir.strip_prefix(&r).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+    let sub = root(app).and_then(|r| dir.strip_prefix(&r).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+    crate::prefs::remember_send_choice(app, |p| sub.clone_into(&mut p.library_subfolder));
     app.parts_library.current = Some(dir);
     app.parts_library.entries.clear();
     app.parts_library.error = None;
@@ -437,7 +439,7 @@ fn take_listing(app: &mut SolveApp, (dir, listing): Listing) {
         }
         Err(_) if app.parts_library.current.is_none() && !app.preferences.library_subfolder.is_empty() => {
             // The remembered subfolder is gone: the library folder instead.
-            app.preferences.library_subfolder.clear();
+            crate::prefs::remember_send_choice(app, |p| p.library_subfolder.clear());
             app.parts_library.listed = None;
         }
         Err(e) => {
@@ -565,7 +567,7 @@ fn spawn_pictures(l: &LibraryState, keys: Vec<String>) -> Option<std::sync::mpsc
         })
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("library pictures".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("library pictures").spawn(move || {
         for (key, stamp) in keys {
             let img = std::panic::catch_unwind(|| crate::home::part_picture(&key)).ok().flatten();
             if tx.send((key, stamp, img)).is_err() {
@@ -613,10 +615,9 @@ fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> 
 /// a design on a server share is the user's choice and its server is allowed for the insert,
 /// as Insert Design's file dialog allows it.
 pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
-    let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path.to_string_lossy()).into_iter().collect();
     if Kind::of(path) == Some(Kind::Design) {
         let mut request = crate::file_load::Request::new(&path.to_string_lossy(), crate::file_load::Kind::InsertDesign);
-        request.allow_hosts = hosts;
+        request.picked = true;
         request.options.insert("translate".into(), json!([at.x, at.y, at.z]));
         request.options.insert("reuse".into(), json!(true));
         request.choose_configuration = true;
@@ -625,18 +626,15 @@ pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
         request.note = Some(tr!(app, "parts_library.inserted", name = &name));
         return crate::file_load::begin_request(app, request);
     }
-    insert_allowing(app, path, at, &hosts)
+    insert_now(app, path, at)
 }
 
-/// [`insert`], allowing only the servers in `hosts` (none for `ui.library`, whose folder the
-/// caller may have set: a share then needs the server allowed as any other path does).
-fn insert_allowing(app: &mut SolveApp, path: &Path, at: Vec3, hosts: &[String]) -> Result<(), String> {
+/// [`insert`] without waiting, for `ui.library`, whose folder the caller may have set: a share
+/// needs the server allowed as any other path does.
+fn insert_now(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
     let p = path.to_string_lossy().to_string();
     match Kind::of(path) {
-        Some(Kind::Design) => solidcraft_engine::io::vfs::allowing_hosts(hosts, || {
-            app.run("component.insert_design", json!({"path": p, "translate": [at.x, at.y, at.z], "reuse": true}))
-        })
-        .map(|_| ()),
+        Some(Kind::Design) => app.run("component.insert_design", json!({"path": p, "translate": [at.x, at.y, at.z], "reuse": true})).map(|_| ()),
         Some(Kind::Step | Kind::Mesh) => {
             app.insert_path_async(&p);
             Ok(())
@@ -771,8 +769,16 @@ pub(crate) fn app_bar_toggle(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::
     true
 }
 
-/// A header action of the shared panel: read the folder again, choose another, or the open
-/// design's folder.
+/// The ⋯ menu's row that opens the shown folder in the system's file manager (#44883).
+pub(crate) const OPEN_FOLDER: &str = "open-folder";
+
+/// Whether a library folder is chosen.
+pub(crate) fn has_folder(app: &SolveApp) -> bool {
+    root(app).is_some()
+}
+
+/// A header action of the shared panel, or a row of its ⋯ menu: read the folder again, choose another or the open
+/// design's folder, or open the shown one in the file manager.
 pub(crate) fn header_action(app: &mut SolveApp, id: &str) {
     match id {
         // The next tick reads it again.
@@ -781,6 +787,11 @@ pub(crate) fn header_action(app: &mut SolveApp, id: &str) {
         "design-folder" => {
             if let Some(dir) = app.session.path.as_deref().and_then(|p| Path::new(p).parent()).map(|d| d.to_string_lossy().to_string()) {
                 set_folder(app, &dir);
+            }
+        }
+        OPEN_FOLDER => {
+            if let (Some(show), Some(dir)) = (&app.services.show_in_folder, current(app)) {
+                show(&dir.to_string_lossy());
             }
         }
         _ => {}
@@ -1080,7 +1091,7 @@ fn size_menu(app: &mut SolveApp, ui: &mut egui::Ui, at: egui::Rect) {
                 ..Default::default()
             },
         ) {
-            app.preferences.library_size = LibrarySize::ALL[size];
+            crate::prefs::remember_send_choice(app, |p| p.library_size = LibrarySize::ALL[size]);
         }
     });
     crate::scenario::publish_handle("library:size", menu.response.rect.center());
@@ -1311,13 +1322,15 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         app.preferences.library_open = b;
     }
     if let Some(v) = p.get("size") {
-        app.preferences.library_size = v.as_str().and_then(LibrarySize::from_id).ok_or("`size` must be small, medium, large or list")?;
+        let size = v.as_str().and_then(LibrarySize::from_id).ok_or("`size` must be small, medium, large or list")?;
+        crate::prefs::remember_send_choice(app, |p| p.library_size = size);
     }
     if let Some(v) = p.get("sort") {
-        app.preferences.library_sort = v
+        let sort = v
             .as_str()
             .and_then(LibrarySort::from_id)
             .ok_or("`sort` must be name_ascending, name_descending, modified_descending or modified_ascending")?;
+        crate::prefs::remember_send_choice(app, |p| p.library_sort = sort);
     }
     if let Some(sub) = p.get("subfolder").and_then(serde_json::Value::as_str) {
         let root = root(app).ok_or("no library folder set")?;
@@ -1327,7 +1340,8 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         if !plain || !dir.is_dir() {
             return Err(format!("{sub} is not a folder in the library"));
         }
-        app.preferences.library_subfolder = sub.replace('\\', "/");
+        let sub = sub.replace('\\', "/");
+        crate::prefs::remember_send_choice(app, |p| sub.clone_into(&mut p.library_subfolder));
         app.parts_library.current = Some(dir.clone());
         take_listing(app, (dir.clone(), list(&dir)));
     }
@@ -1357,7 +1371,7 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
                 )
             })
             .unwrap_or(Vec3::ZERO);
-        insert_allowing(app, &e.path, at, &[])?;
+        insert_now(app, &e.path, at)?;
     }
     let kind = |k: Kind| match k {
         Kind::Folder => "folder",
@@ -2452,6 +2466,36 @@ mod tests {
         h.frames(4);
         assert!(!h.app.preferences.library_open, "the host's close clears the preference");
         assert!(h.app.parts_library.shown.is_none(), "and the panel is gone");
+    }
+
+    /// #44883: a row of the ⋯ menu opens the folder shown, a subfolder too, in the file manager. With
+    /// no folder chosen it is off, and a host with no file manager doesn't have it.
+    #[test]
+    fn the_shown_folder_opens_in_the_file_manager() {
+        let instance = solidcraft_engine::panels::InstanceId::new("parts-library").unwrap();
+        let action = |h: &crate::scenario::Harness| {
+            let panel = h.app.panel_runtime.as_ref().unwrap().runtime().instance_presentation(&instance).unwrap();
+            panel.actions.iter().find(|a| a.id.0 == OPEN_FOLDER).map(|a| a.enabled)
+        };
+        let mut h = crate::scenario::Harness::new();
+        parts(&h.dir);
+        h.app.home.open = false;
+        h.app.run("view.parts_library", json!({"visible": true})).unwrap();
+        h.frames(4);
+        assert_eq!(action(&h), None, "nothing to open a folder in");
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        h.app.services.show_in_folder = Some(Box::new(move |path| seen.borrow_mut().push(PathBuf::from(path))));
+        h.frames(4);
+        assert_eq!(action(&h), Some(false), "no folder chosen");
+        control(&mut h.app, &json!({"folder": h.dir.to_string_lossy()})).unwrap();
+        h.frames(4);
+        assert_eq!(action(&h), Some(true));
+        header_action(&mut h.app, OPEN_FOLDER);
+        control(&mut h.app, &json!({"subfolder": "Fasteners"})).unwrap();
+        h.frames(4);
+        header_action(&mut h.app, OPEN_FOLDER);
+        assert_eq!(*opened.borrow(), [h.dir.clone(), h.dir.join("Fasteners")]);
     }
 
     /// The app bar's documents button (`|||`, left of Home and File) shows and hides the parts
