@@ -275,8 +275,10 @@ impl ArcEdge {
                     }
                 }
 
-                for (root_t, root_idx, skipped) in
-                    [(left, 0u8, skip_left), (right, 1u8, skip_right)]
+                let mut eval = [None, None];
+                for (slot, (root_t, skipped)) in [(left, skip_left), (right, skip_right)]
+                    .into_iter()
+                    .enumerate()
                 {
                     if skipped {
                         continue;
@@ -288,12 +290,39 @@ impl ArcEdge {
                         continue;
                     }
                     let (px, py) = line_point_bound(line.frame, offset, root_t)?;
-                    if point_strictly_on_arc_bound(self.a, self.b, self.ccw, px, py)? {
+                    let res = point_strictly_on_arc_bound(self.a, self.b, self.ccw, px, py);
+                    if let Some(e) = eval.get_mut(slot) {
+                        *e = Some(res);
+                    }
+                }
+                // By parity on S^1, when neither endpoint lies on the line, both circle-line
+                // roots lie on the same side of the chord iff `a` and `b` lie on the same side
+                // of the line (`a_sign == b_sign`). If one root is within rounding of an
+                // endpoint, the opposite root (far across the circle) certifies both.
+                let [ev0, ev1] = eval;
+                let (keep_left, keep_right) = match (ev0, ev1) {
+                    (Some(Ok(l)), Some(Ok(r))) => (l, r),
+                    (Some(Ok(l)), Some(Err(_))) if a_sign != 0 && b_sign != 0 => {
+                        (l, if a_sign == b_sign { l } else { !l })
+                    }
+                    (Some(Err(_)), Some(Ok(r))) if a_sign != 0 && b_sign != 0 => {
+                        (if a_sign == b_sign { r } else { !r }, r)
+                    }
+                    (Some(Ok(l)), None) => (l, false),
+                    (None, Some(Ok(r))) => (false, r),
+                    (None, None) => (false, false),
+                    _ => return Err(UNCERTAIN),
+                };
+                for (root_idx, (root_t, keep)) in [(left, keep_left), (right, keep_right)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if keep {
                         event(
                             events,
                             Event {
                                 at: root_t,
-                                key: Key::Arc(self.arc_id, root_idx),
+                                key: Key::Arc(self.arc_id, root_idx as u8),
                                 toggle: true,
                                 boundary: 0,
                                 site: Site::Enclosed,

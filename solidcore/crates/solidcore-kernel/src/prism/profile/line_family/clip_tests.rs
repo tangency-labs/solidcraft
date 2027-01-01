@@ -3071,3 +3071,71 @@ fn mixed_filleted_plate_with_2000_aligned_holes_validates_in_budget() {
         .unwrap();
     assert_spans(&h_line, &[(0.0, 9.0), (11.0, 20.0)]);
 }
+
+#[test]
+fn perforated_saw_blade_with_semicircle_teeth_validates_and_clips() {
+    // 60 semicircular gullet teeth around R = 150 mm plus a centered arbor hole at (0, 0)
+    // and concentric ring holes at y = 0. Exercises S^1-parity resolution when a horizontal
+    // hole-containment ray passes within ~1 ULP of an arc endpoint (150 * sin(PI)).
+    let teeth = 60u32;
+    let r_outer = 150.0;
+    let dtheta = TAU / f64::from(teeth);
+    let land = 0.6 * dtheta;
+    let mut outer_segs = Vec::with_capacity((teeth as usize) * 2);
+    for k in 0..teeth {
+        let t0 = f64::from(k) * dtheta;
+        let t1 = t0 + land;
+        let t2 = f64::from(k + 1) * dtheta;
+        outer_segs.push(Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: r_outer,
+            start: t0,
+            sweep: land,
+        });
+        let p1 = p(
+            r_outer * crate::math::det::cos(t1),
+            r_outer * crate::math::det::sin(t1),
+        );
+        let p2 = p(
+            r_outer * crate::math::det::cos(t2),
+            r_outer * crate::math::det::sin(t2),
+        );
+        let mid = p(0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y));
+        let rg = 0.5 * p1.dist(p2);
+        let a1 = crate::math::det::atan2(p1.y - mid.y, p1.x - mid.x);
+        outer_segs.push(Seg2::Arc {
+            center: mid,
+            radius: rg,
+            start: a1,
+            sweep: -PI,
+        });
+    }
+    let mut holes = vec![single_turn_circle(Vec2::ZERO, 15.0)];
+    for j in 0..12u32 {
+        let ang = f64::from(j) * (TAU / 12.0);
+        holes.push(single_turn_circle(
+            p(
+                80.0 * crate::math::det::cos(ang),
+                80.0 * crate::math::det::sin(ang),
+            ),
+            4.0,
+        ));
+    }
+    let blade = Region2 {
+        outer: Loop2 { segs: outer_segs },
+        holes,
+    };
+    let family = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.13, 0.27),
+        delta_x: 0.0,
+        delta_y: 5.0,
+        dashes: vec![],
+    }];
+    let marks = clip(&family, &blade).unwrap();
+    assert!(
+        marks.len() > 50,
+        "expected >50 hatch marks on saw blade, got {}",
+        marks.len()
+    );
+}
