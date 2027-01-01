@@ -36,10 +36,11 @@ fn a_stitch_0_77_0_built_and_that_is_refused_now_keeps_its_saved_body() {
     keeps_its_saved_body("stitch-plug-standing-into-a-disc-0.77.0.sc", 198_768.174_498_451_15, "close into solids that overlap");
 }
 
-/// `parts` made by `build`, each taken apart into its faces: all of them stitched in one go are
-/// refused with `why`; each stitched on its own and then joined, as the message says, hold `want`.
+/// `parts` made by `build`, each taken apart into its faces: all of them stitched in one go, the
+/// faces from the one after the first `skipped` on and then those, are refused with `why`; each
+/// stitched on its own and then joined, as the message says, hold `want`.
 #[track_caller]
-fn the_way_round_holds(build: &[(&str, serde_json::Value)], parts: usize, why: &str, want: f64) {
+fn the_way_round_holds(build: &[(&str, serde_json::Value)], parts: usize, skipped: usize, why: &str, want: f64) {
     let mut s = Session::default();
     for (command, params) in build {
         run(&mut s, command, params.clone());
@@ -53,21 +54,33 @@ fn the_way_round_holds(build: &[(&str, serde_json::Value)], parts: usize, why: &
         run(&mut s, "surface.unstitch", json!({"body": piece}));
         sheets.push(names(&s).into_iter().filter(|n| !before.contains(n)).collect::<Vec<_>>());
     }
-    let said = s.execute("surface.stitch", &json!({"bodies": sheets.concat()})).unwrap_err().to_string();
+    let holds = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let got = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(m["body_count"].as_u64() == Some(1) && rel(got, want) < 1e-6, "{got} against {want}");
+    };
+    let mut faces = sheets.concat();
+    if skipped > 0 {
+        // As Unstitch orders them they build.
+        run(&mut s, "surface.stitch", json!({"bodies": faces}));
+        holds(&mut s);
+        run(&mut s, "edit.undo", json!({}));
+        faces.rotate_left(skipped);
+    }
+    let said = s.execute("surface.stitch", &json!({"bodies": faces})).unwrap_err().to_string();
     assert!(said.contains(why) && said.contains("of each solid on their own"), "{said}");
     for (k, sheets) in sheets.iter().enumerate() {
         run(&mut s, "surface.stitch", json!({"bodies": sheets, "body_name": format!("One{k}")}));
     }
     let tools: Vec<_> = (1..parts).map(|k| format!("One{k}")).collect();
     run(&mut s, "solid.combine", json!({"target": "One0", "tools": tools, "operation": "join"}));
-    let m = run(&mut s, "inspect.measure", json!({}));
-    let got = m["total"]["volume_mm3"].as_f64().unwrap();
-    assert!(m["body_count"].as_u64() == Some(1) && rel(got, want) < 1e-6, "{got} against {want}");
+    holds(&mut s);
 }
 
 /// The way round the message names, on two blocks split twice. The first is the saved one above. The
 /// second has a rounded edge and a step that cuts into its hole; split and joined again it is the
-/// block before the split.
+/// block before the split. Which order of the faces the Stitch gets decides whether it can tell the
+/// solids apart: in these two the volume came out wrong before, 1,428,559.99 and 3,247,012.69.
 #[test]
 fn a_block_split_twice_is_stitched_piece_by_piece_and_joined() {
     let (length, width, height, r) = (400.0, 273.962_275_922_963_8, 192.000_433_396_939_94, 51.587_250_629_356_32);
@@ -85,7 +98,7 @@ fn a_block_split_twice_is_stitched_piece_by_piece_and_joined() {
         ),
         split([235.759_762_413_699_46, 156.188_612_748_964_12, 80.354_886_625_964_78], [0.0, 1.0, 0.2]),
     ];
-    the_way_round_holds(&first, 3, "can't be told apart there", (length * width - std::f64::consts::PI * r * r) * height);
+    the_way_round_holds(&first, 3, 14, "can't be told apart there", (length * width - std::f64::consts::PI * r * r) * height);
 
     let (width, height) = (269.669_807_343_186_56, 298.019_954_290_839_17);
     let step = json!({"corner": [140, 80.900_942_202_955_96, 178.811_972_574_503_5], "length": 120, "width": 80.900_942_202_955_96, "height": height, "operation": "cut", "targets": ["P"]});
@@ -105,7 +118,7 @@ fn a_block_split_twice_is_stitched_piece_by_piece_and_joined() {
         [0.351_058_764_268_398_44, -0.990_471_788_111_624_3, -0.130_372_540_368_009_38],
     ));
     second.push(split([150.427_107_352_611_64, 157.886_570_518_504_47, 136.973_098_781_607_1], [0.0, 1.0, 0.2]));
-    the_way_round_holds(&second, 3, "can't be told apart there", want);
+    the_way_round_holds(&second, 3, 24, "can't be told apart there", want);
 }
 
 /// The other message's way round, on the saved plug and disc: the tube and its plug fill a cylinder,
@@ -119,7 +132,7 @@ fn a_plug_standing_into_a_disc_is_stitched_solid_by_solid_and_joined() {
     };
     let cut = json!({"base": [0, 0, -1], "radius": bore, "height": h + 2.0, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
     let build = [cylinder("P", 0.0, r, h), ("solid.cylinder", cut), cylinder("Q", 0.0, bore, plug), cylinder("T", h, disc, top)];
-    the_way_round_holds(&build, 3, "close into solids that overlap", std::f64::consts::PI * (r * r * h + disc * disc * top));
+    the_way_round_holds(&build, 3, 0, "close into solids that overlap", std::f64::consts::PI * (r * r * h + disc * disc * top));
 }
 
 /// A ring of 15 round a post of 5 twice as high, stitched by 0.73.0, and the post's upper rim rounded
