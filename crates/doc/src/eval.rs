@@ -11006,6 +11006,26 @@ impl ModelState {
         Some(Change::Import(ImportChange { bodies: Arc::from(added_bodies.to_vec()), threads: Arc::from(added_threads.to_vec()), blocked }))
     }
 
+    /// The definition the command will store for a primitive that just made its own
+    /// single numbered body. Use the actual output, never a prediction of the next number.
+    fn with_made_name(&self, before: &ModelState, f: &Feature) -> Option<Feature> {
+        if !f.body_names.is_empty() || !f.requested_body_names.is_empty() || f.shell_piece_order || !numeric_tool(&f.kind) || !independent_solid(f) {
+            return None;
+        }
+        let [body] = self.bodies.get(before.bodies.len()..)? else { return None };
+        if body.feature != f.id
+            || body.kept_removed
+            || self.body_counter <= before.body_counter
+            || body.name != format!("Body{}", self.body_counter)
+            || before.reserved_body_names.contains(&body.name)
+        {
+            return None;
+        }
+        let mut named = f.clone();
+        named.body_names.push(body.name.clone());
+        Some(named)
+    }
+
     /// How feature `feature`, which read the bodies `read` of `before`, took it to this state
     /// (not stamped yet); `None` when it changed anything else: a body it did not read, a sketch
     /// other than its own, the construction, threads or blend records.
@@ -14543,8 +14563,12 @@ impl Model {
     /// as the application's policy reads it: [`kernel::rigor::for_design`]), on the design's kernel
     /// ([`Document::runs_on`]).
     pub fn evaluate(&mut self, doc: &Document) {
+        self.evaluate_before_pinning(doc, None);
+    }
+
+    fn evaluate_before_pinning(&mut self, doc: &Document, pending: Option<&Feature>) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
-        doc.runs_on.run(|| kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor)));
+        doc.runs_on.run(|| kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor, pending)));
         // An import with no result now (its evaluation was stopped or failed, or it is suppressed)
         // keeps what it had for the next one.
         let results = &self.results;
@@ -14570,7 +14594,7 @@ impl Model {
 
     /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at, on
     /// the design's kernel.
-    fn evaluate_at(&mut self, doc: &Document, rigor: kernel::rigor::Rigor) {
+    fn evaluate_at(&mut self, doc: &Document, rigor: kernel::rigor::Rigor, pending: Option<&Feature>) {
         // A model that only shows another build's state is replaced, never evaluated.
         if self.shown_only {
             return;
@@ -15759,13 +15783,42 @@ impl Model {
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
                 // What it changed, when that is only what it read: kept for whatever the rest of the
                 // model holds, and its bodies are known by what it read.
-                let change = prefetched_change.or_else(|| match (&cached, reads) {
-                    (None, Some((_, read))) if r.is_ok() => next.change_from(&state, f, read),
-                    _ => None,
+                let mut change_key = relative;
+                let change = prefetched_change.or_else(|| {
+                    let (_, read) = reads.filter(|_| cached.is_none() && r.is_ok())?;
+                    // The session pins the name after evaluation (#45338). Keep the change and
+                    // stamp the body under the same key a later edit or a saved model will use.
+                    // The original definition still governs the build and its whole-model key.
+                    if pending.is_some_and(|last| std::ptr::eq(last, f))
+                        && read.bodies.is_empty()
+                        && read.sketches.is_empty()
+                        && let Some(named) = next.with_made_name(&state, f)
+                        && let Some(change) = next.change_from(&state, &named, read)
+                        && change.relative().is_some()
+                        && let Some(k) = EvalKey::with_state_digest(
+                            eval_doc,
+                            vals,
+                            &named,
+                            fp,
+                            ctx,
+                            shared_ctx,
+                            &state,
+                            state_digest,
+                            &self.import_digests,
+                            &constructions,
+                            &component_digests,
+                            &components,
+                        )
+                        .relative
+                    {
+                        change_key = Some(k);
+                        return Some(change);
+                    }
+                    next.change_from(&state, f, read)
                 });
                 // A change that holds whatever the bodies it did not read is known by the key
                 // without them, and so are the bodies it made.
-                let relative = relative.filter(|_| hit_relative || change.as_ref().is_some_and(|c| c.relative().is_some()));
+                let relative = change_key.filter(|_| hit_relative || change.as_ref().is_some_and(|c| c.relative().is_some()));
                 let (stamp_key, stamped_by) = match (reads, relative) {
                     (Some(_), Some(k)) => (k, StampedBy::Relative),
                     (Some((k, _)), None) if cached.is_some() || change.is_some() => (*k, StampedBy::Reads),

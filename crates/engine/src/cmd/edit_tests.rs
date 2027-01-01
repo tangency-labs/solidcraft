@@ -725,22 +725,75 @@ fn undoing_a_mid_timeline_edit_takes_the_results_the_features_had() {
     assert!(s.undo.iter().rev().take(2).all(|step| step.evaluated.is_some()), "the newest steps keep theirs");
 }
 
-/// #5694: the reply reports what the redefine rebuilt — the edited feature and the features
-/// after it — not the session's reuse of the trial's own results, which read as "nothing was
-/// rebuilt" and did not match what the same change reports through `timeline.edit`.
-#[test]
-fn redefining_reports_the_features_it_rebuilt() {
+fn block_with_blind_hole() -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "center": [0, 0, 10], "name": "Block"}));
     run(&mut s, "solid.hole", json!({"position": [0, 0, 20], "diameter": 6, "depth": 12, "name": "H"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "center": [30, 0, 2.5], "operation": "new", "name": "Other"}));
-    let reply = run(
-        &mut s,
-        "timeline.redefine",
-        json!({"feature": "H", "command": "solid.hole",
-               "params": {"position": [0, 0, 20], "type": "counterbore", "diameter": 6, "depth": 12, "cb_diameter": 10, "cb_depth": 4}}),
-    );
+    s
+}
+
+fn counterbore_redefinition() -> Value {
+    json!({"feature": "H", "command": "solid.hole",
+           "params": {"position": [0, 0, 20], "type": "counterbore", "diameter": 6, "depth": 12, "cb_diameter": 10, "cb_depth": 4}})
+}
+
+/// #5694: report the trial's work, even when the session takes all its results. As with
+/// `timeline.edit`, H changes but the independent box keeps its automatically named body (#45338).
+#[test]
+fn redefining_reports_the_features_it_rebuilt() {
+    use solidcraft_doc::naming;
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    use std::f64::consts::PI;
+
+    for (command, params) in [
+        ("timeline.redefine", counterbore_redefinition()),
+        ("timeline.edit", json!({"feature": "H", "set": {"hole": {"type": "counterbore", "cb_diameter": 10, "cb_depth": 4}}})),
+    ] {
+        let mut s = block_with_blind_hole();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "center": [30, 0, 2.5], "operation": "new", "name": "Other"}));
+        let before = s.model.state();
+        let old = before.body("Body2").unwrap();
+        let names = naming::face_names(old);
+        let reply = run(&mut s, command, params);
+        assert_eq!((reply["recomputed"].as_u64(), reply["restored"].as_u64()), (Some(1), Some(1)), "{command}: {reply}");
+
+        let after = s.model.state();
+        assert_eq!(after.bodies.len(), 2);
+        let other = after.body("Body2").unwrap();
+        assert!(old.body.same(&other.body));
+        assert_eq!((other.feature, other.component), (old.feature, old.component));
+        assert_eq!(other.feature, s.doc.find_feature("Other").unwrap().id);
+        assert_eq!(naming::face_names(other), names);
+        assert_eq!(names.len(), 6);
+        assert!(names.iter().enumerate().all(|(i, name)| !name.is_empty() && naming::face_name_exact(other, i)));
+        let m = other.measure().unwrap();
+        assert!((m.volume - 500.0).abs() < 1e-8);
+        assert!(m.bbox.min.dist(Vec3::new(25., -5., 0.)) < 1e-8);
+        assert!(m.bbox.max.dist(Vec3::new(35., 5., 5.)) < 1e-8);
+
+        // The original radius-3 bore is 12 deep. Only the top 4 mm widen to radius 5.
+        let block = after.body("Body1").unwrap();
+        let original = before.body("Body1").unwrap();
+        assert!(!original.body.same(&block.body));
+        let volume = block.volume().unwrap();
+        let removed = PI * (5.0 * 5.0 - 3.0 * 3.0) * 4.0;
+        assert!((original.volume().unwrap() - volume - removed).abs() < 1e-8);
+        assert!((volume - (40.0 * 40.0 * 20.0 - PI * 3.0 * 3.0 * 12.0 - removed)).abs() < 1e-8);
+        let probes = [Vec3::new(4., 0., 18.), Vec3::new(4., 0., 14.)];
+        assert_eq!(block.body.classify_points(&probes).unwrap(), [Outside, Inside]);
+    }
+}
+
+/// A later hole reads the changed block, so the trial must count both cuts (#5694).
+#[test]
+fn redefining_reports_a_dependent_cut_as_rebuilt() {
+    let mut s = block_with_blind_hole();
+    run(&mut s, "solid.hole", json!({"position": [12, 0, 20], "diameter": 4, "depth": 6, "name": "SecondCut"}));
+    let reply = run(&mut s, "timeline.redefine", counterbore_redefinition());
     assert_eq!((reply["recomputed"].as_u64(), reply["restored"].as_u64()), (Some(2), Some(0)), "{reply}");
+    let volume = s.model.state().body("Body1").unwrap().volume().unwrap();
+    // The second hole removes another π × 2² × 6 mm³ clear of the counterbore.
+    assert!((volume - (32000.0 - (108.0 + 64.0 + 24.0) * std::f64::consts::PI)).abs() < 1e-8);
 }
 
 #[test]
@@ -2700,6 +2753,35 @@ fn suppress_takes_a_list_of_features_as_one_undo_step() {
     run(&mut s, "timeline.delete", json!({"feature": "C"}));
     run(&mut s, "timeline.delete", json!({"features": ["B"]}));
     assert!(s.doc.find_feature("B").is_none() && s.doc.find_feature("C").is_none());
+}
+
+/// #45338: the first edit must reuse the other components even when their body names
+/// were stored only after the boxes were built. The saved model must keep that work too.
+#[test]
+fn the_first_edit_reuses_boxes_with_automatic_body_names() {
+    for reopen in [false, true] {
+        let mut s = Session::default();
+        for i in 0..20 {
+            let x = 20 * i;
+            run(&mut s, "solid.box", json!({"operation": "new_component", "corner": [x, 0, 0], "length": 10, "width": 10, "height": 10}));
+        }
+        if reopen {
+            let saved = s.model.saved(&s.doc).unwrap();
+            s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+        }
+        let before = s.model.state();
+        for length in [12, 13] {
+            let result = run(&mut s, "timeline.edit", json!({"feature": "Box2", "set": {"length": length}}));
+            assert_eq!(result["recomputed"], 1, "reopened: {reopen}, length: {length}, {result}");
+            assert_eq!(result["restored"], 18);
+            let after = s.model.state();
+            assert_eq!(after.bodies.len(), 20);
+            for (old, body) in before.bodies.iter().zip(&after.bodies) {
+                assert_eq!((&body.name, body.feature, body.component), (&old.name, old.feature, old.component));
+                assert_eq!(old.body.same(&body.body), body.name != "Body2");
+            }
+        }
+    }
 }
 
 /// #4302: suppressing a feature that made a counted body (`Body1`) leaves the counted bodies of

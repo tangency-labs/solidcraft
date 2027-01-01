@@ -106,7 +106,9 @@ impl Model {
             self.last_restored = 0;
             return false;
         }
-        self.evaluate(doc);
+        // A constructor can evaluate the last feature twice before it pins its name:
+        // New Component records the component the feature started after the first build.
+        self.evaluate_before_pinning(doc, doc.features.last());
         self.mark_fingerprinted(doc);
         if !self.no_cache && self.primed.is_empty() && self.placement_local && invertible_placements(doc) {
             self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });

@@ -2547,6 +2547,35 @@ fn boxed(doc: &mut Document, component: u64, name: &str, x: f64, body_names: &[&
     id
 }
 
+/// An automatically numbered box can be reused under its actual stored name (#45338),
+/// only while that slot is free. Without the pin, it must still follow the counter.
+#[test]
+fn reusing_a_newly_named_box_respects_the_counter_and_occupied_names() {
+    let mut doc = Document::new("numbered box");
+    let a = boxed(&mut doc, 0, "First", 0.0, &["Body7"]);
+    doc.reserved_body_names.insert("Body8".into());
+    let mut m = Model::new();
+    m.evaluate_shared(&std::sync::Arc::new(doc.clone()));
+    let b = boxed(&mut doc, 0, "Next", 20.0, &[]);
+    m.evaluate_shared(&std::sync::Arc::new(doc.clone()));
+    assert_eq!(m.state().body("Body9").unwrap().feature, b);
+
+    for (pin, earlier, expected) in [(true, "Body10", "Body9"), (true, "Body9", "Body10"), (false, "Body11", "Body12")] {
+        let mut edited = doc.clone();
+        if pin {
+            edited.feature_mut(b).unwrap().body_names = vec!["Body9".into()];
+            edited.reserved_body_names.insert("Body9".into());
+        }
+        edited.feature_mut(a).unwrap().body_names = vec![earlier.into()];
+        let mut trial = m.clone();
+        trial.evaluate(&edited);
+        no_errors(&trial);
+        assert_eq!(trial.state().body(expected).unwrap().feature, b);
+        assert_eq!(trial.last_restored, usize::from(pin && earlier != "Body9"));
+        same_as_opened(&trial, &edited, expected);
+    }
+}
+
 /// A cut that names another component's body is refused once a body of its own component was asked
 /// to be called that (#12141): the cut that ran before that body was there is not kept.
 #[test]
