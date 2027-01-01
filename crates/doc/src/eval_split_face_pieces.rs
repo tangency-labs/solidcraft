@@ -4,7 +4,7 @@
 //! parts that body: the other pieces of the face are on bodies of their own, and nothing is raised
 //! or cut there (#44239). The result stays as it is; the step says which bodies were left out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 use cad_values::Region2;
@@ -13,7 +13,7 @@ use solidcraft_kernel as kernel;
 use solidcraft_sketch::{Link, Sketch};
 
 use super::{ModelBody, ModelState, append_warning};
-use crate::{Document, FaceAnchor, Feature, FeatureKind, Operation, ProfileSel};
+use crate::{Document, FaceAnchor, Feature, FeatureKind, Operation, ProfileSel, SolvedSketch, expr::Value};
 
 /// Two regions that differ by no more than this area (mm²) are one.
 const SAME_AREA: f64 = 1e-6;
@@ -97,11 +97,37 @@ fn inside(part: &[Region2], whole: &[Region2], tolerance: f64) -> bool {
         .is_ok_and(|rest| rest.iter().map(Region2::area).sum::<f64>() <= SAME_AREA)
 }
 
+/// The picked areas the face's own outline `link` bounds, such as the face round a circle drawn on
+/// it, as they were before the face was split: in the `saved` sketch, with its dimensions at the
+/// values the evaluated one (`ss`) has. Evaluation cuts these areas to the piece the sketch is on.
+/// Areas picked by number are left out, as the numbers are those of the evaluated sketch.
+fn areas_to_the_outline(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    ss: &SolvedSketch,
+    saved: &Sketch,
+    link: &Link,
+    profiles: &ProfileSel,
+) -> Option<Vec<Region2>> {
+    if matches!(profiles, ProfileSel::All | ProfileSel::Indices { .. }) {
+        return None;
+    }
+    let mut sketch = saved.clone();
+    let stored = saved.driving_values();
+    if stored != ss.sketch.driving_values() && !doc.solve_sketch(vals, &mut sketch, &stored, None).ok()?.keeps_orientation() {
+        return None;
+    }
+    let own: BTreeSet<&str> = saved.curves.iter().filter(|c| c.link.as_ref() == Some(&link.id)).map(|c| c.id.as_str()).collect();
+    let picked = SolvedSketch { profiles: solidcraft_sketch::find_profiles(&sketch), sketch, ..ss.clone() };
+    let areas = super::selected_profiles(&picked, profiles).ok()?;
+    Some(areas.iter().filter(|area| area.outer_curves.iter().any(|id| own.contains(id.as_str()))).map(|area| area.region.clone()).collect())
+}
+
 /// The bodies Extrude `f` leaves out of `st`, the model before it: the [`pieces`] that hold a part
 /// of the face it was made on, in the sketch's plane and inside the face's outline as it was
 /// picked, and that `f` does not work on. A face picked after the split has the outline of its own
 /// piece alone, so the others are not left out. `None` where that can't be told.
-fn left_out<'a>(doc: &Document, st: &'a ModelState, f: &Feature) -> Option<Vec<&'a str>> {
+fn left_out<'a>(doc: &Document, vals: &BTreeMap<String, Value>, st: &'a ModelState, f: &Feature) -> Option<Vec<&'a str>> {
     let found = pieces(doc, f, st);
     if found.is_empty() {
         return None;
@@ -118,15 +144,15 @@ fn left_out<'a>(doc: &Document, st: &'a ModelState, f: &Feature) -> Option<Vec<&
         ProfileSel::All => solidcraft_sketch::find_drawn_profiles(&ss.sketch).is_empty(),
         _ => false,
     };
-    // The whole face is short of every other piece of it. What is drawn on the face is short of
-    // the pieces it stands on that the step does not name.
-    let drawn = if whole {
-        None
-    } else if *operation == Operation::NewBody {
+    // The whole face is short of every other piece of it, and an area the face's outline bounds of
+    // the pieces it lay on. What is drawn on the face is short of the pieces it stands on that the
+    // step does not name; a body of its own leaves none of it out.
+    let drawn = if whole { Vec::new() } else { super::select_profiles(ss, profiles).ok()? };
+    let to_outline = if whole { Vec::new() } else { areas_to_the_outline(doc, vals, ss, saved, link, profiles).unwrap_or_default() };
+    let named = if *operation == Operation::NewBody { None } else { named_bodies(f, st) };
+    if !whole && to_outline.is_empty() && named.is_none() {
         return None;
-    } else {
-        Some((named_bodies(f, st)?, super::select_profiles(ss, profiles).ok()?))
-    };
+    }
     let names: Vec<&str> = found.iter().filter_map(|i| st.bodies.get(*i)).map(|b| b.name.as_str()).collect();
     let framed = crate::anchor_frame::state_for_face_anchor_bodies(doc, st, anchor, f.component, &names).ok()?;
     let is_left_out = |name: &str| -> Option<bool> {
@@ -144,16 +170,24 @@ fn left_out<'a>(doc: &Document, st: &'a ModelState, f: &Feature) -> Option<Vec<&
         if here.is_empty() || !inside(&here, &picked, tolerance) {
             return Some(false);
         }
-        let Some((named, profiles)) = &drawn else { return Some(true) };
+        if whole {
+            return Some(true);
+        }
+        // The part of those areas on this body that the step no longer builds.
+        let cut = |a: &[Region2], b: &[Region2], op| kernel::planar_regions_boolean(a, b, op, tolerance).ok();
+        let short = !to_outline.is_empty()
+            && cut(&here, &to_outline, kernel::BoolOp::Intersect)
+                .and_then(|on| cut(&on, &drawn, kernel::BoolOp::Cut))
+                .is_some_and(|rest| rest.iter().map(Region2::area).sum::<f64>() > SAME_AREA);
         let stands_on = |profile: &Region2| here.iter().any(|part| kernel::regions_overlap(profile, part, tolerance) == Some(true));
-        Some(!named.contains(name) && profiles.iter().any(stands_on))
+        Some(short || named.as_ref().is_some_and(|named| !named.contains(name) && drawn.iter().any(stands_on)))
     };
     Some(names.into_iter().filter(|name| is_left_out(name) == Some(true)).collect())
 }
 
 /// Says which bodies Extrude `f` leaves out of `before`, the model before it ([`left_out`]).
-pub(super) fn note_left_out(doc: &Document, before: &ModelState, f: &Feature, warning: &mut Option<String>) {
-    let names: Vec<String> = left_out(doc, before, f).unwrap_or_default().into_iter().map(|name| format!("`{name}`")).collect();
+pub(super) fn note_left_out(doc: &Document, vals: &BTreeMap<String, Value>, before: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    let names: Vec<String> = left_out(doc, vals, before, f).unwrap_or_default().into_iter().map(|name| format!("`{name}`")).collect();
     let Some((last, others)) = names.split_last() else { return };
     let note = if others.is_empty() {
         format!("{last} is left out: the face this was made on has been split, and part of it is on that body")

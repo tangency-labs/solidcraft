@@ -15784,7 +15784,7 @@ impl Model {
                     track_altered_sheets(&state, &mut next, f, &mut warning);
                     settle_saved_sheet(&mut next, f);
                     note_join_apart(doc, &state, &next, f, &mut warning);
-                    split_face_pieces::note_left_out(doc, &state, f, &mut warning);
+                    split_face_pieces::note_left_out(doc, vals, &state, f, &mut warning);
                     note_cut_cavity(doc, &state, &next, f, &mut warning);
                     note_history_lost(&state, &next, &mut warning);
                 }

@@ -3127,6 +3127,65 @@ fn what_is_drawn_on_a_face_names_the_split_off_body_it_stands_on() {
 }
 
 #[test]
+fn an_area_up_to_the_faces_own_edges_names_the_split_off_body_it_lay_on() {
+    // `draw` on the top face, and `F` from the areas at `picks`, 3 mm high.
+    let area = |late: bool, draw: (&str, Value), picks: Value, operation: &str| {
+        slotted_plate("-5 mm", late, &|s| {
+            run(s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "name": "S"}));
+            run(s, draw.0, draw.1.clone());
+            run(s, "sketch.finish", json!({}));
+            run(s, "solid.extrude", json!({"sketch": "S", "profiles": picks, "distance": 3, "operation": operation, "name": "F"}));
+        })
+    };
+    let circle = |x: f64| ("sketch.circle.center", json!({"center": [x, 20], "radius": 3}));
+    let line = |from: [f64; 2], to: [f64; 2]| ("sketch.line", json!({"points": [from, to]}));
+    let post = 27.0 * PI;
+    // The face round a circle: 3 mm on the 38 x 40 half alone.
+    for (operation, want) in [
+        ("join", vec![("Plate", 19_760.0 - post), ("Plate (1)", 7_200.0)]),
+        ("new", vec![("Body1", 4_560.0 - post), ("Plate", 15_200.0), ("Plate (1)", 7_200.0)]),
+    ] {
+        let mut s = area(true, circle(45.0), json!([{"point": [5, 5]}]), operation);
+        assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT), "{operation}");
+        assert_volumes(&s, &want);
+        let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(note_on_f(&mut reopened).as_deref(), Some(ONE_LEFT_OUT), "{operation}");
+    }
+    // One side of a line along the plate: 38 x 25 of it is left.
+    let mut s = area(true, line([0.0, 15.0], [60.0, 15.0]), json!([{"point": [50, 30]}]), "join");
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    assert_volumes(&s, &[("Plate", 18_050.0), ("Plate (1)", 7_200.0)]);
+    // The side of a line across the plate that never lay on the other piece.
+    let mut s = area(true, line([40.0, 0.0], [40.0, 40.0]), json!([{"point": [50, 30]}]), "join");
+    assert_eq!(note_on_f(&mut s), None);
+    assert_volumes(&s, &[("Plate", 17_600.0), ("Plate (1)", 7_200.0)]);
+    // The same line, moved there by its dimension once the slot is in: from x 10, where its side lay on both.
+    let mut s = slotted_plate("-5 mm", true, &|s| {
+        run(s, "parameters.add", json!({"name": "side", "expression": "10 mm"}));
+        run(s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[10, -5], [10, 45]]}));
+        let id = s.doc.features.iter().find(|f| f.name == "S").unwrap().id;
+        let line = s.doc.sketch(id).unwrap().curves.iter().find(|c| c.link.is_none()).unwrap().id.clone();
+        run(s, "sketch.constraint.vertical", json!({"line": line}));
+        run(s, "sketch.dimension", json!({"entities": ["origin", line], "value": "side"}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "S", "profiles": [{"point": [50, 30]}], "distance": 3, "operation": "join", "name": "F"}));
+    });
+    // The line is off the half that is left, which the step says first.
+    let note = note_on_f(&mut s).unwrap();
+    assert!(note.ends_with(&format!("; {ONE_LEFT_OUT}")), "{note}");
+    run(&mut s, "parameters.change", json!({"name": "side", "expression": "40 mm"}));
+    assert_eq!(note_on_f(&mut s), None);
+    assert_volumes(&s, &[("Plate", 17_600.0), ("Plate (1)", 7_200.0)]);
+    // The circle alone stands on the plate, and a face picked as a piece is whole.
+    let mut s = area(true, circle(45.0), json!([{"point": [45, 20]}]), "join");
+    assert_eq!(note_on_f(&mut s), None);
+    let mut s = area(false, circle(45.0), json!([{"point": [25, 5]}]), "join");
+    assert_eq!(note_on_f(&mut s), None);
+    assert_volumes(&s, &[("Plate", 19_760.0 - post), ("Plate (1)", 7_200.0)]);
+}
+
+#[test]
 fn an_extrude_leaves_nothing_out_of_a_face_that_was_picked_as_a_piece_or_is_not_split() {
     // Picked once the plate was in two: the piece is the face.
     let mut s = slotted_plate("-5 mm", false, &|s| raise_top(s, "join"));
