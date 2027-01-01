@@ -135,15 +135,20 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         let one = crate::dialogs::for_feature(app, id, None).ok_or("a hole in the folder can't be edited")?;
         let Some((cmd, mut redefine)) = crate::dialogs::apply_commands(app, &one)?.into_iter().next() else { continue };
         let Some(params) = redefine.get_mut("params").and_then(Value::as_object_mut) else { continue };
-        let mut keep = None;
+        let mut keep: Option<Vec<&str>> = None;
         // A hole at a point keeps the point it was made at: its edit dialog finds the face there
         // in the model before the hole (History rolled back to it), which this one is not.
         if let Some(f) = app.session.doc.feature(id)
-            && let FeatureKind::Hole { points: None, position, position_in_component, at, mirror_outward, to, to_ref, .. } = &f.kind
+            && let FeatureKind::Hole { points: None, position, position_in_component, at, to, to_ref, .. } = &f.kind
         {
-            // The edit needs a place where the model shows the hole now: on the body it was picked on,
-            // or in its component for a place in free space. The saved place is put back after it.
-            let on = if *position_in_component { None } else { picked_on(app, f, position.0) };
+            // The edit needs a place where the model shows the hole now: on the body it was picked on
+            // and the face it follows, or in its component for a place in free space. The hole keeps
+            // the saved one.
+            let doc = &app.session.doc;
+            let st = app.session.model.state();
+            let on_faces = doc.hole_points_on_faces_now(&st, f);
+            let now = on_faces.first().copied().or_else(|| doc.eval_point(at.as_ref()?).ok()).unwrap_or(position.0);
+            let on = if *position_in_component { None } else { picked_on(app, f, now) };
             let frame = match &on {
                 Some((_, frame)) => *frame,
                 None if *position_in_component => crate::dialogs::feature_frame(&app.session, f.component),
@@ -153,21 +158,13 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
                 let p = solidcraft_engine::doc::apply_point(&frame, p);
                 json!([p.x, p.y, p.z])
             };
-            let now = at.as_ref().and_then(|exprs| app.session.doc.eval_point(exprs).ok()).unwrap_or(position.0);
             params.insert("position".into(), shown(now));
-            let saved = |p: cad_values::Vec3| json!([p.x, p.y, p.z]);
-            let mut place = json!({"position": saved(now), "position_in_component": position_in_component});
-            if let Some(exprs) = at {
-                place["at"] = json!(exprs.iter().map(|e| e.as_str()).collect::<Vec<_>>());
-            }
-            if !mirror_outward && let Ok(saved) = serde_json::to_value(&f.kind) {
-                place["direction"] = saved["direction"].clone();
-            }
+            let mut kept = vec!["position"];
             // A To Object point the dialog changes, or takes away, is no longer the saved one.
             if let (Some(to), None) = (to, to_ref) {
-                params.insert("to".into(), shown(to.0));
+                params.insert("to".into(), shown(on_faces.get(1).copied().unwrap_or(to.0)));
                 if !changed.iter().any(|(key, _)| key.as_str() == "to") {
-                    place["to"] = saved(to.0);
+                    kept.push("to");
                 }
             }
             // Another body can be at that place, as the hole's mouth is open in this model: the one
@@ -180,7 +177,7 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
                 }
                 params.insert("face_body".into(), json!(body));
             }
-            keep = Some(json!({"feature": id, "set": place}));
+            keep = Some(kept);
         }
         for (key, value) in &changed {
             match value {
@@ -239,12 +236,13 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         if params.get("modeled").and_then(Value::as_bool) == Some(true) && params.contains_key("thread") {
             params.remove("allowance");
         }
-        out.push((cmd, redefine));
-        // The edit works the place out again from where it is shown. That can be another one: on a
-        // second placement of the part at that spot, or with a position captured after the hole.
+        // The edit works the place out again from where it is shown. That can be another one (on a
+        // second placement of the part at that spot, or on another body with a face there): the hole
+        // keeps its own.
         if let Some(keep) = keep {
-            out.push(("timeline.edit".into(), keep));
+            redefine["keep_place"] = json!(keep);
         }
+        out.push((cmd, redefine));
     }
     Ok(out)
 }
@@ -284,6 +282,10 @@ fn sizes_alone(
     if is(&TYPE) {
         let tip = || optional("tip_angle", Kind::Angle);
         set["hole"] = match params.get("type").and_then(Value::as_str)? {
+            // An angled bottom makes a simple blind hole a drilled one, as the hole's command does.
+            "simple" if params.contains_key("tip_angle") && params.contains_key("depth") => {
+                json!({"type": "drilled", "tip_angle": text("tip_angle", Kind::Angle)?})
+            }
             "simple" => json!({"type": "simple"}),
             "drilled" => json!({"type": "drilled", "tip_angle": text("tip_angle", Kind::Angle)?}),
             "counterbore" => json!({

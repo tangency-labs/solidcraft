@@ -997,7 +997,7 @@ fn edit_holes_on_a_folder_keeps_the_saved_places() {
     }
 }
 
-/// #44892: a thread given to a folder's holes makes each of them again, and its place is put back:
+/// #44892: a thread given to a folder's holes makes each of them again, each at the place it has:
 /// with a move that is not captured, with the part turned, and where a second placement has a face at
 /// a hole's start.
 #[test]
@@ -1099,6 +1099,165 @@ fn edit_holes_on_a_folder_leaves_a_hole_picked_on_a_moved_lid_in_place() {
     let wide = h.app.run("inspect.holes", json!({})).unwrap();
     let wide: Vec<f64> = wide["holes"].as_array().unwrap().iter().map(|hole| hole["diameter"].as_f64().unwrap()).collect();
     assert!(wide.len() == 2 && wide.iter().all(|d| (d - 8.0).abs() < 1e-6), "{wide:?}");
+}
+
+/// Edit Holes on `folder` with `change` made in the dialog, then OK.
+fn edit_folder(h: &mut Harness, folder: &str, change: impl FnOnce(&mut Kind)) {
+    h.step(&json!({"call": "ui.editFolder", "params": {"folder": folder}})).unwrap();
+    h.frames(3);
+    change(&mut h.app.dialog.as_mut().expect("the Hole dialog is open").kind);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+}
+
+/// An M6 thread for the holes of the open dialog, which makes each of them again.
+fn tap_m6(kind: &mut Kind) {
+    let Kind::Hole { opts, .. } = kind else { panic!("the Hole dialog") };
+    opts.tapped = true;
+    opts.thread = "M6x1".into();
+}
+
+/// What the holes save of their places, with the faces they follow, and whether they are tapped.
+fn saved_places(h: &Harness) -> (Vec<serde_json::Value>, Vec<bool>) {
+    let holes = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Hole { .. }));
+    let saved = holes.map(|f| {
+        let k = serde_json::to_value(&f.kind).unwrap();
+        let place = json!([k["position"], k["at"], k["direction"], k["position_in_component"], k["to"], f.face_names]);
+        (place, matches!(f.kind, FeatureKind::Hole { thread: Some(_), .. }))
+    });
+    saved.unzip()
+}
+
+/// #44892: a folder's holes made again keep the face they follow: with the face of an earlier body at
+/// the same place, with the History rolled back to before them, and after their face has moved.
+#[test]
+fn a_thread_for_a_folder_of_holes_keeps_the_faces_they_follow() {
+    for case in ["another body's face there", "rolled back", "moved face"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "up", "expression": "0 mm"})).unwrap();
+        // Its top is the bottom of Drill, where the holes start.
+        let under = json!({"corner": [0, 0, -10], "length": 46, "width": 32, "height": 10, "operation": "new", "body_name": "Under"});
+        h.app.run("solid.box", under).unwrap();
+        let drill = json!({"corner": [0, 0, 0], "length": 46, "width": 32, "height": "18 mm + up", "operation": "new", "body_name": "Drill"});
+        h.app.run("solid.box", drill).unwrap();
+        let (start, direction) = if case == "moved face" { (18, [0, 0, -1]) } else { (0, [0, 0, 1]) };
+        for (name, x) in [("First", 13), ("Second", 31)] {
+            let hole = json!({"position": [x, 9, start], "direction": direction, "diameter": 5, "depth": 12, "targets": ["Drill"], "name": name});
+            h.app.run("solid.hole", hole).unwrap();
+        }
+        h.app.run("timeline.group", json!({"name": "Holes", "features": ["First", "Second"]})).unwrap();
+        match case {
+            "moved face" => drop(h.app.run("parameters.edit", json!({"name": "up", "expression": "4 mm"})).unwrap()),
+            "rolled back" => drop(h.app.run("timeline.roll_to", json!({"position": 2})).unwrap()),
+            _ => {}
+        }
+        h.settle();
+        let (before, _) = saved_places(&h);
+        assert!(before.len() == 2 && before.iter().all(|place| place[5][0].as_str().is_some_and(|name| !name.is_empty())), "{case}: {before:?}");
+        edit_folder(&mut h, "Holes", tap_m6);
+        h.app.run("timeline.roll_to_end", json!({})).unwrap();
+        assert_eq!(saved_places(&h), (before, vec![true, true]), "{case}");
+        let failed: Vec<_> = h.app.session.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(failed.is_empty(), "{case}: {failed:?}");
+        // Drilled from the face as it is now, in Drill alone.
+        let (into, out) = if case == "moved face" { (-1.0, 22.0) } else { (1.0, 0.0) };
+        for x in [13.0, 31.0] {
+            assert!(!solid_at(&h, Vec3::new(x, 9.0, out + 11.0 * into)) && solid_at(&h, Vec3::new(x, 9.0, out + 15.0 * into)), "{case}: at {x}");
+            assert!(solid_at(&h, Vec3::new(x, 9.0, -5.0)), "{case}: Under stays whole at {x}");
+        }
+    }
+}
+
+/// #44892: an angled bottom ticked for a folder goes to its simple holes too.
+#[test]
+fn an_angled_bottom_for_a_folder_goes_to_its_simple_holes() {
+    use solidcraft_engine::doc::HoleKind;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 46, "width": 32, "height": 18})).unwrap();
+    let sunk = json!({"position": [13, 9, 18], "diameter": 5, "depth": 9, "type": "counterbore", "cb_diameter": 9, "cb_depth": 2, "name": "Sunk"});
+    h.app.run("solid.hole", sunk).unwrap();
+    h.app.run("solid.hole", json!({"position": [31, 9, 18], "diameter": 5, "depth": 9, "name": "Plain"})).unwrap();
+    h.app.run("timeline.group", json!({"name": "Holes", "features": ["Sunk", "Plain"]})).unwrap();
+    edit_folder(&mut h, "Holes", |kind| {
+        let Kind::Hole { opts, .. } = kind else { panic!("the Hole dialog") };
+        opts.angled = true;
+    });
+    let kind = |name: &str| match &h.app.session.doc.find_feature(name).unwrap().kind {
+        FeatureKind::Hole { hole, .. } => hole.clone(),
+        other => panic!("{name}: {}", other.type_name()),
+    };
+    assert!(matches!(kind("Sunk"), HoleKind::Counterbore { tip_angle: Some(_), .. }), "{:?}", kind("Sunk"));
+    assert!(matches!(kind("Plain"), HoleKind::Drilled { .. }), "{:?}", kind("Plain"));
+}
+
+/// #44892: one Undo takes back an edit of more holes than Undo keeps steps.
+#[test]
+fn one_undo_takes_back_a_folder_of_more_holes_than_undo_steps() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 46, "width": 32, "height": 18})).unwrap();
+    // Suppressed, so none of them is built each time.
+    let holes: Vec<_> = (0..201)
+        .map(|_| {
+            let made = h.app.run("solid.hole", json!({"position": [13, 9, 18], "diameter": 5, "depth": 9})).unwrap();
+            h.app.run("timeline.suppress", json!({"feature": made["feature"], "suppressed": true})).unwrap();
+            made["feature"].clone()
+        })
+        .collect();
+    h.app.run("timeline.group", json!({"name": "Holes", "features": holes})).unwrap();
+    let wide = |h: &Harness| hole_fields(h).iter().filter(|(diameter, ..)| diameter == "8 mm").count();
+    edit_folder(&mut h, "Holes", |kind| {
+        let Kind::Hole { diameter, .. } = kind else { panic!("the Hole dialog") };
+        *diameter = "8 mm".into();
+    });
+    assert_eq!(wide(&h), 201);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(wide(&h), 0, "one Undo");
+}
+
+/// #44892: with Allow acceptance of failed features on, a diameter that one hole of the folder can't
+/// have is kept, with that hole failing, as an edit of the hole alone keeps it (#34504).
+#[test]
+fn a_folder_keeps_a_failing_hole_only_with_allow_acceptance_of_failed_features() {
+    for keep in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 46, "width": 32, "height": 18})).unwrap();
+        h.app.run("solid.hole", json!({"position": [31, 9, 18], "diameter": 5, "depth": 9, "name": "Plain"})).unwrap();
+        let sunk =
+            json!({"position": [13, 9, 18], "diameter": 5, "depth": 9, "type": "counterbore", "cb_diameter": 7, "cb_depth": 2, "name": "Sunk"});
+        h.app.run("solid.hole", sunk).unwrap();
+        h.app.run("timeline.group", json!({"name": "Holes", "features": ["Plain", "Sunk"]})).unwrap();
+        h.app.preferences.accept_failed_features = keep;
+        h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
+        h.frames(3);
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Hole { diameter, .. }) => *diameter = "8 mm".into(),
+            _ => panic!("the Hole dialog is open"),
+        }
+        // Off, OK may be disabled: the click then does nothing.
+        let _ = h.step(&json!({"click": {"handle": "dialog:ok"}}));
+        h.settle();
+        assert_eq!(h.app.dialog.is_none(), keep, "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let wide = hole_fields(&h).iter().filter(|(diameter, ..)| diameter == "8 mm").count();
+        assert_eq!(wide, if keep { 2 } else { 0 }, "kept: {keep}");
+        let sunk = h.app.session.doc.find_feature("Sunk").unwrap().id;
+        assert_eq!(h.app.session.model.result(sunk).is_some_and(|r| r.error.is_some()), keep, "Sunk fails: {keep}");
+    }
+}
+
+/// #44892: a hole placed by text with a thousands separator (`1 050 mm`, from 0.70.0) keeps it when
+/// its folder gets a thread.
+#[test]
+fn a_thread_for_a_folder_keeps_a_place_saved_with_a_thousands_separator() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/thousands-separator-0.70.0.sc");
+    let mut h = Harness::new();
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    h.app.run("timeline.group", json!({"name": "Holes", "features": ["Hole"]})).unwrap();
+    h.settle();
+    let (before, _) = saved_places(&h);
+    assert!(before.len() == 1 && before[0][1].to_string().contains("1 050 mm"), "{before:?}");
+    edit_folder(&mut h, "Holes", tap_m6);
+    assert_eq!(saved_places(&h), (before, vec![true]));
 }
 
 /// Single holes on two faces with the depth typed as `ScrewDepth = 5`: OK runs one command per

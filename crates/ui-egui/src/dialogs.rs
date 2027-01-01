@@ -1435,8 +1435,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         // The parameter a pattern's handle pulled, and the pattern (#41262).
         prepared.one_undo_step();
     } else if crate::hole_folder::active(d) {
-        // All the holes of a folder, each with what puts its place back.
-        prepared.one_undo_step();
+        // All the holes of a folder, also where they are more steps than Undo keeps.
+        prepared.coalesce_undo("Edit Feature");
     }
     let before = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
     let revision = app.session.revision;

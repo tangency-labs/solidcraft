@@ -7902,6 +7902,16 @@ impl Document {
         }
     }
 
+    /// The points of a hole at a point of its own (its position, then its To Object point) on the faces
+    /// they follow by name, where the faces are now. Empty for another feature, one that is not
+    /// built, or a hole that follows no face.
+    pub fn hole_points_on_faces_now<'a>(&self, st: &'a ModelState, f: &Feature) -> &'a [Vec3] {
+        match &f.kind {
+            FeatureKind::Hole { points: None, .. } => st.named_faces.get(&f.id).map_or(&[], Vec::as_slice),
+            _ => &[],
+        }
+    }
+
     /// An expression read with `vals` from [`Document::evaluation_values`], as the features read
     /// it: a bare number beside a parameter is in the design's length unit (#9015).
     pub fn eval_as_features(vals: &BTreeMap<String, Value>, e: &str, kind: Kind) -> Result<f64> {
