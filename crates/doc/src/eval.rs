@@ -17,6 +17,8 @@ mod state_steps;
 pub use state_steps::BodyStep;
 #[path = "eval_plane_trim.rs"]
 mod plane_trim;
+#[path = "eval_step_solves.rs"]
+mod step_solves;
 
 pub(crate) use placed_mesh::MeshCell;
 use placed_mesh::MeshRead;
@@ -5812,6 +5814,8 @@ pub struct Model {
     heal_off: bool,
     /// Inputs proven to describe placement-independent geometry, and the state they produced.
     placement_inputs: Option<placement_reuse::Inputs>,
+    /// The joint solves of the last evaluation's timeline with captured positions, for the next.
+    step_solves: Option<Arc<step_solves::StepSolves>>,
     /// All evaluated features use supported local inputs; computed with the existing owner index.
     placement_local: bool,
     /// What each feature changed of the bodies in the last evaluation's proof that it was
@@ -14955,6 +14959,10 @@ impl Model {
         let mut checks = overlap::Checks::new(validation);
         let has_capture = doc.has_capture_position_timeline();
         let mut stepper = CaptureStepper::new(doc, &base_vals);
+        let last_solves = self.step_solves.take();
+        if let Some(stepper) = stepper.as_mut().filter(|_| !self.no_cache) {
+            stepper.follow_solves(last_solves, &state);
+        }
         let mut resolved_joints: BTreeMap<u64, crate::CapturedJoint> = BTreeMap::new();
         let mut start = 0;
         let mut back: Option<overlap::Refused> = None;
@@ -15016,6 +15024,7 @@ impl Model {
                 // no longer holds what the feature was built from (see `replay`).
                 before_states.insert(f.id, state.clone());
                 if let Some(s) = stepper.as_mut() {
+                    s.reach(&state);
                     s.flush_for_feature(f, &state);
                 }
                 let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
@@ -16069,6 +16078,7 @@ impl Model {
                         // A window opening the design can show what is built so far.
                         watched.offer_with(i + 1, || {
                             if let Some(s) = stepper.as_mut() {
+                                s.reach(&state);
                                 s.flush(&state);
                             }
                             let preview_doc = stepper.as_ref().map_or(doc, CaptureStepper::doc);
@@ -16276,6 +16286,7 @@ impl Model {
         self.last_recomputed = recomputed;
         self.recomputed += recomputed;
         self.last_restored = restored;
+        self.step_solves = stepper.as_mut().and_then(|s| s.take_solves(&state));
         self.resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&state)).unwrap_or_default();
         self.resolved_joints = resolved_joints;
     }
@@ -16297,6 +16308,10 @@ fn bodies_changed(a: &ModelState, b: &ModelState) -> bool {
         || a.bodies.iter().zip(&b.bodies).any(|(x, y)| x.name != y.name || x.component != y.component || !x.body.same_shape(&y.body))
 }
 
+/// Solves the joints of `d` on `state`. Returns whether every joint was resolved, and whether the
+/// same solve comes to the same again: not one cut short, nor one that placed copies of linked parts,
+/// which [`step_solves`] does not note.
+///
 /// `stood`: in a design with welds, where the joints last had every occurrence, kept up to date.
 fn solve_step_joints_with(
     d: &mut Document,
@@ -16304,13 +16319,13 @@ fn solve_step_joints_with(
     has_base_joints: bool,
     moved_occs: &std::collections::BTreeSet<u64>,
     stood: &mut Option<BTreeMap<u64, Mat>>,
-) -> bool {
+) -> (bool, bool) {
     if !d.assembly.joints.iter().any(|j| !j.suppressed) {
         // No joint to put a part back: every move so far is kept.
         if let Some(stood) = stood {
             *stood = crate::joints::worlds_by_id(d);
         }
-        return true;
+        return (true, true);
     }
     #[cfg(test)]
     cost_tests::count(|c| c.step_joint_solves += 1);
@@ -16322,6 +16337,7 @@ fn solve_step_joints_with(
         None => crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement),
     };
     let all_resolved = sol.errors.is_empty();
+    let repeatable = sol.placed.is_empty() && !sol.loop_work_ran_out && !crate::name_lookup::lookup_stopped();
     // Before the captured moves below are kept: a part they keep where its joints do not have it
     // is still put back in the next solve, and must not take what is welded to it along then.
     if let Some(stood) = stood {
@@ -16336,7 +16352,7 @@ fn solve_step_joints_with(
     if !sol.world.is_empty() || !sol.values.is_empty() {
         d.apply_joint_solution(&sol);
     }
-    all_resolved
+    (all_resolved, repeatable)
 }
 
 /// The occurrences that `doc`'s active rigid joints and rigid groups join, directly or through
@@ -16566,6 +16582,9 @@ pub(super) struct CaptureStepper {
     /// Joints held from a marker later in the timeline (`Joint::starts_at`): by marker, its index
     /// in the timeline and the joints it starts. They are left out of the solve until then.
     late: Vec<(u64, usize, Vec<u64>)>,
+    /// The last evaluation's solves, followed while this one's are the same (`None`: every one is
+    /// solved).
+    follower: Option<step_solves::Follower>,
 }
 
 /// What a joint side on a plane or axis reads, as [`CaptureStepper::new`] notes it.
@@ -16807,8 +16826,30 @@ impl CaptureStepper {
                 joints_dirty: has_active_joints,
                 all_joints_resolved: !has_active_joints,
                 late,
+                follower: None,
             }
         })
+    }
+
+    /// Follow the solves `last` kept, on a timeline that starts from the empty state `first`, and
+    /// keep this one's. The evaluation then says which state it has reached ([`Self::reach`]).
+    fn follow_solves(&mut self, last: Option<Arc<step_solves::StepSolves>>, first: &Arc<ModelState>) {
+        if self.has_active_joints {
+            self.follower = step_solves::Follower::new(last, &self.doc, &self.moved_occs, &self.late, first);
+        }
+    }
+
+    fn reach(&mut self, state: &Arc<ModelState>) {
+        if let Some(follower) = self.follower.as_mut() {
+            follower.reach(state);
+        }
+    }
+
+    /// The solves kept for the next evaluation, after the last of them on `state`.
+    fn take_solves(&mut self, state: &Arc<ModelState>) -> Option<Arc<step_solves::StepSolves>> {
+        self.reach(state);
+        self.flush(state);
+        self.follower.take().map(step_solves::Follower::finish)
     }
 
     /// The late joints a marker starts join the solve from it on.
@@ -16828,7 +16869,18 @@ impl CaptureStepper {
             return;
         }
         self.joints_dirty = false;
-        self.all_joints_resolved = solve_step_joints_with(&mut self.doc, state, self.has_base_joints, &self.moved_occs, &mut self.stood);
+        if let Some(resolved) = self.follower.as_mut().and_then(|follower| follower.follow(&mut self.doc, state)) {
+            self.all_joints_resolved = resolved;
+            return;
+        }
+        let before = self.follower.as_ref().and_then(|follower| follower.before(&self.doc));
+        let ((resolved, repeatable), read_parameters) = crate::params::reads_named_inputs(|| {
+            solve_step_joints_with(&mut self.doc, state, self.has_base_joints, &self.moved_occs, &mut self.stood)
+        });
+        self.all_joints_resolved = resolved;
+        if let (Some(follower), Some(before)) = (self.follower.as_mut(), before) {
+            follower.solved(state, &before, &self.doc, repeatable.then_some(step_solves::Solved { resolved, read_parameters }));
+        }
     }
 
     pub(super) fn flush_for_feature(&mut self, f: &Feature, state: &ModelState) {
@@ -16849,6 +16901,7 @@ impl CaptureStepper {
             // `apply_capture_position_step` composes deltas onto `doc.occurrences`, so any
             // pending joint solve from earlier geometry must land before applying the capture.
             self.flush(before);
+            let places = self.follower.as_ref().and_then(|follower| follower.before(&self.doc));
             let _ = self.doc.apply_capture_position_step(vals, moves);
             for cj in joints {
                 let resolved = crate::assembly::eval_captured_joint(&self.doc, vals, cj).unwrap_or_else(|_| cj.clone());
@@ -16865,6 +16918,9 @@ impl CaptureStepper {
                     }
                 }
                 resolved_joints.insert(resolved.joint, resolved);
+            }
+            if let (Some(follower), Some(places)) = (self.follower.as_mut(), places) {
+                follower.captured(f.id, &places, &self.doc);
             }
             if self.has_active_joints {
                 self.joints_dirty = true;
@@ -16932,6 +16988,8 @@ impl CaptureStepper {
         joints_dirty: bool,
         all_joints_resolved: bool,
     ) {
+        // The steps kept so far include ones that are made again now.
+        self.follower = None;
         // Going back to feature `start`: the late joints of the markers from there on wait again.
         for (_, at, ids) in &self.late {
             for j in self.doc.assembly.joints.iter_mut().filter(|j| ids.contains(&j.id)) {
