@@ -6709,52 +6709,6 @@ thread_local! {
     static ROUNDS_ROLLED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The equal chamfer `each` of the one edge of `edges` that keeps the far edge of a narrower face
-/// beside it, made by two distances where something stands against that face
-/// ([`solidcore::blend::run_out::chamfer_sides_to_far_edge`]). `None` where that does not apply.
-///
-/// # Errors
-/// Those of [`chamfer_sides_ordered_with`], `body` untouched.
-fn chamfer_sides_to_far_edge(
-    body: &Body,
-    order: Option<&crate::Order>,
-    edges: &[usize],
-    each: &[f64],
-    contract: Contract,
-) -> Result<Option<Blended>> {
-    let (&[edge], &[d]) = (edges, each) else {
-        return Ok(None);
-    };
-    let sides = ask_body("chamfer_sides_to_far_edge", body, |k, b| {
-        let picked = order
-            .map_or_else(|| b.edge_list(), |o| o.edges.as_slice())
-            .get(edge)
-            .copied();
-        let Some(e) = picked.filter(|e| b.edge_list().contains(e)) else {
-            return Ok(None);
-        };
-        solidcore::blend::run_out::chamfer_sides_to_far_edge(k, b, e, d)
-    })?;
-    let Some((along, down)) = sides else {
-        return Ok(None);
-    };
-    chamfer_sides_impl(
-        body,
-        order,
-        edges,
-        Along::Facing([along.x, along.y, along.z]),
-        d,
-        ChamferSecond::Distance(down),
-        contract,
-        InTurn::No,
-    )?;
-    Ok(Some(Blended {
-        dropped: vec![false],
-        holes: Vec::new(),
-        made: Vec::new(),
-    }))
-}
-
 /// How many blends this thread has made as a lone round asked to keep edges
 /// ([`EdgeOverflow::KeepEdges`]) that took material past a far edge of its faces after all (a
 /// count that only grows): one wider than both of them, most often. A round that fits its
@@ -8119,27 +8073,6 @@ fn blend_routes(
                 return Err(e)
             }
             Ok(None) | Err(_) => {}
-        }
-        // that cut takes the face beside the edge whole, so it has no plan where something stands
-        // against it (an arm in front of a step): there the same chamfer by two distances, which
-        // the executives end at what stands there (tangency-labs/solidcraft#46291)
-        let note = crate::session::note();
-        let code = crate::session::code_now();
-        match crate::attempts::run_opt("ops.blend.chamfer_sides_to_far_edge", || {
-            chamfer_sides_to_far_edge(body, order, edges, &each, options.contract)
-        }) {
-            Ok(Some(made)) => {
-                EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
-                FAR_EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
-                return Ok(made);
-            }
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                return Err(e)
-            }
-            Ok(None) | Err(_) => {
-                crate::session::note_back(note);
-                crate::session::code_back(code);
-            }
         }
     }
     // (not upstream) a convex chain of straight edges between flat faces whose mitred bands
@@ -16210,19 +16143,24 @@ fn build_run_out(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Ok(None) | Err(_) => {}
         }
-        // the blends of overlapping strips, and a chamfer that keeps the foot of a step which ends
-        // on what it stands on: what it takes ends with its edge
+        // the blends of overlapping strips, and a chamfer that keeps the foot of a step: what it
+        // takes ends with its edge
         if p.knows_its_ends() {
+            let to_ends = if matches!(which, RunOutPlan::PastNarrowSide { .. }) {
+                p.stopped_at([prism.from, prism.to])
+            } else {
+                *p
+            };
             let mut within = true;
             for piece in &pieces {
-                within &= p.within_picks(&corners_of(piece)?);
+                within &= to_ends.within_picks(&corners_of(piece)?);
             }
             if !within {
                 // where the edge goes on past a notch, what it takes reaches under the notch
-                // through material the strip's other blends take there, or beside a step's end
-                // another one stands against it: this one ends with its edge, whatever they took
-                // of the part before it
-                let Some(span) = p.pick_span() else {
+                // through material the strip's other blends take there, or past a step's end a
+                // lower one goes on: this one ends with its edge, whatever they took of the part
+                // before it
+                let Some(span) = to_ends.pick_span() else {
                     return Ok(None);
                 };
                 [prism.from, prism.to] = span;
@@ -17612,7 +17550,7 @@ fn pieces_run_on(
 /// along its own lean ([`solidcore::blend::run_out::leaning_columns`],
 /// tangency-labs/solidcraft#41690), and only where that joins nothing more, or cannot be made,
 /// square to the face. A piece nothing can hold (a peg on a
-/// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
+/// side wall a round takes whole) comes loose all the same. `None` where `cut` did not come
 /// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
 /// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
 /// bridge's other foot holds it).
