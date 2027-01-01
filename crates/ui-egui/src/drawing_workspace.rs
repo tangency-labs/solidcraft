@@ -4455,6 +4455,7 @@ mod tests {
         assert_eq!(sheet.sheet.orientation, Orientation::Portrait);
         assert_eq!(sheet.border, Some(gost::border()));
         assert_eq!(sheet.title_block, Some(template::named_block("gost-form-1").unwrap()));
+        assert_eq!(drawing.language, "ru", "a GOST built-in keeps its standard's Russian");
     }
 
     /// The Blank Sheet form stays bound to the template whose border and block it displays, even

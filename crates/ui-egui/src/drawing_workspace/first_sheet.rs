@@ -61,7 +61,9 @@ impl BlankSheet {
     fn new(app: &SolveApp, ctx: &egui::Context) -> Self {
         let mut form = Self::defaults(template::is_assembly(&app.session.doc));
         let mut request = crate::prefs::new_drawing_params_for(&app.session.doc, &app.preferences, json!({}));
-        if request.get("template").and_then(Value::as_str).is_some_and(|name| template::BUILT_INS.contains(&name)) {
+        // Built-in ISO templates take the app's language, as drawing_started_in_app does; GOST's
+        // built-ins keep their standard's Russian, and a template file keeps its own.
+        if request.get("template").and_then(Value::as_str).is_some_and(|name| template::BUILT_INS.contains(&name) && !name.starts_with("gost-")) {
             request["language"] = json!(solidcraft_ui_text::effective_language(&app.preferences.language));
         }
         form.template_request = request;

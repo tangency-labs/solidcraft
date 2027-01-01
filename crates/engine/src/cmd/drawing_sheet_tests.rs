@@ -681,6 +681,14 @@ fn gost_shared_overrides_respect_sheet_and_component_scope() {
     assert_eq!(all[3].title_block_overrides.get("material"), Some(&PaperText::typed("Material B")));
     assert_eq!(all[3].title_block_overrides.get("mass"), None, "nothing borrowed from Part A");
     assert_eq!(all[3].title_block_overrides.get("scale"), None, "and no other sheet's typed scale");
+
+    // A Form 2 sheet has no material cell: clearing material on it does nothing and must not
+    // clear the Form 1 sheet's stored override.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"material": "Material A kept"}}));
+    run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-2", "documents": docs_a.clone()}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 5", "title_block_overrides": {"material": null}}));
+    let all = sheets(&s);
+    assert_eq!(all[0].title_block_overrides.get("material"), Some(&PaperText::typed("Material A kept")));
 }
 
 /// Frame overrides follow the final block and border, not the settings halfway through an edit:

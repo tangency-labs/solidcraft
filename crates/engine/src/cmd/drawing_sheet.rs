@@ -453,7 +453,10 @@ fn shares_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
     let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
     let same_forms = gost::is_gost_block(source.title_block.as_ref()) && gost::is_gost_block(target.title_block.as_ref());
     let shared_frame = frame && source.gost_frame() && target.gost_frame();
-    if (!same_forms && !shared_frame) || !fields::overridable(target.title_block.as_ref(), target.gost_frame(), cell) {
+    if (!same_forms && !shared_frame)
+        || !fields::overridable(source.title_block.as_ref(), source.gost_frame(), cell)
+        || !fields::overridable(target.title_block.as_ref(), target.gost_frame(), cell)
+    {
         return false;
     }
     let source_scope = override_scope(source, cell);
