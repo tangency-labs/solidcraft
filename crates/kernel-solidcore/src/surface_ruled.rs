@@ -2477,8 +2477,8 @@ mod tests {
         let moved = ruled_surface_with(&cover, &edge, &r, &[Some(lifted.clone())]).unwrap();
         // The plan takes the handles as they are, and keeps the corners.
         let (plain, given) = (
-            planned(&cover, &edge, &r, &[], Follow::OrSmoother).unwrap(),
-            planned(&cover, &edge, &r, &[Some(lifted.clone())], Follow::OrSmoother).unwrap(),
+            planned(&cover, &edge, &r, &[], Follow::OrSmoother, true).unwrap(),
+            planned(&cover, &edge, &r, &[Some(lifted.clone())], Follow::OrSmoother, true).unwrap(),
         );
         let (far, far_moved) = (&plain.strips[0].top, &given.strips[0].top);
         let ctrl = |c: &CurveN<4>| c.ctrl.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect::<Vec<_>>();
@@ -2553,7 +2553,7 @@ mod tests {
             assert_eq!(joints(&own), [0.5], "to {reach}: the edge's knots {:?}", own.knots);
             for mode in [RuledMode::Normal, RuledMode::Tangent] {
                 let r = ruled(mode, 20.0, on_skin);
-                let plan = planned(&skin, &edge, &r, &[], Follow::OrSmoother).unwrap();
+                let plan = planned(&skin, &edge, &r, &[], Follow::OrSmoother, true).unwrap();
                 let [strip] = plan.strips.as_slice() else { panic!("one strip: {}", plan.strips.len()) };
                 assert_eq!(plan.free, [true], "{mode:?} to {reach}: the rulings turn along the edge");
                 assert!(joints(&strip.base).is_empty(), "{mode:?} to {reach}: the strip's edge keeps a joint: {:?}", strip.base.knots);
@@ -2576,7 +2576,7 @@ mod tests {
                 assert!(s.is_surface() && s.face_count() == 1, "{mode:?} to {reach}");
                 // Handles for the edge's own knots: taken as they are, on those knots.
                 let old: Vec<Vec3> = (1..own.ctrl.len() - 1).map(|i| Vec3::new(f64::from(i as u32), 0.0, 0.0)).collect();
-                let kept = planned(&skin, &edge, &r, &[Some(old.clone())], Follow::OrSmoother).unwrap();
+                let kept = planned(&skin, &edge, &r, &[Some(old.clone())], Follow::OrSmoother, true).unwrap();
                 assert_eq!(kept.strips[0].top.knots, own.knots, "{mode:?} to {reach}");
                 let ctrl: Vec<Vec3> = kept.strips[0].top.ctrl.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect();
                 assert!(ctrl[1..ctrl.len() - 1].iter().zip(&old).all(|(a, b)| a.dist(*b) < 1e-12), "{mode:?} to {reach}: {ctrl:?}");
@@ -2800,7 +2800,7 @@ mod tests {
             }
         }
         let r = normal(12.0, inside.expect("one of the sides is inside the bend"));
-        let plan = planned(&b, &at, &r, &[], Follow::OrSmoother).unwrap();
+        let plan = planned(&b, &at, &r, &[], Follow::OrSmoother, true).unwrap();
         let far_off = |s: &Strip| {
             let ends = (0..=64).map(|i| f64::from(i) / 64.0);
             // Square to the edge and 12 long: how far each ruling is from that.
@@ -2822,8 +2822,10 @@ mod tests {
         let edge = [Vec3::new(middle.x, middle.y, 20.0)];
         for flip in [false, true] {
             let r = Ruled { distance: 20.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None, chain_side: None };
-            assert!(matches!(planned(&b, &edge, &r, &[], Follow::Within(0.01)), Err(KernelError::Invalid(m)) if m.contains("fold over itself")));
-            let [kept, smoother] = [Follow::OrSmoother, Follow::Smoother].map(|f| planned(&b, &edge, &r, &[], f).unwrap());
+            assert!(
+                matches!(planned(&b, &edge, &r, &[], Follow::Within(0.01), true), Err(KernelError::Invalid(m)) if m.contains("fold over itself"))
+            );
+            let [kept, smoother] = [Follow::OrSmoother, Follow::Smoother].map(|f| planned(&b, &edge, &r, &[], f, true).unwrap());
             assert!(!kept.follows);
             assert_eq!(kept.strips[0].top.ctrl, smoother.strips[0].top.ctrl, "flip {flip}");
             assert_eq!(kept.strips[0].top.ctrl.len(), 4, "the edge's own knots");
@@ -2846,7 +2848,7 @@ mod tests {
         let (plain, given) = (ruled_surface(&b, &edge, &r).unwrap(), ruled_surface_with(&b, &edge, &r, &handles).unwrap());
         assert!((area(&plain) - area(&given)).abs() < 1e-9, "{} and {} mm²", area(&plain), area(&given));
         let own = vec![Vec3::new(15.0, 5.0, 22.0), Vec3::new(30.0, 5.0, 22.0)];
-        let plan = planned(&b, &edge, &r, &[Some(own.clone())], Follow::OrSmoother).unwrap();
+        let plan = planned(&b, &edge, &r, &[Some(own.clone())], Follow::OrSmoother, true).unwrap();
         let ctrl: Vec<Vec3> = plan.strips[0].top.ctrl.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect();
         assert_eq!(ctrl.len(), 4);
         assert!(ctrl[1..3].iter().zip(&own).all(|(a, b)| a.dist(*b) < 1e-12), "{ctrl:?}");
@@ -2880,10 +2882,10 @@ mod tests {
             face: None,
             chain_side: None,
         });
-        let inside: Vec<Ruled> = sides.into_iter().filter(|r| planned(&b, &edge, r, &[], Follow::OrSmoother).unwrap().follows).collect();
+        let inside: Vec<Ruled> = sides.into_iter().filter(|r| planned(&b, &edge, r, &[], Follow::OrSmoother, true).unwrap().follows).collect();
         let [r] = inside.as_slice() else { panic!("one side: {inside:?}") };
         let crossed = |s: &Body| s.crossed_face_loops().unwrap();
-        let following = built(&b, r, planned(&b, &edge, r, &[], Follow::OrSmoother).unwrap()).unwrap();
+        let following = built(&b, r, planned(&b, &edge, r, &[], Follow::OrSmoother, true).unwrap()).unwrap();
         assert_eq!(crossed(&following), 1, "a strip that follows its rulings crosses itself");
         let plain = ruled_surface(&b, &edge, r).unwrap();
         let given = ruled_surface_with(&b, &edge, r, &ruled_far_handles(&b, &edge, r).unwrap()).unwrap();
@@ -3001,7 +3003,7 @@ mod tests {
         let mode = RuledMode::Angle { angle: 50f64.to_radians(), reference: None };
         let r = Ruled { distance: 2.0, mode, flip: true, corners: RuledCorners::Round, face: None, chain_side: None };
         for follow in [Follow::OrSmoother, Follow::Smoother] {
-            let plan = planned(&b, &at, &r, &[], follow).unwrap();
+            let plan = planned(&b, &at, &r, &[], follow, true).unwrap();
             let [first, second] = plan.strips.as_slice() else { panic!("two strips: {}", plan.strips.len()) };
             let joint = Joint::new(Some(first), Some(second), &plan.mode, r.corners, plan.eps).unwrap();
             assert!(matches!(joint, Joint::Cut { .. } | Joint::Shared { .. }), "followed: {}", plan.follows);
@@ -3088,7 +3090,7 @@ mod tests {
             let b = wall(&spans, false);
             let r = on_the_inside(&b, &spans, width, 50.0);
             let at = spans.map(|s| cubic(&s, 0.5).0).map(|p| Vec3::new(p.x, p.y, 20.0));
-            let plan = planned(&b, &at, &r, &[], Follow::OrSmoother).unwrap();
+            let plan = planned(&b, &at, &r, &[], Follow::OrSmoother, true).unwrap();
             let [first, second] = plan.strips.as_slice() else { panic!("two strips: {}", plan.strips.len()) };
             let joint = Joint::new(Some(first), Some(second), &plan.mode, r.corners, plan.eps).unwrap();
             assert_eq!(matches!(joint, Joint::Shared { .. }), together, "{width} wide");
@@ -3125,7 +3127,7 @@ mod tests {
         let b = wall(&spans, false);
         let r = on_the_inside(&b, &spans, 6.0, 50.0);
         let at = spans.map(|s| cubic(&s, 0.5).0).map(|p| Vec3::new(p.x, p.y, 20.0));
-        let smoother = built(&b, &r, planned(&b, &at, &r, &[], Follow::Smoother).unwrap()).expect("the smoother strips can be cut");
+        let smoother = built(&b, &r, planned(&b, &at, &r, &[], Follow::Smoother, true).unwrap()).expect("the smoother strips can be cut");
         assert_eq!(smoother.crossed_face_loops().unwrap(), 0);
         let e = ruled_surface(&b, &at, &r).unwrap_err().to_string();
         assert!(e.contains(CANT_CUT), "{e}");
@@ -3218,7 +3220,7 @@ mod tests {
         let top = Vec3::new(10.0, 8.0, 20.0);
         // The wall's normal points to the inside of its bend. The strips as planned: some can't be
         // built yet for another reason (#40675).
-        let noted = |d: f64, flip: bool| planned(&wall, &[top], &normal_strip(d, flip), &[], Follow::OrSmoother).unwrap().notes;
+        let noted = |d: f64, flip: bool| planned(&wall, &[top], &normal_strip(d, flip), &[], Follow::OrSmoother, true).unwrap().notes;
         for d in [1.0, 6.0, 6.24] {
             assert_eq!(noted(d, false), [], "{d}");
         }
@@ -3236,7 +3238,7 @@ mod tests {
         }
         let r = normal_strip(8.0, false);
         let handles = ruled_far_handles(&wall, &[top], &r).unwrap();
-        assert_eq!(planned(&wall, &[top], &r, &handles, Follow::OrSmoother).unwrap().notes, []);
+        assert_eq!(planned(&wall, &[top], &r, &handles, Follow::OrSmoother, true).unwrap().notes, []);
     }
 
     /// #40871, the issue's two walls. The arch through (0, 0), (10, 8), (20, 0) bends to a radius
@@ -3288,7 +3290,7 @@ mod tests {
                     face: None,
                     chain_side: None,
                 };
-                let said = planned(&wall, &[at], &r, &[], Follow::OrSmoother).map_or(true, |plan| !plan.notes.is_empty());
+                let said = planned(&wall, &[at], &r, &[], Follow::OrSmoother, true).map_or(true, |plan| !plan.notes.is_empty());
                 assert_eq!(said, end > 90.0, "{end} {direction:?} {distance}");
             }
         }
