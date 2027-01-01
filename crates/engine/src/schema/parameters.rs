@@ -964,6 +964,12 @@ pub enum ParameterUser {
     Occurrence { occurrence: u64, name: String, input: String },
     /// A saved plane's distance from its support.
     Section { section: u64, name: String, plane: u64 },
+    /// The distance of the plane a kept measurement cuts its body with.
+    Measurement {
+        #[schemars(with = "u64")]
+        measurement: solidcraft_doc::ids::ObjectId,
+        name: String,
+    },
     /// A part number built from an expression (its `part_number_expression`): a component's, or
     /// the design's own (component 0).
     PartNumber { component: u64, name: String },
@@ -984,6 +990,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
             ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
             ParamUser::Section { section, name, plane } => ParameterUser::Section { section, name, plane },
+            ParamUser::Measurement { measurement, name } => ParameterUser::Measurement { measurement, name },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
             ParamUser::Weld { weld, name, field } => ParameterUser::Weld { weld, name, field },

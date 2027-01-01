@@ -382,7 +382,7 @@ pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool 
 /// it can take a while.
 pub fn cut_is_gone(session: &Session, entry: &Entry) -> bool {
     let Some((sel, (_, plane, point))) = entry.sels.first().and_then(|sel| Some((sel, sel.cut()?))) else { return false };
-    session.cut_plane_at(plane, point) != entry.cut || matches!(session.cut_face_ready(sel), Some(Err(_)))
+    session.cut_plane_at(plane, point).ok() != entry.cut || matches!(session.cut_face_ready(sel), Some(Err(_)))
 }
 
 /// What `entry` stands for in the design as it is now. A face or edge is looked up by its persistent
@@ -603,7 +603,7 @@ fn entry(session: &mut Session, sel: &Sel, listings: &mut HashMap<(&'static str,
                 _ => ("Cut face", "a face"),
             };
             let detail = format!("where plane {plane} of the Section Analysis cuts it (not {not} of the body), at {}", point3(&json!(point)));
-            let cut = session.cut_plane_at(*plane, *point);
+            let cut = session.cut_plane_at(*plane, *point).ok();
             Entry { cut, ..Entry::new(Kind::Element, format!("{what} of {body}"), detail) }
         }
         Sel::Body { name } => Entry::new(Kind::Body, name.clone(), String::new()),

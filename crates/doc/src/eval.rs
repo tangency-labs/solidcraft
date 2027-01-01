@@ -14346,7 +14346,9 @@ impl Model {
         };
         let Some(state) = steps.last().map(|(_, state)| state.clone()) else { return Vec::new() };
         let same = |m: &crate::measurements::KeptMeasurement| {
-            let (was, at, n) = self.gauged.get(&m.id)?;
+            // (a cut can be another one in the same model: by its distance, or by where its
+            // component has the body)
+            let (was, at, n) = self.gauged.get(&m.id).filter(|_| m.reads().is_empty() && (m.cut.is_none() || doc.body_offsets.is_empty()))?;
             (was.measures_as(m) && std::ptr::eq(at.as_ptr(), Arc::as_ptr(&state)) && at.strong_count() > 0).then_some(*n)
         };
         let known: Vec<Option<f64>> = kept.iter().map(|m| same(m)).collect();

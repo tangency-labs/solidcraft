@@ -9138,6 +9138,8 @@ fn link_mode(s: &mut Session, p: &Value) -> Result<Value> {
     }
     link_refused(s.path.as_deref(), &link.path).map_err(|e| bad(cmd, e.to_string()))?;
     let file = resolve(s.path.as_deref(), &link.path);
+    let measured = if keep.structure() == was.structure() { Vec::new() } else { super::measurements::standing(s) };
+    let before = s.model.state();
     let (_, _, mut warnings, kept) = take_design(s, comp, &link, &file, selected_configuration(&link), keep, false, cmd)?;
     // Asked to keep the design's components, and it has none: nothing shows that, so it is
     // said. The link is set to keep them all the same, for when the design has some.
@@ -9152,6 +9154,7 @@ fn link_mode(s: &mut Session, p: &Value) -> Result<Value> {
     // The occurrences made flexible stand where the design's joints put them.
     let sol = super::joints::resolve(s);
     warnings.extend(sol.errors.iter().chain(&sol.conflicts).map(|(_, name, why)| format!("joint {name}: {why}")));
+    extract::follow_link_mode(s, &before, &measured, comp, link.feature);
     reply(
         cmd,
         LinkModeResult {

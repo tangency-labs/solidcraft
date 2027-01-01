@@ -354,17 +354,29 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let last = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id));
         last.map(|o| o.name.clone()).unwrap_or_default()
     };
-    for item in doc.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
-        let Some(maker) = moved.iter().find(|f| f.id == item.maker) else { continue };
-        let delta = mat_mul(&to_dest, &s.doc.component_transform(maker.component));
-        if let Some(at) = item.at.as_mut().filter(|_| !is_identity(&delta)) {
-            *at = solidcraft_doc::apply_point(&delta, (*at).into()).into();
+    for m in &mut doc.measurements {
+        for item in &mut m.items {
+            let Some(maker) = moved.iter().find(|f| f.id == item.maker) else { continue };
+            let delta = mat_mul(&to_dest, &s.doc.component_transform(maker.component));
+            if let Some(at) = item.at.as_mut().filter(|_| !is_identity(&delta)) {
+                *at = solidcraft_doc::apply_point(&delta, (*at).into()).into();
+            }
+            if item.component == maker.component
+                && let Some(path) = carried_path(&s.doc, &item.path, maker.component, dest)
+            {
+                item.placed = placed_name(&path);
+                (item.component, item.path) = (dest, path);
+                if let Some(cut) = &mut m.cut {
+                    cut.take_along(&delta);
+                }
+            }
         }
-        if item.component == maker.component
-            && let Some(path) = carried_path(&s.doc, &item.path, maker.component, dest)
+        // What the plane of a cut follows goes along with the feature that makes it.
+        if let Some(on) = m.cut.as_mut().and_then(|cut| cut.support.as_mut())
+            && moved.iter().any(|f| f.id == on.feature && f.component == on.component)
+            && let Some(path) = carried_path(&s.doc, &on.path, on.component, dest)
         {
-            item.placed = placed_name(&path);
-            (item.component, item.path) = (dest, path);
+            (on.component, on.path) = (dest, path);
         }
     }
     let sketches: Vec<_> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();

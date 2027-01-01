@@ -9,13 +9,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use cad_values::Plane;
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::marked::{self, Found, MAX_COORD, Marked, Words};
 use crate::measure_sel::{self, Between, Item, MeasureError, OnMesh, Pick};
 use crate::measured_body::Timeline;
-use crate::measurements::{Gauged, KeptMeasurement, MAX_MEASUREMENTS, MeasuredItem};
-use crate::{Document, IDENTITY, Mat, ModelBody, ModelState};
+use crate::measurements::{CUT_AREA, Gauged, KeptMeasurement, MAX_MEASUREMENTS, MeasuredCut, MeasuredItem};
+use crate::saved_sections::{SectionGeometry, SectionSupport, support_frame};
+use crate::{Document, FeatureKind, IDENTITY, Mat, ModelBody, ModelState, map_plane, mat_inverse, mat_mul};
 
 /// How what a measurement measures is looked for, and how a reason speaks of it.
 const MEASURED: Words = Words { renamed: false, on_it: "", done: "measured", gone: "no longer exists" };
@@ -42,11 +45,15 @@ pub struct Scene {
     pub placed: Vec<Placed>,
     /// The placements of each body, by its own name.
     of_body: HashMap<String, Vec<usize>>,
+    /// Each placement of each component: which, its path and its own coordinates to the world's.
+    placements: Vec<(u64, Vec<u64>, Mat)>,
     /// What became of each body since the feature that made it.
     pub timeline: Timeline,
     /// The model after one step of the timeline, where a parameter is measured: bodies are as
     /// their components have them, and no placement of them is picked.
     step: bool,
+    /// How many features of the design made it, from the first.
+    features: usize,
 }
 
 /// One placement of a body.
@@ -68,12 +75,23 @@ impl Scene {
             .into_iter()
             .map(|(world, body, component, path, frame)| Placed { world, body, component, path, frame })
             .collect();
-        Scene { of_body: by_body(&placed), own, world, placed, timeline, step: false }
+        Scene {
+            of_body: by_body(&placed),
+            placements: doc.placements(),
+            own,
+            world,
+            placed,
+            timeline,
+            step: false,
+            features: doc.marker.unwrap_or(doc.features.len()),
+        }
     }
 
     /// The model after the last of `steps`.
     pub fn after(doc: &Document, steps: &[(u64, Arc<ModelState>)]) -> Option<Scene> {
-        let own = steps.last()?.1.clone();
+        let (last, own) = steps.last()?;
+        let own = own.clone();
+        let features = doc.features.iter().position(|f| f.id == *last).map_or(doc.features.len(), |i| i + 1);
         let components = doc.model_body_components(&own);
         let placed: Vec<Placed> = own
             .bodies
@@ -88,7 +106,12 @@ impl Scene {
             })
             .collect();
         let timeline = Timeline::through(doc, steps.iter().map(|(id, state)| (*id, state)));
-        Some(Scene { of_body: by_body(&placed), world: own.clone(), own, placed, timeline, step: true })
+        Some(Scene { of_body: by_body(&placed), placements: Vec::new(), world: own.clone(), own, placed, timeline, step: true, features })
+    }
+
+    /// Where the placement of `component` at `path` stands: its own coordinates to the world's.
+    pub fn placement_of(&self, component: u64, path: &[u64]) -> Option<&Mat> {
+        self.placements.iter().find(|(c, p, _)| *c == component && p == path).map(|(.., frame)| frame)
     }
 
     /// The placement of `body` that `item` was picked in, or where that stands now.
@@ -231,11 +254,138 @@ fn marked_as<'a>(item: &'a MeasuredItem, body: &'a str, maker: u64) -> Option<Ma
     }
 }
 
-/// Why one of `items` was not found. What is lost stays lost, so it is said before what may come
-/// back.
-pub fn missing(items: &[Stand]) -> Option<(Standing, String)> {
-    let first = |state: Standing| items.iter().filter_map(|i| i.found.as_ref().err()).find(|(s, _)| *s == state);
-    [Standing::Lost, Standing::NotNow, Standing::Unchecked].into_iter().find_map(first).cloned()
+/// Where what a measurement measures stands now.
+pub struct Stands {
+    pub items: Vec<Stand>,
+    /// The plane of a cut where [`Scene::world`] has the body, or why it has none. `None`: nothing is cut,
+    /// or the body is not there.
+    pub cut: Option<std::result::Result<Plane, (Standing, String)>>,
+}
+
+impl Stands {
+    /// Why something is missing. What is lost stays lost, so it is said before what may come back.
+    pub fn missing(&self) -> Option<(Standing, String)> {
+        let cut = self.cut.as_ref().and_then(|cut| cut.as_ref().err());
+        let first = |state: Standing| self.items.iter().filter_map(|i| i.found.as_ref().err()).chain(cut).find(|(s, _)| *s == state);
+        [Standing::Lost, Standing::NotNow, Standing::Unchecked].into_iter().find_map(first).cloned()
+    }
+}
+
+/// Find what `kept` measures in `scene`.
+pub fn stands(doc: &Document, scene: &Scene, kept: &KeptMeasurement) -> Stands {
+    let items: Vec<Stand> = kept.items.iter().take(3).map(|item| stand(doc, scene, item)).collect();
+    let on = kept.items.first().zip(items.first().filter(|stand| stand.found.is_ok()));
+    let cut = kept.cut.as_ref().zip(on).map(|(cut, (item, stand))| cut_plane(doc, scene, item, stand, cut));
+    Stands { items, cut }
+}
+
+/// The plane of `cut` where `scene` has the body of `item`, which stands at `stand`.
+fn cut_plane(doc: &Document, scene: &Scene, item: &MeasuredItem, stand: &Stand, cut: &MeasuredCut) -> std::result::Result<Plane, (Standing, String)> {
+    let unclear = || (Standing::Unchecked, format!("the plane that cuts `{}` can't be found", item.body));
+    let distance = doc.cut_distance(cut).map_err(|why| (Standing::Unchecked, why))?;
+    let there = scene.placed.iter().find(|p| p.world == stand.body).ok_or_else(unclear)?;
+    // (after a step components have no places)
+    let place = |component: u64, path: &[u64]| {
+        let placed = if scene.step { Some(IDENTITY) } else { scene.placement_of(component, path).copied() };
+        placed.ok_or_else(|| (Standing::NotNow, "the component its plane is in is not placed now".to_string()))
+    };
+    let apart = || (Standing::Unchecked, format!("`{}` and the plane that cuts it are in different components there", item.body));
+    let frame = match &cut.support {
+        Some(on) => {
+            let on = support_now(scene, there, on);
+            if scene.step && there.component != on.component {
+                return Err(apart());
+            }
+            support_frame(doc, &scene.own, &on, &place(on.component, &on.path)?).ok_or_else(|| no_support(doc, scene, &on))?
+        }
+        // It is where it was beside the body, which a step can have taken to another component.
+        None => match scene.own.body(&there.body).and_then(|body| taken_along(doc, scene.features, body, item.component, there.component)) {
+            Some(along) => mat_mul(&place(there.component, &there.path)?, &along),
+            None if scene.step => return Err(apart()),
+            None => place(item.component, &item.path)?,
+        },
+    };
+    let mut plane = map_plane(&frame, &cut.plane).ok_or_else(unclear)?.offset(-distance);
+    // As its component has it, a body can be in coordinates of its own.
+    if let Some(offset) = scene.own.body(&stand.body).filter(|_| scene.step).and_then(|body| doc.model_body_offset(body)) {
+        plane = mat_inverse(offset).and_then(|back| map_plane(&back, &plane)).ok_or_else(unclear)?;
+    }
+    if plane.origin.is_finite() && plane.x.is_finite() && plane.y.is_finite() { Ok(plane) } else { Err(unclear()) }
+}
+
+/// What a cut's plane is `on` where it is now: a step that takes the body of a face or an edge to
+/// another component takes that along. `there` is the body cut.
+fn support_now(scene: &Scene, there: &Placed, on: &SectionSupport) -> SectionSupport {
+    let mut now = on.clone();
+    let datum = matches!(on.geometry, SectionGeometry::Plane | SectionGeometry::Axis);
+    let Some(body) = on.output.as_ref().filter(|_| !datum) else { return now };
+    let of = |p: &&Placed| p.body == *body;
+    let found = Some(there).filter(of).or_else(|| scene.placed.iter().filter(|_| scene.step).find(of));
+    if let Some(found) = found.filter(|p| p.component != on.component) {
+        (now.component, now.path) = (found.component, found.path.clone());
+    }
+    now
+}
+
+/// How the steps that move a body to another component take what stands beside it along: the
+/// coordinates of `from` to those of `there`, where `body` is after the first `steps` features of
+/// `doc`. By the later ones and the suppressed ones, which it has yet to go through; else by those
+/// it went through. `None`: no such steps lead there.
+pub(crate) fn taken_along(doc: &Document, steps: usize, body: &ModelBody, from: u64, there: u64) -> Option<Mat> {
+    let moves = |done: bool| {
+        doc.features.iter().enumerate().filter_map(move |(i, f)| match &f.kind {
+            FeatureKind::BodyTransfer { bodies, from, to, transform } if (i < steps && !f.suppressed) == done => {
+                bodies.iter().any(|b| b.as_ref() as &str == body.name).then_some((*from, *to, *transform))
+            }
+            _ => None,
+        })
+    };
+    // A step moves the body as it was made: where its component had it is no part of `transform`.
+    let from_there = |transform: &Mat, offset: Option<&Mat>| offset.map_or(Some(*transform), |o| Some(mat_mul(transform, &mat_inverse(o)?)));
+    let (mut at, mut way, mut offset) = (there, IDENTITY, doc.model_body_offset(body));
+    let mut found = (there == from).then_some(IDENTITY);
+    for (before, to, transform) in moves(false) {
+        if before != at {
+            continue;
+        }
+        way = mat_mul(&from_there(&transform, offset.take())?, &way);
+        at = to;
+        if at == from {
+            found = Some(way);
+        }
+    }
+    if let Some(way) = found {
+        return mat_inverse(&way);
+    }
+    let done: Vec<_> = moves(true).collect();
+    let (mut at, mut way) = (there, IDENTITY);
+    for (n, (before, to, transform)) in done.iter().enumerate().rev() {
+        if *to != at {
+            continue;
+        }
+        let offset = doc.body_offsets.get(&body.name).filter(|_| n == 0);
+        way = mat_mul(&way, &from_there(transform, offset)?);
+        at = *before;
+        if at == from {
+            return Some(way);
+        }
+    }
+    None
+}
+
+/// Why what a cut's plane is `on` is not there.
+fn no_support(doc: &Document, scene: &Scene, on: &SectionSupport) -> (Standing, String) {
+    let Some(feature) = doc.feature(on.feature) else {
+        return (Standing::Lost, format!("`{}`, which its plane is on, was deleted", on.label));
+    };
+    let datum = matches!(on.geometry, SectionGeometry::Plane | SectionGeometry::Axis);
+    if datum && feature.component != on.component {
+        return (Standing::Lost, format!("`{}`, which its plane is on, is in another component now", feature.name));
+    }
+    if !datum && scene.own.bodies.iter().any(|b| b.feature == on.feature) {
+        return (Standing::Lost, format!("the face or edge of `{}` its plane is on can no longer be found", on.label));
+    }
+    (Standing::NotNow, format!("`{}`, which its plane is on, is not in the model there: suppressed, failed or a later step", feature.name))
 }
 
 /// Most numbers a [`MeasuredCache`] holds; it starts over when full.
@@ -258,39 +408,44 @@ struct MeasuredKey {
     /// Each item's kind, point picked (its bits), the index of the face or edge that is now, and its
     /// body's geometry key.
     items: Vec<(String, Option<[u64; 3]>, Option<usize>, u64)>,
+    /// The plane of a cut (the bits of its origin and axes).
+    cut: Option<[[u64; 3]; 3]>,
 }
 
 /// What `kept` found at `items` is remembered by (`None`: it is measured each time). A volume is,
-/// since a sheet's perforations are taken off it and are no part of its body.
-fn measured_key(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Option<MeasuredKey> {
+/// since a sheet's perforations are taken off it and are no part of its body. So is a cut, which a
+/// perforated sheet has none of.
+fn measured_key(scene: &Scene, kept: &KeptMeasurement, stands: &Stands) -> Option<MeasuredKey> {
     let perforated = || scene.own.surface_sheets.iter().any(|sheet| !sheet.perforations.is_empty());
-    if kept.value == "volume" && (!scene.step || perforated()) {
+    if (kept.value == "volume" && !scene.step) || (matches!(kept.value.as_str(), "volume" | CUT_AREA) && perforated()) {
         return None;
     }
     let of = |(item, found): (&MeasuredItem, &Stand)| {
         let geometry = scene.world.body(&found.body)?.geometry_key()?;
         Some((item.kind.clone(), item.at.map(|p| p.map(f64::to_bits)), found.index, geometry))
     };
-    Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(items).map(of).collect::<Option<_>>()? })
+    let bits = |v: Vec3| [v.x, v.y, v.z].map(f64::to_bits);
+    let cut = stands.cut.as_ref().and_then(|cut| cut.as_ref().ok()).map(|p| [p.origin, p.x, p.y].map(bits));
+    Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(&stands.items).map(of).collect::<Option<_>>()?, cut })
 }
 
-/// Measure `kept`, all of whose `items` were found, unless nothing it measures has changed or
+/// Measure `kept`, all of which was found, unless nothing it measures has changed or
 /// moved since it was measured last. A number read off the display mesh is never remembered: the
 /// mesh is not the body's geometry.
 pub fn measure_changed(
     cache: &Mutex<MeasuredCache>,
     scene: &Scene,
     kept: &KeptMeasurement,
-    items: &[Stand],
+    stands: &Stands,
 ) -> std::result::Result<Number, MeasureError> {
-    let key = measured_key(scene, kept, items);
+    let key = measured_key(scene, kept, stands);
     if let Some(key) = &key
         && let Ok(cache) = cache.lock()
         && let Some(number) = cache.0.get(key)
     {
         return Ok(*number);
     }
-    let number = measure(scene, kept, items)?;
+    let number = measure(scene, kept, stands)?;
     if let Some(key) = key.filter(|_| number.exact)
         && let Ok(mut cache) = cache.lock()
     {
@@ -322,8 +477,23 @@ pub struct Number {
     pub ends: Option<([f64; 3], [f64; 3])>,
 }
 
-/// Measure `kept` of `items`, all of which were found.
-fn measure(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> std::result::Result<Number, MeasureError> {
+/// The area where `plane` cuts the body at `stand`.
+fn measure_cut(scene: &Scene, stand: &Stand, plane: &Plane) -> std::result::Result<Number, String> {
+    let body = scene.world.body(&stand.body).ok_or_else(|| format!("no body `{}`", stand.body))?;
+    let inexact = |why: &str| format!("the cut of `{}` can't be measured exactly: {why}", stand.body);
+    let own = body.definition_name();
+    if scene.own.surface_sheets.iter().any(|sheet| sheet.body == own && !sheet.perforations.is_empty()) {
+        return Err(inexact("the holes of its perforation are not in the body"));
+    }
+    let regions = measure_sel::cut_regions(body, plane).map_err(|why| inexact(&why))?;
+    if regions.is_empty() {
+        return Err(format!("the plane doesn't cut `{}`", stand.body));
+    }
+    Ok(Number { value: regions.iter().map(|r| r.area).sum(), exact: true, ends: None })
+}
+
+/// Measure `kept`, all of which was found.
+fn measure(scene: &Scene, kept: &KeptMeasurement, stands: &Stands) -> std::result::Result<Number, MeasureError> {
     let failed = |why: String| MeasureError::Failed(why);
     let value = kept.value.as_str();
     let of = match value {
@@ -334,13 +504,21 @@ fn measure(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> std::resul
         "length" => "one edge",
         "area" => "one face",
         "volume" => "one closed body",
+        CUT_AREA => "one closed body and a plane that cuts it",
         _ => return Err(failed(format!("this version can't measure `{value}`: update SolidCraft"))),
     };
     #[cfg(any(test, feature = "test-support"))]
     TIMES_MEASURED.with(|c| c.set(c.get() + 1));
+    if value == CUT_AREA {
+        let ([stand], Some(Ok(plane))) = (stands.items.as_slice(), &stands.cut) else {
+            return Err(failed(format!("`{value}` is measured of {of}")));
+        };
+        return measure_cut(scene, stand, plane)
+            .map_err(|why| if solidcraft_kernel::watch::cancelled() { MeasureError::Cancelled } else { failed(why) });
+    }
     let st = &scene.world;
     let mut picks: Vec<Pick<'_>> = Vec::new();
-    for (item, stand) in kept.items.iter().zip(items) {
+    for (item, stand) in kept.items.iter().zip(&stands.items) {
         let body = stand.body.as_str();
         let pick = match stand.index {
             None => Pick::Body { name: body },
@@ -414,24 +592,16 @@ pub fn gauge_one(doc: &Document, cache: &Mutex<MeasuredCache>, scene: &Scene, ke
     if let Some(why) = no_parameter(kept) {
         return Err(why.into());
     }
-    let mut components = Vec::new();
-    let items: Vec<Stand> = kept
-        .items
-        .iter()
-        .take(3)
-        .map(|item| {
-            let stand = stand(doc, scene, item);
-            components.extend(scene.placed.iter().find(|p| stand.found.is_ok() && p.world == stand.body).map(|p| p.component));
-            stand
-        })
-        .collect();
-    if let Some((_, why)) = missing(&items) {
+    let stands = stands(doc, scene, kept);
+    let component = |stand: &Stand| scene.placed.iter().find(|p| stand.found.is_ok() && p.world == stand.body).map(|p| p.component);
+    let components: Vec<u64> = stands.items.iter().filter_map(component).collect();
+    if let Some((_, why)) = stands.missing() {
         return Err(why);
     }
     if components.windows(2).any(|w| w.first() != w.last()) {
         return Err("its two bodies are in different components there, and components are placed after every step".into());
     }
-    let number = measure_changed(cache, scene, kept, &items).map_err(|e| e.to_string())?;
+    let number = measure_changed(cache, scene, kept, &stands).map_err(|e| e.to_string())?;
     if !number.exact {
         return Err(NOT_EXACT.into());
     }
@@ -447,5 +617,9 @@ pub fn no_parameter(kept: &KeptMeasurement) -> Option<&'static str> {
         return Some("this version can't measure it: update SolidCraft");
     }
     let between = kept.items.windows(2).any(|w| w.first().map(|i| &i.path) != w.last().map(|i| &i.path));
-    between.then_some("it is between two placed components, and components are placed after every step of the timeline")
+    let on = kept.cut.as_ref().and_then(|cut| cut.support.as_ref());
+    let apart = on.zip(kept.items.first()).is_some_and(|(on, item)| (on.component, &on.path) != (item.component, &item.path));
+    between
+        .then_some("it is between two placed components, and components are placed after every step of the timeline")
+        .or(apart.then_some("its plane is in another placed component than the body, and components are placed after every step of the timeline"))
 }

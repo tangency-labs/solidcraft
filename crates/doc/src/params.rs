@@ -2273,6 +2273,8 @@ pub enum ParamUser {
     Weld { weld: u64, name: String, field: String },
     /// A saved plane's distance from its support.
     Section { section: u64, name: String, plane: u64 },
+    /// The distance of the plane a kept measurement cuts a body with (#45318).
+    Measurement { measurement: crate::ids::ObjectId, name: String },
 }
 
 impl ParamUser {
@@ -2293,6 +2295,7 @@ impl ParamUser {
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Section { name, plane, .. } => format!("section {name} (plane {plane})"),
+            ParamUser::Measurement { name, .. } => format!("measurement {name} (distance)"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
             ParamUser::Weld { name, field, .. } => format!("weld {name} ({field})"),
         }
@@ -2698,6 +2701,9 @@ impl Document {
                 }
             }
         }
+        for m in self.measurements.iter().filter(|m| m.reads().iter().any(|r| r == name)) {
+            out.push(ParamUser::Measurement { measurement: m.id, name: m.name.clone() });
+        }
         for rule in &self.configs.rules {
             if rule.parameter_references().iter().any(|reference| reference == name) {
                 out.push(ParamUser::Configuration { row: None, column: format!("rule `{}`", rule.name) });
@@ -2910,6 +2916,7 @@ impl Document {
         used.extend(
             self.saved_sections.iter().flat_map(|s| &s.planes).filter_map(|p| p.attachment.as_ref()).flat_map(|a| expr::references(&a.offset)),
         );
+        used.extend(self.measurements.iter().flat_map(crate::measurements::KeptMeasurement::reads));
         used.extend(self.components.iter().filter_map(|c| c.metadata.bom_quantity()).flat_map(expr::references));
         for m in std::iter::once(&self.metadata).chain(self.components.iter().map(|c| &c.metadata)) {
             used.extend(m.text(crate::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(crate::text_params::references));
@@ -3237,6 +3244,14 @@ impl Document {
             // One name: the measurement is called what its parameter is.
             if let Some(to) = m.param.as_deref().and_then(lookup) {
                 (m.param, m.name) = (Some(to.to_owned()), to.to_owned());
+            }
+            if let Some(cut) = &mut m.cut {
+                let r = numeric_override(&cut.offset);
+                check_rewritten_len(old, new, &cut.offset, &r, &format!("measurement `{}`", m.name))?;
+                if r != cut.offset {
+                    cut.offset = r;
+                    n += 1;
+                }
             }
         }
         next.favorites = std::mem::take(&mut next.favorites).into_iter().map(|key| lookup(&key).map_or(key, str::to_owned)).collect();

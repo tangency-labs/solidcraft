@@ -3743,6 +3743,7 @@ mod tests {
             name: "d1".into(),
             value: "volume".into(),
             items: Vec::new(),
+            cut: None,
             param: Some("d1".into()),
             after: Some(id),
         });

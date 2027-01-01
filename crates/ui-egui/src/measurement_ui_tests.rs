@@ -1167,7 +1167,9 @@ fn keep_is_off_and_says_why_for_what_a_design_cant_keep() {
     for (picks, row, why) in [
         (vec![corner.clone()], "measure_item_0_0", "Points can't be kept yet"),
         (vec![plane.clone()], "measure_item_0_0", "Planes, axes and construction points can't be kept yet"),
-        (vec![cut.clone()], "measure_item_0_0", "The cut face of a section can't be kept"),
+        // The hole parts the plate's cut: this is the smaller one of two pieces.
+        (vec![cut.clone()], "measure_item_0_0", "Only the area of the whole cut can be kept"),
+        (vec![cut.clone(), corner.clone()], "distance", "The cut face of a section can't be kept"),
         (vec![plane.clone(), cut], "distance", "Planes, axes and construction points can't be kept yet"),
         (vec![corner, plane], "distance", "Points can't be kept yet"),
     ] {
@@ -1396,6 +1398,54 @@ fn a_kept_measurement_is_lit_renamed_picked_again_and_deleted_from_its_list() {
     h.app.run("edit.undo", json!({})).unwrap();
     crate::kept_measurements::settle(&mut h);
     assert_painted(&mut h, &["KEPT (3)", "Stop gap", "0.300 mm"], &[]);
+}
+
+/// The area of a cut face that is all of the cut is kept as the area of that cut (#45318), listed
+/// like any other value, and picked again by another cut face.
+#[test]
+fn the_area_of_a_whole_cut_face_is_kept_and_picked_again() {
+    let mut h = plate_pin_and_stop();
+    // The window finds a picked cut on a thread of its own. Found before, it is there at once.
+    let pick_cut = |h: &mut Harness, at: [f64; 3]| {
+        let sel = Sel::CutFace { body: "Plate".into(), plane: 1, point: at.into() };
+        h.app.session.cut_face(&sel).unwrap();
+        pick(h, sel);
+    };
+    // Beside the hole the plate's cut is one face of 60 · 10 mm², and across it one of 40 · 10 mm².
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 35})).unwrap();
+    // A pick from before the section was on show is let go.
+    h.frames(1);
+    pick_cut(&mut h, [5.0, 35.0, 5.0]);
+    let undo = h.app.session.undo.len();
+    press(&mut h, "measure:keep:measure_item_0_0");
+    assert_eq!(kept_in_design(&h), [("Cut area 1".to_owned(), "cut_area".to_owned())], "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.status.as_ref().unwrap().0, "Kept as Cut area 1");
+    // It stays when the section goes.
+    h.app.run("inspect.section", json!({"clear": true})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["KEPT (1)", "Cut area 1", "600.000 mm²"], &["Updating"]);
+    h.app.run("timeline.edit", json!({"feature": "Plate", "set": {"height": "5"}})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["300.000 mm²"], &["600.000 mm²"]);
+    h.app.run("edit.undo", json!({})).unwrap();
+
+    h.app.run("inspect.section", json!({"plane": "YZ", "at": 50})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    let id = h.app.session.doc.measurements[0].id.to_string();
+    press(&mut h, &format!("dialog:list:kept_{id}"));
+    press(&mut h, "measure:kept_pick_again");
+    pick_face(&mut h, "Plate", [50.0, 30.0, 10.0]);
+    press(&mut h, "measure:kept_use");
+    assert_eq!(h.app.session.doc.measurements[0].items[0].kind, "body", "a face is no cut");
+    let mut d = h.app.dialog.take().unwrap();
+    crate::dialogs::clear_input(&mut d, 0);
+    h.app.dialog = Some(d);
+    pick_cut(&mut h, [50.0, 5.0, 5.0]);
+    press(&mut h, "measure:kept_use");
+    crate::kept_measurements::settle(&mut h);
+    assert_eq!(h.app.session.doc.measurements[0].id.to_string(), id, "the same measurement");
+    assert_painted(&mut h, &["Cut area 1", "400.000 mm²"], &["600.000 mm²"]);
 }
 
 /// With another row picked in the list, the view lights what that one measures from the first

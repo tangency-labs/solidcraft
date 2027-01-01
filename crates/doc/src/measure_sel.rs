@@ -299,6 +299,21 @@ pub fn measure_body(b: &ModelBody, definitions: Option<&ModelState>) -> crate::R
     Ok(measured)
 }
 
+/// How closely the curves of a cut must meet to close a loop (mm).
+pub const SECTION_JOIN: f64 = 1e-6;
+
+/// The regions where `plane` cuts `b`, measured on its exact faces (none: it misses the body), or
+/// why they can't be.
+pub fn cut_regions(b: &ModelBody, plane: &cad_values::Plane) -> std::result::Result<Vec<solidcraft_kernel::api::SectionRegion>, String> {
+    if b.body.is_mesh() {
+        return Err("mesh body: it has no exact faces to section".into());
+    }
+    if b.body.is_surface() {
+        return Err("open body: its section encloses no area".into());
+    }
+    solidcraft_kernel::section_measure(&b.body, plane, SECTION_JOIN).map_err(|e| e.to_string())
+}
+
 /// What `pick` is in `st`: its geometry and figures. An edge's length, a face's area, perimeter and
 /// the slot it ends come only when `measure`: finding the slot reads the surface of every face of
 /// the body. `definitions` holds the bodies as their own components have them.

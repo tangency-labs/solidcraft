@@ -24,6 +24,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::config::Column;
 use solidcraft_doc::construct::GeoRef;
+use solidcraft_doc::measurements::KeptMeasurement;
 use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
 use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, ObjectRef, PlaneRef};
 
@@ -653,6 +654,23 @@ fn rename_measured_bodies(
             item.at = own.and_then(|at| timeline.made_at(&item.body, item.maker, at)).map(|at| [at.x, at.y, at.z]);
         }
     });
+}
+
+/// Kept measurements of the bodies of the link of `comp`, whose Import is `feature`, follow them when
+/// the link keeps its design's components from now on or no more: each `stood` where it was before,
+/// in `old`. One whose body the file has otherwise now keeps its record and is looked for by that, as
+/// after any other reading of the link.
+pub(super) fn follow_link_mode(s: &mut Session, old: &ModelState, stood: &[Option<measurements::Stood>], comp: u64, feature: u64) {
+    let own = s.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
+    let before = s.doc.clone();
+    let of_link = |b: &ModelBody| b.feature == feature;
+    rename_measured_bodies(s, old, stood, &of_link, &of_link, &own, &LinkBodies::default());
+    let lost = |m: &KeptMeasurement, was: &KeptMeasurement| m.id == was.id && m.items.iter().zip(&was.items).any(|(m, was)| m.gone && !was.gone);
+    if s.doc.measurements.iter().zip(&before.measurements).any(|(m, was)| lost(m, was)) {
+        for (m, was) in s.doc_mut().measurements.iter_mut().zip(&before.measurements).filter(|(m, was)| lost(m, was)) {
+            *m = was.clone();
+        }
+    }
 }
 
 /// The edge `edge` of `a` on `b`, where it is there: the one edge of `b` that goes through the middle
@@ -1517,11 +1535,18 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let goes_after = |f: u64| sc.inside.contains(&f) || sc.carried.contains(&f);
     let used: BTreeSet<_> = part.measured_in_use().into_iter().filter(|m| m.after.is_some_and(goes_after)).map(|m| m.id).collect();
     part.measurements.retain(|m| used.contains(&m.id));
-    for item in part.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
-        let top = item.path.iter().rposition(|o| sc.own.contains(o)).map_or(0, |i| i + 1);
-        item.path = item.path.split_off(top);
-        item.component = to_root(item.component);
-        item.config = None;
+    for m in &mut part.measurements {
+        for path in m.paths_mut() {
+            let top = path.iter().rposition(|o| sc.own.contains(o)).map_or(0, |i| i + 1);
+            *path = path.split_off(top);
+        }
+        for item in &mut m.items {
+            item.component = to_root(item.component);
+            item.config = None;
+        }
+        if let Some(on) = m.cut.as_mut().and_then(|cut| cut.support.as_mut()) {
+            on.component = to_root(on.component);
+        }
     }
     part.configs = Default::default();
     part.assembly = Default::default();
@@ -7124,6 +7149,45 @@ mod tests {
         assert_eq!(kept_numbers(&mut s), all);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(kept_numbers(&mut s), all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The plane of a kept cut stays in its body when that becomes part of a link, which has its bodies
+    /// in one component or keeps the design's, and when the link is broken. The body is 40 × 20 mm up
+    /// to its half height and 20 × 20 mm above: 800 mm² where it is cut, and 400 mm² 10 mm higher.
+    #[test]
+    fn a_kept_cut_goes_into_a_link_and_back() {
+        fn check(s: &mut Session, when: &str) {
+            let row = run(s, "measurement.list", json!({}))["measurements"][0].clone();
+            let near = |v: &Value| v.as_f64().is_some_and(|v| (v - 800.0).abs() < 1e-6);
+            assert!(near(&row["mm2"]) && near(&row["parameter"]["value"]), "{when}: {row}");
+            assert_eq!(row["cut"]["origin"][2], 35.0, "{when}: {row}");
+        }
+        let dir = folder("kept-cut-in-a-link");
+        let mut s = Session::default();
+        let unit = run(&mut s, "component.create", json!({"name": "Unit", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "operation": "new_body", "body_name": "Slab"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "operation": "join", "targets": ["Slab"]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": unit["occurrence"], "translate": [5, 0, 0], "capture": true}));
+        run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [50, 20, 30], "capture": true}));
+        let cut = json!({"value": "cut_area", "items": [{"type": "body", "body": "Slab"}], "cut": {"plane": "XY", "at": 35}});
+        run(&mut s, "measurement.add", cut);
+        check(&mut s, "before");
+        let unit = &unit["component"];
+        for structure in [false, true] {
+            let mut s = s.scratch();
+            run(&mut s, "component.extract", json!({"component": unit, "path": dir.join(format!("unit-{structure}.sc")), "structure": structure}));
+            check(&mut s, if structure { "in a link with its components" } else { "in a link" });
+            for structure in [!structure, structure] {
+                run(&mut s, "component.link_mode", json!({"component": unit, "structure": structure}));
+                check(&mut s, if structure { "its components kept from now on" } else { "its components kept no more" });
+            }
+            run(&mut s, "component.break_link", json!({"component": unit}));
+            check(&mut s, "the link broken");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

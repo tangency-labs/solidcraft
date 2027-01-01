@@ -2012,3 +2012,450 @@ fn only_a_kept_measurement_that_is_used_is_measured_by_an_edit() {
     run(&mut s, "timeline.edit", json!({"feature": "First hole", "set": {"diameter": "5"}}));
     assert_eq!(measured(), 0, "a later step leaves it alone");
 }
+
+/// A block 20 × 10 × 10 mm with a ⌀4 mm hole from top to bottom, the area of its cut at half
+/// height kept as `CutArea`, and a bar `CutArea / 20 mm` wide, 10 deep and 10 high (#45318).
+fn block_with_kept_cut() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block", "name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 10, "base": [10, 5, 0], "operation": "cut", "targets": ["Block"], "name": "Hole"}));
+    keep_cut(&mut s, "CutArea", "Block", json!({"plane": "XY", "at": "5 mm"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 30, 0], "length": "CutArea / 20 mm", "width": 10, "height": 10, "operation": "new_body", "body_name": "Bar", "name": "Bar"}),
+    );
+    s
+}
+
+/// The area `cut` has of `body` is kept as `name`: the row the command gives.
+fn keep_cut(s: &mut Session, name: &str, body: &str, cut: Value) -> Value {
+    run(s, "measurement.add", json!({"name": name, "value": "cut_area", "items": [{"type": "body", "body": body}], "cut": cut}))
+}
+
+fn cut_refusal(s: &mut Session, body: &str, cut: Value) -> String {
+    refusal(s, "measurement.add", json!({"value": "cut_area", "items": [{"type": "body", "body": body}], "cut": cut}))
+}
+
+/// How wide `body` is, and the area of its section at half height, where the bar and the block are
+/// both cut.
+fn width_and_section(s: &mut Session, body: &str) -> (f64, f64) {
+    let width = s.model.state().body(body).unwrap().body.exact_bounds().unwrap().size().x;
+    let cut = run(s, "inspect.section.measure", json!({"plane": "XY", "at": 5, "bodies": [body]}));
+    (width, cut["area_mm2"].as_f64().unwrap())
+}
+
+/// The areas of all kept cuts, `None` where one has none.
+fn areas(s: &mut Session) -> Vec<Option<f64>> {
+    kept(s).iter().map(|row| row["mm2"].as_f64()).collect()
+}
+
+fn assert_areas(s: &mut Session, want: &[f64]) {
+    let got = areas(s);
+    let near = got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.is_some_and(|a| (a - b).abs() < 1e-6));
+    assert!(near, "{got:?} is not {want:?}: {:?}", kept(s));
+}
+
+/// The example of #45318, by hand: the cut is 20 · 10 − π · 2² = 187.4336 mm² and the bar 187.4336 /
+/// 20 = 9.37168 mm wide, 93.7168 mm² where it is cut. With a ⌀6 mm hole the cut is 200 − π · 3² =
+/// 171.7257 mm² and the bar 8.58628 mm wide, with nothing picked again, through a save too.
+#[test]
+fn the_area_of_a_cut_is_kept_and_sizes_a_later_step() {
+    let of_hole = |r: f64| 200.0 - std::f64::consts::PI * r * r;
+    let assert_bar = |s: &mut Session, r: f64| {
+        assert_eq!(errors(s), Vec::<String>::new());
+        assert_areas(s, &[of_hole(r)]);
+        let (width, section) = width_and_section(s, "Bar");
+        assert!((width - of_hole(r) / 20.0).abs() < 1e-7 && (section - of_hole(r) / 2.0).abs() < 1e-6, "{r}: {width} mm, {section} mm²");
+        let (_, block) = width_and_section(s, "Block");
+        assert!((block - of_hole(r)).abs() < 1e-6, "inspect.section.measure has another number: {block}");
+    };
+    assert!((of_hole(2.0) - 187.4336).abs() < 5e-5 && (of_hole(3.0) - 171.7257).abs() < 5e-5);
+    let mut s = block_with_kept_cut();
+    assert_bar(&mut s, 2.0);
+    let row = kept(&mut s)[0].clone();
+    assert_eq!((&row["value"], &row["state"], &row["exact"]), (&json!("cut_area"), &json!("ok"), &json!(true)), "{row}");
+    assert_eq!(row["cut"], json!({"offset": "-(5 mm)", "origin": [0.0, 0.0, 5.0], "normal": [0.0, 0.0, 1.0]}), "{row}");
+    assert_eq!((&row["parameter"]["name"], &row["parameter"]["after"]), (&json!("CutArea"), &json!("Hole")), "{row}");
+
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"radius": "3"}}));
+    assert_bar(&mut s, 3.0);
+    // Undone and done again.
+    run(&mut s, "edit.undo", json!({}));
+    assert_bar(&mut s, 2.0);
+    run(&mut s, "edit.redo", json!({}));
+    assert_bar(&mut s, 3.0);
+
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let doc = solidcraft_io::read_design(&bytes).unwrap();
+    assert_eq!(doc.measurements, s.doc.measurements);
+    let saved = serde_json::to_string(&doc.measurements).unwrap();
+    assert!(!saved.contains("171.7") && !saved.contains("187.4"), "no number is saved: {saved}");
+    let mut opened = Session::new(doc);
+    assert_bar(&mut opened, 3.0);
+    run(&mut opened, "timeline.edit", json!({"feature": "Hole", "set": {"radius": "2"}}));
+    assert_bar(&mut opened, 2.0);
+    assert_eq!(run(&mut opened, "parameters.list", json!({"filter": "measured"}))["parameters"][0]["unit"], "mm²");
+}
+
+/// A step the cut waits for can't use its area, and the message names both steps. A later change
+/// that leaves the cut alone does not make it wait longer.
+#[test]
+fn a_step_before_a_kept_cut_can_not_use_it() {
+    let mut s = block_with_kept_cut();
+    let before = s.doc.clone();
+    let e = refusal(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"width": "CutArea / 20 mm"}}));
+    assert!(e.contains("circular") && e.contains("`CutArea` is measured after `Hole`, which comes after `Block`"), "{e}");
+    let e = refusal(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"radius": "CutArea / 100 mm"}}));
+    assert!(e.contains("`CutArea` is measured after `Hole`, so `Hole` cannot use it"), "{e}");
+    assert_eq!(*before, *s.doc, "a refused change changes nothing");
+
+    let on_top = json!({"corner": [0, 0, 10], "length": 5, "width": 10, "height": 5, "operation": "join", "targets": ["Block"], "name": "Top"});
+    run(&mut s, "solid.box", on_top);
+    let row = keep_cut(&mut s, "Again", "Block", json!({"plane": "XY", "at": 5}));
+    assert_eq!(row["parameter"]["after"], "Hole", "{row}");
+    // Through the block that was added: 5 · 10 = 50 mm², there only after it.
+    let row = keep_cut(&mut s, "Above", "Block", json!({"plane": "XY", "at": 12}));
+    assert_eq!(row["parameter"]["after"], "Top", "{row}");
+    assert!((row["mm2"].as_f64().unwrap() - 50.0).abs() < 1e-6, "{row}");
+}
+
+/// Where the plane does not cut the body there is no area: neither 0 mm² nor the one before. It is
+/// refused when it is kept, and later it stops what uses it with the reason.
+#[test]
+fn a_plane_that_misses_its_body_gives_a_reason_and_no_number() {
+    let mut s = block_with_kept_cut();
+    let before = s.doc.clone();
+    for at in [15, -3] {
+        let e = cut_refusal(&mut s, "Block", json!({"plane": "XY", "at": at}));
+        assert!(e.contains("the plane doesn't cut `Block`"), "{at}: {e}");
+    }
+    assert_eq!(*before, *s.doc);
+
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "4"}}));
+    let row = kept(&mut s)[0].clone();
+    assert_eq!(row["state"], "unchecked", "{row}");
+    assert!(row.get("mm2").is_none() && row["why"].as_str().unwrap().contains("the plane doesn't cut `Block`"), "{row}");
+    assert!(row["parameter"].get("value").is_none() && row["parameter"]["why"].as_str().unwrap().contains("doesn't cut `Block`"), "{row}");
+    let e = errors(&s).join("\n");
+    assert!(e.starts_with("Bar: ") && e.contains("the measurement `CutArea` has no value: the plane doesn't cut `Block`"), "{e}");
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "10"}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_areas(&mut s, &[200.0 - 4.0 * std::f64::consts::PI]);
+
+    // Behind the marker the hole is not there yet, and the area at its step is no other step's.
+    run(&mut s, "timeline.suppress", json!({"features": ["Block"], "suppressed": true}));
+    let row = kept(&mut s)[0].clone();
+    assert!(row["state"] == "not_now" && row.get("mm2").is_none() && row["parameter"].get("value").is_none(), "{row}");
+    assert!(errors(&s).join("\n").contains("the measurement `CutArea` has no value"), "{:?}", errors(&s));
+    run(&mut s, "timeline.suppress", json!({"features": ["Block"], "suppressed": false}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    run(&mut s, "timeline.delete", json!({"features": ["Block"]}));
+    let row = kept(&mut s)[0].clone();
+    assert!(row["state"] == "lost" && row.get("mm2").is_none() && row["parameter"].get("value").is_none(), "{row}");
+}
+
+/// A block 20 × 10 mm up to z = 10 and 10 × 10 mm from there to z = 20: a cut is 200 mm² below the
+/// step and 100 mm² above it.
+fn stepped_block() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block", "name": "Base"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 10], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Block"], "name": "Top"}),
+    );
+    s
+}
+
+/// A cut on a construction plane goes with the plane. Suppressed or deleted, the plane takes the area
+/// with it, and the reason names the plane.
+#[test]
+fn a_kept_cut_follows_its_construction_plane() {
+    let mut s = stepped_block();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "5 mm", "name": "Level"}));
+    let row = keep_cut(&mut s, "Cut", "Block", json!({"plane": "Level"}));
+    assert_eq!((&row["cut"]["follows"], &row["parameter"]["after"]), (&json!("Level"), &json!("Level")), "{row}");
+    // 8 mm on against its normal, down to z = -3, it misses the block; 8 mm up it cuts at z = 13.
+    let e = cut_refusal(&mut s, "Block", json!({"plane": "Level", "offset": "8 mm"}));
+    assert!(e.contains("the plane doesn't cut `Block`"), "{e}");
+    keep_cut(&mut s, "Higher", "Block", json!({"plane": "Level", "offset": "-8 mm"}));
+    let rule =
+        json!({"corner": [0, 30, 0], "length": "Cut / 10 mm", "width": 5, "height": 5, "operation": "new_body", "body_name": "Rule", "name": "Rule"});
+    run(&mut s, "solid.box", rule);
+    assert_areas(&mut s, &[200.0, 100.0]);
+    assert!((width_and_section(&mut s, "Rule").0 - 20.0).abs() < 1e-9);
+
+    run(&mut s, "timeline.edit", json!({"feature": "Level", "set": {"plane.distance": "11 mm"}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_areas(&mut s, &[100.0, 100.0]);
+    assert!((width_and_section(&mut s, "Rule").0 - 10.0).abs() < 1e-9);
+    // The plane can't use the area it gives.
+    let e = refusal(&mut s, "timeline.edit", json!({"feature": "Level", "set": {"plane.distance": "Cut / 40 mm"}}));
+    assert!(e.contains("`Cut` is measured after `Level`, so `Level` cannot use it"), "{e}");
+
+    run(&mut s, "timeline.suppress", json!({"features": ["Level"], "suppressed": true}));
+    let row = kept(&mut s)[0].clone();
+    assert!(row["state"] == "not_now" && row["why"].as_str().unwrap().contains("`Level`, which its plane is on, is not in the model"), "{row}");
+    assert_eq!(areas(&mut s), [None, None]);
+    let e = errors(&s).join("\n");
+    assert!(e.starts_with("Rule: ") && e.contains("the measurement `Cut` has no value") && e.contains("Level"), "{e}");
+    run(&mut s, "timeline.suppress", json!({"features": ["Level"], "suppressed": false}));
+    assert_areas(&mut s, &[100.0, 100.0]);
+    run(&mut s, "timeline.delete", json!({"features": ["Level"]}));
+    let row = kept(&mut s)[0].clone();
+    assert!(row["state"] == "lost" && row["why"].as_str().unwrap().contains("`Level`, which its plane is on, was deleted"), "{row}");
+    assert_eq!(areas(&mut s), [None, None]);
+}
+
+/// The distance of a cut can be an expression: it follows the parameter, which takes the measurement
+/// among what uses it and along when it is renamed. What the model measures is refused there, also
+/// through a parameter: the model can wait for the area.
+#[test]
+fn the_distance_of_a_kept_cut_can_use_a_parameter() {
+    let mut s = stepped_block();
+    run(&mut s, "parameters.add", json!({"name": "level", "expression": "30 mm"}));
+    keep_cut(&mut s, "Cut", "Block", json!({"plane": "XY", "at": "level / 2"}));
+    let rule =
+        json!({"corner": [0, 30, 0], "length": "Cut / 10 mm", "width": 5, "height": 5, "operation": "new_body", "body_name": "Rule", "name": "Rule"});
+    run(&mut s, "solid.box", rule);
+    assert_areas(&mut s, &[100.0]);
+    // At half of 10 mm the cut is below the step. The model at its step is the one before.
+    run(&mut s, "parameters.change", json!({"name": "level", "expression": "10 mm"}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_areas(&mut s, &[200.0]);
+    assert!((width_and_section(&mut s, "Rule").0 - 20.0).abs() < 1e-9);
+
+    let users: Vec<String> = s.doc.param_users("level").iter().map(solidcraft_doc::ParamUser::describe).collect();
+    assert_eq!(users, ["measurement Cut (distance)"]);
+    let e = refusal(&mut s, "parameters.delete", json!({"name": "level"}));
+    assert!(e.contains("measurement Cut"), "{e}");
+    run(&mut s, "parameters.rename", json!({"name": "level", "new_name": "height"}));
+    let row = kept(&mut s)[0].clone();
+    assert!(row["cut"]["offset"].as_str().unwrap().contains("height / 2"), "{row}");
+    assert_areas(&mut s, &[200.0]);
+
+    let e = cut_refusal(&mut s, "Block", json!({"plane": "XY", "at": "Cut / 10 mm"}));
+    assert!(e.contains("the distance of its plane uses `Cut`, which is measured in the model"), "{e}");
+    run(&mut s, "parameters.change", json!({"name": "height", "expression": "Cut / 10 mm"}));
+    let row = kept(&mut s)[0].clone();
+    assert!(row.get("mm2").is_none() && row["why"].as_str().unwrap().contains("uses `Cut`, which is measured in the model"), "{row}");
+    assert!(errors(&s).join("\n").contains("the measurement `Cut` has no value"), "{:?}", errors(&s));
+}
+
+/// A cut stays in its body: the plane goes along when the component is moved or turned, into another
+/// component and with a body moved to another one.
+#[test]
+fn a_kept_cut_goes_with_the_component_of_its_body() {
+    let want = 200.0 - 4.0 * std::f64::consts::PI;
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let (part, first) = (made["component"].clone(), made["occurrence"].clone());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block", "name": "Block"}));
+    let hole = json!({"diameter": 4, "height": 10, "base": [10, 5, 0], "operation": "cut", "targets": ["Block"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "5 mm", "name": "Level"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [100, 0, 50], "capture": true}));
+    // Picked where the design shows it: half height is z = 55 there.
+    keep_cut(&mut s, "Fixed", "Block", json!({"plane": "XY", "at": 55}));
+    let row = keep_cut(&mut s, "Follows", "Block", json!({"plane": "Level"}));
+    assert_eq!(row["cut"]["origin"], json!([100.0, 0.0, 55.0]), "{row}");
+    assert_eq!(kept(&mut s).iter().map(|r| r["parameter"]["after"].clone()).collect::<Vec<_>>(), ["Hole", "Level"]);
+    assert_areas(&mut s, &[want, want]);
+
+    run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [0, 0, 30], "axis": [1, 0, 0], "angle": "90 deg", "capture": true}));
+    assert_areas(&mut s, &[want, want]);
+    let turned = kept(&mut s)[0]["cut"]["normal"].clone();
+    assert!(close(&turned, [0.0, -1.0, 0.0]), "a quarter turn about X takes Z to -Y: {turned}");
+
+    let outer = run(&mut s, "component.create", json!({"name": "Assembly", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": first, "parent": outer["component"]}));
+    assert_areas(&mut s, &[want, want]);
+    let e = errors(&s);
+    assert_eq!(e, Vec::<String>::new());
+
+    // The features moved to the design's root: the plane is written in its coordinates from then on.
+    run(&mut s, "component.move_features", json!({"features": ["Block", "Hole", "Level"], "component": 0}));
+    assert_areas(&mut s, &[want, want]);
+    let rows = kept(&mut s);
+    assert!(rows.iter().all(|r| r["items"][0].get("occurrence").is_none() && r["parameter"]["value"].is_number()), "{rows:?}");
+    // The body alone back into the part: a step of its own.
+    run(&mut s, "component.move_bodies", json!({"component": part, "bodies": ["Block"]}));
+    assert_areas(&mut s, &[want, want]);
+    // The plane `Level` is left in the root: two components, as between two bodies.
+    let rows = kept(&mut s);
+    assert!((rows[0]["parameter"]["value"].as_f64().unwrap() - want).abs() < 1e-6, "{rows:?}");
+    assert!(rows[1]["parameter"]["why"].as_str().unwrap().contains("in another placed component than the body"), "{rows:?}");
+}
+
+/// Where a component has a body that was moved in it, as an import does, is no part of the model. A
+/// ball of 10 mm radius is cut at z = 105: with its centre at z = 97 that is 8 mm off the centre, π ·
+/// (10² − 8²) = 36π mm², and at z = 99 it is 64π mm², in the list and in the step that uses it. A step
+/// that takes the ball to another component takes the plane along.
+#[test]
+fn a_kept_cut_follows_where_its_component_has_the_body() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball", "name": "Ball"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 40, 0], "capture": true}));
+    let put = |s: &mut Session, z: f64| {
+        let offset = solidcraft_doc::rigid(cad_values::Vec3::new(0.0, 0.0, z), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+        s.doc_mut().body_offsets.insert("Ball".into(), offset);
+        s.refresh();
+    };
+    put(&mut s, 97.0);
+    keep_cut(&mut s, "CutArea", "Ball", json!({"plane": "XY", "at": 105}));
+    let bar = json!({"length": "CutArea / 20 mm", "width": 10, "height": 10, "corner": [0, -40, 0], "operation": "new_body", "body_name": "Bar", "name": "Bar"});
+    run(&mut s, "solid.box", bar);
+    let check = |s: &mut Session, want: f64| {
+        assert_eq!(errors(s), Vec::<String>::new());
+        assert_areas(s, &[want]);
+        let wide = s.model.state().body("Bar").unwrap().body.exact_bounds().unwrap().size().x;
+        assert!((wide - want / 20.0).abs() < 1e-9, "the bar is {wide} mm wide for {want} mm²");
+    };
+    check(&mut s, 36.0 * std::f64::consts::PI);
+    put(&mut s, 99.0);
+    check(&mut s, 64.0 * std::f64::consts::PI);
+    run(&mut s, "component.move_bodies", json!({"component": 0, "bodies": ["Ball"]}));
+    check(&mut s, 64.0 * std::f64::consts::PI);
+    let step = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": true}));
+    check(&mut s, 64.0 * std::f64::consts::PI);
+}
+
+/// A plane of the section on show is kept as it is, and is measured with the section gone. A slice cuts
+/// twice, so a point says which cut it is. A plane of a saved section goes on following its plane.
+#[test]
+fn a_plane_of_the_section_on_show_is_kept_with_its_body() {
+    let mut s = stepped_block();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "5 mm", "name": "Level"}));
+    // 4 mm about z = 10: one wall is below the step, one above it.
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10, "slice": 4}));
+    let e = cut_refusal(&mut s, "Block", json!({"section": 1}));
+    assert!(e.contains("plane 1 is a slice, which cuts twice"), "{e}");
+    let e = cut_refusal(&mut s, "Block", json!({"section": 1, "point": [5, 5, 10]}));
+    assert!(e.contains("the point isn't on the section's plane 1"), "{e}");
+    let e = cut_refusal(&mut s, "Block", json!({"section": 7}));
+    assert!(e.contains("no plane 7"), "{e}");
+    let e = cut_refusal(&mut s, "Block", json!({"section": 1, "plane": "XY"}));
+    assert!(e.contains("not both"), "{e}");
+    keep_cut(&mut s, "Lower", "Block", json!({"section": 1, "point": [5, 5, 8]}));
+    keep_cut(&mut s, "Upper", "Block", json!({"section": 1, "point": [5, 5, 12]}));
+    run(&mut s, "inspect.section", json!({"plane": "Level", "offset": "-2 mm", "slice": 2, "follow": true, "save": "Station", "flip": true}));
+    // About z = 5 + 2, the walls are at 6 and 8.
+    let row = keep_cut(&mut s, "Station", "Block", json!({"section": 1, "point": [5, 5, 8]}));
+    assert_eq!((&row["cut"]["follows"], &row["cut"]["origin"]), (&json!("Level"), &json!([0.0, 0.0, 8.0])), "{row}");
+    run(&mut s, "inspect.section", json!({"clear": true}));
+    assert_areas(&mut s, &[200.0, 100.0, 200.0]);
+    // 2.5 mm up, the lower wall would still be below the step at 8.5 and the one kept is at 10.5.
+    run(&mut s, "timeline.edit", json!({"feature": "Level", "set": {"plane.distance": "7.5 mm"}}));
+    assert_areas(&mut s, &[200.0, 100.0, 100.0]);
+}
+
+/// What has no exact cut is refused with the reason, as `inspect.section.measure` leaves it out, and
+/// so is a sheet whose perforation is no part of its body.
+#[test]
+fn a_cut_that_can_not_be_measured_exactly_is_refused() {
+    let (_, dir) = session("kept-cut-mesh");
+    let stl = dir.join("cube.stl").to_string_lossy().to_string();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20}));
+    run(&mut s, "file.export", json!({"path": stl}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl}));
+    let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+    let e = cut_refusal(&mut s, &mesh, json!({"plane": "XY", "at": 5}));
+    assert!(e.contains("mesh body: it has no exact faces to section"), "{e}");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 25]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Wall"}));
+    let e = cut_refusal(&mut s, "Wall", json!({"plane": "XY", "at": 5}));
+    assert!(e.contains("open body: its section encloses no area"), "{e}");
+
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Panel 0.8", "thickness": "0.8", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Blank", "body_name": "Panel"}));
+    let row = keep_cut(&mut s, "Panel cut", "Panel", json!({"plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}}));
+    assert!((row["mm2"].as_f64().unwrap() - 16.0).abs() < 1e-6, "20 · 0.8: {row}");
+    run(&mut s, "sheet.perforate", json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"}));
+    let row = kept(&mut s)[0].clone();
+    assert!(row.get("mm2").is_none() && row["why"].as_str().unwrap().contains("the holes of its perforation are not in the body"), "{row}");
+}
+
+/// A cut can be picked again, by its plane or its body. A cut without a plane, a plane without a cut, a
+/// face and two bodies are refused.
+#[test]
+fn a_kept_cut_is_picked_again_and_a_wrong_call_changes_nothing() {
+    let mut s = stepped_block();
+    run(&mut s, "solid.box", json!({"corner": [40, 0, 0], "length": 6, "width": 10, "height": 20, "operation": "new_body", "body_name": "Post"}));
+    let row = keep_cut(&mut s, "Cut", "Block", json!({"plane": "XY", "at": 5}));
+    let id = row["id"].clone();
+    let body = |name: &str| json!({"type": "body", "body": name});
+    let before = s.doc.clone();
+    let cut = json!({"plane": "XY", "at": 5});
+    for (command, params, why) in [
+        ("measurement.add", json!({"value": "cut_area", "items": [body("Block")]}), "`cut_area` needs `cut`"),
+        ("measurement.add", json!({"value": "volume", "items": [body("Block")], "cut": cut}), "`cut` goes with the value `cut_area`"),
+        ("measurement.add", json!({"value": "cut_area", "items": [body("Block"), body("Post")], "cut": cut}), "measured of one body"),
+        (
+            "measurement.add",
+            json!({"value": "cut_area", "items": [{"type": "face", "body": "Post", "at": [43, 5, 20]}], "cut": cut}),
+            "of a body, not of a face",
+        ),
+        ("measurement.add", json!({"value": "cut_area", "items": [body("Post")], "cut": {}}), "`plane` must be XY"),
+        (
+            "measurement.add",
+            json!({"value": "cut_area", "items": [body("Post")], "cut": {"plane": "XY", "point": [0, 0, 0]}}),
+            "`point` goes with `section`",
+        ),
+        ("measurement.add", json!({"value": "cut_area", "items": [body("Post")], "cut": {"plane": "XY", "at": 5, "offset": 5}}), "not both"),
+        ("measurement.add", json!({"value": "cut_area", "items": [body("Post")], "cut": {"plane": "XY", "at": "level"}}), "level"),
+        ("measurement.edit", json!({"measurement": id, "items": [{"type": "face", "body": "Post", "at": [43, 5, 20]}]}), "of a body, not of a face"),
+        ("measurement.edit", json!({"measurement": id, "cut": {"plane": "XY", "at": 50}}), "the plane doesn't cut `Block`"),
+    ] {
+        let e = refusal(&mut s, command, params);
+        assert!(e.contains(why), "{command}, {why}: {e}");
+    }
+    assert_eq!(*before, *s.doc);
+    run(&mut s, "measurement.edit", json!({"measurement": id, "cut": {"plane": "XY", "at": 15}}));
+    assert_areas(&mut s, &[100.0]);
+    run(&mut s, "measurement.edit", json!({"measurement": id, "items": [body("Post")]}));
+    assert_areas(&mut s, &[60.0]);
+    run(&mut s, "measurement.edit", json!({"measurement": id, "name": "Post cut"}));
+    assert_eq!(kept(&mut s)[0]["parameter"]["name"], "Post_cut");
+    assert_areas(&mut s, &[60.0]);
+}
+
+/// The area a picked cut face shows can be kept when it is all of the body's cut in that plane: not a
+/// piece of it, and not where another plane of the section can hide a part.
+#[test]
+fn a_whole_cut_face_can_be_kept_and_a_part_of_one_not() {
+    use crate::{NotKept, Sel};
+    let mut s = plate_pin_and_stop();
+    let cut = |x: f64, y: f64| Sel::CutFace { body: "Plate".into(), plane: 1, point: cad_values::Vec3::new(x, y, 5.0) };
+    // Through the hole the plate is cut in two pieces.
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    let piece = cut(5.0, 20.0);
+    assert_eq!(s.cut_area_item(&piece), Err(NotKept::CutPart), "nobody has looked for it yet");
+    s.cut_face(&piece).unwrap();
+    assert_eq!(s.cut_area_item(&piece), Err(NotKept::CutPart));
+    // Beside the hole it is one piece, 60 · 10 mm².
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 35}));
+    let whole = cut(5.0, 35.0);
+    s.cut_face(&whole).unwrap();
+    let mut params = s.cut_area_item(&whole).unwrap();
+    params["value"] = json!("cut_area");
+    let row = run(&mut s, "measurement.add", params);
+    assert_eq!((&row["name"], &row["parameter"]["name"]), (&json!("Cut area 1"), &json!("Cut_area_1")), "{row}");
+    assert!((row["mm2"].as_f64().unwrap() - 600.0).abs() < 1e-6, "{row}");
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 30, "add": true}));
+    s.cut_face(&whole).unwrap();
+    assert_eq!(s.cut_area_item(&whole), Err(NotKept::CutPart), "the other plane hides a half of it");
+    assert_eq!(s.cut_area_item(&Sel::Body { name: "Plate".into() }), Err(NotKept::CutFace));
+}

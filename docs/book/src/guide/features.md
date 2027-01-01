@@ -856,6 +856,12 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
 - Right-click a cut face and choose **Edit Section View** to move or flip its plane (the others
   stay as they are), or **Turn Off Section View** to take that plane out; the last one turns the
   section off.
+- Right-click a cut face and choose **Keep Cut Area** to keep the area where the plane cuts that body
+  as a value of the design. It is the whole cut of the body, all its pieces together. The value
+  stays when the section goes, follows the body and the plane, and later steps can use it by name:
+  a bar `Cut_area_1 / 20 mm` wide gets wider when the hole in the cut gets smaller. Measure lists it
+  under **Kept**. See
+  [Kept measurements](https://github.com/tangency-labs/solidcraft/blob/main/docs/kept-measurements.md).
 - Click a cut face to select it, together with other faces if you like: the view's corner shows
   its area and perimeter when it shows measurements, **Measure** takes it, and **Look At** faces
   it. Each separate piece of the cut is a cut face of its own. Once the pointer was on a cut face,

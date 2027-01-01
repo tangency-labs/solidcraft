@@ -1,0 +1,42 @@
+{
+  "en": {
+    "measure.keep_no_cut_part": "Only the area of the whole cut can be kept, and this is a part of it. Right-click the cut face and choose Keep Cut Area.",
+    "measure.kept_pick_cut": "Pick the cut face of a section whose area {name} is to measure",
+    "ui.keep_cut_area": "Keep Cut Area"
+  },
+  "ar": {
+    "measure.keep_no_cut_part": "يمكن الاحتفاظ بمساحة القطع كاملًا فقط، وهذا جزء منه. انقر بزر الفأرة الأيمن على وجه القطع واختر «الاحتفاظ بمساحة القطع».",
+    "measure.kept_pick_cut": "اختر وجه القطع في مقطع الذي سيقيس {name} مساحته",
+    "ui.keep_cut_area": "الاحتفاظ بمساحة القطع"
+  },
+  "de": {
+    "measure.keep_no_cut_part": "Nur der Inhalt der ganzen Schnittfläche lässt sich behalten, und dies ist ein Teil davon. Klicken Sie mit der rechten Maustaste auf die Schnittfläche und wählen Sie „Schnittfläche als Maß behalten“.",
+    "measure.kept_pick_cut": "Wählen Sie die Schnittfläche, deren Flächeninhalt {name} messen soll",
+    "ui.keep_cut_area": "Schnittfläche als Maß behalten"
+  },
+  "he": {
+    "measure.keep_no_cut_part": "אפשר לשמור רק את שטח החתך כולו, וזה חלק ממנו. לחצו לחיצה ימנית על פאת החתך ובחרו שמירת שטח החתך.",
+    "measure.kept_pick_cut": "בחרו את פאת החתך ש-{name} ימדוד את שטחה",
+    "ui.keep_cut_area": "שמירת שטח החתך"
+  },
+  "ja": {
+    "measure.keep_no_cut_part": "保持できるのは断面全体の面積だけで、これはその一部です。切断面を右クリックして「断面積を保持」を選択してください。",
+    "measure.kept_pick_cut": "{name} で面積を測る断面の切断面を選択",
+    "ui.keep_cut_area": "断面積を保持"
+  },
+  "ko": {
+    "measure.keep_no_cut_part": "단면 전체의 면적만 유지할 수 있으며 이것은 그 일부입니다. 절단면을 마우스 오른쪽 버튼으로 클릭하고 단면적 유지를 선택하세요.",
+    "measure.kept_pick_cut": "{name}이(가) 면적을 측정할 단면의 절단면을 선택하세요",
+    "ui.keep_cut_area": "단면적 유지"
+  },
+  "vi": {
+    "measure.keep_no_cut_part": "Chỉ giữ được diện tích của toàn bộ mặt cắt, và đây là một phần của nó. Nhấp chuột phải vào mặt cắt và chọn Giữ diện tích mặt cắt.",
+    "measure.kept_pick_cut": "Chọn mặt cắt mà {name} sẽ đo diện tích",
+    "ui.keep_cut_area": "Giữ diện tích mặt cắt"
+  },
+  "zh": {
+    "measure.keep_no_cut_part": "只能保留整个剖切面的面积，而这只是其中一部分。右键单击剖切面并选择“保留剖切面积”。",
+    "measure.kept_pick_cut": "选择 {name} 要测量面积的剖切面",
+    "ui.keep_cut_area": "保留剖切面积"
+  }
+}

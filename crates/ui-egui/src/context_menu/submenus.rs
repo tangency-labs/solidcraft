@@ -16,7 +16,7 @@ const TOP: Blocks = &[
     // Only while something is isolated.
     &["ui.unisolate"],
     // Only over a section's cut face.
-    &["ui.lookAtSection", "ui.editSectionView", "ui.sectionViewOff"],
+    &["ui.lookAtSection", "ui.keepCutArea", "ui.editSectionView", "ui.sectionViewOff"],
     &["sketch.create", "solid.extrude", "solid.press_pull", "solid.fillet", "solid.chamfer", "solid.move", "ui.moveBodies"],
     &["view.normal_to", "ui.lookAt", "ui.zoomTo", "inspect.measure", "ui.editFeature"],
     &["ui.cut", "ui.copy", "ui.paste", "ui.rename"],

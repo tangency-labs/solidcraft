@@ -3233,7 +3233,7 @@ fn measured_item_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>,
         let shown = if spacing { 1 } else { lines.len() };
         for (k, (line, value)) in lines.into_iter().take(shown).enumerate() {
             // A point, a plane or an axis has no value to keep: the button on its first line says so.
-            let action = keep.action(Some(i)).filter(|button| value.is_some() || (none && k == 0 && !button.enabled));
+            let action = keep.action(Some(i), value).filter(|button| value.is_some() || (none && k == 0 && !button.enabled));
             // Item descriptions include coordinate triples: keep the complete line wrapping
             // above the comparable results, without widening their value/action columns.
             let name = if k == 0 { format!("{}  {line}", tr!("measure.item", number = &(i + 1).to_string())) } else { line };
@@ -3462,7 +3462,7 @@ fn measure_rows(
             copy_text: copy_text.clone(),
             selected: choice.map(|candidate| Some(candidate) == current),
             copy: *copy,
-            action: kept_as(key).and_then(|_| keep.action(None)),
+            action: kept_as(key).and_then(|value| keep.action(None, Some(value))),
             ..Default::default()
         })
         .collect();

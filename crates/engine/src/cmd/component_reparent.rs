@@ -433,9 +433,9 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     // A kept measurement in the placement moved goes with it. One in another placement of the old
     // parent has nothing to measure any more: the part is there no longer, and keeps its path.
     if !scratch.doc.measurements.is_empty() {
-        for item in scratch.doc_mut().measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
-            if let Some(inside) = item.path.strip_prefix(old_path.as_slice()) {
-                item.path = new_path.iter().chain(inside).copied().collect();
+        for path in scratch.doc_mut().measurements.iter_mut().flat_map(|m| m.paths_mut()) {
+            if let Some(inside) = path.strip_prefix(old_path.as_slice()) {
+                *path = new_path.iter().chain(inside).copied().collect();
             }
         }
     }

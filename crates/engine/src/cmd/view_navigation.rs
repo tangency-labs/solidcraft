@@ -379,7 +379,7 @@ fn pick_target(s: &Session, selection: &Sel) -> Option<(cad_values::Vec3, cad_va
         }
         // The section's own plane, its normal towards the side it hides: that is where its cut
         // face is seen from.
-        Sel::CutFace { plane, point, .. } => Some((*point, s.cut_plane_at(*plane, *point)?.normal)),
+        Sel::CutFace { plane, point, .. } => Some((*point, s.cut_plane_at(*plane, *point).ok()?.normal)),
         Sel::Edge { body, index, point } if s.active_sketch.is_none() && point.is_finite() => {
             let shape = &state.body(body)?.body;
             // A line has no unique supporting plane. Sight along it instead. For an

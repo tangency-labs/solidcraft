@@ -20,18 +20,20 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::measure_sel::MeasureError;
-use solidcraft_doc::measured_at::{NOT_EXACT, Scene, Stand, Standing, find, gauge_one, measure_changed, missing, no_parameter, stand};
+use solidcraft_doc::measured_at::{NOT_EXACT, Scene, Stand, Standing, find, gauge_one, measure_changed, no_parameter, stand, stands};
 use solidcraft_doc::measured_body::Timeline;
-use solidcraft_doc::measurements::{Gauged, KeptMeasurement, MAX_MEASUREMENT_NAME_CHARS, MAX_MEASUREMENTS, MeasuredItem};
-use solidcraft_doc::{Mat, ModelBody, ModelState, marked};
-use solidcraft_geom::Vec3Geom;
+use solidcraft_doc::measurements::{CUT_AREA, Gauged, KeptMeasurement, MAX_MEASUREMENT_NAME_CHARS, MAX_MEASUREMENTS, MeasuredCut, MeasuredItem};
+use solidcraft_doc::saved_sections::support_frame;
+use solidcraft_doc::{IDENTITY, Mat, ModelBody, ModelState, marked, mat_inverse, mat_mul};
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::measurements::{
-    MeasurementAddParams, MeasurementDeleteParams, MeasurementDeleted, MeasurementEditParams, MeasurementItem, MeasurementItemKind, MeasurementList,
-    MeasurementListParams, MeasurementParameter, MeasurementPick, MeasurementRow, MeasurementState as State, MeasurementValue as Measure,
+    MeasurementAddParams, MeasurementCutPlane, MeasurementDeleteParams, MeasurementDeleted, MeasurementEditParams, MeasurementItem,
+    MeasurementItemKind, MeasurementList, MeasurementListParams, MeasurementParameter, MeasurementPick, MeasurementRow, MeasurementState as State,
+    MeasurementValue as Measure,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Sel, Session};
@@ -46,19 +48,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure")
         .contract(&ADD)
         .output(output_schema_for::<MeasurementRow>)
-        .params("name?; value: distance|center_distance|max_distance|angle (of two items) or diameter|radius|length|area|volume|angle (of one); items: one or two of {type: face|edge|body, body, at?: [x,y,z] on the face or edge, index?} → the measurement, as measurement.list gives it"),
+        .params("name?; value: distance|center_distance|max_distance|angle (of two items) or diameter|radius|length|area|volume|angle (of one) or cut_area (of a body, with cut); items: one or two of {type: face|edge|body, body, at?: [x,y,z] on the face or edge, index?}; cut?: {plane, offset? or at?} as in inspect.section.measure (a construction plane is followed, and an expression is kept), or {section: the id of a plane on show, point?: [x,y,z] on the cut} → the measurement, as measurement.list gives it"),
     CommandSpec::new("measurement.list", "List Kept Measurements", crate::checked!("measurement.list", list))
         .icon("list")
         .contract(&LIST)
         .output(output_schema_for::<MeasurementList>)
         .noundo()
         .read_only()
-        .params("→ measurements: [{id, name, value, state: ok|not_now|lost|unchecked, mm? or deg? or mm2? or mm3?, exact?, from?, to?, why?, items: [{type, body, index?, at?, name?, occurrence?, state}]}], measured in the design as it is shown now"),
+        .params("→ measurements: [{id, name, value, state: ok|not_now|lost|unchecked, mm? or deg? or mm2? or mm3?, exact?, from?, to?, why?, items: [{type, body, index?, at?, name?, occurrence?, state}], cut?: {follows?, offset, origin?, normal?}}], measured in the design as it is shown now"),
     CommandSpec::new("measurement.edit", "Edit Kept Measurement", crate::checked!("measurement.edit", edit))
         .icon("edit")
         .contract(&EDIT)
         .output(output_schema_for::<MeasurementRow>)
-        .params("measurement: id; name?: the new name; items?: what to measure from now on, as in measurement.add → the measurement, as measurement.list gives it"),
+        .params("measurement: id; name?: the new name; items?, cut?: what to measure from now on, as in measurement.add → the measurement, as measurement.list gives it"),
     CommandSpec::new("measurement.delete", "Delete Kept Measurement", crate::checked!("measurement.delete", delete))
         .icon("delete")
         .contract(&DELETE)
@@ -105,6 +107,8 @@ pub(super) struct Stood {
     pub(super) edge: Option<usize>,
     pub(super) at: Option<Vec3>,
     pub(super) path: Vec<u64>,
+    /// Where the component the item is kept in was placed.
+    place: Option<Mat>,
     /// The body as the design showed it there, and its own coordinates to the world's.
     pub(super) shown: ModelBody,
     pub(super) frame: Mat,
@@ -129,6 +133,7 @@ pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
             edge: spot.index.filter(|_| item.kind == "edge"),
             at: spot.at.map(Vec3::from),
             path: spot.placed.path.clone(),
+            place: scene.placement_of(item.component, &item.path).copied(),
             shown: scene.world.body(&spot.placed.world)?.clone(),
             frame: spot.placed.frame,
         })
@@ -143,17 +148,41 @@ pub(super) fn follow(s: &mut Session, stood: &[Option<Stood>], mut change: impl 
         return;
     }
     let mut measurements = s.doc.measurements.clone();
-    for (item, was) in measurements.iter_mut().flat_map(|m| m.items.iter_mut()).zip(stood) {
-        let Some(was) = was else { continue };
-        let path = item.path.clone();
-        change(item, was);
-        if item.path != path {
-            item.placed = placed_name(s, &item.path);
+    let mut stood = stood.iter();
+    for m in &mut measurements {
+        for item in &mut m.items {
+            let Some(Some(was)) = stood.next() else { continue };
+            let before = item.clone();
+            change(item, was);
+            if item.path != before.path {
+                item.placed = placed_name(s, &item.path);
+            }
+            if let Some(cut) = &mut m.cut {
+                carry_cut(s, cut, &before, item, was);
+            }
         }
     }
     if measurements != s.doc.measurements {
         s.doc_mut().measurements = measurements;
         follow_steps(s);
+    }
+}
+
+/// The plane that cuts the body of `item`, picked as `before`, stays where the design shows it, in
+/// whatever component the body is now. What it follows goes along when that is there too.
+fn carry_cut(s: &Session, cut: &mut MeasuredCut, before: &MeasuredItem, item: &MeasuredItem, was: &Stood) {
+    let now = s.placed_document().stored_path_placement(&item.path).filter(|_| item.component != before.component);
+    if let (Some((_, now)), Some(was)) = (now, was.place)
+        && let Some(back) = mat_inverse(&now)
+    {
+        cut.take_along(&mat_mul(&back, &was));
+    }
+    let Some(on) = cut.support.as_mut().filter(|on| on.component == before.component && on.path == before.path) else { return };
+    if on.output.as_ref().is_some_and(|body| *body == before.body) && on.feature == before.maker {
+        (on.output, on.feature) = (Some(item.body.clone()), item.maker);
+        (on.component, on.path) = (item.component, item.path.clone());
+    } else if s.doc.feature(on.feature).is_some_and(|f| f.component == item.component) {
+        (on.component, on.path) = (item.component, item.path.clone());
     }
 }
 
@@ -187,7 +216,7 @@ fn placed_name(s: &Session, path: &[u64]) -> String {
 
 /// `kept` measured now.
 fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<MeasurementRow> {
-    let items: Vec<Stand> = kept.items.iter().take(3).map(|i| stand(&s.doc, scene, i)).collect();
+    let stands = stands(&s.doc, scene, kept);
     let mut row = MeasurementRow {
         id: kept.id,
         name: kept.name.clone(),
@@ -203,15 +232,16 @@ fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<Measurement
         why: None,
         parameter: None,
         items: Vec::new(),
+        cut: None,
     };
-    if let Some((at, why)) = missing(&items) {
+    if let Some((at, why)) = stands.missing() {
         (row.state, row.why) = (state(at), Some(why));
     } else {
-        match measure_changed(&s.measured_cache, scene, kept, &items) {
+        match measure_changed(&s.measured_cache, scene, kept, &stands) {
             Ok(number) => {
                 let into = match kept.value.as_str() {
                     "angle" => &mut row.deg,
-                    "area" => &mut row.mm2,
+                    "area" | CUT_AREA => &mut row.mm2,
                     "volume" => &mut row.mm3,
                     _ => &mut row.mm,
                 };
@@ -223,15 +253,21 @@ fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<Measurement
             Err(MeasureError::Failed(why)) => (row.state, row.why) = (State::Unchecked, Some(why)),
         }
     }
-    row.items = kept.items.iter().zip(items).map(|(item, stand)| item_row(item, stand)).collect();
+    let at = stands.cut.and_then(std::result::Result::ok);
+    let plain = |v: Vec3| [v.x + 0.0, v.y + 0.0, v.z + 0.0];
+    row.cut = kept.cut.as_ref().map(|cut| MeasurementCutPlane {
+        follows: cut.support.as_ref().map(|on| s.section_support_label(on)),
+        offset: cut.offset.clone(),
+        origin: at.map(|p| plain(p.origin)),
+        normal: at.map(|p| plain(p.normal())),
+    });
+    row.items = kept.items.iter().zip(stands.items).map(|(item, stand)| item_row(item, stand)).collect();
     Ok(row)
 }
 
 /// The step `kept` is measured after as a parameter: the earliest one from which it is there and
 /// gives the number it gives at the end. Or why it can't be a parameter.
 fn step_of(s: &Session, kept: &KeptMeasurement) -> std::result::Result<u64, String> {
-    /// Most steps the number is worked out at on the way back.
-    const TRIES: usize = 64;
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let results = s.model.results.iter().take(marker).filter(|r| !r.skipped);
     let steps: Vec<(u64, Arc<ModelState>)> = results.map(|r| (r.id, r.state.clone())).collect();
@@ -244,13 +280,16 @@ fn step_of(s: &Session, kept: &KeptMeasurement) -> std::result::Result<u64, Stri
     let scene = Scene::after(&s.doc, &steps).ok_or("the design has no body yet")?;
     let end = gauge_one(&s.doc, &s.measured_cache, &scene, kept)?;
     drop(scene);
-    let geometry = |n: usize, bodies: &[String]| -> Option<Vec<(u64, u64)>> {
+    let follows = kept.cut.as_ref().and_then(|cut| cut.support.as_ref());
+    // Its bodies, and where the plane of a cut is that follows something.
+    let geometry = |n: usize, bodies: &[String]| -> Option<(Vec<(u64, u64)>, Option<Mat>)> {
         let state = &steps.get(n.checked_sub(1)?)?.1;
-        bodies.iter().map(|b| state.body(b).and_then(|b| Some((b.feature, b.geometry_key()?)))).collect()
+        let bodies = bodies.iter().map(|b| state.body(b).and_then(|b| Some((b.feature, b.geometry_key()?)))).collect::<Option<_>>()?;
+        Some((bodies, follows.map(|on| support_frame(&s.doc, state, on, &IDENTITY)).map_or(Some(None), |frame| frame.map(Some))?))
     };
     let (mut found, mut bodies) = (last, at(last).map(|(_, b)| b).unwrap_or_default());
     let mut n = last;
-    for _ in 0..TRIES {
+    loop {
         // Back over the steps that left its bodies alone, to the last one that did not.
         let now = geometry(n, &bodies);
         while n > 1 && now.is_some() && geometry(n - 1, &bodies) == now {
@@ -437,8 +476,11 @@ pub enum NotKept {
     Construction,
     /// A face or an edge of a mesh body.
     Mesh,
-    /// The cut face of a section, or an edge or a corner of one, which go with the section.
+    /// The cut face of a section, or an edge or a corner of one, which go with the section. The
+    /// area of a whole cut can be kept ([`Session::cut_area_item`]).
     CutFace,
+    /// The area of a cut face that is only a part of the cut of its body.
+    CutPart,
 }
 
 impl Session {
@@ -470,6 +512,16 @@ impl Session {
         }
     }
 
+    /// What `measurement.add` and `measurement.edit` take to keep the area of the picked cut face
+    /// `sel`: the `items` and the `cut`. Only of a whole cut: that is what is kept.
+    pub fn cut_area_item(&self, sel: &Sel) -> std::result::Result<Value, NotKept> {
+        let Sel::CutFace { body, plane, point } = sel else { return Err(self.measurement_refusal(sel).unwrap_or(NotKept::CutFace)) };
+        if !self.cut_face_ready(sel).is_some_and(|face| face.is_ok_and(|face| face.is_whole())) {
+            return Err(NotKept::CutPart);
+        }
+        Ok(cut_area_of(body, *plane, *point))
+    }
+
     /// The picked `sel` as an item of `measurement.add`: the face or edge measured, and the point
     /// picked when it lies on it (a click on one half of a wall can stand for the other half).
     pub fn measurement_item(&self, sel: &Sel) -> std::result::Result<Value, NotKept> {
@@ -496,6 +548,12 @@ impl Session {
         }
         Ok(item)
     }
+}
+
+/// What `measurement.add` takes to keep the area where the plane `section` of the section on show cuts
+/// `body`, for a slice the cut that `point` is on.
+pub fn cut_area_of(body: &str, section: u64, point: Vec3) -> Value {
+    json!({"items": [{"type": "body", "body": body}], "cut": {"section": section, "point": [point.x, point.y, point.z]}})
 }
 
 /// Read a call's parameters, already checked against their contract.
@@ -528,6 +586,7 @@ fn free_name(s: &Session, measure: Measure) -> String {
         Measure::Length => "Length",
         Measure::Area => "Area",
         Measure::Volume => "Volume",
+        Measure::CutArea => "Cut area",
     };
     let taken: std::collections::HashSet<&str> = s.doc.measurements.iter().map(|m| m.name.as_str()).collect();
     (1..=taken.len() + 1).map(|n| format!("{base} {n}")).find(|n| !taken.contains(n.as_str())).unwrap_or_else(|| base.to_string())
@@ -555,7 +614,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let scene = scene_of(s)?;
     let items = capture(s, &scene, &given.items, CMD)?;
     let value = serde_json::to_value(given.value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-    let mut kept = KeptMeasurement { id: ObjectId::numbered(0), name, value, items, param: None, after: None };
+    let mut kept = KeptMeasurement { id: ObjectId::numbered(0), name, value, items, cut: None, param: None, after: None };
+    kept.cut = cut_of(s, &scene, &kept, given.cut.is_some().then(|| p.get("cut")).flatten(), CMD)?;
     let mut row = measured(s, &scene, &kept, CMD)?;
     // What can't be a parameter is kept all the same: the row says why.
     if let Ok(after) = step_of(s, &kept) {
@@ -567,6 +627,21 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     d.measurements.push(kept.clone());
     row.parameter = Some(parameter(s, &mut Steps::default(), &kept, row.exact));
     reply(row, CMD)
+}
+
+/// The plane `given` names for the body of `kept`: only a cut has one, and always one.
+fn cut_of(s: &Session, scene: &Scene, kept: &KeptMeasurement, given: Option<&Value>, cmd: &str) -> Result<Option<Box<MeasuredCut>>> {
+    let cut = match (kept.value == CUT_AREA, given) {
+        (false, None) => return Ok(None),
+        (false, Some(_)) => return Err(bad(cmd, "`cut` goes with the value `cut_area`")),
+        (true, None) => return Err(bad(cmd, "`cut_area` needs `cut`, the plane that cuts the body")),
+        (true, Some(cut)) => cut,
+    };
+    let [body] = kept.items.as_slice() else { return Err(bad(cmd, "`cut_area` is measured of one body")) };
+    if body.kind != "body" {
+        return Err(bad(cmd, "`cut_area` is measured of a body, not of a face or an edge"));
+    }
+    super::section::kept_cut(s, scene, body, cut, cmd).map(|cut| Some(Box::new(cut)))
 }
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -600,7 +675,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "measurement.edit";
     let given: MeasurementEditParams = read(p, CMD)?;
     let i = index_of(s, given.measurement, CMD)?;
-    if given.name.is_none() && given.items.is_none() {
+    let repicked = given.items.is_some() || given.cut.is_some();
+    if given.name.is_none() && !repicked {
         return Err(bad(CMD, "give its new `name`, or the `items` to measure from now on"));
     }
     let mut kept = s.doc.measurements.get(i).cloned().ok_or_else(|| bad(CMD, "no such measurement"))?;
@@ -608,18 +684,24 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         kept.name = checked_name(name, CMD)?;
     }
     let scene = scene_of(s)?;
-    let mut row = match &given.items {
-        Some(items) => {
-            kept.items = capture(s, &scene, items, CMD)?;
-            measured(s, &scene, &kept, CMD)?
-        }
-        // A lost one can be renamed.
-        None => row(s, &scene, &kept)?,
-    };
+    let place = |kept: &KeptMeasurement| kept.items.first().map(|item| (item.component, item.path.clone()));
+    let was = place(&kept);
+    if let Some(items) = &given.items {
+        kept.items = capture(s, &scene, items, CMD)?;
+    }
+    if given.cut.is_some() {
+        kept.cut = cut_of(s, &scene, &kept, p.get("cut"), CMD)?;
+    } else if kept.cut.is_some() && place(&kept) != was {
+        return Err(bad(CMD, "this body is in another component than the one it was: give `cut` too, the plane that cuts it"));
+    } else if kept.cut.is_some() && kept.items.first().is_some_and(|item| item.kind != "body") {
+        return Err(bad(CMD, "`cut_area` is measured of a body, not of a face or an edge"));
+    }
+    // A lost one can be renamed.
+    let mut row = if repicked { measured(s, &scene, &kept, CMD)? } else { row(s, &scene, &kept)? };
     drop(scene);
     let old = kept.param.clone();
     // Measured where it was before, if what was picked now is there: what uses it stays after it.
-    let stays = old.is_some() && (given.items.is_none() || Steps::default().measure(s, &kept).is_ok());
+    let stays = old.is_some() && (!repicked || Steps::default().measure(s, &kept).is_ok());
     if !stays {
         match step_of(s, &kept) {
             Ok(after) => kept.after = Some(after),
@@ -647,7 +729,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(slot) = next.measurements.get_mut(i) {
         *slot = kept.clone();
     }
-    if given.items.is_some() {
+    if repicked {
         next.check_driven_timeline()?;
     }
     *s.doc_mut() = next;

@@ -2,66 +2,9 @@
 //! visibility, face index or nearest-point search participates in a rebuild.
 use crate::Session;
 use crate::schema::section::SectionReference;
-use cad_values::Plane;
-use solidcraft_doc::saved_sections::{SavedSectionPlane, SectionGeometry as Geometry, SectionSupport};
-use solidcraft_doc::{Document, Mat, ModelBody, construct, expr::Kind, joints, map_plane, naming};
+use solidcraft_doc::saved_sections::{SavedSectionPlane, SectionGeometry as Geometry, SectionSupport, support_frame, unique};
+use solidcraft_doc::{Document, Mat, construct, expr::Kind, naming};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::SketchPlane;
-
-fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
-    let first = values.next()?;
-    values.next().is_none().then_some(first)
-}
-
-/// The face called `name`, when only one can be meant. A whole face that was split since has no such
-/// face: any of its pieces could be. A face that was a piece already when it was picked (one step of
-/// a lip, one side of a slotted top) has a name of its own, from the faces around that piece, and is
-/// found by it until it is split again; pieces only a number tells apart are not.
-fn named_face(names: &[String], name: &str) -> Option<usize> {
-    let stem = naming::strip_piece(name);
-    let piece = stem != name && name.ends_with(']');
-    let same = |n: &str| {
-        if piece { n.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('#')) } else { naming::strip_piece(n) == stem }
-    };
-    let i = unique(names.iter().enumerate().filter(|(_, n)| same(n)))?.0;
-    (!name.is_empty() && names.get(i)? == name).then_some(i)
-}
-
-fn topology(body: &ModelBody, geometry: &Geometry) -> Option<Plane> {
-    let axis = |(origin, dir)| Plane::from_normal(origin, construct::canonical_dir(dir));
-    match geometry {
-        Geometry::Face(name) | Geometry::Bore(name) => {
-            let i = named_face(&naming::face_names(body), name).filter(|&i| naming::face_name_exact(body, i))?;
-            if matches!(geometry, Geometry::Face(_)) {
-                return body.body.face_plane(i);
-            }
-            let surface = solidcraft_kernel::face_surface(&body.body, i).filter(|s| !s.is_lemon());
-            if let Some(line) = surface.and_then(|s| solidcraft_kernel::datum::surface_axis(s).ok()) {
-                return axis(line);
-            }
-            // A flat face with no construction plane, as a shell, lip, rest or snap fit leaves:
-            // its surface as it is now, facing out of the body.
-            match body.body.sketch_plane_of_face(i) {
-                SketchPlane::Flat(plane) => Some(plane),
-                _ => None,
-            }
-        }
-        Geometry::Edge(name) => {
-            let names = naming::edge_names(body);
-            let stem = naming::strip_edge_piece(name);
-            let i = unique(names.iter().enumerate().filter(|(_, n)| naming::strip_edge_piece(n) == stem))?.0;
-            if name.is_empty() || names.get(i)? != name {
-                return None;
-            }
-            let faces = body.body.topology().edge_faces(i);
-            if faces.is_empty() || faces.iter().any(|&face| !naming::face_name_exact(body, face)) {
-                return None;
-            }
-            axis(construct::line_of_edge(body, i).ok()?)
-        }
-        _ => None,
-    }
-}
 
 impl Session {
     pub fn saved_section_plane(&self, saved: u64, plane: u64) -> Option<&SavedSectionPlane> {
@@ -112,31 +55,7 @@ impl Session {
     /// design as it is shown ([`Session::placed_document`]).
     fn section_support_frame(&self, doc: &Document, support: &SectionSupport) -> Option<Mat> {
         let placement = doc.path_transform(support.component, &support.path)?;
-        let st = self.model.state();
-        let base = match &support.geometry {
-            Geometry::Plane | Geometry::Axis => {
-                let f = doc.feature(support.feature)?;
-                if f.component != support.component || f.suppressed {
-                    return None;
-                }
-                let datum = st.construct.iter().find(|c| c.feature == support.feature)?;
-                let local = match (&support.geometry, &datum.geom) {
-                    (Geometry::Plane, construct::ConstructGeom::Plane(p)) => *p,
-                    (Geometry::Axis, construct::ConstructGeom::Axis { origin, dir }) => Plane::from_normal(*origin, *dir)?,
-                    _ => return None,
-                };
-                map_plane(&placement, &local)?
-            }
-            geometry => {
-                let body = unique(st.bodies.iter().filter(|b| {
-                    b.feature == support.feature
-                        && doc.model_body_component(b) == support.component
-                        && support.output.as_ref().is_none_or(|key| key == &b.name)
-                }))?;
-                map_plane(&doc.placed_body_frame(body, &placement), &topology(body, geometry)?)?
-            }
-        };
-        joints::frame_of(base.origin, base.normal(), Some(base.x))
+        support_frame(doc, &self.model.state(), support, &placement)
     }
 
     pub fn section_support_label(&self, support: &SectionSupport) -> String {

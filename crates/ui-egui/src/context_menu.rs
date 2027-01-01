@@ -412,9 +412,9 @@ pub struct MenuState {
     pub over_geometry: bool,
     /// The plane under the cursor when the viewport menu opened: it offers a sketch on it.
     pub plane: Option<String>,
-    /// The section plane whose cut face was under the cursor when the viewport menu opened: it
-    /// offers to turn it off.
-    pub section_plane: Option<u64>,
+    /// The cut face that was under the cursor when the viewport menu opened, by the section plane it
+    /// is in, its body and the point: it offers to turn the plane off and to keep the cut's area.
+    pub cut_face: Option<(u64, String, cad_values::Vec3)>,
     /// The face under the cursor when the viewport menu opened: Section View cuts on its plane.
     pub face: Option<Sel>,
     /// The sketch of the profile under the cursor when the viewport menu opened. With several
@@ -1704,9 +1704,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     }
     // A section's cut face: face it, edit its plane, or turn it off (the whole section when it has only
     // that one).
-    if let Some(plane) = app.menu.section_plane.filter(|id| app.session.section.iter().any(|c| c.id == *id)) {
+    if let Some((plane, body, point)) = app.menu.cut_face.as_ref().filter(|(id, ..)| app.session.section.iter().any(|c| c.id == *id)) {
         // A name of its own: a flat face still selected has its Look At further down.
         v.push(act("ui.lookAtSection", "Look At Section", "lookat").with(json!({ "section": plane })));
+        v.push(act("ui.keepCutArea", "Keep Cut Area", "measure").with(solidcraft_engine::cmd::cut_area_of(body, *plane, *point)));
         v.push(act("ui.editSectionView", "Edit Section View", "section").with(json!({ "plane": plane })));
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
         v.push(Item::sep());
@@ -4351,7 +4352,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         }
         _ => None,
     };
-    app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
+    app.menu.cut_face = crate::view_pick::cut_face_at(app, at);
     let (hit, under) = hover.and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();
     app.menu.profile_sketch = match &under {
@@ -4430,7 +4431,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.picked = None;
     app.menu.over_geometry = false;
     app.menu.note_at = None;
-    app.menu.section_plane = None;
+    app.menu.cut_face = None;
     app.menu.face = None;
     app.menu.profile_sketch = None;
     app.menu.plane = None;
@@ -5187,6 +5188,7 @@ mod tests {
             "ui.sectionViewOff",
             "ui.removeSectionPlane",
             "ui.editSection",
+            "ui.keepCutArea",
             "ui.editSectionView",
             "ui.sectionVisible",
             "ui.fit",

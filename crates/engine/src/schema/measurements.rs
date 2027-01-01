@@ -5,12 +5,14 @@ use serde::de::{Error as _, IntoDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use solidcraft_doc::ids::ObjectId;
 
-use super::types::{Point3, present};
+use super::section::Plane;
+use super::types::{LengthExpr, Point3, present};
 
 /// What a kept measurement measures of its items, as `inspect.measure` gives it. Two items:
 /// `distance` (the closest), `center_distance` (between centres or axes), `max_distance` (the
 /// farthest) and `angle`. One item: `diameter` and `radius` (a circle, an arc, a round face),
-/// `length` (an edge), `area` (a face), `volume` (a closed body) and `angle` (an arc's sweep).
+/// `length` (an edge), `area` (a face), `volume` (a closed body), `angle` (an arc's sweep) and
+/// `cut_area` (where the plane `cut` cuts a closed body).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeasurementValue {
@@ -23,6 +25,7 @@ pub enum MeasurementValue {
     Length,
     Area,
     Volume,
+    CutArea,
 }
 
 /// The kind of thing a kept measurement measures.
@@ -39,7 +42,7 @@ pub enum MeasurementItemKind {
 fn kept_kind<'de, D: Deserializer<'de>>(given: D) -> Result<MeasurementItemKind, D::Error> {
     let word = String::deserialize(given)?;
     if matches!(word.as_str(), "cut_face" | "cut_edge" | "cut_vertex") {
-        return Err(D::Error::custom(crate::cut_face::NOT_KEPT));
+        return Err(D::Error::custom(format!("{}: keep the area of a cut as `cut_area` of the body", crate::cut_face::NOT_KEPT)));
     }
     MeasurementItemKind::deserialize(IntoDeserializer::<D::Error>::into_deserializer(word.as_str()))
 }
@@ -62,6 +65,28 @@ pub struct MeasurementPick {
     pub index: Option<usize>,
 }
 
+/// The plane that cuts the body of a `cut_area`: a `plane` as `inspect.section.measure` takes it,
+/// or a plane of the `section` on show.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasurementCut {
+    /// XY/XZ/YZ, construction name/id, or {origin?,normal}. The measurement follows a construction
+    /// plane; any other plane stays where it is in the component of the body.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Plane")]
+    pub plane: Option<Plane>,
+    /// Signed distance against the plane's normal, in design units or an expression, which is
+    /// kept. It can't use what is measured in the model.
+    pub offset: Option<LengthExpr>,
+    /// World coordinate on a named plane's normal axis; mutually exclusive with offset.
+    pub at: Option<LengthExpr>,
+    /// In place of `plane`: a plane of the section on show, by its id (`inspect.section`). One of a
+    /// saved section that follows something is followed.
+    pub section: Option<u64>,
+    /// With `section`: a point on the cut (mm). A slice cuts twice, and this says which cut it is.
+    pub point: Option<Point3>,
+}
+
 /// Keep a measurement with the design. What is measured is saved, never the number:
 /// `measurement.list` measures it again in the design as it is then.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -74,6 +99,9 @@ pub struct MeasurementAddParams {
     /// The one or two things to measure.
     #[schemars(length(min = 1, max = 2))]
     pub items: Vec<MeasurementPick>,
+    /// For `cut_area`, and only for it: the plane that cuts the body.
+    #[serde(default)]
+    pub cut: Option<MeasurementCut>,
 }
 
 /// Measure every kept measurement in the design as it is shown now (takes nothing).
@@ -94,6 +122,9 @@ pub struct MeasurementEditParams {
     #[serde(default)]
     #[schemars(length(min = 1, max = 2))]
     pub items: Option<Vec<MeasurementPick>>,
+    /// The plane to cut the body with from now on, as in `measurement.add`.
+    #[serde(default)]
+    pub cut: Option<MeasurementCut>,
 }
 
 /// Delete a kept measurement.
@@ -144,6 +175,23 @@ pub struct MeasurementItem {
     pub state: MeasurementState,
 }
 
+/// The plane that cuts the body of a kept `cut_area`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementCutPlane {
+    /// The construction plane, axis, face or edge it follows, by name. Absent: it stays where it is
+    /// in the component of the body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
+    /// How far it is moved against its normal: a length, or an expression.
+    pub offset: String,
+    /// A point on it now (mm), where the design shows it. Absent when it is not there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[f64; 3]>,
+    /// Its unit normal now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[f64; 3]>,
+}
+
 /// A kept measurement measured now. Only one whose `state` is `ok` has a number, in the field its
 /// unit names; any other says `why` and never the number it had before.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -184,6 +232,9 @@ pub struct MeasurementRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter: Option<MeasurementParameter>,
     pub items: Vec<MeasurementItem>,
+    /// The plane of a `cut_area`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut: Option<MeasurementCutPlane>,
 }
 
 /// A kept measurement as a read-only parameter: expressions of the steps after `after` can use it.

@@ -931,7 +931,15 @@ joint.edit .offset_y LengthExpr
 joint.edit .translate_world Point3
 markup.add .at Point3
 markup.edit .at Point3
+measurement.add .cut<MeasurementCut>.at LengthExpr
+measurement.add .cut<MeasurementCut>.offset LengthExpr
+measurement.add .cut<MeasurementCut>.plane<Plane>.origin Point3
+measurement.add .cut<MeasurementCut>.point Point3
 measurement.add .items[]<MeasurementPick>.at Point3
+measurement.edit .cut<MeasurementCut>.at LengthExpr
+measurement.edit .cut<MeasurementCut>.offset LengthExpr
+measurement.edit .cut<MeasurementCut>.plane<Plane>.origin Point3
+measurement.edit .cut<MeasurementCut>.point Point3
 measurement.edit .items[]<MeasurementPick>.at Point3
 mesh.convert .tolerance LengthExpr
 mesh.section_stack .from LengthExpr

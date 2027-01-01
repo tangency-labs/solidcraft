@@ -14,12 +14,17 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use cad_values::Plane;
+
 use crate::Document;
-use crate::expr::{Kind, Value};
+use crate::expr::{self, Kind, Value};
 use crate::ids::ObjectId;
+use crate::saved_sections::SectionSupport;
 
 /// Most measurements a design keeps.
 pub const MAX_MEASUREMENTS: usize = 1000;
+/// The value of a kept cut: the area where a plane cuts a body.
+pub const CUT_AREA: &str = "cut_area";
 /// Longest name a measurement may have (characters).
 pub const MAX_MEASUREMENT_NAME_CHARS: usize = 128;
 
@@ -37,6 +42,9 @@ pub struct KeptMeasurement {
     /// The one or two things measured, in the order they were picked.
     #[serde(default)]
     pub items: Vec<MeasuredItem>,
+    /// The plane that cuts the body, for a `cut_area` (#45318).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Box<MeasuredCut>>,
     /// The read-only parameter it is in expressions (#14145). None: it can't be one, or an older
     /// version kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -45,6 +53,33 @@ pub struct KeptMeasurement {
     /// step was deleted, and none came before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
+}
+
+/// The plane a kept cut is in: a plane of the design, moved against its normal by `offset` as
+/// `inspect.section` moves a cut.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredCut {
+    /// The construction plane, face, axis or edge the plane follows. None: it stays where it is in
+    /// the component of the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<SectionSupport>,
+    /// The plane before it is moved, in the coordinates of the support, or else of the component
+    /// the body was picked in.
+    pub plane: Plane,
+    /// How far it is moved, with its unit or as an expression of parameters.
+    pub offset: String,
+}
+
+impl MeasuredCut {
+    /// Take a plane that follows nothing along `by`, where its component's coordinates are others.
+    pub fn take_along(&mut self, by: &crate::Mat) {
+        if self.support.is_none()
+            && !crate::is_identity(by)
+            && let Some(plane) = crate::map_plane(by, &self.plane)
+        {
+            self.plane = plane;
+        }
+    }
 }
 
 /// A face, an edge or a body a kept measurement measures.
@@ -99,7 +134,7 @@ impl KeptMeasurement {
         Some(match self.value.as_str() {
             "distance" | "center_distance" | "max_distance" | "diameter" | "radius" | "length" => Kind::Length,
             "angle" => Kind::Angle,
-            "area" => Kind::Area,
+            "area" | CUT_AREA => Kind::Area,
             "volume" => Kind::Volume,
             _ => return None,
         })
@@ -107,7 +142,18 @@ impl KeptMeasurement {
 
     /// Whether `other` gives the same number of the same model.
     pub(crate) fn measures_as(&self, other: &KeptMeasurement) -> bool {
-        self.value == other.value && self.after == other.after && self.items == other.items
+        self.value == other.value && self.after == other.after && self.items == other.items && self.cut == other.cut
+    }
+
+    /// The names the distance of its cut reads.
+    pub(crate) fn reads(&self) -> Vec<String> {
+        self.cut.as_ref().map(|cut| expr::references(&cut.offset)).unwrap_or_default()
+    }
+
+    /// The placements it names: of each item, and of what its cut follows.
+    pub fn paths_mut(&mut self) -> impl Iterator<Item = &mut Vec<u64>> {
+        let support = self.cut.as_mut().and_then(|cut| cut.support.as_mut());
+        self.items.iter_mut().map(|item| &mut item.path).chain(support.map(|support| &mut support.path))
     }
 }
 
@@ -208,10 +254,38 @@ impl Document {
     /// Whether the kept measurements the design uses measure the same things in `other`, under the
     /// same names.
     pub fn same_measured_inputs(&self, other: &Document) -> bool {
-        self.measurements == other.measurements || {
+        let same = self.measurements == other.measurements || {
             let (a, b) = (self.measured_in_use(), other.measured_in_use());
             a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.param == b.param && a.measures_as(b))
+        };
+        same && !self.cut_elsewhere(other)
+    }
+
+    /// Whether a cut the design uses can be another one in `other` because its component has the body
+    /// elsewhere, as after an import read again: that is no part of the model.
+    fn cut_elsewhere(&self, other: &Document) -> bool {
+        let same = self.body_offsets == other.body_offsets && self.body_components == other.body_components;
+        !same && self.measured_in_use().iter().any(|m| m.cut.is_some())
+    }
+
+    /// How far the plane of `cut` is moved now (mm). What the model measures is no part of it: that
+    /// number would have to wait for the model, which may wait for this one.
+    pub fn cut_distance(&self, cut: &MeasuredCut) -> std::result::Result<f64, String> {
+        let mut pending = expr::references(&cut.offset);
+        if !pending.is_empty() {
+            let defined: BTreeMap<String, Vec<String>> =
+                self.all_param_exprs().into_iter().map(|(name, e, _)| (name, expr::references(&e))).collect();
+            let mut seen = HashSet::new();
+            while let Some(name) = pending.pop() {
+                if self.is_driven_param(&name) {
+                    return Err(format!("the distance of its plane uses `{name}`, which is measured in the model"));
+                }
+                if seen.insert(name.clone()) {
+                    pending.extend(defined.get(&name).into_iter().flatten().cloned());
+                }
+            }
         }
+        self.eval(&cut.offset, Kind::Length).map_err(|e| format!("the distance of its plane can't be worked out: {e}"))
     }
 
     /// A deleted step takes no measurement with it: one measured after it is measured after the

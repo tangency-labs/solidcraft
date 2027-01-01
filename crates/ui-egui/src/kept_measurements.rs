@@ -117,14 +117,15 @@ impl<'a> Keep<'a> {
         }
     }
 
-    /// The Keep button of a value of `item` (of all the picks: `None`), off where the design can't
+    /// The Keep button of `value` of `item` (of all the picks: `None`), off where the design can't
     /// find a pick again.
-    pub(crate) fn action(&self, item: Option<usize>) -> Option<ReadoutAction> {
+    pub(crate) fn action(&self, item: Option<usize>, value: Option<&str>) -> Option<ReadoutAction> {
         let picks = self.of(item);
-        if picks.is_empty() {
-            return None;
-        }
-        let refused = picks.iter().find_map(|pick| self.app.session.measurement_refusal(pick));
+        let refused = match picks {
+            [] => return None,
+            [cut @ Sel::CutFace { .. }] if value == Some("area") => self.app.session.cut_area_item(cut).err(),
+            _ => picks.iter().find_map(|pick| self.app.session.measurement_refusal(pick)),
+        };
         Some(ReadoutAction {
             key: "keep",
             label: tr!("measure.keep").to_owned(),
@@ -136,8 +137,18 @@ impl<'a> Keep<'a> {
 
     /// `measurement.add`'s parameters for `value` of `item`.
     pub(crate) fn params(&self, value: &str, item: Option<usize>) -> Option<Value> {
-        Some(json!({"value": value, "items": items(self.app, self.of(item)).ok()?}))
+        let picks = self.of(item);
+        if let [cut @ Sel::CutFace { .. }] = picks {
+            return (value == "area").then(|| cut_area(self.app.session.cut_area_item(cut).ok()?)).flatten();
+        }
+        Some(json!({"value": value, "items": items(self.app, picks).ok()?}))
     }
+}
+
+/// `measurement.add`'s parameters for the area of the cut `of`.
+fn cut_area(mut of: Value) -> Option<Value> {
+    of.as_object_mut()?.insert("value".into(), json!("cut_area"));
+    Some(of)
 }
 
 /// `picks` as the items of `measurement.add`.
@@ -153,6 +164,7 @@ fn not_kept(why: NotKept) -> &'static str {
         NotKept::Construction => tr!("measure.keep_no_construction"),
         NotKept::Mesh => tr!("measure.keep_no_mesh"),
         NotKept::CutFace => tr!("measure.keep_no_cut_face"),
+        NotKept::CutPart => tr!("measure.keep_no_cut_part"),
     }
 }
 
@@ -169,11 +181,20 @@ pub(crate) fn keep(app: &mut SolveApp, d: &mut Dialog, params: Value) {
     }
 }
 
+/// Keep the area of the cut `of` a menu was opened on, under the name the command gives it. One
+/// that can't be kept says why in the status bar, as any command does.
+pub(crate) fn keep_cut_area(app: &mut SolveApp, of: Value) {
+    if let Some(Ok(row)) = cut_area(of).map(|params| change(app, "measurement.add", params)) {
+        app.set_localized_status(tr!("measure.keep_done", name = row["name"].as_str().unwrap_or_default()), false);
+    }
+}
+
 /// Run a `measurement.*` command. It changes the list and nothing any measurement measures, so the
 /// numbers in hand stay good and only its own row is new. Not so where one the design uses in
 /// expressions is picked again: what uses it is built anew.
 fn change(app: &mut SolveApp, command: &str, params: Value) -> Result<Value, String> {
-    let rebuilds = !params["items"].is_null() && command == "measurement.edit" && !app.session.doc.measured_in_use().is_empty();
+    let repicked = !params["items"].is_null() || !params["cut"].is_null();
+    let rebuilds = repicked && command == "measurement.edit" && !app.session.doc.measured_in_use().is_empty();
     let before = Design::shown(&app.session);
     let reply = app.run(command, params).map_err(|e| crate::friendly_error(command, &e))?;
     let now = Design::shown(&app.session);
@@ -485,8 +506,14 @@ fn chosen_rows(
             (chosen.beside, chosen.shown) = (picks.to_vec(), None);
         }
         let two = *wanted(&kept.value).start() == 2;
-        let hint = if two { tr!("measure.kept_pick_two", name = &kept.name) } else { tr!("measure.kept_pick_one", name = &kept.name) };
-        let refused = picks.iter().find_map(|pick| app.session.measurement_refusal(pick)).map(not_kept);
+        let cut = kept.cut.is_some();
+        let hint = match (two, cut) {
+            (true, _) => tr!("measure.kept_pick_two", name = &kept.name),
+            (_, true) => tr!("measure.kept_pick_cut", name = &kept.name),
+            _ => tr!("measure.kept_pick_one", name = &kept.name),
+        };
+        let refusal = |pick: &Sel| if cut { app.session.cut_area_item(pick).err() } else { app.session.measurement_refusal(pick) };
+        let refused = picks.iter().find_map(refusal).map(not_kept);
         let ready = refused.is_none() && wanted(&kept.value).contains(&picks.len());
         let (mut take, mut cancel) = (false, false);
         host.show([Field::hint("measure_kept_pick", &hint)]);
@@ -496,8 +523,14 @@ fn chosen_rows(
         let buttons =
             vec![("measure:kept_use", tr!("measure.kept_use"), ready, &mut take), ("measure:kept_cancel", tr!("ui.cancel"), true, &mut cancel)];
         host.show_in_view([Field::control("measure_kept_picking", Control::Actions { buttons })], &mut chosen.shown);
-        if take && let Ok(items) = items(app, picks) {
-            act = Some(json!({"measurement": kept.id, "items": items}));
+        let taken = match picks.first().filter(|_| take) {
+            Some(pick) if cut => app.session.cut_area_item(pick).ok(),
+            Some(_) => items(app, picks).ok().map(|items| json!({"items": items})),
+            None => None,
+        };
+        if let Some(mut taken) = taken {
+            taken["measurement"] = json!(kept.id);
+            act = Some(taken);
         }
         if cancel {
             (chosen.picking, chosen.shown) = (false, None);
@@ -505,8 +538,8 @@ fn chosen_rows(
             host.request_repaint();
         }
     } else {
-        // Measure picks no whole bodies.
-        let body = kept.items.iter().any(|item| item.kind == "body");
+        // Measure picks no whole bodies, but the cut face of one.
+        let body = kept.cut.is_none() && kept.items.iter().any(|item| item.kind == "body");
         let name = chosen.name.trim();
         let renames = name != kept.name && KeptMeasurement::name_is_valid(name);
         let (mut rename, mut again) = (false, false);
@@ -529,7 +562,7 @@ fn chosen_rows(
             // What is still there stays picked when something else is missing.
             let found = row.map(measured_items).unwrap_or_default();
             crate::dialogs::clear_input(d, 0);
-            if found.len() < kept.items.len() {
+            if kept.cut.is_none() && found.len() < kept.items.len() {
                 for sel in found {
                     d.pick(&app.session, sel);
                 }

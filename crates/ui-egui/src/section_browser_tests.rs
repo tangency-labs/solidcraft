@@ -1957,6 +1957,26 @@ fn the_menu_of_a_cut_face_offers_select_other() {
     assert!(h.app.session.selection.is_empty());
 }
 
+/// Keep Cut Area in the menu of a cut face keeps the whole cut of its body (#45318), here both
+/// pieces beside the hole: (60 − 16) · 25 = 1100 mm². One that can't be kept says why.
+#[test]
+fn the_menu_of_a_cut_face_keeps_the_area_of_the_cut() {
+    let mut h = block_cut_through_its_hole();
+    let keep = |h: &mut Harness| {
+        h.step(&json!({"click": {"world": [5, 20, 5]}, "button": "right"})).unwrap();
+        h.step(&json!({"click": {"handle": "menu:ui.keepCutArea"}})).unwrap();
+        h.frames(3);
+    };
+    keep(&mut h);
+    assert_eq!(h.app.status.as_ref().unwrap().0, "Kept as Cut area 1");
+    let row = h.app.run("measurement.list", json!({})).unwrap()["measurements"][0].clone();
+    assert_eq!((&row["value"], &row["items"][0]["body"], &row["state"]), (&json!("cut_area"), &json!("Block"), &json!("ok")), "{row}");
+    assert!((row["mm2"].as_f64().unwrap() - 1100.0).abs() < 1e-6, "{row}");
+    assert_eq!(row["parameter"]["name"], "Cut_area_1", "{row}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.measurements.is_empty());
+}
+
 /// A cut face attached in the chat is struck through once the design has none there any more
 /// (#6620): that is found in the background, as nobody else asks for it. The block's cut reaches
 /// Z = 25, then only Z = 10.

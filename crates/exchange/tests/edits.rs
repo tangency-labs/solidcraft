@@ -231,6 +231,7 @@ fn a_kept_measurement_drives_a_later_feature() {
         name: "Hole".into(),
         value: "diameter".into(),
         items: vec![item],
+        cut: None,
         param: Some("Hole".into()),
         after: Some(hole),
     });
@@ -255,4 +256,48 @@ fn a_kept_measurement_drives_a_later_feature() {
     assert!((length(&Options::default()) - 12.0).abs() < 1e-9);
     let wider = Options::default().with_override("Bore", solidcraft_exchange::Override::Expression("4 mm".into()));
     assert!((length(&wider) - 16.0).abs() < 1e-9);
+}
+
+/// The area of a kept cut (#45318) sizes a later box there too: the plane is cut again in the model
+/// the parameter gives. The hole is ⌀6 in a 20 × 20 mm plate, then ⌀8.
+#[test]
+fn a_kept_cut_area_drives_a_later_feature() {
+    use solidcraft_doc::measurements::{CUT_AREA, KeptMeasurement, MeasuredCut, MeasuredItem};
+    let mut doc = holed_doc();
+    let (plate, hole) = (doc.features[0].id, doc.features[1].id);
+    doc.set_param("Bore", "3", Some("mm"), None).unwrap();
+    match &mut doc.features[1].kind {
+        solidcraft_doc::FeatureKind::Cylinder { radius, .. } => *radius = "Bore".into(),
+        other => panic!("{other:?}"),
+    }
+    let mut model = solidcraft_doc::Model::new();
+    model.evaluate(&doc);
+    let body = model.state().bodies[0].name.clone();
+    doc.measurements.push(KeptMeasurement {
+        id: solidcraft_doc::ids::ObjectId::numbered(900),
+        name: "Cut".into(),
+        value: CUT_AREA.into(),
+        items: vec![MeasuredItem { kind: "body".into(), body, maker: plate, ..Default::default() }],
+        cut: Some(Box::new(MeasuredCut { support: None, plane: cad_values::Plane::named("XY").unwrap(), offset: "-5 mm".into() })),
+        param: Some("Cut".into()),
+        after: Some(hole),
+    });
+    let bar = solidcraft_doc::FeatureKind::Box {
+        corner: solidcraft_doc::point_expr(cad_values::Vec3::new(50.0, 0.0, 0.0)),
+        length: "Cut / 10 mm".into(),
+        width: "10".into(),
+        height: "5".into(),
+        operation: solidcraft_doc::Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    doc.add_feature(bar, None).unwrap();
+    let design = open(&bytes(&doc)).unwrap();
+    let assert_length = |options: &Options, radius: f64| {
+        let (lo, hi) = bbox(&design.snapshot(options).unwrap().bodies[1]);
+        let want = (20.0 * 20.0 - std::f64::consts::PI * radius * radius) / 10.0;
+        assert!((hi[0] - lo[0] - want).abs() < 1e-7, "{radius}: {} is not {want}", hi[0] - lo[0]);
+    };
+    assert_length(&Options::default(), 3.0);
+    assert_length(&Options::default().with_override("Bore", solidcraft_exchange::Override::Expression("4 mm".into())), 4.0);
 }

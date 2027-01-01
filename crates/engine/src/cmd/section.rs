@@ -8,11 +8,12 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::cut_face::SECTION_JOIN;
 use crate::params::{bad, bool_, expr, expr_problem, str_, string_list};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
 use crate::{Result, SectionPlane, SectionState, Session};
+use solidcraft_doc::measured_at::Scene;
+use solidcraft_doc::measurements::{MeasuredCut, MeasuredItem};
 use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane, SectionAttachment};
 const SECTION: TypedContract<contract::SectionParams> = TypedContract::new();
 const SAVE: TypedContract<contract::SectionSaveParams> = TypedContract::new();
@@ -487,6 +488,86 @@ fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<
     Ok((origin - normal * offset, normal, axis))
 }
 
+/// The plane `cut` gives, as a measurement of the body of `item` keeps it: `cut` is `measurement.add`'s.
+pub(super) fn kept_cut(s: &Session, scene: &Scene, item: &MeasuredItem, cut: &Value, cmd: &str) -> Result<MeasuredCut> {
+    let given = |key: &str| cut.get(key).is_some_and(|v| !v.is_null());
+    let unclear = || bad(cmd, "the plane of `cut` can't be kept");
+    let world = if given("section") {
+        if ["plane", "offset", "at"].into_iter().any(given) {
+            return Err(bad(cmd, "`cut` takes a `plane` or a `section`, not both"));
+        }
+        let id = cut.get("section").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`section` must be the id of a plane of the section on show"))?;
+        let wall = match cut.get("point").filter(|v| !v.is_null()) {
+            Some(point) => {
+                let point = crate::params::vec3(point).ok_or_else(|| bad(cmd, "`point` must be a point [x, y, z] of numbers"))?;
+                s.cut_plane_at(id, point).map_err(|why| bad(cmd, why))?
+            }
+            None => {
+                let cuts = s.section_cuts();
+                let mut of = cuts.iter().filter(|c| c.id == id);
+                let first = of.next().ok_or_else(|| bad(cmd, format!("the section on show has no plane {id}")))?;
+                if of.next().is_some() {
+                    return Err(bad(cmd, format!("plane {id} is a slice, which cuts twice: give `point`, a point on the cut you mean")));
+                }
+                *first
+            }
+        };
+        // A plane that follows something goes on following it, and keeps its distance as it is given.
+        let follows = active_attachment(s, id).filter(|a| !a.stale);
+        let shown = s.section.iter().find(|c| c.id == id);
+        if let Some(((a, (base, _)), shown)) = follows.and_then(|a| Some((a, a.placed(&a.last_support)?))).zip(shown) {
+            // The wall of a slice is half its thickness beside the plane.
+            let beside = solidcraft_kernel::affine::distance_along(arr(shown.origin), arr(base.normal()), arr(wall.origin));
+            return Ok(MeasuredCut { support: Some(a.support.clone()), plane: a.local.offset(beside), offset: a.offset.clone() });
+        }
+        (Plane::from_normal(wall.origin, wall.normal).ok_or_else(unclear)?, "0 mm".to_string())
+    } else {
+        if given("point") {
+            return Err(bad(cmd, "`point` goes with `section`"));
+        }
+        let (origin, normal, axis) = plane(s, cut, cmd)?;
+        moved_plane(s, cut, cmd)?;
+        let typed = |key: &str| expr(cut, key).map(|e| s.doc.with_design_unit(&e, solidcraft_doc::expr::Kind::Length));
+        let offset = match (typed("offset"), typed("at"), axis) {
+            (Some(e), ..) => e,
+            // A named plane passes through the world's origin, and it is moved against its normal.
+            (_, Some(e), Some(i)) if axis_component(normal, i) > 0.0 => format!("-({e})"),
+            (_, Some(e), _) => e,
+            _ => "0 mm".into(),
+        };
+        if axis.is_none() && !cut.get("plane").is_some_and(Value::is_object) {
+            let solidcraft_doc::PlaneRef::Construction { feature, .. } = super::features::plane_param(s, cut.get("plane"), cmd)? else {
+                return Err(unclear());
+            };
+            let of = s.doc.feature(feature.0).ok_or_else(unclear)?;
+            // One of the body's own component is the one beside it.
+            let path = if of.component == item.component {
+                item.path.clone()
+            } else {
+                let paths = s.doc.component_placement_paths(of.component).unwrap_or_default();
+                let [path] = paths.as_slice() else {
+                    return Err(bad(cmd, format!("the component of `{}` is placed more than once: which one cuts the body can't be told", of.name)));
+                };
+                path.clone()
+            };
+            let pick = contract::SectionReference::Construction { feature: feature.0, path };
+            let (support, _) = s.section_support(&pick).ok_or_else(unclear)?;
+            return Ok(MeasuredCut { support: Some(support), plane: Plane::named("XY").ok_or_else(unclear)?, offset });
+        }
+        let named = cut.get("plane").and_then(Value::as_str).and_then(|n| Plane::named(n.trim()));
+        (named.or_else(|| Plane::from_normal(origin, normal)).ok_or_else(unclear)?, offset)
+    };
+    // It is kept in the coordinates of the body's component, which it stays in.
+    let placement = scene.placement_of(item.component, &item.path).ok_or_else(unclear)?;
+    let (plane, offset) = world;
+    let plane = if solidcraft_doc::is_identity(placement) {
+        plane
+    } else {
+        solidcraft_doc::mat_inverse(placement).and_then(|back| solidcraft_doc::map_plane(&back, &plane)).ok_or_else(unclear)?
+    };
+    Ok(MeasuredCut { support: None, plane, offset })
+}
+
 /// `inspect.section.measure`: the area, perimeter and centroid of each region where a plane cuts
 /// each body, on the exact faces. Reads only: the section on show stays as it is.
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
@@ -515,15 +596,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(crate::EngineError::Cancelled(cmd.into()));
         }
         let left_out = |reason: String| contract::SectionUnmeasured { body: b.name.clone(), reason };
-        if b.body.is_mesh() {
-            unmeasured.push(left_out("mesh body: it has no exact faces to section".into()));
-            continue;
-        }
-        if b.body.is_surface() {
-            unmeasured.push(left_out("open body: its section encloses no area".into()));
-            continue;
-        }
-        match solidcraft_kernel::section_measure(&b.body, &cut, SECTION_JOIN) {
+        match solidcraft_doc::measure_sel::cut_regions(b, &cut) {
             // A body the plane misses is listed only when asked for by name.
             Ok(regions) if regions.is_empty() && named.is_empty() => {}
             Ok(regions) => {
@@ -555,7 +628,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // A stop inside the kernel ends the command: the body is not one it can't measure.
             Err(_) if cancelled() => return Err(crate::EngineError::Cancelled(cmd.into())),
-            Err(e) => unmeasured.push(left_out(e.to_string())),
+            Err(e) => unmeasured.push(left_out(e)),
         }
     }
     // `+ 0.0` turns a negative zero into a plain zero.

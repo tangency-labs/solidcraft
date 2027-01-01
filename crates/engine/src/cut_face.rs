@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cad_values::{Plane, Vec2, Vec3};
+use solidcraft_doc::measure_sel::SECTION_JOIN;
 use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{
@@ -23,8 +24,6 @@ use solidcraft_kernel::{
 
 use crate::{SectionPlane, SectionState, Sel, Session, section_cuts};
 
-/// How closely a section's curves must meet to close a loop (mm), as `inspect.section.measure`.
-pub(crate) const SECTION_JOIN: f64 = 1e-6;
 /// How far off the section's plane a picked point may be (mm).
 const ON_PLANE: f64 = 0.01;
 /// Why a design keeps no cut face.
@@ -41,6 +40,8 @@ pub struct CutFace {
     /// The cut it is a face of, and which one there.
     cut: Arc<Cut>,
     index: usize,
+    /// Whether it is all of its body in its plane.
+    whole: bool,
     sheet: OnceLock<Result<ModelBody, String>>,
 }
 
@@ -54,6 +55,12 @@ impl CutFace {
             })
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// Whether its area is that of the whole cut: the body has no other cut face in its plane, and
+    /// no other plane of the section can hide a part of it.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.whole
     }
 
     /// Whether both are one cut face, also when its cut was let go of and made again between them.
@@ -158,7 +165,9 @@ impl Cut {
         let others: Vec<(Vec3, Vec3)> = self.others.iter().map(|c| (c.origin, c.normal)).collect();
         let regions = kernel::plane_section_regions_within(&self.body, &plane, &others, SECTION_JOIN).map_err(|e| e.to_string())?;
         let cut = Arc::new(self.clone());
-        let face = |(index, region)| Arc::new(CutFace { plane, region, cut: cut.clone(), index, sheet: OnceLock::new() });
+        // (the other wall of a slice hides nothing of this one)
+        let whole = regions.len() == 1 && self.others.iter().all(|c| c.id == self.at.id);
+        let face = |(index, region)| Arc::new(CutFace { plane, region, cut: cut.clone(), index, whole, sheet: OnceLock::new() });
         Ok(regions.into_iter().enumerate().map(face).collect())
     }
 }
@@ -346,8 +355,8 @@ impl Session {
     }
 
     /// The section's plane a cut face picked at `point` lies in: for a slice, its wall there.
-    pub(crate) fn cut_plane_at(&self, plane: u64, point: Vec3) -> Option<SectionPlane> {
-        planes_at(&self.section_cuts(), plane, point).ok().map(|(at, _)| at)
+    pub(crate) fn cut_plane_at(&self, plane: u64, point: Vec3) -> Result<SectionPlane, String> {
+        planes_at(&self.section_cuts(), plane, point).map(|(at, _)| at)
     }
 
     /// Drop the picked cut faces the section let go of since `before` ([`let_go`]).

@@ -497,11 +497,11 @@ fn section_cap(
     Some(CapHit { t, body, plane: *planes.get(i)? })
 }
 
-/// The section plane whose cut face lies under the viewport point `pos` (window points), nearer
-/// than any face the section keeps.
-pub(crate) fn section_plane_at(app: &SolveApp, pos: Pos2) -> Option<SectionPlane> {
+/// The cut face under the viewport point `pos` (window points), nearer than any face the section
+/// keeps: which plane of the section it is in, of which body, and the point under `pos`.
+pub(crate) fn cut_face_at(app: &SolveApp, pos: Pos2) -> Option<(u64, String, Vec3)> {
     let proj = crate::viewport::projection(app, app.viewport.rect?);
-    cap_at(app, &proj, pos, false).map(|(cap, _)| cap.plane)
+    cap_at(app, &proj, pos, false).map(|(cap, point)| (cap.plane.id, cap.body, point))
 }
 
 /// The point of a section's cut face under the viewport point `pos` (window points): where the

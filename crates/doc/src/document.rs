@@ -10068,8 +10068,11 @@ impl Document {
             set.extend(moved);
         }
 
-        for plane in self.saved_sections.iter_mut().flat_map(|section| &mut section.planes) {
-            if let Some(key) = plane.attachment.as_mut().and_then(|a| a.support.output.as_mut())
+        let sections = self.saved_sections.iter_mut().flat_map(|section| &mut section.planes);
+        let sections = sections.filter_map(|plane| plane.attachment.as_mut().map(|a| &mut a.support));
+        let cuts = self.measurements.iter_mut().filter_map(|m| m.cut.as_mut()?.support.as_mut());
+        for support in sections.chain(cuts) {
+            if let Some(key) = support.output.as_mut()
                 && let Some((_, name)) = pairs.iter().find(|(old, _)| *old == key.as_str())
             {
                 *key = (*name).to_owned();

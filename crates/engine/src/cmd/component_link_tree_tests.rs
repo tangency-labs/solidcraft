@@ -2299,7 +2299,15 @@ fn a_kept_measurement_takes_no_way_out_of_a_search_that_stopped_short() {
         d.occurrences.extend((0..300).map(|i| placed(5000 + i, 7, 6)));
         let item = MeasuredItem { kind: "face".into(), component: 5, path: vec![10, 11, 20], ..MeasuredItem::default() };
         let id = solidcraft_doc::ids::ObjectId::numbered(1);
-        d.measurements.push(KeptMeasurement { id, name: "Area 1".into(), value: "area".into(), items: vec![item], param: None, after: None });
+        d.measurements.push(KeptMeasurement {
+            id,
+            name: "Area 1".into(),
+            value: "area".into(),
+            items: vec![item],
+            cut: None,
+            param: None,
+            after: None,
+        });
         let all = d.occurrences.iter().map(|o| o.id).collect();
         super::tree::reroute_measurements(&mut d, 1, &[20].into(), &[(0, 2, 3)], &all, &all);
         assert_eq!(d.occurrences[0].parent, 3, "the part stays where the design has it now");
