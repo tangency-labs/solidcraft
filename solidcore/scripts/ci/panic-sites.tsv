@@ -1259,8 +1259,8 @@ crates/solidcore-kernel/src/topology/brep/p9.rs	make_vertex_split_edge_with_curv
 crates/solidcore-kernel/src/topology/brep/p9.rs	make_vertex_split_edge_with_curve_identity_state	chunks	5	proven	chunks_exact(2)	constant non-zero size
 crates/solidcore-kernel/src/topology/brep/p9.rs	make_vertex_split_edge_with_curve_identity_state	int-rem	1	proven	original_uses.len() % 2	constant non-zero divisor
 crates/solidcore-kernel/src/topology/brep/p9.rs	shell_post_insert	int-rem	1	proven	(i + 1) % members.len()	inside iteration over members, so len() > 0
-crates/solidcore-kernel/src/topology/brep/planar_section.rs	create_planar_section_curves	Vec::remove	1	proven	remove(index)	inside while index < curves_3d.len()
-crates/solidcore-kernel/src/topology/brep/planar_section.rs	create_planar_section_curves	Vec::remove	2	proven	remove(index)	uv_curves is resized to curves_3d.len(); removals and force_uv_curves pushes stay paired
+crates/solidcore-kernel/src/topology/brep/planar_section.rs	planar_section_curves	Vec::remove	1	proven	remove(index)	inside while index < curves_3d.len()
+crates/solidcore-kernel/src/topology/brep/planar_section.rs	planar_section_curves	Vec::remove	2	proven	remove(index)	uv_curves is resized to curves_3d.len(); removals and force_uv_curves pushes stay paired
 crates/solidcore-kernel/src/topology/brep/validation/assert_valid/loops.rs	loop_	int-rem	1	proven	(idx1 + idx2) % n1	guarded by n1 > 1
 crates/solidcore-kernel/src/topology/brep/validation/assert_valid/loops.rs	loop_	int-rem	2	proven	(n1 - i1 + off) % n1	guarded by n1 > 1
 crates/solidcore-kernel/src/topology/brep/validation/pointers.rs	Lists::new	int-rem	1	proven	(i + 1) % e.edgeuses.len()	inside e.edgeuses.iter().enumerate(), so e.edgeuses.len() > 0
