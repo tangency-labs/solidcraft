@@ -6413,16 +6413,15 @@ mod g2_tests {
         }
     }
 
-    /// Half of a ball r 20 about the origin, the half with `x <= 0` or the one with `x >= 0`; the
-    /// second's poles lie at `(0, 12, 16)` and `(0, -12, -16)`, the first's on the z axis.
+    /// A ball r 20 about the origin, its poles on the z axis, or with `turned` at `(0, 12, 16)` and
+    /// `(0, -12, -16)`.
     #[allow(clippy::unwrap_used)]
-    fn half_ball(k: &mut Kernel, right: bool) -> Brep {
-        use crate::boolean::api_brep::boolean_difference;
+    fn ball(k: &mut Kernel, turned: bool) -> Brep {
         use crate::math::Point3;
-        use crate::primitive::api_primitives::{create_box, create_sphere};
+        use crate::primitive::api_primitives::create_sphere;
         use crate::topology::brep::mirror::transform_matrix;
         let mut ball = create_sphere(k, Point3::new(0.0, 0.0, 0.0), 20.0).unwrap();
-        if right {
+        if turned {
             let turn = [
                 [1.0, 0.0, 0.0, 0.0],
                 [0.0, 0.8, -0.6, 0.0],
@@ -6431,50 +6430,67 @@ mod g2_tests {
             ];
             transform_matrix(k, &mut ball, &turn, false).unwrap();
         }
-        let x = if right { -30.0 } else { 0.0 };
-        let block = create_box(k, Point3::new(x, -30.0, -30.0), 30.0, 60.0, 60.0).unwrap();
-        boolean_difference(k, ball, block).unwrap()
+        ball
     }
 
-    /// solidcraft#45970: a ball joined from two halves turned against each other. They meet round
-    /// the circle r 20 in the plane `x = 0`, which runs through the poles of both and along a knot
-    /// line of each net, so no piece of it is one cell and none that reaches a pole is proved. Both
-    /// faces are the same sphere, turned about the circle's axis as about any line through its
+    /// solidcraft#45970: two balls r 20 on one centre, turned against each other, each less a
+    /// quarter about the z axis, the quarters apart (from -90 to 0 degrees, and from 36.87 to
+    /// 126.87), joined: the whole ball in several faces. The first quarter's side in the plane
+    /// `x = 0` runs along a knot line of the first ball's net and through the pole of the second at
+    /// `(0, -12, -16)`, so no piece of it is one cell and none that reaches the pole is proved. Both
+    /// its faces are the same sphere, turned about the circle's axis as about any line through the
     /// centre, so they have one normal all along and one point proves it.
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn the_circle_between_two_pieces_of_a_ball_is_proved_smooth_at_one_point() {
-        use crate::boolean::api_brep::boolean_union;
+    fn the_circles_between_the_pieces_of_a_ball_are_proved_smooth_at_one_point() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
         use crate::query::api_queries::get_edges;
+        use crate::topology::brep::mirror::transform_matrix;
         let mut k = Kernel::default();
-        let (left, right) = (half_ball(&mut k, false), half_ball(&mut k, true));
-        let mut b = boolean_union(&mut k, left, right).unwrap();
-        let mut round = 0;
+        let first = ball(&mut k, false);
+        let quarter = create_box(&mut k, Point3::new(0.0, -30.0, -30.0), 30.0, 30.0, 60.0).unwrap();
+        let first = boolean_difference(&mut k, first, quarter).unwrap();
+        let second = ball(&mut k, true);
+        let mut quarter =
+            create_box(&mut k, Point3::new(0.0, 0.0, -30.0), 30.0, 30.0, 60.0).unwrap();
+        let about_z = [
+            [0.8, 0.6, 0.0, 0.0],
+            [-0.6, 0.8, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        transform_matrix(&mut k, &mut quarter, &about_z, false).unwrap();
+        let second = boolean_difference(&mut k, second, quarter).unwrap();
+        let mut b = boolean_union(&mut k, first, second).unwrap();
+
+        let pole = Vec3::new(0.0, -12.0, -16.0);
+        let mut on_knot_line_to_pole = 0;
         for e in get_edges(&b).unwrap() {
-            let at = edge::curve(&b, e).unwrap().unwrap();
+            let curve = edge::curve(&b, e).unwrap().unwrap();
             let ivl = edge::interval(&b, e).unwrap();
-            let on_circle = [0.0, 0.5, 1.0]
-                .iter()
-                .all(|&f| at.evaluate_point(&k, ivl.evaluate(f)).unwrap().x.abs() <= 1e-9);
-            if !on_circle {
-                continue;
+            let [from, mid, to] =
+                [0.0, 0.5, 1.0].map(|along| curve.evaluate_point(&k, ivl.evaluate(along)).unwrap());
+            let at_pole = |p: Vec3| (p - pole).length() <= 1e-6;
+            if mid.x.abs() <= 1e-9 && mid.y < 0.0 && (at_pole(from) || at_pole(to)) {
+                on_knot_line_to_pole += 1;
             }
-            round += 1;
             for (certify, angle) in [(true, 1e-4), (true, 0.03), (false, 1e-4), (false, 0.03)] {
                 k.certify_geometry = certify;
                 let mut counts = Counts::default();
                 assert_eq!(
                     decide(&k, &mut b, e, angle, &mut counts).unwrap(),
                     Some(Tangency::Tangent),
-                    "{e:?}, {angle}, certified {certify}"
+                    "{e:?} {from:?} {to:?}, {angle}, certified {certify}"
                 );
                 if certify {
                     assert_eq!(counts.points(), 1, "{e:?}, {angle}");
                 }
             }
         }
-        // the circle, cut at the poles of both halves
-        assert_eq!(round, 4);
+        // the side's half circle between the first ball's poles, cut at the second's
+        assert_eq!(on_knot_line_to_pole, 2);
     }
 
     /// The tank of [`a_domes_circle_is_proved_smooth_at_one_point`] with its ball turned, its poles
@@ -6517,9 +6533,14 @@ mod g2_tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_ball_cut_through_its_poles_meets_the_cut_square_all_round() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
         use crate::query::api_queries::get_edges;
         let mut k = Kernel::default();
-        let mut b = half_ball(&mut k, false);
+        let whole = ball(&mut k, false);
+        let block = create_box(&mut k, Point3::new(0.0, -30.0, -30.0), 30.0, 60.0, 60.0).unwrap();
+        let mut b = boolean_difference(&mut k, whole, block).unwrap();
         let edges = get_edges(&b).unwrap();
         // the circle, cut at the two poles
         assert_eq!(edges.len(), 2);
