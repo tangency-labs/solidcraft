@@ -740,6 +740,10 @@ pub struct FilletExecutive<O> {
     /// notch's line, each part of its cap on its own face
     /// (`FilletSession::set_split_ends_at_notches`).
     pub split_ends_at_notches: bool,
+    /// Not upstream (tangency-labs/solidcraft#44195; `false` from the constructor): no End is built
+    /// across its end face and the face that one runs on into smoothly
+    /// (`FilletSession::set_ends_on_one_face`).
+    pub ends_on_one_face: bool,
     /// Not upstream (tangency-labs/solidcraft#36577): the solvers' approximation tolerance
     /// times this, 1 from the constructor (`FilletSession::set_tolerance_factor`).
     pub tolerance_factor: f64,
@@ -2674,6 +2678,9 @@ pub struct EndRun<O> {
     /// Whether the rail then runs into the body's material (a second wall hangs from the
     /// face there); else it leaves the body.
     pub into_material: bool,
+    /// Whether the End there was built across its end face and the next one (#44195), on which
+    /// the rail ends: nothing overflows there.
+    pub ends_on_next_face: bool,
     /// The largest size at which the rail stays on the face there: it passes through the
     /// side's far end, which the fit names with the face. `None` where it is not sized.
     pub fit: Option<FaceFit<O>>,
@@ -3745,11 +3752,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             // face would meet the continuation tangentially): it is left to its build, and
             // refused where that fails (`refuse_end_run_not_built`); so is a blend whose
             // rail passes the side's far end to within the tolerance, which overflows
-            // nothing.
+            // nothing, and one whose rail ends on the face the end face runs on into (#44195).
             let end_run = access.geometry_mixed_end_run(k, solver, self)?;
             if let Some(run) = end_run {
                 self.end_runs.push((solver, run));
-                if run.clear && run.into_material && access.geometry_generator_is_linear(solver)? {
+                if run.clear
+                    && run.into_material
+                    && !run.ends_on_next_face
+                    && access.geometry_generator_is_linear(solver)?
+                {
                     end_fit = false;
                 }
             }

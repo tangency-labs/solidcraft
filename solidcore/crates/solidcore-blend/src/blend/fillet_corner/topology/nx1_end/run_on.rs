@@ -21,7 +21,7 @@
 //!
 //! Not upstream. No recursion.
 
-use super::{cylinder_of, tangent_leaving, turned_back_vertex, TurnedBack};
+use super::{cylinder_of, far_end_vertex, tangent_leaving};
 use crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on;
 use crate::blend::blend_corner::rollover::SeamEnd;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletCornerId, FilletEdgeType};
@@ -137,12 +137,7 @@ pub(super) fn cap_edges_past(
     faces: [FaceId; 2],
 ) -> Result<(VertexId, [EdgeId; 2])> {
     let ([from, to], [first, second], [on_first, on_second]) = (ends, originals, faces);
-    let at_far = TurnedBack {
-        far,
-        edge: first,
-        face: on_first,
-    };
-    let middle = turned_back_vertex(k, pseudo, corner, at_far)?;
+    let middle = far_end_vertex(k, pseudo, corner, far)?;
     let mut piece = |from, to, original, face| -> Result<EdgeId> {
         let e = pseudo.make_fillet_edge(Some(from), Some(to), Some(corner))?;
         let record = pseudo.fillet_edge_mut(e)?;

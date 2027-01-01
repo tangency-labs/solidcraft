@@ -350,6 +350,10 @@ pub struct FilletCorner {
     /// ([`crate::blend::fillet_corner::topology::nx1_end`]'s `notch_split`). Set from the
     /// session's [`FilletSession::set_split_ends_at_notches`](crate::blend::fillet_executive::session::FilletSession::set_split_ends_at_notches).
     pub(crate) split_at_notch: bool,
+    /// Not upstream (#44195): an Nx1 End at this corner stays on its end face alone, never across
+    /// it and the next one ([`FilletCorner::across_faces`]). Set from the session's
+    /// [`FilletSession::set_ends_on_one_face`](crate::blend::fillet_executive::session::FilletSession::set_ends_on_one_face).
+    pub(crate) ends_on_one_face: bool,
     /// Not the fork's (tangency-labs/solidcraft#21940): a Join whose side seam on this face ends
     /// inside the band the round takes off (`join::seams_short_of_rails`): the rails never cross
     /// the seam, so the section's foot on this face keeps its name in the face's natural domain,
@@ -362,6 +366,11 @@ pub struct FilletCorner {
     /// Also a round's End whose end face runs on smoothly into the next face before the rail
     /// ends (`fillet_corner::topology::nx1_end::run_on`).
     pub(crate) seam_cap: Option<SeamCap>,
+    /// Not upstream (#44195): this Nx1 End lies partly on its end face and partly on the face
+    /// that one runs on into smoothly, set by its topology with the cap's two faces
+    /// ([`FilletCorner::seam_cap`]).
+    pub(crate) across_faces:
+        Option<crate::blend::fillet_corner::topology::nx1_end::across_faces::AcrossFaces>,
     /// Not upstream (#17605): the face of the target an Nx1 End ends on, set by its topology
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
     /// a face having one does not make it this corner's end face.
@@ -404,10 +413,11 @@ pub(crate) struct SeamCap {
     pub wall: FaceId,
     /// W, where the seam meets the cap's side edge: the caps' other common point.
     pub seam_point: Point3,
-    /// Not upstream (SolidCraft #15509): the fillet vertex W is, where the two faces are the
-    /// end faces of an End on a ridge, which meet at the corner's own vertex
-    /// (`fillet_corner::topology::nx1_end::ridge`); no side edge is cut there. `None` at the
-    /// cliff's seam, where W is inside a side edge.
+    /// Not upstream: the fillet vertex W is, where the topology made two side edges meet there:
+    /// the corner's own vertex, where the two faces are the end faces of an End on a ridge
+    /// (SolidCraft #15509, `fillet_corner::topology::nx1_end::ridge`), or a side edge's far end,
+    /// where a contact line ends past it (#44195, `nx1_end::across_faces`). No side edge is cut
+    /// there. `None` at the cliff's seam, where W is inside a side edge.
     pub seam_vertex: Option<VertexId>,
 }
 
@@ -772,8 +782,10 @@ impl FilletCorner {
             continued_foot: None,
             roll_over: false,
             split_at_notch: false,
+            ends_on_one_face: false,
             seam_short_of_rails: None,
             seam_cap: None,
+            across_faces: None,
             end_face: None,
             end_extension: None,
             end_face_mitre: None,

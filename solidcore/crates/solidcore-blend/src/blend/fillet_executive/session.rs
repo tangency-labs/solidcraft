@@ -2108,6 +2108,31 @@ fn live_corner_vertices_geom(
             corner.adjust_vertex_law_intervals(pseudo, target, &mut **solvers, processed)
         },
     )?;
+    // Not the fork's (#44195): an End across its end face and the next one has its rail's end in
+    // closed form
+    if let Some(rail_end) = corner
+        .across_faces
+        .and_then(|across| corner.vertices.get(across.side).copied())
+    {
+        let geometry = pseudo
+            .vertex_fillet_geoms(rail_end)?
+            .first()
+            .copied()
+            .ok_or_else(|| invalid("an End's rail end is on no fillet geometry"))?;
+        let solver = pseudo
+            .geom(geometry)?
+            .fillet_solver()
+            .and_then(|id| solvers.get(id.0 as usize))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| invalid("an End's solver is not live"))?;
+        crate::blend::fillet_corner::topology::nx1_end::across_faces::place_rail_end(
+            k,
+            pseudo,
+            corner,
+            solver.base(),
+            geometry,
+        )?;
+    }
     // The fork's (WR-697, 4241a1b): SmBlendCorner::CalcCornerVertGeom places a Ball's
     // contacts in closed form after the base's vertex geometry (PlaceBallContacts)
     if corner
@@ -3570,6 +3595,7 @@ impl<'target> FilletSession<'target> {
         let set_back_fills = &*set_back_fills;
         let expected_corners = self.executive.filleted_vertices.len();
         let split_ends_at_notches = self.executive.split_ends_at_notches;
+        let ends_on_one_face = self.executive.ends_on_one_face;
         let mut completed_corners = 0;
         let mut unclassified_roll_over = false;
         let mut roll_over_refusal = None;
@@ -3779,6 +3805,8 @@ impl<'target> FilletSession<'target> {
                         cause: closed,
                     });
                 };
+                // (#44195) every End on its end face alone, as the session's caller asked
+                corner.ends_on_one_face = ends_on_one_face;
                 // the Roll-over's second pass (#10876): its corner at V, where the concave
                 // chain meets the cliff, looks for rail ends across the cliff's tangent seam;
                 // its other corners are made as in any pass
@@ -4825,6 +4853,26 @@ impl<'target> FilletSession<'target> {
         self.executive.split_ends_at_notches = split;
     }
 
+    /// Not upstream (tangency-labs/solidcraft#44195): whether every Nx1 End stays on its end face
+    /// alone. Off (the default): one whose contact line runs past that face onto the face it runs
+    /// on into smoothly is built across both, where the closed form proves it. A caller turns it
+    /// on to build again a blend that had such an End ([`Self::ends_across_faces`]) and was
+    /// refused, so that what built before those Ends still builds. Set it before
+    /// [`Self::create_corners`], which reads it.
+    pub fn set_ends_on_one_face(&mut self, one: bool) {
+        self.executive.ends_on_one_face = one;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#44195): whether an End of the blend lies across its
+    /// end face and the next one, as [`Self::create_corners`] decided it.
+    #[must_use]
+    pub fn ends_across_faces(&self) -> bool {
+        self.objects
+            .corners
+            .iter()
+            .any(|corner| corner.across_faces.is_some())
+    }
+
     /// Not upstream (tangency-labs/solidcraft#36577): the tolerance the blends are approximated to
     /// is `factor` times the one worked out from their edges (1, the default). A caller sets
     /// more to build again a blend whose pieces missed each other at a corner by little more
@@ -5616,6 +5664,22 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             } else {
                 Vec::new()
             };
+            // Not the fork's (#44195): an End across its end face and the next one has no part in
+            // a cliff overflow's trim, and is refused there; the caller builds the blend again
+            // with the End on its end face alone (`FilletSession::ends_across_faces`)
+            if cliff_overflow && corner.across_faces.is_some() {
+                return Err(end_running_on_past_end_face(
+                    k,
+                    target,
+                    corners.as_slice(),
+                    id.0 as usize,
+                    executive,
+                    SolidError::blend(
+                        "SmBlendCorner::CalcEndEdgeGeom",
+                        crate::error::blend::BlendFailure::CornerRefused,
+                    ),
+                )?);
+            }
             let refusal = crate::blend::blend_corner::end::calc_end_edge_geom(
                 k,
                 target,
@@ -9098,9 +9162,14 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             &mut self.pseudo,
             &mut context,
         )?;
-        // of several, a run clear into the material first, then one into the material, and
-        // the least size
-        let rank = |clear: bool, into_material: bool| u8::from(into_material) * 2 + u8::from(clear);
+        // of several, a run clear into the material first, one that no End across two faces
+        // takes before one that it does (only the first overflows), then one into the material,
+        // and the least size
+        let rank = |clear: bool, into_material: bool, ends_on_next_face: bool| {
+            u8::from(clear && into_material && !ends_on_next_face) * 4
+                + u8::from(into_material) * 2
+                + u8::from(clear)
+        };
         let mut found: Option<EndRun<FilletObject>> = None;
         for run in runs {
             let fit = fit_size::size_reaching(k, self.target, solver, run.face, run.past)?.map(
@@ -9118,8 +9187,8 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             let size = |fit: &Option<FaceFit<FilletObject>>| fit.map_or(f64::INFINITY, |f| f.size);
             let better = found.as_ref().is_none_or(|best| {
                 let (mine, theirs) = (
-                    rank(run.clear, run.into_material),
-                    rank(best.clear, best.into_material),
+                    rank(run.clear, run.into_material, run.ends_on_next_face),
+                    rank(best.clear, best.into_material, best.ends_on_next_face),
                 );
                 mine > theirs || (mine == theirs && size(&fit) < size(&best.fit))
             });
@@ -9127,6 +9196,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 found = Some(EndRun {
                     clear: run.clear,
                     into_material: run.into_material,
+                    ends_on_next_face: run.ends_on_next_face,
                     fit,
                 });
             }

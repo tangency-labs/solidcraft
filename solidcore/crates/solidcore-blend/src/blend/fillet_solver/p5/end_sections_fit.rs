@@ -763,6 +763,10 @@ pub struct MixedEndRun {
     /// face's plane, when `clear`; else just past the far end on the side's line (ten
     /// tolerances on). Otherwise it is on the body's boundary or outside it.
     pub into_material: bool,
+    /// Whether the End there was built across the end face and the face it runs on into
+    /// smoothly (SolidCraft #44195): the rail ends on that next face, which caps the blend, so
+    /// the blend overflows nothing there.
+    pub ends_on_next_face: bool,
 }
 
 impl FilletSolver {
@@ -833,6 +837,10 @@ impl FilletSolver {
                 if !is_nx1 || vertex_edges.len() != 3 {
                     continue;
                 }
+                let across_faces = match context.corner_of_vertex(v)? {
+                    Some(c) => context.corners().corner(c)?.across_faces,
+                    None => None,
+                };
                 let v_point = vertex::point(target, v)?;
                 for ii in 0..2 {
                     let rail = fillets.geom(id)?.rail(ii).ok_or_else(|| {
@@ -962,6 +970,7 @@ impl FilletSolver {
                         past,
                         clear,
                         into_material,
+                        ends_on_next_face: across_faces.is_some_and(|a| a.side_edge == side),
                     });
                 }
             }
