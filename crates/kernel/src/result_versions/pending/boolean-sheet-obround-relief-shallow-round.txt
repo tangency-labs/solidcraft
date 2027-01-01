@@ -1,0 +1,1 @@
+boolean: an obround bend relief a hair less deep than half its width is cut as deep as its half round, so a cut beside it builds (#45081)
