@@ -1,0 +1,1 @@
+exchange: a STEP surface model with a surface the kernel gives back as its NURBS form alone (a round whose tube reaches its ring's axis) is read with its faces joined as the file has them, where it could come in as loose surfaces or not at all
