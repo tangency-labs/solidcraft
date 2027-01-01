@@ -1,6 +1,7 @@
 //! Bounded desktop preparation of independent imported bodies, collected in file order.
 use cad_geom::det::DetMath;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use solidcore_step::tessellated;
 
@@ -13,7 +14,8 @@ pub(super) struct Job {
     pub placement: M4,
     pub check_mesh: bool,
     /// The import's one solid, with cores to spare: its read may share its own work out
-    /// ([`smlib_part`]). Off where solids are shared out between the workers already.
+    /// ([`smlib_part`]). Off where solids are shared out between the workers already: a large one's
+    /// read then takes only the cores the others leave free ([`Spare`]).
     pub alone: bool,
 }
 
@@ -359,11 +361,14 @@ fn job_weight(ex: &Exchange, job: &Job) -> u64 {
 /// ([`super::recent`]) are shared between designs, and the queue's threads never had a design's
 /// rigor. Read with [`crate::rigor::Rigor::Fast`], a very inaccurate part got edge tolerances
 /// over the most a body may have, and could then not be measured or worked on.
-pub(super) fn prepare(ex: &Exchange, job: &Job) -> Prepared {
-    crate::rigor::with_rigor(crate::rigor::Rigor::Certified, || prepare_certified(ex, job))
+///
+/// `spare`: the cores the import's other solids leave free, for the read of a large one
+/// ([`LARGE_SOLID`]).
+pub(super) fn prepare(ex: &Exchange, job: &Job, spare: Option<&Spare>) -> Prepared {
+    crate::rigor::with_rigor(crate::rigor::Rigor::Certified, || prepare_certified(ex, job, spare))
 }
 
-fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
+fn prepare_certified(ex: &Exchange, job: &Job, spare: Option<&Spare>) -> Prepared {
     // On a worker thread: the span says which item of the file it reads (#22473); a part read
     // before is placed again, and the import's own span names the file's feature.
     let span = solidcraft_profile::span("import", "step.body");
@@ -388,8 +393,13 @@ fn prepare_certified(ex: &Exchange, job: &Job) -> Prepared {
                 }
                 (Arc::new(part), Some(read))
             } else {
+                let beside = if job.alone {
+                    Some(OnKernelThread(None))
+                } else {
+                    spare.filter(|_| item_weight(ex, *item) >= LARGE_SOLID).map(|spare| OnKernelThread(Some(spare)))
+                };
                 let read = || {
-                    smlib_part_mode(ex, *item, *units, closed_surface_models, job.alone).or_else(|refused| {
+                    smlib_part_mode(ex, *item, *units, closed_surface_models, beside.as_ref()).or_else(|refused| {
                         if solidcore_ops::cancel::is_cancelled() {
                             return Err(refused);
                         }
@@ -654,13 +664,108 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     Ok(moved)
 }
 
-/// The read's second read run on a kernel thread of its own, under the import's stop
-/// ([`crate::par::join_beside`]).
-struct OnKernelThread;
+/// The weight ([`item_weight`]) from which a solid of a file of several shares its read out over
+/// the cores the other solids leave free ([`Spare`]). Most solids under it read in less than about
+/// 40 ms on one core, and sharing their reads out gained nothing measurable (#45878).
+const LARGE_SOLID: u64 = 1000;
 
-impl solidcore_step::topology::Beside for OnKernelThread {
+/// The cores an import's solids leave free: its workers less its solids handed to them and not
+/// done yet, less the cores taken here. Below zero while solids still wait for a worker, so a
+/// large solid's read takes no core another solid could have.
+pub(super) struct Spare {
+    free: Mutex<isize>,
+    changed: Condvar,
+    /// How many times a core was taken.
+    #[cfg(test)]
+    pub(super) taken: std::sync::atomic::AtomicUsize,
+}
+
+impl Spare {
+    pub(super) fn new(workers: usize) -> Self {
+        Self {
+            free: Mutex::new(isize::try_from(workers).unwrap_or(isize::MAX)),
+            changed: Condvar::new(),
+            #[cfg(test)]
+            taken: Default::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn free(&self) -> isize {
+        *self.free.lock().unwrap()
+    }
+
+    /// `solids` more were handed to the workers.
+    pub(super) fn handed(&self, solids: usize) {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        *free = free.saturating_sub_unsigned(solids);
+    }
+
+    /// A solid is done, or a core taken is given back.
+    pub(super) fn done(&self) {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        *free = free.saturating_add(1);
+        if *free > 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Runs `own`, the part of a read its own thread does, then lets go of whoever waits in
+    /// [`Self::beside`] under `over` (also where `own` panics).
+    fn own(&self, over: &AtomicBool, own: impl FnOnce()) {
+        struct Over<'s>(&'s Spare, &'s AtomicBool);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                let _free = self.0.free.lock().unwrap_or_else(PoisonError::into_inner);
+                self.1.store(true, Ordering::Relaxed);
+                self.0.changed.notify_all();
+            }
+        }
+        let _over = Over(self, over);
+        own();
+    }
+
+    /// Waits for a free core and runs `work` on it; not at all once the read's own part is `over`.
+    /// Whether it ran.
+    fn beside(&self, over: &AtomicBool, work: impl FnOnce()) -> bool {
+        struct Taken<'s>(&'s Spare);
+        impl Drop for Taken<'_> {
+            fn drop(&mut self) {
+                self.0.done();
+            }
+        }
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        while *free <= 0 && !over.load(Ordering::Relaxed) {
+            free = self.changed.wait(free).unwrap_or_else(PoisonError::into_inner);
+        }
+        if over.load(Ordering::Relaxed) {
+            return false;
+        }
+        *free -= 1;
+        drop(free);
+        let _taken = Taken(self);
+        #[cfg(test)]
+        self.taken.fetch_add(1, Ordering::Relaxed);
+        work();
+        true
+    }
+}
+
+/// A read's second read and its faces' trims run on kernel threads of their own, under the
+/// import's stop ([`crate::par::join_beside`]): for a file's one solid at once, for a solid of
+/// several only on the cores the others leave free ([`Spare`]).
+pub(super) struct OnKernelThread<'s>(pub(super) Option<&'s Spare>);
+
+impl solidcore_step::topology::Beside for OnKernelThread<'_> {
     fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send)) {
-        crate::par::join_beside(here, there);
+        let Some(spare) = self.0 else { return crate::par::join_beside(here, there) };
+        let over = AtomicBool::new(false);
+        crate::par::join_beside(
+            || spare.own(&over, here),
+            || {
+                spare.beside(&over, there);
+            },
+        );
     }
 
     /// One after another where the stop counts its polls (polls on several threads would count
@@ -671,14 +776,25 @@ impl solidcore_step::topology::Beside for OnKernelThread {
             return;
         }
         let items: Vec<usize> = (0..count).collect();
-        crate::par::map_on_threads(&items, READ_THREADS, |&i| work(i));
+        let over = AtomicBool::new(false);
+        crate::par::map_on_threads(&items, READ_THREADS, |&i| match self.0 {
+            None => work(i),
+            // The first runs on the core the solid has already, and does whatever no other did:
+            // one that got no core by then finds nothing left to do.
+            Some(spare) if i == 0 => spare.own(&over, || work(i)),
+            Some(spare) => {
+                if !spare.beside(&over, || work(i)) {
+                    work(i);
+                }
+            }
+        });
     }
 }
 
-/// Whether a solid's read shares its own work out ([`OnKernelThread`]): the import's one solid
-/// ([`Job::alone`]), with workers to spare, under a stop that does not count its polls.
-pub(super) fn reads_beside(alone: bool) -> bool {
-    alone && workers() >= 2 && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
+/// Whether a solid's read shares its own work out ([`OnKernelThread`]): `asked` to, with workers
+/// to spare, under a stop that does not count its polls.
+pub(super) fn reads_beside(asked: bool) -> bool {
+    asked && workers() >= 2 && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
 }
 
 /// The most threads a read makes its faces' trims on ([`OnKernelThread::each`]).
@@ -688,13 +804,12 @@ const READ_THREADS: usize = 8;
 /// and brought back as a body: the part SMLib made of the file. A solid the reader or SMLib
 /// refuses fails with the reason ([`surface_part`] then imports what it can of it).
 ///
-/// `alone`: the import's one solid, with cores to spare ([`Job::alone`]): its second read and its
-/// faces' trims are then worked out together on kernel threads ([`OnKernelThread`]); else, and
-/// where the stop counts its polls, one after another as before, so nothing is worked out ahead
-/// that no core is free for.
+/// `beside`: its second read and its faces' trims are worked out together on kernel threads
+/// ([`OnKernelThread`]); without it, and where the stop counts its polls, one after another, so
+/// nothing is worked out ahead that no core is free for.
 #[cfg(test)]
 pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units, alone: bool) -> std::result::Result<(Part, Vec<Note>), Failure> {
-    smlib_part_mode(ex, item, units, true, alone)
+    smlib_part_mode(ex, item, units, true, alone.then_some(&OnKernelThread(None)))
 }
 
 /// [`smlib_part`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL` entities stay closed
@@ -705,13 +820,12 @@ pub(super) fn smlib_part_mode(
     item: u64,
     units: Units,
     closed_surface_models: bool,
-    alone: bool,
+    beside: Option<&OnKernelThread<'_>>,
 ) -> std::result::Result<(Part, Vec<Note>), Failure> {
     let _span = solidcraft_profile::span("import", "step.read_solid").arg("item", format_args!("#{item}"));
-    let mut solid = if !reads_beside(alone) {
-        solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
-    } else {
-        solidcore_step::topology::read_solid_with_beside(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims, &OnKernelThread)
+    let mut solid = match beside.filter(|_| reads_beside(true)) {
+        None => solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims),
+        Some(beside) => solidcore_step::topology::read_solid_with_beside(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims, beside),
     }
     .map_err(|msg| Failure { read: true, msg })?;
     drop(_span);
@@ -1235,6 +1349,8 @@ pub(super) struct Queue {
     weights: std::collections::HashMap<u64, u64>,
     seeded: bool,
     workers: usize,
+    /// The cores the queued and running jobs leave free.
+    pub(super) spare: Arc<Spare>,
     next: usize,
     /// For the distinct-solid fixture: peak jobs submitted but not yet published as bodies.
     #[cfg(test)]
@@ -1254,6 +1370,7 @@ impl Queue {
             weights: Default::default(),
             seeded: false,
             workers,
+            spare: Arc::new(Spare::new(workers)),
             next: first,
             peak_ahead: 0,
             dispatched: Arc::new(Mutex::new(Vec::new())),
@@ -1361,6 +1478,7 @@ impl Queue {
             if let Ok(mut shared) = lock.lock()
                 && !shared.closed
             {
+                self.spare.handed(batch.len());
                 shared.queued.extend(batch);
                 cvar.notify_all();
             }
@@ -1378,16 +1496,18 @@ impl Queue {
             // If no worker has started this item yet (e.g. workers are busy on heavier tail
             // parts), steal it from the queue and prepare it here rather than waiting behind them.
             let stolen = self.shared.0.lock().ok().is_some_and(|mut shared| shared.steal(item));
-            if !stolen && let Ok(made) = reply.recv() {
+            if stolen {
+                self.spare.done();
+            } else if let Ok(made) = reply.recv() {
                 return made;
             }
         }
-        guarded_prepare(ex, job)
+        guarded_prepare(ex, job, &self.spare)
     }
 }
 
-fn guarded_prepare(ex: &Exchange, job: &Job) -> Prepared {
-    crate::guard("STEP body worker", || Ok(prepare(ex, job)))
+fn guarded_prepare(ex: &Exchange, job: &Job, spare: &Spare) -> Prepared {
+    crate::guard("STEP body worker", || Ok(prepare(ex, job, Some(spare))))
         .unwrap_or_else(|_| Err(Failure { read: false, msg: "STEP body worker panicked".into() }))
 }
 
@@ -1401,6 +1521,8 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
     let parent = solidcraft_smlib::stop::current();
     let stop = solidcraft_smlib::stop::Stop::new();
     let watch = crate::watch::current();
+    let count = count.min(workers());
+    let spare = Arc::new(Spare::new(count));
     #[cfg(test)]
     let dispatched = Arc::new(Mutex::new(Vec::new()));
     let run_jobs = || {
@@ -1430,8 +1552,9 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
             let made = if stop.is_stopped() || crate::watch::cancelled() || parent.as_ref().is_some_and(|p| p.is_stopped()) {
                 Err(Failure { read: true, msg: "STEP import cancelled".into() })
             } else {
-                guarded_prepare(ex, &queued.job)
+                guarded_prepare(ex, &queued.job, &spare)
             };
+            spare.done();
             let _ = queued.reply.send(made);
         }
     };
@@ -1457,7 +1580,7 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
                 self.stop.stop();
             }
         }
-        let started = (0..count.min(workers())).filter_map(|_| crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, work).ok()).count();
+        let started = (0..count).filter_map(|_| crate::par::kernel_thread("solidcraft-step").spawn_scoped(scope, work).ok()).count();
         if started == 0 {
             read(None);
         } else {
@@ -1469,6 +1592,7 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
                 weights: Default::default(),
                 seeded: false,
                 workers: started,
+                spare: spare.clone(),
                 next: first,
                 #[cfg(test)]
                 peak_ahead: 0,
@@ -1485,13 +1609,22 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
 /// next job when it is done with one, so one large late part does not run alone at the tail
 /// (#25383).
 pub(super) fn bodies(ex: &Exchange, jobs: &[Job], workers: usize) -> Vec<Prepared> {
+    bodies_with(ex, jobs, workers, &Spare::new(workers))
+}
+
+/// [`bodies`], the cores the jobs leave free counted in `spare` (made for `workers`).
+pub(super) fn bodies_with(ex: &Exchange, jobs: &[Job], workers: usize, spare: &Spare) -> Vec<Prepared> {
     let to_orient = jobs.iter().filter(|j| j.source.item().is_some()).count();
     if to_orient > 1 && workers > 1 {
         let weights: Vec<u64> = jobs.iter().map(|job| job_weight(ex, job)).collect();
         let mut order: Vec<usize> = (0..jobs.len()).collect();
         order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+        spare.handed(jobs.len());
         let prepared = crate::par::map_on_threads(&order, workers.min(to_orient), |&idx| {
-            jobs.get(idx).map_or_else(|| Err(Failure { read: false, msg: "missing STEP job".into() }), |job| prepare(ex, job))
+            let made =
+                jobs.get(idx).map_or_else(|| Err(Failure { read: false, msg: "missing STEP job".into() }), |job| prepare(ex, job, Some(spare)));
+            spare.done();
+            made
         });
         let mut out: Vec<Option<Prepared>> = (0..jobs.len()).map(|_| None).collect();
         for (&idx, res) in order.iter().zip(prepared) {
@@ -1501,5 +1634,7 @@ pub(super) fn bodies(ex: &Exchange, jobs: &[Job], workers: usize) -> Vec<Prepare
         }
         return out.into_iter().map(|r| r.unwrap_or_else(|| Err(Failure { read: false, msg: "missing STEP result".into() }))).collect();
     }
-    jobs.iter().map(|job| prepare(ex, job)).collect()
+    // One after another on this thread, which takes one core.
+    spare.handed(1);
+    jobs.iter().map(|job| prepare(ex, job, (workers > 1).then_some(spare))).collect()
 }

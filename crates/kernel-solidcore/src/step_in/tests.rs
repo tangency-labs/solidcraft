@@ -5938,6 +5938,91 @@ fn cancelling_a_large_read_discards_work_ahead_and_allows_retry() {
     assert_eq!(imported.bodies.len(), MAX_WINDOW * 2 + 3);
 }
 
+/// A large solid of an assembly shares its read out over the cores the other solids leave free
+/// (#45878), read a window at a time and through the queue of a longer file alike: every import
+/// is the one a single thread makes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_large_solid_of_an_assembly_is_read_on_the_cores_the_others_leave_free() {
+    let shaft = step_import(include_str!("../../../../tests/step-conformance/grooved_shaft.step")).unwrap();
+    // The boxes a read makes in one window, and those of a file read through the queue.
+    for (boxes, threads) in [(2, vec![2, 32]), (2 * MAX_WINDOW, vec![8])] {
+        let mut bodies: Vec<Body> = (0..boxes)
+            .map(|i| {
+                let at = Vec3::new(20.0 + i as f64 * 12.0, 0.0, 0.0);
+                box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap()
+            })
+            .collect();
+        bodies.insert(1, shaft.bodies[0].body.clone());
+        let text = step_export(&bodies.iter().collect::<Vec<_>>(), "shaft among boxes").unwrap();
+        let mut reading = StepReading::with_workers(&text, 4).unwrap();
+        let ex = reading.rd.ex.clone();
+        let taken = if boxes < MAX_WINDOW {
+            let units = Units::default();
+            let jobs: Vec<_> = (reading.rd.plan.iter())
+                .map(|p| parallel::Job {
+                    source: parallel::Source::Item { item: p.item, units },
+                    placement: IDENTITY,
+                    check_mesh: false,
+                    alone: false,
+                })
+                .collect();
+            let spare = parallel::Spare::new(4);
+            assert!(parallel::bodies_with(&ex, &jobs, 4, &spare).iter().all(|made| made.is_ok()));
+            spare.taken
+        } else {
+            let mut spare = None;
+            parallel::with_queue(&ex, 4, 0, |queue| {
+                let queue = queue.expect("the STEP worker pool");
+                while reading.rd.convert_window(false, Some(queue)) {}
+                spare = Some(queue.spare.clone());
+            });
+            Arc::into_inner(spare.unwrap()).expect("every worker is done").taken
+        };
+        assert_eq!(taken.into_inner() > 0, parallel::workers() >= 2, "{boxes} boxes");
+        let serial = step_import_with_workers(&text, 1).unwrap();
+        assert_eq!(serial.bodies.len(), boxes + 1);
+        for workers in threads {
+            assert_same_import(&serial, &step_import_with_workers(&text, workers).unwrap());
+        }
+    }
+}
+
+/// A read takes no core while other solids still wait for one, and what it would have run there
+/// is let go of once its own part is over; a core left free is taken, and given back.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_large_solids_read_takes_only_a_core_no_other_solid_waits_for() {
+    use solidcore_step::topology::Beside;
+    let taken = |spare: &parallel::Spare| spare.taken.load(std::sync::atomic::Ordering::Relaxed);
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let there = || ran.store(true, std::sync::atomic::Ordering::Relaxed);
+    let busy = parallel::Spare::new(2);
+    busy.handed(3);
+    // One solid done, and still one for each worker.
+    busy.done();
+    parallel::OnKernelThread(Some(&busy)).join(&mut || (), &mut { there });
+    assert!(!ran.load(std::sync::atomic::Ordering::Relaxed));
+    // Of several pieces the first runs, and the others wait until it is over.
+    let order = std::sync::Mutex::new(Vec::new());
+    parallel::OnKernelThread(Some(&busy)).each(4, &|i| order.lock().unwrap().push(i));
+    let order = order.into_inner().unwrap();
+    assert_eq!((order.len(), order[0]), (4, 0), "{order:?}");
+    assert_eq!(taken(&busy), 0);
+    // Another done: the read's own part waits here for the work beside it, so a core is taken.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut there = || tx.send(()).unwrap();
+    parallel::OnKernelThread(Some(&busy)).join(
+        &mut || {
+            busy.done();
+            rx.recv_timeout(std::time::Duration::from_secs(60)).expect("run on the free core");
+        },
+        &mut there,
+    );
+    assert_eq!(taken(&busy), 1);
+    assert_eq!(busy.free(), 1, "given back");
+}
+
 /// A part placed many times is oriented (meshed whole) once, not once per instance (#2814:
 /// an assembly with hundreds of instances spent most of an hour re-meshing the same parts),
 /// and every instance still comes out outward-facing at its own place.
@@ -16783,10 +16868,10 @@ fn benchmark_structure_read() {
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
 }
 
-/// A solid's read shares its own work out only for a file's one solid, with workers to spare,
-/// under a stop that does not count its polls: nothing is worked out ahead for a file of two
-/// solids (they share the workers out already), on one worker, or under a counted stop (whose
-/// polls on several threads would count in another order).
+/// A solid's read shares its own work out over every worker only for a file's one solid, with
+/// workers to spare, under a stop that does not count its polls: not for a file of two solids
+/// (they share the workers out already, and a large one takes only the cores left free), on one
+/// worker, or under a counted stop (whose polls on several threads would count in another order).
 #[test]
 fn only_a_files_one_solid_under_an_uncounted_stop_is_read_with_work_ahead() {
     assert!(alone(4, 1));

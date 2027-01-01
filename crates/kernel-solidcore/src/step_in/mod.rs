@@ -1901,6 +1901,7 @@ impl Reader {
                     parallel::prepare(
                         &ex,
                         &parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item), alone: self.alone() },
+                        None,
                     )
                 }
             };
