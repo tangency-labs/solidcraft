@@ -1347,10 +1347,12 @@ pub(super) fn sync(
     let state = s.model.state();
     let mut d: Document = (*s.doc).clone();
     let out = sync_doc(&mut d, state.as_ref(), top, feature, source, keep, as_it_was, warnings)?;
-    // What is attached to the linked bodies' faces stays on them where the link has started or
-    // stopped keeping components, which gave the bodies to other components.
+    // What is attached to the linked bodies' faces, or reads the bodies by name, stays on them where
+    // the link has started or stopped keeping components, which gave the bodies to other components.
     if let (Some(on_faces), Some(made)) = (on_faces, s.model.result(feature)) {
-        on_faces.keep(&mut d, &made.state, top);
+        for (reader, body) in on_faces.keep(&mut d, &made.state, top) {
+            warnings.push(format!("{top_name}: {reader} reads `{body}`, which is not where it was in the linked design: check what it reads now"));
+        }
     }
     if out.synced.changed {
         if out.needs_refresh {
