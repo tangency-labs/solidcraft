@@ -5628,3 +5628,30 @@ fn a_chamfer_by_two_distances_on_a_cones_flat_keeps_the_cone() {
         }
     }
 }
+
+/// #43332: on a tapered shaft with a flat, a chamfer along one of the flat's edges left only the strip,
+/// 2.7 mm³ of part 1 and 27.7 of part 2. The volumes that are right are the issue's, worked out by hand.
+/// A result within 1.5 % of them passes: this holds that the shaft stays, not the chamfer's exact size.
+/// A refusal passes too.
+#[test]
+fn a_chamfer_on_a_tapered_shafts_flat_never_keeps_only_the_strip() {
+    for (cone, flat, edge, sizes, right) in [
+        ([8.34, 5.171, 12.19], 94.397_988, [4.945_53, -4.602_012, 6.095], [0.79, 0.7], 1579.494),
+        ([9.84, 5.707, 35.41], 93.977_664, [-5.933_249, -5.022_336, 17.705], [1.4, 1.4], 5962.701),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": cone[0], "top_radius": cone[1], "height": cone[2], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.box", json!({"corner": [-99, -99, -9], "length": 198, "width": flat, "height": cone[2] + 20.0, "operation": "cut"}));
+        let before = volume(&mut s);
+        let made = s.execute("solid.chamfer", &json!({"edges": [edge], "distance": sizes[0], "distance2": sizes[1]}));
+        let left = volume(&mut s);
+        match made {
+            Ok(made) => assert!((left / right - 1.0).abs() < 0.015, "{sizes:?}: {left} left of {before}: {made}"),
+            Err(e) => assert_eq!(left, before, "{sizes:?}: {e}"),
+        }
+    }
+}
