@@ -3851,6 +3851,7 @@ mod ball_trim_saved;
 mod balls_off_their_seam_saved;
 mod barrel_axis_off_its_circles_saved;
 mod barrel_join;
+mod bent_pocket_foot_round_saved;
 mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
