@@ -3205,6 +3205,15 @@ fn euclidean(piece: &Piece) -> Option<Vec<(Vec3, f64)>> {
 /// error each coefficient may carry; `None` for an edge with no curve, a curve with no
 /// exact NURB (a line, conic or B-spline has one), or a 2D one.
 fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>>> {
+    edge_pieces_about(b, e, None)
+}
+
+/// [`edge_pieces`], about the point of `frame` where one is given ([`curve_pieces`]).
+fn edge_pieces_about(
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    frame: Option<(&Kernel, Vec3)>,
+) -> Result<Option<Vec<Piece>>> {
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
     };
@@ -3223,7 +3232,7 @@ fn edge_pieces(b: &Brep, e: crate::topology::EdgeId) -> Result<Option<Vec<Piece>
     let Some(nurb) = nurb else {
         return Ok(None);
     };
-    curve_pieces(nurb, edge::interval(b, e)?, None)
+    curve_pieces(nurb, edge::interval(b, e)?, frame)
 }
 
 fn curve_pieces(
@@ -6282,7 +6291,7 @@ fn kept_rail_corner(
             };
             for piece in pieces {
                 k.check_cancelled(LOCAL_OP)?;
-                if let Some(reach) = rail_piece_crossing(piece, plane, p, support) {
+                if let Some(reach) = rail_piece_crossing(piece, plane, p, Some(support)) {
                     nearest = Some(nearest.map_or(reach, |old: f64| old.min(reach)));
                 }
             }
@@ -6291,13 +6300,42 @@ fn kept_rail_corner(
     Ok(nearest)
 }
 
+/// Two kept nets and a moved plane: faces that keep their surfaces keep their edges, so the
+/// three meet where the edge `f` and `g` share at the vertex crosses the plane. Bounds a
+/// crossing inside the edge, on the edge's own curve, raised by the B-rep's tolerance (the
+/// edge lies within it on both faces). Nets tangent along their edge (a round and the curved
+/// wall it runs out on) have no transverse meeting for [`net::plane_and_nets_meet`] to prove,
+/// and need share no row: the round's contact runs inside the wall's net. `None` where the
+/// edge does not reach the plane.
+fn kept_edge_corner(
+    k: &Kernel,
+    b: &Brep,
+    at: &Corner,
+    p: Vec3,
+    (f, g): (FaceId, FaceId),
+    plane: Tangent,
+) -> Result<Option<f64>> {
+    let mut nearest: Option<f64> = None;
+    for e in vertex_edges_between(b, at.vertex, f, g)? {
+        k.check_cancelled(LOCAL_OP)?;
+        for piece in edge_pieces_about(b, e, Some((k, p)))?.unwrap_or_default() {
+            k.check_cancelled(LOCAL_OP)?;
+            if let Some(reach) = rail_piece_crossing(piece, plane, p, None) {
+                nearest = Some(nearest.map_or(reach, |old| old.min(reach)));
+            }
+        }
+    }
+    Ok(nearest.map(|reach| round_up(reach + at.tolerance)))
+}
+
 /// Opposite endpoint signs prove a point of the trimmed Bézier piece lies on the
 /// moved plane. Keep a bracket by halving, and bound its distance by the convex hull.
+/// On the nappe of `support`, where the rail lies on a quadric.
 fn rail_piece_crossing(
     mut piece: Piece,
     plane: Tangent,
     p: Vec3,
-    support: &Implicit,
+    support: Option<&Implicit>,
 ) -> Option<f64> {
     let normal = Dv::constant(plane.raw);
     let normal_length = normal.dot(normal).v.sqrt();
@@ -6353,7 +6391,7 @@ fn rail_piece_crossing(
     // The implicit cone equation also contains the opposite nappe.
     let [x, y, z] = bounds;
     let bounds = [x + Ivl::from(p.x), y + Ivl::from(p.y), z + Ivl::from(p.z)];
-    if !quadric::on_nappe(support, bounds) {
+    if support.is_some_and(|q| !quadric::on_nappe(q, bounds)) {
         return None;
     }
     let reach = points
@@ -6603,7 +6641,8 @@ fn kept_straight_edge_corner(
 /// nets, and two quadrics meet a net ([`net::plane_quadric_and_net_meet`],
 /// [`net::plane_and_nets_meet`], [`net::quadrics_and_net_meet`]), each at a point proved
 /// the same way. When only the plane moves across the kept edge shared by the quadric
-/// and the net, its lifted UV trim can bound the corner ([`kept_rail_corner`]). Two quadrics that
+/// and the net, its lifted UV trim can bound the corner ([`kept_rail_corner`]); across the kept
+/// edge of two nets, the edge itself ([`kept_edge_corner`]). Two quadrics that
 /// are one surface or parallel (a thread's root cylinder in half-turn pieces) meet a net
 /// in no one point, and the edges' meetings stand.
 ///
@@ -8570,6 +8609,16 @@ fn corner(
                             }
                         }
                         nearest
+                    };
+                    let kept: Vec<FaceId> = [at.own, Some(*fc), Some(*fd)]
+                        .into_iter()
+                        .zip(three)
+                        .filter(|&(face, s)| matches!(s, Exact::Net(_)) && !is_moved(face))
+                        .filter_map(|(face, _)| face)
+                        .collect();
+                    let meeting = match (meeting, kept.as_slice()) {
+                        (None, &[f, g]) => kept_edge_corner(k, b, at, p, (f, g), x)?,
+                        _ => meeting,
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }

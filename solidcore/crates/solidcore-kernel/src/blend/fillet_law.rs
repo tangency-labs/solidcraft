@@ -437,6 +437,50 @@ impl FilletLaw {
         }
         Ok(corners)
     }
+
+    /// The inner knots of a B-spline law's curve, each with the edge parameter it is read at
+    /// (the inverse of the map in [`Self::evaluate`]), past the edge's ends too: between them
+    /// the law is one polynomial, and at them its derivatives can jump. None for a law of any
+    /// other kind.
+    fn inner_knots(&self, curve_interval: &Extent1d, reverse: bool) -> Result<Vec<(f64, f64)>> {
+        let FilletLawKind::BSpline { law_curve, .. } = &self.kind else {
+            return Ok(Vec::new());
+        };
+        let ivl = law_curve.natural_interval();
+        let (mut knots, _) = law_curve.knots(None)?;
+        knots.dedup();
+        knots.retain(|&knot| knot > ivl.min() && knot < ivl.max());
+        Ok(knots
+            .into_iter()
+            .map(|knot| {
+                let t = (knot - self.edge_map.min()) / self.edge_map.length();
+                let at = if reverse {
+                    curve_interval.max() - t * curve_interval.length()
+                } else {
+                    curve_interval.min() + t * curve_interval.length()
+                };
+                (at, knot)
+            })
+            .collect())
+    }
+
+    /// [`Self::evaluate_side`] at a knot of a B-spline law's curve ([`Self::inner_knots`]), read
+    /// at the knot itself: the rounding of the edge parameter it is read at can fall on the
+    /// other side of the knot, where the derivatives are the other span's. `None` for a law of
+    /// any other kind.
+    fn evaluate_at_knot(
+        &self,
+        knot: f64,
+        interval: &Extent1d,
+        reverse: bool,
+        from_left: bool,
+    ) -> Result<Option<[f64; 3]>> {
+        let FilletLawKind::BSpline { law_curve, .. } = &self.kind else {
+            return Ok(None);
+        };
+        let param_scale = interval.length() / self.edge_map.length();
+        law_values(law_curve, knot, param_scale, reverse, from_left).map(Some)
+    }
 }
 
 /// How far rounding can take the slope of a law of `degree` at the end of a span of length

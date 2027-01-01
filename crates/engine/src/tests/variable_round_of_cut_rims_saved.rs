@@ -265,3 +265,33 @@ fn a_twice_notched_rim_rounded_short_by_0_69_0_is_whole_after_undo() {
     assert!(rel(volume(&mut s), constant) < 1e-9, "the rebuild: {} against {constant}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// A round by a spline law on the top edge of a gently curved wall. The law's double knot at 0.298
+/// falls inside one span of the wall's curve; the law was then read by the curve's parameter and
+/// not by the length come along it, and the round took the wrong amount.
+///
+/// What it takes is worked out apart from the kernel: the envelope of the ball whose centre runs
+/// at the law's radius from the wall and the top, sliced at 600 depths, each slice's area summed
+/// over 80,001 places along the edge. At a quarter of the places and a third of the depths it is
+/// the same to seven figures.
+#[test]
+fn a_spline_laws_round_on_a_curved_wall_is_read_by_the_length_along_it() {
+    let wall = json!([[0.0, 1.1198], [40.0, -2.2233], [80.0, 3.1875], [120.0, 3.3651], [160.0, 4.6273], [200.0, -2.5446]]);
+    let mut commands = vec![
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.spline.control_knots", json!({"points": wall, "knots": [0, 0, 0, 0, 0.3333, 0.6667, 1, 1, 1, 1], "degree": 3})),
+        ("sketch.line", json!({"points": [[200.0, -2.5446], [200, 100], [0, 100], [0.0, 1.1198]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 77.348, "operation": "new", "body_name": "P"})),
+    ];
+    let whole = built(&commands).unwrap();
+    commands.push((
+        "solid.fillet",
+        json!({
+            "edges": [[100.0, 3.1467, 77.348]], "type": "spline", "radius": 7.7034, "radii": [7.7034, 6.5982, 7.4968, 18.0009, 18.0009],
+            "knots": [0, 0, 0, 0, 0.298, 0.298, 1, 1, 1, 1], "start": [0.0, 1.1198, 77.348], "tangent_chain": false
+        }),
+    ));
+    let taken = whole - built(&commands).unwrap();
+    assert!(rel(taken, 5878.8266) < 1e-5, "{taken}");
+}

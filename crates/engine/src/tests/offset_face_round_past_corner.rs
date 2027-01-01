@@ -96,3 +96,41 @@ fn moving_the_back_wall_keeps_the_variable_rounds_sphere_and_both_arcs() {
         assert!(rel(got, want) <= 1e-8, "volume {got}, want {want}");
     });
 }
+
+/// An end face of a tapering rib (the ruled loft of two sections) with a variable round along one
+/// top edge, moved in. The round meets the rib's twisted side along an edge they are tangent at, so
+/// those two and the moved plane do not fix the new corner between them; both keep their surfaces,
+/// so it is where their edge crosses the plane. The move was refused.
+///
+/// A moved flat end leaves every other face where it was, so the part is the one a box cuts off at
+/// the same place.
+#[test]
+fn a_tapering_ribs_end_moves_in_beside_a_variable_round() {
+    let rib = |side: f64| {
+        let mut s = Session::default();
+        for (name, x, [foot, top, h]) in [("A", 0.0, [11.0, 9.0, 17.0]), ("B", 47.0, [7.5, 5.5, 11.0])] {
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.line", json!({"points": [[-foot, 0], [foot, 0], [top, h], [-top, h]], "closed": true, "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "A"}, {"sketch": "B"}], "operation": "new", "body_name": "P"}));
+        let fillet = json!({"edges": [[23.5, side * 7.25, 14]], "type": "variable", "radius": 2, "radius2": 1, "start": [0, side * 9.0, 17]});
+        run(&mut s, "solid.fillet", fillet);
+        s
+    };
+    for side in [1.0, -1.0] {
+        for (end, face, far) in [(0.0, [0.0, 0.0, 4.25], -40.0), (47.0, [47.0, 0.0, 2.75], 47.0)] {
+            for depth in [0.3, 1.0, 2.0] {
+                let case = format!("side {side}, the end at {end} moved in by {depth}");
+                let mut moved = rib(side);
+                run(&mut moved, "solid.offset_face", json!({"faces": [face], "distance": -depth}));
+                assert!(moved.model.results.iter().all(|r| r.error.is_none()), "{case}: {:?}", moved.model.results);
+                let mut cut = rib(side);
+                let corner = [if end == 0.0 { far + depth } else { far - depth }, -20.0, -5.0];
+                run(&mut cut, "solid.box", json!({"corner": corner, "length": 40, "width": 40, "height": 26, "operation": "cut", "targets": ["P"]}));
+                let (got, want) = (volume(&mut moved), volume(&mut cut));
+                assert!(rel(got, want) < 1e-7, "{case}: {got}, not {want}");
+            }
+        }
+    }
+}
