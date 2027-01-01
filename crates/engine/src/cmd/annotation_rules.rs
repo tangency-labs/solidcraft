@@ -281,6 +281,11 @@ impl Element {
     }
 }
 
+/// `shape`, a face's or an edge's, in a sentence.
+pub(super) fn shape_noun(shape: ReferenceShape) -> &'static str {
+    Element { shape: Shape::Model(shape), place: None }.noun()
+}
+
 fn is_form(characteristic: Characteristic) -> bool {
     use Characteristic::*;
     matches!(characteristic, Straightness | Flatness | Roundness | Cylindricity)
@@ -456,8 +461,13 @@ pub(crate) fn element(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, cont
 /// component, which `annotation.check` lists, is known for what it is and gives no direction or
 /// axis, so no tolerance fits or fails by it.
 pub(crate) fn datums_of(s: &Session, component: u64) -> Vec<Datum> {
+    datums_on(s, component, s.doc.annotations.planes.iter())
+}
+
+/// [`datums_of`] with `planes` for the annotation planes of the design.
+pub(super) fn datums_on<'a>(s: &Session, component: u64, planes: impl Iterator<Item = &'a AnnotationPlane>) -> Vec<Datum> {
     let mut out: Vec<Datum> = Vec::new();
-    for plane in s.doc.annotations.planes.iter().filter(|p| p.component == component && !p.datums.is_empty()) {
+    for plane in planes.filter(|p| p.component == component && !p.datums.is_empty()) {
         let now = plane_now(s, plane);
         for datum in &plane.datums {
             match out.iter_mut().find(|d| d.letters == datum.letters) {
@@ -834,12 +844,12 @@ pub(super) fn section_ends(sketch: &Sketch, link: &Link, kind: &ConstraintKind) 
 }
 
 /// Whether curve `curve` of `sketch` is a line square to `dir`.
-fn is_square(sketch: &Sketch, curve: usize, dir: Vec2) -> bool {
+pub(super) fn is_square(sketch: &Sketch, curve: usize, dir: Vec2) -> bool {
     super::sketch::line_pts(sketch, curve).is_some_and(|(a, b)| parallel([a, b], [Vec2::default(), dir.perp()]))
 }
 
 /// The way the distance `kind` runs in `sketch`.
-fn way(sketch: &Sketch, kind: &ConstraintKind) -> Option<Vec2> {
+pub(super) fn way(sketch: &Sketch, kind: &ConstraintKind) -> Option<Vec2> {
     let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
     Some(dir)
 }
