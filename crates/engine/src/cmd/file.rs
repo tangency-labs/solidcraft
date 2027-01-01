@@ -13660,10 +13660,17 @@ Shape { geometry Box { size 2 2 2 } }",
             ("file.export", json!({"path": stl})),
             ("inspect.minimum_radius", json!({})),
             ("selection.get", json!({})),
+            ("view.save", json!({"name": "Here", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100}})),
         ] {
             let refused = provisional.execute(command, &params).unwrap_err().to_string();
             assert!(refused.contains(crate::PROVISIONAL_REFUSAL), "{command}: {refused}");
         }
+        // A view command that changes the design waits, or its change goes with the design shown
+        // (#45421). Those are the ones that make an undo step.
+        for spec in crate::cmd::command_specs().into_iter().filter(|spec| spec.id.starts_with("view.")) {
+            assert_eq!(crate::waits_for_rebuild(spec.id), spec.undoable, "{}", spec.id);
+        }
+        assert!(provisional.execute("view.apply", &json!({"view": "front"})).is_ok(), "looking at it is fine");
         assert!(!copy.exists() && !stl.exists());
         assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
     }
@@ -14937,13 +14944,31 @@ Shape { geometry Box { size 2 2 2 } }",
         // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
         let saved = plates(&[b, c]);
         assert_eq!(rounded(&saved), [30.0, 20.0]);
-        let (mut opened, _) = open("one-more.sc", &now, &saved);
+        // The new one has a saved body's name: it is told from that by where it is (#44718).
+        let (mut opened, said) = open("one-more.sc", &now, &saved);
         assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
+        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
+        assert!(said.contains("another Body1 (100") && said.contains("the Body1 of the saved design is kept"), "{said}");
         for body in &saved.model.state().bodies {
             assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
         }
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
+
+        // The plate called Body2 now is the saved Body1, 1 mm wider: the new one is the first all the same.
+        let (opened, said) = open("one-more-and-one-wider.sc", &plates(&[a, (20.0, 6.0, 6.0), c]), &saved);
+        assert_eq!(rounded(&opened).iter().sum::<f64>(), 50.0, "{:?}", volumes(&opened));
+        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
+        assert!(said.contains("another Body1 (100.000 mm³) (from Extrude1), which the saved design didn't have"), "{said}");
+
+        // It is elsewhere, so that it could be the new one as well as the first: both are left out, and
+        // neither is said to be new.
+        let (opened, said) = open("one-more-and-one-moved.sc", &plates(&[a, (12.0, 5.0, 6.0), c]), &saved);
+        assert_eq!(rounded(&opened).iter().sum::<f64>(), 50.0, "{:?}", volumes(&opened));
+        for other in ["another Body1 (100.000 mm³) (from Extrude1). It is left out", "another Body2 (30.000 mm³) (from Extrude1). It is left out"] {
+            assert!(said.contains(other), "{other}: {said}");
+        }
+        assert!(!said.contains("didn't have"), "{said}");
 
         // Saved without the last, the first wider: the last is no saved body, and is left out. It is
         // named, and Undo brings it in.
@@ -14952,6 +14977,7 @@ Shape { geometry Box { size 2 2 2 } }",
         kept.sort_by(f64::total_cmp);
         assert_eq!(kept, [30.0, 120.0]);
         assert!(said.contains("This version also builds Body3") && said.contains("left out with Body1"), "{said}");
+        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
     }
