@@ -3913,6 +3913,24 @@ fn boundary_fill_finds_the_cells_and_fills_the_ticked_ones() {
     assert!(vols.len() == 3 && vols.iter().any(|v| (v - 2000.0).abs() < 1.0), "{vols:?}");
 }
 
+/// #45357: a tool has grown over the point that picked the filled cell. The edit window ticks the
+/// cell that is filled, not the one the point is in by now.
+#[test]
+fn boundary_fill_edit_ticks_the_cell_that_was_picked() {
+    let mut app = app_with(json!([
+        {"command": "parameters.add", "params": {"name": "W", "expression": "40 mm"}},
+        {"command": "solid.box", "params": {"length": "W", "width": 30, "height": 10, "body_name": "Block"}},
+        {"command": "solid.box", "params": {"length": 50, "width": 10, "height": 20, "corner": [10, 5, 5], "operation": "new", "body_name": "Post"}},
+        {"command": "solid.boundary_fill", "params": {"tools": ["Block", "Post"], "cells": [[50, 10, 7]], "operation": "new", "body_name": "Fill", "name": "F"}}
+    ]));
+    app.run("parameters.change", json!({"name": "W", "expression": "52 mm"})).unwrap();
+    let id = app.session.doc.find_feature("F").unwrap().id;
+    app.edit_feature(id);
+    let Some(Kind::BoundaryFill { cells, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("open") };
+    let ticked: Vec<&str> = cells.iter().filter(|c| c.2).map(|c| c.1.as_str()).collect();
+    assert_eq!(ticked, ["Inside Post"], "{cells:?}");
+}
+
 /// The tools move apart under the open dialog (a script, an agent, a parameter): the cells are
 /// found again, so OK never fills a cell of the tools as they were.
 #[test]

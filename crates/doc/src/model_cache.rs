@@ -1853,6 +1853,7 @@ impl SavedModel {
                 },
                 first_box_pick: false,
                 exact_box_pick: false,
+                building: None,
                 frame_bodies: Default::default(),
                 fingerprint_texts: Default::default(),
                 dogbones: Default::default(),
@@ -3098,6 +3099,7 @@ impl Model {
         model.leave_out_repaired_imports(doc);
         // Last, with the bodies each feature made filled in above.
         crate::eval::note_loose_letters(doc, &mut model.results);
+        crate::eval::note_left_behind(doc, &mut model.results);
         Ok(model)
     }
 }
@@ -3277,6 +3279,9 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         FeatureKind::SurfaceInset { .. } => Some(Family::Offset),
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
+        // A rebuild that takes the spline's cuts from the last few kept (`change_kept`) runs no
+        // operation, so a tag saved then leaves the cuts' family out.
+        FeatureKind::ShaftSpline { .. } => Some(Family::Boolean),
         // The copies of a path pattern stand on the path: along a 3D sketch arc or spline they
         // follow the curve itself (the make family's `make-3d-path-exact-curves` entry), and a
         // pattern's copies are moved, not made, so no operation of the kernel tags them.

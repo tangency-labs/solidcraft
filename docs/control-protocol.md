@@ -1575,6 +1575,9 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `hole_several` (default false: a face takes several Single holes; a pick elsewhere on a face that has a hole adds another, and a pick on a hole takes it out)
 - `hole_snaps` (default false: a Single hole snaps to its face's middle and round edges' centres)
 - `home_fit_size` (0.1…1, default 1: how much of the view the model fills when Home, Fit, an opened design or a navigator view change frames it, with `navigator_fit` on or off; 1 fills the room between the panels, the compass and the navigation bar, as before; #10091)
+- `insert_design_folder` (string, default empty: the file dialog of Insert Design opens in the folder last used; otherwise the folder it always opens in. Desktop app only; [default folders](book/src/guide/files.md#default-folders), #23906)
+- `insert_mesh_folder` (string, default empty: the file dialog of Insert Mesh opens in the folder last used; otherwise the folder it always opens in. Desktop app only; [default folders](book/src/guide/files.md#default-folders), #23906)
+- `insert_step_folder` (string, default empty: the file dialog of Insert STEP opens in the folder last used; otherwise the folder it always opens in. Desktop app only; [default folders](book/src/guide/files.md#default-folders), #23906)
 - `joint_drag_trackball` (default true: dragging a part that a ball joint holds to a part fixed in place turns it by the smallest turn about the joint, like a trackball the size of the part; false: the grabbed point follows the pointer and the part may spin about it, as before #13262)
 - `joint_rotation_coarse` (default 10°): coarse Assembly Move rotation step, in 0.001…180°.
 - `joint_rotation_fine` (default 0.1°): fine Assembly Move rotation step, in 0.001…180°.
