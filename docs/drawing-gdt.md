@@ -446,12 +446,14 @@ dimension on it, or by its name in the command search.
 }
 ```
 
-A field that is left out stays as it is, and `null` takes it away. `path` reads the table from a
-CSV file instead: `up_to_mm,deviation_mm` or `up_to_in,deviation_in` in the first line, one range in
-each line after it, the last without an end, and `angle_deg,1` for angles. With `dry_run` the reply says
-what would change and nothing does. `annotation.general.clear` takes it away and
-`annotation.general.inspect` lists what each dimension and face takes. SolidCraft has no tables of
-any standard and reads no values out of a text: `ISO 2768-mK` stays words.
+A field that is left out stays as it is. `null` takes away `standard`, `sizes`, `surface` or `text`;
+`applies_to` goes with the table. A face in `except` that is on the list already can be given by the names the
+design has it with, as `{"body": "Box", "name": "…"}`, and so stays on it while the model doesn't have it.
+`path` reads the table from a CSV file instead: `up_to_mm,deviation_mm` or `up_to_in,deviation_in` in the
+first line, one range in each line after it, the last without an end, and `angle_deg,1` for angles. With
+`dry_run` the reply says what would change and nothing does. `annotation.general.clear` takes it away and
+`annotation.general.inspect` lists what each dimension and face takes. SolidCraft has no tables of any
+standard and reads no values out of a text: `ISO 2768-mK` stays words.
 
 What holds is worked out each time it is asked for and never saved, by these rules:
 
@@ -463,9 +465,10 @@ What holds is worked out each time it is asked for and never saved, by these rul
   that look away from or at each other. `distances` are all other lengths, such as a step or the way from an edge to a
   hole's centre. When the model doesn't tell which one a length is, it takes neither, and the
   reply says that.
-- The general surface profile holds for each face of the component that has no surface profile of its own
-  and isn't in `except`. Any other tolerance on the face stands beside it. When a datum it names is missing, the reply names the
-  datum and the faces.
+- The general surface profile holds for each face of the component that has no surface profile of its own and
+  isn't in `except`. Any other tolerance on the face stands beside it. So does a surface profile that an
+  assembly gives one placement of the part, since the general one is the part's: the reply has it in
+  `on_one_placement`. When a datum it names is missing, the reply names the datum and the faces.
 - With `standard` set to `iso2768_2026` or `iso22081_2021` a table can't be for distances, since those
   editions are only for sizes. The reply of a change to them names the dimensions that lose their
   tolerance. Whether they are for a radius or for any angle isn't checked, and the reply says so in
@@ -473,15 +476,17 @@ What holds is worked out each time it is asked for and never saved, by these rul
 
 `annotation.list` gives `effective` for a dimension of a component with a general tolerance, `annotation.query` with
 `include_general`, and `annotation.check` lists each dimension that takes none. `effective` has the
-tolerance, its limits, where it is from (`source`), why (`reason`) and other tolerances of the same feature that say
+tolerance, its limits, where it is from (`from`), why (`reason`) and other tolerances of the same feature that say
 something else (`conflicts`).
 
 A drawing shows the general tolerance of the component its sheet documents in the title block's cell for
-general tolerances, in place of the tolerances of a built-in template's note. What that note says beside its
-tolerances ("Break sharp edges 0.2 mm.", or where an assembly's part tolerances are) stays on a line under it, and so does
-all that a person wrote in the cell or its template. Where the two say different things, the person decides:
-`under_general` of `drawing.inspect` is that part, which a double-click on the cell edits. A drawing of a
-component without a general tolerance is as it was. A sheet dimension's `effective` says which tolerance holds
-for it; a chain, a baseline or ordinate set and a dimension on a flat pattern don't have it yet.
+general tolerances, in place of the tolerances of a built-in template's note. The table is in its own unit,
+and the surface profile in millimetres, which it says on a drawing in another unit. What that note says beside
+its tolerances ("Break sharp edges 0.2 mm.", or where an assembly's part tolerances are) stays on a line under
+it, and so does all that a person wrote in the cell or its template. Where the two say different things, the
+person decides: `under_general` of `drawing.inspect` is that part, which a double-click on the cell edits. A
+drawing of a component without a general tolerance is as it was. A sheet dimension's `effective` says which
+tolerance holds for it; a chain, a baseline or ordinate set and a dimension on a flat pattern don't have it
+yet.
 
 A STEP export doesn't write the general tolerance, and its reply says so ([STEP PMI](formats/step-pmi.md)).

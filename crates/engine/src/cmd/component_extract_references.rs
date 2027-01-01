@@ -7,6 +7,7 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::annotations::{ModelControls, PlaneSource, annotated_face};
+use solidcraft_doc::model_ref::ModelFace;
 use solidcraft_doc::{Document, Mat, ModelBody, ModelState};
 use solidcraft_sketch::{Link, LinkSource};
 use std::collections::BTreeMap;
@@ -32,6 +33,12 @@ pub(in crate::cmd) trait BuiltAnew {
 
     /// The edge `name` of it, and the body it is on now. `picked` is where it was picked, if that is known.
     fn edge(&self, body: &str, maker: Option<u64>, name: &str, picked: Option<Vec3>) -> Option<(BodyNow, String)>;
+
+    /// The face `name` of it where no point of it is known: that one, or each piece of it where later features cut
+    /// it. Empty unless all are found.
+    fn face_pieces(&self, body: &str, maker: Option<u64>, name: &str) -> Vec<(BodyNow, String)> {
+        self.face(body, maker, name, Vec3::ZERO).into_iter().collect()
+    }
 
     /// The vertex `name` of it, and the body it is on now.
     fn vertex(&self, body: &str, name: &str) -> Option<(BodyNow, String)>;
@@ -131,6 +138,19 @@ impl BuiltAnew for InPlace<'_> {
         Some(((holder.name.clone(), holder.feature), name))
     }
 
+    /// Each looked for from a point of its own, clear of its edges: another face has the same point there.
+    fn face_pieces(&self, body: &str, maker: Option<u64>, name: &str) -> Vec<(BodyNow, String)> {
+        let Some((_, was)) = self.before(body, maker) else { return Vec::new() };
+        let (faces, _) = solidcraft_doc::drawing::dimension::faces_named(was, name);
+        let cut = faces.len() > 1;
+        let piece = |index: usize| {
+            let at = crate::cmd::features::face_look_point(&was.body, index).ok().flatten()?;
+            let own = if cut { was.picked_face_name(index, at)? } else { name.to_owned() };
+            self.face(body, maker, &own, at)
+        };
+        faces.into_iter().map(piece).collect::<Option<Vec<_>>>().unwrap_or_default()
+    }
+
     /// Looked for from its middle: other edges end where it ends, so neither the point it was picked at nor the one
     /// nearest to a point elsewhere will do. `picked` is only for an edge the body no longer had by this name (a
     /// fillet took it). `None` where there is no point to look from.
@@ -183,16 +203,43 @@ fn follow(doc: &Document, anew: &dyn BuiltAnew, (body, maker, name): (&mut Strin
         Some(at) => anew.face(body, Some(*maker), name, anew.inside(doc, body, path, at)),
         None => anew.edge(body, Some(*maker), name, None),
     };
-    if let Some(((holder, made_by), new)) = renamed {
-        (*maker, *name) = (made_by, new);
-        match anew.place(&holder) {
-            Some(place) => {
-                body.clone_from(&place.name);
-                path.extend(&place.below);
-            }
-            None => *body = holder,
-        }
+    if let Some(now) = renamed {
+        go_over(anew, now, (body, maker, name), path);
     }
+}
+
+/// The names of a face or an edge, and its path, where it is now.
+fn go_over(
+    anew: &dyn BuiltAnew,
+    ((holder, made_by), new): (BodyNow, String),
+    (body, maker, name): (&mut String, &mut u64, &mut String),
+    path: &mut Vec<u64>,
+) {
+    (*maker, *name) = (made_by, new);
+    match anew.place(&holder) {
+        Some(place) => {
+            body.clone_from(&place.name);
+            path.extend(&place.below);
+        }
+        None => *body = holder,
+    }
+}
+
+/// The face `face` that a general tolerance leaves out, as it is called now: one that later features cut is each of
+/// its pieces. As it was where it isn't found.
+fn follow_left_out(anew: &dyn BuiltAnew, face: ModelFace) -> Vec<ModelFace> {
+    let now = anew.face_pieces(&face.body, Some(face.origin_feature), &face.name);
+    if now.is_empty() {
+        return vec![face];
+    }
+    let renamed = now.into_iter().map(|now| {
+        let mut face = face.clone();
+        go_over(anew, now, (&mut face.body, &mut face.origin_feature, &mut face.name), &mut face.path);
+        // It is for the component wherever that is placed.
+        face.path.clear();
+        face
+    });
+    renamed.collect()
 }
 
 /// An item of a named selection, on a body of the world. `world` is the world as it is now.
@@ -315,8 +362,8 @@ pub(in crate::cmd) fn follow_faces(s: &mut Session, anew: &dyn BuiltAnew) {
         }
         plane.sketch.links.iter_mut().for_each(|link| follow_link(anew, link));
     }
-    for face in annotations.general.iter_mut().flat_map(|general| &mut general.surface).flat_map(|surface| &mut surface.except) {
-        follow(&s.doc, anew, (&mut face.body, &mut face.origin_feature, &mut face.name), &mut face.path, None);
+    for surface in annotations.general.iter_mut().flat_map(|general| &mut general.surface) {
+        surface.except = std::mem::take(&mut surface.except).into_iter().flat_map(|face| follow_left_out(anew, face)).collect();
     }
     if selections != s.doc.named_selections || annotations != s.doc.annotations {
         let d = s.doc_mut();

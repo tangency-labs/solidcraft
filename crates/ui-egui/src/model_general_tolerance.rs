@@ -13,12 +13,13 @@ use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
 use solidcraft_engine::doc::annotations::general::{Covers, Edition, GeneralSpecification};
+use solidcraft_engine::doc::model_ref::ModelFace;
 use solidcraft_engine::doc::tolerance::GeneralTolerance;
 use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::schema::annotation_general::{DimensionTolerance, EffectiveTolerance, GeneralRequirement, Reason, Source};
 use solidcraft_engine::schema::annotation_query::Unit;
+use solidcraft_engine::{LeftOut, Sel, general_number as number};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, tool_body::ToolBody};
@@ -92,16 +93,17 @@ pub struct Form {
     /// Datum letters in order, as typed: `A, B, C`.
     pub(crate) datums: String,
     pub(crate) text: String,
-    /// How many of the faces it leaves out the model doesn't have now.
-    pub(crate) lost: usize,
+    /// The faces its profile leaves out as they are saved, each with what shows it in the pick box.
+    left_out: Vec<LeftOut>,
     preview: Preview,
 }
 
-/// `value` with as many decimals as it needs, six at most.
-fn number(value: f64) -> String {
-    let text = format!("{value:.6}");
-    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
-    if text == "-0" { "0".into() } else { text.into() }
+/// Of a value in the design's unit that was given in another, as many digits as are read.
+const READ_DIGITS: usize = 6;
+
+/// `value`, worked out in the design's unit, to read: to six digits, so a small one is never 0.
+fn rounded(value: f64) -> String {
+    format!("{value:.*e}", READ_DIGITS - 1).parse().map_or_else(|_| number(value), number)
 }
 
 /// The number typed in `text`, with a decimal point or a comma.
@@ -147,38 +149,77 @@ impl Form {
         Edition::ALL.get(self.standard.checked_sub(1)?).copied()
     }
 
-    /// The parameters of `annotation.general.set`: every field, so what is off is taken away.
+    /// How many of the faces it leaves out the model doesn't have now.
+    pub(crate) fn lost(&self) -> usize {
+        self.left_out.iter().filter(|face| face.picks.is_empty()).count()
+    }
+
+    /// The faces left out, for the command: one that is saved by its names while all that shows it is still picked, or
+    /// nothing does, then each other pick. And whether that is `saved`, the list as it is.
+    fn except(&self, app: &SolveApp, inputs: &[SelInput], saved: &[ModelFace]) -> (Vec<Value>, bool) {
+        let place = |sel: &Sel| if let Sel::Face { body, index, .. } = sel { Some((body.clone(), *index)) } else { None };
+        let picks = selection::items(inputs, EXCEPT);
+        let picked: Vec<_> = picks.iter().filter_map(place).collect();
+        let stays = |face: &&LeftOut| face.picks.iter().filter_map(place).all(|pick| picked.contains(&pick));
+        let kept: Vec<&LeftOut> = self.left_out.iter().filter(stays).collect();
+        let shown: Vec<_> = kept.iter().flat_map(|face| &face.picks).filter_map(place).collect();
+        let others = picks.iter().filter(|sel| place(sel).is_some_and(|pick| !shown.contains(&pick)));
+        let others: Vec<Value> = others.filter_map(|sel| face(app, sel)).collect();
+        let as_saved = others.is_empty() && kept.iter().map(|face| (&face.body, &face.name)).eq(saved.iter().map(|face| (&face.body, &face.name)));
+        (kept.iter().map(|face| json!({"body": face.body, "name": face.name})).chain(others).collect(), as_saved)
+    }
+
+    /// The parameters of `annotation.general.set`: what is off is taken away. A table or a profile that reads as the
+    /// saved one isn't given, so each of its values stays to the last place.
     fn params(&self, app: &SolveApp, inputs: &[SelInput]) -> Result<Value, String> {
-        let mut params = json!({"component": self.component, "standard": self.edition(), "sizes": null, "surface": null, "text": self.text.trim()});
+        let general = app.session.doc.annotations.general_of(self.component);
+        let shown = Form::of(app, self.component);
+        let mut params = json!({"component": self.component, "standard": self.edition(), "text": self.text.trim()});
         if self.table {
-            let mut ranges = Vec::new();
-            for row in &self.rows {
-                let mut range = json!({"deviation": typed(app, &row.deviation)?});
-                if !row.up_to.trim().is_empty() {
-                    range["up_to"] = json!(typed(app, &row.up_to)?);
-                }
-                ranges.push(range);
-            }
-            params["sizes"] = json!({"unit": self.unit, "ranges": ranges});
-            if !self.angle.trim().is_empty() {
-                params["sizes"]["angle_deg"] = json!(typed(app, &self.angle)?);
+            let same = (&self.unit, &self.rows, &self.angle) == (&shown.unit, &shown.rows, &shown.angle);
+            if !same || general.is_none_or(|general| general.sizes.is_none()) {
+                params["sizes"] = self.typed_table(app)?;
             }
             let chosen = [(self.sizes, "sizes"), (self.distances && self.takes_distances(), "distances"), (self.angles, "angles")];
             params["applies_to"] = json!(chosen.iter().filter(|(on, _)| *on).map(|(_, name)| name).collect::<Vec<_>>());
+        } else {
+            params["sizes"] = Value::Null;
         }
         if self.surface {
-            let letters = self.datums.split([',', '|', ';', ' ']).map(str::trim).filter(|l| !l.is_empty());
-            // The window shows no modifier of a datum, so one that is saved stays.
-            let saved = app.session.doc.annotations.general_of(self.component).and_then(|general| general.surface.as_ref());
-            let datum = |letters: String| {
-                let material = saved.and_then(|s| s.datums.iter().find(|d| d.identifier == letters)).and_then(|d| d.material);
-                json!({"letters": letters, "material": material})
-            };
-            let datums: Vec<Value> = letters.map(|l| datum(l.to_uppercase())).collect();
-            let except: Vec<Value> = selection::items(inputs, EXCEPT).iter().filter_map(|sel| face(app, sel)).collect();
-            params["surface"] = json!({"tolerance_mm": typed(app, &self.tolerance)?, "datums": datums, "except": except});
+            let saved = general.and_then(|general| general.surface.as_ref());
+            let (except, as_saved) = self.except(app, inputs, saved.map(|surface| surface.except.as_slice()).unwrap_or_default());
+            let same = (&self.tolerance, &self.datums) == (&shown.tolerance, &shown.datums);
+            if !same || !as_saved || saved.is_none() {
+                let letters = self.datums.split([',', '|', ';', ' ']).map(str::trim).filter(|l| !l.is_empty());
+                // The window shows no modifier of a datum, so one that is saved stays.
+                let datum = |letters: String| {
+                    let material = saved.and_then(|s| s.datums.iter().find(|d| d.identifier == letters)).and_then(|d| d.material);
+                    json!({"letters": letters, "material": material})
+                };
+                let datums: Vec<Value> = letters.map(|l| datum(l.to_uppercase())).collect();
+                params["surface"] = json!({"tolerance_mm": typed(app, &self.tolerance)?, "datums": datums, "except": except});
+            }
+        } else {
+            params["surface"] = Value::Null;
         }
         Ok(params)
+    }
+
+    /// The table as typed.
+    fn typed_table(&self, app: &SolveApp) -> Result<Value, String> {
+        let mut ranges = Vec::new();
+        for row in &self.rows {
+            let mut range = json!({"deviation": typed(app, &row.deviation)?});
+            if !row.up_to.trim().is_empty() {
+                range["up_to"] = json!(typed(app, &row.up_to)?);
+            }
+            ranges.push(range);
+        }
+        let mut sizes = json!({"unit": self.unit, "ranges": ranges});
+        if !self.angle.trim().is_empty() {
+            sizes["angle_deg"] = json!(typed(app, &self.angle)?);
+        }
+        Ok(sizes)
     }
 
     /// Whether the standard chosen has distances in its scope.
@@ -235,8 +276,8 @@ fn tool(app: &SolveApp, component: u64, asked: Option<Sel>) -> (Kind, Vec<SelInp
     let mut except = SelInput::new(EXCEPT_LABEL, selection::FACES, true).tip("ui.general_tolerance.except_tip").follows_control();
     let left_out = solidcraft_engine::general_left_out(&app.session, component);
     let mut form = Form::of(app, component);
-    form.lost = left_out.iter().filter(|face| face.is_none()).count();
-    except.items = left_out.into_iter().flatten().collect();
+    except.items = left_out.iter().flat_map(|face| &face.picks).cloned().collect();
+    form.left_out = left_out;
     (Kind::GeneralTolerance(Box::new(form)), vec![ask, except])
 }
 
@@ -326,8 +367,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Form, inputs: 
     host.show([surface_field(&mut k.surface)]);
     if k.surface {
         host.show(zone_fields(&mut k.tolerance, &mut k.datums));
-        if k.lost > 0 {
-            host.show([Field::warning("general_lost_faces", &tr!(app, "ui.general_tolerance.lost_faces", count = &k.lost.to_string()))]);
+        let (lost, mut forget) = (k.lost(), false);
+        if lost > 0 {
+            host.show([Field::warning("general_lost_faces", &tr!(app, "ui.general_tolerance.lost_faces", count = &lost.to_string()))]);
+            let buttons = vec![("dialog:general:forget_faces", tr!(app, "ui.general_tolerance.forget_faces"), true, &mut forget)];
+            host.show([Field::control("general_forget_faces", Control::Actions { buttons })]);
+        }
+        if forget {
+            k.left_out.retain(|face| !face.picks.is_empty());
         }
     }
     host.show([text_field(&mut k.text)]);
@@ -394,7 +441,14 @@ pub(crate) fn registration() -> Result<Registration, String> {
     let part = |of: &str| row.child(of).map_err(|e| e.to_string());
     let panel = |parameter, of: &str| Ok::<_, String>(Input { parameter, route: Route::Panel(field(of)?) });
     let system = |parameter, reason| Input { parameter: Some(parameter), route: Route::System { reason } };
-    let faces = ["surface.except[][]", "surface.except[].point[]", "surface.except[].body", "surface.except[].index", "surface.except[].path[]"];
+    let faces = [
+        "surface.except[][]",
+        "surface.except[].point[]",
+        "surface.except[].body",
+        "surface.except[].index",
+        "surface.except[].name",
+        "surface.except[].path[]",
+    ];
     let table = "a row of the table, which no feature of the model stands for";
     let inputs = [
         Input { parameter: Some("component"), route: Route::Derived(field("general_component")?) },
@@ -528,7 +582,7 @@ fn for_dimension(app: &SolveApp, of: &str, dimension: DimensionTolerance) -> Sai
                 Unit::Deg => format!("{value} ±{}°", number(deviation)),
                 Unit::Mm => {
                     let scale = solidcraft_engine::doc::display_units::unit_scale(&app.session.doc.units).0;
-                    format!("{value} ±{}", number(deviation * scale))
+                    format!("{value} ±{}", rounded(deviation * scale))
                 }
             };
             tr!(app, "ui.general_tolerance.from_general", value = &shown, component = of)
@@ -564,7 +618,9 @@ fn for_face(app: &SolveApp, of: &str, general: GeneralRequirement) -> Said {
         Source::Unchecked => tr!(app, "ui.general_tolerance.face_on_edge").into(),
         _ => tr!(app, "ui.general_tolerance.face_none", component = of),
     };
-    Said { text, notes: general.conflicts.into_iter().chain(general.attention).collect() }
+    let copy = (general.from == Source::General && !general.on_one_placement.is_empty())
+        .then(|| tr!(app, "ui.general_tolerance.face_one_copy", component = of));
+    Said { text, notes: copy.into_iter().chain(general.conflicts).chain(general.attention).collect() }
 }
 
 /// What the status bar says of a face selected on its own: the general tolerance that holds for it.

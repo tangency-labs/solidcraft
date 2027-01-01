@@ -7,13 +7,13 @@ use cad_geom::axis_geom::length_direction;
 use solidcraft_doc::annotations::AnnotationId;
 use solidcraft_doc::annotations::general::{Applies, Covers, Measured};
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, EdgePick, ModelDimension, Reference, ReferencePart, Resolved};
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, EdgePick, LabelKind, ModelDimension, Reference, ReferencePart, Resolved};
 use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_doc::model_ref::{ModelFace, ModelPoint};
 use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use super::annotation_check::face_opposite_ways;
-use super::annotation_general::{Facts, effective, role};
+use super::annotation_general::{Allowed, Facts, effective, role};
 use super::annotation_rules::flat_faces_square_to;
 use crate::Session;
 use crate::schema::annotation_general::EffectiveTolerance;
@@ -51,10 +51,17 @@ pub(super) fn on_sheet(s: &Session, d: &Drawing, dimension: &Dimension, r: &Reso
         }
         _ => solidcraft_doc::ids::encode(dimension.id),
     };
-    let radius = matches!(dimension.kind, DimensionKind::Radial { diameter: false, .. });
+    let radius = match dimension.kind {
+        DimensionKind::Radial { diameter, .. } => !diameter,
+        DimensionKind::Sphere { .. } => r.label == Some(LabelKind::SphericalRadius),
+        DimensionKind::Torus { .. } => true,
+        _ => false,
+    };
     let mut out = effective(applies, Some(general), &measured, angle, radius, (&own, r.shows.tolerance.as_ref()));
     if matches!(applies, Applies::Own | Applies::General(_)) {
-        out.conflicts = Facts::of(s, component).others_on(&on, &own, r.shows.tolerance.as_ref());
+        let by = if let Applies::General(by) = applies { Some(by) } else { None };
+        let allowed = Allowed::of(r.shows.tolerance.as_ref(), by, nominal, radius);
+        out.conflicts = Facts::of(s, component).others_on(&on, &own, allowed.as_ref());
     }
     // What a person reads off the paper can be in another range than the model's own number.
     if let (Applies::General(by), Some(value), false) = (applies, nominal, angle) {
@@ -66,10 +73,22 @@ pub(super) fn on_sheet(s: &Session, d: &Drawing, dimension: &Dimension, r: &Reso
     Some(out)
 }
 
+/// What `dimension` of `d` is taken from on the model: what it names there, and what the centre marks, centre lines
+/// and pitch circles are on that it measures.
+fn taken_from<'a>(d: &'a Drawing, dimension: &'a Dimension) -> Vec<Reference<'a>> {
+    let mut from = dimension.kind.references();
+    for id in dimension.kind.centre_annotations() {
+        from.extend(d.centre_mark(id).map(|mark| Reference::Edge(&mark.edge)));
+        from.extend(d.centre_line(id).into_iter().flat_map(|line| line.runs.references()));
+        from.extend(d.centre_circle(id).into_iter().flat_map(|circle| &circle.holes).map(Reference::Edge));
+    }
+    from
+}
+
 /// The component `dimension` measures. For one between two parts that is what its sheet documents.
 fn component(s: &Session, d: &Drawing, dimension: &Dimension) -> u64 {
     let state = s.model.state();
-    let mut of = dimension.kind.references().into_iter().filter_map(|r| state.body(r.body()).map(|b| s.doc.model_body_component(b)));
+    let mut of = taken_from(d, dimension).into_iter().filter_map(|r| state.body(r.body()).map(|b| s.doc.model_body_component(b)));
     let first = of.next();
     let sheet = || {
         let on = d.view(dimension.view)?.sheet;
@@ -86,8 +105,8 @@ fn drawn_as(s: &Session, d: &Drawing, dimension: &Dimension, r: &Resolved) -> (O
         kind if kind.is_angle() => (Some(Covers::Angles), Vec::new()),
         DimensionKind::Radial { edge, diameter, .. } => (Some(Covers::Sizes), round(Reference::Edge(edge), *diameter)),
         DimensionKind::Cylinder { face } => (Some(Covers::Sizes), round(Reference::Face(face), true)),
-        DimensionKind::Sphere { .. } => (Some(Covers::Sizes), Vec::new()),
-        DimensionKind::Pitch { .. } | DimensionKind::Centres { .. } => (Some(Covers::Distances), Vec::new()),
+        DimensionKind::Sphere { .. } | DimensionKind::Torus { .. } => (Some(Covers::Sizes), Vec::new()),
+        DimensionKind::Pitch { .. } | DimensionKind::Centres { .. } | DimensionKind::Silhouettes { .. } => (Some(Covers::Distances), Vec::new()),
         DimensionKind::Linear { a, b, .. } if [a, b].iter().any(|end| end.is_centre() || matches!(end, ModelPoint::Centre(_))) => {
             (Some(Covers::Distances), Vec::new())
         }

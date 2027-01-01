@@ -193,6 +193,22 @@ fn a_parts_general_tolerance_goes_before_the_templates_tolerances() {
     assert_eq!(tolerances(&mut s)["text"], "Sizes, Distances: ≤ 1 ±0.005; > 1 ±0.01 in\nBreak sharp edges 0.2 mm.");
 }
 
+/// The general tolerance prints every place it was given with, so a small one is never ±0. Its surface profile is in
+/// millimetres, and a drawing in another unit says so.
+#[test]
+fn a_general_tolerance_prints_its_own_places_and_its_profiles_unit() {
+    let (mut s, _) = drawing();
+    let table = json!({"ranges": [{"up_to": 0.12345678, "deviation": 0.0000004}], "angle_deg": 0.0000005, "unit": "in"});
+    run(&mut s, "annotation.general.set", json!({"sizes": table, "surface": {"tolerance_mm": 0.0000003}}));
+    let sizes = "Sizes: ≤ 0.12345678 ±0.0000004 in; Angles: ±0.0000005°";
+    assert_eq!(tolerances(&mut s)["text"], format!("{sizes}\nSurface profile: 0.0000003\nBreak sharp edges 0.2 mm."));
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    assert_eq!(tolerances(&mut s)["text"], format!("{sizes}\nSurface profile: 0.0000003 mm\nBreak sharp edges 0.2 mm."));
+    // What the design is in says how a reply writes it.
+    let said = run(&mut s, "annotation.general.inspect", json!({}));
+    assert!(said["text"].as_str().unwrap().ends_with("Surface profile: 0.0000003"), "{said}");
+}
+
 /// A built-in note a release before the notes were messages saved, typed in English, is the built-in note, and an
 /// assembly's keeps where its parts' tolerances are. In the drawing's language.
 #[test]

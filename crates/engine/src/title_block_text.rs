@@ -235,7 +235,8 @@ impl<'a> SheetValues<'a> {
         let (design, id) = (self.design.flatten()?, self.id?);
         let general = design.doc.annotations.general_of(id)?;
         let standard = design.doc.annotations.standard_in_use(id, &design.doc.units);
-        let lines = crate::cmd::annotation_general::lines(general, standard, &self.drawing.language, self.drawing.decimal_marker());
+        let (d, units) = (self.drawing, design.doc.drawing_units(self.drawing));
+        let lines = crate::cmd::annotation_general::lines(general, standard, &d.language, d.decimal_marker(), units);
         Some(lines.join("\n"))
     }
 

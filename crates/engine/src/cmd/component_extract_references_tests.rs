@@ -139,6 +139,36 @@ fn what_is_kept_on_a_parts_faces_follows_extract_and_break_link() {
     }
 }
 
+/// The faces a part's general surface profile leaves out stay left out when the part's history goes into a file, and
+/// when it comes back, also one that a later feature cut in two (#36553).
+#[test]
+fn the_faces_a_general_profile_leaves_out_follow_extract_and_break_link() {
+    let dir = crate::tests::Folder::new("extract-references-left-out");
+    let mut s = Session::default();
+    let (lid, _) = part(&mut s, "Lid", 30.0, &[0.0]);
+    let surface = json!({"tolerance_mm": 0.3, "except": [[30, 5, 4], [15, 0, 4]]});
+    run(&mut s, "annotation.general.set", json!({"component": lid, "surface": surface}));
+    run(&mut s, "component.activate", json!({"component": lid}));
+    let slot = json!({"length": 4, "width": 3, "height": 10, "corner": [13, -1, -1], "operation": "cut", "targets": ["LidBody"]});
+    run(&mut s, "solid.box", slot);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let left_out = |s: &mut Session| {
+        let from = |s: &mut Session, at: [i32; 3]| {
+            let said = run(s, "annotation.query", json!({"on": {"face": at}, "include_general": true}));
+            said["general"][0]["from"].as_str().unwrap_or_default().to_string()
+        };
+        let sides = [[30, 5, 4], [5, 0, 4], [25, 0, 4], [15, 20, 4]].map(|at| from(s, at));
+        (sides, run(s, "annotation.general.inspect", json!({"component": lid}))["attention"].clone())
+    };
+    let kept = (["left_out", "left_out", "left_out", "general"].map(str::to_string), Value::Null);
+    assert_eq!(left_out(&mut s), kept, "before");
+    run(&mut s, "component.extract", json!({"component": lid, "path": dir.path("lid.sc")}));
+    assert_eq!(left_out(&mut s), kept, "extracted");
+    let out = run(&mut s, "component.break_link", json!({"component": lid}));
+    assert_eq!(out["history"], true, "{out}");
+    assert_eq!(left_out(&mut s), kept, "its history back");
+}
+
 /// On the second placement of a part, a named selection and a datum follow as on the first.
 #[test]
 fn what_is_kept_on_a_second_placement_follows_too() {

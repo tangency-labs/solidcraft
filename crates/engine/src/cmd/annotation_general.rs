@@ -12,13 +12,13 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 use solidcraft_doc::annotations::general::{Applies, Covers, GeneralSurface, Measured, NotCovered, Unknown, in_order};
-use solidcraft_doc::annotations::{AnnotationId, AnnotationPlane, Annotations, GeneralSpecification, ModelControls, ModelFrame};
+use solidcraft_doc::annotations::{AnnotationId, AnnotationPlane, Annotations, GeneralSpecification, ModelControls};
 use solidcraft_doc::display_units::DecimalMarker;
 use solidcraft_doc::drawing::dimension::{EdgePick, Reference, ReferencePart};
 use solidcraft_doc::model_ref::ModelFace;
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
 use solidcraft_doc::tolerance::{GeneralTolerance, RangeRow, Role};
-use solidcraft_geom::gdt::{Characteristic, Zone, ZoneShape};
+use solidcraft_geom::gdt::{Characteristic, DatumReference, Zone, ZoneShape};
 use solidcraft_kernel::query::Query;
 use solidcraft_sketch::{Constraint, ConstraintKind, DimensionRole, DimensionTolerance as Own};
 
@@ -31,8 +31,8 @@ use super::annotation_rules::element;
 use crate::params::bad;
 use crate::schema::annotation::{CheckFinding, CheckKind, CheckedRecord, Outcome, ReferenceResult, UncheckedResult};
 use crate::schema::annotation_general::{
-    CoveredCount, DimensionTolerance, EffectiveTolerance, FacesResult, GeneralChange, GeneralClearParams, GeneralInspectParams, GeneralRequirement,
-    GeneralResult, GeneralSetParams, GeneralSummary, MovedResult, RangeParam, Reason, Source, SurfaceParam, TableParam,
+    CoveredCount, DimensionTolerance, EffectiveTolerance, ExceptParam, FacesResult, GeneralChange, GeneralClearParams, GeneralInspectParams,
+    GeneralRequirement, GeneralResult, GeneralSetParams, GeneralSummary, MovedResult, RangeParam, Reason, Source, SurfaceParam, TableParam,
 };
 use crate::schema::annotation_query::{ToleranceResult, Unit};
 use crate::schema::{TypedContract, output_schema_for};
@@ -79,6 +79,37 @@ struct Fact {
     own: Option<Own>,
     /// What it measures on the model, to know two dimensions of one feature; empty where that isn't told.
     on: Vec<ReferencePart>,
+}
+
+/// What a tolerance lets a dimension's feature be, so that two dimensions of one feature can be held against
+/// each other: from and to, of the diameter where a radius is measured. A fit is its code, and where what is
+/// measured isn't found the tolerance stands as it is saved.
+#[derive(Clone, Debug)]
+pub(super) enum Allowed {
+    Between([f64; 2]),
+    Said(Own),
+}
+
+impl Allowed {
+    /// What `own` allows of a dimension that reads `nominal`, or else `by` both ways, the general tolerance's.
+    pub(super) fn of(own: Option<&Own>, by: Option<f64>, nominal: Option<f64>, radius: bool) -> Option<Allowed> {
+        let whole = if radius { 2.0 } else { 1.0 };
+        let around = |nominal: f64, [minus, plus]: [f64; 2]| Allowed::Between([nominal.abs() - minus, nominal.abs() + plus].map(|v| v * whole));
+        match (own, nominal) {
+            (Some(Own::Limits { upper, lower }), _) => Some(Allowed::Between([lower * whole, upper * whole])),
+            (Some(Own::PlusMinus { plus, minus }), Some(nominal)) => Some(around(nominal, [*minus, *plus])),
+            (Some(own), _) => Some(Allowed::Said(own.clone())),
+            (None, nominal) => Some(around(nominal?, [by?; 2])),
+        }
+    }
+
+    fn is(&self, other: &Allowed) -> bool {
+        match (self, other) {
+            (Allowed::Between(a), Allowed::Between(b)) => a.iter().zip(b).all(|(a, b)| (a - b).abs() <= solidcraft_geom::EPS),
+            (Allowed::Said(a), Allowed::Said(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// The dimensions of one component: those on its annotation planes, then those of ordinary sketches that
@@ -158,6 +189,15 @@ impl Fact {
             None => Annotations::default().dimension_tolerance(component, &self.measured),
         };
         effective(applies, general, &self.measured, self.angle, self.radius, (&self.id, self.own.as_ref()))
+    }
+
+    /// What the tolerance that holds for it with `general` allows.
+    fn allowed(&self, general: Option<&GeneralSpecification>) -> Option<Allowed> {
+        let by = match general.map(|general| general.dimension(&self.measured)) {
+            Some(Applies::General(by)) => Some(by),
+            _ => None,
+        };
+        Allowed::of(self.own.as_ref(), by, self.measured.nominal, self.radius)
     }
 }
 
@@ -285,6 +325,8 @@ fn word(covers: Covers) -> &'static str {
 
 impl Facts {
     pub(super) fn of(s: &Session, component: u64) -> Facts {
+        #[cfg(test)]
+        tests::READ.with_borrow_mut(|read| read.push(component));
         let mut facts = Vec::new();
         for plane in s.doc.annotations.planes.iter().filter(|p| p.component == component) {
             let mut dimensions = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()).peekable();
@@ -310,18 +352,19 @@ impl Facts {
     fn with_conflicts(&self, fact: &Fact, component: u64, general: Option<&GeneralSpecification>) -> EffectiveTolerance {
         let mut effective = fact.effective(component, general);
         if matches!(effective.from, Source::Own | Source::General) {
-            effective.conflicts = self.others_on(&fact.on, &fact.id, fact.own.as_ref());
+            effective.conflicts = self.others_on(&fact.on, &fact.id, fact.allowed(general).as_ref());
         }
         effective
     }
 
-    /// Each dimension but `id` that measures the feature `on` and has a tolerance of its own that isn't
-    /// `own`, in words. None where what is measured isn't told.
-    pub(super) fn others_on(&self, on: &[ReferencePart], id: &str, own: Option<&Own>) -> Vec<String> {
+    /// Each dimension but `id` that measures the feature `on` and has a tolerance of its own that allows
+    /// something else than `allowed`, in words. None where what is measured isn't told.
+    pub(super) fn others_on(&self, on: &[ReferencePart], id: &str, allowed: Option<&Allowed>) -> Vec<String> {
         if on.is_empty() {
             return Vec::new();
         }
-        let others = self.0.iter().filter(|other| other.id != id && other.on == on && other.own.is_some() && other.own.as_ref() != own);
+        let agrees = |other: &Fact| matches!((allowed, other.allowed(None)), (Some(this), Some(that)) if this.is(&that));
+        let others = self.0.iter().filter(|other| other.id != id && other.on == on && other.own.is_some() && !agrees(other));
         others.map(|other| format!("{} is of the same feature and has another tolerance of its own", other.id)).collect()
     }
 
@@ -369,6 +412,8 @@ pub(super) struct Faces {
     own: BTreeMap<(usize, usize), Vec<OwnFrame>>,
     /// The letters of the datum features on each face.
     datums: BTreeMap<(usize, usize), Vec<String>>,
+    /// The surface profiles that another component's planes have on one placement of a face.
+    placed: BTreeMap<(usize, usize), Vec<u64>>,
 }
 
 struct OwnFrame {
@@ -377,7 +422,7 @@ struct OwnFrame {
     /// On an edge of the face, so it can be for the face on the edge's other side.
     on_edge: bool,
     zone: Zone,
-    datums: Vec<String>,
+    datums: Vec<DatumReference>,
 }
 
 impl Faces {
@@ -403,7 +448,7 @@ impl Faces {
                 profile: frame.characteristic == Characteristic::SurfaceProfile,
                 on_edge,
                 zone: frame.zone.clone(),
-                datums: letters(frame),
+                datums: frame.datums.clone(),
             };
             match &frame.controls {
                 ModelControls::Face { face, .. } => faces(face).into_iter().for_each(|face| own.entry(face).or_default().push(of(false))),
@@ -422,7 +467,16 @@ impl Faces {
                 faces(face).into_iter().for_each(|face| datums.entry(face).or_default().push(datum.letters.clone()));
             }
         }
-        Faces { component, all, left_out, own, datums }
+        let mut placed: BTreeMap<_, Vec<u64>> = BTreeMap::new();
+        let others = s.doc.annotations.planes.iter().filter(|plane| plane.component != component).flat_map(|plane| &plane.frames);
+        for frame in others.filter(|frame| frame.characteristic == Characteristic::SurfaceProfile) {
+            if let ModelControls::Face { face, .. } = &frame.controls
+                && !face.path.is_empty()
+            {
+                faces(face).into_iter().filter(|face| all.contains(face)).for_each(|face| placed.entry(face).or_default().push(frame.id));
+            }
+        }
+        Faces { component, all, left_out, own, datums, placed }
     }
 
     /// Whether the general surface profile holds for `face`: it isn't left out and has none of its own.
@@ -442,10 +496,6 @@ impl Faces {
     pub(super) fn result(&self, s: &Session) -> FacesResult {
         FacesResult { count: self.taking().count(), first: self.taking().take(LISTED_FACES).filter_map(|face| named(s, *face)).collect() }
     }
-}
-
-fn letters(frame: &ModelFrame) -> Vec<String> {
-    frame.datums.iter().map(|datum| datum.identifier.clone()).collect()
 }
 
 /// Face `index` of body `body` of the model, by its persistent name.
@@ -482,6 +532,7 @@ pub(super) fn component_requirement(s: &Session, general: &GeneralSpecification,
         tolerance: profile(s, general),
         replaced_by: Vec::new(),
         beside: Vec::new(),
+        on_one_placement: Vec::new(),
         faces: general.surface.as_ref().map(|_| count),
         conflicts: Vec::new(),
         attention: whys(attention(s, Some(general))),
@@ -514,17 +565,25 @@ pub(super) fn face_requirement(s: &Session, faces: &Faces, face: (usize, usize))
     } else {
         (Source::General, Reason::Surface, format!("{of} gives it to every face without a surface profile of its own"))
     };
-    let conflicts = match profiles.as_slice() {
-        [first, others @ ..] => others
-            .iter()
-            .filter(|other| other.zone != first.zone && other.datums == first.datums)
-            .map(|other| {
-                format!("{} and {} are both surface profiles of this face to the same datums, with other values", frame(first), frame(other))
-            })
-            .collect(),
-        [] => Vec::new(),
-    };
+    // Each against the first of those to its datums, in their order.
+    let first_of = |this: &OwnFrame| profiles.iter().copied().find(|first| first.datums == this.datums).filter(|first| first.zone != this.zone);
+    let pairs = profiles.iter().copied().filter_map(|this| Some((first_of(this)?, this)));
+    let conflicts = pairs
+        .map(|(first, this)| {
+            format!("{} and {} are both surface profiles of this face to the same datums, with other values", frame(first), frame(this))
+        })
+        .collect();
     let holds = from == Source::General;
+    let on_one_placement: Vec<String> = faces.placed.get(&face).into_iter().flatten().map(|frame| AnnotationId::Frame(*frame).to_string()).collect();
+    let why = if holds && !on_one_placement.is_empty() {
+        format!(
+            "{why}; {} holds for one placement of the part, beside this: a surface profile on a plane of component {} goes in its place",
+            on_one_placement.join(", "),
+            faces.component
+        )
+    } else {
+        why
+    };
     let mut unchecked = Vec::new();
     if holds && let Some(surface) = surface {
         let named: Vec<&str> = surface.datums.iter().map(|datum| datum.identifier.as_str()).collect();
@@ -545,6 +604,7 @@ pub(super) fn face_requirement(s: &Session, faces: &Faces, face: (usize, usize))
         tolerance: general.filter(|_| holds).and_then(|general| profile(s, general)),
         replaced_by: if general.is_some() { profiles.iter().map(|f| frame(f)).collect() } else { Vec::new() },
         beside: own.iter().filter(|f| !f.profile).map(frame).collect(),
+        on_one_placement,
         faces: None,
         conflicts,
         attention: if holds { whys(attention(s, general)) } else { Vec::new() },
@@ -673,15 +733,29 @@ pub(super) fn findings(
 
 /// `general` in one line, for a reply.
 pub(super) fn line(s: &Session, general: &GeneralSpecification) -> String {
-    lines(general, standard_of(s, general.component), "en", DecimalMarker::Point).join("; ")
+    lines(general, standard_of(s, general.component), "en", DecimalMarker::Point, &s.doc.units).join("; ")
+}
+
+/// `value` with every place it was given with: twelve digits from its first, without what a unit's scale leaves
+/// behind them, and never 0 for a value that isn't.
+pub fn general_number(value: f64) -> String {
+    let near: f64 = format!("{value:.11e}").parse().unwrap_or(value);
+    if near == 0.0 { "0".to_owned() } else { near.to_string() }
 }
 
 /// `general` as a drawing in `language` writes it: the standard and the text, the table with its angle, and the surface
 /// profile, each on a line of its own where it has one. Numbers are in the table's unit, with `marker` for
-/// their decimals, and the text is as typed.
-pub(crate) fn lines(general: &GeneralSpecification, standard: solidcraft_geom::gdt::Standard, language: &str, marker: DecimalMarker) -> Vec<String> {
+/// their decimals, and the text is as typed. The profile's is in millimetres, which it says where `units`, those of
+/// the lengths round it, are others.
+pub(crate) fn lines(
+    general: &GeneralSpecification,
+    standard: solidcraft_geom::gdt::Standard,
+    language: &str,
+    marker: DecimalMarker,
+    units: &str,
+) -> Vec<String> {
     let word = |id: &str| crate::paper_words::word(language, id).to_owned();
-    let number = |v: f64| marker.written(&format!("{}", (v * 1e6).round() / 1e6)).into_owned();
+    let number = |v: f64| marker.written(&general_number(v)).into_owned();
     let mut out = Vec::new();
     let named: Vec<&str> =
         general.standard.map(|edition| edition.name()).into_iter().chain((!general.text.is_empty()).then_some(general.text.as_str())).collect();
@@ -718,9 +792,15 @@ pub(crate) fn lines(general: &GeneralSpecification, standard: solidcraft_geom::g
         }
     }
     if let (Some(surface), Some(frame)) = (&general.surface, general.frame(standard)) {
-        let cells = frame.compartments().map(|cells| cells.into_iter().skip(1).collect::<Vec<_>>().join(" | "));
-        let cells = cells.map(|cells| marker.written_in(&cells).into_owned());
-        let mut line = format!("{}: {}", word("drawing.paper.general.surface"), cells.unwrap_or_else(|_| number(surface.zone.value_mm)));
+        // After its characteristic come the value and the datums.
+        let mut cells: Vec<String> = frame.compartments().map(|cells| cells.into_iter().skip(1).collect()).unwrap_or_default();
+        if cells.is_empty() {
+            cells.push(general_number(surface.zone.value_mm));
+        }
+        if let Some(value) = cells.first_mut().filter(|_| units != "mm") {
+            value.push_str(" mm");
+        }
+        let mut line = format!("{}: {}", word("drawing.paper.general.surface"), marker.written_in(&cells.join(" | ")));
         if !surface.except.is_empty() {
             let _ = write!(line, " ({}: {})", word("drawing.paper.general.left_out"), surface.except.len());
         }
@@ -792,17 +872,27 @@ fn table_of_csv(text: &str) -> std::result::Result<TableParam, String> {
 }
 
 /// The surface profile `given` for `component`, its datums and the faces it leaves out read as a frame's
-/// are: each must be there now.
-fn surface(s: &Session, component: u64, given: &SurfaceParam) -> Result<GeneralSurface> {
+/// are: each must be there now, but for a face named as `before` has it on its list.
+fn surface(s: &Session, component: u64, given: &SurfaceParam, before: Option<&GeneralSpecification>) -> Result<GeneralSurface> {
+    let listed = || before.and_then(|general| general.surface.as_ref()).into_iter().flat_map(|surface| &surface.except);
     let mut except: Vec<ModelFace> = Vec::new();
     for face in &given.except {
-        let mut face = s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(SET, e.to_string()))?;
-        let owner = s.doc.body_component(&face.body, face.origin_feature);
-        if owner != component {
-            return Err(bad(SET, format!("face `{}` is on a body of component {owner}, not of component {component}", face.name)));
-        }
-        // It is for the component wherever that is placed.
-        face.path.clear();
+        let face = match face {
+            ExceptParam::Listed { body, name } => {
+                let known = listed().find(|face| face.body == *body && face.name == *name).cloned();
+                known.ok_or_else(|| bad(SET, format!("no face `{name}` of body `{body}` is on the list of those left out: pick it on the model")))?
+            }
+            ExceptParam::Picked(face) => {
+                let mut face = s.doc.face_reference(&s.model, &face.pick, &face.path).map_err(|e| bad(SET, e.to_string()))?;
+                let owner = s.doc.body_component(&face.body, face.origin_feature);
+                if owner != component {
+                    return Err(bad(SET, format!("face `{}` is on a body of component {owner}, not of component {component}", face.name)));
+                }
+                // It is for the component wherever that is placed.
+                face.path.clear();
+                face
+            }
+        };
         if !except.contains(&face) {
             except.push(face);
         }
@@ -862,7 +952,7 @@ fn changed(s: &Session, request: &GeneralSetParams, before: Option<&GeneralSpeci
         }
     }
     if let Some(given) = &request.surface {
-        next.surface = given.as_ref().map(|given| surface(s, component, given)).transpose()?;
+        next.surface = given.as_ref().map(|given| surface(s, component, given, before)).transpose()?;
     }
     if let Some(text) = &request.text {
         next.text = text.as_deref().unwrap_or_default().trim().to_owned();
@@ -1040,20 +1130,30 @@ pub fn general_face(s: &Session, shown: &str, index: usize) -> Option<Value> {
     Some(serde_json::json!({"body": body, "index": index, "path": path}))
 }
 
-/// The faces that the general tolerance of `component` leaves out, as picks on its first placement. None for
-/// one the model doesn't have now.
-pub fn general_left_out(s: &Session, component: u64) -> Vec<Option<Sel>> {
+/// A face that a general tolerance leaves out, by the names it is saved with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeftOut {
+    pub body: String,
+    pub name: String,
+    /// What shows it on the first placement of its component: a pick, or one for each piece that later features
+    /// cut it in. Empty while the model doesn't have it.
+    pub picks: Vec<Sel>,
+}
+
+/// The faces that the general tolerance of `component` leaves out.
+pub fn general_left_out(s: &Session, component: u64) -> Vec<LeftOut> {
     let Some(surface) = s.doc.annotations.general_of(component).and_then(|general| general.surface.as_ref()) else { return Vec::new() };
     let state = s.model.state();
     let shown = s.world_state().ok();
-    let pick = |face: &ModelFace| {
-        let (body, index) = s.doc.reference_parts(&s.model, Reference::Face(face)).iter().find_map(ReferencePart::face)?;
+    let pick = |part: &ReferencePart| {
+        let (body, index) = part.face()?;
         let name = state.bodies.get(body)?.name.clone();
         // Where the pick's mark goes: the command takes the face by its index.
         let faces = shown.as_ref()?.body(&name)?.body.faces(0.01).ok()?;
         Some(Sel::Face { body: name, index, point: faces.iter().find(|f| f.index == index)?.centroid })
     };
-    surface.except.iter().map(pick).collect()
+    let picks = |face: &ModelFace| s.doc.reference_parts(&s.model, Reference::Face(face)).iter().filter_map(pick).collect();
+    surface.except.iter().map(|face| LeftOut { body: face.body.clone(), name: face.name.clone(), picks: picks(face) }).collect()
 }
 
 #[cfg(test)]

@@ -499,13 +499,13 @@ struct Findings<'a> {
     gdt: Vec<solidcraft_doc::drawing::gdt::Attention>,
     datums: BTreeMap<u64, Vec<super::annotation_rules::Datum>>,
     planes: BTreeMap<u64, (Option<CheckFinding>, Vec<CheckFinding>)>,
-    /// What is wrong with a dimension of a component with a general tolerance besides.
-    general: Option<Vec<CheckFinding>>,
+    /// What is wrong besides with the dimensions of a component with a general tolerance, by component.
+    general: BTreeMap<u64, Vec<CheckFinding>>,
 }
 
 impl<'a> Findings<'a> {
     fn new(s: &'a Session) -> Self {
-        Findings { s, gdt: s.doc.annotations.findings(&s.doc.units), datums: BTreeMap::new(), planes: BTreeMap::new(), general: None }
+        Findings { s, gdt: s.doc.annotations.findings(&s.doc.units), datums: BTreeMap::new(), planes: BTreeMap::new(), general: BTreeMap::new() }
     }
 
     /// How `row` stands and what is wrong with it, its plane's finding first. On a plane that isn't
@@ -525,9 +525,9 @@ impl<'a> Findings<'a> {
                 new.insert((hosted, on))
             }
         };
-        let general = match &mut self.general {
-            Some(known) => known,
-            none => none.insert(super::annotation_general::findings(self.s, None, None)?.0),
+        let general = match self.general.entry(plane.component) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(super::annotation_general::findings(self.s, Some(plane.component), None)?.0),
         };
         let more = general.iter().filter(|f| hosted.is_none() && f.plane == Some(plane.id) && row.record.is(f));
         let turned = on.iter().filter(|f| f.kind == CheckKind::TurnedPart && row.record.constraint().is_some());

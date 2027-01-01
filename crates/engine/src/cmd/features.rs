@@ -8385,7 +8385,7 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
 /// origin, moved clear of the face's edges. The nearest point itself is often a corner, which a
 /// pick takes for the faces beside it as well, so clearing one of them took this one's colour.
 /// `None` for a face with no exact geometry.
-fn face_look_point(body: &solidcraft_kernel::Body, index: usize) -> Result<Option<Vec3>> {
+pub(super) fn face_look_point(body: &solidcraft_kernel::Body, index: usize) -> Result<Option<Vec3>> {
     let near = solidcraft_kernel::guard("face appearance", || {
         solidcraft_kernel::point_closest(Vec3::ZERO, body, solidcraft_kernel::Members::Faces(&[index]))
     })?;

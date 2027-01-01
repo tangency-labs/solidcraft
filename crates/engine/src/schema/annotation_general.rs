@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
 use solidcraft_doc::annotations::general::{Covers, Edition};
 
@@ -70,15 +70,45 @@ pub struct RangeParam {
 fn faces_schema(_: &mut SchemaGenerator) -> Schema {
     let point = serde_json::json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
     json_schema!({
-        "description": "The faces it isn't for, each a point on it [x, y, z] in the design's frame, or {point} or {body, index} (its index among the body's faces as the model lists them), with path?: the ids of the occurrences its body is placed through, from the top.",
+        "description": "The faces it isn't for, each a point on it [x, y, z] in the design's frame, or {point} or {body, index} (its index among the body's faces as the model lists them), with path?: the ids of the occurrences its body is placed through, from the top. One on the list already can be given as {body, name}, by the names the design has it with: it stays as it is, also while the model doesn't have it.",
         "type": "array",
         "items": {"anyOf": [point, {"type": "object", "additionalProperties": false, "properties": {
             "point": point,
             "body": {"type": "string"},
             "index": {"type": "integer", "minimum": 0},
+            "name": {"type": "string"},
             "path": {"type": "array", "items": {"type": "integer", "minimum": 0}}
         }}]}
     })
+}
+
+/// A face the surface profile isn't for, as the command takes one.
+#[derive(Clone, Debug)]
+pub enum ExceptParam {
+    Picked(FaceParam),
+    /// One on the list already, by the names it is saved with: it stays as it is, also while the model doesn't
+    /// have it.
+    Listed {
+        body: String,
+        name: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for ExceptParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Listed {
+            body: String,
+            name: String,
+        }
+        let given = Value::deserialize(d)?;
+        if given.get("name").is_some() {
+            let Listed { body, name } = serde_json::from_value(given).map_err(D::Error::custom)?;
+            return Ok(ExceptParam::Listed { body, name });
+        }
+        serde_json::from_value(given).map(ExceptParam::Picked).map_err(D::Error::custom)
+    }
 }
 
 /// The surface profile for faces without one of their own.
@@ -93,7 +123,7 @@ pub struct SurfaceParam {
     /// The faces it isn't for.
     #[serde(default)]
     #[schemars(schema_with = "faces_schema")]
-    pub except: Vec<FaceParam>,
+    pub except: Vec<ExceptParam>,
 }
 
 /// What `annotation.general.set` takes: what is given changes, `null` takes it away, what is left out
@@ -255,6 +285,10 @@ pub struct GeneralRequirement {
     /// Other tolerances on the face. They hold as well: only a surface profile replaces the general one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub beside: Vec<String>,
+    /// Surface profiles that an assembly gives one placement of the face. They hold for that placement, and don't
+    /// replace the general one, which is the part's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub on_one_placement: Vec<String>,
     /// With no face asked about: how many faces it holds for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub faces: Option<usize>,

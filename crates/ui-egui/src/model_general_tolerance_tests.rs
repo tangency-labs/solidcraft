@@ -2,7 +2,6 @@
 
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::geom::Vec3Geom;
 
 use super::*;
 use crate::scenario::Harness;
@@ -118,8 +117,7 @@ fn a_face_says_which_surface_profile_holds() {
     let (mut h, plane, _) = block();
     let index = |h: &Harness, at: [f64; 3]| {
         let state = h.app.session.model.state();
-        let faces = state.body("Box").unwrap().body.faces(0.01).unwrap();
-        faces.iter().min_by(|a, b| a.centroid.distance(at.into()).total_cmp(&b.centroid.distance(at.into()))).unwrap().index
+        solidcraft_engine::doc::appearance::face_index_at(state.body("Box").unwrap(), at.into()).unwrap()
     };
     let [front, right] = [index(&h, [40.0, 0.0, 15.0]), index(&h, [80.0, 20.0, 15.0])];
     h.app.session.selection = vec![face(40.0, 0.0, 15.0, front)];
@@ -152,6 +150,106 @@ fn a_face_says_which_surface_profile_holds() {
     crate::dialogs::confirm(&mut h.app);
     h.frames(2);
     assert_eq!((&h.app.session.doc.annotations, h.app.session.undo.len()), (&doc.annotations, steps));
+}
+
+/// The window shows every place of a saved value, and OK keeps what nobody edited as it was saved, also when something
+/// else in the window was.
+#[test]
+fn ok_keeps_the_saved_values_nobody_edited() {
+    let (mut h, _, _) = block();
+    let ranges = json!([{"up_to": 0.123456789123456, "deviation": 0.00000015}, {"deviation": 0.0123456789123456}]);
+    let sizes = json!({"unit": "in", "ranges": ranges, "angle_deg": 0.123456789123456});
+    h.app.run(SET, json!({"sizes": sizes, "surface": {"tolerance_mm": 0.000000250000001}})).unwrap();
+    let saved = h.app.session.doc.annotations.clone();
+    let steps = h.app.session.undo.len();
+    h.app.start(SET);
+    h.frames(3);
+    let k = form(&mut h);
+    assert_eq!((k.rows[0].deviation.as_str(), k.tolerance.as_str()), ("0.00000015", "0.000000250000001"));
+    crate::dialogs::confirm(&mut h.app);
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!((&h.app.session.doc.annotations, h.app.session.undo.len()), (&saved, steps));
+    h.app.start(SET);
+    h.frames(3);
+    form(&mut h).text = "company standard 4711".into();
+    crate::dialogs::confirm(&mut h.app);
+    h.frames(3);
+    let (now, was) = (&h.app.session.doc.annotations.general[0], &saved.general[0]);
+    assert_eq!((&now.sizes, &now.surface, now.text.as_str()), (&was.sizes, &was.surface, "company standard 4711"));
+}
+
+/// A face left out stays on the list while its feature is suppressed and after a cut made two of it, until someone
+/// takes it off: with one of its two pieces off, the other stays.
+#[test]
+fn a_face_left_out_stays_on_the_list_until_someone_takes_it_off() {
+    let (mut h, _, _) = block();
+    let boss = json!({"radius": 5, "height": 10, "base": [40, 20, 30], "axis": "Z", "operation": "join", "targets": ["Box"]});
+    let boss = h.app.run("solid.cylinder", boss).unwrap()["feature"].clone();
+    h.app.run(SET, json!({"surface": {"tolerance_mm": 0.3, "except": [[45, 20, 35], [0, 20, 15]]}})).unwrap();
+    let except = |h: &Harness| h.app.session.doc.annotations.general[0].surface.as_ref().unwrap().except.clone();
+    let saved = except(&h);
+    h.app.run("timeline.suppress", json!({"features": [boss], "suppressed": true})).unwrap();
+    h.app.run("solid.box", json!({"corner": [-1, 15, -1], "length": 5, "width": 10, "height": 40, "operation": "cut", "targets": ["Box"]})).unwrap();
+    h.app.start(SET);
+    h.frames(3);
+    assert_eq!(form(&mut h).lost(), 1);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[EXCEPT].items.len(), 2, "both pieces are shown");
+    form(&mut h).tolerance = "0.2".into();
+    crate::dialogs::confirm(&mut h.app);
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!((h.app.session.doc.annotations.general[0].surface.as_ref().unwrap().zone.value_mm, except(&h)), (0.2, saved.clone()));
+
+    h.app.start(SET);
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[EXCEPT].items.remove(0);
+    crate::dialogs::confirm(&mut h.app);
+    h.frames(3);
+    let now = except(&h);
+    assert!(now.len() == 2 && now[0] == saved[0] && now[1] != saved[1], "{now:?}");
+
+    // The button takes off the one the model doesn't have.
+    h.app.start(SET);
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:general:forget_faces"}})).unwrap();
+    h.frames(2);
+    assert_eq!(form(&mut h).lost(), 0);
+    crate::dialogs::confirm(&mut h.app);
+    h.frames(3);
+    assert_eq!(except(&h), now[1..]);
+}
+
+/// Every copy of a part says what holds for the part, by its name. A surface profile the assembly gives one copy
+/// stands beside the general one, and the window says why.
+#[test]
+fn a_further_copy_of_a_part_names_the_parts_general_tolerance() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name": "Plate", "grounded": true})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"component": part, "translate": [50, 0, 0]})).unwrap()["occurrence"].clone();
+    h.app.run(SET, json!({"component": part, "surface": {"tolerance_mm": 0.3}})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let copy = world.bodies.iter().find(|b| b.name != "Plate").unwrap();
+    let at = Vec3::new(60.0, 10.0, 10.0);
+    let index = solidcraft_engine::doc::appearance::face_index_at(copy, at).unwrap();
+    let top = Sel::Face { body: copy.name.clone(), index, point: at };
+    let said = "Surface profile 0.3, from the general tolerance of Plate";
+    assert_eq!(holds(&h.app, &top), Said { text: said.into(), notes: Vec::new() });
+    h.app.session.selection = vec![top.clone()];
+    assert_eq!(status(&h.app).as_deref(), Some(said));
+    h.app.start(SET);
+    assert_eq!(form(&mut h).component, part);
+    h.app.dialog = None;
+
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+    let frame = json!({"plane": plane, "controls": {"face": {"point": [60, 10, 10], "path": [second]}}, "at": [90, 30],
+                       "characteristic": "surface_profile", "tolerance_mm": 0.1});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    let notes = holds(&h.app, &top).notes;
+    assert!(matches!(notes.as_slice(), [why] if why.contains("one copy") && why.contains("Plate")), "{notes:?}");
 }
 
 /// The dimensions a newer standard takes the tolerance from are named before OK, and distances can't be

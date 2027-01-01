@@ -302,10 +302,13 @@ fn standard(app: &SolveApp, component: u64) -> Standard {
     app.session.doc.annotations.standard_in_use(component, &app.session.doc.units)
 }
 
-/// The component body `body` belongs to now.
+/// The component that body `body` of the design as shown belongs to now, through any of its placements.
 pub(crate) fn body_component(app: &SolveApp, body: &str) -> Option<u64> {
+    let doc = &app.session.doc;
     let state = app.session.model.state();
-    state.body(body).map(|b| app.session.doc.model_body_component(b))
+    let own = state.body(body).map(|b| doc.model_body_component(b));
+    // A further placement's body has a name of its own, which only the design as shown knows.
+    own.or_else(|| app.session.world_state().ok()?.body(body).map(|b| doc.model_body_component(b)))
 }
 
 /// The annotation plane's dimension `sel` is, when it is one: its plane, and its id on it.

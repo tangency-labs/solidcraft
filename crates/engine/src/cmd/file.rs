@@ -6817,15 +6817,12 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let alone = crate::schema::file::curves_alone(p.get("sketch_curves_only"), sketch_curves.is_some(), bodies_chosen).map_err(|e| bad(cmd, e))?;
     if writer == Some(crate::schema::file::ExportWriter::Cadmpeg) {
         mesh_parts(s, p, cmd, format)?;
-        return export_cadmpeg(
-            s,
-            cmd,
-            path,
-            &export_bodies(s, cmd, p)?,
-            mesh_quality(p, cmd)?,
-            format,
-            CadmpegChoices { omit_instance_suffix: !instance_suffix, ..CadmpegChoices::default() },
-        );
+        let choices = CadmpegChoices { omit_instance_suffix: !instance_suffix, ..CadmpegChoices::default() };
+        let mut reply = export_cadmpeg(s, cmd, path, &export_bodies(s, cmd, p)?, mesh_quality(p, cmd)?, format, choices)?;
+        if format == Format::STEP {
+            warn_of_general(s, &mut reply);
+        }
+        return Ok(reply);
     }
     if format == Format::URDF {
         if !string_list(cmd, p, "bodies")?.is_empty() {
