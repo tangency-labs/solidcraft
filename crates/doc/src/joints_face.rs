@@ -126,6 +126,52 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     Ok(NamedFace { body, face, point: apply_point(&offset, at), offset, pieces: Vec::new(), whole_of_piece: false })
 }
 
+/// The joints' sides and named origins of `doc`, each with the faces (`true`) and edges (`false`) it names
+/// beside a point saved on them, and that point.
+/// With the face that turns a side about its axis, where that was picked.
+fn named_sides(doc: &Document) -> impl Iterator<Item = (&super::JointOrigin, bool, Vec3, &str)> {
+    let joints = doc.assembly.joints.iter().flat_map(|j| [&j.a, &j.b]);
+    joints.chain(doc.assembly.origins.iter().map(|o| &o.origin)).flat_map(|side| {
+        let (own, x) = match &side.snap {
+            Snap::FaceCenter { pick, face, x, .. } | Snap::CircleCenter { pick, face, x, .. } => {
+                (face.as_deref().map(|name| (true, *pick, name)), x.as_ref())
+            }
+            Snap::Edge { pick, edge, .. } => (edge.as_deref().map(|name| (false, *pick, name)), None),
+            _ => (None, None),
+        };
+        let x = match x {
+            Some(XRef::Face { face, pick: Some(pick) }) => Some((true, *pick, face.as_str())),
+            _ => None,
+        };
+        own.into_iter().chain(x).map(move |(is_face, pick, name)| (side, is_face, pick, name))
+    })
+}
+
+/// Whether a joint or a named origin is on a face or an edge whose name is one of `ours`.
+pub(crate) fn names_a_side(doc: &Document, ours: &dyn Fn(&str) -> bool) -> bool {
+    named_sides(doc).any(|(.., name)| ours(name))
+}
+
+/// Add to `off` how far the sides of joints and the named origins on faces and edges of `ours` lie from
+/// what their names find on their own part.
+pub(crate) fn sides_off(doc: &Document, st: &ModelState, ours: &dyn Fn(&str) -> bool, off: &mut crate::PicksOff) {
+    for (side, is_face, pick, name) in named_sides(doc).filter(|(.., name)| ours(name)) {
+        let Ok(component) = super::component_of(doc, side.part()) else { continue };
+        let near = |find: &dyn Fn(&ModelBody, Vec3) -> Option<(usize, Vec3)>| {
+            nearest_found(doc, st, component, pick, find).map(|found| found.point.dist(pick))
+        };
+        off.add(if is_face {
+            near(&|body, at| crate::naming::face_on_body(body, name, at))
+                .or_else(|| near(&|body, at| crate::name_lookup::split_face_piece_on(body, name, at)))
+        } else {
+            near(&|body, at| {
+                let hit = crate::name_lookup::locate_edge(body, name, at).ok()?;
+                Some((0, if hit.on_point { at } else { hit.point }))
+            })
+        });
+    }
+}
+
 /// The component of the body that the first face `side`'s snap itself is on is found on, for a side on
 /// `component`. A frame kept from an earlier solve under the component's own bodies was found on one of them.
 pub(super) fn owner<'a, B: IntoIterator<Item = &'a ModelBody>>(

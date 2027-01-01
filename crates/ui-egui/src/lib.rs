@@ -3405,6 +3405,12 @@ impl SolveApp {
             if !over.is_empty() {
                 self.set_localized_status(over.join(" "), false);
             }
+            // (a cut made again under notes and marks that don't say which of its faces they mean: it stays until dismissed)
+            let notices = v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+            let mut said = v.get("warning").and_then(Value::as_str).into_iter().chain(notices);
+            if let Some(places) = said.find_map(solidcraft_engine::cmd::places_to_check).map(str::to_owned) {
+                self.set_localized_status_sticky(tr!("timeline.check_marks_on_cut", places = &places));
+            }
             // (once, at the first change to a library that held welders' certificates: it stays until dismissed)
             if id.starts_with("weld.library.")
                 && let Some(kept) = v.get("warning").and_then(Value::as_str)

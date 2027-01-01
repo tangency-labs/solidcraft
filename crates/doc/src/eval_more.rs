@@ -4793,6 +4793,7 @@ fn sheet_eval_ending(
                         before: std::sync::Arc::new(st.clone()),
                         depth,
                         mats: Vec::new(),
+                        tools_elsewhere: Default::default(),
                     })),
                     lineage.map(std::sync::Arc::new),
                 );

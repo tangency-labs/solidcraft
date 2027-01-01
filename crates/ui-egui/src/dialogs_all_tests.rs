@@ -7270,6 +7270,41 @@ fn ok_on_a_rolled_back_pattern_editor_says_it_is_not_built() {
     assert!(text.starts_with("Pattern changed, but it is after the history marker"), "{text}");
 }
 
+/// A split made again under a note on its face can't tell which face the note means, as its tool's component was
+/// moved (#46176): the status line says so and names the drawing.
+#[test]
+fn a_split_made_again_under_a_note_says_so_in_the_status_line() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let split = json!({"body":"Block","tool":{"body":"Sheet","point":[60,20,1]},"tool_sheet":"body","keep_name_at":[75,20,2],"name":"Split"});
+    let mut run = |id: &str, params: Value| h.app.run(id, params).unwrap();
+    for (id, params) in [
+        ("solid.box", json!({"corner":[0,0,0],"length":100,"width":40,"height":30,"body_name":"Block"})),
+        ("component.create", json!({"name":"Cutter"})),
+        ("sketch.create", json!({"plane":"XY","name":"Line"})),
+        ("sketch.line", json!({"points":[[30,-10],[30,60],[60,60],[60,-10]],"ids":["l1","l2","l3"]})),
+        ("sketch.finish", json!({})),
+        ("surface.extrude", json!({"sketch":"Line","curves":["l1","l2","l3"],"distance":120,"direction":"symmetric","body_name":"Sheet"})),
+        ("component.activate", json!({"component":0})),
+        ("occurrence.move", json!({"occurrence":"Cutter:1","space":"world","translate":[30,0,0],"capture":true,"move_grounded":true})),
+        ("solid.split_body", split.clone()),
+    ] {
+        run(id, params);
+    }
+    let drawing = run("drawing.create", json!({}));
+    let sheet = drawing["sheets"][0]["id"].clone();
+    let view = run("drawing.view.base", json!({"sheet":sheet,"view":"front","scale":"1:1"}))["view"].clone();
+    let edges = run("model.edges", json!({"body":"Block"}))["edges"].clone();
+    let at = |e: &Value, k: usize, x: f64| e["mid"][k].as_f64().is_some_and(|m| (m - x).abs() < 1e-6);
+    let index = edges.as_array().unwrap().iter().find(|e| at(e, 0, 60.0) && at(e, 2, 30.0)).unwrap()["index"].clone();
+    run("drawing.note.add", json!({"anchor":{"edge":{"view":view,"edge":{"body":"Block","index":index}}},"at":[60,40],"content":"Deburr"}));
+    run("drawing.close", json!({}));
+    run("timeline.delete", json!({"feature":"Split"}));
+    run("solid.split_body", split);
+    let (text, ..) = h.app.status.clone().unwrap();
+    assert!(text.contains(&format!("drawing `{}`", drawing["name"].as_str().unwrap())), "{text}");
+}
+
 /// #10852: the editor of a circular pattern whose axis origin is length expressions sends them
 /// back as they are, so applying it unchanged keeps the pattern following its parameters.
 #[test]

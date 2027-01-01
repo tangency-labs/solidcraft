@@ -98,6 +98,8 @@ mod component_select;
 mod construct;
 mod construct_auto;
 mod control_net;
+mod cut_names;
+pub use cut_names::places_to_check;
 pub(crate) mod delete;
 mod design_notes;
 pub(crate) mod diagnostics;

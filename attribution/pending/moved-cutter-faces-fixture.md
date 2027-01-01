@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/moved-cutter-faces-0.79.0.sc` | SolidCraft | made for the test, not from anyone's model: a block split by a surface body of a moved component, with a step on a face it cut, saved with SolidCraft 0.79.0 | MIT OR Apache-2.0 |

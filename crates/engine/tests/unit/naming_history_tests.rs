@@ -1301,6 +1301,561 @@ fn steps_on_a_face_a_surface_body_cut_survive_edits_before_the_split() {
     }
 }
 
+/// A surface body `sheet` in a component `part` of its own, standing 120 high on the line through `points`
+/// (`l1`, `l2`, ...) there.
+fn sheet_in_a_component(s: &mut Session, part: &str, sheet: &str, points: &[[i32; 2]]) {
+    let ids: Vec<String> = (1..points.len()).map(|k| format!("l{k}")).collect();
+    let line = format!("{sheet} line");
+    run(s, "component.create", json!({"name": part}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": line}));
+    run(s, "sketch.line", json!({"points": points, "ids": ids}));
+    run(s, "sketch.finish", json!({}));
+    let params = json!({"sketch": line, "curves": ids, "distance": 120, "direction": "symmetric", "body_name": sheet, "name": sheet});
+    run(s, "surface.extrude", params);
+    run(s, "component.activate", json!({"component": 0}));
+}
+
+/// A 100 x 40 x 30 block.
+fn base_block() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block", "name": "Base"}));
+    s
+}
+
+/// [`base_block`] split by a U-shaped surface body of the component "Cutter", drawn with its walls at
+/// x = `at` and `at` + 30 there and the component moved by `moved` along x. The piece with `keep` in it
+/// keeps the name "Block".
+fn cut_from_another_component(at: i32, moved: i32, keep: i32) -> Session {
+    let mut s = base_block();
+    sheet_in_a_component(&mut s, "Cutter", "Sheet", &[[at, -10], [at, 60], [at + 30, 60], [at + 30, -10]]);
+    if moved != 0 {
+        move_cutter(&mut s, moved);
+    }
+    let params = json!({"body": "Block", "tool": {"body": "Sheet", "point": [at + moved, 20, 1]}, "tool_sheet": "body", "keep_name_at": [keep, 20, 2], "name": "Split"});
+    run(&mut s, "solid.split_body", params);
+    s
+}
+
+fn move_cutter(s: &mut Session, by: i32) {
+    run(s, "occurrence.move", json!({"occurrence": "Cutter:1", "space": "world", "translate": [by, 0, 0], "capture": true, "move_grounded": true}));
+}
+
+/// Each face of the pieces of the block that the surface body `sheet` is named for: its x and the wall.
+fn walls_of(s: &mut Session, pieces: &[&str], sheet: &str) -> Vec<(i64, String)> {
+    let of = format!("F{}:side:", id(s, sheet));
+    let mut found: Vec<(i64, String)> = Vec::new();
+    for piece in pieces {
+        let faces = listed(s, piece);
+        found.extend(faces.iter().filter_map(|(name, _, c)| Some((c[0].round() as i64, name.strip_prefix(&of)?.to_string()))));
+    }
+    found.sort();
+    found
+}
+
+fn walls(want: &[(i64, &str)]) -> Vec<(i64, String)> {
+    want.iter().map(|(x, wall)| (*x, wall.to_string())).collect()
+}
+
+/// A surface body whose component was turned as well as moved names the faces of all three pieces it makes.
+/// So do two surface bodies of two components in one split, where the second cuts what the first left.
+#[test]
+fn faces_cut_from_turned_components_and_by_two_tools_are_named_after_their_own_walls() {
+    let mut s = base_block();
+    // A quarter turn about z and a move of 10 put the walls at x = 60 and 90.
+    sheet_in_a_component(&mut s, "Cutter", "Sheet", &[[-10, -50], [60, -50], [60, -80], [-10, -80]]);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Cutter:1", "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}));
+    move_cutter(&mut s, 10);
+    let split = |more: Value| json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "tool_bodies": more, "keep_name_at": [45, 20, 2], "name": "Split"});
+    run(&mut s, "solid.split_body", split(json!([])));
+    let both_sides = walls(&[(60, "l1"), (60, "l1"), (90, "l3"), (90, "l3")]);
+    assert_eq!(walls_of(&mut s, &["Block", "Block (1)", "Block (2)"], "Sheet"), both_sides);
+    run(&mut s, "edit.undo", json!({}));
+    sheet_in_a_component(&mut s, "Other", "Flat", &[[10, -10], [10, 50]]);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [20, 0, 0], "capture": true, "move_grounded": true}));
+    run(&mut s, "solid.split_body", split(json!(["Flat"])));
+    let pieces = ["Block", "Block (1)", "Block (2)", "Block (3)"];
+    assert_eq!(walls_of(&mut s, &pieces, "Sheet"), both_sides);
+    assert_eq!(walls_of(&mut s, &pieces, "Flat"), walls(&[(30, "l1"), (30, "l1")]));
+}
+
+/// The names stay when the piece is renamed, and when the design is saved and opened again.
+#[test]
+fn faces_cut_from_a_moved_component_keep_their_names_on_a_renamed_and_saved_body() {
+    let mut s = cut_from_another_component(30, 30, 75);
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Middle"}));
+    let want = walls(&[(60, "l1"), (90, "l3")]);
+    assert_eq!(walls_of(&mut s, &["Middle"], "Sheet"), want);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("renamed.sc");
+    run(&mut s, "file.save_as", json!({"path": path.to_string_lossy()}));
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_eq!(walls_of(&mut opened, &["Middle"], "Sheet"), want);
+    run(&mut opened, "timeline.compute_all", json!({}));
+    assert_eq!(walls_of(&mut opened, &["Middle"], "Sheet"), want);
+}
+
+/// A block with an offset of its own (older designs have them) is cut where it is shown, and every piece's
+/// faces are named after the walls that cut them.
+#[test]
+fn a_block_with_an_offset_of_its_own_is_named_after_the_walls_that_cut_it() {
+    let mut s = base_block();
+    let mut along = solidcraft_doc::IDENTITY;
+    along[3][0] = 10.0;
+    s.doc_mut().body_offsets.insert("Block".into(), along);
+    s.refresh();
+    sheet_in_a_component(&mut s, "Cutter", "Sheet", &[[30, -10], [30, 60], [60, 60], [60, -10]]);
+    move_cutter(&mut s, 30);
+    run(&mut s, "solid.split_body", json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "name": "Split"}));
+    let mut by_piece: Vec<Vec<String>> = Vec::new();
+    for piece in ["Block", "Block (1)", "Block (2)"] {
+        by_piece.push(walls_of(&mut s, &[piece], "Sheet").into_iter().map(|(_, wall)| wall).collect());
+    }
+    // The block stands from x = 10 to 110: each piece stays where it was cut from it.
+    let world = s.world_state().unwrap();
+    let mut spans: Vec<(i64, i64)> = ["Block", "Block (1)", "Block (2)"]
+        .iter()
+        .map(|piece| world.body(piece).unwrap().mesh().bounds())
+        .map(|b| (b.min.x.round() as i64, b.max.x.round() as i64))
+        .collect();
+    spans.sort();
+    assert_eq!(spans, [(10, 60), (60, 90), (90, 110)]);
+    by_piece.iter_mut().for_each(|walls| walls.sort());
+    by_piece.sort();
+    assert_eq!(by_piece, [vec!["l1"], vec!["l1", "l3"], vec!["l3"]]);
+}
+
+/// A round on an edge of a cut face goes with the face when the cutting body's component moves again.
+#[test]
+fn a_round_on_a_face_cut_from_a_moved_component_follows_it() {
+    let mut s = cut_from_another_component(30, 30, 45);
+    run(&mut s, "solid.fillet", json!({"edges": [[60, 20, 30]], "body": "Block", "radius": 2, "name": "Round"}));
+    move_cutter(&mut s, -30);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let faces = listed(&mut s, "Block");
+    let height = |x: f64| faces.iter().filter(|(_, _, c)| (c[0] - x).abs() < 1e-6).map(|(_, _, c)| c[2]).collect::<Vec<_>>();
+    let (rounded, whole) = (height(30.0), height(60.0));
+    assert!(rounded.len() == 1 && (rounded[0] - 14.0).abs() < 1e-6, "{faces:?}");
+    assert!(whole.len() == 1 && (whole[0] - 15.0).abs() < 1e-6, "{faces:?}");
+}
+
+/// The two faces a surface body of a moved component cuts into a block are named after the walls that
+/// cut them, as they are where the component was not moved.
+#[test]
+fn faces_cut_by_a_surface_body_of_a_moved_component_are_named_after_it() {
+    for (at, moved) in [(60, 0), (30, 30), (20, 40)] {
+        let mut s = cut_from_another_component(at, moved, 75);
+        let sheet = id(&s, "Sheet");
+        let faces = listed(&mut s, "Block");
+        for (wall, x) in [("l1", 60.0), ("l3", 90.0)] {
+            let face = faces.iter().find(|(_, _, c)| (c[0] - x).abs() < 1e-6).unwrap_or_else(|| panic!("no face at {x}: {faces:?}"));
+            assert_eq!(face.0, format!("F{sheet}:side:{wall}"), "walls at {at}, moved by {moved}: {faces:?}");
+        }
+    }
+}
+
+/// A push on the wall `l1` cut stays on it when the component of the cutting body is moved by the
+/// distance between its walls, which puts the other wall where this one was.
+#[test]
+fn a_step_on_a_cut_face_follows_the_moved_component_of_the_cutting_body() {
+    let mut s = cut_from_another_component(60, 0, 45);
+    run(&mut s, "solid.offset_face", json!({"faces": [[60, 20, 15]], "body": "Block", "distance": -2, "name": "Push"}));
+    assert!(has_volume(&s, "Block", 58.0 * 1200.0), "{}", volume_of(&s, "Block"));
+    move_cutter(&mut s, -30);
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let faces = listed(&mut s, "Block");
+    let at = |x: f64| faces.iter().any(|(_, _, c)| (c[0] - x).abs() < 1e-6);
+    assert!(at(32.0) && at(60.0), "{faces:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let faces = listed(&mut s, "Block");
+    let at = |x: f64| faces.iter().any(|(_, _, c)| (c[0] - x).abs() < 1e-6);
+    assert!(at(58.0) && at(0.0), "after undo: {faces:?}");
+}
+
+/// A push on a face cut by a surface body of a moved component keeps it when a notch before the split
+/// gives the faces other numbers.
+#[test]
+fn a_step_on_a_face_cut_from_a_moved_component_stays_through_an_edit() {
+    let mut s = cut_from_another_component(20, 40, 45);
+    run(&mut s, "solid.offset_face", json!({"faces": [[60, 20, 15]], "body": "Block", "distance": -2, "name": "Push"}));
+    notch_before_the_split(&mut s);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    // The notch takes 38 x 5 x 5 off the piece.
+    assert!(has_volume(&s, "Block", 58.0 * 1200.0 - 950.0), "{}", volume_of(&s, "Block"));
+}
+
+/// The start face of a body swept with a tool of a moved component is named after the tool's face, as it
+/// is where the component was not moved.
+#[test]
+fn a_solid_sweep_names_its_start_after_the_tool_of_a_moved_component() {
+    let swept = |at: i32, moved: i32| {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Cutter"}));
+        run(&mut s, "solid.box", json!({"corner": [at, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Tool", "name": "Tool"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        if moved != 0 {
+            move_cutter(&mut s, moved);
+        }
+        run(
+            &mut s,
+            "solid.solid_sweep",
+            json!({"tool": "Tool", "motion": "slide", "direction": [1, 0, 0], "distance": 50, "operation": "new", "body_name": "Swept", "name": "Sweep"}),
+        );
+        let mut faces: Vec<String> = listed(&mut s, "Swept").into_iter().map(|(name, _, _)| name).collect();
+        faces.sort();
+        faces
+    };
+    let want = swept(40, 0);
+    assert!(want.iter().any(|name| name.ends_with(":-x")), "{want:?}");
+    assert_eq!(swept(10, 30), want);
+}
+
+fn notch_before_the_split(s: &mut Session) {
+    run(s, "timeline.rollback", json!({"feature": "Base"}));
+    run(s, "solid.box", json!({"corner": [20, 0, 25], "length": 60, "width": 5, "height": 10, "operation": "cut", "name": "Notch"}));
+    run(s, "timeline.rollback", json!({"position": "end"}));
+}
+
+/// `moved-cutter-faces-0.79.0.sc`, saved by SolidCraft 0.79.0: the middle piece, x 60 to 90, of a block
+/// split by a surface body whose component was moved by 30, the distance between its walls. `Push`
+/// moves the face at 60 in by 2. 0.79.0 named that face after the wall at 90, the name the face there has
+/// in a design made now: the old one keeps its names, so the step stays on its face.
+#[test]
+fn a_step_saved_by_0_79_0_on_a_face_cut_from_a_moved_component_stays_there() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/moved-cutter-faces-0.79.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let wrong = format!("F{}:side:l3", id(&s, "Sheet"));
+    assert_eq!(s.doc.features.iter().find(|f| f.name == "Push").unwrap().face_names, [wrong.as_str()]);
+    let check = |s: &mut Session, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let faces = listed(s, "Block");
+        let at = |x: f64| faces.iter().any(|(_, _, c)| (c[0] - x).abs() < 1e-6);
+        assert!(at(62.0) && at(90.0), "{when}: {faces:?}");
+    };
+    // Every name as 0.79.0 lists it: the face at 60 of both pieces after the wall at 90, the one at 90 by
+    // its number.
+    let names = [
+        ("Block", ["F1:-z", "F6:face:1", "F1:+z", "F1:+y", "F5:side:l3", "F1:-y"]),
+        ("Block (1)", ["F1:+x", "F1:+z", "F1:+y", "F1:-y", "F1:-z", "F6:face:5"]),
+        ("Block (2)", ["F1:-z", "F1:-x", "F1:-y", "F5:side:l3", "F1:+y", "F1:+z"]),
+    ];
+    let same_names = |s: &mut Session, when: &str| {
+        for (piece, mut want) in names {
+            let mut now: Vec<String> = listed(s, piece).into_iter().map(|(name, _, _)| name).collect();
+            now.sort();
+            want.sort();
+            assert_eq!(now, want, "{piece} {when}");
+        }
+    };
+    check(&mut s, "as saved");
+    same_names(&mut s, "as saved");
+    run(&mut s, "timeline.compute_all", json!({}));
+    check(&mut s, "built again");
+    same_names(&mut s, "built again");
+    notch_before_the_split(&mut s);
+    check(&mut s, "with a notch");
+    // Split again by a new surface body of that component, it stays a split of an older design.
+    let cutter = s.doc.components.iter().find(|c| c.name == "Cutter").unwrap().id;
+    run(&mut s, "component.activate", json!({"component": cutter}));
+    run(&mut s, "timeline.rollback", json!({"feature": "Sheet"}));
+    run(
+        &mut s,
+        "surface.extrude",
+        json!({"sketch": "Line", "curves": ["l1", "l2", "l3"], "distance": 140, "direction": "symmetric", "body_name": "Again", "name": "Again"}),
+    );
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let params = json!({"body": "Block", "tool": {"body": "Again", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2]});
+    run(&mut s, "timeline.redefine", json!({"feature": "Split", "command": "solid.split_body", "params": params}));
+    let split = s.doc.features.iter().find(|f| f.name == "Split").unwrap();
+    assert!(!split.tool_faces_where_placed, "{split:?}");
+}
+
+/// The parameters of [`cut_from_another_component`]'s `Split` with its walls at 60 and 90, for making it again.
+fn split_at_60() -> Value {
+    json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2], "name": "Split"})
+}
+
+/// Goes back in front of `Split`, deletes it, runs `between` there, makes it again and goes to the end.
+fn split_again(s: &mut Session, between: impl FnOnce(&mut Session)) {
+    run(s, "timeline.rollback", json!({"feature": "Split"}));
+    run(s, "timeline.delete", json!({"feature": "Split"}));
+    between(s);
+    let params = split_at_60();
+    run(s, "solid.split_body", params);
+    run(s, "timeline.rollback", json!({"position": "end"}));
+}
+
+/// Whether `Split` names its faces after the tool where that stands, as one made now does.
+fn names_where_placed(s: &Session) -> bool {
+    s.doc.features.iter().find(|f| f.name == "Split").unwrap().tool_faces_where_placed
+}
+
+/// Where along x the faces of the block's piece across x lie.
+fn walls_at(s: &mut Session) -> Vec<f64> {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let mut at: Vec<f64> = listed(s, "Block").into_iter().map(|(_, _, c)| (c[0] * 1e6).round() / 1e6).collect();
+    at.sort_by(f64::total_cmp);
+    vec![at[0], at[at.len() - 1]]
+}
+
+/// The box the block is made of, `height` high.
+fn block_this_high(s: &mut Session, height: i32) {
+    let params = json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": height, "body_name": "Block"});
+    run(s, "timeline.redefine", json!({"feature": "Base", "command": "solid.box", "params": params}));
+}
+
+/// The split of `moved-cutter-faces-0.79.0.sc` deleted and made again: `Push` holds the name the old split
+/// gave the face at 60, which a split made now gives the wall at 90. The new one names its faces as the old
+/// one did, so the step stays on its face, as it does in 0.79.0, through undo and redo too.
+#[test]
+fn a_split_made_again_in_an_older_design_keeps_the_later_step_on_its_face() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/moved-cutter-faces-0.79.0.sc");
+    // Also where the block is lower by then, and the place `Push` was picked at is on no face.
+    for height in [30, 10] {
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        split_again(&mut s, |s| {
+            if height != 30 {
+                block_this_high(s, height);
+            }
+        });
+        assert!(!names_where_placed(&s), "{height}");
+        assert_eq!(walls_at(&mut s), [62.0, 90.0], "{height}");
+        let mut undone = 0;
+        while s.doc.features.iter().any(|f| f.name == "Split") {
+            run(&mut s, "edit.undo", json!({}));
+            undone += 1;
+        }
+        (0..undone).for_each(|_| drop(run(&mut s, "edit.redo", json!({}))));
+        assert!(!names_where_placed(&s), "after undo and redo: {height}");
+        assert_eq!(walls_at(&mut s), [62.0, 90.0], "after undo and redo: {height}");
+    }
+}
+
+/// In a design made now the later step means the new names: a split made again has them too, also where the
+/// block is lower by then. So does one that no step comes after.
+#[test]
+fn a_split_made_again_in_a_design_made_now_keeps_the_later_step_on_its_face() {
+    for height in [30, 10] {
+        let mut s = cut_from_another_component(30, 30, 75);
+        run(&mut s, "solid.offset_face", json!({"faces": [[60, 20, 15]], "body": "Block", "distance": -2, "name": "Push"}));
+        assert_eq!(walls_at(&mut s), [62.0, 90.0]);
+        split_again(&mut s, |s| {
+            if height != 30 {
+                block_this_high(s, height);
+            }
+        });
+        assert!(names_where_placed(&s), "{height}");
+        assert_eq!(walls_at(&mut s), [62.0, 90.0], "{height}");
+    }
+    let mut s = cut_from_another_component(30, 30, 75);
+    split_again(&mut s, |_| {});
+    assert!(names_where_placed(&s));
+}
+
+/// What is no step keeps its face too: a named joint origin, a coloured face and a kept measurement of an
+/// older design, all on the wall at 60. One undo takes the new split back and nothing else.
+#[test]
+fn a_split_made_again_keeps_joint_origins_colours_and_measurements_on_their_face() {
+    for older in [true, false] {
+        let mut s = cut_from_another_component(30, 30, 75);
+        let split = id(&s, "Split");
+        s.doc_mut().feature_mut(split).unwrap().tool_faces_where_placed = !older;
+        s.refresh();
+        run(&mut s, "joint.origin", json!({"name": "Mount", "occurrence": 0, "face": [60, 20, 15]}));
+        run(&mut s, "appearance.assign", json!({"body": "Block", "faces": [[60, 20, 15]], "color": "#ff0000"}));
+        run(&mut s, "solid.box", json!({"corner": [-20, 0, 0], "length": 10, "width": 40, "height": 30, "operation": "new", "body_name": "Mark"}));
+        let items = json!([{"type": "face", "body": "Mark", "at": [-10, 20, 15]}, {"type": "face", "body": "Block", "at": [60, 20, 15]}]);
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": items}));
+        let origin_at = |s: &Session| {
+            let frame = s.doc.origin_world(&s.model.state(), &s.doc.assembly.origins[0].origin).unwrap();
+            solidcraft_doc::apply_point(&frame, Vec3::ZERO).x
+        };
+        let red_at = |s: &Session| {
+            let st = s.model.state();
+            let body = st.body("Block").unwrap();
+            let red: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(face, _)| face).collect();
+            assert_eq!(red.len(), 1);
+            body.joint_faces().unwrap()[red[0]].centroid.x
+        };
+        let stays = |s: &mut Session, when: &str| {
+            let list = run(s, "measurement.list", json!({}));
+            let mm = list["measurements"][0]["mm"].as_f64().unwrap_or(f64::NAN);
+            let at = [origin_at(s), red_at(s), mm - 10.0];
+            assert!(at.iter().all(|x| (x - 60.0).abs() < 1e-6), "older: {older}, {when}: {at:?}, {list}");
+        };
+        stays(&mut s, "at first");
+        run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+        let params = split_at_60();
+        run(&mut s, "solid.split_body", params);
+        assert_eq!(names_where_placed(&s), !older);
+        stays(&mut s, "made again");
+        let steps = s.doc.features.len();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.features.len(), steps - 1);
+        assert!(s.doc.features.iter().any(|f| f.name == "Sheet") && !s.doc.features.iter().any(|f| f.name == "Split"));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(names_where_placed(&s), !older);
+        stays(&mut s, "after undo and redo");
+    }
+}
+
+/// A drawing dimension saves no place. Where nothing else uses the cut, the value it last read says which face
+/// it means, also from the file: 70 from the block beside it to the wall at 60, not 100 to the one at 90.
+#[test]
+fn a_split_made_again_keeps_a_drawing_dimension_on_its_face() {
+    for (older, opened) in [(true, false), (true, true), (false, false)] {
+        let mut s = cut_from_another_component(30, 30, 75);
+        let split = id(&s, "Split");
+        s.doc_mut().feature_mut(split).unwrap().tool_faces_where_placed = !older;
+        s.refresh();
+        run(&mut s, "solid.box", json!({"corner": [-20, 0, 0], "length": 10, "width": 40, "height": 30, "operation": "new", "body_name": "Mark"}));
+        let drawing = run(&mut s, "drawing.create", json!({}));
+        let sheet = drawing["sheets"][0]["id"].clone();
+        let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1"}))["view"].clone();
+        // The other piece has a face there too, so the one of `Block` is given by its index.
+        let wall = listed(&mut s, "Block").iter().position(|(_, _, c)| (c[0] - 60.0).abs() < 1e-6);
+        let kind = json!({"faces": {"a": [-10, 20, 15], "b": {"body": "Block", "index": wall}}});
+        let added = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind}));
+        assert!(added["value"].as_f64().is_some_and(|mm| (mm - 70.0).abs() < 1e-6), "{added}");
+        run(&mut s, "drawing.close", json!({}));
+        if opened {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dimension.sc");
+            run(&mut s, "file.save_as", json!({"path": path.to_string_lossy()}));
+            s = crate::session();
+            run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        }
+        run(&mut s, "timeline.rollback", json!({"feature": "Split"}));
+        run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+        // It reads what it did: nothing to say.
+        assert_eq!(run(&mut s, "solid.split_body", split_at_60())["warning"], Value::Null, "older: {older}, opened: {opened}");
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert_eq!(names_where_placed(&s), !older, "older: {older}, opened: {opened}");
+        run(&mut s, "drawing.open", json!({"drawing": drawing["id"]}));
+        let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": added["dimension"]}));
+        assert!(read["value"].as_f64().is_some_and(|mm| (mm - 70.0).abs() < 1e-6), "older: {older}, opened: {opened}: {read}");
+    }
+}
+
+/// A joint origin picked with the new names and a dimension from before, on one face: the place of the first
+/// decides, the dimension then reads to the wall at 90, and the split made again says to check its drawing.
+#[test]
+fn a_split_made_again_says_when_a_drawing_dimension_reads_something_else() {
+    let mut s = cut_from_another_component(30, 30, 75);
+    run(&mut s, "joint.origin", json!({"name": "Mount", "occurrence": 0, "face": [60, 20, 15]}));
+    let split = id(&s, "Split");
+    s.doc_mut().feature_mut(split).unwrap().tool_faces_where_placed = false;
+    s.refresh();
+    run(&mut s, "solid.box", json!({"corner": [-20, 0, 0], "length": 10, "width": 40, "height": 30, "operation": "new", "body_name": "Mark"}));
+    let drawing = run(&mut s, "drawing.create", json!({}));
+    let sheet = drawing["sheets"][0]["id"].clone();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1"}))["view"].clone();
+    let wall = listed(&mut s, "Block").iter().position(|(_, _, c)| (c[0] - 60.0).abs() < 1e-6);
+    let kind = json!({"faces": {"a": [-10, 20, 15], "b": {"body": "Block", "index": wall}}});
+    let added = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+    let reply = run(&mut s, "solid.split_body", split_at_60());
+    assert!(names_where_placed(&s));
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert_eq!(
+        solidcraft_engine::cmd::places_to_check(warning),
+        Some(format!("drawing `{}`", drawing["name"].as_str().unwrap()).as_str()),
+        "{reply}"
+    );
+    run(&mut s, "drawing.open", json!({"drawing": drawing["id"]}));
+    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": added["dimension"]}));
+    assert!(read["value"].as_f64().is_some_and(|mm| (mm - 100.0).abs() < 1e-6), "{read}");
+}
+
+/// A live preview leaves the new split as it is, without building the later steps, and OK, which is offered what
+/// the preview built, still looks: the step of the older design stays on its face.
+#[test]
+fn a_split_made_again_after_its_preview_keeps_the_later_step_on_its_face() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/moved-cutter-faces-0.79.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "timeline.rollback", json!({"feature": "Split"}));
+    run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+    let params = split_at_60();
+    let (preview, evaluated) = s.preview_world_evaluated(&[("solid.split_body".to_string(), params.clone())]).unwrap();
+    assert!(preview.doc.features.iter().find(|f| f.name == "Split").unwrap().tool_faces_where_placed);
+    s.prime_also(&evaluated);
+    run(&mut s, "solid.split_body", params);
+    assert!(!names_where_placed(&s));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    assert_eq!(walls_at(&mut s), [62.0, 90.0]);
+}
+
+/// A note saves the name of an edge and no place on it, so nothing says which of two walls it means: the split
+/// made again under it says so, naming its drawing. Not for a note on another edge, nor where the cutting
+/// body's component was not moved, where both ways of naming agree.
+#[test]
+fn a_split_made_again_under_a_note_on_its_face_says_to_check_it() {
+    for (moved, on_cut, pasted, asks) in [(30, true, false, true), (30, true, true, true), (30, false, false, false), (0, true, false, false)] {
+        let case = format!("moved {moved}, on the cut {on_cut}, pasted {pasted}");
+        let mut s = cut_from_another_component(60 - moved, moved, 75);
+        let drawing = run(&mut s, "drawing.create", json!({}));
+        let sheet = drawing["sheets"][0]["id"].clone();
+        let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1"}))["view"].clone();
+        let edges = run(&mut s, "model.edges", json!({"body": "Block"}))["edges"].clone();
+        let (x, y) = if on_cut { (60.0, 20.0) } else { (75.0, 0.0) };
+        let at = |e: &Value, k: usize, x: f64| e["mid"][k].as_f64().is_some_and(|m| (m - x).abs() < 1e-6);
+        let index = edges.as_array().unwrap().iter().find(|e| at(e, 0, x) && at(e, 1, y) && at(e, 2, 30.0)).unwrap()["index"].clone();
+        let anchor = json!({"edge": {"view": view, "edge": {"body": "Block", "index": index}}});
+        run(&mut s, "drawing.note.add", json!({"anchor": anchor, "at": [60, 40], "content": "Deburr"}));
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "timeline.copy", json!({"features": ["Split"]}));
+        run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+        let reply = if pasted {
+            run(&mut s, "timeline.paste", json!({}))["notices"].to_string()
+        } else {
+            let params = split_at_60();
+            run(&mut s, "solid.split_body", params)["warning"].to_string()
+        };
+        let places = solidcraft_engine::cmd::places_to_check(&reply);
+        assert_eq!(places.is_some(), asks, "{case}: {reply}");
+        let name = drawing["name"].as_str().unwrap();
+        assert!(places.is_none_or(|places| places.starts_with(&format!("drawing `{name}`"))), "{case}: {reply}");
+    }
+}
+
+/// The same for a round, which holds the names of edges, and for a split that is pasted in front of the step.
+#[test]
+fn a_split_made_again_or_pasted_keeps_a_round_picked_with_the_older_names() {
+    for pasted in [false, true] {
+        let mut s = cut_from_another_component(30, 30, 75);
+        run(&mut s, "timeline.copy", json!({"features": ["Split"]}));
+        // As an older build made it.
+        let split = id(&s, "Split");
+        s.doc_mut().feature_mut(split).unwrap().tool_faces_where_placed = false;
+        s.refresh();
+        run(&mut s, "solid.fillet", json!({"edges": [[60, 20, 30]], "body": "Block", "radius": 2, "name": "Round"}));
+        let round = s.doc.features.iter().find(|f| f.name == "Round").unwrap();
+        assert!(round.edge_names[0].contains(":side:l3"), "{round:?}");
+        if pasted {
+            run(&mut s, "timeline.rollback", json!({"feature": "Split"}));
+            run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+            run(&mut s, "timeline.paste", json!({}));
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        } else {
+            split_again(&mut s, |_| {});
+        }
+        let split = s.doc.features.iter().find(|f| f.name.starts_with("Split")).unwrap();
+        assert!(!split.tool_faces_where_placed, "pasted {pasted}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "pasted {pasted}: {:?}", s.model.results);
+        let faces = listed(&mut s, "Block");
+        let height = |x: f64| faces.iter().filter(|(_, _, c)| (c[0] - x).abs() < 1e-6).map(|(_, _, c)| c[2]).collect::<Vec<_>>();
+        let (rounded, whole) = (height(60.0), height(90.0));
+        assert!(rounded.len() == 1 && (rounded[0] - 14.0).abs() < 1e-6, "pasted {pasted}: {faces:?}");
+        assert!(whole.len() == 1 && (whole[0] - 15.0).abs() < 1e-6, "pasted {pasted}: {faces:?}");
+    }
+}
+
 /// `surface-cut-faces-0.79.0.sc`, saved by SolidCraft 0.79.0: a 100 x 40 x 30 block split at x = 60 by the
 /// surface body `Sheet`, with `Twin` in the same place. `Push` moves the cut face of the piece `Block` in by
 /// 2, and `Round` is a 2 mm round on the top edge of the other piece's. 0.79.0 named both faces after the

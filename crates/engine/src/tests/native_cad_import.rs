@@ -427,6 +427,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         continuous_pipe_seat: false,
         plate_face_history: false,
         network_face_history: false,
+        tool_faces_where_placed: false,
         geometry_face_names: false,
         closed_surface_models: false,
         complex_unit_factors: false,
