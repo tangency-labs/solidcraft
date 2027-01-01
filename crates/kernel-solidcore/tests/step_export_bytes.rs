@@ -71,10 +71,11 @@ fn fixtures(root: &std::path::Path) -> Vec<String> {
 /// was read from (#17080). Shrinks only.
 const NO_READ_BACK: &[&str] = &[];
 
-/// Fixtures read without a word of repair whose export needs it on reading, whatever accuracy it
-/// states: the rod whose edges are doubled is taken as five of its seven faces, and the written edges'
-/// splines fail the kernel's check at 1e-6, the file's own number, as at the loosest edge's 0.21 mm,
-/// which was stated before #42543. Its faces and volume come back all the same. Shrinks only.
+/// Fixtures whose export needs repair on reading at every accuracy tried, from 1e-6 to 0.21 mm, though
+/// the first read names none: the rod comes in as surfaces, five of its seven faces, and the reader
+/// does not check such a part. Checked, it fails as read too. Its export fails for edges too loose for
+/// the body up to 1e-4 mm, and for its edges' splines from 2e-4 mm up, so also at the 0.21 mm that was
+/// stated before #42543. Shrinks only.
 const NEEDS_REPAIR_BACK: &[&str] =
     &["solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "tests/step-regressions/rod_doubled_edge.step"];
 
