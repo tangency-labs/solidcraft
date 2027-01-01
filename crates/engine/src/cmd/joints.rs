@@ -3593,11 +3593,11 @@ const fn automatic_name_prefix(kind: JointKind) -> &'static str {
 }
 
 /// The name a joint of this type gets when none is given: its type and the first number no joint
-/// has behind it (`Rigid Joint1`).
+/// has behind it (`Rigid Joint1`), one left out of a newer file included.
 pub fn automatic_joint_name(doc: &Document, kind: JointKind) -> String {
     let prefix = automatic_name_prefix(kind);
-    let names: std::collections::BTreeSet<_> = doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
-    let number = (1..=doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{prefix}{n}").as_str())).unwrap_or(1);
+    let names = doc.joint_names();
+    let number = (1..=names.len().saturating_add(1)).find(|n| !names.contains(format!("{prefix}{n}").as_str())).unwrap_or(1);
     format!("{prefix}{number}")
 }
 

@@ -6,6 +6,8 @@
 //! - a feature this build can't read keeps its place on the timeline as
 //!   [`FeatureKind::NewerFileFeature`](crate::FeatureKind::NewerFileFeature), which reports an error when evaluated;
 //! - a parameter or a point cloud it can't read is left out;
+//! - so is a joint or another record of the assembly it can't read, with the motion links, studies
+//!   and traces that name a joint left out ([`read_assembly_around`]);
 //! - any other top-level section it can't read is left out whole;
 //! - a field it doesn't know, which typed reading would drop, is noticed by comparing the file
 //!   with what was read; so is a setting it doesn't know of a weld in a symbol standard it doesn't
@@ -47,6 +49,26 @@ const CONTAINER_ONLY: [&str; 6] = ["step_blob", "mesh_blob", "image_blob", "poin
 /// The longest list of point clouds read one at a time to find those this build can't read. A
 /// longer one is left out whole.
 const MAX_CLOUD_TRIES: usize = 1_000;
+
+/// The lists of the assembly read one record at a time, and what the notice calls a record of each.
+/// Not among them: what a solve or Update Links works out again (`poses`) and the item numbers,
+/// which go by the whole list.
+const ASSEMBLY_LISTS: [(&str, &str); 10] = [
+    ("joints", "joint"),
+    ("origins", "joint origin"),
+    ("links", "motion link"),
+    ("contact_sets", "contact set"),
+    ("intended_contacts", "intended contact"),
+    ("studies", "motion study"),
+    ("traces", "motion trace"),
+    ("exploded", "exploded view"),
+    ("rigid_groups", "rigid group"),
+    ("mirrors", "mirrored occurrence"),
+];
+
+/// The most records of an assembly read one at a time to find those this build can't read. An
+/// assembly with more in the lists that don't read is left out whole.
+const MAX_ASSEMBLY_TRIES: usize = 10_000;
 
 /// A feature as a newer build wrote it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -179,6 +201,11 @@ pub(crate) fn read(
     } else {
         // Upgraded to this build's format; the changes it doesn't know are still in it.
         doc.format_pending.extend(newer.unknown_changes.iter().cloned());
+    }
+    // An id of a record left out of the assembly is taken: it goes back when the design is saved.
+    let taken = ASSEMBLY_LISTS.iter().flat_map(|(list, _)| file.left_out_within("assembly", list)).filter_map(id_of).max();
+    if let Some(next) = taken.and_then(|id| id.checked_add(1)) {
+        doc.next_id = doc.next_id.max(next);
     }
     doc.newer_file = Some(Arc::new(file));
     Ok(doc)
@@ -345,6 +372,7 @@ fn salvage(
             read.is_ok()
         });
     }
+    read_assembly_around(top, file, piece);
     // Any other section, by itself.
     leave_out_unreadable(top, file, "design", piece);
     if !top.get("name").is_some_and(Value::is_string) {
@@ -354,6 +382,137 @@ fn salvage(
         top.entry(key).or_insert_with(|| json!([]));
     }
     read_around(top, file, &CORE, "design", |top: &Map<String, Value>| format::decode(Value::Object(top.clone()), version, applied, drawing_text))
+}
+
+/// Leave the records of the assembly this build can't read out of it, and with them the motion links,
+/// studies and traces that name a joint left out. Does nothing to an assembly that doesn't read
+/// without them either: that one is left out whole.
+fn read_assembly_around(top: &mut Map<String, Value>, file: &mut NewerFile, piece: impl Fn(&str, &Value) -> Result<()>) {
+    let Some(assembly) = top.get("assembly") else { return };
+    if piece("assembly", assembly).is_ok() {
+        return;
+    }
+    let Some(mut rest) = assembly.as_object().cloned() else { return };
+    let mut out: Vec<(&str, Value, String)> = Vec::new();
+    let mut tries = MAX_ASSEMBLY_TRIES;
+    for (list, noun) in ASSEMBLY_LISTS {
+        let Some(Value::Array(records)) = rest.get_mut(list) else { continue };
+        if piece("assembly", &json!({ list: &*records })).is_ok() {
+            continue;
+        }
+        let Some(left) = tries.checked_sub(records.len()) else { return };
+        tries = left;
+        records.retain(|record| {
+            let Err(why) = piece("assembly", &json!({ list: [record] })) else { return true };
+            out.push((list, record.clone(), format!("{} ({})", named(noun, record), short(&why.to_string(), "design"))));
+            false
+        });
+    }
+    // What names a record left out goes with it: links and studies name joints, and a trace a joint or a study.
+    let gone = |out: &[(&str, Value, String)], of: &str| -> BTreeMap<u64, String> {
+        out.iter().filter(|(list, ..)| *list == of).filter_map(|(_, record, _)| Some((id_of(record)?, name_of(record).to_owned()))).collect()
+    };
+    let joints = gone(&out, "joints");
+    for (list, noun) in ASSEMBLY_LISTS {
+        let studies = gone(&out, "studies");
+        let Some(Value::Array(records)) = rest.get_mut(list) else { continue };
+        records.retain(|record| {
+            let joint = joints_named(list, record).into_iter().find_map(|id| Some(("joint", joints.get(&id)?)));
+            let Some((kind, name)) = joint.or_else(|| Some(("motion study", studies.get(&study_named(list, record)?)?))) else { return true };
+            out.push((list, record.clone(), format!("{} (it uses {kind} `{name}`)", named(noun, record))));
+            false
+        });
+    }
+    let rest = Value::Object(rest);
+    if out.is_empty() || piece("assembly", &rest).is_err() {
+        return;
+    }
+    top.insert("assembly".into(), rest);
+    for (list, record, note) in out {
+        file.keep_within("assembly", list, record, note);
+    }
+}
+
+fn id_of(record: &Value) -> Option<u64> {
+    record.get("id").and_then(Value::as_u64)
+}
+
+fn name_of(record: &Value) -> &str {
+    record.get("name").and_then(Value::as_str).unwrap_or("unnamed")
+}
+
+/// A record of the assembly as the notice names it: some kinds have no name.
+fn named(noun: &str, record: &Value) -> String {
+    match record.get("name").and_then(Value::as_str) {
+        Some(name) => format!("{noun} `{name}`"),
+        None => format!("a {noun}"),
+    }
+}
+
+/// The joints a saved record of the assembly's `list` names.
+fn joints_named(list: &str, record: &Value) -> Vec<u64> {
+    let all = |key: &str| record.get(key).and_then(Value::as_array).into_iter().flatten();
+    match list {
+        "links" => ["a", "b"].iter().filter_map(|side| record.get(side)?.as_u64()).collect(),
+        "studies" => all("keys").filter_map(|key| key.get("joint")?.as_u64()).collect(),
+        "traces" => {
+            let driven = record.get("motion").and_then(|motion| motion.get("joint")?.as_u64());
+            all("seeds").filter_map(|seed| seed.get(0)?.as_u64()).chain(driven).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The motion study a saved record of the assembly's `list` names.
+fn study_named(list: &str, record: &Value) -> Option<u64> {
+    (list == "traces").then(|| record.get("motion")?.get("study")?.as_u64()).flatten()
+}
+
+/// The occurrences a saved record of the assembly's `list` can't do without.
+fn occurrences_named(list: &str, record: &Value) -> Vec<u64> {
+    let of = |v: Option<&Value>| v.and_then(|v| v.get("occurrence")?.as_u64());
+    match list {
+        "joints" => [of(record.get("a")), of(record.get("b"))].into_iter().flatten().collect(),
+        "origins" => of(record.get("origin")).into_iter().collect(),
+        "mirrors" => ["occurrence", "source"].iter().filter_map(|key| record.get(key)?.as_u64()).collect(),
+        "rigid_groups" => record.get("members").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Put back what was left out of the file, `value` being the design's JSON. Of the assembly, only what
+/// still has the parts, joints and studies it names: an edit here may have deleted them.
+fn restore_left_out(file: &NewerFile, value: &mut Value) -> Vec<String> {
+    let ids = |list: Option<&Value>| -> BTreeSet<u64> { list.and_then(Value::as_array).into_iter().flatten().filter_map(id_of).collect() };
+    let assembly = value.get("assembly");
+    let list = |key: &str| assembly.and_then(|assembly| assembly.get(key));
+    // (0 is the design itself)
+    let mut occurrences = ids(value.get("occurrences"));
+    occurrences.insert(0);
+    let mirrored: BTreeSet<u64> =
+        list("mirrors").and_then(Value::as_array).into_iter().flatten().filter_map(|m| m.get("occurrence")?.as_u64()).collect();
+    let placed = |key: &str, record: &Value| occurrences_named(key, record).iter().all(|o| occurrences.contains(o));
+    let mut joints = ids(list("joints"));
+    joints.extend(file.left_out_within("assembly", "joints").filter(|joint| placed("joints", joint)).filter_map(id_of));
+    let jointed = |key: &str, record: &Value| joints_named(key, record).iter().all(|joint| joints.contains(joint));
+    let mut studies = ids(list("studies"));
+    studies.extend(file.left_out_within("assembly", "studies").filter(|study| jointed("studies", study)).filter_map(id_of));
+    file.restore_into_where(value, |_, key, record| {
+        placed(key, record)
+            && jointed(key, record)
+            && study_named(key, record).is_none_or(|study| studies.contains(&study))
+            // (an occurrence mirrored again here keeps that mirror)
+            && !(key == "mirrors" && occurrences_named(key, record).first().is_some_and(|o| mirrored.contains(o)))
+    })
+}
+
+impl Document {
+    /// The name of every joint, with those of a newer file this build left out: they go back when the
+    /// design is saved, so a new joint's automatic name leaves theirs alone.
+    pub fn joint_names(&self) -> BTreeSet<&str> {
+        let left_out = self.newer_file.iter().flat_map(|file| file.left_out_within("assembly", "joints"));
+        self.assembly.joints.iter().map(|joint| joint.name.as_str()).chain(left_out.filter_map(|joint| joint.get("name")?.as_str())).collect()
+    }
 }
 
 /// How the notice names a point cloud, as the file has it, that this build can't read.
@@ -435,7 +594,7 @@ pub fn restore(doc: &Document, value: &mut Value) -> Vec<String> {
     let known = |weld: &&Value| !in_newer_standard(weld);
     let id = |weld: &Value| weld.get("id").and_then(Value::as_u64);
     let ours: BTreeSet<u64> = value.get("welds").and_then(Value::as_array).into_iter().flatten().filter(known).filter_map(id).collect();
-    let mut lost = file.restore_into(value);
+    let mut lost = restore_left_out(file, value);
     close_complexes(value, clouds);
     for weld in value.get_mut("welds").and_then(Value::as_array_mut).into_iter().flatten() {
         if id(weld).is_none_or(|id| !ours.contains(&id)) {

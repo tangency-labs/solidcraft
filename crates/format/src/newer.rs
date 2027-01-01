@@ -4,7 +4,7 @@
 //! build saved the file ([`crate::Family::newer`]). It may use nothing this build lacks, so the app
 //! reads it as usual. When part of it can't be read, that part stays out of the way and the rest
 //! opens: the app reads the elements of its lists it can ([`NewerFile::keep_element`],
-//! [`NewerFile::keep_record`]), then any other top-level section it can't read is left out whole
+//! [`NewerFile::keep_record`], [`NewerFile::keep_within`]), then any other top-level section it can't read is left out whole
 //! ([`leave_out_unreadable`], [`read_around`]), and a field it doesn't know, which typed reading
 //! would drop, is noticed by comparing the file with what was read ([`NewerFile::compare`]).
 //!
@@ -53,6 +53,8 @@ pub struct NewerFile {
     elements: Vec<(String, Value)>,
     /// Records left out of a top-level list that tells its records apart by `id`.
     records: Vec<Record>,
+    /// Records left out of a list inside a top-level section.
+    within: Vec<Within>,
     /// The parts of a container this build has no use for: name and bytes. A blob only one of the
     /// kept pieces refers to is one of them.
     pub parts: Vec<(String, Arc<[u8]>)>,
@@ -75,6 +77,14 @@ struct Record {
     key: String,
     /// Its place in the file's list.
     at: usize,
+    value: Value,
+}
+
+/// A record left out of the list `list` of the top-level section `section`.
+#[derive(Clone, Debug, PartialEq)]
+struct Within {
+    section: String,
+    list: String,
     value: Value,
 }
 
@@ -180,6 +190,7 @@ impl NewerFile {
         self.sections.iter().for_each(|s| strings_in(&s.value, found));
         self.elements.iter().for_each(|(_, v)| strings_in(v, found));
         self.records.iter().for_each(|r| strings_in(&r.value, found));
+        self.within.iter().for_each(|r| strings_in(&r.value, found));
     }
 
     /// Give `found` every string anything kept back holds and the name of every field in it, at any
@@ -205,7 +216,7 @@ impl NewerFile {
             kept(k, found);
         }
         let sections = self.sections.iter().map(|s| &s.value);
-        let left_out = self.elements.iter().map(|(_, v)| v).chain(self.records.iter().map(|r| &r.value));
+        let left_out = self.elements.iter().map(|(_, v)| v).chain(self.records.iter().map(|r| &r.value)).chain(self.within.iter().map(|r| &r.value));
         sections.chain(left_out).for_each(|v| texts_in(v, found));
     }
 
@@ -228,6 +239,20 @@ impl NewerFile {
     pub fn keep_record(&mut self, key: &str, at: usize, record: Value, note: String) {
         self.not_understood.push(note);
         self.records.push(Record { key: key.into(), at, value: record });
+    }
+
+    /// Say that a record of the list `list` inside the top-level section `section` is left out, as
+    /// `note` names it; it goes back at the end of that list when the file is saved, also when the
+    /// rest of the section was edited.
+    pub fn keep_within(&mut self, section: &str, list: &str, record: Value, note: String) {
+        self.not_understood.push(note);
+        self.within.push(Within { section: section.into(), list: list.into(), value: record });
+    }
+
+    /// The records left out of the list `list` inside the section `section`
+    /// ([`NewerFile::keep_within`]).
+    pub fn left_out_within<'a>(&'a self, section: &'a str, list: &'a str) -> impl Iterator<Item = &'a Value> {
+        self.within.iter().filter(move |r| r.section == section && r.list == list).map(|r| &r.value)
     }
 
     /// The places in the file's list `key` of the records left out of it
@@ -255,6 +280,13 @@ impl NewerFile {
     /// Returns what couldn't go back, because the file was changed around it, named while the
     /// lines fit in [`NAMED_BYTES`] and then counted.
     pub fn restore_into(&self, value: &mut Value) -> Vec<String> {
+        self.restore_into_where(value, |_, _, _| true)
+    }
+
+    /// [`NewerFile::restore_into`], with the records left out of a section's list
+    /// ([`NewerFile::keep_within`]) put back only where `fits`, asked with the section, the list and
+    /// the record, says that what they refer to is still there. The others are named in the reply.
+    pub fn restore_into_where(&self, value: &mut Value, fits: impl Fn(&str, &str, &Value) -> bool) -> Vec<String> {
         let mut put = Restore::default();
         if let Some(kept) = &self.kept {
             apply(kept, value, &TOP, false, &mut put);
@@ -290,6 +322,30 @@ impl NewerFile {
                 if !back {
                     put.named
                         .add(format_args!("`{key}` element {}, replaced by what was made here", name.and_then(Value::as_str).unwrap_or("unnamed")));
+                }
+            }
+            // The ids in each section's list, as above.
+            let mut ids: HashMap<(&str, &str), HashSet<Value>> = HashMap::new();
+            for Within { section, list: key, value: record } in &self.within {
+                let name = record.get("name").and_then(Value::as_str).unwrap_or("unnamed");
+                if !fits(section, key, record) {
+                    put.named.add(format_args!("`{section}.{key}` element {name}, whose parts or joints were deleted here"));
+                    continue;
+                }
+                let inner = top.entry(section.clone()).or_insert_with(|| json!({})).as_object_mut();
+                let back = match inner.map(|inner| inner.entry(key.clone()).or_insert_with(|| json!([]))) {
+                    Some(Value::Array(list)) => {
+                        let taken = ids.entry((section, key)).or_insert_with(|| list.iter().filter_map(|x| x.get("id")).cloned().collect());
+                        let free = record.get("id").is_none_or(|id| taken.insert(id.clone()));
+                        if free {
+                            list.push(record.clone());
+                        }
+                        free
+                    }
+                    _ => false,
+                };
+                if !back {
+                    put.named.add(format_args!("`{section}.{key}` element {name}, replaced by what was made here"));
                 }
             }
         }

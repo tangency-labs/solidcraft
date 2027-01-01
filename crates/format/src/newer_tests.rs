@@ -559,6 +559,35 @@ fn left_out_records_go_back_by_their_id() {
     assert_eq!(saved, json!({"scans": [{"id": 2, "name": "Scan"}, {"id": 3, "name": "New"}, {"id": 1, "name": "Scan", "x": 1}]}));
 }
 
+/// A record left out of a list inside a section goes back also when the rest of the section was
+/// edited, unless its id is taken or what it refers to is gone.
+#[test]
+fn records_left_out_of_a_section_go_back_into_an_edited_one() {
+    let mut said = NewerFile::new("App", &newer());
+    for (id, name) in [(1, "Mate"), (2, "Hinge"), (3, "Slide")] {
+        said.keep_within("assembly", "joints", json!({"id": id, "name": name, "blob": "part-7"}), format!("joint {id}"));
+    }
+    assert_eq!(said.not_understood, ["joint 1", "joint 2", "joint 3"]);
+    assert_eq!(said.left_out_within("assembly", "joints").count(), 3);
+    assert_eq!(said.left_out_within("assembly", "links").count(), 0);
+    let mut strings = Vec::new();
+    said.strings(&mut |s| strings.push(s.to_string()));
+    assert_eq!(strings.iter().filter(|s| *s == "part-7").count(), 3, "a blob only they use is kept");
+    let mut saved = json!({"assembly": {"joints": [{"id": 2, "name": "New"}]}});
+    let lost = said.restore_into_where(&mut saved, |_, _, joint| joint["id"] != 3);
+    assert_eq!(
+        lost,
+        [
+            "`assembly.joints` element Hinge, replaced by what was made here",
+            "`assembly.joints` element Slide, whose parts or joints were deleted here"
+        ]
+    );
+    assert_eq!(saved["assembly"]["joints"], json!([{"id": 2, "name": "New"}, {"id": 1, "name": "Mate", "blob": "part-7"}]));
+    let mut bare = json!({});
+    assert!(said.restore_into(&mut bare).is_empty());
+    assert_eq!(bare["assembly"]["joints"].as_array().unwrap().len(), 3, "a section no longer written is made again");
+}
+
 /// Each path is named whole, however long the names and keys in it, while the lines that name
 /// fields fit in [`NAMED_BYTES`] together. The rest are counted in one more line, when comparing
 /// and when saving, and so are elements that can't go back.

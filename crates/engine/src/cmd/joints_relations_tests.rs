@@ -1583,3 +1583,22 @@ fn a_rule_between_two_datums_turns_the_part_over_only_when_flipped() {
         }
     }
 }
+
+/// A joint a newer build saved that this one can't read goes back into the file on saving, so a new
+/// joint and a new constraint are not given its name.
+#[test]
+fn automatic_names_leave_that_of_an_unread_joint_alone() {
+    let mut s = panel();
+    let add = |s: &mut Session| run(s, "assembly.constraint.create", json!({"type": "parallel", "a": "Top", "b": "Bottom"}));
+    add(&mut s);
+    let name = s.doc.assembly.joints[0].name.clone();
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["assembly"]["joints"][0]["kind"] = json!("magnetic");
+    file["format_pending"] = json!(["a-later-change"]);
+    s.doc = std::sync::Arc::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    assert!(s.doc.assembly.joints.is_empty());
+    add(&mut s);
+    assert_ne!(s.doc.assembly.joints[0].name, name);
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(saved["assembly"]["joints"].as_array().unwrap().len(), 2);
+}
