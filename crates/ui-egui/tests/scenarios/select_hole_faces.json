@@ -1,0 +1,19 @@
+[
+  {"note": "#18102: a right-click on one wall of a counterbored hole and Select > Select Hole Faces select its two walls and the step between them, and Delete takes the whole hole out: the 40 x 30 x 20 block is solid again, 24000 mm³."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 720}},
+  {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 20, "body_name": "Block"}}},
+  {"call": "engine.execute", "params": {"command": "solid.hole", "params": {"position": [20, 15, 20], "diameter": 8, "type": "counterbore", "cb_diameter": 16, "cb_depth": 8}}},
+  {"call": "ui.view", "params": {"view": "fit"}},
+  {"camera": {"yaw": -0.7853981633974483, "pitch": 0.95}},
+  {"frames": 20},
+  {"click": {"world": [14.343145750507619, 20.65685424949238, 16]}, "button": "right"},
+  {"expect": {"selection": 1}},
+  {"move": {"handle": "menu:ui.menu.select"}},
+  {"until": {"shown_handles": ["menu:select.hole_faces"]}},
+  {"shot": "select_hole_faces_menu"},
+  {"click": {"handle": "menu:select.hole_faces"}},
+  {"expect": {"selection": 3}},
+  {"shot": "select_hole_faces_selected"},
+  {"key": "Delete"},
+  {"expect": {"errors": 0, "volume": 24000}}
+]

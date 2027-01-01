@@ -336,6 +336,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&REGION_CONTRACT)
         .output(output_schema_for::<crate::schema::select::TangentFacesResult>)
         .params("body?: world body name and faces?: face indices of it, together (default: the selected faces), add?: bool → selects those faces and every face reached from them across edges where the surface turns by less than 40° all along (exact surfaces), stopping at harsher edges: the whole inside or outside of a shell with a square rim → selected, body, faces, undecided_edges? (edges it stopped at because the kernel could not tell how far the surface turns there: the region may go on past them)"),
+    CommandSpec::new("select.hole_faces", "Select Hole Faces", crate::checked!("select.hole_faces", select_hole_faces))
+        .icon("select")
+        .noundo()
+        .contract(&HOLE_FACES_CONTRACT)
+        .output(output_schema_for::<crate::schema::select::HoleFacesResult>)
+        .params("body?: world body name and faces?: face indices of it, together (default: the selected faces), all?: bool (every hole of that body, which body alone names; faces is not read then), add?: bool → selects every face of the round holes and straight slots those faces are of: walls, counterbore steps, countersinks, floors, drill points, modelled threads, keyways, and rounds at the floor or the mouth (exact surfaces) → selected, body, holes: [[face indices of one hole]]; a face of no hole is refused"),
     CommandSpec::new("select.clear", "Clear Selection", crate::checked!("select.clear", select_clear))
         .for_viewing()
         .any_part()
@@ -431,6 +437,7 @@ const SELECT_FILTER_CONTRACT: TypedContract<SelectFilterParams> = TypedContract:
 const BOUNDARY_CONTRACT: TypedContract<crate::schema::select::BoundaryParams> = TypedContract::new();
 const TANGENT_FACES_CONTRACT: TypedContract<crate::schema::select::TangentFacesParams> = TypedContract::new();
 const REGION_CONTRACT: TypedContract<crate::schema::select::RegionParams> = TypedContract::new();
+const HOLE_FACES_CONTRACT: TypedContract<crate::schema::select::HoleFacesParams> = TypedContract::new();
 const SELECT_CLEAR_CONTRACT: TypedContract<SelectClearParams> = TypedContract::new();
 const SELECT_ALL_CONTRACT: TypedContract<SelectAllParams> = TypedContract::new();
 const SELECT_INVERT_CONTRACT: TypedContract<SelectInvertParams> = TypedContract::new();
@@ -5182,11 +5189,40 @@ fn select_region(s: &mut Session, p: &Value) -> Result<Value> {
     select_face_run(s, CMD, (request.body, request.faces), request.add, REGION_TURN)
 }
 
-/// Select the faces `set` names (a body and faces of it; neither: the selected faces) with every
-/// face reached from them across edges where the two faces meet within `angle` all along.
-fn select_face_run(s: &mut Session, cmd: &'static str, set: (Option<String>, Option<Vec<usize>>), add: Option<bool>, angle: f64) -> Result<Value> {
-    let (name, picked): (String, Vec<usize>) = match set {
-        (Some(body), Some(faces)) => (body, faces),
+/// `select.hole_faces`: every face of the holes a set of faces is of (#18102). See
+/// [`crate::schema::select::HoleFacesParams`].
+fn select_hole_faces(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.hole_faces";
+    let request: crate::schema::select::HoleFacesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let all = request.all.unwrap_or(false);
+    let (name, picked) = match (request.body, request.faces) {
+        (Some(body), _) if all => (body, Vec::new()),
+        (Some(_), None) => return Err(bad(CMD, "give faces of the body too, or all")),
+        set => picked_faces(s, CMD, set)?,
+    };
+    let state = s.world_state()?;
+    let body = state.body(&name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
+    if body.body.is_mesh() {
+        return Err(bad(CMD, format!("`{name}` is a mesh body: holes are found on solid and surface bodies")));
+    }
+    let mut holes = super::holes::faces_by_hole(&s.doc, &state, body).map_err(|e| bad(CMD, e.to_string()))?;
+    if !all {
+        if let Some(f) = picked.iter().find(|f| !holes.iter().any(|hole| hole.contains(f))) {
+            return Err(bad(CMD, format!("no round hole or straight slot was found at face {f} of `{name}`")));
+        }
+        holes.retain(|hole| picked.iter().any(|f| hole.contains(f)));
+    }
+    if holes.is_empty() {
+        return Err(bad(CMD, if all { format!("no round holes or straight slots were found on `{name}`") } else { "faces is empty".into() }));
+    }
+    let selected = select_faces(s, CMD, body, &holes.concat(), request.add)?;
+    reply(CMD, crate::schema::select::HoleFacesResult { selected, body: name, holes, param_warnings: Vec::new() })
+}
+
+/// The faces `set` names: a body and faces of it, or with neither the selected faces.
+fn picked_faces(s: &Session, cmd: &'static str, set: (Option<String>, Option<Vec<usize>>)) -> Result<(String, Vec<usize>)> {
+    match set {
+        (Some(body), Some(faces)) => Ok((body, faces)),
         (None, None) => {
             let mut selected = s.selection.iter().filter_map(|x| match x {
                 Sel::Face { body, index, .. } => Some((body, *index)),
@@ -5200,10 +5236,42 @@ fn select_face_run(s: &mut Session, cmd: &'static str, set: (Option<String>, Opt
                 }
                 faces.push(index);
             }
-            (body.clone(), faces)
+            Ok((body.clone(), faces))
         }
-        _ => return Err(bad(cmd, "give body and faces together")),
+        _ => Err(bad(cmd, "give body and faces together")),
+    }
+}
+
+/// Select `faces` of `body`, in place of the selection or added to it; how many items are selected
+/// then. A face already selected stays as it was picked (its pick point is part of the selection).
+fn select_faces(s: &mut Session, cmd: &'static str, body: &solidcraft_doc::ModelBody, faces: &[usize], add: Option<bool>) -> Result<usize> {
+    if faces.len() > MAX_SELECTION {
+        return Err(bad(cmd, "more than 10,000 faces"));
+    }
+    let name = &body.name;
+    let mut kept: std::collections::HashMap<usize, &Sel> = std::collections::HashMap::new();
+    for x in &s.selection {
+        if let Sel::Face { body, index, .. } = x
+            && body == name
+        {
+            kept.entry(*index).or_insert(x);
+        }
+    }
+    let spots = solidcraft_doc::naming::face_spots(body);
+    let item = |f: &usize| match (kept.get(f), spots.get(*f)) {
+        (Some(kept), _) => json!(kept),
+        (None, Some(Some(spot))) => json!(Sel::Face { body: name.clone(), index: *f, point: spot.point }),
+        (None, _) => json!({"type": "face", "body": name, "index": f}),
     };
+    let items: Vec<Value> = faces.iter().map(item).collect();
+    let set = select_set(s, &json!({"items": items, "add": add.unwrap_or(false)}))?;
+    Ok(set.get("selected").and_then(Value::as_u64).unwrap_or_default() as usize)
+}
+
+/// Select the faces `set` names (a body and faces of it; neither: the selected faces) with every
+/// face reached from them across edges where the two faces meet within `angle` all along.
+fn select_face_run(s: &mut Session, cmd: &'static str, set: (Option<String>, Option<Vec<usize>>), add: Option<bool>, angle: f64) -> Result<Value> {
+    let (name, picked) = picked_faces(s, cmd, set)?;
     let state = s.world_state()?;
     let body = state.body(&name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
     if body.body.is_mesh() {
@@ -5217,25 +5285,7 @@ fn select_face_run(s: &mut Session, cmd: &'static str, set: (Option<String>, Opt
         return Err(bad(cmd, format!("no face {i} of `{name}`")));
     }
     let (faces, undecided_edges) = solidcraft_kernel::tangent_face_chain_and_undecided(&body.body, &picked, angle)?;
-    drop(state);
-    // A face already selected stays as it was picked (its pick point is part of the selection).
-    let mut kept: std::collections::HashMap<usize, &Sel> = std::collections::HashMap::new();
-    for x in &s.selection {
-        if let Sel::Face { body, index, .. } = x
-            && *body == name
-        {
-            kept.entry(*index).or_insert(x);
-        }
-    }
-    let items: Vec<Value> = faces
-        .iter()
-        .map(|f| match kept.get(f) {
-            Some(kept) => json!(kept),
-            None => json!({"type": "face", "body": name, "index": f}),
-        })
-        .collect();
-    let set = select_set(s, &json!({"items": items, "add": add.unwrap_or(false)}))?;
-    let selected = set.get("selected").and_then(Value::as_u64).unwrap_or_default() as usize;
+    let selected = select_faces(s, cmd, body, &faces, add)?;
     reply(cmd, crate::schema::select::TangentFacesResult { selected, body: name, faces, undecided_edges, param_warnings: Vec::new() })
 }
 

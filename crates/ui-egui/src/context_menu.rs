@@ -915,6 +915,16 @@ fn has_submenus(app: &SolveApp, target: &Target) -> bool {
     }
 }
 
+/// Whether face `index` of `body` is round and hollow, as the wall of a hole or its countersink is. It
+/// is asked each frame the menu is open, so it reads that face alone; the command finds the hole.
+fn hollow_round(app: &SolveApp, body: &str, index: usize) -> bool {
+    use solidcraft_kernel::api::exchange::Surface;
+    crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| {
+        b.body.with_face_exact(index, |surface, _| matches!(surface, Surface::Cylinder { .. } | Surface::Cone { .. })) == Some(true)
+            && b.body.face_sense(index) == Some(false)
+    })
+}
+
 /// Every row a menu offers, in one list; [`shown`] puts some of them in submenus.
 pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut v = match target {
@@ -1950,6 +1960,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "select.same_surface", "Select Same Surface Type").on(!sel.iter().any(on_mesh)));
         v.push(cmd(app, "select.tangent_faces", "Select Tangent Faces"));
         v.push(cmd(app, "select.region", "Select Region"));
+        if sel.iter().any(|s| matches!(s, Sel::Face { body, index, .. } if hollow_round(app, body, *index))) {
+            v.push(cmd(app, "select.hole_faces", "Select Hole Faces"));
+            v.push(cmd(app, "select.hole_faces", tr!("ui.select_all_hole_faces")).with(json!({ "all": true })));
+        }
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -5678,6 +5692,31 @@ mod tests {
         run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
         let faces = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Face { body, .. } if body == "A")).count();
         assert_eq!((faces, h.app.session.selection.len()), (3, 3));
+    }
+
+    /// #18102: on the wall of a hole the Select submenu has Select Hole Faces, which selects the
+    /// counterbored hole's two walls and its step, and the row for every hole of the body; the
+    /// outside of the body has neither.
+    #[test]
+    fn the_menu_of_a_hole_selects_its_faces() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.cylinder", json!({"radius":30,"height":20,"body_name":"Flange"})).unwrap();
+        h.app.run("solid.cylinder", json!({"base":[0,0,-1],"radius":4,"height":30,"operation":"cut"})).unwrap();
+        h.app.run("solid.cylinder", json!({"base":[0,0,15],"radius":8,"height":10,"operation":"cut"})).unwrap();
+        h.app.run("solid.cylinder", json!({"base":[20,0,-1],"radius":3,"height":30,"operation":"cut"})).unwrap();
+        let rows = |h: &mut crate::scenario::Harness, point: [f64; 3]| {
+            h.app.run("select.set", json!({"items":[{"type":"face","body":"Flange","point":point}]})).unwrap();
+            let menu = shown(&h.app, &Target::Viewport);
+            let select = menu.into_iter().find(|i| i.id == "ui.menu.select").expect("a face offers Select");
+            select.children.into_iter().filter(|i| i.id == "select.hole_faces").collect::<Vec<_>>()
+        };
+        assert!(rows(&mut h, [30.0, 0.0, 10.0]).is_empty(), "the outside of the flange");
+        for (row, label, count) in [(0, "Select Hole Faces", 3), (1, "Select All Hole Faces", 4)] {
+            let found = rows(&mut h, [4.0, 0.0, 5.0]);
+            assert_eq!((found.len(), found[row].label.as_ref()), (2, label));
+            run_item(&mut h.app, &found[row], egui::pos2(0.0, 0.0));
+            assert_eq!(h.app.session.selection.len(), count, "{label}");
+        }
     }
 
     /// #20660: a point's distance from a construction line offers Toggle Radius / Diameter; the

@@ -16,6 +16,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<super::BoundaryParams>(), &["add", "body", "faces", "holes"]);
     assert_keys(input_schema_for::<super::TangentFacesParams>(), &["add", "body", "faces"]);
     assert_keys(input_schema_for::<super::RegionParams>(), &["add", "body", "faces"]);
+    assert_keys(input_schema_for::<super::HoleFacesParams>(), &["add", "all", "body", "faces"]);
     assert_keys(input_schema_for::<SelectClearParams>(), &[]);
     assert_keys(input_schema_for::<SelectFilterParams>(), &["mode"]);
     assert_keys(input_schema_for::<EdgeLoopParams>(), &["add", "body", "edge", "face"]);

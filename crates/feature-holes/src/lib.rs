@@ -7,6 +7,7 @@ pub mod board_drill;
 pub mod bore_copies;
 pub mod entry_rise;
 pub mod entry_rise_body;
+pub mod hole_faces;
 pub mod hole_spacing;
 pub mod hole_stacks;
 pub mod hole_stacks_api;
