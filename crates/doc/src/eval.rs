@@ -3393,7 +3393,7 @@ impl ModelState {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage()).beside(b.unnamed_lineage());
                         if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
                             cell.cached_construction = Some(f.id);
                         }
@@ -18834,7 +18834,7 @@ fn note_history_lost(before: &ModelState, after: &ModelState, warning: &mut Opti
         // surface features (Stitch, Extend, Fair, Match) never report history: said on each of
         // them, it would tell nothing.
         let solid = |b: &ModelBody| !b.body.is_mesh() && !b.is_surface();
-        if !matches!(now.made, crate::lineage::Made::Unknown) || now.names.copy_source().is_some() || !solid(now) {
+        if !matches!(now.made, crate::lineage::Made::Unknown | crate::lineage::Made::Unnamed(_)) || now.names.copy_source().is_some() || !solid(now) {
             continue;
         }
         let Some(was) = before.body(&now.name).filter(|was| solid(was) && !was.body.same_shape(&now.body)) else { continue };
@@ -31865,7 +31865,7 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
     for t in tools {
         let Some(b) = st.body(t) else {
             if let Some(p) = placed.body(t) {
-                found.push((t.0.clone(), p.traced()));
+                found.push((t.0.clone(), p.traced_before(f.id)));
                 continue;
             }
             if combine_copy_leaves_out(doc, f, st, &t.0) {
@@ -46505,7 +46505,7 @@ fn eval_feature_kind(
                         }
                     }
                     None if placed.body(t).is_some() => {
-                        tb.extend(placed.body(t).map(|b| (t.0.clone(), b.traced())));
+                        tb.extend(placed.body(t).map(|b| (t.0.clone(), b.traced_before(f.id))));
                         // Removing it would remove the body from every placement of its component.
                         if !keep_tools {
                             let source = placed.body(t).and_then(|b| b.source_name.as_deref()).unwrap_or(t.0.as_str());

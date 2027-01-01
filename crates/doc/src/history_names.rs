@@ -32,7 +32,7 @@ use std::sync::{Arc, OnceLock};
 use solidcraft_kernel::history::{FaceOrigin, FaceProv, History};
 
 use crate::ModelBody;
-use crate::lineage::{Earlier, EarlierName, GrownFace, Lineage, Operand};
+use crate::lineage::{Earlier, EarlierName, Exact, GrownFace, Lineage, Operand};
 use crate::naming::{NamingOrigin, PieceCentres};
 use crate::taken_faces::{self, Taken, TakenFaces};
 
@@ -240,23 +240,24 @@ impl<'a> Scope<'a> {
 }
 
 /// Whether some of what `lineage` says of a body, made by `o`'s feature, its names leave out: it is
-/// made from a body that model does not have or has changed since, or from faces that are named
-/// without it.
+/// made from a body that model does not have or has changed since, from faces that are named
+/// without it, or by steps that model does not tell of ([`Exact`]).
 pub(crate) fn leaves_history_out(o: &NamingOrigin, lineage: &Lineage) -> bool {
-    lineage.operands.iter().enumerate().any(|(k, operand)| match operand.as_ref() {
-        Operand::Body(name) | Operand::Copy { body: name, .. } => {
-            let earlier = lineage.placed.get(k).and_then(|placed| placed.earlier.as_deref());
-            match o.before.body(name) {
-                Some(body) => {
-                    earlier.is_some_and(|earlier| earlier.body.mesh_cell_id() != body.mesh_cell_id())
-                        || body.names.known_names().is_some_and(|names| names.info.iter().any(|info| info.exact.is_some()))
+    !matches!(lineage.exact, Exact::Named)
+        || lineage.operands.iter().enumerate().any(|(k, operand)| match operand.as_ref() {
+            Operand::Body(name) | Operand::Copy { body: name, .. } => {
+                let earlier = lineage.placed.get(k).and_then(|placed| placed.earlier.as_deref());
+                match o.before.body(name) {
+                    Some(body) => {
+                        earlier.is_some_and(|earlier| earlier.body.mesh_cell_id() != body.mesh_cell_id())
+                            || body.names.known_names().is_some_and(|names| names.info.iter().any(|info| info.exact.is_some()))
+                    }
+                    None => earlier.is_some(),
                 }
-                None => earlier.is_some(),
             }
-        }
-        Operand::Stage(stage) => leaves_history_out(o, &stage.lineage),
-        _ => false,
-    })
+            Operand::Stage(stage) => leaves_history_out(o, &stage.lineage),
+            _ => false,
+        })
 }
 
 /// `names` of body `b`, those that do not follow exact history also with the one that does, where
@@ -295,6 +296,7 @@ fn exact_names(body: &ModelBody) -> (Arc<Names>, bool) {
 
 /// [`derive`], within `scope`.
 fn derive_into(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, scope: Scope) -> Option<Names> {
+    let lineage = if scope.exact { lineage.exactly() } else { lineage };
     let h = &lineage.history;
     if h.faces.len() != b.body.face_count() || h.edges.len() != b.body.edge_count() {
         return None;
@@ -994,7 +996,7 @@ struct OperandNames<'a> {
 fn taken_into(body: &ModelBody, o: &NamingOrigin, scope: Scope, earlier: Option<&Earlier>) -> Option<Taken> {
     let into = scope.into?;
     let (by, copied) = match earlier {
-        Some(earlier) => (earlier.by, Some(o.feature.id)),
+        Some(earlier) => (earlier.by, (earlier.by != o.feature.id).then_some(o.feature.id)),
         None => (o.feature.id, None),
     };
     (body.name != into).then(|| Taken { body: body.name.clone(), component: body.component, by, copied })

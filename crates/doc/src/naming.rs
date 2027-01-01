@@ -172,6 +172,9 @@ pub struct NameCell {
     pub(crate) cached_construction: Option<u64>,
     /// What the body's faces came from, when the feature that made it reports it.
     lineage: Option<Arc<Lineage>>,
+    /// Without a lineage that names them: the one that tells what the faces are
+    /// ([`crate::lineage::Exact::Unnamed`]).
+    unnamed: Option<Arc<Lineage>>,
     names: Arc<OnceLock<Arc<Names>>>,
     /// Cached edge names paired with the body shape they were computed from (guards in-place `ModelBody.body` replacement).
     edge_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<EdgeNameIndex>)>>,
@@ -214,6 +217,7 @@ impl NameCell {
             cached_construction: None,
             chain,
             lineage,
+            unnamed: None,
             names: Arc::new(OnceLock::new()),
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
@@ -224,6 +228,11 @@ impl NameCell {
             lines_under: Vec::new(),
             renamed: Arc::default(),
         }
+    }
+    /// These names, with the lineage that tells what the faces are where none names them.
+    pub(crate) fn beside(mut self, unnamed: Option<Arc<Lineage>>) -> Self {
+        self.unnamed = unnamed;
+        self
     }
     /// Names already known, taken as they are.
     pub fn known(names: Arc<Vec<String>>) -> Self {
@@ -343,7 +352,7 @@ impl NameCell {
             cell.renamed = self.renamed.clone();
             return cell;
         }
-        let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
+        let mut cell = Self::traced(self.origin.clone(), self.lineage.clone()).beside(self.unnamed.clone());
         cell.copy_of = self.copy_of.clone();
         cell.copy_moved = self.copy_moved;
         cell.saved_depth = self.saved_depth;
@@ -358,6 +367,7 @@ impl NameCell {
             origin: None,
             cached_construction: None,
             lineage: None,
+            unnamed: None,
             names: Arc::new(cell),
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
@@ -1258,6 +1268,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         origin: None,
         cached_construction,
         lineage: None,
+        unnamed: None,
         names: b.names.names.clone(),
         edge_names: b.names.edge_names.clone(),
         vertex_names: b.names.vertex_names.clone(),
@@ -1307,7 +1318,7 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
                     .and_then(|names| numbered_too(b, names))
                     .unwrap_or_else(|| Names::unverified((0..face_count(b)).map(|k| by_number(&b.name, k)).collect(), &[], None)),
             };
-            Arc::new(match (b.names.origin.as_ref(), b.names.lineage.as_ref()) {
+            Arc::new(match (b.names.origin.as_ref(), b.names.lineage.as_ref().or(b.names.unnamed.as_ref())) {
                 (Some(o), Some(lineage)) if o.depth < MAX_DEPTH => crate::history_names::with_exact(b, o, lineage, names),
                 _ => names,
             })
