@@ -12,8 +12,8 @@ use solidcraft_feature_fabrication::undercut::{FREE_TOLERANCE, FaceUndercut, Rea
 use solidcraft_kernel::ops::transform;
 use solidcraft_kernel::query::Query;
 use solidcraft_kernel::{
-    Body, BoolOp, FaceSurface, KernelError, Stop, as_surface, boolean, box_solid, cylinder, extrude, face_surface, join_apart, mesh_body, revolve,
-    sphere, step_import, torus,
+    Body, BoolOp, FaceSurface, KernelError, Stop, as_surface, boolean, box_solid, cylinder, extrude, extrude_whole_sides, face_surface, join_apart,
+    mesh_body, revolve, revolve_whole_sides, sphere, step_import, torus,
 };
 use solidcraft_kernel_api::watch::{Watch, watching};
 
@@ -808,6 +808,68 @@ fn a_small_lip_beside_a_dome_is_still_found() {
     assert_eq!(lips.len(), 2, "{report:#?}");
     for lip in lips {
         near(report.faces[lip].undercut, 2.0, 0.02);
+    }
+}
+
+/// The section from x = 0 to a side near `x` with `count` equal ribs, 600 high in all. The side is one smooth
+/// curve, level at the foot and at the top of each rib, which stand out by `height`.
+fn ribbed(x: f64, count: usize, height: f64) -> Region2 {
+    let half = 300.0 / count as f64;
+    let at = |k: usize| Vec2::new(x + if k % 2 == 1 { height } else { 0.0 }, half * k as f64);
+    let third = Vec2::new(0.0, half / 3.0);
+    let corner = Vec2::new;
+    let mut segs = vec![Seg2::Line { a: corner(0.0, 600.0), b: corner(0.0, 0.0) }, Seg2::Line { a: corner(0.0, 0.0), b: corner(x, 0.0) }];
+    segs.extend((0..2 * count).map(|k| Seg2::Cubic { p0: at(k), p1: at(k) + third, p2: at(k + 1) - third, p3: at(k + 1) }));
+    segs.push(Seg2::Line { a: corner(x, 600.0), b: corner(0.0, 600.0) });
+    Region2 { outer: Loop2 { segs }, holes: Vec::new() }
+}
+
+const UPRIGHT: Plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+
+/// The face with the ribs: the only one that is neither level nor upright.
+fn ribbed_face(body: &Body, report: &Undercuts) -> FaceUndercut {
+    let found = faces(report, |f| f.area.unwrap() > 1000.0);
+    let curved = |f: &&usize| !matches!(face_surface(body, **f), Some(FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. }));
+    let found: Vec<&usize> = found.iter().filter(curved).collect();
+    let [f] = found[..] else { panic!("{found:?} {report:#?}") };
+    report.faces[*f].clone()
+}
+
+/// A shaft of radius 200 with ribs round it, as even as the places that halving its length finds. Only the
+/// lowest flank comes free down and the topmost one up: the others, all but 2 of 2 × `count`, have ribs over
+/// and under them.
+#[test]
+fn a_shaft_with_even_ribs_is_stuck_along_its_axis() {
+    for (count, height) in [(16, 1.125), (32, 0.5625)] {
+        let section = ribbed(200.0, count, height);
+        let shaft = revolve_whole_sides(&UPRIGHT, &[section], Vec2::ZERO, Vec2::new(0.0, 1.0), TAU, &|_, _| true).unwrap().remove(0);
+        let report = check(&shaft, Z);
+        let face = ribbed_face(&shaft, &report);
+        // The stuck part of a cylinder of radius 200, 2π × 200 × 600 = 753,982, is less than that of the face.
+        // One of the radius of the ribs' tops is more, if made longer as the flanks are: each rises by
+        // `height` over 300 / `count` = 16.67 `height`, as 3t² - 2t³, whose slope squared is 6/5 / 16.67² =
+        // 0.00432 in the mean, and half of that longer.
+        let stuck = 1.0 - 1.0 / count as f64;
+        let least = TAU * 200.0 * 600.0 * stuck;
+        let most = TAU * (200.0 + height) * 600.0 * 1.00216 * stuck;
+        // 1% less for the pieces.
+        assert!((0.99 * least..=most).contains(&face.undercut), "{count}: {} of {least} to {most}", face.undercut);
+        assert_eq!((face.reason, face.unchecked), (None, 0.0), "{count}: {face:?}");
+    }
+}
+
+/// The same ribs along a wall 40 wide. Its two flat ends may be told as not covered, where the short lines along
+/// their ribbed edge miss the ribs. Their boxes reach over the ribbed face by no more than a hair.
+#[test]
+fn a_wall_with_even_ribs_is_stuck_across_them() {
+    for (count, height) in [(16, 1.125), (32, 0.5625)] {
+        let wall = extrude_whole_sides(&UPRIGHT, &[ribbed(20.0, count, height)], 0.0, 40.0, &|_, _| true).unwrap().remove(0);
+        let report = check(&wall, Z);
+        let face = ribbed_face(&wall, &report);
+        // As above, of 600 × 40.
+        let least = 24_000.0 * (1.0 - 1.0 / count as f64);
+        assert!((0.99 * least..=1.00216 * least).contains(&face.undercut), "{count}: {} of {least}: {face:?}", face.undercut);
+        assert!(face.possible == 0.0 && face.unchecked < 0.01, "{count}: {face:?}");
     }
 }
 
