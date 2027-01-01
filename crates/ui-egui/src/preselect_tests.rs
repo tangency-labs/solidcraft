@@ -3913,6 +3913,24 @@ fn boundary_fill_finds_the_cells_and_fills_the_ticked_ones() {
     assert!(vols.len() == 3 && vols.iter().any(|v| (v - 2000.0).abs() < 1.0), "{vols:?}");
 }
 
+/// #45357: a tool has grown over the point that picked the filled cell. The edit window ticks the
+/// cell that is filled, not the one the point is in by now.
+#[test]
+fn boundary_fill_edit_ticks_the_cell_that_was_picked() {
+    let mut app = app_with(json!([
+        {"command": "parameters.add", "params": {"name": "W", "expression": "40 mm"}},
+        {"command": "solid.box", "params": {"length": "W", "width": 30, "height": 10, "body_name": "Block"}},
+        {"command": "solid.box", "params": {"length": 50, "width": 10, "height": 20, "corner": [10, 5, 5], "operation": "new", "body_name": "Post"}},
+        {"command": "solid.boundary_fill", "params": {"tools": ["Block", "Post"], "cells": [[50, 10, 7]], "operation": "new", "body_name": "Fill", "name": "F"}}
+    ]));
+    app.run("parameters.change", json!({"name": "W", "expression": "52 mm"})).unwrap();
+    let id = app.session.doc.find_feature("F").unwrap().id;
+    app.edit_feature(id);
+    let Some(Kind::BoundaryFill { cells, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("open") };
+    let ticked: Vec<&str> = cells.iter().filter(|c| c.2).map(|c| c.1.as_str()).collect();
+    assert_eq!(ticked, ["Inside Post"], "{cells:?}");
+}
+
 /// The tools move apart under the open dialog (a script, an agent, a parameter): the cells are
 /// found again, so OK never fills a cell of the tools as they were.
 #[test]
@@ -4183,7 +4201,7 @@ fn fair_surface_dialog_defaults_picks_and_edit_values() {
         keep_edges: false,
         tolerance: "0.2 mm".into(),
     };
-    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &IDENTITY, &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
         crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()
     } else {
@@ -4201,7 +4219,7 @@ fn unstitch_edges_survive_edit_feature() {
     use solidcraft_engine::doc::{BodyName, FeatureKind, IDENTITY, Position};
     let app = app_with(json!([]));
     let feature = FeatureKind::Unstitch { body: BodyName::from("Sheet"), faces: vec![], edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))] };
-    let (kind, mut inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+    let (kind, mut inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &IDENTITY, &[]).unwrap();
     let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
     let cmds = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap();
     assert_eq!(cmds[0].0, "surface.unstitch");
@@ -4225,7 +4243,7 @@ fn unstitch_never_shows_another_edge_for_a_saved_one_that_is_gone() {
     ]));
     let reopened = |edges: &[Vec3]| {
         let feature = FeatureKind::Unstitch { body: BodyName::from("Tube"), faces: vec![], edges: edges.iter().map(|p| Position(*p)).collect() };
-        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &IDENTITY, &[]).unwrap();
         let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
         let sent = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0).1;
         (inputs[0].items.clone(), sent)
@@ -4365,14 +4383,50 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         order: Continuity::G3,
         turned_side: true,
         keep_other_faces: true,
+        mirror: None,
     };
-    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &IDENTITY, &[]).unwrap();
     let cmds = if let Kind::Surface(k) = kind {
         crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()
     } else {
         panic!("expected a surface dialog")
     };
     assert_eq!(cmds[0].1, json!({"body":"Sheet", "faces":[], "target":"Target", "edges":[[5.0,0.0,0.0]], "order":"g3"}));
+}
+
+/// Match Surface's Mirror Plane (#40202) needs no target: the edges can be the surface's own, or
+/// another body's, which is then the target. The plane picked goes with it, and an edit brings the
+/// choice and the plane back.
+#[test]
+fn match_surface_takes_a_mirror_plane_in_place_of_a_target() {
+    use solidcraft_engine::doc::{FeatureKind, IDENTITY, MirrorSide, PlaneRef};
+    let mut app = app_with(json!([{"command":"solid.box", "params":{"length":10,"width":10,"height":10,"body_name":"Target"}}]));
+    let mut d = start(&mut app, vec![Sel::Body { name: "Target".into() }], "surface.match");
+    d.inputs[2].items = vec![crate::dialogs::edge_sel(&app.session, Vec3::new(5.0, 0.0, 0.0)).unwrap()];
+    assert!(apply_commands(&app, &d).is_err(), "a level needs the target");
+    let Kind::Surface(crate::dialogs_surface::Surf::Match { mirror, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    *mirror = Some(Default::default());
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p, json!({"body":"Target", "faces":[], "edges":[[5.0,0.0,0.0]], "order":"mirror"}));
+    d.inputs[0].items = vec![Sel::Body { name: "Sheet".into() }];
+    let (_, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(p, json!({"body":"Sheet", "faces":[], "target":"Target", "edges":[[5.0,0.0,0.0]], "order":"mirror"}));
+
+    let feature = FeatureKind::SurfaceMatch {
+        body: "Target".into(),
+        faces: vec![],
+        target: "Target".into(),
+        edges: vec![solidcraft_engine::doc::Position(Vec3::new(5.0, 0.0, 0.0))],
+        order: solidcraft_engine::doc::kernel::Continuity::G1,
+        turned_side: true,
+        keep_other_faces: true,
+        mirror: Some(MirrorSide { plane: Some(PlaneRef::Origin { name: "XZ".into() }) }),
+    };
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &IDENTITY, &[]).unwrap();
+    assert_eq!(inputs[3].items, [Sel::Plane { name: "XZ".into(), feature: None }], "{}", inputs[3].label);
+    let Kind::Surface(k) = &kind else { panic!("{kind:?}") };
+    let cmds = crate::dialogs_surface::commands(&app, k, &inputs, &extra).unwrap();
+    assert_eq!(cmds[0].1, json!({"body":"Target", "faces":[], "edges":[[5.0,0.0,0.0]], "order":"mirror", "plane":"XZ"}));
 }
 
 /// A Fair tolerance is a length: a bare value follows the design unit on OK, like Stitch's.
@@ -4462,7 +4516,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
     let a = FaceAt { body: BodyName::from("A"), point: Position(Vec3::new(5.0, 5.0, 10.0)) };
     let b = FaceAt { body: BodyName::from("B"), point: Position(Vec3::new(20.0, 5.0, 5.0)) };
     let edit = |feature: &FeatureKind| {
-        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, feature, &IDENTITY, &[]).unwrap();
+        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, feature, 0, &IDENTITY, &[]).unwrap();
         let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
         (k.clone(), crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0))
     };
@@ -4577,7 +4631,7 @@ fn surface_fillet_dialog_picks_a_hold_line() {
         section: Default::default(),
         picks_on_bodies: true,
     };
-    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &fillet, &IDENTITY, &[]).unwrap();
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &fillet, 0, &IDENTITY, &[]).unwrap();
     let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
     assert_eq!(inputs[2].items, vec![crate::selection::curve_pick(&curve, sketch, None)]);
     let (_, p) = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0);
@@ -4605,7 +4659,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         keep_edges: true,
         tolerance: String::new().into(),
     };
-    let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &fair, &IDENTITY, &[]).unwrap();
+    let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &fair, 0, &IDENTITY, &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);
     let matched = FeatureKind::SurfaceMatch {
         body: BodyName::from("Target"),
@@ -4615,8 +4669,9 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         order: Continuity::G2,
         turned_side: true,
         keep_other_faces: true,
+        mirror: None,
     };
-    let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, &IDENTITY, &[]).unwrap();
+    let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, 0, &IDENTITY, &[]).unwrap();
     assert!(matches!(inputs[0].items.as_slice(), [Sel::Face { body, .. }] if body == "Target"), "{:?}", inputs[0].items);
     assert!(matches!(inputs[2].items.as_slice(), [Sel::Edge { body, .. }] if body == "Target"), "{:?}", inputs[2].items);
 }
@@ -6072,7 +6127,7 @@ fn offset_surface_dialog_sets_the_corners_and_the_tolerance() {
     if let FeatureKind::SurfaceOffset { corners, tolerance, .. } = &mut old {
         (*corners, *tolerance) = (None, None);
     }
-    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &old, &IDENTITY, &[]).unwrap();
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &old, 0, &IDENTITY, &[]).unwrap();
     let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
     let (_, p) = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0);
     assert_eq!((&p["corners"], p.get("tolerance")), (&json!("apart"), None), "{p}");
@@ -6641,6 +6696,72 @@ fn split_body_a_face_pick_replaces_all_plane_tools_and_a_plane_replaces_the_face
     d.prepare_add_pick(&app.session, &plane("XZ"));
     d.pick(&app.session, plane("XZ"));
     assert_eq!(d.inputs[1].items, [plane("XY"), plane("XZ")]);
+}
+
+/// #6422: a plain pick of the body to split is one body, as before. The add key and a box pick
+/// several, which one OK splits with the same plane.
+#[test]
+fn split_body_takes_several_bodies_with_the_add_key_or_a_box() {
+    let mut app = app_with(json!([
+        {"command":"solid.box","params":{"length":20,"width":10,"height":10,"body_name":"Left"}},
+        {"command":"solid.box","params":{"corner":[30,0,0],"length":20,"width":10,"height":10,"body_name":"Right"}},
+        {"command":"construct.plane.offset","params":{"base":"XY","offset":4,"name":"Cut"}}
+    ]));
+    let body = |name: &str| Sel::Body { name: name.into() };
+    let (left, right) = (body("Left"), body("Right"));
+    let mut d = start(&mut app, vec![], "solid.split_body");
+    d.active = 0;
+    d.pick(&app.session, left.clone());
+    assert_eq!((d.inputs[0].items.as_slice(), d.active), (std::slice::from_ref(&left), 1), "one body, then the tool");
+    d.active = 0;
+    d.pick(&app.session, right.clone());
+    assert_eq!(d.inputs[0].items, std::slice::from_ref(&right), "a plain pick replaces it");
+    d.active = 0;
+    d.take_box(&app.session, vec![left.clone(), right.clone()], false);
+    assert_eq!(d.inputs[0].items, [left.clone(), right.clone()]);
+
+    let mut d = start(&mut app, vec![], "solid.split_body");
+    d.active = 0;
+    for pick in [&left, &right] {
+        d.prepare_add_pick(&app.session, pick);
+        d.pick(&app.session, pick.clone());
+    }
+    assert_eq!((d.inputs[0].items.as_slice(), d.active), ([left.clone(), right.clone()].as_slice(), 0));
+    d.active = 1;
+    d.pick(&app.session, right.clone());
+    assert!(d.inputs[1].items.is_empty(), "a body it splits is no tool");
+    d.pick(&app.session, Sel::Plane { name: "Cut".into(), feature: None });
+    let (_, p) = crate::dialogs::apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((&p["body"], &p["more_bodies"]), (&json!("Left"), &json!(["Right"])), "{p}");
+    // Keep One Piece is about one body: the switch keeps the first, a box or the add key takes no
+    // more, and a list that got there some other way is refused.
+    let mut one = d.clone();
+    crate::dialogs::split_trim::set_trim(&mut one, true);
+    assert_eq!(one.inputs[0].items, std::slice::from_ref(&left));
+    one.active = 0;
+    one.prepare_add_pick(&app.session, &right);
+    one.pick(&app.session, right.clone());
+    assert_eq!(one.inputs[0].items, std::slice::from_ref(&right), "the add key replaces it");
+    one.active = 0;
+    one.take_box(&app.session, vec![left.clone(), right.clone()], false);
+    assert_eq!(one.inputs[0].items.len(), 1, "{:?}", one.inputs[0].items);
+    one.inputs[0].items = vec![left.clone(), right.clone()];
+    one.inputs[1].items = vec![Sel::Plane { name: "Cut".into(), feature: None }];
+    let refused = crate::dialogs::apply_commands(&app, &one).unwrap_err();
+    assert_eq!(refused, crate::tr!("ui.split_body.trim.one_body"));
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 4);
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(app.session.model.state().bodies.len(), 2);
+
+    // A saved split is one body's: the add key picks another body in its place.
+    let split = app.session.execute("solid.split_body", &json!({"body":"Left","plane":"Cut"})).unwrap();
+    app.edit_feature(split["feature"].as_u64().unwrap());
+    let mut d = app.dialog.take().unwrap();
+    d.active = 0;
+    d.prepare_add_pick(&app.session, &right);
+    d.pick(&app.session, right.clone());
+    assert_eq!(d.inputs[0].items, [right]);
 }
 
 #[test]
@@ -8009,8 +8130,16 @@ fn every_construct_tool_opens_a_dialog_instead_of_failing() {
     // A body, so the tools that need one are enabled.
     h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
     let commands = h.app.session.execute("engine.commands", &json!({})).unwrap();
-    let ids: Vec<String> =
-        commands.as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).filter(|id| id.starts_with("construct.")).map(String::from).collect();
+    // The best-fit plane is for scripts and agents so far: it has no dialog to open.
+    let by_command_only = ["construct.plane.best_fit"];
+    let ids: Vec<String> = commands
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .filter(|id| id.starts_with("construct.") && !by_command_only.contains(id))
+        .map(String::from)
+        .collect();
     assert!(ids.len() >= 17, "{ids:?}");
     for id in &ids {
         h.app.session.selection.clear();
@@ -8754,6 +8883,50 @@ fn plane_through_axis_and_a_snapped_point_reopens_and_keeps_it() {
     h.step(&json!({"key":"Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
     assert_eq!(h.app.session.doc.to_json(), before, "the saved snap reference is kept");
+}
+
+/// #14695: Plane Along Path and Plane Through Point, Square To Line have a Distance, left out of the
+/// command while it is empty; Edit on a plane with one opens on its picks and its distance.
+#[test]
+fn planes_along_a_path_and_square_to_a_line_take_a_distance() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let edge = json!({"edge": [20, 0, 0]});
+    for (command, picks) in [
+        ("construct.plane.along_path", json!({"path": edge, "t": 0})),
+        ("construct.plane.square_to_line", json!({"line": edge, "point": {"vertex": [40, 30, 0]}})),
+    ] {
+        let mut p = picks.clone();
+        p["distance"] = json!("8 mm");
+        let id = h.app.run(command, p).unwrap()["feature"].as_u64().unwrap();
+        let at = |h: &crate::scenario::Harness| {
+            solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|x| x.0 == id).unwrap().2.origin.x
+        };
+        let first = at(&h);
+        h.app.edit_feature(id);
+        h.frames(1);
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(d.inputs.iter().filter(|i| i.accept != 0).take(2).all(|i| !i.items.is_empty()), "{command}: its picks are shown: {:?}", d.inputs);
+        let distance = match &mut d.kind {
+            Kind::PathPlane { distance, .. } | Kind::Construct { distance: Some(distance), .. } => distance,
+            other => panic!("{command}: {other:?}"),
+        };
+        assert_eq!(distance, "8 mm", "{command}");
+        *distance = "3 mm".into();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert!(((at(&h) - first).abs() - 5.0).abs() < 1e-9, "{command}: from {first} to {}", at(&h));
+        h.app.edit_feature(id);
+        h.frames(1);
+        match &mut h.app.dialog.as_mut().unwrap().kind {
+            Kind::PathPlane { distance, .. } | Kind::Construct { distance: Some(distance), .. } => distance.clear(),
+            other => panic!("{command}: {other:?}"),
+        }
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let saved = serde_json::to_value(&h.app.session.doc.feature(id).unwrap().kind).unwrap();
+        assert!(saved["plane"].get("distance").is_none(), "{command}: {saved}");
+        assert!(((at(&h) - first).abs() - 8.0).abs() < 1e-9, "{command}: {}", at(&h));
+    }
 }
 
 /// Point Along Path asks for its position too, and a missing pick names the input.
@@ -10641,7 +10814,7 @@ fn split_face_dialog_keeps_a_sketch_split_and_its_loops() {
     ]));
     let commands_for = |name: &str| {
         let feature = app.session.doc.find_feature(name).unwrap().kind.clone();
-        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &solidcraft_engine::doc::IDENTITY, &[]).unwrap();
+        let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &solidcraft_engine::doc::IDENTITY, &[]).unwrap();
         let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
         crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0)
     };
@@ -10767,7 +10940,7 @@ fn split_face_edit_restores_named_targets_and_refuses_a_missing_face() {
     let feature = app.session.doc.feature(cut).unwrap();
     let mut names = feature.face_names.clone();
     names[0] = "missing face".into();
-    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature.kind, &solidcraft_engine::doc::IDENTITY, &names).unwrap();
+    let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature.kind, 0, &solidcraft_engine::doc::IDENTITY, &names).unwrap();
     let Kind::Surface(kind) = kind else { panic!("expected a surface dialog") };
     assert_eq!(inputs[0].items.len(), 1);
     assert!(crate::dialogs_surface::commands(&app, &kind, &inputs, &extra).is_err());

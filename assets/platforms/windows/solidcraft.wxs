@@ -115,6 +115,9 @@
          A scope given on the command line is kept and its page skipped. -->
     <SetProperty Id="SolidcraftScopeFixed" Action="SetSolidcraftScopeFixed" Value="1" After="AppSearch" Sequence="ui"
         Condition="MSIINSTALLPERUSER=1 OR NOT ALLUSERS" />
+    <!-- The folder page's check of the drive is on (see InstallDirDlg below). -->
+    <SetProperty Id="SolidcraftFolderCheck" Action="SetSolidcraftFolderCheck" Value="1" After="AppSearch" Sequence="ui"
+        Condition="NOT WIXUI_DONTVALIDATEPATH" />
     <!-- Only a per-user SolidCraft is installed: update it there, as a per-machine one is. The
          wizard's process keeps the context it started in (all users), where FindRelatedProducts
          can't see a per-user install, and the install reuses the wizard's result. So the wizard
@@ -149,6 +152,15 @@
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="3" Condition="NOT Installed AND SolidcraftScopeFixed" />
       <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="SolidcraftScopeDlg" Order="2" />
       <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="3" Condition="SolidcraftScopeFixed" />
+      <!-- The wizard refuses a folder on a drive that Windows doesn't report as a fixed disk ("must
+           be on a local hard drive"). On some virtual machines that is C: itself, so the default
+           folder was refused (#20152). The drive Windows runs from is always good enough: its
+           folders skip the check, every other drive keeps it, unless WIXUI_DONTVALIDATEPATH=1 on the
+           command line turns it off (SolidcraftFolderCheck). -->
+      <Publish Dialog="InstallDirDlg" Control="Next" Property="WIXUI_DONTVALIDATEPATH" Value="1" Order="1" Condition="INSTALLFOLDER ~&lt;&lt; WindowsVolume" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Property="WIXUI_DONTVALIDATEPATH" Value="{}" Order="1" Condition="SolidcraftFolderCheck AND NOT INSTALLFOLDER ~&lt;&lt; WindowsVolume" />
+      <Publish Dialog="BrowseDlg" Control="OK" Property="WIXUI_DONTVALIDATEPATH" Value="1" Order="1" Condition="INSTALLFOLDER ~&lt;&lt; WindowsVolume" />
+      <Publish Dialog="BrowseDlg" Control="OK" Property="WIXUI_DONTVALIDATEPATH" Value="{}" Order="1" Condition="SolidcraftFolderCheck AND NOT INSTALLFOLDER ~&lt;&lt; WindowsVolume" />
       <!-- An update keeps the scope and folder of the installed version: the components keep their
            GUIDs (see MajorUpgrade), so they must not move to another folder. -->
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="4" Condition="NOT Installed AND (WIX_UPGRADE_DETECTED OR SolidcraftUserUpgrade)" />

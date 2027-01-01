@@ -956,21 +956,10 @@ impl Sketch {
                 }
                 Ok(())
             };
+            for p in c.kind.named_points_mut() {
+                remap(p)?;
+            }
             match &mut c.kind {
-                WireConstraintKind::Coincident { a, b }
-                | WireConstraintKind::Symmetric { a, b, .. }
-                | WireConstraintKind::Distance { a, b, .. }
-                | WireConstraintKind::AxisDistance { a, b, .. } => {
-                    remap(a)?;
-                    remap(b)?;
-                }
-                WireConstraintKind::Midpoint { p, .. }
-                | WireConstraintKind::PointOnLine { p, .. }
-                | WireConstraintKind::Fix { p, .. }
-                | WireConstraintKind::OnPlane { p, .. }
-                | WireConstraintKind::PlaneDistance { p, .. }
-                | WireConstraintKind::LineDistance { p, .. }
-                | WireConstraintKind::PointOnCurve { p, .. } => remap(p)?,
                 WireConstraintKind::Tangent { line, arc, line_end, arc_end } => {
                     if line == id && *line_end == last_index {
                         line.clone_from(&last);
