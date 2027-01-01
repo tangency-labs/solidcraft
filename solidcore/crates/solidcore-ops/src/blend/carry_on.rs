@@ -321,9 +321,10 @@ type Joined<B, E> = Result<(B, Option<B>, bool), StepFailure<E>>;
 
 /// The `round` whose ball rolls on the sharp edge a face ends in, joined to `body`
 /// ([`super::past_sharp_ends_ordered`]). The kernel gives it only where its section and both its ends
-/// are certain, so it is swept as it is and nothing is cut from it. What it adds is then held to its
-/// own volume: less means that part of it was filled already, by a pin or a block that stands in its
-/// way, and it is not the round. `None` there, and where it can't be swept as one solid.
+/// are certain, so it is swept as it is and nothing is cut from it. The part of it outside `body` has
+/// to be all of it: less means that a pin or a block stands in its way, and it is not the round. What
+/// the joined body has gained is then held to the same volume. `None` where either is not so, and
+/// where it can't be swept as one solid.
 ///
 /// # Errors
 /// The step that failed.
@@ -367,6 +368,17 @@ pub fn roll_on_end<O: CarryOnOps>(
     let [fill] = swept.as_slice() else {
         return Ok(None);
     };
+    let what = "looking for what stands in the round on the face's end";
+    let free = ops
+        .boolean(fill, body, CarryOnBool::Cut)
+        .map_err(failed(what))?;
+    // (nothing left of it: it lies in the body)
+    let Some(free) = free else {
+        return Ok(None);
+    };
+    if !round.is_clear(ops.volume(&free).map_err(failed(what))?) {
+        return Ok(None);
+    }
     let what = "joining the round on the face's end";
     let joined = ops
         .boolean(body, fill, CarryOnBool::Union)

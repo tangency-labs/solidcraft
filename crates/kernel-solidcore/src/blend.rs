@@ -6902,6 +6902,37 @@ mod tests {
         assert_eq!(only_stopped(step_error(step(solidcore_ops::StepCause::Nothing))), Ok(()));
     }
 
+    /// The round on a leaning wall's top edge (#41855), with each step's work limited and nothing cancelled:
+    /// it is built, or the step that ran out is passed on as stopped. It is never "no such round", which
+    /// would leave the blend's refusal for its size.
+    #[test]
+    fn a_round_on_a_walls_end_that_runs_out_of_fuel_is_stopped_not_refused() {
+        use solidcore_ops::fuel::{Fuel, within};
+        let back = 3.5 - 12.0 * (3.5_f64.det_atan2(2.0) - 8.0_f64.to_radians()).det_tan();
+        let outline = [(-10.0, -30.0), (12.0, -30.0), (12.0, 0.0), (0.0, 0.0), (2.0, 3.5), (-10.0, back)];
+        let outline: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p.0, p.1)).collect();
+        let outline = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
+        let body = crate::build::extrude(&Plane::XY, &[outline], 0.0, 20.0).unwrap().pop().unwrap();
+        let (picked, _) = crate::blend_smlib::picked_edges(&body, &[Vec3::new(0.0, 0.0, 10.0)]).unwrap();
+        let rec = Faces::of(&body).unwrap();
+        let form = body.ops_body().unwrap();
+        let (ops, order) = &*form;
+        let short = solidcore_ops::past_sharp_ends_ordered(ops, order, picked[0], 5.0).unwrap();
+        assert!(short.iter().any(|s| s.round.is_some()));
+        let roll = || rolled_on_end(&body, &rec, picked[0], short.iter());
+        assert!(roll().unwrap().is_some());
+        let mut stops = 0;
+        for limit in (0..24).map(|k| 1_u64 << k) {
+            match within(Fuel::Limit(limit), roll) {
+                Ok(made) => assert!(made.is_some(), "{limit} units: no round"),
+                Err(KernelError::Stopped(_)) => stops += 1,
+                Err(e) => panic!("{limit} units: {e:?}"),
+            }
+        }
+        assert!(stops > 0, "every limit was enough");
+        assert!(!cancelled());
+    }
+
     /// Beside #43591: walls and floors both short of the round by so little that the round with the less
     /// short of the two carried on is the one that rests on both ends. The first four were refused there;
     /// the next five came out up to 0.59 mm³ too large, with the shorter one carried on. The next was too

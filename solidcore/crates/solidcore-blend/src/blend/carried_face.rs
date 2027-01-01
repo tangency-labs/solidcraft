@@ -3129,6 +3129,15 @@ impl EndRound {
         [-0.5 * PI, -self.turn]
     }
 
+    /// Whether `free`, the volume of the round's material outside the body it is joined to, is all of the
+    /// round ([`Self::volume`]): nothing of the body stands in it. Both are as large as the round, so what
+    /// stands in it is seen on a body of any size.
+    #[must_use]
+    pub fn is_clear(&self, free: f64) -> bool {
+        let want = self.volume();
+        (free - want).abs() <= SAME_VOLUME[0] * want
+    }
+
     /// Whether a body that held `before` and now holds `after` has got this round and nothing else
     /// ([`Self::volume`], within [`SAME_VOLUME`]).
     #[must_use]

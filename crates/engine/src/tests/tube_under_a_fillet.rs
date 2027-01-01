@@ -1695,8 +1695,8 @@ fn a_ball_on_a_thin_top_edge_beside_a_hole_or_a_higher_wall_leaves_no_ledge() {
     assert!(made.as_ref().is_none_or(|e| e.contains("larger than the faces")), "a higher wall past the floor's end: {made:?}");
 
     // An arm 0.4 thick on a foot 8 from the edge reaches into the round, 0.7 over the floor. The round is
-    // refused for it, on a block of 1 m too, where all of the arm is 1 part in 10⁸ of the body.
-    for block in [None, Some(1000.0)] {
+    // refused for it, also on a block of 1 m and on one of 100 m, whose own volume is rounded to 0.1.
+    for block in [None, Some(1000.0), Some(100_000.0)] {
         let mut s = part();
         let mut join = |size: [f64; 3], corner: [f64; 3]| {
             run(
