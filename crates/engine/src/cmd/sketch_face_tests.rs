@@ -1896,3 +1896,89 @@ fn sketch_on_a_flat_wall_of_a_cornered_sweep() {
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(run(&mut s, "sketch.create", json!({"plane": exact}))["attachment"], "exact_face");
 }
+
+/// A block of 40 by 10 by 20 mm with blind holes of radius 3 from its top at `xs`, their axes at
+/// `y`. At y = 3 a hole just touches the front face at y = 0: the kernel keeps the line of touch as
+/// an edge with that face on both its sides, which is no part of the face's outline (#24939).
+fn block_with_holes(xs: &[i32], y: i32) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 10, "height": 20, "body_name": "Block"}));
+    for (i, x) in xs.iter().enumerate() {
+        let hole = json!({"radius": 3, "height": 20, "base": [x, y, 8], "operation": "cut", "targets": ["Block"], "name": format!("Hole{i}")});
+        run(&mut s, "solid.cylinder", hole);
+    }
+    s
+}
+
+/// A sketch `S` on the front face of [`block_with_holes`].
+fn sketch_on_front(s: &mut Session) {
+    let world = s.world_state().unwrap();
+    let faces = world.body("Block").unwrap().body.faces(0.01).unwrap();
+    let front = faces.into_iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(-Vec3::Y) > 0.999)).unwrap();
+    let pick = json!({"body": "Block", "index": front.index, "face": [5, 0, 5]});
+    drop(world);
+    run(s, "sketch.create", json!({"plane": pick, "name": "S"}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The ids of the curves of sketch `S`, which are the block's front outline, 40 by 20 mm, and
+/// nothing else, with no link lost.
+#[track_caller]
+fn front_outline(s: &Session, what: &str) -> Vec<String> {
+    let id = s.doc.find_feature("S").unwrap().id;
+    let error = &s.model.result(id).unwrap().error;
+    assert!(error.is_none(), "{what}: {error:?}");
+    let st = s.model.state();
+    let on = st.sketch(id).unwrap();
+    assert!(!on.sketch.links.is_empty() && on.sketch.links.iter().all(|l| !l.lost), "{what}: a link is lost");
+    let mut length = 0.0;
+    for i in 0..on.sketch.curves.len() {
+        let Some(solidcraft_sketch::LinkGeom::Line(a, b)) = on.sketch.curve_link_geom(i) else { panic!("{what}: curve {i} is no line") };
+        let (p, q) = (on.plane.to_world(a), on.plane.to_world(b));
+        let along = |v: f64, w: f64, ends: [f64; 2]| ends.iter().any(|e| (v - e).abs() < 1e-6 && (w - e).abs() < 1e-6);
+        assert!(p.y.abs() < 1e-6 && q.y.abs() < 1e-6, "{what}: {p:?} to {q:?} is off the face");
+        assert!(along(p.x, q.x, [0.0, 40.0]) || along(p.z, q.z, [0.0, 20.0]), "{what}: {p:?} to {q:?} is not on the outline");
+        length += p.dist(q);
+    }
+    assert!((length - 120.0).abs() < 1e-6, "{what}: {length} mm of outline");
+    on.sketch.curves.iter().map(|c| c.id.clone()).collect()
+}
+
+#[test]
+fn a_face_that_a_hole_behind_it_touches_takes_a_sketch() {
+    for xs in [&[20][..], &[12, 28][..]] {
+        let mut s = block_with_holes(xs, 3);
+        sketch_on_front(&mut s);
+        front_outline(&s, &format!("{} holes", xs.len()));
+    }
+}
+
+#[test]
+fn a_sketch_on_a_face_stays_when_a_hole_behind_comes_to_touch_the_face() {
+    let mut s = block_with_holes(&[20], 4);
+    sketch_on_front(&mut s);
+    let before = front_outline(&s, "beside the hole");
+    for y in [3, 4] {
+        run(&mut s, "timeline.edit", json!({"feature": "Hole0", "set": {"base": [20, y, 8]}}));
+        assert_eq!(front_outline(&s, &format!("hole at y = {y}")), before, "hole at y = {y}");
+    }
+}
+
+/// Project and Include take the outline of such a face, and keep one they took before a hole came to
+/// touch it.
+#[test]
+fn a_projected_face_is_followed_when_a_hole_behind_it_touches_it() {
+    for command in ["sketch.project", "sketch.include_3d"] {
+        for first in [4, 3] {
+            let mut s = block_with_holes(&[20], first);
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+            run(&mut s, command, json!({"refs": [{"face": [5, 0, 5], "body": "Block"}]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let before = front_outline(&s, command);
+            for y in [7 - first, first] {
+                run(&mut s, "timeline.edit", json!({"feature": "Hole0", "set": {"base": [20, y, 8]}}));
+                assert_eq!(front_outline(&s, &format!("{command}, from y = {first} to {y}")), before, "{command}, from y = {first} to {y}");
+            }
+        }
+    }
+}
