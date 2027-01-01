@@ -3804,14 +3804,14 @@ impl<'target> FilletSession<'target> {
                         cause: closed,
                     });
                 };
+                // (#44195) every End on its end face alone, as the session's caller asked
+                corner.ends_on_one_face = ends_on_one_face;
                 // the Roll-over's second pass (#10876): its corner at V, where the concave
                 // chain meets the cliff, looks for rail ends across the cliff's tangent seam;
                 // its other corners are made as in any pass
                 corner.roll_over = roll_over_ends.contains(&vertex);
                 // (#34108) the End split along a notch's line, as the session's caller asked
                 corner.split_at_notch = split_ends_at_notches;
-                // (#44195) every End on its end face alone, as the session's caller asked
-                corner.ends_on_one_face = ends_on_one_face;
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two
