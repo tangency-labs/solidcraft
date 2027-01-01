@@ -1542,7 +1542,8 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
     if moves.is_empty() {
         return None;
     }
-    Some((|| {
+    // (at once: it reads each answer. OK waited for the weld beads, [`crate::weld_wait::holds_ok`])
+    Some(app.at_once(|app| {
         // What a refused move puts back: the create drops redo steps (and at the undo limit the
         // oldest undo step), and taking the component out again leaves the root active.
         let s = &app.session;
@@ -1583,7 +1584,7 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
         }
         app.session.undo = history;
         Ok(())
-    })())
+    }))
 }
 
 /// The occurrence placing a world body (0: the root design), the instance its name says.
@@ -3049,7 +3050,7 @@ fn find_limits(app: &SolveApp, f: &mut JointForm, id: u64, inputs: &[SelInput]) 
     if app.apply_off_thread.is_some() {
         let search = Search { reply: Default::default(), searched: searched.clone() };
         let (ahead, out, list) = (app.session.ahead(), search.reply.clone(), commands.clone());
-        let spawned = std::thread::Builder::new().name("find limits".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("find limits").spawn(move || {
             let r = reply(ahead.replies(&list));
             if let Ok(mut slot) = out.lock() {
                 *slot = Some(r);

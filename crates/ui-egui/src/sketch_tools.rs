@@ -2040,7 +2040,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.slot.arc_center" => tr!("sketch.hint.slot.arc_center"),
             "sketch.spline.fit_point" => tr!("sketch.hint.spline.fit_point"),
             "sketch.spline.control_point" | "sketch.spline.control_point_5" => tr!("sketch.hint.spline.control_point"),
-            "sketch.text" => tr!("sketch.hint.text"),
+            "sketch.text" => tr!("sketch.hint.text_or_box"),
             "sketch.edit_text" => tr!("sketch.hint.edit_text"),
             "sketch.blend_curve" => tr!("sketch.hint.blend_curve"),
             "sketch.constraint.curvature" => tr!("sketch.hint.constraint.curvature"),
@@ -2888,6 +2888,14 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
     crate::tools::draw(app, t, params).is_ok()
 }
 
+/// The Text tool's drag from `from` was let go at the tool's hover: the text goes in the box
+/// between them. False: that is no box (see [`crate::sketch_text::place_box`]).
+pub(crate) fn end_text_box(app: &mut SolveApp, from: Vec2) -> bool {
+    let to = app.tool.as_ref().filter(|t| t.cmd == "sketch.text").and_then(|t| t.hover.as_ref()).map(|h| h.0);
+    let height = round_nice(app.cam.half_height() * 0.1);
+    to.is_some_and(|to| crate::sketch_text::place_box(app, from, to, height))
+}
+
 /// Drops the picks of a curve-picking tool that no longer name a curve or point of the active
 /// sketch, with their click places, so the user picks again instead of the command refusing the
 /// stale id on every try: the Undo button can take away a picked curve and leaves the tool on
@@ -3684,10 +3692,19 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         _ => hidden.contains(c.id.as_str()),
     };
     let mut anchors: Vec<(String, Option<Fixed>, Vec3, Option<Vec3>)> = Vec::new();
+    let round_starts = ss.sketch.lead_in_starts();
     for c in glyph_constraints(&ss.sketch).filter(|c| !hides(c)) {
         if app.ui.constraint_glyphs_selected_only
             && !glyph_group_visible_when_selected(&ss.sketch, &c.id, &app.session.selection, picked.as_deref(), |id| ss.report.failing.contains(id))
         {
+            continue;
+        }
+        // What holds a curvature-continuous round on its lines shows where they run into it, not at
+        // the hidden corner.
+        if let solidcraft_engine::sketch::ConstraintKind::PointOnCurve { p, c: on } = c.kind
+            && let Some(at) = round_starts.get(&(p, on))
+        {
+            anchors.push((c.id.clone(), None, ss.plane.to_world(*at), None));
             continue;
         }
         anchors.extend(
