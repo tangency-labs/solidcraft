@@ -8268,6 +8268,33 @@ fn press_pull_moves_an_end_face_beside_a_curvature_round() {
     }
 }
 
+/// A control-point spline that lies on a line from the corner they share for a stretch and then
+/// leaves it still cuts the line where it leaves (#43676 review): the stretch is drawn twice,
+/// not a tangent run into the corner (#43053), and the sketch's profiles keep their corner there.
+/// Closed by lines (0,0)-(40,0)-(40,10)-(18,10) on XY and extruded 5 mm: a degree 1 spline
+/// through (0,0), (10,0), (18,10) leaves the 30 / 22 x 10 trapezoid, 1300 mm³; a cubic whose
+/// first five control points lie on the line, over a 40 x 10 rectangle below it, 3274.260 mm³.
+#[test]
+fn a_spline_along_a_line_from_their_shared_corner_still_cuts_it_where_it_leaves() {
+    let cases: [(u8, Vec<[f64; 2]>, bool, f64); 2] = [
+        (1, vec![[0.0, 0.0], [10.0, 0.0], [18.0, 10.0]], false, 1300.0),
+        (3, vec![[0.0, 0.0], [2.5, 0.0], [5.0, 0.0], [7.5, 0.0], [10.0, 0.0], [14.0, 3.0], [18.0, 10.0]], true, 3274.260),
+    ];
+    for (degree, points, below, want) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points, "degree": degree}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 10], [18, 10]]}));
+        if below {
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -10], [40, -10], [40, 0]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5}));
+        let v = volume(&mut s);
+        assert!((v - want).abs() < 1e-3, "degree {degree}: {v} want {want}");
+    }
+}
+
 /// Press Pull takes a distance typed as a formula (`=-w`, #4681) when it pushes a face in, as it
 /// does when it pulls one out: the cut it makes reads the same expression without the `=`.
 #[test]

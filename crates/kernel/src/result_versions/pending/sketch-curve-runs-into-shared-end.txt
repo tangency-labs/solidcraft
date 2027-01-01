@@ -1,1 +1,1 @@
-sketch: a free-form curve running along a line or arc into the end they share is not cut short there, so a face outline keeps a curvature round's tip (#43053)
+sketch: a free-form curve running into the end it shares with a line or arc, within the tolerance but off it, is not cut short there, so a face outline keeps a curvature round's tip; a curve lying on the line for a stretch still cuts it where it leaves (#43053)

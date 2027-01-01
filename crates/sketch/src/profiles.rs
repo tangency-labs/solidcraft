@@ -724,8 +724,15 @@ fn overlapping(x: &Shape, y: &Shape, tol: f64) -> bool {
 /// joint that only touches `on` (the curve leaves it again before its end, between two joints
 /// too: a chord strays from its curve by up to [`SAMPLE_TOL`]) still cuts it.
 ///
+/// A curve that lies on `on` to rounding ([`ON_CARRIER_TOL`]) all the way from the joint to the
+/// shared end runs along it, not into it: the two share that stretch, and the joint (the
+/// curve's corner where it leaves `on`, or a point on the shared stretch) still cuts `on` there.
+/// Only a run that leaves `on` by more than rounding somewhere, chords or exact curve, skips the
+/// cut.
+///
 /// `runs` keeps, for the one `on` the caller asks about, which chords (and which way) already ran
-/// or did not run into the end, so each run of chords is walked once.
+/// or did not run into the end, and how far the chords and the curve got from `on` from there
+/// to where the walk ended, so each run of chords is walked once.
 #[allow(clippy::too_many_arguments)]
 fn runs_into_shared_end(
     shapes: &[(usize, Shape)],
@@ -736,7 +743,7 @@ fn runs_into_shared_end(
     at_far_end: bool,
     on: &Shape,
     tol: f64,
-    runs: &mut std::collections::HashMap<(usize, bool), bool>,
+    runs: &mut std::collections::HashMap<(usize, bool), (bool, f64)>,
 ) -> bool {
     let chord = |t: usize| match (shapes.get(t), tags.get(t)) {
         (Some(&(ci, Shape::Line { a, b })), Some(&Some(piece))) => Some((ci, a, b, piece)),
@@ -748,43 +755,54 @@ fn runs_into_shared_end(
         return false;
     }
     let on_end = |p: Vec2| end_param(on, p, tol).is_some();
-    // The curve between the ends of the chord, sampled inside the span it was sampled at.
-    let span_on = |(ci, k, j, _): Piece| -> bool {
-        let (Some(seg), Some(at)) = (exact.get(&ci).and_then(|ex| ex.get(k)), places.get(&(ci, k))) else { return false };
-        let (Some(&u0), Some(&u1)) = (at.get(j), at.get(j + 1)) else { return false };
-        (1..SPAN_CHECKS).all(|s| on.dist(seg.point_at(u0 + (u1 - u0) * s as f64 / SPAN_CHECKS as f64)) <= tol)
+    // How far the curve between the ends of the chord, sampled inside the span it was sampled
+    // at, gets from `on` (`None`: its span is unknown).
+    let span_off = |(ci, k, j, _): Piece| -> Option<f64> {
+        let seg = exact.get(&ci)?.get(k)?;
+        let at = places.get(&(ci, k))?;
+        let (&u0, &u1) = (at.get(j)?, at.get(j + 1)?);
+        Some((1..SPAN_CHECKS).map(|s| on.dist(seg.point_at(u0 + (u1 - u0) * s as f64 / SPAN_CHECKS as f64))).fold(0.0, f64::max))
     };
-    let mut along = |start: usize, forward: bool| -> bool {
+    let mut along = |start: usize, forward: bool| -> (bool, f64) {
         // Past `start` the walk keeps to one curve, so what it finds holds for each chord alone.
         if !chord(start).is_some_and(|(c, ..)| c == curve) {
-            return false;
+            return (false, 0.0);
         }
-        let mut seen = Vec::new();
+        // Each chord walked, and how far it and its curve get from `on`.
+        let mut seen: Vec<(usize, f64)> = Vec::new();
         let mut t = start;
-        let result = loop {
+        let (result, mut off) = loop {
             if let Some(&known) = runs.get(&(t, forward)) {
                 break known;
             }
-            seen.push(t);
-            let Some((ci, a, b, piece)) = chord(t) else { break false };
+            let Some((ci, a, b, piece)) = chord(t) else {
+                seen.push((t, 0.0));
+                break (false, 0.0);
+            };
             let far = if forward { b } else { a };
-            if ci != curve || on.dist(far) > tol || !span_on(piece) {
-                break false;
+            let span = span_off(piece);
+            let here = on.dist(a).max(on.dist(b)).max(span.unwrap_or(0.0));
+            seen.push((t, here));
+            if ci != curve || on.dist(far) > tol || span.is_none_or(|d| d > tol) {
+                break (false, 0.0);
             }
             let next = if forward { t.checked_add(1) } else { t.checked_sub(1) };
             match next.filter(|&n| chord(n).is_some_and(|(c, ..)| c == curve)) {
                 Some(n) => t = n,
-                None => break curve_ends.iter().any(|q| q.dist(far) <= tol) && on_end(far),
+                None => break (curve_ends.iter().any(|q| q.dist(far) <= tol) && on_end(far), 0.0),
             }
         };
-        // Every chord walked reaches the place the walk ended at, so it ends the same way.
-        for t in seen {
-            runs.insert((t, forward), result);
+        // Every chord walked reaches the place the walk ended at, so it ends the same way; it
+        // gets as far from `on` as itself or any chord past it.
+        for (t, here) in seen.into_iter().rev() {
+            off = off.max(here);
+            runs.insert((t, forward), (result, off));
         }
-        result
+        (result, off)
     };
+    let leaves = |(runs_in, off): (bool, f64)| runs_in && off > ON_CARRIER_TOL;
     let (ahead, behind) = if at_far_end { (from.checked_add(1), Some(from)) } else { (Some(from), from.checked_sub(1)) };
-    ahead.is_some_and(|t| along(t, true)) || behind.is_some_and(|t| along(t, false))
+    ahead.is_some_and(|t| leaves(along(t, true))) || behind.is_some_and(|t| leaves(along(t, false)))
 }
 
 /// How many parts [`runs_into_shared_end`] checks the curve of each chord at, inside its span.
