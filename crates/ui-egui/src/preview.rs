@@ -176,6 +176,10 @@ pub struct Built {
     /// it. A combine's target (and a join's tools) outline its result; a tool it ghosts, its own
     /// shape. A body with none is not lit, its old faces fighting with the preview.
     pub outlines: Vec<(String, Arc<Mesh>)>,
+    /// The bodies the preview draws in wireframe, each as a mesh and the move that places it. `scene`
+    /// has their edges; the side outlines of their curved faces follow the camera, so the view
+    /// draws those, as it does for the bodies that stand (#46246).
+    pub wire_bodies: Vec<(Arc<Mesh>, solidcraft_engine::doc::Mat)>,
     /// Why the feature failed, when the scene only shows its tool body.
     pub error: Option<String>,
     /// The faces the feature refused, grouped by why, when `error` is such a refusal: the
@@ -459,6 +463,8 @@ pub struct PreviewState {
     pub(crate) casts: Option<Vec<Aabb3>>,
     /// What hovering one of them outlines (see [`Built::outlines`]).
     pub outlines: Vec<(String, Arc<Mesh>)>,
+    /// The bodies the preview draws in wireframe (see [`Built::wire_bodies`]).
+    wire_bodies: Vec<(Arc<Mesh>, solidcraft_engine::doc::Mat)>,
     /// The preview scene for the GPU and its key (changes whenever the scene does).
     pub slot: SceneSlot,
     pub key: u64,
@@ -633,6 +639,11 @@ impl PreviewState {
         if self.rolled_back { &[] } else { &self.replaced }
     }
 
+    /// The bodies the preview draws in wireframe now ([`Built::wire_bodies`]).
+    pub(crate) fn wire_bodies(&self) -> &[(Arc<Mesh>, solidcraft_engine::doc::Mat)] {
+        if self.rolled_back { &[] } else { &self.wire_bodies }
+    }
+
     pub(crate) fn corner_hover(&self) -> Option<&FlangeCornerFaces> {
         if !self.active || self.rolled_back || self.error.is_some() {
             return None;
@@ -745,6 +756,7 @@ impl PreviewState {
             self.bounds = Aabb3::EMPTY;
             self.replaced.clear();
             self.outlines.clear();
+            self.wire_bodies.clear();
             self.set_scene(GpuScene::default());
         }
     }
@@ -913,6 +925,7 @@ impl PreviewState {
                 self.replaced = b.replaced;
                 self.casts = b.casts;
                 self.outlines = b.outlines;
+                self.wire_bodies = b.wire_bodies;
                 self.bounds = b.bounds;
                 self.plugin_view = b.plugin_view;
                 self.active = true;
@@ -2340,6 +2353,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         sketches: Vec::new(),
         replaced: Vec::new(),
         outlines: Vec::new(),
+        wire_bodies: Vec::new(),
         error: None,
         refused: None,
         warning: None,
@@ -2743,6 +2757,7 @@ fn build_scene(
     let mut changed = std::collections::HashSet::new();
     let mut casts = Vec::new();
     let mut outlines = Vec::new();
+    let mut wire_bodies = Vec::new();
     let mut points = Vec::new();
     let mut directions = Vec::new();
     let mut axes = Vec::new();
@@ -2854,6 +2869,10 @@ fn build_scene(
         // A part a joint poses is drawn in the view's display style, as the view draws it before
         // and after (#32861); a feature's preview keeps its faces and edges.
         let style = PosedStyle::of(motion, c, &am);
+        if motion && c.wireframe() {
+            // The part's own mesh, the same at every pose, so its outlines are prepared once.
+            wire_bodies.push(a.mesh_in_place());
+        }
         for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
             let col = if new && cut {
@@ -2992,6 +3011,7 @@ fn build_scene(
         sketches,
         replaced,
         outlines,
+        wire_bodies,
         error: None,
         refused: None,
         warning: None,
@@ -3764,6 +3784,7 @@ mod tests {
             sketches: Vec::new(),
             replaced: vec!["Lid".into()],
             outlines: Vec::new(),
+            wire_bodies: Vec::new(),
             error: None,
             refused: None,
             warning: None,

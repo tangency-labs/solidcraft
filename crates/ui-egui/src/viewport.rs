@@ -6020,8 +6020,14 @@ fn refresh_wireframe(app: &mut SolveApp, proj: &Proj, model_key: u64) {
         if outlines.model() != Some(model_key) {
             outlines.set_model(Some(model_key), st.bodies.len());
         }
+        // What a preview stands in for is outlined where the preview draws it.
+        let posed = app.preview.wire_bodies();
+        outlines.set_posed(posed);
         outlines.advance(&proj.cam, crate::wireframe_silhouettes::WORK_PER_FRAME, |index| {
-            let body = st.bodies.get(index)?;
+            let Some(body) = st.bodies.get(index) else {
+                let (mesh, placement) = posed.get(index.checked_sub(st.bodies.len())?)?;
+                return crate::wireframe_silhouettes::Source::new(mesh.clone(), *placement);
+            };
             if body_style(app, body.definition_name()) != 2 || !app.body_drawn(&body.name) || app.preview.effective_replaced().contains(&body.name) {
                 return None;
             }

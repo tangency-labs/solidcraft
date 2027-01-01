@@ -216,6 +216,16 @@ impl Cached {
         (still, moving)
     }
 
+    /// The bodies, and the carried beads, that are drawn in wireframe moved by `motions`
+    /// ([`Built::wire_bodies`]).
+    fn wire_bodies(&self, app: &SolveApp, motions: &[Mat], colors: Colors) -> Vec<(Arc<Mesh>, Mat)> {
+        let bodies = self.meshes.iter().zip(&self.definitions).zip(motions);
+        let bodies = bodies.filter(|((_, name), _)| crate::viewport::body_style(app, name) == 2).map(|((mesh, _), m)| (mesh.clone(), *m));
+        let beads = common(motions).filter(|_| colors.wireframe()).into_iter();
+        let beads = beads.flat_map(|m| self.welds.iter().flat_map(|(weld, _)| &weld.beads).map(move |bead| (bead.mesh(), m)));
+        bodies.chain(beads).collect()
+    }
+
     /// Which carried welds still fit after `motion` ([`CarriedWeld::fits`]).
     fn fits(&self, motion: &Mat) -> Vec<bool> {
         self.welds.iter().map(|(weld, _)| weld.fits(motion)).collect()
@@ -447,6 +457,7 @@ impl MovePreview {
                 cache.frames.iter().map(motion).collect::<Option<_>>()?
             }
         };
+        let wire_bodies = cache.wire_bodies(app, &motions, colors);
         // the carried welds' beads are drawn moved, so the view leaves out where they stood
         let mut replaced = if copy { Vec::new() } else { bodies };
         replaced.extend(cache.welds.iter().flat_map(|(weld, _)| weld.beads.iter().map(|b| b.name.clone())));
@@ -473,6 +484,7 @@ impl MovePreview {
             members: Vec::new(),
             replaced,
             outlines: Vec::new(),
+            wire_bodies,
             error: None,
             refused: None,
             warning: None,
@@ -552,7 +564,7 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
     let body = scene.color(look.0);
     let faces: Vec<_> = look.1.iter().map(|c| scene.color(*c)).collect();
     // A body with no edge to draw (a sphere, a mesh without edges) keeps its faces, so it never
-    // vanishes: the view's silhouettes are only those of the bodies that stand.
+    // vanishes.
     let wireframe = colors.wireframe() && mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei));
     for (ti, t) in mesh.triangles.iter().enumerate() {
         // Wireframe draws no faces; the extent below is still the moved body's.
@@ -991,6 +1003,10 @@ mod tests {
         let triangles = app.session.model.state().body("Plate").unwrap().mesh().triangles.len();
         let built = MovePreview::default().compute(&app, &turn_and_move(), colors(&app)).unwrap().unwrap();
         assert_eq!(built.scene.tris.len(), triangles * 3 * crate::gpu::TRI_SIZE);
+        // The view outlines the round faces of the wire body alone, where the move puts it.
+        let pin = app.session.model.state().body("Pin").unwrap().mesh();
+        let [(mesh, motion)] = built.wire_bodies.as_slice() else { panic!("one body in wireframe") };
+        assert!(Arc::ptr_eq(mesh, &pin) && *motion != IDENTITY);
         let gpu = on_gpu(app);
         let built = MovePreview::default().compute(&gpu, &turn_and_move(), colors(&gpu)).unwrap().unwrap();
         let (_, moving) = built.layer.unwrap().scenes.unwrap();

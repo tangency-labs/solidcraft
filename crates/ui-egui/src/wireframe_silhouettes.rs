@@ -2,6 +2,7 @@
 //! Topology is shared by placements and survives camera movement. Large scenes fill in over
 //! subsequent frames, within adjacency and output safety caps; authored edges always draw.
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
@@ -53,6 +54,8 @@ struct Prepared {
 pub(crate) struct Outlines {
     model: Option<u64>,
     bodies: usize,
+    /// How many bodies a preview draws besides the model's, and what names them and their places.
+    posed: (usize, u64),
     source: Option<Source>,
     prepared: HashMap<usize, Prepared>,
     making: Option<(Arc<Mesh>, SilhouetteBuilder)>,
@@ -81,8 +84,27 @@ impl Outlines {
             self.prepared.clear();
             self.cached_candidates = 0;
         }
+        if model.is_none() {
+            self.posed = (0, 0);
+        }
         self.view = None;
         self.restart();
+    }
+
+    /// The bodies a preview draws, asked for in [`Outlines::advance`] by the places after the
+    /// model's own. Another pose is classified again, as another view is: topology under way is
+    /// finished, not cancelled, so a part that moves every frame still gets its outlines.
+    pub fn set_posed(&mut self, posed: &[(Arc<Mesh>, Mat)]) {
+        let mut key = DefaultHasher::new();
+        for (mesh, placement) in posed {
+            (Arc::as_ptr(mesh) as usize, placement.map(|column| column.map(f64::to_bits))).hash(&mut key);
+        }
+        let posed = if posed.is_empty() { (0, 0) } else { (posed.len(), key.finish()) };
+        if self.posed != posed {
+            self.posed = posed;
+            self.view = None;
+            self.restart();
+        }
     }
 
     fn restart(&mut self) {
@@ -109,7 +131,7 @@ impl Outlines {
     }
 
     pub fn busy(&self) -> bool {
-        self.making.is_some() || (self.body < self.bodies && self.segments.len() < MAX_SEGMENTS)
+        self.making.is_some() || (self.body < self.bodies.saturating_add(self.posed.0) && self.segments.len() < MAX_SEGMENTS)
     }
 
     /// Sources are requested only as work reaches them, including placements and hidden bodies.
