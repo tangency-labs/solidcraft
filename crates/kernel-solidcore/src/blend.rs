@@ -10899,11 +10899,15 @@ mod tests {
             assert!(ch.validity().is_empty(), "slot_top={slot_top}: chamfer invalid");
         }
 
-        // Larger radius (2.8, 3.0 mm) beside the 10.01 mm slot where the kernel refuses: must
-        // also refuse instead of silently leaving a ridge.
-        for r in [2.8, 3.0] {
-            let err = fillet_removing(&higher, &[pick], r, FilletTurn::Mitre).expect_err(&format!("slot_top=10.01 r={r}: must not leave a ridge"));
-            assert!(matches!(err, KernelError::TooLarge(_)), "slot_top=10.01 r={r}: expected TooLarge, got {err:?}");
+        // Larger radii beside the 10.01 mm slot rest on its edge too, and leave no ridge. By hand:
+        // the arc of radius r touches the rib and passes the slot's edge 1 mm away, so it meets the
+        // rib h = sqrt(2r - 1) up, and the area under it is h less the integral of
+        // sqrt(r² - (r - x)²) for x from 0 to 1; times the rib's 10 mm.
+        for (r, exact) in [(2.8, 6.545565), (3.0, 6.873269)] {
+            let (built, gone) = fillet_removing(&higher, &[pick], r, FilletTurn::Mitre).unwrap();
+            assert!(gone.is_empty(), "slot_top=10.01 r={r}");
+            let added = crate::measure(&built).unwrap().volume - v0;
+            assert!((added - exact).abs() < 1e-4, "slot_top=10.01 r={r} added {added}");
         }
     }
 
