@@ -508,7 +508,8 @@ fn wireframe_outlines_follow_a_part_drive_joints_poses() {
     let mut app = wireframe_view(s);
     settle_wireframe(&mut app);
     let rest = app.viewport.wireframe.segments().to_vec();
-    let sides = |segments: &[[Vec3; 2]]| segments.iter().filter(|[a, b]| (a.z - b.z).abs() > 1e-6).map(|[a, b]| a.dist(*b)).sum::<f64>();
+    // The cylinder is 20 mm high, the base 5.
+    let sides = |segments: &[[Vec3; 2]]| segments.iter().filter(|[a, b]| (a.z - b.z).abs() > 10.0).map(|[a, b]| a.dist(*b)).sum::<f64>();
     assert!((sides(&rest) - 40.0).abs() < 1e-6, "the cylinder's two 20 mm sides");
 
     app.start("joint.drive");
@@ -602,6 +603,52 @@ fn wireframe_silhouette_preparation_survives_poses() {
     assert_eq!(driven.segments(), still.segments());
     driven.set_posed(&[]);
     assert!(!driven.busy() && driven.segments().is_empty(), "no preview, no outlines of it");
+}
+
+/// A new pose leaves the outlines of the bodies that stand where they are, in the same frame, and
+/// another view draws both again.
+#[test]
+fn wireframe_silhouettes_of_standing_bodies_stay_while_another_is_posed() {
+    use crate::wireframe_silhouettes::{Outlines, Source};
+    use solidcraft_engine::doc::IDENTITY;
+    let mut app = wireframe_cylinder();
+    let mesh = app.session.world_state().unwrap().bodies[0].mesh();
+    let at = |x: f64| {
+        let mut placement = IDENTITY;
+        placement[3][0] = x;
+        placement
+    };
+    let settle = |outlines: &mut Outlines, cam: &Camera, x: f64| {
+        for _ in 0..100_000 {
+            outlines.advance(cam, 7, |i| Source::new(mesh.clone(), at(if i == 0 { 0.0 } else { x })));
+            if !outlines.busy() {
+                return outlines.segments().to_vec();
+            }
+        }
+        panic!("the outlines did not finish");
+    };
+    let mut outlines = Outlines::default();
+    outlines.set_model(Some(1), 1);
+    let standing = settle(&mut outlines, &app.cam, 0.0);
+    assert!(!standing.is_empty());
+    for x in [50.0, 80.0] {
+        outlines.set_posed(&[(mesh.clone(), at(x))]);
+        assert_eq!(outlines.segments(), standing, "the standing body keeps its outlines");
+        let both = settle(&mut outlines, &app.cam, x);
+        let (first, posed) = both.split_at(standing.len());
+        assert_eq!(first, standing);
+        let moved: Vec<_> = standing.iter().map(|s| s.map(|p| p + Vec3::new(x, 0.0, 0.0))).collect();
+        assert!(near_segments(posed, &moved), "the posed body's stand at {x}");
+        assert_eq!(outlines.lines().count(), both.len());
+    }
+    app.cam.yaw += 0.7;
+    let turned = settle(&mut outlines, &app.cam, 80.0);
+    let (first, posed) = turned.split_at(turned.len() / 2);
+    assert_ne!(first, standing, "another view has other outlines");
+    let moved: Vec<_> = first.iter().map(|s| s.map(|p| p + Vec3::new(80.0, 0.0, 0.0))).collect();
+    assert!(near_segments(posed, &moved), "of both bodies");
+    outlines.set_posed(&[]);
+    assert_eq!(outlines.segments(), first, "without the preview the standing body's are left");
 }
 
 #[test]

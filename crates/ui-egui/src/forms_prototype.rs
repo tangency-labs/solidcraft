@@ -1862,6 +1862,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
         app.preview.active = true;
         app.preview.bounds = bounds;
         app.preview.replaced = replaced;
+        app.preview.wire_bodies.clear();
         app.preview.casts = None;
     }
     if !combining {

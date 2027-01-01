@@ -67,6 +67,8 @@ pub(crate) struct Outlines {
     segments: Vec<[Vec3; 2]>,
     /// How much of each segment's opacity is shown, in their order.
     shown: Vec<f64>,
+    /// How many of the segments, the last ones, are of posed bodies.
+    posed_segments: usize,
     generation: u64,
 }
 
@@ -92,18 +94,27 @@ impl Outlines {
     }
 
     /// The bodies a preview draws, asked for in [`Outlines::advance`] by the places after the
-    /// model's own. Another pose is classified again, as another view is: topology under way is
-    /// finished, not cancelled, so a part that moves every frame still gets its outlines.
+    /// model's own. Another pose classifies them alone again: the model's outlines stay, and
+    /// topology under way is finished, not cancelled, so a part that moves every frame gets its own.
     pub fn set_posed(&mut self, posed: &[(Arc<Mesh>, Mat)]) {
         let mut key = DefaultHasher::new();
         for (mesh, placement) in posed {
             (Arc::as_ptr(mesh) as usize, placement.map(|column| column.map(f64::to_bits))).hash(&mut key);
         }
         let posed = if posed.is_empty() { (0, 0) } else { (posed.len(), key.finish()) };
-        if self.posed != posed {
-            self.posed = posed;
-            self.view = None;
-            self.restart();
+        if self.posed == posed {
+            return;
+        }
+        self.posed = posed;
+        // Not reached yet, they are classified in their new places after the model's.
+        if self.body >= self.bodies {
+            self.body = self.bodies;
+            self.edge = 0;
+            self.source = None;
+            let model = self.segments.len().saturating_sub(std::mem::take(&mut self.posed_segments));
+            self.segments.truncate(model);
+            self.shown.truncate(model);
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -113,6 +124,7 @@ impl Outlines {
         self.source = None;
         self.segments.clear();
         self.shown.clear();
+        self.posed_segments = 0;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -192,6 +204,7 @@ impl Outlines {
                         if segment.iter().all(|p| [p.x, p.y, p.z].iter().all(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))) {
                             self.segments.push(segment);
                             self.shown.push(current.shown);
+                            self.posed_segments += usize::from(self.body >= self.bodies);
                         }
                     }
                 } else {

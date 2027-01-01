@@ -464,7 +464,7 @@ pub struct PreviewState {
     /// What hovering one of them outlines (see [`Built::outlines`]).
     pub outlines: Vec<(String, Arc<Mesh>)>,
     /// The bodies the preview draws in wireframe (see [`Built::wire_bodies`]).
-    wire_bodies: Vec<(Arc<Mesh>, solidcraft_engine::doc::Mat)>,
+    pub(crate) wire_bodies: Vec<(Arc<Mesh>, solidcraft_engine::doc::Mat)>,
     /// The preview scene for the GPU and its key (changes whenever the scene does).
     pub slot: SceneSlot,
     pub key: u64,
@@ -2870,7 +2870,7 @@ fn build_scene(
         // and after (#32861); a feature's preview keeps its faces and edges.
         let style = PosedStyle::of(motion, c, &am);
         if motion && c.wireframe() {
-            // The part's own mesh, the same at every pose, so its outlines are prepared once.
+            // The placed part's shared mesh: its outlines are prepared once, not at every pose.
             wire_bodies.push(a.mesh_in_place());
         }
         for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
