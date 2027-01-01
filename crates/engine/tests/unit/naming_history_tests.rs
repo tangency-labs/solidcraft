@@ -1403,6 +1403,37 @@ fn a_solid_sweep_names_its_end_after_the_body_it_carries_and_keeps_its_steps() {
     assert!(has_volume(&s, "Swept", want), "{}, want {want}", volume_of(&s, "Swept"));
 }
 
+/// A Tab Slot names the end of each tab after the face of the slot plate it is level with. An Offset Face
+/// of 2 mm on the first of three tabs stays on a tab's end when there are four: each is 18 mm wide (three
+/// times the wall's 6 mm), so the wall gains 18 x 6 x 2 = 216 mm³ over one without that step.
+#[test]
+fn a_tab_slot_names_a_tabs_end_after_the_plate_it_goes_through_and_keeps_its_steps() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 100, "height": 6, "body_name": "Bottom", "name": "Bottom"}));
+    let wall = json!({"corner": [20, 30, 6], "length": 120, "width": 6, "height": 60, "operation": "new", "body_name": "Wall", "name": "Wall"});
+    run(&mut s, "solid.box", wall);
+    run(&mut s, "solid.tab_slot", json!({"tab_plates": ["Wall"], "slot_plates": ["Bottom"], "count": 3, "name": "Joints"}));
+    let bottom = id(&s, "Bottom");
+    let faces = run(&mut s, "model.faces", json!({"body": "Wall"}));
+    let mut ends: Vec<(f64, String)> = faces["faces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["centroid"][2].as_f64().unwrap().abs() < 1e-9)
+        .map(|f| (f["centroid"][0].as_f64().unwrap(), f["name"].as_str().unwrap().to_string()))
+        .collect();
+    ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(ends.iter().map(|(_, name)| name.clone()).collect::<Vec<_>>(), [1, 2, 3].map(|k| format!("F{bottom}:-z#{k}")));
+
+    run(&mut s, "solid.offset_face", json!({"faces": [[ends[0].0, 33, 0]], "body": "Wall", "distance": 2, "name": "Push"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Joints", "set": {"count": "4"}}));
+    assert_eq!(error(&s, "Push"), None);
+    let pushed = volume_of(&s, "Wall");
+    run(&mut s, "timeline.suppress", json!({"feature": "Push", "suppressed": true}));
+    let want = volume_of(&s, "Wall") + 216.0;
+    assert!((pushed - want).abs() < 1e-3, "{pushed}, want {want}");
+}
+
 /// The same where several surface bodies cut in one split: each face is named after the one that cut it,
 /// and a step on each stays there.
 #[test]
