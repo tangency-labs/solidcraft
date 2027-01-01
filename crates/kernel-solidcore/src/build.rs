@@ -1565,7 +1565,7 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
     }
     let holes = sections.first().map_or(0, |(_, r)| r.holes.len());
     if sections.iter().any(|(_, r)| r.holes.len() != holes) {
-        return Err(KernelError::Invalid("every loft section must have the same number of holes".into()));
+        return Err(hole_counts_differ(sections));
     }
     // Bound the quadratic matching work as well as the geometry built per section.
     if holes > 128 || sections.iter().any(|(_, r)| numbered::profile_loops(std::slice::from_ref(r)).map(|l| l.segs.len()).sum::<usize>() > MAX_SEGS) {
@@ -1647,6 +1647,19 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
     }
     let ends = loft_shape::solid_ends(shape, reversed)?;
     smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, ends, skin_options(shape))
+}
+
+/// The refusal of sections with different numbers of holes. It names the sections, by their
+/// places as given, that differ from the number most of them have (on a tie, the number met
+/// first), beside the first section with that number.
+fn hole_counts_differ(sections: &[(Plane, Region2)]) -> KernelError {
+    let counts: Vec<usize> = sections.iter().map(|(_, r)| r.holes.len()).collect();
+    // Reversed, so that the last maximum `max_by_key` returns is the number met first.
+    let usual = counts.iter().copied().rev().max_by_key(|n| counts.iter().filter(|c| *c == n).count()).unwrap_or(0);
+    let named = |(i, n): (usize, &usize)| format!("section {} has {n}", i + 1);
+    let base = counts.iter().enumerate().find(|(_, n)| **n == usual).map(named).unwrap_or_default();
+    let differ: Vec<String> = counts.iter().enumerate().filter(|(_, n)| **n != usual).map(named).collect();
+    KernelError::Invalid(format!("every loft section must have the same number of holes: {base}, but {}", differ.join(", ")))
 }
 
 /// [`loft_regions`] through SMLib's skin, which lofts a section's loops (its outline, then its
