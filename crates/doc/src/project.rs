@@ -5604,12 +5604,21 @@ pub(crate) fn nearest_face(m: &Mesh, p: Vec3) -> Option<(u32, Vec3, f64)> {
 /// A full circle split by a seam comes out as two arcs between the same two points, but some
 /// meshes give the same half twice. That is a circle too: turn the duplicate into the other half
 /// so re-reading an unchanged face always gives the same two complementary arcs.
+///
+/// Only a half turn can be read as either half. Any other arc given twice is two edges on the same
+/// arc, such as both rims of a rounded corner seen along its axis, and stays as it is.
 fn merge_split_circles(geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
     const TOL: f64 = 1e-6;
+    /// How far off its centre a half turn's chord may pass, as a share of the chord: a half fitted
+    /// to a mesh is not exact.
+    const HALF: f64 = 1e-3;
     let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
     let mut out = geom.clone();
     for (i, first) in geom.iter().enumerate() {
         let LinkGeom::Arc { c, a, b } = *first else { continue };
+        if a.lerp(b, 0.5).dist(c) > HALF * a.dist(b) {
+            continue;
+        }
         for (second, slot) in geom.iter().zip(out.iter_mut()).skip(i + 1) {
             if let LinkGeom::Arc { c: c2, a: a2, b: b2 } = *second
                 && near(c, c2)
