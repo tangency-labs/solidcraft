@@ -16934,6 +16934,29 @@ mod graphics_preset_tests {
         assert!(!h.app.preferences.show_frame_rate);
     }
 
+    /// #45740: what `inspect.colored_components` chose while Preferences is open stays through its
+    /// Cancel and in the saved settings, also where the open page shows the same already.
+    #[test]
+    fn the_choice_for_unmarked_geometry_from_a_command_survives_preferences_cancel() {
+        for edited in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.prefs", json!({"open":"Graphics","show_frame_rate":true}));
+            if edited {
+                h.call("ui.prefs", json!({"keep_unmarked_appearance":false}));
+                assert!(!h.app.preferences.keep_unmarked_appearance);
+            }
+            let reply = h.call("engine.execute", json!({"command":"inspect.colored_components","params":{"keep_original":false}}));
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert!(!h.app.preferences.keep_unmarked_appearance && !h.app.session.keep_original_looks);
+            let saved: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+            assert_eq!(saved["preferences"]["keep_unmarked_appearance"], false);
+
+            h.call("ui.prefs", json!({"button":"cancel"}));
+            assert!(!h.app.preferences.keep_unmarked_appearance && !h.app.session.keep_original_looks, "edited first: {edited}");
+            assert!(!h.app.preferences.show_frame_rate, "Cancel still puts back what Preferences changed");
+        }
+    }
+
     #[test]
     fn graphics_overlay_cards_apply_persist_and_reset_without_adding_unpaged_fields() {
         let mut h = crate::scenario::Harness::new();

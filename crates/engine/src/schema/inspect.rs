@@ -308,21 +308,33 @@ pub struct ColoredComponentsParams {
     /// While a body, feature or component has an identification colour: true (the default) keeps
     /// the own appearance of everything unmarked, false gives it the components' automatic
     /// colours. Without `enabled` it leaves the colours on or off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "keep_original_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub keep_original: Option<bool>,
     /// True hides the colours, as `enabled: false` does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "clear_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub clear: Option<bool>,
 }
 
 /// `true` or `false`; anything else, `null` included, is the handler's own message.
-fn enabled_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+fn flag<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<bool>, D::Error> {
     match Value::deserialize(d)? {
         Value::Bool(b) => Ok(Some(b)),
-        _ => Err(D::Error::custom(whole("enabled must be a boolean"))),
+        _ => Err(D::Error::custom(whole(format_args!("{key} must be a boolean")))),
     }
+}
+
+fn enabled_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    flag(d, "enabled")
+}
+
+fn keep_original_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    flag(d, "keep_original")
+}
+
+fn clear_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    flag(d, "clear")
 }
 
 /// What `inspect.colored_components` returns: whether the colours are shown now.

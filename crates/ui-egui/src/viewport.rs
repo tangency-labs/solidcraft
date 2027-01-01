@@ -3239,11 +3239,16 @@ struct Colouring {
     kernel: bool,
 }
 
+/// Whether the view draws Component Colors where they are on: Surface Types covers them, and
+/// Render's hover pass shows the product finish.
+pub(crate) fn can_show_component_colors(app: &SolveApp) -> bool {
+    !app.session.surface_types && !crate::render_workspace::active(app)
+}
+
 impl Colouring {
     fn of(app: &SolveApp) -> Colouring {
-        // Render's hover pass shows the product finish even with Component Colors on in Design.
         let kernel = app.session.surface_types;
-        let components = !kernel && app.session.colored_components.is_some() && !crate::render_workspace::active(app);
+        let components = app.session.colored_components.is_some() && can_show_component_colors(app);
         Colouring { components, marks_only: components && app.session.shows_marks_only(), kernel }
     }
 }

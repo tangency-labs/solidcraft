@@ -547,7 +547,12 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(issues("inspect.colored_components", json!({"enabled": true})), none);
     assert_eq!(issues("inspect.colored_components", json!({"enabled": false})), none);
     for bad in [json!(null), json!("yes"), json!(1), json!([])] {
-        assert_eq!(issues("inspect.colored_components", json!({"enabled": bad.clone()})), ["enabled must be a boolean"], "{bad}");
+        for key in ["enabled", "keep_original", "clear"] {
+            let message = format!("{key} must be a boolean");
+            assert_eq!(issues("inspect.colored_components", json!({ key: bad.clone() })), [message.as_str()], "{bad}");
+            let refused = Session::default().execute("inspect.colored_components", &json!({ key: bad.clone() })).unwrap_err().to_string();
+            assert!(refused.contains(&message), "{refused}");
+        }
     }
     assert_eq!(issues("inspect.colored_components", json!({"on": true})), ["unknown key `on`"]);
     assert_eq!(issues("inspect.colored_components", json!({"keep_original": false})), none);

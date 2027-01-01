@@ -378,6 +378,7 @@ fn for_space(tool: &Traced, k: u32) -> Traced {
         cap_pieces: l.cap_pieces.clone(),
         placed: l.placed.clone(),
         pieces: l.pieces.clone(),
+        exact: l.exact.clone(),
     });
     Traced { body: tool.body.clone(), lineage, recipe: None }
 }

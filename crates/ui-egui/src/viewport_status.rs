@@ -22,8 +22,8 @@ fn allowed(app: &SolveApp) -> Vec<StatusId> {
     }
     if app.preferences.viewport_analysis_status {
         ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::ControlNet]);
-        // Render draws the finish, whatever Component Colors is set to.
-        if !crate::render_workspace::active(app) {
+        // No pill for colours the view does not draw.
+        if crate::viewport::can_show_component_colors(app) {
             ids.push(StatusId::ComponentColors);
         }
     }

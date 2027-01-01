@@ -188,6 +188,23 @@ pub(crate) struct Lineage {
     /// Where each operand lies in the body this is the lineage of, by operand; empty where each
     /// lies where it was, with no lines known.
     pub(crate) placed: Vec<Placed>,
+    /// What tells what its faces are, where their names do not.
+    pub(crate) exact: Exact,
+}
+
+/// Where the faces of a [`Lineage`] are told what they are from (`FaceInfo::exact`). Names that
+/// designs hold stay as they are, also where more of the history is known now.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Exact {
+    /// By the lineage that names them.
+    #[default]
+    Named,
+    /// By this one, over the tool a Combine found, which an earlier feature made in steps the model
+    /// does not have any more.
+    Over(Arc<Lineage>),
+    /// By this lineage, though it names none: the body is named from geometry, as one without a
+    /// lineage.
+    Unnamed,
 }
 
 /// Where an operand of a [`Lineage`] lies in the body made from it.
@@ -233,7 +250,14 @@ impl Lineage {
 
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
-        Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() }
+        Lineage {
+            history: History::identity(body),
+            operands: vec![Arc::new(operand)],
+            cap_pieces: Vec::new(),
+            pieces: None,
+            placed: Vec::new(),
+            exact: Exact::Named,
+        }
     }
 
     /// The lineage of `result`, made by one kernel operation from operands whose lineages are
@@ -249,6 +273,22 @@ impl Lineage {
             return None;
         }
         // Each operand's operands come in at its place, all in one pass (#28865).
+        let exact = if inputs.iter().any(|input| matches!(input.exact, Exact::Unnamed)) {
+            Exact::Unnamed
+        } else if inputs.iter().any(|input| matches!(input.exact, Exact::Over(_))) {
+            let each: Vec<&Lineage> = inputs.iter().map(|input| input.exactly()).collect();
+            Self::from_history(history.clone(), &each).map_or(Exact::Named, |exact| Exact::Over(Arc::new(exact)))
+        } else {
+            Exact::Named
+        };
+        // Only what tells what the faces are goes on where no name is made from it.
+        let exactly: Vec<&Lineage>;
+        let inputs = if matches!(exact, Exact::Unnamed) {
+            exactly = inputs.iter().map(|input| input.exactly()).collect();
+            exactly.as_slice()
+        } else {
+            inputs
+        };
         let inners: Vec<&History> = inputs.iter().map(|input| &input.history).collect();
         #[cfg(test)]
         COMPOSED.with(|c| c.set(c.get() + history.faces.len() + history.edges.len()));
@@ -262,11 +302,29 @@ impl Lineage {
         } else {
             inputs.iter().flat_map(|l| (0..l.operands.len()).map(|k| l.placed.get(k).cloned().unwrap_or_default())).collect()
         };
-        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed })
+        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed, exact })
+    }
+
+    /// The lineage of what `history` made of the body this is the lineage of, as `stage`. Where that
+    /// body is named from geometry, so is what is made of it.
+    fn stage(&self, history: History, stage: Arc<Operand>) -> Lineage {
+        let exact = if matches!(self.exact, Exact::Unnamed) { Exact::Unnamed } else { Exact::Named };
+        Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new(), exact }
+    }
+
+    /// The lineage that tells what the faces are.
+    pub(crate) fn exactly(&self) -> &Lineage {
+        match &self.exact {
+            Exact::Over(exact) => exact,
+            Exact::Named | Exact::Unnamed => self,
+        }
     }
 
     /// Records that the body this is the lineage of was moved by `m`, with all it was made from.
     fn move_by(&mut self, m: &crate::Mat) {
+        if let Exact::Over(exact) = &mut self.exact {
+            Arc::make_mut(exact).move_by(m);
+        }
         self.placed.resize_with(self.operands.len(), Placed::default);
         for placed in &mut self.placed {
             placed.moved = Some(placed.moved.as_ref().map_or(*m, |before| crate::mat_mul(m, before)));
@@ -295,7 +353,11 @@ impl Lineage {
                 _ => op.clone(),
             })
             .collect();
-        Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None, placed: self.placed.clone() }
+        let exact = match &self.exact {
+            Exact::Over(exact) => Exact::Over(Arc::new(exact.copied_from(feature, instance, source.as_deref()))),
+            other => other.clone(),
+        };
+        Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None, placed: self.placed.clone(), exact }
     }
 
     /// What the body this is the lineage of is a copy or a change of: its first operand, through
@@ -401,13 +463,7 @@ impl Lineage {
             .iter()
             .map(|piece| {
                 let history = piece.history()?.clone();
-                (history.operands == 1).then(|| Lineage {
-                    history,
-                    operands: vec![stage.clone()],
-                    cap_pieces: Vec::new(),
-                    pieces: None,
-                    placed: Vec::new(),
-                })
+                (history.operands == 1).then(|| lineage.stage(history, stage.clone()))
             })
             .collect()
     }
@@ -423,7 +479,7 @@ impl Lineage {
                 let history = piece.history()?.clone();
                 let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
                 let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
-                (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() })
+                (history.operands == 1).then(|| lineage.stage(history, stage))
             })
             .collect()
     }
@@ -717,7 +773,7 @@ impl Traced {
             }
             let body = crate::ModelBody::new(String::new(), self.body.clone(), 0);
             let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new(), edge_names: named })));
-            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() })
+            Some(l.stage(history, stage))
         });
         Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
     }
@@ -1617,7 +1673,7 @@ impl<'a> SheetBefore<'a> {
         let made = match &mb.made {
             Made::Before => None,
             Made::Traced(l) => Some(l.as_ref()),
-            Made::Unknown => return None,
+            Made::Unknown | Made::Unnamed(_) => return None,
         };
         Some(SheetBefore { name: &mb.name, body: &mb.body, model: mb, faces: mb.body.face_count(), parts, made })
     }
@@ -1734,6 +1790,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                         cap_pieces: Vec::new(),
                         pieces: None,
                         placed: Vec::new(),
+                        exact: Exact::Named,
                     }
                 }
                 (None, Some(l)) => l.clone(),
@@ -1746,6 +1803,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                         cap_pieces: Vec::new(),
                         pieces: None,
                         placed: Vec::new(),
+                        exact: Exact::Named,
                     }
                 }
             };
@@ -1844,6 +1902,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
             cap_pieces,
             pieces: None,
             placed: Vec::new(),
+            exact: Exact::Named,
         });
     };
     // A doubled sheet's faces before the mirror: the grown faces stay on the indices of the
@@ -1914,7 +1973,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     } else {
         operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown, names: None, unnamed_before }));
     }
-    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, placed: Vec::new() })
+    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None, placed: Vec::new(), exact: Exact::Named })
 }
 
 /// The role of a face a sheet's build made for `part` (see `SheetPart`), the `place`th of the faces
@@ -2158,6 +2217,9 @@ pub(crate) enum Made {
     Before,
     /// Made or changed by the feature, with this lineage.
     Traced(Arc<Lineage>),
+    /// Made or changed by the feature and named from geometry, though what its faces are is known
+    /// by this lineage ([`Exact::Unnamed`]).
+    Unnamed(Arc<Lineage>),
 }
 
 impl crate::ModelBody {
@@ -2188,6 +2250,7 @@ impl crate::ModelBody {
     /// This body with what it came from during the feature (`None`: not known).
     pub(crate) fn with_lineage(mut self, lineage: Option<Lineage>) -> Self {
         self.made = match lineage {
+            Some(l) if matches!(l.exact, Exact::Unnamed) => Made::Unnamed(Arc::new(l)),
             Some(l) => Made::Traced(Arc::new(l)),
             None => Made::Unknown,
         };
@@ -2199,21 +2262,32 @@ impl crate::ModelBody {
     pub(crate) fn traced(&self) -> Traced {
         let lineage = match &self.made {
             Made::Before => Some(Lineage::of(&self.body, Operand::Body(self.name.clone()))),
-            Made::Traced(l) => Some(l.as_ref().clone()),
+            Made::Traced(l) | Made::Unnamed(l) => Some(l.as_ref().clone()),
             Made::Unknown => None,
         };
         Traced { body: self.body.clone(), lineage, recipe: None }
     }
 
-    /// [`ModelBody::traced`], of a body Combine `by` takes, for the copies a later feature makes of it.
+    /// [`ModelBody::traced`], of a body Combine `by` takes, where the model before the feature does
+    /// not have it so: for the copies a later feature makes of it, or of a further placement. Its
+    /// names are made as ever, what its faces are follows the body the Combine found.
     pub(crate) fn traced_before(&self, by: u64) -> Traced {
-        let mut traced = self.traced();
-        if matches!(self.made, Made::Before)
-            && let Some(lineage) = &mut traced.lineage
-        {
-            lineage.placed = vec![Placed { earlier: Some(Arc::new(Earlier { body: self.clone(), by })), ..Placed::default() }];
-        }
-        traced
+        let found = || {
+            // A placement's marks are its definition's.
+            let mut body = self.clone();
+            if let Some(name) = body.source_name.take() {
+                body.name = name;
+            }
+            let mut lineage = Lineage::of(&self.body, Operand::Body(self.name.clone()));
+            lineage.placed = vec![Placed { earlier: Some(Arc::new(Earlier { body, by })), ..Placed::default() }];
+            lineage
+        };
+        let lineage = match &self.made {
+            Made::Before => Some(found()),
+            Made::Traced(l) => Some(Lineage { exact: Exact::Over(Arc::new(found())), ..l.as_ref().clone() }),
+            Made::Unknown | Made::Unnamed(_) => (!self.body.is_mesh()).then(|| Lineage { exact: Exact::Unnamed, ..found() }),
+        };
+        Traced { body: self.body.clone(), lineage, recipe: None }
     }
 
     /// The body that actually trimmed a tool re-created from its source step. The saved
@@ -2236,7 +2310,15 @@ impl crate::ModelBody {
     pub(crate) fn lineage(&self) -> Option<Arc<Lineage>> {
         match &self.made {
             Made::Traced(l) => Some(l.clone()),
-            Made::Before | Made::Unknown => None,
+            Made::Before | Made::Unknown | Made::Unnamed(_) => None,
+        }
+    }
+
+    /// The lineage that tells what the faces of this body are, where none names them.
+    pub(crate) fn unnamed_lineage(&self) -> Option<Arc<Lineage>> {
+        match &self.made {
+            Made::Unnamed(l) => Some(l.clone()),
+            Made::Before | Made::Unknown | Made::Traced(_) => None,
         }
     }
 }
