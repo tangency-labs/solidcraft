@@ -4716,7 +4716,12 @@ fn a_hole_open_along_the_thread_is_not_filled_in() {
         let before = exact_volume(&s, "Blk");
         let made = s.execute("solid.thread", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
         let warning = made["feature"].as_u64().and_then(|f| s.model.result(f)).and_then(|r| r.warning.clone());
-        assert!(warning.is_none(), "{what}: {warning:?}");
+        // The bore outside 10 mm of thread gets the thread's size too, and that is said (#45541).
+        if p.get("length").is_some() {
+            assert!(warning.as_deref().is_some_and(|w| w.starts_with("the whole hole is 10.105569 mm across now, not 12 mm")), "{what}: {warning:?}");
+        } else {
+            assert!(warning.is_none(), "{what}: {warning:?}");
+        }
         if what == "chamfered" {
             // The 1 mm, 45° chamfer joins r=6 at z=19 to r=7 at z=20.
             // At z=19.5 its exact radius is 6.5: r=6.25 is strictly in air.
