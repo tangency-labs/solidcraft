@@ -3608,7 +3608,8 @@ fn read_surfaces(
     // A body that is sheet metal already is read as it stands: only a conversion ends its bends by
     // its panels.
     let panel_clearance = panel_clearance && !recognizing;
-    let mut notes = settle(&mut model, &places, &reliefs, panel_clearance, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new(), &mut Vec::new())?;
+    let mut notes =
+        settle(&mut model, &places, &reliefs, panel_clearance, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new(), &mut Vec::new())?;
     notes.extend(coverage_notes);
     notes.extend(joined_note);
     // Where walls round an opening were cut on its corners' diagonals, say so.
