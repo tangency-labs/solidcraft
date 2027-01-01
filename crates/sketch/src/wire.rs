@@ -14,6 +14,8 @@ use crate::wire_solve::{WireConstraintKind, WirePoint};
 
 /// Most points one wire may have.
 pub const MAX_WIRE_POINTS: usize = 100_000;
+/// A drawn id must fit the same byte limit when the sketch is reopened.
+const MAX_WIRE_ID_BYTES: usize = 512;
 /// The default brush diameter in millimetres.
 pub const DEFAULT_INK_DIAMETER: f64 = 1.0;
 
@@ -447,7 +449,7 @@ impl Sketch {
             work = work.saturating_add(w.pts.len()).saturating_add(w.fit.len());
             if work > 1_000_000
                 || w.id.is_empty()
-                || w.id.len() > 512
+                || w.id.len() > MAX_WIRE_ID_BYTES
                 || !ids.insert(&w.id)
                 || w.link.as_ref().is_some_and(|id| id.is_empty() || id.len() > 512)
                 || w.pts.is_empty()
@@ -556,11 +558,29 @@ impl Sketch {
         self.add_drawn_wire_in(fit, WireSpace::World)
     }
 
+    // Point references use dots and @, and frame picks use colons.
+    fn drawn_id(&mut self, name: Option<&str>, prefix: &str) -> Result<String> {
+        if let Some(id) = name {
+            if id.len() > MAX_WIRE_ID_BYTES {
+                return Err(SketchError::Invalid(format!("a 3D sketch id must fit in {MAX_WIRE_ID_BYTES} UTF-8 bytes")));
+            }
+            if id.chars().any(|c| matches!(c, '.' | ':' | '@') || c.is_whitespace() || c.is_control()) {
+                return Err(SketchError::Invalid("a 3D sketch id cannot contain dots, colons, @, whitespace or control characters".into()));
+            }
+        }
+        self.new_id(name, prefix, None)
+    }
+
     /// Add a drawn curve without changing the coordinate meaning supplied by its author.
     pub fn add_drawn_wire_in(&mut self, fit: &[Vec3], space: WireSpace) -> Result<String> {
+        self.add_drawn_wire_in_with_id(fit, space, None)
+    }
+
+    /// Draw a 3D wire with a caller-provided name or an automatic id.
+    pub fn add_drawn_wire_in_with_id(&mut self, fit: &[Vec3], space: WireSpace, name: Option<&str>) -> Result<String> {
         let pts = drawn_polyline(fit)?;
         self.wire_budget(None, 1, pts.len() + fit.len())?;
-        let id = self.fresh(if fit.len() == 1 { "q" } else { "w" })?;
+        let id = self.drawn_id(name, if fit.len() == 1 { "q" } else { "w" })?;
         self.wires.push(Wire {
             id: id.clone(),
             pts,
@@ -580,6 +600,11 @@ impl Sketch {
     /// Add an exact circular arc drawn in a 3D sketch: `fit` is its three defining points
     /// (start, through, end) in `space`; the wire keeps the analytic arc and its samples.
     pub fn add_drawn_arc_in(&mut self, fit: &[Vec3], space: WireSpace) -> Result<String> {
+        self.add_drawn_arc_in_with_id(fit, space, None)
+    }
+
+    /// Draw a 3D arc with a caller-provided name or an automatic id.
+    pub fn add_drawn_arc_in_with_id(&mut self, fit: &[Vec3], space: WireSpace, name: Option<&str>) -> Result<String> {
         let [start, through, end] = fit else {
             return Err(SketchError::Invalid("a 3D arc needs exactly three points".into()));
         };
@@ -592,7 +617,7 @@ impl Sketch {
             .ok_or_else(|| SketchError::Invalid("the three points of a 3D arc must differ and not be collinear".into()))?;
         let pts = arc_polyline(&arc, ARC_TOL);
         self.wire_budget(None, 1, pts.len() + fit.len())?;
-        let id = self.fresh("w")?;
+        let id = self.drawn_id(name, "w")?;
         self.wires.push(Wire {
             id: id.clone(),
             pts,
@@ -638,12 +663,18 @@ impl Sketch {
     }
 
     /// [`Sketch::move_drawn_point`] for several points at once: every place is read before any
-    /// point moves, and a place picked more than once moves once, to its first target.
+    /// point moves, and a place picked more than once moves once, to its first target. A 3D
+    /// equation curve's points stay where its formulas place them: picked, they are refused,
+    /// and at the place of a picked point they are left behind.
     pub fn move_drawn_points(&mut self, moves: &[(String, usize, Vec3)]) -> Result<usize> {
+        let formulas: std::collections::HashSet<&str> = self.equation_wires().collect();
         let mut targets: Vec<(WireSpace, Vec3, Vec3)> = Vec::new();
         for (wire, index, to) in moves {
             if !in_range3(*to) {
                 return Err(SketchError::Invalid("3D point out of range".into()));
+            }
+            if formulas.contains(wire.as_str()) {
+                return Err(SketchError::Invalid(format!("`{wire}` is placed by its equation, so it cannot be moved")));
             }
             let w = self.wire_index(wire).ok_or_else(|| SketchError::Unknown(wire.clone()))?;
             let space = self
@@ -663,7 +694,8 @@ impl Sketch {
         // Blends that follow their curves whose points as moved make no curve on their own:
         // they are made again from their curves below, and judged then.
         let mut deferred: Vec<(usize, SketchError)> = Vec::new();
-        for (index, w) in self.wires.iter().enumerate().filter(|(_, w)| !w.fit.is_empty() && w.link.is_none()) {
+        let movable = |w: &Wire| !w.fit.is_empty() && w.link.is_none() && !formulas.contains(w.id.as_str());
+        for (index, w) in self.wires.iter().enumerate().filter(|(_, w)| movable(w)) {
             let mut fit = w.fit.clone();
             let mut changed = false;
             for p in fit.iter_mut() {
@@ -924,20 +956,10 @@ impl Sketch {
                 }
                 Ok(())
             };
+            for p in c.kind.named_points_mut() {
+                remap(p)?;
+            }
             match &mut c.kind {
-                WireConstraintKind::Coincident { a, b }
-                | WireConstraintKind::Symmetric { a, b, .. }
-                | WireConstraintKind::Distance { a, b, .. }
-                | WireConstraintKind::AxisDistance { a, b, .. } => {
-                    remap(a)?;
-                    remap(b)?;
-                }
-                WireConstraintKind::Midpoint { p, .. }
-                | WireConstraintKind::PointOnLine { p, .. }
-                | WireConstraintKind::Fix { p, .. }
-                | WireConstraintKind::OnPlane { p, .. }
-                | WireConstraintKind::PlaneDistance { p, .. }
-                | WireConstraintKind::PointOnCurve { p, .. } => remap(p)?,
                 WireConstraintKind::Tangent { line, arc, line_end, arc_end } => {
                     if line == id && *line_end == last_index {
                         line.clone_from(&last);
@@ -1057,6 +1079,36 @@ mod tests {
     use cad_values::Vec2;
 
     use super::*;
+
+    #[test]
+    fn drawn_ids_fit_the_saved_wire_byte_limit() {
+        let mut sk = Sketch::new();
+        let space = WireSpace::Component;
+        let name = "ü".repeat(256);
+        let too_long = format!("{name}x");
+        sk.add_drawn_wire_in_with_id(&[Vec3::ZERO, Vec3::X], space, Some(&name)).unwrap();
+        sk.validate_wires().unwrap();
+        let before = sk.clone();
+        assert!(sk.add_drawn_wire_in_with_id(&[Vec3::X, Vec3::Y], space, Some(&too_long)).is_err());
+        assert!(sk.add_drawn_arc_in_with_id(&[Vec3::X, Vec3::Y, -Vec3::X], space, Some(&too_long)).is_err());
+        assert_eq!(sk, before);
+    }
+
+    #[test]
+    fn named_wires_survive_reopening_and_reserve_their_ids() {
+        let mut sk = Sketch::new();
+        let line = [Vec3::ZERO, Vec3::X];
+        let arc = [Vec3::X, Vec3::Y, -Vec3::X];
+        let space = WireSpace::Component;
+        sk.add_drawn_wire_in_with_id(&line, space, Some("post")).unwrap();
+        sk.add_drawn_arc_in_with_id(&arc, space, Some("w1")).unwrap();
+        let mut reopened: Sketch = serde_json::from_slice(&serde_json::to_vec(&sk).unwrap()).unwrap();
+        assert_eq!(reopened.wires[reopened.wire_index("post").unwrap()].fit, line);
+        assert!(reopened.wires[reopened.wire_index("w1").unwrap()].arc.is_some());
+        assert!(reopened.add_drawn_wire_in_with_id(&line, space, Some("origin")).is_err());
+        assert!(reopened.add_drawn_arc_in_with_id(&arc, space, Some("post")).is_err());
+        assert_eq!(reopened.add_drawn_wire_in(&line, space).unwrap(), "w2");
+    }
 
     #[test]
     fn wire_space_defaults_and_preserves_detached_provenance() {

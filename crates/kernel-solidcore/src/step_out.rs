@@ -1,5 +1,5 @@
 //! STEP (ISO 10303-21) export of SolidCraft bodies: AP242 product structure, assemblies, names,
-//! colours, layers and physical materials, written by solidcore-step
+//! colours, layers, physical materials and the curves of sketches, written by solidcore-step
 //! ([`solidcore_step::write::product`]) from each body's record, paint and material.
 
 use solidcore_step::write::product::{self, Colour, ExportError, Material};
@@ -19,7 +19,7 @@ pub use pmi::{
 pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
 pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
-pub use solidcraft_kernel_api::step_export::{Ap242Edition, StepExport, StepHeader};
+pub use solidcraft_kernel_api::step_export::{Ap242Edition, CurveSet, LengthUnit, SetCurve, StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -34,6 +34,7 @@ fn product_header(h: &StepHeader) -> product::Header {
         preprocessor_version: product::PREPROCESSOR.into(),
         originating_system: "SolidCraft".into(),
         edition: h.edition,
+        length_unit: h.length_unit,
     }
 }
 
@@ -55,7 +56,7 @@ fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
 
 fn kernel_error(e: ExportError) -> KernelError {
     match e {
-        ExportError::Body { .. } | ExportError::Record { .. } => KernelError::Failed(e.to_string()),
+        ExportError::Body { .. } | ExportError::Curves { .. } | ExportError::Record { .. } => KernelError::Failed(e.to_string()),
         ExportError::Nothing
         | ExportError::BadReference
         | ExportError::Recursive
@@ -70,6 +71,13 @@ fn kernel_error(e: ExportError) -> KernelError {
 /// STEP text (AP242) for products with bodies and assembly placements; `root` is the top product.
 /// A mesh body is refused before anything is written.
 pub fn step_export_products(products: &[ExportProduct], root: usize, header: &StepHeader) -> Result<String> {
+    step_export_products_with_curves(products, &[], root, header)
+}
+
+/// [`step_export_products`] with curves: `curves` holds each product's sets, in the product's
+/// coordinates and in the order of `products` (a product past its end has none), so that a set is
+/// at each place its product is. A product may have curves and no body.
+pub fn step_export_products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &StepHeader) -> Result<String> {
     let _span = solidcraft_profile::span("kernel", "step_export_products");
     for b in products.iter().flat_map(|p| &p.bodies) {
         b.body.require_brep("STEP export")?;
@@ -84,7 +92,7 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
             children: p.children.clone(),
         })
         .collect();
-    product::products(&list, root, &product_header(header)).map_err(kernel_error)
+    product::products_with_curves(&list, curves, root, &product_header(header)).map(|written| written.text).map_err(kernel_error)
 }
 
 /// STEP text for bodies of one part, named after the file.
@@ -107,9 +115,20 @@ pub fn step_export_bodies_with_face_names(
 }
 
 /// [`step_export_bodies_with_face_names`], each edge `keep_edge` picks (by body and record edge
-/// index) written even where it is a whole sphere's seam ([`product::bodies_keeping_edges`]).
+/// index) written even where it is a whole sphere's seam ([`product::bodies_with_curves`]).
 fn export_bodies_keeping(
     bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+) -> Result<StepExport> {
+    export_part(bodies, &[], header, face_name, keep_edge)
+}
+
+/// [`export_bodies_keeping`] with `curves` beside the bodies.
+fn export_part(
+    bodies: &[ExportBody],
+    curves: &[CurveSet],
     header: &StepHeader,
     face_name: impl Fn(usize, usize) -> String,
     keep_edge: impl Fn(usize, usize) -> bool,
@@ -118,8 +137,8 @@ fn export_bodies_keeping(
     for b in bodies {
         b.body.require_brep("STEP export")?;
     }
-    let written = product::bodies_keeping_edges(bodies.iter().map(export_body).collect(), &product_header(header), face_name, keep_edge)
-        .map_err(kernel_error)?;
+    let list = bodies.iter().map(export_body).collect();
+    let written = product::bodies_with_curves(list, curves.to_vec(), &product_header(header), face_name, keep_edge).map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
     let vertex_ids = written.vertex_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product vertex map".into()))?;
@@ -136,9 +155,21 @@ pub fn step_export_bodies_with_pmi(
     face_name: impl Fn(usize, usize) -> String,
     pmi: &StepPmi,
 ) -> Result<StepExport> {
+    step_export_bodies_with_curves(bodies, &[], header, face_name, pmi)
+}
+
+/// [`step_export_bodies_with_pmi`] with the sets `curves` beside the bodies, in the coordinates of
+/// the bodies. There may be curves and no body; with neither the export is refused.
+pub fn step_export_bodies_with_curves(
+    bodies: &[ExportBody],
+    curves: &[CurveSet],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    pmi: &StepPmi,
+) -> Result<StepExport> {
     let records: Vec<&Brep> = bodies.iter().map(|b| b.body.record()).collect();
     let kept = pmi::edges_named(&records, pmi);
-    let written = export_bodies_keeping(bodies, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
+    let written = export_part(bodies, curves, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
     let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, &written.vertex_ids, pmi)?;
     Ok(StepExport { text, ..written })
@@ -170,6 +201,75 @@ mod tests {
             let matches: Vec<_> = read.face_origin.iter().enumerate().filter(|(_, id)| **id == ids[index]).collect();
             assert_eq!(matches.len(), 1, "one imported face for each box face");
             assert!(read.body.point_lies_on_face(matches[0].0, center, 1e-8).unwrap().is_some(), "{source:?} at {center:?}");
+        }
+    }
+
+    /// #34015: a file in any unit reads back as the same body. The block is the issue's: 60 × 40 × 25
+    /// less a hole of radius 5 through it, 60000 − 625π mm³. The others have every kind of face
+    /// written: a ball, a cone, a ring, a slanted cut (an ellipse) and a hole across a cylinder (a
+    /// spline edge), with volumes by hand where there is a formula.
+    #[test]
+    fn every_length_unit_reads_back_as_the_same_body() {
+        use std::f64::consts::PI;
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+        let block = cut(&block, &crate::cylinder(Vec3::new(30.0, 20.0, -5.0), Vec3::Z, 5.0, 35.0).unwrap());
+        let rod = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
+        let drilled = cut(&rod, &crate::cylinder(Vec3::new(-20.0, 0.0, 20.0), Vec3::X, 4.0, 40.0).unwrap());
+        // Radius 10 at the foot and 4 at the top, 15 up.
+        let cone = crate::build::revolve_about_axis(Vec3::ZERO, -Vec3::Z, &[[0.0, 0.0], [10.0, 0.0], [4.0, 15.0], [0.0, 15.0]]).remove(0);
+        // Cut through the axis at 20, so what one side is short of the other has over.
+        let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: *Vec3::new(1.0, 0.0, 0.5).unit().unwrap(), y: Vec3::Y };
+        let slanted = crate::half_space_part(&rod, &slant, false).unwrap().unwrap();
+        let bodies = [
+            ("block", block, Some(60_000.0 - 625.0 * PI)),
+            ("ball", crate::sphere(Vec3::new(3.0, 4.0, 5.0), 12.5).unwrap(), Some(4.0 / 3.0 * PI * 12.5_f64.det_powi(3))),
+            ("cone", cone, Some(PI * 15.0 / 3.0 * (100.0 + 40.0 + 16.0))),
+            ("slanted rod", slanted, Some(2000.0 * PI)),
+            ("ring", crate::torus(Vec3::ZERO, 20.0, 5.0).unwrap(), Some(2.0 * PI * PI * 20.0 * 25.0)),
+            ("drilled rod", drilled, None),
+        ];
+        for (name, body, volume) in &bodies {
+            let was = crate::measure(body).unwrap();
+            for unit in LengthUnit::ALL {
+                let header = StepHeader { length_unit: unit, ..Default::default() };
+                let text = step_export_bodies(&[ExportBody { name: "Part".into(), body, color: None }], &header).unwrap();
+                let read = crate::step_import(&text).unwrap();
+                assert!(read.warnings.is_empty(), "{name} {unit:?}: {:?}", read.warnings);
+                assert_eq!(read.bodies.len(), 1, "{name} {unit:?}");
+                assert!(read.bodies[0].closed && read.bodies[0].refused.is_none(), "{name} {unit:?}");
+                let m = crate::measure(&read.bodies[0].body).unwrap();
+                let want = volume.unwrap_or(was.volume);
+                assert!((m.volume - want).abs() < 1e-7 * want, "{name} {unit:?}: volume {} for {want}", m.volume);
+                assert!((m.area - was.area).abs() < 1e-7 * was.area, "{name} {unit:?}: area {} for {}", m.area, was.area);
+                assert_eq!(m.faces, was.faces, "{name} {unit:?}");
+            }
+        }
+    }
+
+    /// #34015: where a part is placed is a length too. A cube 100 mm along x and turned a quarter
+    /// turn about z, written in feet, is read where it was.
+    #[test]
+    fn a_placement_is_written_in_the_files_unit() {
+        let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 5.0, -7.0, 1.0]];
+        let part =
+            |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+        let products = [
+            part("Root", vec![], vec![(1, turned, "Cube:1".into())]),
+            part("Cube", vec![ExportBody { name: "Cube".into(), body: &cube, color: None }], vec![]),
+        ];
+        let placed = |unit| {
+            let text = step_export_products(&products, 0, &StepHeader { length_unit: unit, ..Default::default() }).unwrap();
+            let read = crate::step_import(&text).unwrap();
+            assert_eq!((read.bodies.len(), read.warnings.len()), (1, 0), "{unit:?}: {:?}", read.warnings);
+            let b = read.bodies[0].body.exact_bounds().unwrap();
+            [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+        };
+        for unit in LengthUnit::ALL {
+            let got = placed(unit);
+            let want = [80.0, 5.0, -7.0, 100.0, 15.0, 23.0];
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{unit:?}: {got:?}");
         }
     }
 
@@ -300,6 +400,53 @@ mod tests {
             let read = crate::step_import(&written.text).unwrap();
             let paint = read.bodies[0].body.paint().unwrap();
             assert_eq!(paint.faces.iter().map(|f| (f.face, f.color)).collect::<Vec<_>>(), [(0, [1.0, 0.0, 0.0])], "{items:?}");
+        }
+    }
+
+    /// #42895: the writer emits a box in each edition. Add an angle to its
+    /// distance context, then change just the angle's name. Reading the solid
+    /// still succeeds, but both directions must report the same WR1 failure.
+    #[test]
+    fn uncertainty_names_are_checked_on_the_emitted_and_imported_exchange() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let bodies = [ExportBody { name: "Block".into(), body: &body, color: None }];
+        for edition in [Ap242Edition::First, Ap242Edition::Second, Ap242Edition::Third, Ap242Edition::Fourth] {
+            let text = step_export_bodies(&bodies, &StepHeader { edition, ..Default::default() }).unwrap();
+            crate::step_check_uncertainty(&text, edition).unwrap();
+            let other = if edition == Ap242Edition::First { Ap242Edition::Second } else { Ap242Edition::First };
+            assert!(crate::step_check_uncertainty(&text, other).unwrap_err().to_string().contains("expected AP242 edition"));
+            let ex = p21::parse(&text).unwrap();
+            let (&context, entity) = ex.entities.iter().find(|(_, e)| e.has("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT")).unwrap();
+            let first = entity.record("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT").unwrap()[0].as_list().unwrap()[0].as_ref_id().unwrap();
+            let rad = ex.entities.iter().find(|(_, e)| e.has("PLANE_ANGLE_UNIT")).unwrap().0;
+            let next = ex.entities.keys().next_back().unwrap() + 1;
+            let distinct = text
+                .replace(
+                    &format!("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{first}))"),
+                    &format!("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{first},#{next}))"),
+                )
+                .replace("DATA;", &format!("DATA;\n#{next}=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#{rad},'angle_accuracy','');"));
+            crate::step_check_uncertainty(&distinct, edition).unwrap();
+            let clean = crate::step_import(&distinct).unwrap();
+            assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+
+            let conflict = distinct.replace("'angle_accuracy'", "'distance_accuracy_value'");
+            let refused = crate::step_check_uncertainty(&conflict, edition).unwrap_err().to_string();
+            let read = crate::step_import(&conflict).unwrap();
+            assert_eq!(read.bodies.len(), 1);
+            let expected = format!(
+                "AP242 edition {} consistent_uncertainty WR1 failed: context #{context} gives measures #{first} and #{next}",
+                edition.number()
+            );
+            assert!(refused.contains(&expected), "{refused}");
+            assert!(
+                read.report
+                    .issues
+                    .iter()
+                    .any(|i| i.kind == crate::IssueKind::File && i.item == Some(read.bodies[0].source_item) && i.detail.contains(&expected)),
+                "{:?}",
+                read.warnings
+            );
         }
     }
 

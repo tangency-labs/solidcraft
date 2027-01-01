@@ -151,7 +151,7 @@ impl Execute {
     }
 }
 
-/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?, discard?}`.
+/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?, coalesce_edits?, discard?}`.
 #[derive(Deserialize)]
 pub(crate) struct Batch {
     pub commands: Vec<Value>,
@@ -163,6 +163,8 @@ pub(crate) struct Batch {
     pub profile: bool,
     #[serde(default)]
     pub coalesce_parameters: bool,
+    #[serde(default)]
+    pub coalesce_edits: bool,
     /// A dry run: the client puts the design back afterwards, and the app the user's library picks.
     #[serde(default)]
     pub discard: bool,
@@ -397,7 +399,7 @@ pub(crate) struct Help {
 }
 
 /// `ui.render {path?, width?, height?, grid?, axes?, threads?, labels?, transparent?, supersample?,
-/// isolate?, hide?, opacity?}`: `grid` and `axes` as the window shows them when left out; cosmetic
+/// isolate?, hide?, opacity?, fit?}`: `grid` and `axes` as the window shows them when left out; cosmetic
 /// thread marks drawn unless `threads` is false; `supersample` 1 or 2, the device's default when left out.
 #[derive(Deserialize)]
 pub(crate) struct Render {
@@ -417,6 +419,8 @@ pub(crate) struct Render {
     pub isolate: Option<Value>,
     pub hide: Option<Value>,
     pub opacity: Option<Value>,
+    /// Frame what this picture shows, looking the way the window does; the window's view stays.
+    pub fit: Option<bool>,
 }
 
 impl Render {
@@ -505,7 +509,8 @@ pub(crate) struct AssistantStop {
 
 /// `assistant.reset {document?, agent?}` (#24085): stop any running turn, clear the tab's
 /// conversation to a fresh zero-context session (leaving the person's unsent composer text and
-/// the design geometry untouched), and optionally switch the tab's agent profile.
+/// the design geometry untouched, except for a script or batch stopped halfway), and optionally
+/// switch the tab's agent profile.
 #[derive(Deserialize)]
 pub(crate) struct AssistantReset {
     pub document: Option<IdOrName>,

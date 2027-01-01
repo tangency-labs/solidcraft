@@ -1,6 +1,6 @@
 [
   {"note": "Display → Cage only is an option of Edit: Cage, in the real panel: on a box of 40 mm with Edit on Cage it is ticked and the cage stays up with no error; set back to Surface, the cage is gone. What it draws is checked by the unit tests on the Form's scene."},
-  {"call": "ui.resize", "params": {"width": 1280, "height": 1400}},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 1500}},
   {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "box", "dimensions": [40, 40, 40], "segments": [2, 2, 2]}}},
   {"until": {"not_shown": "No current CAD fit report."}},
   {"until": {"not_shown": "The CAD fit report is updating…"}},

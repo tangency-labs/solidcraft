@@ -216,6 +216,18 @@ impl Catalog {
             let labels = self.messages().iter().filter(|(id, text)| !text.contains('{') && !is_read_by_id_only(id));
             for (id, text) in labels {
                 ids.entry(text.as_str()).or_default().push(id.as_str());
+                // Legacy dialog labels are also stable control and scenario identifiers.
+                match id.as_str() {
+                    "ui.extent_type" => ids.entry("Extent Type").or_default().push(id.as_str()),
+                    "ui.extrude_extent_type_2" => ids.entry("Extent Type 2").or_default().push(id.as_str()),
+                    "ui.taper_angle" => ids.entry("Taper Angle").or_default().push(id.as_str()),
+                    "ui.taper_angle_2" => ids.entry("Taper Angle 2").or_default().push(id.as_str()),
+                    "ui.extrude_symmetric_offset" => ids.entry("Symmetric Offset").or_default().push(id.as_str()),
+                    "ui.rib.draft_angle" => ids.entry("Draft Angle").or_default().push(id.as_str()),
+                    "ui.rib_root_fillet" => ids.entry("Root Fillet").or_default().push(id.as_str()),
+                    "thread.steep_flank" => ids.entry("Steep Flank").or_default().push(id.as_str()),
+                    _ => {}
+                }
             }
             ids
         })
@@ -284,8 +296,11 @@ impl Catalog {
 /// measured) and `ui.model_gdt.measure` (what a model dimension measures) are rows of their
 /// dialogs rather than the Measure command (#28027), and the joint plate's and its fabrication
 /// rules' words are read by id only so its "Arc" (a plate outline) doesn't replace shared
-/// labels (#21885).
+/// labels (#21885). `drawing.paper.` are the words a drawing prints, read by id in the
+/// drawing's own language: the assembly template's "Assembly" is a kind of drawing, not the
+/// Assembly label beside it (#19884).
 const READ_BY_ID_ONLY: &[&str] = &[
+    "Reverse Direction", // Keep the prototype and construction labels independent.
     "ui.joint_plate_title",
     "ui.joint_plate.",
     "ui.joint_rules.",
@@ -296,10 +311,17 @@ const READ_BY_ID_ONLY: &[&str] = &[
     "ui.properties.frame",
     "ui.sheet_jog.measure",
     "ui.model_gdt.measure",
+    // These terms belong to one dialog. Keep the shared labels for thread length
+    // ("Full"), weld layers ("Layers"), layout ("Compact") and switches ("On").
+    "ui.drawing_section.full",
+    "ui.frame_section.layers",
+    "ui.save_mesh.flat_faces_compact",
+    "ui.model_gdt.plane_on",
     "render.stage_frame",
     "ui.tab_slot.layout",
     "ui.drawing_panel.layout",
     "update.button",
+    "drawing.paper.",
 ];
 
 fn is_read_by_id_only(id: &str) -> bool {

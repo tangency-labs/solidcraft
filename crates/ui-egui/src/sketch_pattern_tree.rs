@@ -13,6 +13,21 @@ pub(crate) fn has_patterns(app: &SolveApp, sketch: u64) -> bool {
     app.session.doc.sketch(sketch).is_ok_and(|sk| !sk.patterns.is_empty())
 }
 
+/// A pattern's name as its row shows it: "Rectangular Pattern 3".
+fn label(kind: &SketchPatternKind, id: &str) -> String {
+    let name = match kind {
+        SketchPatternKind::Rectangular { .. } => "Rectangular Pattern",
+        SketchPatternKind::Circular { .. } => "Circular Pattern",
+    };
+    format!("{} {}", solidcraft_ui_text::tr_label(name), id.strip_prefix("pat").unwrap_or(id))
+}
+
+/// The row name of a pattern of the active sketch, or its id once the pattern is gone.
+pub(crate) fn active_label(s: &solidcraft_engine::Session, id: &str) -> String {
+    let sketch = s.active_sketch.and_then(|sketch| s.doc.sketch(sketch).ok());
+    sketch.and_then(|sk| sk.patterns.iter().find(|p| p.id == id).map(|p| label(&p.kind, id))).unwrap_or_else(|| id.to_string())
+}
+
 /// One pattern row of a sketch, as the Browser and the vertical feature history list it.
 struct Pattern {
     id: String,
@@ -26,43 +41,54 @@ struct Pattern {
 /// The sketch's patterns, from the stored document, so rolled-back sketches retain their
 /// children without showing preview-only copies.
 fn patterns(app: &SolveApp, sketch: u64) -> Vec<Pattern> {
-    let patterns: Vec<_> = app.session.doc.sketch(sketch).map(|sk| sk.patterns.clone()).unwrap_or_default();
+    let sk = app.session.doc.sketch(sketch).ok();
+    let patterns: Vec<_> = sk.map(|sk| sk.patterns.clone()).unwrap_or_default();
     let active = app.session.active_sketch == Some(sketch);
     patterns
         .into_iter()
         .map(|pattern| {
-            let (name, icon) = match pattern.kind {
-                SketchPatternKind::Rectangular { .. } => ("Rectangular Pattern", "sketch_rect_pattern"),
-                SketchPatternKind::Circular { .. } => ("Circular Pattern", "sketch_circ_pattern"),
+            let icon = match pattern.kind {
+                SketchPatternKind::Rectangular { .. } => "sketch_rect_pattern",
+                SketchPatternKind::Circular { .. } => "sketch_circ_pattern",
             };
-            let suffix = pattern.id.strip_prefix("pat").unwrap_or(&pattern.id);
-            let label = format!("{} {suffix}", solidcraft_ui_text::tr_label(name));
-            // The sources are inputs to the pattern: selecting its row must only delete copies.
-            // Select point copies when the point itself is a source; curve endpoints go with curves.
-            let sources: std::collections::BTreeSet<_> = pattern.entities.iter().collect();
-            let copies: Vec<_> = pattern
-                .instances
-                .iter()
-                .flat_map(|instance| &instance.curves)
-                .map(|id| Sel::SketchCurve { id: id.clone(), sketch: None })
-                .chain(
-                    pattern
-                        .instances
-                        .iter()
-                        .flat_map(|instance| &instance.points)
-                        .filter(|(source, _)| sources.contains(source))
-                        .map(|(_, id)| Sel::SketchPoint { id: id.clone() }),
-                )
-                .collect();
-            let selected = active && !copies.is_empty() && copies.iter().all(|copy| app.session.selection.contains(copy));
+            let label = label(&pattern.kind, &pattern.id);
+            // A pattern carried by a closed group is selected with its whole group so Delete
+            // cannot tear part of the closed group apart; otherwise selecting the row picks only
+            // copies (not sources).
+            let mut copies: Vec<_> = if let Some(group) = sk.and_then(|sk| sk.group_carrying_pattern(&pattern.id)) {
+                group.curves.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect()
+            } else {
+                let sources: std::collections::BTreeSet<_> = pattern.entities.iter().collect();
+                pattern
+                    .instances
+                    .iter()
+                    .flat_map(|instance| &instance.curves)
+                    .map(|id| Sel::SketchCurve { id: id.clone(), sketch: None })
+                    .chain(
+                        pattern
+                            .instances
+                            .iter()
+                            .flat_map(|instance| &instance.points)
+                            .filter(|(source, _)| sources.contains(source))
+                            .map(|(_, id)| Sel::SketchPoint { id: id.clone() }),
+                    )
+                    .collect()
+            };
+            // A pattern with no copies (a count of 1) has nothing to select, so its row selects the
+            // pattern itself, which Delete then removes (#12081).
+            if copies.is_empty() {
+                copies.push(Sel::SketchPattern { id: pattern.id.clone() });
+            }
+            let selected = active && copies.iter().all(|copy| app.session.selection.contains(copy));
             Pattern { id: pattern.id.clone(), label, icon, selected, copies }
         })
         .collect()
 }
 
 /// A pattern row clicked or double-clicked: a double-click opens the sketch (its placement's
-/// component active) and the pattern's editor; a click selects the copies while the sketch is
-/// edited, else the sketch.
+/// component active) and the pattern's editor (or Edit Group Contents when held inside a closed
+/// group); a click gives its profiles to an open dialog that takes them, else selects the copies
+/// while the sketch is edited, else the sketch.
 fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, pattern: Pattern, double: bool, clicked: bool) {
     if double {
         if let Some((component, path)) = occurrence {
@@ -70,9 +96,17 @@ fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, patte
         }
         app.edit_sketch(sketch);
         if app.session.active_sketch == Some(sketch) {
-            crate::sketch_modify_ui::edit_pattern(app, &pattern.id);
+            let holding = app.session.doc.sketch(sketch).ok().and_then(|sk| sk.group_carrying_pattern(&pattern.id).map(|b| b.id.clone()));
+            if let Some(group) = holding {
+                crate::sketch_group_tree::edit_contents(app, &group);
+            } else {
+                crate::sketch_modify_ui::edit_pattern(app, &pattern.id);
+            }
         }
     } else if clicked {
+        if crate::browser::pick_pattern_into_dialog(app, sketch, &pattern.id) {
+            return;
+        }
         let items = if app.session.active_sketch == Some(sketch) { pattern.copies } else { vec![Sel::Feature { id: sketch }] };
         crate::browser::let_go_of_picks(app);
         let _ = app.run("select.set", json!({"items":items}));
@@ -160,6 +194,48 @@ mod tests {
         assert!(matches!(&dialog.kind, Kind::SketchModify(Mod::PatternRect { count, reversed: true, .. }) if count == "4"));
     }
 
+    /// #18704: with Extrude open, a click on a pattern's row picks the profiles of its source and
+    /// copies, without the outline round them, beside those already picked.
+    #[test]
+    fn a_pattern_row_gives_its_profiles_to_extrude() {
+        for left_history in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.ui.show_browser = true;
+            h.app.run("view.history_layout", json!({"dock":if left_history { "left" } else { "bottom" }})).unwrap();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"Patterned Sketch"})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[-10,-10],"p1":[110,40]})).unwrap();
+            h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":4})).unwrap();
+            let source = h.app.session.doc.sketch(sketch).unwrap().curves.last().unwrap().id.clone();
+            let pattern = h.app.run("sketch.pattern.rectangular", json!({"entities":[source],"count":4,"spacing":20})).unwrap();
+            h.app.run("sketch.circle.center", json!({"center":[0,25],"radius":4})).unwrap();
+            h.app.finish_sketch();
+            h.frames(6);
+            let picked = |h: &Harness| -> Vec<Sel> { h.app.dialog.as_ref().unwrap().inputs[0].items.clone() };
+            let round = |h: &Harness, picks: &[Sel]| {
+                let state = h.app.session.model.state();
+                let ss = state.sketch(sketch).unwrap();
+                picks.iter().all(|x| matches!(x, Sel::Profile { index, .. } if ss.profiles[*index].outer_curves.len() == 1))
+            };
+            h.app.start("solid.extrude");
+            h.frames(6);
+            assert!(picked(&h).is_empty(), "several profiles: none is picked for the user");
+            let scope = if left_history { "timeline" } else { "browser" };
+            let handle = format!("{scope}:sketch-pattern:{sketch}:{}", pattern["pattern"].as_str().unwrap());
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(3);
+            let four = picked(&h);
+            assert_eq!(four.len(), 4, "{four:?}");
+            assert!(round(&h, &four), "the circles, not the outline: {four:?}");
+            // Another click on the row, much later, takes nothing away and adds nothing twice.
+            h.frames(40);
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(3);
+            assert_eq!(picked(&h), four);
+        }
+    }
+
     #[test]
     fn left_history_lists_both_pattern_kinds_and_tracks_deletion_and_undo() {
         let (mut h, sketch, rectangular, circular) = harness(true);
@@ -212,6 +288,52 @@ mod tests {
         h.settle();
         let (said, _, error) = h.app.status.clone().expect("a status message");
         assert!(said.contains("pattern was released") && said.contains("deleted; ") && !error && h.app.status_undo, "{said}");
+    }
+
+    /// Trim and a Trim drag of one copy, and Break of a copied circle, say that the pattern was
+    /// released, with Undo beside it.
+    #[test]
+    fn cutting_a_copy_says_that_the_pattern_was_released() {
+        for command in ["sketch.trim", "sketch.trim.path", "sketch.break"] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            if command == "sketch.break" {
+                h.app.run("sketch.circle.center", json!({"center":[0,4],"radius":4})).unwrap();
+            } else {
+                h.app.run("sketch.line", json!({"points":[[0,0],[0,10]]})).unwrap();
+            }
+            let source = h.app.session.doc.sketch(sketch).unwrap().curves[0].id.clone();
+            h.app.run("sketch.pattern.rectangular", json!({"entities":[source],"count":3,"spacing":20})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[15,5],[25,5]],"ids":["across"]})).unwrap();
+            let pattern = h.app.session.doc.sketch(sketch).unwrap().patterns[0].clone();
+            let copy = pattern.instances.iter().find(|i| i.index == [1, 0]).unwrap().curves[0].clone();
+            let params = match command {
+                "sketch.trim.path" => json!({"points":[[18,8],[22,8]]}),
+                _ => json!({"curve":copy,"at":[20,8]}),
+            };
+            if command == "sketch.trim.path" {
+                let mut dry = params.clone();
+                dry["dry_run"] = json!(true);
+                h.app.run(command, dry).unwrap();
+                assert!(!h.app.status_undo, "a dry run releases nothing: {:?}", h.app.status);
+            }
+            h.app.run(command, params).unwrap();
+            let (said, _, error) = h.app.status.clone().expect("a status message");
+            assert!(said.contains("pattern was released") && !error && h.app.status_undo, "{command}: {said}");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(h.app.session.doc.sketch(sketch).unwrap().patterns.contains(&pattern), "{command}: Undo brings the pattern back");
+
+            // With a drawing open, Undo goes through the drawing's steps: said without the button.
+            if command == "sketch.trim" {
+                h.app.run("sketch.finish", json!({})).unwrap();
+                h.app.run("drawing.create", json!({})).unwrap();
+                h.app.run(command, json!({"sketch":sketch,"curve":copy,"at":[20,8]})).unwrap();
+                let (said, ..) = h.app.status.clone().expect("a status message");
+                assert!(said.contains("pattern was released") && !h.app.status_undo, "{said}");
+            }
+        }
     }
 
     /// #39672: a pattern with fewer copies says how many constraints and dimensions went with them.
@@ -278,6 +400,43 @@ mod tests {
                     assert_eq!(serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap(), after);
                 }
             }
+        }
+    }
+
+    /// #12081: a rectangular pattern with a count of 1 has no copies. Its row still selects the
+    /// pattern, and Delete removes the pattern while the source line stays.
+    #[test]
+    fn a_pattern_row_without_copies_selects_and_deletes_the_pattern() {
+        for left_history in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.ui.show_browser = true;
+            h.app.run("view.history_layout", json!({"dock": if left_history { "left" } else { "bottom" }})).unwrap();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"Patterned Sketch"})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            h.app.run("sketch.line", json!({"points":[[10,5],[15,5]],"ids":["source"]})).unwrap();
+            let single = h.app.run("sketch.pattern.rectangular", json!({"entities":["source"],"count":1,"spacing":20})).unwrap();
+            let single = single["pattern"].as_str().unwrap().to_string();
+            let sibling = h.app.run("sketch.pattern.rectangular", json!({"entities":["source"],"count":2,"spacing":20})).unwrap();
+            let sk = h.app.session.doc.sketch(sketch).unwrap();
+            assert!(sk.patterns.iter().find(|p| p.id == single).unwrap().instances.is_empty(), "a count of 1 makes no copies");
+            let before = serde_json::to_value(sk).unwrap();
+            h.frames(6);
+
+            let scope = if left_history { "timeline" } else { "browser" };
+            h.step(&json!({"click":{"handle":format!("{scope}:sketch-pattern:{sketch}:{single}")}})).unwrap();
+            h.frames(2);
+            assert!(!h.app.session.selection.is_empty(), "{scope}: clicking the row selects the pattern");
+            h.step(&json!({"key":"Delete"})).unwrap();
+            h.frames(3);
+
+            let sk = h.app.session.doc.sketch(sketch).unwrap();
+            assert!(sk.curve_index("source").is_some(), "{scope}: the source line stays");
+            assert_eq!(sk.patterns.len(), 1, "{scope}: only the selected pattern goes");
+            assert_eq!(sk.patterns[0].id, sibling["pattern"]);
+            assert!(crate::scenario::handle_at(&format!("{scope}:sketch-pattern:{sketch}:{single}")).is_none());
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap(), before, "{scope}: undo restores the pattern");
         }
     }
 

@@ -733,6 +733,13 @@ fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     assert!(band.is_some_and(|b| b.min.x < 0.0 && (b.max.y - 4.0).abs() < 1e-9), "{band:?}");
     let sb = bounds(slot);
     assert!((sb.min.x - 80.0).abs() < 1e-9 && (sb.max.x - 82.0).abs() < 1e-9 && (sb.max.y - 5.0).abs() < 1e-9 && sb.min.y < 0.0, "{sb:?}");
+    // What the band takes of the base past the end at x = 20 is a corner, held by the base beside its
+    // tangent line (#42857). The end with the slot leaves none.
+    let corners: Vec<_> = dev.corners.iter().filter(|c| c.panel == 0).collect();
+    let [corner] = corners.as_slice() else { panic!("one corner: {:?}", dev.corners) };
+    let (cb, holds) = (bounds(&corner.region), corner.slot.as_ref().map(bounds).unwrap_or_else(|| panic!("nothing holds the corner")));
+    assert!(cb.min.x.abs() < 1e-9 && (cb.max.x - 20.0).abs() < 1e-9 && cb.min.y < 0.0 && (cb.max.y - 4.0).abs() < 1e-9, "{cb:?}");
+    assert!(holds.min.x.abs() < 1e-9 && (holds.max.x - 20.0).abs() < 1e-9 && (holds.min.y - 4.0).abs() < 1e-9 && holds.max.y > 4.0, "{holds:?}");
 }
 
 /// A torn end follows its plane tight all the way round the bend. At the corner of the floor of
@@ -1260,6 +1267,32 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
     // Leaving the plate's tangent line the end turns 9.30° off the side's slant.
     let turn = (0.75 * r / rn).det_atan() - (0.75f64).det_atan();
     assert!((turn.to_degrees() - 9.2992).abs() < 1e-3, "{}", turn.to_degrees());
+}
+
+/// A tapered end runs straight across the zone, from (−3, 4) on the plate's tangent line to
+/// (3, 4 − BA) on the flange's, whichever way the bend turns: one line, with no corner at the
+/// sharp's place mid-zone.
+#[test]
+fn a_tapered_free_end_runs_straight_across_the_zone() {
+    let ba = FRAC_PI_2 * (R + 0.44 * T);
+    for toward in [true, false] {
+        let mut sheet = slanted_bracket(Relief::Taper);
+        if let Some(Joint { kind: JointKind::Bend(b), .. }) = sheet.joints.first_mut() {
+            b.toward_material = toward;
+        }
+        let dev = match develop(&sheet, &[(0, Rigid2::IDENTITY)]) {
+            Ok(d) => d,
+            Err(e) => panic!("the bracket lays out (toward {toward}): {e:?}"),
+        };
+        let [zone] = dev.zones.as_slice() else { panic!("one zone: {dev:?}") };
+        // Turned away from the material the setback is R, not R + T.
+        let near_y = if toward { R + T } else { R };
+        let (from, to) = (Vec2::new(-3.0, near_y), Vec2::new(3.0, near_y - ba));
+        let ends: Vec<&Seg2> = zone.region.outer.segs.iter().filter(|s| s.start().x < 50.0 && s.end().x < 50.0).collect();
+        let [Seg2::Line { a, b }] = ends.as_slice() else { panic!("one line at the start (toward {toward}): {ends:?}") };
+        let (hi, lo) = if a.y > b.y { (a, b) } else { (b, a) };
+        assert!(hi.dist(from) < 1e-9 && lo.dist(to) < 1e-9, "toward {toward}: {hi:?} to {lo:?}");
+    }
 }
 
 /// The bracket of [`slanted_bracket`] with its plate's slanted side made a slit's, as where a

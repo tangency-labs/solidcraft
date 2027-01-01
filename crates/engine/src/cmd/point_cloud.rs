@@ -644,6 +644,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A cloud given twice in one `selection.delete`, by its id or by its id and its name, goes
+    /// once, with the answer and the one undo step of giving it once: a cloud named like its id
+    /// stays (#9738).
+    #[test]
+    fn a_cloud_given_twice_to_delete_takes_no_cloud_named_like_its_id() {
+        let d = dir("given-twice");
+        let path = ply(&d, "scan.ply", &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], false);
+        let mut s = Session::default();
+        let mut insert = |name: &str| s.execute("pointcloud.insert", &json!({"path": path, "name": name})).unwrap()["cloud"].as_u64().unwrap();
+        let first = insert("Scan");
+        let (namesake, alone) = (insert(&first.to_string()), insert("Alone"));
+        let left = |s: &Session| s.doc.point_clouds.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        let once = s.execute("selection.delete", &json!({"point_clouds": [first]})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        for (clouds, stay) in [
+            (json!([first, first]), vec![namesake, alone]),
+            (json!(["Scan", first]), vec![namesake, alone]),
+            (json!([first, "Scan", first]), vec![namesake, alone]),
+            (json!([alone, first, alone]), vec![namesake]),
+            // As a text the id is a name first: this gives two clouds, and both go.
+            (json!([first, first.to_string()]), vec![alone]),
+        ] {
+            let (before, depth) = (s.doc.clone(), s.undo.len());
+            let would = s.execute("selection.delete", &json!({"point_clouds": clouds, "dry_run": true})).unwrap();
+            assert_eq!((&s.doc, s.undo.len()), (&before, depth), "{clouds}: a dry run");
+            let r = s.execute("selection.delete", &json!({"point_clouds": clouds})).unwrap();
+            assert_eq!(left(&s), stay, "{clouds}");
+            assert_eq!((&r, &would), (&once, &once), "{clouds}: the answer");
+            assert_eq!(s.undo.len(), depth + 1, "{clouds}: one undo step");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(left(&s), [first, namesake, alone], "{clouds}: undone");
+        }
+        // With no cloud named like the id, giving it twice is not refused either.
+        s.execute("selection.delete", &json!({"point_clouds": [alone, "Alone"]})).unwrap();
+        assert_eq!(left(&s), [first, namesake]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn a_large_scan_is_thinned_and_centred() {
         let d = dir("thin");
@@ -769,6 +807,57 @@ mod tests {
         s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
         assert!(s.doc.point_clouds[0].filters.is_empty());
         s.execute("pointcloud.edit", &json!({"cloud": id, "point_size": 4})).unwrap();
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A saved design names a cloud's file from its own folder, so it doesn't tell whose folders it
+    /// was made in (#44829), and reads it again there after the two have moved together. A design
+    /// saved with the whole path still reads it.
+    #[test]
+    fn a_saved_design_names_a_clouds_file_from_its_own_folder() {
+        let d = dir("relative-source");
+        let project = d.join("someones-project");
+        std::fs::create_dir_all(project.join("scans")).unwrap();
+        let scan = project.join("scans").join("scan.ply");
+        layered(&scan, 3, false);
+        let mut s = Session::default();
+        s.execute("pointcloud.insert", &json!({"path": scan})).unwrap();
+        let whole = s.doc.point_clouds[0].source.clone();
+        let design = project.join("design.sc");
+        s.execute("file.save", &json!({"path": design})).unwrap();
+        assert_eq!(s.doc.point_clouds[0].source, whole, "the open design keeps the whole path");
+        let saved = |design: &std::path::Path| solidcraft_io::read_design(&std::fs::read(design).unwrap()).unwrap().point_clouds[0].source.clone();
+        assert_eq!(saved(&design), "scans/scan.ply");
+        std::fs::create_dir_all(project.join("v2")).unwrap();
+        s.execute("file.save", &json!({"path": project.join("v2").join("design.sc")})).unwrap();
+        assert_eq!(saved(&project.join("v2").join("design.sc")), "../scans/scan.ply", "Save As follows");
+
+        let moved = d.join("elsewhere");
+        std::fs::rename(&project, &moved).unwrap();
+        layered(&moved.join("scans").join("scan.ply"), 5, false);
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": moved.join("design.sc")})).unwrap();
+        let r = opened.execute("pointcloud.reload", &json!({"cloud": "scan"})).unwrap();
+        assert_eq!(r["points"].as_u64(), Some(5));
+
+        // As an earlier version saved it.
+        let mut old = opened.doc.as_ref().clone();
+        old.point_clouds[0].source = moved.join("scans").join("scan.ply").to_string_lossy().into_owned();
+        let path = d.join("old.sc");
+        std::fs::write(&path, solidcraft_io::write_design_container(&old).unwrap()).unwrap();
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        opened.execute("pointcloud.reload", &json!({"cloud": "scan"})).unwrap();
+        opened.execute("file.save", &json!({"path": path})).unwrap();
+        assert_eq!(saved(&path), "elsewhere/scans/scan.ply", "its next save names it from its folder");
+
+        // A path from another system names nothing here, and is kept for that system.
+        let foreign = if cfg!(windows) { "/home/someone/scan.ply" } else { r"C:\Users\someone\scan.ply" };
+        opened.doc_mut().point_clouds[0].source = foreign.into();
+        opened.execute("file.save", &json!({"path": path})).unwrap();
+        assert_eq!(saved(&path), foreign);
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.doc.point_clouds[0].source, foreign);
         let _ = std::fs::remove_dir_all(d);
     }
 

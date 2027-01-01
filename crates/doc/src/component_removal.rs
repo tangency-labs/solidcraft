@@ -2,9 +2,14 @@
 //! every assembly record that refers to them.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{DocError, Document, FeatureKind, Result};
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_geom::prelude::*;
+
+use crate::motion::ContactSide;
+use crate::{DocError, Document, FeatureKind, Mat, ModelBody, Result};
 
 /// What [`Document::remove_component_tree`] removed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -21,6 +26,122 @@ pub struct RemovedTree {
     /// The removed joints: those with either side on a removed occurrence.
     pub joints: Vec<u64>,
 }
+
+/// Two bodies of `doc` of the same shape, to compare what is recorded for them: `moved` lays `b` on
+/// `a`, and points within `near` are the same place.
+struct Pair<'a> {
+    doc: &'a Document,
+    a: &'a ModelBody,
+    b: &'a ModelBody,
+    moved: &'a Mat,
+    near: f64,
+}
+
+impl Pair<'_> {
+    /// Whether `other`, a point of `b`, is where `own` is on `a`.
+    fn same_place(&self, own: Vec3, other: Vec3) -> bool {
+        own.dist(crate::apply_point(self.moved, other)) <= self.near
+    }
+
+    /// The faces of `a` that are face `face` of `b`: the one with its name, else those at its place.
+    fn faces_on_a(&self, face: usize) -> Vec<usize> {
+        let (own, other) = (crate::naming::face_names(self.a), crate::naming::face_names(self.b));
+        if let Some(named) = other.get(face).filter(|name| !name.is_empty()).and_then(|name| own.iter().position(|n| n == name)) {
+            return vec![named];
+        }
+        let Ok(inside) = self.b.body.point_inside_face(face) else { return Vec::new() };
+        crate::appearance::faces_within(self.a, crate::apply_point(self.moved, inside), self.near)
+    }
+}
+
+/// A record the design keeps for a body.
+trait Kept: PartialEq {
+    /// Whether `other`, kept for another body, says the same of it.
+    fn alike(&self, other: &Self, _pair: &Pair<'_>) -> bool {
+        self == other
+    }
+}
+
+impl Kept for String {}
+impl Kept for f64 {}
+impl Kept for crate::appearance::Look {}
+impl Kept for crate::CollisionShape {}
+impl Kept for crate::BodyVisualStyle {}
+impl Kept for crate::component_color::Tint {}
+impl Kept for crate::config::ConfigFaceTarget {
+    fn alike(&self, other: &Self, pair: &Pair<'_>) -> bool {
+        self.name == other.name || pair.same_place(self.point, other.point)
+    }
+}
+
+/// Records the design keeps by body name.
+trait ByBody {
+    fn forget(&mut self, gone: &BTreeSet<String>);
+    /// Whether the two bodies of `pair` have the same records.
+    fn alike(&self, pair: &Pair<'_>) -> bool;
+}
+
+impl<V: Kept> ByBody for BTreeMap<String, V> {
+    fn forget(&mut self, gone: &BTreeSet<String>) {
+        self.retain(|name, _| !gone.contains(name));
+    }
+    fn alike(&self, pair: &Pair<'_>) -> bool {
+        match (self.get(&pair.a.name), self.get(&pair.b.name)) {
+            (Some(a), Some(b)) => a.alike(b, pair),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+}
+
+impl ByBody for BTreeSet<String> {
+    fn forget(&mut self, gone: &BTreeSet<String>) {
+        self.retain(|name| !gone.contains(name));
+    }
+    fn alike(&self, pair: &Pair<'_>) -> bool {
+        self.contains(&pair.a.name) == self.contains(&pair.b.name)
+    }
+}
+
+impl ByBody for Vec<crate::appearance::FaceLook> {
+    fn forget(&mut self, gone: &BTreeSet<String>) {
+        self.retain(|face| !gone.contains(&face.body));
+    }
+    /// Compared by what each face shows: the last look given to it, wherever on it that was picked.
+    fn alike(&self, pair: &Pair<'_>) -> bool {
+        if !self.iter().any(|f| f.body == pair.a.name || f.body == pair.b.name) {
+            return true;
+        }
+        let (own, other) = (pair.doc.authored_face_colors(pair.a), pair.doc.authored_face_colors(pair.b));
+        let on_a = |face: usize, look: &crate::appearance::Look| pair.faces_on_a(face).iter().any(|at| own.iter().any(|(i, l)| i == at && l == look));
+        own.len() == other.len() && other.iter().all(|(face, look)| on_a(*face, look))
+    }
+}
+
+/// One of the [`BODY_RECORDS`]: what a message calls it, and where the design keeps it.
+struct BodyRecord {
+    what: &'static str,
+    get: fn(&Document) -> &dyn ByBody,
+    get_mut: fn(&mut Document) -> &mut dyn ByBody,
+}
+
+/// Everything about a body that goes with it when it is deleted, besides its place (offset, folder
+/// and order) and the configuration columns. One list for [`Document::forget_bodies`] and
+/// [`Document::body_records_unlike`], so that nothing is dropped that the other doesn't compare.
+const BODY_RECORDS: &[BodyRecord] = &[
+    BodyRecord { what: "material", get: |d| &d.materials, get_mut: |d| &mut d.materials },
+    BodyRecord { what: "material from its file", get: |d| &d.file_materials, get_mut: |d| &mut d.file_materials },
+    BodyRecord { what: "appearance", get: |d| &d.appearances.bodies, get_mut: |d| &mut d.appearances.bodies },
+    BodyRecord { what: "identification colour", get: |d| &d.identification.bodies, get_mut: |d| &mut d.identification.bodies },
+    BodyRecord { what: "face appearances", get: |d| &d.appearances.faces, get_mut: |d| &mut d.appearances.faces },
+    BodyRecord { what: "collision shape", get: |d| &d.collision_shapes, get_mut: |d| &mut d.collision_shapes },
+    BodyRecord { what: "visual style", get: |d| &d.body_visual_styles, get_mut: |d| &mut d.body_visual_styles },
+    BodyRecord { what: "edge lines", get: |d| &d.edgeless_bodies, get_mut: |d| &mut d.edgeless_bodies },
+    BodyRecord { what: "triangle edges", get: |d| &d.triangle_edge_bodies, get_mut: |d| &mut d.triangle_edge_bodies },
+    BodyRecord { what: "left out of the mass", get: |d| &d.massless_bodies, get_mut: |d| &mut d.massless_bodies },
+    BodyRecord { what: "given mass", get: |d| &d.body_masses, get_mut: |d| &mut d.body_masses },
+    BodyRecord { what: "print face", get: |d| &d.print_faces, get_mut: |d| &mut d.print_faces },
+    BodyRecord { what: "plastic rule", get: |d| &d.plastic.assigned, get_mut: |d| &mut d.plastic.assigned },
+];
 
 impl Document {
     /// The assembly built at the current history position. A copy when necessary leaves the
@@ -86,18 +207,50 @@ impl Document {
         self.browser_order.retain(|key, list| !key.ends_with("/bodies") || !list.is_empty());
     }
 
+    /// The names of the bodies the design records something for that a later body of that name would
+    /// take over: what [`Self::forget_bodies`] drops, but for the body's place in the browser, and
+    /// also the component a body was moved to and the configuration columns of its painted faces.
+    pub fn recorded_body_names(&self) -> BTreeSet<&str> {
+        use crate::config::Column;
+        let columns = self.configs.columns.iter().filter_map(|column| match column {
+            Column::Material(body) | Column::Appearance(body) => Some(body.as_str()),
+            Column::FaceAppearance(target) => Some(target.body.as_str()),
+            _ => None,
+        });
+        columns
+            .chain(self.body_offsets.keys().map(String::as_str))
+            .chain(self.body_components.keys().map(String::as_str))
+            .chain(self.materials.keys().map(String::as_str))
+            .chain(self.file_materials.keys().map(String::as_str))
+            .chain(self.appearances.bodies.keys().map(String::as_str))
+            .chain(self.appearances.faces.iter().map(|face| face.body.as_str()))
+            .chain(self.identification.bodies.keys().map(String::as_str))
+            .chain(self.collision_shapes.keys().map(String::as_str))
+            .chain(self.edgeless_bodies.iter().map(String::as_str))
+            .chain(self.triangle_edge_bodies.iter().map(String::as_str))
+            .chain(self.massless_bodies.iter().map(String::as_str))
+            .chain(self.body_masses.keys().map(String::as_str))
+            .chain(self.print_faces.keys().map(String::as_str))
+            .chain(self.plastic.assigned.keys().map(String::as_str))
+            .collect()
+    }
+
     fn drop_body_records(&mut self, gone: &BTreeSet<String>) {
-        self.materials.retain(|name, _| !gone.contains(name));
-        self.file_materials.retain(|name, _| !gone.contains(name));
-        self.appearances.bodies.retain(|name, _| !gone.contains(name));
-        self.identification.bodies.retain(|name, _| !gone.contains(name));
-        self.appearances.faces.retain(|face| !gone.contains(&face.body));
-        self.collision_shapes.retain(|name, _| !gone.contains(name));
-        self.edgeless_bodies.retain(|name| !gone.contains(name));
-        self.triangle_edge_bodies.retain(|name| !gone.contains(name));
-        self.massless_bodies.retain(|name| !gone.contains(name));
-        self.print_faces.retain(|name, _| !gone.contains(name));
-        self.plastic.assigned.retain(|name, _| !gone.contains(name));
+        for record in BODY_RECORDS {
+            (record.get_mut)(self).forget(gone);
+        }
+    }
+
+    /// What [`Self::forget_bodies`] drops for a body that the design records otherwise for `a` than
+    /// for `b`, a body of the same shape: `moved` takes `b`'s geometry onto `a`'s, and points on
+    /// them within `near` are the same place.
+    pub fn body_records_unlike(&self, a: &ModelBody, b: &ModelBody, moved: &Mat, near: f64) -> Vec<&'static str> {
+        let pair = Pair { doc: self, a, b, moved, near };
+        let mut unlike: Vec<&'static str> = BODY_RECORDS.iter().filter(|r| !(r.get)(self).alike(&pair)).map(|r| r.what).collect();
+        if self.configuration_cells(&a.name) != self.configuration_cells(&b.name) {
+            unlike.push("configuration columns");
+        }
+        unlike
     }
 
     /// Remove component `root` with every component inside it, the features made in them, their
@@ -182,7 +335,7 @@ impl Document {
         }
         let features: Vec<u64> = self.features.iter().filter(|f| inside.contains(&f.component)).map(|f| f.id).collect();
         let feature_bodies: Vec<(u64, Vec<String>)> =
-            self.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
+            self.features.iter().map(|f| (f.id, f.stored_body_names().cloned().collect::<Vec<_>>())).filter(|(_, names)| !names.is_empty()).collect();
         // A Pattern of components outside the tree that places only removed components has nothing
         // left to place: it goes with them rather than stay in the timeline placing nothing.
         let emptied_patterns = self.features.iter().filter(|f| !inside.contains(&f.component)).filter(|f| {
@@ -226,7 +379,7 @@ impl Document {
         self.annotations.standards.retain(|c, _| !removed_components.contains(c));
         self.notes.retain(|n| !removed_components.contains(&n.component) && !n.plane.is_some_and(|p| gone_planes.contains(&p)));
         let surviving: BTreeSet<String> =
-            self.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(self.body_components.keys().cloned()).collect();
+            self.features.iter().flat_map(|f| f.stored_body_names().cloned()).chain(self.body_components.keys().cloned()).collect();
         {
             let deleted_ids: BTreeSet<u64> = deleted.iter().copied().collect();
             for (id, names) in feature_bodies {
@@ -319,13 +472,19 @@ impl Document {
         let joints_before: BTreeSet<u64> = self.assembly.joints.iter().map(|j| j.id).collect();
         // Which listings of each pattern's `components` copy from a removed seed, read before any
         // is changed: a component listed twice (#34451) loses only the listing of the one removed.
+        // A seed that is one of the pattern's own copies stands for one that is gone already.
+        let owners = self.pattern_copy_owners();
         let lost_listings: std::collections::HashMap<u64, Vec<bool>> = self
             .features
             .iter()
             .filter_map(|f| match &f.kind {
                 FeatureKind::Pattern { components, seeds, .. } if seeds.iter().any(|s| occurrences.contains(s)) => {
+                    let gone_before = self.pattern_seeds_lost(f, &owners);
                     let lost = (0..components.len())
-                        .map(|l| self.pattern_seed_at(components, seeds, l).is_some_and(|o| occurrences.contains(&o.id) && seeds.contains(&o.id)))
+                        .map(|l| {
+                            gone_before.get(l) != Some(&true)
+                                && self.pattern_seed_at(components, seeds, l).is_some_and(|o| occurrences.contains(&o.id) && seeds.contains(&o.id))
+                        })
                         .collect();
                     Some((f.id, lost))
                 }
@@ -370,10 +529,56 @@ impl Document {
         Ok((deleted, joints_before.difference(&joints_left).copied().collect()))
     }
 
+    /// Before `gone` are removed: a Pattern of components whose copies of a component outlive the
+    /// placement they were copied from names one of those copies in its `seeds`, which says that it
+    /// has nothing to copy ([`Document::pattern_seeds_lost`]), also when the component has another
+    /// placement, which the copies would jump to (#41887). [`Document::remove_pattern_seeds`], called
+    /// first where a placement is deleted, decides which patterns go instead.
+    fn mark_lost_pattern_seeds(&mut self, gone: &BTreeSet<u64>) {
+        let owners = self.pattern_copy_owners();
+        if owners.is_empty() {
+            return;
+        }
+        let placed: std::collections::HashSet<u64> = self.occurrences.iter().map(|o| o.id).filter(|id| !gone.contains(id)).collect();
+        let marked: Vec<(u64, Vec<u64>)> = self
+            .features
+            .iter()
+            .filter_map(|f| {
+                let FeatureKind::Pattern { components, occurrences: copies, seeds, .. } = &f.kind else { return None };
+                let per = copies.len().checked_div(components.len()).filter(|per| *per > 0)?;
+                let gone_before = self.pattern_seeds_lost(f, &owners);
+                let sources: Vec<Option<u64>> = (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| o.id)).collect();
+                let lost: Vec<bool> =
+                    sources.iter().zip(&gone_before).map(|(source, before)| *before || source.is_some_and(|o| gone.contains(&o))).collect();
+                if !lost.contains(&true) {
+                    return None;
+                }
+                let mut next = Vec::new();
+                for (listing, component) in components.iter().enumerate() {
+                    if lost.get(listing) == Some(&true) {
+                        next.extend(copies.iter().skip(listing.saturating_mul(per)).take(per).find(|id| placed.contains(*id)));
+                        continue;
+                    }
+                    // Named before, or one of two placements of the component: named still.
+                    let twice = components.iter().filter(|c| *c == component).count() > 1;
+                    next.extend(sources.get(listing).copied().flatten().filter(|o| twice || seeds.contains(o)));
+                }
+                (next != *seeds).then_some((f.id, next))
+            })
+            .collect();
+        for (id, next) in marked {
+            if let Some(FeatureKind::Pattern { seeds, .. }) = self.feature_mut(id).map(|f| &mut f.kind) {
+                *seeds = next;
+            }
+        }
+    }
+
     /// Remove these occurrences and every assembly record that refers to them: the joints with
     /// either side on one (with those joints' motion links and motion keys), the joint origins
     /// on them, their places in contact sets and their exploded moves. Returns the joints removed.
+    /// A Pattern of components that copied one of them keeps its copies where they stand.
     pub fn remove_occurrences(&mut self, occurrences: &BTreeSet<u64>) -> BTreeSet<u64> {
+        self.mark_lost_pattern_seeds(occurrences);
         let joints: BTreeSet<u64> = self.assembly.joints.iter().filter(|j| j.uses_any_occurrence(occurrences)).map(|j| j.id).collect();
         for group in &mut self.timeline_groups {
             group.joints.retain(|id| !joints.contains(id));
@@ -409,5 +614,51 @@ impl Document {
             self.remove_configuration_joints(&removed);
         }
         joints
+    }
+
+    /// Contacts, clash reviews and named selections keep a body by the name its placement shows it
+    /// under. After placements are deleted, those on a body that went (`gone`) are marked gone, so
+    /// a placement given the same name later is not taken for it, and those on a body that now has
+    /// another name (`moved`, old name to new) follow it.
+    pub fn follow_placed_bodies(&mut self, gone: &BTreeSet<String>, moved: &BTreeMap<String, String>) {
+        let contacts = self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]);
+        let review = &mut self.assembly.clash_review;
+        for side in contacts.chain(review.decisions.iter_mut().flat_map(|d| [&mut d.a, &mut d.b])) {
+            let ContactSide::Body(name) = side else { continue };
+            if let Some(new) = moved.get(name.as_str()) {
+                name.clone_from(new);
+            } else if gone.contains(name.as_str()) {
+                *side = ContactSide::GoneBody(std::mem::take(name));
+            }
+        }
+        // A saved finding must use the same side as its decision, even when the next
+        // placement takes the deleted one's name. Never move an already missing body.
+        for seen in review.findings.iter_mut().flat_map(|f| [&mut f.a, &mut f.b]).filter(|seen| !seen.gone) {
+            if let Some(new) = moved.get(&seen.body) {
+                let source = seen.source.take().unwrap_or_else(|| seen.body.clone());
+                seen.source = (source != *new).then_some(source);
+                seen.body.clone_from(new);
+            } else if gone.contains(&seen.body) {
+                seen.gone = true;
+            }
+        }
+        for item in self.named_selections.iter_mut().flat_map(|x| x.items.iter_mut()) {
+            let key = match item.get("type").and_then(Value::as_str) {
+                Some("body") => "name",
+                Some("face" | "edge") => "body",
+                _ => continue,
+            };
+            // An item already gone keeps the name it had, whichever body has it now.
+            if item.get("gone").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(item) = item.as_object_mut() else { continue };
+            let Some(name) = item.get(key).and_then(Value::as_str) else { continue };
+            if let Some(new) = moved.get(name) {
+                item.insert(key.into(), Value::from(new.as_str()));
+            } else if gone.contains(name) {
+                item.insert("gone".into(), Value::Bool(true));
+            }
+        }
     }
 }

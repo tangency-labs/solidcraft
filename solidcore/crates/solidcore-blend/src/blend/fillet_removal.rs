@@ -50,6 +50,9 @@
 //!   it (a bottom round's arc on a wall, cut short by an upright round in a pocket's
 //!   corner), instead of the end and tangent faces' fitted intersection, which upstream
 //!   joins to the arc and the port cannot join to a circle.
+//! - **Cylinders continued (not upstream).** [`FilletRemoval::set_continue_cylinders`] (off by
+//!   default) first carries a tangent face's cylinder on round its axis, as the same cylinder,
+//!   to a new corner past the end of its surface (a round that rolls onto the next one).
 //! - **Ring fillets (not upstream).** [`delete_fillet_face`] hands a ring fillet to
 //!   [`ring::RingFilletRemoval`] (WR-605, the SolidCraft fork's tangency-labs/smlib
 //!   52bfef0; formerly `Kernel::fixes.fillet_removal_takes_ring_fillets`); upstream
@@ -97,6 +100,17 @@
 //!   made at its face's size (an extruded side, or a plane imported from a STEP file) would
 //!   stop the trace at the old corner, a new edge of no length (WR-606 did it in exact-only
 //!   mode alone).
+//! - **The analytic domain is the net's (not upstream).** Upstream sets a grown face's analytic
+//!   domain to the face's, though a net that runs past the face stays as it is: a cylinder
+//!   then evaluates at other heights than its net, and a trim made on it later lies apart from
+//!   its edge.
+//! - **Doubled ends taken out (not upstream).** At a corner of more than three edges the end
+//!   edge stays, now where the end and tangent faces meet, and can lie on the end face's next
+//!   edge: the upright edge of a wall that ends at the plate's own side, which the round cut in
+//!   two there. The end face would run up one and back down the other, which its check refuses
+//!   as (partially) coincident edges. The two are folded into one where they are proved to lie
+//!   on each other (`fold_doubled_end`, by the heal's
+//!   [`fold_face_hairpin`]).
 //! - **Failures.** Where upstream returns `SM_ERR` because the face and its neighbours are
 //!   not a fillet it removes, or because the removal would continue a face or an edge past
 //!   its geometry, the port refuses with a typed cause
@@ -124,13 +138,17 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::NotifyOperation;
 use crate::geom::tol;
 use crate::geom::vector2d::{Point2, Vec2};
+use crate::heal::coincident_edges::fold_face_hairpin;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{det, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::surface::extend::round_the_axis;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::plane::Plane;
+use crate::surface::side::BoxSide;
 use crate::surface::surface::p3::set_out_of_bounds_enabled;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::{self as brep_p2, NotifyArg};
@@ -145,6 +163,7 @@ use crate::topology::{vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, Loopus
 mod chain;
 mod chain_edit;
 pub mod ring;
+pub(in crate::blend) use chain::{close_tip, Tip};
 
 pub use chain::delete_fillet_faces;
 
@@ -155,6 +174,14 @@ const OP: &str = "blend::fillet_removal";
 #[track_caller]
 fn refused(reason: R) -> SolidError {
     SolidError::blend(OP, BlendFailure::RemovalRefused(reason))
+}
+
+/// [`refused`], keeping `cause`, the error of the stage the refusal comes from.
+#[track_caller]
+fn refused_for(reason: R, cause: SolidError) -> SolidError {
+    Failure::new(OP, BlendFailure::RemovalRefused(reason))
+        .caused_by(cause)
+        .into_error()
 }
 
 /// The removal stops, for `stop` ([`BlendFailure::RemovalStopped`], with the stop's kind
@@ -450,6 +477,134 @@ impl FilletCornerInfo {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#39065): where a cylinder's surface ends round its
+/// axis.
+#[derive(Clone, Copy, Debug)]
+pub struct CylinderEnd {
+    side: BoxSide,
+    origin: Point3,
+    axis: Vec3,
+    /// From the axis to the middle of the surface.
+    middle: Vec3,
+    /// From the axis to this end.
+    end: Vec3,
+}
+
+/// The turn between two directions (rad).
+fn turn(a: Vec3, b: Vec3) -> f64 {
+    det::atan2(a.cross(b).length(), a.dot(b))
+}
+
+impl CylinderEnd {
+    /// The end of `surface` round its axis that lies nearer `at`. `None` for a surface that is no
+    /// cylinder.
+    ///
+    /// # Errors
+    ///
+    /// Those of the surface's domain and evaluation.
+    pub fn nearest(k: &Kernel, surface: &Surface, at: Point3) -> Result<Option<Self>> {
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            return Ok(None);
+        };
+        let Some(Implicit::Cone { origin, axis, .. }) =
+            AnalyticSupport::of(surface).map(|s| s.implicit())
+        else {
+            return Ok(None);
+        };
+        if !cone.is_cylinder() {
+            return Ok(None);
+        }
+        let dom = surface.natural_uv_domain_with_nurb(k)?;
+        let mid = dom.mid();
+        let middle = square_to(axis, surface.evaluate_point(k, mid)? - origin);
+        let at = square_to(axis, at - origin);
+        let mut found: Option<Self> = None;
+        for (side, uv) in [
+            (BoxSide::UMin, Point2::new(dom.min().x, mid.y)),
+            (BoxSide::UMax, Point2::new(dom.max().x, mid.y)),
+            (BoxSide::VMin, Point2::new(mid.x, dom.min().y)),
+            (BoxSide::VMax, Point2::new(mid.x, dom.max().y)),
+        ] {
+            if round_the_axis(surface, side) != Some(true) {
+                continue;
+            }
+            let end = square_to(axis, surface.evaluate_point(k, uv)? - origin);
+            if found.is_none_or(|best| turn(end, at) < turn(best.end, at)) {
+                found = Some(Self {
+                    side,
+                    origin,
+                    axis,
+                    middle,
+                    end,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// How far past this end `point` lies, as an arc about the axis: 0 or less for a point the
+    /// surface reaches.
+    #[must_use]
+    pub fn past(&self, point: Point3) -> f64 {
+        let to = square_to(self.axis, point - self.origin);
+        // from the middle, positive towards the end
+        let towards = self.middle.cross(to).dot(self.middle.cross(self.end));
+        let side = if towards < 0.0 { -1.0 } else { 1.0 };
+        (side * turn(self.middle, to) - turn(self.middle, self.end)) * to.length()
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#43491): for a partial cylinder whose axis is
+    /// parallel to a plane with normal `normal`, the end widened along `self.end`'s side of
+    /// `self.middle` to the cylinder's equator (`radial` orthogonal to `normal`), provided the
+    /// arc turns from `self.middle` towards that equator without having crossed it. `None` for a
+    /// full cylinder, a non-parallel axis, or an end that moves away from the equator.
+    #[must_use]
+    pub fn at_equator(&self, normal: Vec3) -> Option<Self> {
+        let Ok(n) = normal.unitize() else {
+            return None;
+        };
+        if self.axis.dot(n).abs() > 1e-6 {
+            return None;
+        }
+        let m_len = self.middle.length();
+        let e_len = self.end.length();
+        if m_len <= EFF_ZERO || e_len <= EFF_ZERO {
+            return None;
+        }
+        let arc_half = turn(self.middle, self.end);
+        // Full (or nearly full) cylinder: no partial-arc equator bound.
+        if arc_half >= core::f64::consts::PI - 1e-4 {
+            return None;
+        }
+        let m_cos = self.middle.dot(n) / m_len;
+        let e_cos = self.end.dot(n) / e_len;
+        // `middle` must lie strictly off the equator, and `end` must neither have crossed past it
+        // nor turned away from it towards the pole.
+        if m_cos.abs() <= 1e-6 || m_cos * e_cos < -1e-6 || e_cos.abs() > m_cos.abs() + 1e-9 {
+            return None;
+        }
+        let Ok(t) = self.axis.cross(n).unitize() else {
+            return None;
+        };
+        let sign = self.middle.cross(t).dot(self.middle.cross(self.end));
+        if sign.abs() <= EFF_ZERO * m_len * m_len * e_len {
+            return None;
+        }
+        let eq_dir = if sign < 0.0 { -t } else { t };
+        let eq = eq_dir * e_len;
+        let eq_turn = turn(self.middle, eq);
+        if eq_turn < arc_half - 1e-9 || eq_turn > core::f64::consts::FRAC_PI_2 + 1e-6 {
+            return None;
+        }
+        Some(Self { end: eq, ..*self })
+    }
+}
+
+/// The part of `v` square to the unit `axis`.
+fn square_to(axis: Vec3, v: Vec3) -> Vec3 {
+    v - axis * v.dot(axis)
+}
+
 /// The removal of one fillet face (`SmFilletRemoval`): the fillet face must have four
 /// edges, two opposite ones tangent (the sides) and the other two not (the ends); the
 /// surfaces of its four neighbours must be `SmBSplineSurface`s. All intersections are
@@ -494,6 +649,8 @@ pub struct FilletRemoval {
     exact_only: bool,
     /// Not upstream (WR-606, `m_bNotExact`): see [`FilletRemoval::not_exact`].
     not_exact: bool,
+    /// Not upstream: see [`FilletRemoval::set_continue_cylinders`].
+    continue_cylinders: bool,
 }
 
 impl FilletRemoval {
@@ -519,6 +676,7 @@ impl FilletRemoval {
             corners: Default::default(),
             exact_only: false,
             not_exact: false,
+            continue_cylinders: false,
         }
     }
 
@@ -531,6 +689,16 @@ impl FilletRemoval {
     /// default (upstream's removal); [`delete_fillet_face`] never sets it.
     pub fn set_exact_only(&mut self, exact_only: bool) {
         self.exact_only = exact_only;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#39065): before anything is solved, carry a tangent
+    /// face's cylinder on round its axis, as the same cylinder, to a new corner past the end of
+    /// its surface. A round that rolls onto the next round hides such a corner: the wall it
+    /// stands on, run on under it, meets that round's cylinder further round than the arc its
+    /// face was made with. Off by default; with it on, a removal that fails may leave the wider
+    /// surface (the same face on it).
+    pub fn set_continue_cylinders(&mut self, continue_cylinders: bool) {
+        self.continue_cylinders = continue_cylinders;
     }
 
     /// Not upstream (WR-606, `NotExact`): an exact-only removal failed because a
@@ -559,6 +727,10 @@ impl FilletRemoval {
         // Collect the two tangent edges, two end edges,
         // and the Faces across those edges.
         self.collect_fillet_topology(k, b)?;
+        if self.continue_cylinders && self.continue_tangent_cylinders(k, b)? {
+            // the corners' UV positions on the wider surfaces
+            self.collect_fillet_topology(k, b)?;
+        }
 
         // Not upstream: two planar tangent faces that are parallel (a round of half a turn
         // between two walls, the end of a slot) never meet, so there is no sharp edge to put
@@ -925,6 +1097,61 @@ impl FilletRemoval {
             return Err(refused(R::TangentSurfacesDoNotMeet));
         }
         Ok(())
+    }
+
+    /// Not upstream ([`FilletRemoval::set_continue_cylinders`]): gives each tangent face on a
+    /// cylinder its surface carried on round the axis, past the side the fillet lies on, as far
+    /// as the farther of the two new corners and a sixteenth of that again. The corners are the
+    /// closed form's ([`EndSection`]): an end it does not cover moves nothing. Whether a surface
+    /// was replaced.
+    fn continue_tangent_cylinders(&self, k: &mut Kernel, b: &mut Brep) -> Result<bool> {
+        let mut corners = [Point3::UNDEF; 2];
+        for (which_end, new) in corners.iter_mut().enumerate() {
+            let end = out_of_bounds_copy(b, self.end_face(which_end)?)?;
+            let tangent = [
+                &out_of_bounds_copy(b, self.tan_face(0)?)?,
+                &out_of_bounds_copy(b, self.tan_face(1)?)?,
+            ];
+            let Some(section) = EndSection::of(k, &end, tangent, self.tol_3d)? else {
+                return Ok(false);
+            };
+            let uv = self.corner(which_end, 0)?.uv_end_surf_old
+                + self.corner(which_end, 1)?.uv_end_surf_old;
+            let near = end.evaluate_point(k, uv / 2.0)?;
+            let Some(point) = section.corner(near, self.tol_3d) else {
+                return Ok(false);
+            };
+            *new = point;
+        }
+        let mut wider = Vec::new();
+        for which_side in 0..2 {
+            let face = self.tan_face(which_side)?;
+            let surface = face_surface(b, face)?;
+            // the side the fillet lies on
+            let old = own(
+                self.corner(0, which_side)?.vertex,
+                "every corner's vertex is set when the edges are sorted",
+            )?;
+            let Some(end) = CylinderEnd::nearest(k, surface, b.vertex(old)?.point)? else {
+                continue;
+            };
+            let past = corners.iter().map(|&c| end.past(c)).fold(0.0, f64::max);
+            if past > self.tol_3d {
+                let distance = past * (1.0 + 1.0 / 16.0);
+                let dom = surface.natural_uv_domain_with_nurb(k)?;
+                wider.push((face, surface.continued(k, &dom, end.side, distance)?));
+            }
+        }
+        let any = !wider.is_empty();
+        with_kernel_callbacks(k, b, |k, b, env| {
+            for (face, surface) in wider {
+                let face_ref = (env.key_of)(EntityRef::Face(face));
+                let old = brep_p2::OldSurface::Delete;
+                brep_p2::replace_surface(k, b, env, face, surface, face_ref, old, true)?;
+            }
+            Ok(())
+        })?;
+        Ok(any)
     }
 
     /// `CalcNewCornerVertices(lWhichEnd)`: the srf/srf/srf intersection of the end face
@@ -2099,9 +2326,92 @@ impl FilletRemoval {
             }
         }
 
+        // Not upstream: the kept end edge, now along the tangent face, can lie on the end face's
+        // next edge at the corner of more than three edges (the end of a wall that stands on the
+        // edge of a plate: the round's end cut the wall's upright edge there in two).
+        for which_end in 0..2 {
+            let kept = match [self.corner(which_end, 0)?, self.corner(which_end, 1)?] {
+                [c0, c1] if c0.no_side_edge() && !c1.no_side_edge() => c0.vertex,
+                [c0, c1] if c1.no_side_edge() && !c0.no_side_edge() => c1.vertex,
+                _ => continue,
+            };
+            let end_face = self.end_face(which_end)?;
+            let end_edge = self.end_edge(which_end)?;
+            let Some(tip) = kept else {
+                continue;
+            };
+            // (the cap above may have gone with its edge)
+            if b.face(end_face).is_ok() && b.edge(end_edge).is_ok() {
+                fold_doubled_end(k, b, end_face, end_edge, tip)?;
+            }
+        }
+
         // And that should do it.
         Ok(())
     }
+}
+
+/// Not upstream: takes out the stretch along which the loop of the end face `f` runs up to `tip`
+/// on one edge and back on another, `end_edge` one of the two: the faces across them then meet
+/// at one edge, and `f` ends at the sharp corner. The vertex `tip` goes too where only the two
+/// pieces of one edge are left at it. The B-rep stays as it is where the two edges are not
+/// proved to lie on each other.
+fn fold_doubled_end(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    end_edge: EdgeId,
+    tip: VertexId,
+) -> Result<()> {
+    let mut beside = Vec::new();
+    for e in vertex::edges(b, tip, None)? {
+        if e != end_edge && edge::faces(b, e, None)?.contains(&f) {
+            beside.push(e);
+        }
+    }
+    let [other] = beside[..] else {
+        return Ok(());
+    };
+    let (Some(corner), Some(far)) = (
+        edge::other_vertex(b, end_edge, Some(tip))?,
+        edge::other_vertex(b, other, Some(tip))?,
+    ) else {
+        return Ok(());
+    };
+    let folded = b.with_rollback_untouched(
+        |b| {
+            // The sharp corner on the old one: one vertex, the old one, in its place.
+            if corner != far {
+                let (old, new) = (b.vertex(far)?, b.vertex(corner)?);
+                let widest = old.tolerance.max(new.tolerance);
+                if old.point.distance(new.point) <= widest {
+                    crate::topology::brep::p5::glue_vertices(k, b, Some(far), Some(corner), None)?;
+                    vertex::set_tolerance(b, far, widest, true, true)?;
+                }
+            }
+            with_kernel_callbacks(k, b, |k, b, env| fold_face_hairpin(k, b, env, f))
+        },
+        |r| matches!(r, Ok(true)),
+    );
+    match folded {
+        Ok(true) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(()),
+    }
+    b.refresh_cached_topology();
+    if b.vertex(tip).is_ok() && vertex::edges(b, tip, None)?.len() == 2 {
+        let edges = b.edge_list().to_vec();
+        let mut ends = b.vertex_list().to_vec();
+        ends.retain(|&v| v != tip);
+        crate::topology::brep::p5::remove_topological_edges_and_vertices(
+            k,
+            b,
+            Some(&edges),
+            Some(&ends),
+        )?;
+        b.refresh_cached_topology();
+    }
+    Ok(())
 }
 
 /// Not upstream: the other edge of face `f` when its one loop is edge `e` and that edge, the
@@ -2478,7 +2788,14 @@ fn grow_face(k: &Kernel, b: &mut Brep, f: FaceId, domain: &Extent2d) -> Result<(
     ] {
         ignore_status(expand_boundary_span(k, f, surface, param, dir))?;
     }
-    ignore_status(update_analytical_domain(k, surface, domain))
+    // (not upstream: the net grows but never shrinks, and can run past the face: a cylindrical
+    // wall cut at a plate's top keeps its net down to the plate's bottom. The analytic domain
+    // is the whole net's, or the surface would evaluate at other heights than its net does)
+    let mut spanned = *domain;
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        spanned = spanned.union(&surface.natural_uv_domain_with_nurb(k)?);
+    }
+    ignore_status(update_analytical_domain(k, surface, &spanned))
 }
 
 /// `SmBSplineSurface::ExpandBoundarySpan` on a surface's `SmBSplineSurface` part, its
@@ -3520,5 +3837,68 @@ mod tests {
         );
         // apart: none
         assert!(section_crossings(circle(0.0, 2.0), circle(6.0, 3.0), tol).is_empty());
+    }
+
+    /// Partial-arc equator widening (#43491): a partial cylinder arc turning toward a plane's
+    /// equator widens its bound to that equator (allowing rolled-side moves up to 90° and
+    /// rejecting undercut moves past 90°), while a full cylinder or an end turning away from the
+    /// equator returns `None`.
+    #[test]
+    fn cylinder_end_at_equator_widens_partial_arc_and_skips_full_cylinder() {
+        let r = 6.0;
+        // Arc [0°, 85.2°] about +Z from +Y towards -X (as on an upper pocket round cut short).
+        let mid_ang = 42.6_f64.to_radians();
+        let end_ang = 85.2_f64.to_radians();
+        let partial = CylinderEnd {
+            side: BoxSide::VMax,
+            origin: Point3::new(18.0, 14.0, 0.0),
+            axis: Vec3::Z,
+            middle: Vec3::new(-r * det::sin(mid_ang), r * det::cos(mid_ang), 0.0),
+            end: Vec3::new(-r * det::sin(end_ang), r * det::cos(end_ang), 0.0),
+        };
+        let eq = partial.at_equator(Vec3::new(0.0, -1.0, 0.0)).unwrap();
+        // 87° is past 85.2° yet still above the 90° equator: allowed.
+        let p87 = Point3::new(
+            18.0 - r * det::sin(87.0_f64.to_radians()),
+            14.0 + r * det::cos(87.0_f64.to_radians()),
+            0.0,
+        );
+        assert!(partial.past(p87) > 0.0);
+        assert!(eq.past(p87) < 0.0);
+        // 92° crosses the 90° equator onto the undercut side: rejected.
+        let p92 = Point3::new(
+            18.0 - r * det::sin(92.0_f64.to_radians()),
+            14.0 + r * det::cos(92.0_f64.to_radians()),
+            0.0,
+        );
+        assert!(eq.past(p92) > 0.1);
+
+        // Full 360° cylinder (middle opposite end): no equator bound.
+        let full = CylinderEnd {
+            side: BoxSide::UMin,
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            middle: Vec3::new(0.0, r, 0.0),
+            end: Vec3::new(0.0, -r, 0.0),
+        };
+        assert!(full.at_equator(Vec3::new(0.0, -1.0, 0.0)).is_none());
+
+        // End moving towards the pole (20° on [20°, 70°]): no equator bound.
+        let away = CylinderEnd {
+            side: BoxSide::VMin,
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            middle: Vec3::new(
+                -r * det::sin(45.0_f64.to_radians()),
+                r * det::cos(45.0_f64.to_radians()),
+                0.0,
+            ),
+            end: Vec3::new(
+                -r * det::sin(20.0_f64.to_radians()),
+                r * det::cos(20.0_f64.to_radians()),
+                0.0,
+            ),
+        };
+        assert!(away.at_equator(Vec3::new(0.0, -1.0, 0.0)).is_none());
     }
 }
