@@ -3833,7 +3833,7 @@ impl SolveApp {
                 self.session.echo(msg.clone());
                 match try_folder {
                     Some(folder) => save_job::say_try_folder(self, &msg, folder),
-                    None => self.set_status(msg, true),
+                    None => self.set_command_error(id, e),
                 }
             }
         }
@@ -6012,6 +6012,16 @@ impl SolveApp {
         let mesh = if error { mesh_refusal::refused(self, &text) } else { None };
         self.set_localized_status(i18n::tr_diagnostic(&text), error);
         self.status_refused_mesh = mesh;
+    }
+
+    /// Say that the command `id` failed with the engine's `error`, as [`friendly_error`] words it.
+    /// What the toast offers beside the message is read from `error` itself: the message is in the
+    /// interface language, where the engine's words are not found any more.
+    pub(crate) fn set_command_error(&mut self, id: &str, error: &str) {
+        self.set_status(friendly_error(id, error), true);
+        if let Some(body) = mesh_refusal::refused(self, error) {
+            self.status_refused_mesh = Some(body);
+        }
     }
 
     /// Show text exactly as built. A status that carries a file path or a name the user chose

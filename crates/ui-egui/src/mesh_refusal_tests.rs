@@ -116,13 +116,38 @@ fn the_toast_of_a_refused_mesh_offers_to_convert_it() {
     h.app.home.open = false;
     let path = h.dir.join("mesh.step");
     let refused = h.app.run("file.export", json!({"path": path.to_string_lossy()})).unwrap_err();
-    h.app.set_status(crate::friendly_error("file.export", &refused), true);
+    h.app.set_command_error("file.export", &refused);
     h.frames(3);
     assert!(scenario::handle_at(IN_TOAST).is_some(), "{refused}");
     h.step(&json!({"click": {"handle": IN_TOAST}})).unwrap();
     h.frames(3);
     assert!(converts(&h, "Mesh"));
     assert!(h.app.status.as_ref().is_none_or(|(text, ..)| !text.contains("is a mesh")), "the refusal goes: {:?}", h.app.status);
+}
+
+/// The engine's refusal reads in the interface language, and the toast offers Convert Mesh in every
+/// one of them: it takes the body from the engine's own words, not from the translated ones.
+#[test]
+fn the_toast_offers_to_convert_a_refused_mesh_in_every_language() {
+    for operation in ["cut", "intersect"] {
+        for language in ["en", "de", "fr", "ja", "ar"] {
+            let mut h = mesh_conversion_harness();
+            h.app.home.open = false;
+            h.app.preferences.language = language.into();
+            h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Solid"})).unwrap();
+            let refused = h.app.run("solid.combine", json!({"target": "Mesh", "tools": ["Solid"], "operation": operation}));
+            let english = refused.clone().unwrap_err();
+            assert!(english.contains("Mesh is a mesh body"), "{english}");
+            h.app.finish_command("solid.combine", &refused);
+            h.frames(3);
+            let (said, ..) = h.app.status.clone().unwrap();
+            assert_eq!(said.contains("is a mesh body"), language == "en", "{language}: {said}");
+            assert!(scenario::handle_at(IN_TOAST).is_some(), "{operation} in {language}: {said}");
+            h.step(&json!({"click": {"handle": IN_TOAST}})).unwrap();
+            h.frames(3);
+            assert!(converts(&h, "Mesh"), "{operation} in {language}");
+        }
+    }
 }
 
 /// The toast is about one body of one design: the button goes once that body is a solid, while

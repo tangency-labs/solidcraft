@@ -895,7 +895,7 @@ impl SolveApp {
         // (one that waited for a bead no longer fits the design: said even where it was refused before it ran)
         if let Err(e) = &r {
             if self.weld_wait.is_some() {
-                self.set_status(crate::friendly_error(&id, e), true);
+                self.set_command_error(&id, e);
             }
             crate::weld_wait::failed(self);
         }

@@ -2731,7 +2731,7 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
             Ok(result) if writes_a_file(&id) && !waits_for_rebuild(&result) => say_after_rebuild(app, &id, &params, &result),
             Ok(_) => {}
             Err(e) => {
-                app.set_status(crate::friendly_error(&id, &e), true);
+                app.set_command_error(&id, &e);
                 crate::weld_wait::failed(app);
             }
         }

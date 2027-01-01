@@ -21,7 +21,7 @@ const UNNAMED: [&str; 3] = [
 ];
 
 /// The mesh body `error` refuses, by the name the window shows it under, when Convert Mesh can be
-/// started on it now.
+/// started on it now. `error` is the engine's own message: a translated one has other words.
 pub(crate) fn refused(app: &SolveApp, error: &str) -> Option<String> {
     let world = crate::open_meshing::session_world(&app.session);
     let meshes = world.bodies.iter().filter(|b| b.body.is_mesh());
