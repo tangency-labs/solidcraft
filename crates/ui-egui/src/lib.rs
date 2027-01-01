@@ -3001,6 +3001,16 @@ impl SolveApp {
         }
     }
 
+    /// Cancel drops what was made in Assemble mode: say so, and how to get it back (#45015).
+    fn report_assemble_cancel(&mut self, reply: &Value) {
+        let text = match reply.get("steps").and_then(Value::as_u64) {
+            None | Some(0) => return,
+            Some(1) => tr!(self, "ui.assemble_cancelled_one").to_owned(),
+            Some(steps) => tr!(self, "ui.assemble_cancelled_other", count = &steps.to_string()).to_string(),
+        };
+        self.set_localized_status(text, false);
+    }
+
     /// Host effects shared by directly executed and already evaluated commands.
     pub(crate) fn command_completed(&mut self, id: &str, r: Result<Value, String>) -> Result<Value, String> {
         self.command_completed_with_params(id, None, r)
@@ -3129,6 +3139,7 @@ impl SolveApp {
                 }
             }
             match id {
+                "assemble.cancel" => self.report_assemble_cancel(v),
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),
                 "sketch.create" | "sketch.edit" => {
