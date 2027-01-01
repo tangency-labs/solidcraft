@@ -671,6 +671,41 @@ fn a_round_saved_on_an_edge_between_two_solids_is_found_on_their_rim() {
     }
 }
 
+/// A weld picked on the rim two halves share, saved by a face of each (sewn as one, the rim lay between
+/// those), still finds its edge there: it is neither gone nor read as cut into pieces.
+#[test]
+fn a_weld_saved_on_an_edge_between_two_solids_is_found_on_their_rim() {
+    use solidcraft_doc::weld_follow::{follow_picks, saved_point_on};
+    let rim = [15.0, 15.0, 20.0];
+    let mut s = crate::session();
+    block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
+    run(&mut s, "solid.split_body", json!({"body": "P", "plane": {"origin": [20, 15, 10], "normal": [1.0, 0.0, 0.5]}}));
+    sew(&mut s, &["P", "P (1)"], 12);
+    let edges = run(&mut s, "model.edges", json!({"body": "Sewn"}));
+    let at_rim: Vec<Vec<String>> = (edges["edges"].as_array().unwrap().iter())
+        .filter(|e| (0..3).all(|k| (e["mid"][k].as_f64().unwrap() - rim[k]).abs() < 1e-6))
+        .map(|e| e["name"].as_str().unwrap().split('|').map(String::from).collect())
+        .collect();
+    let [one, other] = at_rim.as_slice() else { panic!("{at_rim:?}") };
+    let world = s.world_state().unwrap();
+    let sewn = world.body("Sewn").unwrap();
+    for a in one {
+        for b in other {
+            let mut name = [a.as_str(), b.as_str()];
+            name.sort_unstable();
+            let name = name.join("|");
+            let picks = json!({"line": [{"body": "Sewn", "index": 0, "edge": rim, "name": name}]});
+            let weld = json!({"weld_type": "fillet", "size": {"a": 2}, "picks": picks});
+            let weld: solidcraft_doc::weld::WeldSettings = serde_json::from_value(weld).unwrap();
+            let now = follow_picks(&weld, &[sewn]).unwrap_or_else(|why| panic!("{name}: {why:?}"));
+            let pick = &now.picks["line"][0];
+            let at = pick.edge.unwrap();
+            assert!((0..3).all(|k| (at[k] - rim[k]).abs() < 1e-6), "{name}: {at:?}");
+            assert!(saved_point_on(sewn, pick, pick.index.unwrap()), "{name}: {:?}", pick.index);
+        }
+    }
+}
+
 /// Sewn as one, a piece of the rim could be the only edge between its faces and have no number. Now the
 /// same two faces meet in two pieces: the name means the one the round was picked on, on both halves.
 #[test]
