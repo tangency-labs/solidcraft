@@ -24,9 +24,17 @@ pub(super) struct Node {
     pub first: bool,
     pub children: Vec<Vec<u64>>,
     pub component_rows: Vec<ComponentRow>,
+    pub(super) view: placement_order::View,
     pub component_top_order: Vec<solidcraft_engine::doc::BrowserEntry>,
     pub hover_bodies: Option<Vec<String>>,
     pub folders: [Option<Folder>; 3],
+}
+
+impl Node {
+    pub(super) fn display_rows<'a>(&'a self, folder: Option<&'a ComponentGroup>) -> impl Iterator<Item = &'a ComponentRow> {
+        let rows = folder.map_or(&self.component_rows, |g| &g.rows);
+        self.view.rows(rows, folder.map(|g| g.id))
+    }
 }
 
 /// A row in a component's placed children: a placement path, or a `"components"` browser group.
@@ -246,6 +254,17 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    pub(super) fn prepare_order(&self, app: &SolveApp, path: &[u64], node: &mut Node) {
+        if matches!(node.component_rows.as_slice(), [] | [ComponentRow::Placement(_)]) {
+            return;
+        }
+        let order = app.session.visibility.placement_orders.get(path);
+        node.view.prepare(&node.component_rows, order, |id| {
+            let o = app.session.doc.occurrences.get(*self.ids.get(&id)?)?;
+            Some(crate::dialogs_part_size::browser_label(app, o.component, &o.name))
+        });
+    }
+
     /// Indexes the design for the rows, once for each evaluated design: nothing is done while the
     /// design, its model, the sketch being edited and the two theme colours are the ones the cache
     /// was made for.
@@ -409,6 +428,7 @@ impl Cache {
                 first,
                 children,
                 component_rows,
+                view: Default::default(),
                 component_top_order,
                 hover_bodies: None,
                 folders: Default::default(),

@@ -4,8 +4,8 @@
 //! family, and a release that changed what they make never reached a design saved before it. Each
 //! facade marks its operation's family used ([`crate::result_versions`]) and runs solidcore's.
 //! Those made of operations the router asks a kernel for run on the kernel that holds the bodies,
-//! step by step ([`by_its_kernel`], and the cuts at a plane), and the lofts ask the kernel for the
-//! loft itself ([`lofted`]). Nothing asks a kernel for the others
+//! step by step ([`by_its_kernel`], and the cuts at a plane), and the lofts ([`lofted`]) and what runs
+//! To Next ask the kernel for the whole of it. Nothing asks a kernel for the others
 //! yet, so work that runs on another kernel ([`crate::held_kernel::WorkKernel`]) is refused them,
 //! but for a body solidcore holds.
 //! Queries, helpers and placement maths stay unnumbered, as [`crate::result_versions::Family::of`]
@@ -13,8 +13,10 @@
 
 #![allow(clippy::wildcard_imports)]
 
-use solidcraft_kernel_api::op_values::SpaceLoftGuides;
-use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel, Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec3};
+use cad_geom::plane_geom::PlaneGeom as _;
+use cad_geom::vec_geom::Vec3Geom as _;
+use solidcraft_kernel_api::op_values::{MatchSeam, SpaceLoftGuides};
+use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel, Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
@@ -270,6 +272,16 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
     solidcraft_kernel_solidcore::boundary_surface(u, v)
 }
 
+/// [`solidcraft_kernel_solidcore::boundary_side_seams`]: a measurement, which marks no family.
+pub fn boundary_side_seams(
+    made: &Body,
+    curve: &BoundaryCurve,
+    samples: usize,
+    tolerances: crate::ContinuityTolerances,
+) -> Result<Option<crate::ContinuityReport>> {
+    solidcraft_kernel_solidcore::boundary_side_seams(made, curve, samples, tolerances)
+}
+
 /// [`solidcraft_kernel_solidcore::boundary_surface_noted`], marking the Loft operation's family used.
 pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
     let _ = which(OpKind::Loft);
@@ -291,6 +303,16 @@ pub fn patch_path(path: &PointPath, crown: f64) -> Result<Body> {
     let _ = which(OpKind::Loft);
     crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
     solidcraft_kernel_solidcore::patch_path(path, crown)
+}
+
+/// [`solidcraft_kernel_solidcore::ruled_chain_edge_direction`].
+pub fn ruled_chain_edge_direction(
+    body: &Body,
+    old_edges: &[Vec3],
+    old_chain_side: Option<(Vec3, Vec3)>,
+    new_edges: &[Vec3],
+) -> Result<Option<(Vec3, Vec3)>> {
+    solidcraft_kernel_solidcore::ruled_chain_edge_direction(body, old_edges, old_chain_side, new_edges)
 }
 
 /// [`solidcraft_kernel_solidcore::ruled_surface_noted`], marking the Loft operation's family used.
@@ -364,12 +386,31 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
     crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::split_sheet_where_it_cuts(body, sheet))
 }
 
-/// [`solidcraft_kernel_solidcore::stop_at_bodies`], marking the Split operation's family used.
+/// Those of `bodies` that are exact, each with its position in `bodies`: a mesh stops nothing and is
+/// no kernel's, so no kernel is asked about it.
+fn exact<'a>(bodies: &[&'a Body]) -> (Vec<&'a Body>, Vec<usize>) {
+    bodies.iter().enumerate().filter(|(_, body)| !body.is_mesh()).map(|(at, body)| (*body, at)).unzip()
+}
+
+/// [`solidcraft_kernel_solidcore::stop_at_bodies`], marking the Split operation's family used. Asked
+/// first of the kernel holding the walls and the bodies.
 #[allow(clippy::too_many_arguments)]
 pub fn stop_at_bodies(walls: &Body, bodies: &[&Body], starts: &[Vec3], along: Vec3) -> Result<(Body, bool)> {
-    let _ = which(OpKind::Split);
-    crate::held_kernel::only_solidcore(&[&[walls][..], bodies].concat(), OpKind::Split.name())?;
-    solidcraft_kernel_solidcore::stop_at_bodies(walls, bodies, starts, along)
+    let op = OpKind::Split;
+    let _ = which(op);
+    let operands = [&[walls][..], &exact(bodies).0].concat();
+    let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
+        let (walls, bodies) = held.split_first()?;
+        k.stop_at_bodies(*walls, bodies, starts, along)
+    };
+    let adopt = |kept: Option<std::sync::Arc<dyn HeldBody>>| match kept {
+        Some(kept) => Ok((adopt::made_from(kept, walls)?.with_color(walls.color()), true)),
+        None => Ok((walls.clone(), false)),
+    };
+    if let Some(made) = crate::surface_ops::held_as(&operands, op.name(), || Ok(()), ask, adopt) {
+        return made;
+    }
+    crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::stop_at_bodies(walls, bodies, starts, along))
 }
 
 /// [`solidcraft_kernel_solidcore::trim_sheet_keep`], marking the Split operation's family used.
@@ -384,34 +425,75 @@ pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body
     solidcraft_kernel_solidcore::trim_sheet_keep(body, sheet, keep)
 }
 
-/// [`solidcraft_kernel_solidcore::extrude_to_next`], marking the Split operation's family used.
-#[allow(clippy::too_many_arguments)]
-pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
-    let _ = which(OpKind::Split);
-    crate::held_kernel::only_solidcore(&[&[prism][..], bodies].concat(), OpKind::Split.name())?;
-    solidcraft_kernel_solidcore::extrude_to_next(prism, bodies, along)
+/// `prism` run To Next by the kernel holding it and the bodies, or by solidcore (`run`) where none is
+/// asked or it doesn't take it.
+fn prism_to_next(
+    prism: &Body,
+    bodies: &[&Body],
+    along: Vec3,
+    keep_inside: bool,
+    run: impl FnOnce(&Body, &[&Body], Vec3) -> Result<ToNextEnd>,
+) -> Result<ToNextEnd> {
+    let op = OpKind::Split;
+    let _ = which(op);
+    let (solids, given) = exact(bodies);
+    let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
+        let (prism, bodies) = held.split_first()?;
+        let found = k.prism_to_next(*prism, None, bodies, along, keep_inside)?;
+        Some(found.map(|found| (found, k.backend().0)))
+    };
+    let adopt = |(found, kernel)| adopt::to_next(found, kernel, prism, bodies, &given);
+    if let Some(made) = crate::surface_ops::held_as(&[&[prism][..], &solids].concat(), op.name(), || Ok(()), ask, adopt) {
+        return made;
+    }
+    crate::held_kernel::reran(op.name(), || run(prism, bodies, along))
 }
 
-/// [`solidcraft_kernel_solidcore::cut_to_next`], marking the Split operation's family used.
+/// [`solidcraft_kernel_solidcore::extrude_to_next`], marking the Split operation's family used. Asked
+/// first of the kernel holding the prism and the bodies.
+pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    prism_to_next(prism, bodies, along, false, solidcraft_kernel_solidcore::extrude_to_next)
+}
+
+/// [`solidcraft_kernel_solidcore::cut_to_next`], marking the Split operation's family used. Asked
+/// first of the kernel holding the prism and the bodies.
 pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
-    let _ = which(OpKind::Split);
-    crate::held_kernel::only_solidcore(&[&[prism][..], bodies].concat(), OpKind::Split.name())?;
-    solidcraft_kernel_solidcore::cut_to_next(prism, bodies, along)
+    prism_to_next(prism, bodies, along, true, solidcraft_kernel_solidcore::cut_to_next)
 }
 
 /// [`solidcraft_kernel_solidcore::wall_to_next`], marking the Split operation's family used, and the
-/// Draft operation's where the wall's sides lean.
+/// Draft operation's where the wall's sides lean. The kernel holding the bodies makes the wall and
+/// runs it, else solidcore does both.
 pub fn wall_to_next(
-    wall: &cad_geom::plane_geom::WallPlanes,
-    draft: Option<(&Plane, Vec3, f64)>,
+    wall: &cad_geom::plane_geom::DirectedWall,
+    travel: f64,
+    thickness: f64,
+    draft: Option<(Vec3, f64)>,
     bodies: &[&Body],
 ) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
-    let _ = which(OpKind::Split);
-    crate::held_kernel::only_solidcore(bodies, OpKind::Split.name())?;
+    let op = OpKind::Split;
+    let _ = which(op);
     if draft.is_some() {
         let _ = which(OpKind::Draft);
     }
-    solidcraft_kernel_solidcore::wall_to_next(wall, draft, bodies)
+    let (solids, given) = exact(bodies);
+    let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
+        let made = match k.straight_wall(wall, travel, thickness, draft)? {
+            Ok(made) => made,
+            Err(refused) => return Some(Err(refused)),
+        };
+        let found = k.prism_to_next(&*made.wall, Some(&made.ends()), held, wall.along(), false)?;
+        Some(found.map(|found| (made, found, k.backend().0)))
+    };
+    let adopt = |(made, found, kernel): (solidcraft_kernel_api::HeldWall, _, _)| {
+        let (body, faces) = adopt::wall(&made, kernel)?;
+        let end = adopt::to_next(found, kernel, &body, bodies, &given)?;
+        Ok((body, faces, end))
+    };
+    if let Some(made) = crate::surface_ops::held_as(&solids, op.name(), || Ok(()), ask, adopt) {
+        return made;
+    }
+    crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::wall_to_next(wall, travel, thickness, draft, bodies))
 }
 
 /// [`solidcraft_kernel_solidcore::face_split_extended`], marking the Split operation's family used.
@@ -426,11 +508,26 @@ pub fn face_split_extended(tool: &Body, target: &Body, face: usize, plane: &Plan
 }
 
 /// [`solidcraft_kernel_solidcore::face_split_if_on_face`], marking the Split operation's family used.
+/// Asked first of the kernel holding the prism and the target.
 #[allow(clippy::too_many_arguments)]
 pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3, plane: &Plane, start: f64, far: f64) -> Result<Option<Vec<Body>>> {
-    let _ = which(OpKind::Split);
-    crate::held_kernel::only_solidcore(&[tool, target], OpKind::Split.name())?;
-    solidcraft_kernel_solidcore::face_split_if_on_face(tool, target, face, near, plane, start, far)
+    let op = OpKind::Split;
+    let _ = which(op);
+    let run = || solidcraft_kernel_solidcore::face_split_if_on_face(tool, target, face, near, plane, start, far);
+    // A mesh has no face to stop at: refused in solidcore's words, whoever holds the prism.
+    if target.is_mesh() {
+        return run();
+    }
+    let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
+        let [tool, sheet] = held else { return None };
+        let face = adopt::face_ids(target, k.backend().0, &[face])?.first().copied()?;
+        k.face_split_if_on_face(*tool, *sheet, face, near, plane, start, far)
+    };
+    let adopt = |parts: Option<Vec<_>>| parts.map(|parts| adopt::pieces(parts, tool)).transpose();
+    if let Some(made) = crate::surface_ops::held_as(&[tool, target], op.name(), || Ok(()), ask, adopt) {
+        return made;
+    }
+    crate::held_kernel::reran(op.name(), run)
 }
 
 /// [`solidcraft_kernel_solidcore::untrim`], marking the Split operation's family used. Asked
@@ -496,11 +593,11 @@ fn section_bodies<'a>(sections: &[ClosedLoftSection<'a, Body>]) -> Vec<&'a Body>
         .collect()
 }
 
-/// The bodies whose edges the curves of a boundary surface are.
+/// The bodies whose edges the curves of a boundary surface are, those in a mirror plane too.
 fn curve_bodies<'a>(u: &[BoundaryCurve<'a>], v: &[BoundaryCurve<'a>]) -> Vec<&'a Body> {
     u.iter()
         .chain(v)
-        .filter_map(|curve| match &curve.source {
+        .filter_map(|curve| match curve.source.curve() {
             solidcraft_kernel_api::op_values::CurveSource::Edges { body, .. } => Some(*body),
             _ => None,
         })
@@ -695,21 +792,22 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
 /// the rebuilt one (#36287), as Surface Extend sews its own under the OffsetFaces family. The
 /// warning names a trim at the kept side the match could not keep, and a face of the sheet no
 /// longer joined to the rebuilt one or crossed by it. `keep_others` off gives the rebuilt face
-/// alone, for a match saved before the others were kept.
+/// alone, for a match saved before the others were kept. `seam` is an order, or a mirror plane the
+/// seam lies in, which the face leaves square (#40202).
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(
     body: &Body,
     faces: &[Vec3],
     target: &Body,
     target_pick: &[Vec3],
-    order: Continuity,
+    seam: MatchSeam,
     turned_side: bool,
     keep_others: bool,
 ) -> Result<(Body, Option<String>)> {
     let _ = which(OpKind::OffsetFaces);
     crate::held_kernel::only_solidcore(&[body, target], OpKind::OffsetFaces.name())?;
     crate::result_versions::mark_family(crate::result_versions::Family::Split);
-    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, order, turned_side, keep_others)
+    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, seam, turned_side, keep_others)
 }
 
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
@@ -763,6 +861,212 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
     let _ = which(OpKind::Exchange);
     crate::held_kernel::only_solidcore(&[body], OpKind::Exchange.name())?;
     solidcraft_kernel_solidcore::reduce_mesh(body, target)
+}
+
+/// What the refusal of a Form's sheet calls it.
+const FORM_SHEET: &str = "form sheet";
+
+/// [`solidcraft_kernel_solidcore::nurbs_sheet`], a sheet of a Form. No operation's family is marked used by the
+/// sheets of a Form, as before: marking one would change the tag designs with a Form are saved with.
+pub fn nurbs_sheet(surface: &TensorSurface) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::nurbs_sheet(surface)
+}
+
+/// [`solidcraft_kernel_solidcore::nurbs_region_sheet`], as [`nurbs_sheet`].
+pub fn nurbs_region_sheet(surface: &TensorSurface, boundaries: &[Vec<[f64; 2]>]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::nurbs_region_sheet(surface, boundaries)
+}
+
+/// [`solidcraft_kernel_solidcore::nurbs_region_sheet_with_planar_support`], as [`nurbs_sheet`].
+pub fn nurbs_region_sheet_with_planar_support(surface: &TensorSurface, boundaries: &[Vec<[f64; 2]>]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::nurbs_region_sheet_with_planar_support(surface, boundaries)
+}
+
+/// [`solidcraft_kernel_solidcore::fitted_nurbs_sheet`], as [`nurbs_sheet`].
+pub fn fitted_nurbs_sheet(surface: &TensorSurface, tolerance: f64) -> Result<(Body, f64)> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::fitted_nurbs_sheet(surface, tolerance)
+}
+
+/// [`solidcraft_kernel_solidcore::fitted_nurbs_region_sheet`], as [`nurbs_sheet`].
+pub fn fitted_nurbs_region_sheet(surface: &TensorSurface, boundaries: &[Vec<[f64; 2]>], tolerance: f64) -> Result<(Body, f64)> {
+    crate::held_kernel::only_solidcore(&[], FORM_SHEET)?;
+    solidcraft_kernel_solidcore::fitted_nurbs_region_sheet(surface, boundaries, tolerance)
+}
+
+// The makers below were called straight in solidcore's adapter. Each is only held to the rule that
+// the body decides, and marks no family, as before: a design that uses one keeps the result tag it
+// is saved with.
+
+/// [`solidcraft_kernel_solidcore::dome`], refused on a body another kernel holds.
+pub fn dome(body: &Body, face: usize, height: f64, shape: DomeShape, reverse: bool) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[body], "dome")?;
+    solidcraft_kernel_solidcore::dome(body, face, height, shape, reverse)
+}
+
+/// [`solidcraft_kernel_solidcore::sew`]: a body made from nothing, so solidcore's work only.
+pub fn sew(faces: &[FaceSpec]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], "sew")?;
+    solidcraft_kernel_solidcore::sew(faces)
+}
+
+/// [`solidcraft_kernel_solidcore::solid_from_faces`]: a body made from nothing, as [`sew`].
+pub fn solid_from_faces(solid: &solidcraft_kernel_api::faces::Solid) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], "solid from faces")?;
+    solidcraft_kernel_solidcore::solid_from_faces(solid)
+}
+
+/// [`solidcraft_kernel_solidcore::sweep_smooth`]: a body made from nothing, as [`sew`].
+pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance: f64, ends: [PathEnd; 2]) -> Result<Option<Body>> {
+    crate::held_kernel::only_solidcore(&[], OpKind::Sweep.name())?;
+    solidcraft_kernel_solidcore::sweep_smooth(plane, region, path, tolerance, ends)
+}
+
+/// [`solidcraft_kernel_solidcore::paired_riser_rounds`]. On a body another kernel holds the fillet's
+/// own refusal stands: the pair is solidcore's second try at what it refused.
+pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    if crate::held_kernel::only_solidcore(&[body], OpKind::Fillet.name()).is_err() {
+        return Err(refused);
+    }
+    solidcraft_kernel_solidcore::paired_riser_rounds(refused, body, edges, radius, turn)
+}
+
+/// [`solidcraft_kernel_solidcore::rounded_parts`], refused on a body another kernel holds.
+pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<(Body, Vec<Body>)> {
+    crate::held_kernel::only_solidcore(&[body], "rounded parts")?;
+    solidcraft_kernel_solidcore::rounded_parts(body, a, b)
+}
+
+/// [`solidcraft_kernel_solidcore::faces_crossed_from`], refused on a body another kernel holds.
+pub fn faces_crossed_from(
+    solid: &Body,
+    sheet: &Body,
+    at: Vec3,
+    kept: Vec3,
+    extend: bool,
+    sides: ShortSides,
+) -> Result<Option<(Body, Option<FurtherSide>)>> {
+    crate::held_kernel::only_solidcore(&[solid, sheet], "faces a seam crosses")?;
+    solidcraft_kernel_solidcore::faces_crossed_from(solid, sheet, at, kept, extend, sides)
+}
+
+/// [`solidcraft_kernel_solidcore::seam_ends_rejoined`], refused on a body another kernel holds.
+pub fn seam_ends_rejoined(apart: &SeamEndsSetApart, blended: &Body) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[blended], "seam ends")?;
+    solidcraft_kernel_solidcore::seam_ends_rejoined(apart, blended)
+}
+
+/// [`solidcraft_kernel_solidcore::split_at_facing_side`], refused on a body another kernel holds.
+pub fn split_at_facing_side(tool: &Body, sheet: &Body, face: usize, near: Vec3, travel: Vec3) -> Result<Vec<Body>> {
+    crate::held_kernel::only_solidcore(&[tool, sheet], OpKind::Split.name())?;
+    solidcraft_kernel_solidcore::split_at_facing_side(tool, sheet, face, near, travel)
+}
+
+/// [`solidcraft_kernel_solidcore::trim_dropped_keep`], refused on a body another kernel holds.
+pub fn trim_dropped_keep(body: &Body, plane: &Plane, curves: &[Vec<Seg2>], keep: TrimKeep) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[body], "trim")?;
+    solidcraft_kernel_solidcore::trim_dropped_keep(body, plane, curves, keep)
+}
+
+/// [`solidcraft_kernel_solidcore::bridge`]: a body made from nothing, as [`sew`].
+pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], "bridge")?;
+    solidcraft_kernel_solidcore::bridge(a, b, orders, crown)
+}
+
+/// The most rounds a search for the radius that fits builds on another kernel, those that ask
+/// which groups of edges fit as they are and the one it ends on included: twice what solidcore's
+/// search spends on one radius. A refusal that names the size settles it in a few.
+const MOST_ROUNDS: usize = 44;
+
+/// [`solidcraft_kernel_solidcore::fillet_max_each_removing`]. On a body another kernel holds the same
+/// search builds that kernel's rounds ([`crate::fillet_removing`]), at most [`MOST_ROUNDS`] of them,
+/// and stops before the next one on a cancel.
+#[allow(clippy::type_complexity)]
+pub fn fillet_max_each_removing(
+    body: &Body,
+    edges: &[Vec3],
+    radius: f64,
+    turn: FilletTurn,
+    hint: Option<f64>,
+) -> Result<Option<(Vec<f64>, Body, Vec<Vec3>)>> {
+    if !crate::held_kernel::on_another(&[body], "reduced fillet")? {
+        return solidcraft_kernel_solidcore::fillet_max_each_removing(body, edges, radius, turn, hint);
+    }
+    let at = |picks: &[Vec3], r: f64| crate::fillet_removing(body, picks, r, turn);
+    // The interface's rounds at a radius per edge don't say which edges are gone.
+    let each = |radii: &[f64]| crate::fillet_each(body, edges, radii, turn).map(|b| (b, None));
+    // Of all the rounds tried only the one kept says something about the result.
+    let search = || solidcraft_kernel_solidcore::fillet_max_each_by(body, edges, radius, hint, MOST_ROUNDS, &at, &each);
+    let found = crate::held_kernel::noting(search).0.map_err(crate::held_kernel::or_a_stop)?;
+    if let Some(kept) = found.as_ref().and_then(|(_, made, _)| made.held_body()) {
+        crate::held_kernel::noted(kept.notes());
+    }
+    Ok(found)
+}
+
+/// [`solidcraft_kernel_solidcore::chamfer_max_why`], refused on a body another kernel holds: the
+/// sizes solidcore builds there are not that kernel's.
+pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
+    crate::held_kernel::only_solidcore(&[body], "largest chamfer")?;
+    solidcraft_kernel_solidcore::chamfer_max_why(body, edges, distance, hint)
+}
+
+/// [`solidcraft_kernel_solidcore::chamfer_sides_max_why`], refused as [`chamfer_max_why`].
+pub fn chamfer_sides_max_why(
+    body: &Body,
+    edges: &[Vec3],
+    d1: f64,
+    side: ChamferSide,
+    first: impl Into<solidcraft_kernel_api::FirstFace>,
+) -> Result<FitSearch> {
+    crate::held_kernel::only_solidcore(&[body], "largest chamfer")?;
+    solidcraft_kernel_solidcore::chamfer_sides_max_why(body, edges, d1, side, first)
+}
+
+/// [`solidcraft_kernel_solidcore::revolve_about_axis`]. In work that runs on another kernel that
+/// kernel turns the same profile, as [`crate::revolve`] asks it.
+#[must_use]
+pub fn revolve_about_axis(at: Vec3, dir: Vec3, pts: &[[f64; 2]]) -> Vec<Body> {
+    if crate::held_kernel::held_to().is_none_or(|work| work.name() == solidcraft_kernel_api::route::SOLIDCORE) {
+        return solidcraft_kernel_solidcore::revolve_about_axis(at, dir, pts);
+    }
+    let up = -dir;
+    let Some(plane) = Plane::new(at, up.any_perp(), up) else { return Vec::new() };
+    let pts: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap_or_else(|e| {
+        log::warn!("a profile turned about an axis: {e}");
+        Vec::new()
+    })
+}
+
+/// [`solidcraft_kernel_solidcore::seam_ends_set_apart`], refused on a body another kernel holds.
+pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
+    crate::held_kernel::only_solidcore(&[sewn], "seam ends")?;
+    solidcraft_kernel_solidcore::seam_ends_set_apart(sewn)
+}
+
+/// [`solidcraft_kernel_solidcore::split_by_plane`]; a body another kernel holds is parted by that
+/// kernel, each side by [`half_space_part`].
+pub fn split_by_plane(body: &Body, plane: &Plane) -> Result<Vec<Body>> {
+    if body.held_body().is_none() {
+        return solidcraft_kernel_solidcore::split_by_plane(body, plane);
+    }
+    let mut out = Vec::new();
+    for positive in [true, false] {
+        out.extend(half_space_part(body, plane, positive)?);
+    }
+    Ok(out)
+}
+
+/// [`solidcraft_kernel_solidcore::reduce_mesh_with_cleanup`], as [`reduce_mesh`].
+pub fn reduce_mesh_with_cleanup(body: &Body, target: usize) -> Result<(Body, usize, usize)> {
+    crate::held_kernel::only_solidcore(&[body], OpKind::Exchange.name())?;
+    solidcraft_kernel_solidcore::reduce_mesh_with_cleanup(body, target)
 }
 
 #[cfg(test)]
@@ -844,6 +1148,10 @@ mod tests {
         // Two sheets of 100 and 50 with one edge between them.
         let (left, right) = (given(&|| flat([0.0, 0.0], [10.0, 10.0], 0.0)), given(&|| flat([10.0, 0.0], [15.0, 10.0], 0.0)));
         out.push(("boundary_join", 150.0, 2, boundary_join(&left, &right).expect("joined")));
+        // A strip of 25 on half of the first sheet's side, from its corner: as many edges as the two
+        // had apart (#44508).
+        let strip = given(&|| flat([10.0, 0.0], [15.0, 5.0], 0.0));
+        out.push(("boundary_join, part of an edge", 125.0, 2, boundary_join(&left, &strip).expect("joined")));
         // A 2 mm cube without its top, closed by four quarters: the rim's edges split at their corners.
         let open = without(&boxed(v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0)), up);
         let lid = given(&|| {
@@ -964,7 +1272,8 @@ mod tests {
     }
 
     /// The operations made of routed ones refuse the same on another kernel's bodies as on
-    /// solidcore's, in the same words; where the kernel itself fails, its name is put before them.
+    /// solidcore's, in the same words, also where the kernel itself fails: a design's own kernel is
+    /// not named before each of them. The log names it, and so do a problem report and a crash report.
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn operations_made_of_routed_ones_refuse_the_same_on_another_kernel() {
@@ -973,14 +1282,7 @@ mod tests {
         assert!(want.iter().all(|w| w != "made"), "{want:?}");
         let work = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel));
         let got = work.run(|| refused_of_routed(hold));
-        assert_eq!(got.len(), want.len());
-        for (got, want) in got.iter().zip(&want) {
-            if want.starts_with("invalid input") {
-                assert_eq!(got, want);
-            } else {
-                assert!(got.contains("the kernel loopback failed") && got.contains(want.as_str()), "{got:?}, not {want:?}");
-            }
-        }
+        assert_eq!(got, want);
     }
 
     /// Outside work on one kernel a mesh body can stand beside a body another kernel holds: the
@@ -1119,6 +1421,243 @@ mod tests {
             assert!(want.history().is_some(), "{what}: solidcore names its faces");
             assert_eq!(got.history(), want.history(), "{what}");
         }
+    }
+
+    /// What a To Next found, its body left out: the outcome, the bodies and the face it names.
+    fn outcome(end: &ToNextEnd) -> String {
+        match end {
+            ToNextEnd::Stopped { hit, inside, .. } => format!("stopped at {hit:?}, inside {inside}"),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// Each operation that runs To Next, on bodies the kernel of the run makes, with a mesh in the
+    /// list before the body that counts: what it is, its outcome, and the bodies it made with their
+    /// volume or area.
+    fn to_next_runs() -> Vec<(&'static str, String, Vec<(f64, Body)>)> {
+        use cad_geom::plane_geom::{DirectedWall, WallFace};
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let boxed = |a: [f64; 3], b: [f64; 3]| crate::box_solid(v(a[0], a[1], a[2]), v(b[0], b[1], b[2])).expect("a box");
+        let corners = [v(4.0, 4.0, 5.0), v(6.0, 4.0, 5.0), v(4.0, 6.0, 5.0), v(4.0, 4.0, 7.0)];
+        let mesh = mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).expect("a mesh");
+        let up = v(0.0, 0.0, 1.0);
+        let column = boxed([0.0, 0.0, 0.0], [10.0, 10.0, 50.0]);
+        let aside = boxed([40.0, 40.0, 0.0], [50.0, 50.0, 10.0]);
+        let slab = boxed([-1.0, -1.0, 20.0], [11.0, 11.0, 22.0]);
+        let half = boxed([-1.0, -1.0, 20.0], [5.0, 11.0, 22.0]);
+        let high = boxed([-1.0, -1.0, 30.0], [11.0, 11.0, 32.0]);
+        let over_start = boxed([-1.0, -1.0, -5.0], [5.0, 11.0, 20.0]);
+        let mut runs = Vec::new();
+        let mut solid = |what, end: Result<ToNextEnd>, volume: f64| {
+            let end = end.unwrap_or_else(|e| panic!("{what}: {e}"));
+            let said = outcome(&end);
+            runs.push((what, said, if let ToNextEnd::Stopped { body, .. } = end { vec![(volume, *body)] } else { Vec::new() }));
+        };
+        solid("an extrude to the slab", extrude_to_next(&column, &[&aside, &mesh, &slab], up), 2000.0);
+        solid("an extrude past the side of a body", extrude_to_next(&column, &[&mesh, &half, &high], up), 0.0);
+        solid("an extrude part of which meets nothing", extrude_to_next(&column, &[&mesh, &half], up), 0.0);
+        solid("an extrude that starts partly inside", extrude_to_next(&column, &[&mesh, &over_start], up), 0.0);
+        solid("a cut that starts partly inside", cut_to_next(&column, &[&mesh, &over_start], up), 1000.0);
+        solid("an extrude with only a mesh in its way", extrude_to_next(&column, &[&mesh], up), 0.0);
+
+        // The wall of `a_drafted_wall_to_next_ends_at_the_first_body_however_far_it_would_run` in
+        // the solidcore adapter: 2 thick, up to y = 10, holding 400 (1 + 6.25 tan) mm3.
+        let wall = DirectedWall::new([v(0.0, 0.0, 0.0), v(20.0, 0.0, 0.0)], v(3.0, 4.0, 0.0), false).expect("a wall");
+        let near = boxed([-20.0, 10.0, -5.0], [60.0, 12.0, 5.0]);
+        for (what, degrees, closes) in [("a wall", 0.0_f64, false), ("a wall that widens", 2.0, false), ("a wall that closes", -2.0, true)] {
+            let angle = degrees.to_radians();
+            let lean = (degrees != 0.0).then(|| (wall.along() * -1.0, angle));
+            let (body, faces, end) = wall_to_next(&wall, 60.0, 2.0, lean, &[&mesh, &near]).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((body.face_count(), faces.contains(&WallFace::Far)), (faces.len(), !closes), "{what}: {faces:?}");
+            let said = format!("{faces:?}, {}", outcome(&end));
+            let ToNextEnd::Stopped { body: kept, .. } = end else { panic!("{what}: {said}") };
+            runs.push((what, said, vec![(400.0 * (1.0 + 6.25 * cad_geom::det::tan(angle)), *kept)]));
+        }
+        let (body, faces, end) = wall_to_next(&wall, 60.0, 2.0, None, &[&mesh]).expect("a wall with only a mesh in its way");
+        // 20 wide, 60 along the travel, of which 0.8 is square to the line, and 2 thick.
+        runs.push(("a wall with only a mesh in its way", format!("{faces:?}, {}", outcome(&end)), vec![(20.0 * 60.0 * 0.8 * 2.0, body)]));
+
+        let line = vec![Seg2::Line { a: solidcraft_kernel_api::Vec2::new(0.0, 0.0), b: solidcraft_kernel_api::Vec2::new(10.0, 0.0) }];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[line], 0.0, 50.0).expect("a sheet");
+        let across = boxed([-1.0, -1.0, 20.0], [11.0, 1.0, 22.0]);
+        let (kept, met) = stop_at_bodies(&sheet, &[&mesh, &across], &[v(0.0, 0.0, 0.0)], up).expect("a sheet to the body");
+        runs.push(("a sheet to the body", format!("{met}"), vec![(200.0, kept)]));
+        let (whole, met) = stop_at_bodies(&sheet, &[&mesh, &aside], &[v(0.0, 0.0, 0.0)], up).expect("a sheet past the body");
+        runs.push(("a sheet with nothing in its way", format!("{met}"), vec![(500.0, whole)]));
+
+        let under = (0..slab.face_count()).find(|&f| slab.planar_face(f).is_some_and(|p| (p.origin.z - 20.0).abs() < 1e-9 && p.normal().z < 0.0));
+        let under = under.expect("the slab's underside");
+        let on = |body: &Body, what| match face_split_if_on_face(body, &slab, under, v(5.0, 5.0, 20.0), &Plane::XY, 0.0, 50.0) {
+            Ok(parts) => (what, format!("{:?}", parts.as_ref().map(Vec::len)), parts.unwrap_or_default().into_iter().map(|p| (2000.0, p)).collect()),
+            Err(e) => panic!("{what}: {e}"),
+        };
+        runs.push(on(&column, "a prism onto a face"));
+        runs.push(on(&boxed([5.0, 0.0, 0.0], [15.0, 10.0, 50.0]), "a prism partly off the face"));
+        runs
+    }
+
+    /// On solidcore what runs To Next gives the outcomes and the shapes worked out by hand.
+    #[test]
+    fn to_next_gives_solidcores_shapes() {
+        let runs = to_next_runs();
+        for (what, _, made) in &runs {
+            for (want, body) in made {
+                let mass = crate::measure::measure_mass(body).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let got = if body.is_surface() { mass.area } else { mass.volume };
+                assert!((got - want).abs() < 1e-9 * want, "{what}: {got}, by hand {want}");
+                assert!(body.held_body().is_none(), "{what}: solidcore's own");
+            }
+        }
+        let said = |what: &str| runs.iter().find(|(w, ..)| *w == what).map(|(_, said, _)| said.as_str()).expect("a run of that name");
+        assert_eq!(said("an extrude to the slab"), "stopped at [2], inside false");
+        assert!(said("an extrude past the side of a body").starts_with("RunsOnPast { body: 1,"), "{runs:?}");
+        assert!(said("an extrude part of which meets nothing").starts_with("Missed"), "{runs:?}");
+        assert_eq!(said("an extrude that starts partly inside"), "Mixed");
+        assert_eq!(said("a cut that starts partly inside"), "stopped at [1], inside true");
+        assert_eq!(said("an extrude with only a mesh in its way"), "NoBody");
+        assert!(said("a wall with only a mesh in its way").ends_with("NoBody"), "{runs:?}");
+        assert_eq!((said("a sheet to the body"), said("a sheet with nothing in its way")), ("true", "false"));
+        assert_eq!((said("a prism onto a face"), said("a prism partly off the face")), ("Some(1)", "None"));
+    }
+
+    /// In work on another kernel that kernel runs them all and holds what they make: the same
+    /// outcomes, bodies and faces by our numbers (a mesh in the list is not handed to it, and still
+    /// counts), measures and histories as solidcore's.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn to_next_runs_on_the_kernel_that_holds_the_bodies() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let want = to_next_runs();
+        let got = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(to_next_runs);
+        assert_eq!(got.len(), want.len());
+        for ((what, got_said, got), (_, want_said, want)) in got.iter().zip(&want) {
+            assert_eq!((got_said, got.len()), (want_said, want.len()), "{what}");
+            for ((by_hand, got), (_, want)) in got.iter().zip(want) {
+                assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the kernel of the bodies holds it");
+                let mass = crate::measure::measure_mass(got).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let measured = if got.is_surface() { mass.area } else { mass.volume };
+                assert!((measured - by_hand).abs() < 1e-9 * by_hand, "{what}: {measured}, by hand {by_hand}");
+                assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+                assert_eq!(got.history(), want.history(), "{what}");
+            }
+        }
+    }
+
+    /// A kernel that takes none of them: its bodies are refused in work on it, a wall with nothing in
+    /// its way too, and solidcore does not run them in its place. Solidcore's own bodies still run.
+    #[test]
+    fn to_next_a_kernel_does_not_take_is_refused_in_its_work() {
+        use solidcraft_kernel_probe::ProbeKernel;
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let make = || [(0.0, 50.0), (20.0, 22.0)].map(|(low, high)| crate::box_solid(v(0.0, 0.0, low), v(10.0, 10.0, high)).expect("a box"));
+        let wall = cad_geom::plane_geom::DirectedWall::new([v(0.0, 0.0, 0.0), v(5.0, 0.0, 0.0)], v(0.0, 0.0, 1.0), false).expect("a wall");
+        let up = v(0.0, 0.0, 1.0);
+        let own = make();
+        crate::held_kernel::WorkKernel::only(std::sync::Arc::new(ProbeKernel)).run(|| {
+            let [column, slab] = &make();
+            for (what, refused) in [
+                ("extrude", extrude_to_next(column, &[slab], up).map(drop)),
+                ("cut", cut_to_next(column, &[slab], up).map(drop)),
+                ("wall", wall_to_next(&wall, 60.0, 2.0, None, &[slab]).map(drop)),
+                ("wall alone", wall_to_next(&wall, 60.0, 2.0, None, &[]).map(drop)),
+                ("sheet", stop_at_bodies(column, &[slab], &[v(0.0, 0.0, 0.0)], up).map(drop)),
+                ("face", face_split_if_on_face(column, slab, 0, v(5.0, 5.0, 20.0), &Plane::XY, 0.0, 50.0).map(drop)),
+            ] {
+                assert!(matches!(refused, Err(crate::KernelError::Refused { .. })), "{what}: {refused:?}");
+            }
+            assert_eq!(outcome(&extrude_to_next(&own[0], &[&own[1]], up).expect("solidcore's bodies")), "stopped at [0], inside false");
+        });
+    }
+
+    /// A kernel whose face ids are not our face numbers (the probe's boxes have ids of their own):
+    /// the face a To Next names, and what each face of a wall is, come back under our numbers. A
+    /// kernel that leaves a face of the wall unnamed, or names a face the body doesn't have, is
+    /// refused. The answers are made up; only whose faces they name counts.
+    #[test]
+    fn to_next_names_faces_by_our_numbers_whatever_the_kernels_ids() {
+        use cad_geom::plane_geom::{DirectedWall, WallFace};
+        use solidcraft_kernel_api::{HeldPrismEnds, HeldToNextEnd, HeldWall};
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        type Normal = solidcraft_kernel_api::record::Vec3;
+        fn v(x: f64, y: f64, z: f64) -> Normal {
+            Normal::new(x, y, z)
+        }
+        fn role(n: Normal) -> WallFace {
+            match (n.y.round(), n.z.round()) {
+                (-1.0, _) => WallFace::Start,
+                (1.0, _) => WallFace::Far,
+                (_, -1.0) => WallFace::Below,
+                (_, 1.0) => WallFace::Above,
+                _ => WallFace::End,
+            }
+        }
+        /// Each face of `body` by its kernel's id, with its normal.
+        fn faces(body: &dyn HeldBody) -> Vec<(u64, Normal)> {
+            let topology = body.topology().expect("a topology").expect("a topology");
+            let normal = |id: u64| {
+                let plane = body.face_plane(id).expect("a plane").expect("a plane").expect("flat");
+                Normal::from(plane.x).cross(Normal::from(plane.y))
+            };
+            topology.faces.iter().map(|f| (f.id, normal(f.id))).collect()
+        }
+        /// Names the underside of the last body it is given; leaves the last face of a wall unnamed
+        /// when `lapse` says so, and names a face no body has.
+        #[derive(Debug)]
+        struct Names {
+            lapse: bool,
+        }
+        impl HeldKernel for Names {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                ProbeKernel.backend()
+            }
+            fn prism_to_next(
+                &self,
+                _: &dyn HeldBody,
+                _: Option<&HeldPrismEnds>,
+                bodies: &[&dyn HeldBody],
+                _: Normal,
+                _: bool,
+            ) -> Option<std::result::Result<HeldToNextEnd, BackendError>> {
+                let Some(last) = bodies.last() else { return Some(Ok(HeldToNextEnd::NoBody)) };
+                let (under, _) = faces(*last).into_iter().find(|(_, n)| n.z < -0.5)?;
+                Some(Ok(HeldToNextEnd::RunsOnPast { body: bodies.len() - 1, face: if self.lapse { 1 } else { under } }))
+            }
+            fn straight_wall(
+                &self,
+                _: &DirectedWall,
+                _: f64,
+                _: f64,
+                _: Option<(Normal, f64)>,
+            ) -> Option<std::result::Result<HeldWall, BackendError>> {
+                let wall = std::sync::Arc::new(ProbeBox::new([0.0; 3], [10.0, 60.0, 2.0])?);
+                let mut named: Vec<_> = faces(&*wall).into_iter().map(|(id, n)| (id, role(n))).collect();
+                named.truncate(if self.lapse { 5 } else { 6 });
+                Some(Ok(HeldWall { wall, faces: named, tip: Vec::new() }))
+            }
+        }
+        let boxes = |low: f64, high: f64| crate::box_solid(v(0.0, 0.0, low), v(10.0, 10.0, high)).expect("a box");
+        let corners = [v(4.0, 4.0, 5.0), v(6.0, 4.0, 5.0), v(4.0, 6.0, 5.0), v(4.0, 4.0, 7.0)];
+        let mesh = mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).expect("a mesh");
+        let wall = DirectedWall::new([v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)], v(0.0, 1.0, 0.0), false).expect("a wall");
+        let up = v(0.0, 0.0, 1.0);
+        let [column, near, far] =
+            crate::held_kernel::WorkKernel::only(std::sync::Arc::new(ProbeKernel)).run(|| [boxes(0.0, 50.0), boxes(20.0, 22.0), boxes(30.0, 32.0)]);
+        let in_work = |lapse| crate::held_kernel::WorkKernel::only(std::sync::Arc::new(Names { lapse }));
+        in_work(false).run(|| {
+            let end = extrude_to_next(&column, &[&near, &mesh, &far], up).expect("an answer");
+            let ToNextEnd::RunsOnPast { body: 2, face } = end else { panic!("{end:?}") };
+            assert!(far.planar_face(face).expect("a flat face").normal().z < -0.5, "face {face} is not the underside");
+            let (body, roles, end) = wall_to_next(&wall, 60.0, 2.0, None, &[&mesh]).expect("a wall");
+            assert!(matches!(end, ToNextEnd::NoBody), "{end:?}");
+            let want: Vec<_> = (0..body.face_count()).map(|f| role(body.planar_face(f).expect("a flat face").normal())).collect();
+            assert_eq!((roles.len(), roles), (6, want));
+        });
+        in_work(true).run(|| {
+            let e = extrude_to_next(&column, &[&near], up).expect_err("a face the body doesn't have").to_string();
+            assert!(e.contains("names a face To Next that its body doesn't have"), "{e}");
+            let e = wall_to_next(&wall, 60.0, 2.0, None, &[]).expect_err("a face without a name").to_string();
+            assert!(e.contains("doesn't say what each face of a wall is"), "{e}");
+        });
     }
 
     /// The loft from the rim of one round body to the rim of another, 20 mm further up, and from
