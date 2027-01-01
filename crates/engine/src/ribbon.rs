@@ -24,9 +24,17 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
 /// The bulk fit and explicit-knot spline commands need data the Sketch tools cannot collect.
+/// The two plugin commands answer only the plugin that is running.
 /// [`destination`] gives none of these a place.
-pub const AGENT_ONLY: &[&str] =
-    &["sketch.solve", "sketch.move3d", "sketch.spline.control_knots", "sketch.spline.fit_tolerance", "view.toolbar_reset_all"];
+pub const AGENT_ONLY: &[&str] = &[
+    "plugin.own_grants",
+    "plugin.undo_own",
+    "sketch.solve",
+    "sketch.move3d",
+    "sketch.spline.control_knots",
+    "sketch.spline.fit_tolerance",
+    "view.toolbar_reset_all",
+];
 
 pub const SECTIONS: &[Section] = &[
     Section {

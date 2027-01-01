@@ -479,6 +479,9 @@ impl JointValues {
     fn read(v: &Value) -> Result<Self, String> {
         match v {
             Value::Array(items) => items.iter().try_for_each(JointValue::check).map(|()| JointValues(items.clone())),
+            // A lone number or non-blank text is read as a list of one, as the runtime takes it;
+            // a lone blank text (`""`) is not a value, as a `value` beside it would be needed.
+            value if !matches!(value, Value::String(t) if t.trim().is_empty()) => JointValue::check(value).map(|()| JointValues(vec![value.clone()])),
             _ => Err("`values` must be a list of joint values".into()),
         }
     }
@@ -817,6 +820,20 @@ pub struct CreateJointParams {
     /// or use joint.as_built, to keep a turned part where it is.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// Match two picked planar faces with the least movement of b, keeping a in place. Only
+    /// for a planar joint. Flip reverses the nearest facing; offset is measured from the side
+    /// where b lies. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_planar_faces: Option<bool>,
+    /// Match two circular or cylindrical references with a cylindrical joint. Keep a in place,
+    /// align the axes with the least turn of b, and leave sliding and turning along the axis.
+    /// Flip reverses the nearest facing. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_round_faces: Option<bool>,
+    /// Match a cylindrical wall and a planar face tangentially, keeping a at its current
+    /// placement and moving b. The gap is measured from the cylinder's surface. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_tangent_faces: Option<bool>,
     /// For a revolute joint, whether larger values turn b clockwise about a's z instead of
     /// anticlockwise; its limits and drives go along. Default: false.
     #[serde(default)]
@@ -888,6 +905,9 @@ impl<'de> Deserialize<'de> for CreateJointParams {
             value,
             limits,
             flip: flag(&m, "flip")?,
+            match_planar_faces: flag(&m, "match_planar_faces")?,
+            match_round_faces: flag(&m, "match_round_faces")?,
+            match_tangent_faces: flag(&m, "match_tangent_faces")?,
             reverse: flag(&m, "reverse")?,
             offset,
             offset_x,

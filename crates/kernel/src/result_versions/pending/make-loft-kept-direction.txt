@@ -1,0 +1,1 @@
+make: two guide rails losing a kept sizing direction use a consistent bounded turn through homothetic polygon sections (#42907)

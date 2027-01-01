@@ -239,6 +239,7 @@ pub(crate) mod mesh_lod;
 pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
+pub(crate) mod mirror_edges;
 pub(crate) mod model_annotations;
 pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
@@ -318,6 +319,8 @@ mod extrude_face_snap;
 #[cfg(test)]
 mod extrude_new_sketch_tests;
 mod extrude_preview;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod file_copy_tests;
 mod file_kind_start;
 mod file_load;
 mod file_picker;
@@ -1196,6 +1199,8 @@ pub struct SolveApp {
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
+    /// Face matching in Joint, remembered only while this app instance is running.
+    pub(crate) joint_match_faces: bool,
     /// Each command dialog's options and values as last applied (this session only).
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
@@ -1840,6 +1845,7 @@ impl SolveApp {
             ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),
+            joint_match_faces: false,
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
             last_text: None,
@@ -2876,11 +2882,20 @@ impl SolveApp {
             timeline::stop_playback(self);
         }
         let selection_changed = self.session.selection != selected_before
-            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.same_surface" | "select.invert" | "select.all");
+            || matches!(
+                id,
+                "select.set" | "select.clear" | "select.same_look" | "select.same_surface" | "select.components" | "select.invert" | "select.all"
+            );
         if done.is_ok() && selection_changed {
             self.tree.clear_folder_pick();
             if id == "select.set" {
                 sketch_attachment_ui::selection_picked(self);
+            }
+            // It replaces the selection: what was picked in the Browser before is not part of it,
+            // and Delete would take that too.
+            if id == "select.components" {
+                browser::let_go_of_picks(self);
+                self.tree.picked_components.clear();
             }
         }
         // Render focus already applies its semantic selection after clearing object picks.
@@ -3165,6 +3180,13 @@ impl SolveApp {
                             reason = &language.diagnostic(first)
                         );
                         self.set_localized_status(status, false);
+                    }
+                }
+                // Some of them may be in folded rows or hidden: say how many there are.
+                "select.components" => {
+                    if let Some(count) = v.get("selected").and_then(Value::as_u64) {
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        self.set_localized_status(tr!(language, "ui.instances_selected", count = &count.to_string()), false);
                     }
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
@@ -3463,6 +3485,7 @@ impl SolveApp {
             if !(explicit && sketch_palette::mode(self) == 1) {
                 sketch_palette::apply_mode(self, id, v);
             }
+            sketch_palette::apply_mirror(self, id, params.and_then(|p| p.get("sketch")), v);
             sketch_palette::apply_grid_choice(self, id);
         }
         // Settings profiles live in the app: the engine only checked the parameters.
@@ -3722,6 +3745,7 @@ impl SolveApp {
         if self.session.active_sketch.is_none() && self.ui.tab == "SKETCH" {
             self.tool = None;
         }
+        sketch_palette::end_left_mirror(self);
         workspace::sync_context(self);
     }
 
@@ -6886,6 +6910,7 @@ impl SolveApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         // The frame starts first: a frame stuck anywhere in its logic is written down (#32464).
         frame_watch::begin(self);
+        sketch_palette::end_left_mirror(self);
         if self.hovered_sketch_plane.is_some()
             && !solidcraft_ui_registry::rect_of("sketch_palette:plane").is_some_and(|rect| ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)))
         {
@@ -6998,6 +7023,7 @@ impl SolveApp {
             self.fitted = true;
         }
         self.now = ctx.input(|i| i.time);
+        plugin_events::read_clock(self);
         if self.cam.up != self.ui.up_axis {
             self.set_up_axis(self.ui.up_axis);
         }
@@ -7093,6 +7119,7 @@ impl SolveApp {
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
+        plugin_events::read_clock(self);
         if fresh_input {
             self.escape_owner = None;
             self.esc_handled = false;
@@ -7501,6 +7528,7 @@ impl SolveApp {
             issue_report::show(self, ui.ctx());
         }
         if !self.home.open {
+            keymap::show_first(self, ui.ctx());
             agent_cursor::paint(self, ui.ctx());
         }
         if self.file_picker_busy() {
@@ -7860,6 +7888,11 @@ impl SolveApp {
             // The design's text has the part where a release puts it, which a file operation holds.
             || (req.method == "document.export" && self.released.is_some() && self.file_operation_runs())
             || self.copy_read_answering_full(req, target)
+            || control_job::waits_for_a_file_copy(
+                req,
+                self.session.uid,
+                self.control_answering.iter().chain(&self.chat_jobs.answering).filter_map(control_job::file_copy_uid),
+            )
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.

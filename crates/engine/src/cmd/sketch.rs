@@ -424,7 +424,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection or text into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, sketch pattern, 3D curve or link ids] (a pattern's id deletes it with its copies, and its sources stay; a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection or text into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -1060,7 +1060,7 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
             Some(CurveKind::Line { .. }) => [line_pts(sk, i).map(|(a, b)| a.dist(b)), None],
             Some(CurveKind::Arc { .. }) => [sk.radius(i), arc_len(sk, i)],
             Some(CurveKind::Circle { .. }) => [sk.radius(i), None],
-            _ => [None; 2],
+            _ => [sk.lead_in_round(i).map(|(_, r)| r), None],
         }
     };
     (0..before.curves.len().min(after.curves.len()))
@@ -2214,7 +2214,11 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
         let warned = continuing.map_or_else(|| Some(std::sync::Arc::new(WarnedFeature::before(&s.model.results))), |entry| entry.warned.clone());
         let model = continuing.map_or_else(|| restore_marker.map(|_| s.model.state()), |entry| entry.model.clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) });
+        let mut entry = SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) };
+        if let Some(first) = continuing {
+            entry.by_pick = first.by_pick.clone();
+        }
+        s.sketch_entry = Some(entry);
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2247,6 +2251,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
+        by_pick: std::sync::Arc::new(s.counted_with_a_body_per_pick()),
         warned: None,
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
@@ -2311,12 +2316,16 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // After a cancel or an undo the design's id counter is behind the ids given out, and
         // Create Sketch raises it before the entry is taken: that step then holds the entry's
-        // design with the older counter (#30199).
+        // design with the older counter (#30199). In an older design Create Sketch also marks the
+        // features whose bodies are named by pick from then on (#42077).
         let entry_state = |doc: &std::sync::Arc<solidcraft_doc::Document>| {
             std::sync::Arc::ptr_eq(doc, &entry.doc)
-                || (doc.next_id < entry.doc.next_id && {
+                || (doc.next_id <= entry.doc.next_id && {
                     let mut raised = (**doc).clone();
                     raised.next_id = entry.doc.next_id;
+                    for f in &mut raised.features {
+                        f.names_by_pick |= entry.doc.feature(f.id).is_some_and(|marked| marked.names_by_pick);
+                    }
                     raised == *entry.doc
                 })
         };
@@ -2392,6 +2401,7 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
             keep_edit_history(s, &entry, marker);
         }
         if restore {
+            let marker = marker_in(marker, &entry.doc, &s.doc);
             restore_history_marker(s, marker);
         }
         s.selection.clear();
@@ -2450,20 +2460,35 @@ fn edit_history_start(s: &Session, entry: &SketchEntry) -> Option<usize> {
 fn keep_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usize>) {
     let Some(start) = edit_history_start(s, entry) else { return };
     // Each snapshot stands alone. Skip just the intermediate edits that cannot be closed.
-    s.undo.extract_if(start.., |step| !complete_edit_step(step, marker)).for_each(drop);
-    complete_redo_steps(&mut s.redo, entry.sketch, marker);
+    s.undo.extract_if(start.., |step| !complete_edit_step(step, entry, marker)).for_each(drop);
+    complete_redo_steps(&mut s.redo, entry, marker);
+}
+
+/// The place `marker` in the timeline of the design `entered` for an edit, in `now`: a Break or Trim adds a
+/// Rotate step for a new piece of a frame member right after the member's own (#42978).
+fn marker_in(marker: Option<usize>, entered: &solidcraft_doc::Document, now: &solidcraft_doc::Document) -> Option<usize> {
+    let mut marker = marker?;
+    if now.features.len() != entered.features.len() {
+        let known: std::collections::HashSet<u64> = entered.features.iter().map(|f| f.id).collect();
+        for (at, _) in now.features.iter().enumerate().filter(|(_, f)| !known.contains(&f.id)) {
+            if at <= marker {
+                marker = marker.saturating_add(1);
+            }
+        }
+    }
+    Some(marker)
 }
 
 /// Normalize retained redo snapshots from a finished sketch edit, dropping any model redo step
 /// (and further-future model redo steps built on it) whose open patterned seed cannot close
 /// cleanly so Redo can never restore a detached pattern copy.
-fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Option<usize>) {
+fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, entry: &SketchEntry, marker: Option<usize>) {
     let mut poisoned_model = false;
     let mut keep = vec![true; redo.len()];
     for (step, retain) in redo.iter_mut().zip(&mut keep).rev() {
         if poisoned_model && step.part.is_none() {
             *retain = false;
-        } else if step.active_sketch == Some(sketch) && !complete_edit_step(step, marker) {
+        } else if step.active_sketch == Some(entry.sketch) && !complete_edit_step(step, entry, marker) {
             *retain = false;
             poisoned_model = true;
         }
@@ -2478,10 +2503,10 @@ fn complete_redo_steps(redo: &mut Vec<crate::Snapshot>, sketch: u64, marker: Opt
 
 /// A step of a finished sketch's edit describes the whole design: the temporary rollback the
 /// edit used is undone with it, and the sketch is closed, as another edit left it.
-fn complete_edit_step(step: &mut crate::Snapshot, marker: Option<usize>) -> bool {
+fn complete_edit_step(step: &mut crate::Snapshot, entry: &SketchEntry, marker: Option<usize>) -> bool {
     use std::sync::Arc;
     let doc = Arc::make_mut(&mut step.doc);
-    doc.marker = marker.filter(|m| *m < doc.features.len());
+    doc.marker = marker_in(marker, &entry.doc, doc).filter(|m| *m < doc.features.len());
     // A drawing step restores only its drawing, never this model sketch.
     if step.part.is_none() && !super::sketch_group::try_close_open_groups(doc) {
         return false;
@@ -2504,7 +2529,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
     let mut before = (*entry.doc).clone();
     before.marker = marker.filter(|m| *m < before.features.len());
     let mut after = (*s.doc).clone();
-    after.marker = marker.filter(|m| *m < after.features.len());
+    after.marker = marker_in(marker, &entry.doc, &after).filter(|m| *m < after.features.len());
     let section = s.undo.get(start..).unwrap_or_default().iter().find_map(|snap| snap.section.clone()).filter(|was| *was != s.section_state());
     let changed = before != after
         || entry.pending_moves != s.pending_moves
@@ -2518,6 +2543,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             id: crate::StepId::next(),
             label: "Edit Sketch".into(),
             steps: folded_steps,
+            plugin_owner: None,
             doc: Arc::new(before),
             active_sketch: None,
             sketching_view: None,
@@ -2542,7 +2568,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
     }
     // Redo of a step undone while editing must not reopen a finished temporary rollback or
     // normalize an unclosable open patterned seed into a detached pattern.
-    complete_redo_steps(&mut s.redo, entry.sketch, marker);
+    complete_redo_steps(&mut s.redo, entry, marker);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4324,7 +4350,7 @@ fn collapsed(before: &Sketch, after: &Sketch) -> bool {
     let size = |sk: &Sketch, i: usize| match sk.curves.get(i).map(|c| &c.kind) {
         Some(CurveKind::Line { .. }) => line_pts(sk, i).map(|(a, b)| a.dist(b)),
         Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => sk.radius(i),
-        _ => None,
+        _ => sk.lead_in_round(i).map(|(_, r)| r),
     };
     (0..before.curves.len()).any(|i| match (size(before, i), size(after, i)) {
         (Some(b), Some(a)) => b > 1e-6 && a < b * 1e-3,
@@ -5609,6 +5635,8 @@ fn equal_kind(sk: &Sketch, a: usize, b: usize, cmd: &str) -> Result<ConstraintKi
         Some(CurveKind::Line { .. }) => Some(Size::Length),
         Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => Some(Size::Radius),
         Some(CurveKind::Ellipse { .. }) => Some(Size::HalfAxes),
+        // A curvature-continuous round has a radius as an arc does.
+        Some(kind) if kind.lead_in().is_some() => Some(Size::Radius),
         _ => None,
     };
     match (size(a), size(b)) {
@@ -6598,7 +6626,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 }
             }
             ((None, Some(c)), None) => {
-                let r = sk.radius(c).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
+                let r = sk.round_radius(c).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
                 let diameter = ty == "diameter" || (ty != "radius" && is_circle(c));
                 if diameter { (ConstraintKind::Diameter { c, value: 2.0 * r }, 2.0 * r) } else { (ConstraintKind::Radius { c, value: r }, r) }
             }
@@ -7609,6 +7637,8 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         let mut curves = Vec::new();
         let mut points = Vec::new();
         let mut cons = Vec::new();
+        let mut removed_patterns: Vec<String> = Vec::new();
+        let mut copy_points = Vec::new();
         // 3D constraints and curves (#10608) go after the loop, so a curve and its own
         // constraint can be deleted together.
         let (mut wire_cons, mut wires) = (Vec::new(), Vec::new());
@@ -7639,10 +7669,26 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             } else if sk.groups.iter().any(|b| &b.id == id) {
                 // A group's id ungroups it: its curves stay, as plain geometry.
                 sk.ungroup(id)?;
+            } else if let Some(pattern) = sk.patterns.iter().find(|pattern| &pattern.id == id) {
+                // A pattern goes with its copies and their relations; its sources stay (#12081).
+                removed_patterns.push(id.clone());
+                for instance in &pattern.instances {
+                    curves.extend(instance.curves.iter().filter_map(|c| sk.curve_index(c)));
+                    copy_points.extend(instance.points.iter().filter_map(|(_, q)| sk.point_index(q)));
+                    cons.extend(instance.constraints.iter().cloned());
+                }
+                // Its spacing dimension names the pattern, not a copy.
+                let spacing = sk.constraints.iter().filter(|c| matches!(&c.kind, ConstraintKind::PatternSpacing { pattern, .. } if pattern == id));
+                cons.extend(spacing.map(|c| c.id.clone()));
             } else {
                 return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
             }
         }
+        // A copy's point that a curve which stays is drawn from stays with it: removing the point
+        // would take that curve along.
+        let kept_points: std::collections::BTreeSet<usize> =
+            sk.curves.iter().enumerate().filter(|(i, _)| !curves.contains(i)).flat_map(|(_, c)| c.kind.point_ids()).collect();
+        points.extend(copy_points.into_iter().filter(|q| !kept_points.contains(q)));
         super::sketch_group::refuse_open_axis(sk, &curves, &points, cmd)?;
         // A group whose axis goes is ungrouped first, while its axis still gives its size.
         let ungrouping: Vec<String> = sk
@@ -7698,6 +7744,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             points = named_points.iter().filter_map(|id| sk.point_index(id)).collect();
         }
         sk.constraints.retain(|c| !cons.contains(&c.id));
+        sk.patterns.retain(|pattern| !removed_patterns.contains(&pattern.id));
         let (kept, mut broken) =
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
         // The source edge's name of each curve of a link that stays, by curve id, while its names
