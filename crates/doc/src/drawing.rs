@@ -2045,6 +2045,7 @@ impl Drawing {
             font: _,
             line_group: _,
             line_weights: _,
+            line_colours: _,
             text_height: _,
             tangent_edges: _,
             centre_style: _,
