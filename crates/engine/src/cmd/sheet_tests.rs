@@ -5198,6 +5198,21 @@ fn a_flat_doubled_at_a_second_corner_names_both_corners() {
     assert!(both.contains("(4.250, 3.000, ") && both.contains("(95.750, 3.000, ") && both.contains(" 42.000 mm²"), "{both}");
 }
 
+/// A mirrored copy of a flange is built as a flange of its own is, and says what it doubles too: the
+/// same plate as above, its flange on the edge along y copied onto the opposite edge.
+#[test]
+fn a_mirrored_flange_says_that_its_copy_doubles_the_flat() {
+    let mut s = flange_set_back_beside_another(2.5);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 25, "start_setback": 2.5, "end_setback": 2.5}));
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 40, 2]], "height": 20, "name": "Side"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Side"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
+    let both = lies_over(&s).unwrap_or_else(|| panic!("{:?}", s.model.results));
+    assert!(both.contains("(4.250, 3.000, ") && both.contains("(95.750, 3.000, ") && both.contains(" 42.000 mm²"), "{both}");
+    assert_eq!(both.matches(solidcraft_doc::LIES_OVER_ITSELF).count(), 1, "said once: {both}");
+}
+
 /// Unfolded with one of its walls held in place, the flat lies in the wall's plane, so the doubled
 /// metal is somewhere else: still the same metal, which only the feature that doubled it speaks of.
 /// A plate 100 x 80 with a wall along one edge, drawn as one contour; on its far edge a flange set
