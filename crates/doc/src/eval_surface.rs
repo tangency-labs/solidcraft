@@ -1904,7 +1904,7 @@ pub(super) fn eval(
                     })
                     .collect();
                 let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
-                let made = crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                let made = crate::eval::along_loft_rails(doc, st, rails, f.component, start, &planes, |rails| {
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
                         kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit, homogeneous_spacing, *steady_halves)?
@@ -2001,7 +2001,7 @@ pub(super) fn eval(
                 };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
-                crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                crate::eval::along_loft_rails(doc, st, rails, f.component, start, &planes, |rails| {
                     Ok(kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?)
                 })?
             };

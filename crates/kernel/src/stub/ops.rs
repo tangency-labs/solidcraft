@@ -932,6 +932,14 @@ pub fn path_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
     refused("path polyline")
 }
 
+/// A loft's guide rail as a polyline.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_rail_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
+    refused("loft rail polyline")
+}
+
 /// [`path_polyline`] with exact interior crossings on `planes`.
 ///
 /// # Errors

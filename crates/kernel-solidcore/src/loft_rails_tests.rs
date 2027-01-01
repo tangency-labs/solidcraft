@@ -2,7 +2,7 @@
 //! between two equal circles makes the solid of revolution of the rail, a stretching rail widens
 //! squares one way only, two rails carry the sections between them, a sheet loft of lines follows
 //! its rail, six rails around a cylinder make their solid of revolution, six rails carry a square
-//! into a slot; and rails the loft cannot follow are refused.
+//! into a slot, a loft along a body's curved side cuts, joins and intersects it; and rails the loft cannot follow are refused.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -11,9 +11,9 @@ use solidcraft_geom::ArcMap;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
-use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
-use crate::{KernelError, RailFit, loft, loft_sheet_with_rails, loft_with_rails, measure};
+use crate::{KernelError, RailFit, extrude, loft, loft_sheet_with_rails, loft_with_rails, measure};
 
 fn at(z: f64) -> Plane {
     Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y }
@@ -1304,6 +1304,137 @@ fn a_hull_side_follows_a_stem_that_turns_tightly() {
             assert!(worst < 0.5, "{fit:?}: the {name} is {worst:.3} mm off the loft at {p:?}");
         }
     }
+}
+
+/// The sketch curve `seg` at height `z` as the rail a loft follows.
+fn along(seg: Seg2, z: f64) -> Vec<Vec3> {
+    crate::loft_rail_polyline(&[crate::PathSeg::Curve { plane: at(z), seg }]).unwrap()
+}
+
+/// A groove lofted along a board's curved side (#36616), its two rails drawn on the curve the
+/// side is made from: a spline, and an arc. The loft lies inside the board, so joining it adds
+/// nothing, cutting it takes its volume and what the two share is the loft; and every point of
+/// the rails is on the loft's wall within the kernel's zone tolerance (1e-5 mm). With the rails
+/// as chords 0.01 mm wide the wall wove about the side, some micrometres in and out, and the cut
+/// was refused.
+#[test]
+fn a_loft_along_a_curved_side_cuts_joins_and_intersects_the_body_beside_it() {
+    use crate::BoolOp;
+    let v = Vec2::new;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let upright = |origin: Vec2, x: Vec2| Plane { origin: Vec3::new(origin.x, origin.y, 0.0), x: Vec3::new(x.x, x.y, 0.0), y: Vec3::Z };
+    let spline = Seg2::Cubic { p0: v(0.0, 0.0), p1: v(40.0, 0.0), p2: v(60.0, 30.0), p3: v(100.0, 30.0) };
+    let board = vec![
+        spline,
+        line(v(100.0, 30.0), v(120.0, 30.0)),
+        line(v(120.0, 30.0), v(120.0, 100.0)),
+        line(v(120.0, 100.0), v(-20.0, 70.0)),
+        line(v(-20.0, 70.0), v(-20.0, 0.0)),
+        line(v(-20.0, 0.0), v(0.0, 0.0)),
+    ];
+    // Square to the spline at its start and at t = 0.7, where it is at (68.32, 23.52) and runs
+    // along (0.928882, 0.370377).
+    let on_spline = [upright(Vec2::ZERO, v(0.0, 1.0)), upright(v(68.32, 23.52), v(-0.370377, 0.928882))];
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 100.0, start: 0.0, sweep: PI / 2.0 };
+    let quarter = vec![line(Vec2::ZERO, v(100.0, 0.0)), arc, line(v(0.0, 100.0), Vec2::ZERO)];
+    let on_arc = [0.35f64, 1.2].map(|a| v(a.det_cos(), a.det_sin())).map(|out| upright(out * 100.0, out * -1.0));
+    let section = Loop2::polygon(&[v(0.0, 0.0), v(12.0, 8.6), v(0.0, 8.6)]);
+    // The spline's outline by the shoelace formula, its curve by the integral of the cubic.
+    for (what, side, outline, planes, area) in [("spline", spline, board, on_spline, 9800.0), ("arc", arc, quarter, on_arc, 2500.0 * PI)] {
+        let region = Region2 { outer: Loop2 { segs: outline }, holes: Vec::new() };
+        let board = extrude(&at(0.0), &[region], 0.0, 8.6).unwrap().remove(0);
+        let rails = [along(side, 0.0), along(side, 8.6)];
+        let loft = loft_with_rails(&planes.map(|p| (p, section.clone())), &rails, RailFit::Scale).unwrap();
+        let (low, high) = (planes[0].origin, planes[1].origin);
+        let between = |p: &&Vec3| (p.x - low.x) * (p.x - high.x) <= 0.0;
+        for p in rails.iter().flatten().filter(between).step_by(97) {
+            assert!(off_walls(&loft, *p) < 1e-5, "{what}: the rail is {} mm off the wall at {p:?}", off_walls(&loft, *p));
+        }
+        let (whole, part) = (volume(&board), volume(&loft));
+        assert!(close(whole, area * 8.6, 1e-6), "{what}: {whole}");
+        for (op, want) in [(BoolOp::Cut, whole - part), (BoolOp::Union, whole), (BoolOp::Intersect, part)] {
+            let got = crate::boolean(&board, &loft, op).unwrap_or_else(|e| panic!("{what}: {op:?}: {e}")).unwrap();
+            assert!(close(volume(&got), want, 1e-6), "{what}: {op:?}: {} mm³, wanted {want}", volume(&got));
+        }
+    }
+}
+
+/// Grooves lofted along other boards' curved sides, each square to the spline (0, 0), (`x1`, 0),
+/// (`x2`, `y`), (100, `y`) at its start and at `t`, `h` high and `w` wide. Along two rails the
+/// second one was refused ("another entity is already related to the other one") while the wall
+/// strayed from the side by almost the kernel's zone tolerance. Along one rail, the side's lower
+/// edge, the wall leans off the side: these cut with the stations a railed loft always had, and
+/// were refused ("the merge put a face in the wrong sector there") with more of them. What is left
+/// of the board and what it shares with the groove add up to the board.
+#[test]
+fn grooves_along_curved_sides_cut_with_two_rails_and_with_one() {
+    use crate::BoolOp;
+    let v = Vec2::new;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    for (two, x1, x2, y, h, t, w) in [
+        (true, 43.25, 57.04, 19.2, 12.5, 0.62, 6.42),
+        (true, 43.13, 55.8, 27.98, 8.93, 0.94, 5.1),
+        (false, 39.72, 53.27, 35.69, 11.18, 0.69, 7.13),
+        (false, 40.92, 61.81, 35.84, 12.06, 0.86, 7.83),
+        (false, 48.15, 61.53, 16.7, 8.1, 0.81, 4.41),
+    ] {
+        let what = format!("({x1}, 0), ({x2}, {y}), {h} high, t = {t}, {w} wide");
+        let [p1, p2, p3] = [v(x1, 0.0), v(x2, y), v(100.0, y)];
+        let side = Seg2::Cubic { p0: Vec2::ZERO, p1, p2, p3 };
+        let round = [p3, v(120.0, y), v(120.0, 100.0), v(-20.0, 70.0), v(-20.0, 0.0), Vec2::ZERO];
+        let segs = std::iter::once(side).chain(round.windows(2).map(|w| line(w[0], w[1]))).collect();
+        let board = extrude(&at(0.0), &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, h).unwrap().remove(0);
+        let u = 1.0 - t;
+        let on = p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t);
+        let d = p1 * (3.0 * u * u) + (p2 - p1) * (6.0 * u * t) + (p3 - p2) * (3.0 * t * t);
+        let d = d * (1.0 / d.len());
+        let upright = |o: Vec2, x: Vec2| Plane { origin: Vec3::new(o.x, o.y, 0.0), x: Vec3::new(x.x, x.y, 0.0), y: Vec3::Z };
+        // The floor: the arc from the side's foot to the outer top corner, through a point below
+        // their chord.
+        let (top, mid) = (v(w, h), v(w * 0.5436, h * 0.3953));
+        let (mm, tt) = (mid.x * mid.x + mid.y * mid.y, top.x * top.x + top.y * top.y);
+        let den = 2.0 * (mid.x * top.y - top.x * mid.y);
+        let center = v((mm * top.y - tt * mid.y) / den, (mid.x * tt - top.x * mm) / den);
+        let start = (-center.y).det_atan2(-center.x);
+        let sweep = ((top.y - center.y).det_atan2(top.x - center.x) - start).rem_euclid(2.0 * PI);
+        let floor = Seg2::Arc { center, radius: center.len(), start, sweep };
+        let section = Loop2 { segs: vec![floor, line(top, v(0.0, h)), line(v(0.0, h), Vec2::ZERO)] };
+        let sections = [upright(Vec2::ZERO, v(0.0, 1.0)), upright(on, v(-d.y, d.x))].map(|p| (p, section.clone()));
+        let rails = if two {
+            vec![along(side, 0.0), along(side, h)]
+        } else {
+            vec![crate::path_polyline(&[crate::PathSeg::Curve { plane: at(0.0), seg: side }]).unwrap()]
+        };
+        let groove = loft_with_rails(&sections, &rails, RailFit::Scale).unwrap();
+        let made = |op: BoolOp| volume(&crate::boolean(&board, &groove, op).unwrap_or_else(|e| panic!("{what}: {op:?}: {e}")).unwrap());
+        let (whole, left, shared) = (volume(&board), made(BoolOp::Cut), made(BoolOp::Intersect));
+        assert!(close(left + shared, whole, 1e-6), "{what}: {left} left and {shared} cut of {whole}");
+        if two {
+            assert!(close(shared, volume(&groove), 1e-6), "{what}: the groove lies in the board");
+        }
+    }
+}
+
+/// A rail drawn with a corner, or one long enough to need more points than a rail may have, is
+/// still taken: its polyline keeps the corner, and a longer one is followed more loosely.
+#[test]
+fn a_rails_polyline_keeps_its_corners_and_stays_within_the_most_points() {
+    let v = Vec2::new;
+    let corner = [
+        crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) },
+        crate::PathSeg::Line { a: Vec3::new(0.0, 0.0, 10.0), b: Vec3::new(5.0, 0.0, 20.0) },
+    ];
+    let points = crate::loft_rail_polyline(&corner).unwrap();
+    assert_eq!(points, [Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), Vec3::new(5.0, 0.0, 20.0)]);
+    // Half turns of radius r: π / (2 acos(1 − tol / r)) chords. At 100 m that is 351 000 at
+    // 1e-6 mm, 111 000 at 1e-5 and 35 125 at 1e-4, the first under the most points; at 10 km
+    // even 1e-3 mm takes 111 000, so the path's own polyline is taken.
+    for (radius, points) in [(1e5, 35_000..35_250), (1e7, 100..5_000)] {
+        let long = along(Seg2::Arc { center: v(0.0, 0.0), radius, start: 0.0, sweep: PI }, 0.0);
+        assert!(points.contains(&long.len()), "{radius}: {}", long.len());
+        assert!(long.last().unwrap().dist(Vec3::new(-radius, 0.0, 0.0)) < 1e-6);
+    }
+    assert!(crate::loft_rail_polyline(&[]).is_err());
 }
 
 /// The box around the control points of every face's surface and every edge's curve of `b`'s

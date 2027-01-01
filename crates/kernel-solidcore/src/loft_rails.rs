@@ -15,8 +15,8 @@
 //! #38029).
 //! At the sections the move is none,
 //! so the sections and the loft's caps stay exactly as drawn; the loft's smooth surfaces then run
-//! through the sections and the stations together. The stations are evenly spaced, twice as
-//! many in a span where the surface would stray from a rail between them ([`spaced`]). With
+//! through the sections and the stations together. The stations are evenly spaced, as
+//! many in a span as keep the surface on its rails between them ([`spaced`]). With
 //! [`RailFit::Stretch`], where the stations are turned over the whole height and doing so about the
 //! loft's direction would lose more than a hundredth of the volume, or they turn too far from one to
 //! the next, they are turned about the planes' normal and spaced by how far they turn and change
@@ -38,16 +38,19 @@ use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
 /// Most curves a railed loft is skinned through per column, sections and even stations together;
-/// [`spaced`] doubles a span's stations where the loft would stray from a rail between them.
+/// [`spaced`] halves the gaps between a span's stations where the loft would stray from a rail
+/// between them.
 pub(crate) const MAX_WIRES: usize = 33;
 /// Most stations between two sections.
 pub(crate) const MAX_PER_SPAN: usize = 15;
 /// Steps between two even stations at which the rails are followed, to find where the loft would
 /// stray from them between stations ([`spaced`]).
-const TRACK_STEPS: usize = 8;
-/// Fewest steps from one station to the next, a quarter of an even gap: at most 63 stations
-/// between two sections.
-const FINEST_STEP: usize = 2;
+const TRACK_STEPS: usize = 16;
+/// Fewest of those steps between two stations: one is left between them to follow the rails at.
+const CLOSEST_STATIONS: usize = 2;
+/// Fewest steps from one station to the next where stretched stations are placed by how far they
+/// turn, a quarter of an even gap: at most 63 stations between two sections.
+const FINEST_STEP: usize = 4;
 /// How much of its volume a loft may lose or gain by stations that lean out of the planes of its
 /// sections, as a share of what they hold turned in those planes, before they are turned there.
 /// More of the leaning stations do not mend it: they close in on another solid.
@@ -605,6 +608,12 @@ fn railed_ending(
     }
     let normals = section_normals(sections, |v| middle(v).ok().map(|(_, d)| d), &along);
     let spans = count - 1;
+    // How closely the loft keeps to two rails where stations can: within what the kernel takes for
+    // one surface, so that a wall between them along a face drawn on the same curves lies on it
+    // (#36616). One rail holds only one edge of a wall, so more stations would not bring the rest
+    // of it onto such a face. Three or more warp each station. Both keep to the loft's own tolerance.
+    let follow =
+        if rails.len() != 2 { f64::INFINITY } else { solidcore_ops::sweep::zone_tolerance().map_err(|e| fail(&format!("zone tolerance: {e}")))? };
     let per = (MAX_WIRES.saturating_sub(count) / spans).clamp(1, MAX_PER_SPAN);
     let mut out = Vec::with_capacity(count + spans * per);
     let mut out_along = Vec::with_capacity(count + spans * per);
@@ -733,7 +742,7 @@ fn railed_ending(
                 .collect::<Result<Vec<(f64, Guided)>>>()?;
             Ok((stations, places))
         };
-        let mut step = spaced(&tracks, per, 0.5 * tol, at);
+        let mut step = spaced(&tracks, per, 0.5 * tol, follow, at);
         let (mut stations, mut places) = place(step)?;
         let rows = if many {
             stations.iter().map(|(_, g)| warped(&g.station, &g.gs, &g.pairs, g.normal, size, fit)).collect::<Result<Vec<_>>>()?
@@ -947,25 +956,50 @@ fn moved(
 /// stations and the sections are interpolated by the cubic at their fractions, and compared
 /// with the rail's track at every step between.
 ///
+/// The gaps are then halved, down to [`CLOSEST_STATIONS`] steps, until the loft strays from no
+/// rail by more than a tenth of `follow`, or by more than `follow` where that is as close as it gets. Where no even stations get that close (a rail with a corner, or
+/// one given as a coarse polyline) the span keeps the stations it had before that.
+///
 /// The stations stay evenly spaced: closer stations in one gap than in the next make the skin
 /// through them double back on itself, which the surface loft refuses. On the hull sides in the
-/// tests, one extra station in the middle of a gap already does. The stations are doubled only
+/// tests, one extra station in the middle of a gap already does. Stations are added only
 /// where every rail moves on by more than `tol` from each of them to the next ([`runs_on`]).
-fn spaced(tracks: &[Vec<Vec3>], per: usize, tol: f64, at: impl Fn(usize) -> f64) -> usize {
-    let even: Vec<usize> = (0..=per + 1).map(|q| q * TRACK_STEPS).collect();
-    let params: Vec<f64> = even.iter().map(|&s| at(s)).collect();
-    let strays = tracks.iter().any(|track| {
-        let Some(pts) = even.iter().map(|&s| track.get(s).map(|p| [p.x, p.y, p.z, 1.0])).collect::<Option<Vec<[f64; 4]>>>() else { return false };
-        // Interpolation through increasing fractions fails only on input the steps cannot hold;
-        // the even stations then stay alone.
-        let Ok(cubic) = CurveN::interpolate(&params, &pts, pts.len().saturating_sub(1).min(3)) else { return false };
-        even.windows(2).any(|w| {
-            (w[0] + 1..w[1])
-                .any(|s| cubic.eval(at(s)).zip(track.get(s)).is_some_and(|(([x, y, z, h], _), q)| q.dist(Vec3::new(x / h, y / h, z / h)) > tol))
+fn spaced(tracks: &[Vec<Vec3>], per: usize, tol: f64, follow: f64, at: impl Fn(usize) -> f64) -> usize {
+    let steps = TRACK_STEPS * (per + 1);
+    // Whether the cubic through every rail's points at each `step`-th step strays from its track
+    // by more than `tol` at an `every`-th step between.
+    let strays = |step: usize, every: usize, tol: f64| {
+        let fits: Vec<usize> = (0..=steps).step_by(step).collect();
+        let params: Vec<f64> = fits.iter().map(|&s| at(s)).collect();
+        tracks.iter().any(|track| {
+            let Some(pts) = fits.iter().map(|&s| track.get(s).map(|p| [p.x, p.y, p.z, 1.0])).collect::<Option<Vec<[f64; 4]>>>() else {
+                return false;
+            };
+            // Interpolation through increasing fractions fails only on input the steps cannot
+            // hold; the even stations then stay alone.
+            let Ok(cubic) = CurveN::interpolate(&params, &pts, pts.len().saturating_sub(1).min(3)) else { return false };
+            fits.windows(2).any(|w| {
+                (w[0]..w[1])
+                    .step_by(every)
+                    .skip(1)
+                    .any(|s| cubic.eval(at(s)).zip(track.get(s)).is_some_and(|(([x, y, z, h], _), q)| q.dist(Vec3::new(x / h, y / h, z / h)) > tol))
+            })
         })
-    });
+    };
+    let moves = |step: usize| runs_on(tracks, per, step, tol);
     let half = TRACK_STEPS / 2;
-    if strays && runs_on(tracks, per, half, tol) { half } else { TRACK_STEPS }
+    // Looked for at every other step, so that lofts which only hold `tol` (one rail, or three or
+    // more) keep the stations they always had.
+    let coarse = if strays(TRACK_STEPS, 2, tol) && moves(half) { half } else { TRACK_STEPS };
+    // The fewest stations that hold the loft on its rails, where even stations can: to a tenth of
+    // `follow`, as closely as the rails themselves are drawn, or else to `follow`. A wall that
+    // strays by all of `follow` is only just on the face beside it, and a cut there can be refused.
+    let holds = [0.1 * follow, follow].into_iter().find_map(|within| {
+        std::iter::successors(Some(coarse), |step| Some(step / 2))
+            .take_while(|&step| step >= CLOSEST_STATIONS && (step == coarse || moves(step)))
+            .find(|&step| !strays(step, 1, within))
+    });
+    holds.unwrap_or(coarse)
 }
 
 /// The stations of a span `step` steps of its rails' tracks apart, between its `per` even ones

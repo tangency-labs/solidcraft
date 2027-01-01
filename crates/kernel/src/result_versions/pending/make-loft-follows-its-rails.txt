@@ -1,0 +1,1 @@
+make: a loft along two guide rails keeps to them within the kernel's tolerance, so its wall lies on a face drawn along the same curves (#36616)
