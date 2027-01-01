@@ -8464,6 +8464,27 @@ fn both_sides_of_an_arc_follow_a_new_distance_when_one_has_a_size() {
     }
 }
 
+/// A line of its own touches the circle and has an offset 4 mm outside (#46120). A new distance of the
+/// circle's offset moves the circle, the circle moves the line, and the line's offset follows too. It
+/// stayed where it was, 1 mm beside the line at 8 mm.
+#[test]
+fn the_offset_of_a_line_that_touches_the_circle_follows_a_new_distance() {
+    let mut s = circle_with_offsets(&[("mid", json!("wall"), json!({"side": [0, 0]}))]);
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "radius", "value": 30}));
+    run(&mut s, "sketch.line", json!({"points": [[35, -10], [35, 10]], "infer": false, "ids": ["side"]}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": "side"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "mid", "b": "side"}));
+    run(&mut s, "sketch.offset", json!({"curves": ["side"], "distance": 4, "side": [60, 0]}));
+    for d in [5.0, 8.0, 3.0] {
+        run(&mut s, "parameters.change", json!({"name": "wall", "expression": format!("{d} mm")}));
+        let sk = sketch(&s);
+        for (line, want) in [("side", 30.0 + d), ("l1", 34.0 + d)] {
+            let x = sk.point(sk.resolve_point(&format!("{line}.start")).unwrap()).unwrap().x;
+            assert!((x - want).abs() < 1e-6, "{line} at {d} mm: {x}, not {want}");
+        }
+    }
+}
+
 /// An outline of two lines and a spline, offset outward, with a second offset of its two lines
 /// inward, whose lower side is 35 long (#46120). At a distance `d` the corner of the lines is at
 /// `35 + d`, and the outline's right side at `35 + 2 d`. The spline's offset changes its points with
