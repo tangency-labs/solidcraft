@@ -274,7 +274,8 @@ fn bodies_are_named_or_taken_visible_and_a_bad_call_is_refused() {
         json!({"tool_diameters_mm": [4, 0]}),
         json!({"tool_diameters_mm": [4, -2]}),
     ] {
-        assert!(s.execute("inspect.machinability", &p).is_err(), "{p} should be refused");
+        let refused = s.execute("inspect.machinability", &p);
+        assert!(matches!(refused, Err(crate::EngineError::BadParams { .. })), "{p}: {refused:?}");
     }
     // Nothing was changed: read-only.
     assert_eq!(run(&mut s, "inspect.machinability", json!({})), all);
@@ -434,6 +435,9 @@ fn a_shown_body_that_is_no_solid_is_named_as_not_checked() {
     let r = run(&mut s, "inspect.machinability", json!({}));
     assert_eq!(r["bodies_checked"], json!(["Plate"]), "{r}");
     assert_eq!(r["warnings"], json!(["not checked, as only solid bodies are: `Scan` (mesh)"]), "{r}");
+    // Named, it is a wrong parameter.
+    let named = s.execute("inspect.machinability", &json!({"body": "Scan"}));
+    assert!(matches!(&named, Err(crate::EngineError::BadParams { msg, .. }) if msg.contains("needs a solid body")), "{named:?}");
     // Naming the solid asks for it alone.
     let r = run(&mut s, "inspect.machinability", json!({"bodies": ["Plate"]}));
     assert_eq!(r["warnings"], json!([]), "{r}");
@@ -583,4 +587,24 @@ fn the_wall_under_a_drill_point_follows_the_finished_part() {
     check(&mut s, 4.5);
     run(&mut s, "edit.undo", json!({}));
     check(&mut s, 4.0);
+}
+
+/// A check stopped while the kernel looks at the drill points failed: it is not a wrong parameter.
+#[test]
+fn a_stop_at_the_drill_points_is_no_wrong_parameter() {
+    let mut s = drilled_over_a_pocket(10.0, true);
+    let whole = run(&mut s, "inspect.machinability", json!({}));
+    let mut stops = 0;
+    for polls in 1.. {
+        let (answer, stopped) = solidcraft_kernel::within_polls(polls, || s.execute("inspect.machinability", &json!({})));
+        if !stopped {
+            assert_eq!(answer.unwrap(), whole);
+            break;
+        }
+        if let Err(e) = answer {
+            assert!(matches!(e, crate::EngineError::Other(_)), "{polls}: {e:?}");
+            stops += 1;
+        }
+    }
+    assert!(stops > 0);
 }

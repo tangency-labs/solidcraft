@@ -39,6 +39,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use solidcraft_feature_fabrication::machinability_body as kernel;
+use solidcraft_kernel::KernelError;
 use solidcraft_kernel::api::TipWall;
 
 use super::CommandSpec;
@@ -48,7 +49,7 @@ use crate::schema::machinability::{
     UncheckedWall, UnjudgedFace, WallCheck,
 };
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 const CONTRACT: TypedContract<MachinabilityParams> = TypedContract::new();
 
@@ -179,6 +180,15 @@ struct Group {
     faces: Vec<FaceRef>,
 }
 
+/// The check's error as the command's: what the kernel finds wrong with the request (a setup with no
+/// direction, a mesh body) is a wrong parameter. A stop, a failure or an internal error is not.
+fn refused(cmd: &str, e: KernelError) -> EngineError {
+    match e {
+        KernelError::Invalid(_) => bad(cmd, e.to_string()),
+        e => e.into(),
+    }
+}
+
 fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.machinability";
     let raw = if p.is_null() { serde_json::json!({}) } else { p.clone() };
@@ -251,8 +261,8 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
     let smallest_tool = tools.first().copied();
     let max_gap = if smallest_tool.is_some() { 2.0 * MAX_LIMIT } else { 2.0 * min_radius };
     for b in picked {
-        let found = kernel::analyse(&b.body, &setups, min_wall, max_gap).map_err(|e| bad(cmd, e.to_string()))?;
-        let drill_points = kernel::drill_point_walls(&b.body).map_err(|e| bad(cmd, e.to_string()))?;
+        let found = kernel::analyse(&b.body, &setups, min_wall, max_gap).map_err(|e| refused(cmd, e))?;
+        let drill_points = kernel::drill_point_walls(&b.body)?;
         if used.is_empty() {
             used = found.setups.clone();
         }
@@ -567,6 +577,20 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Only a request the kernel refuses is a wrong parameter: a panic it caught stays internal, a stop
+    /// or a failure stays one.
+    #[test]
+    fn only_a_refused_request_is_a_wrong_parameter() {
+        let cmd = "inspect.machinability";
+        let why = || "why".to_owned();
+        assert!(matches!(refused(cmd, KernelError::Invalid(why())), EngineError::BadParams { cmd: c, .. } if c == cmd));
+        assert!(matches!(refused(cmd, KernelError::Internal(why())), EngineError::Internal(_, m) if m == "why"));
+        for e in [KernelError::Stopped(why()), KernelError::Failed(why())] {
+            let words = e.to_string();
+            assert!(matches!(refused(cmd, e), EngineError::Other(m) if m == words));
+        }
+    }
 
     /// A drill point whose wall the kernel could not establish is a row of its own and a caution, not a
     /// part that passed.
