@@ -6995,9 +6995,9 @@ fn a_blend_wider_than_the_strip_an_overhanging_slab_lies_on_trims_the_slab_s_und
         assert_eq!(b.solid_count().unwrap(), 1, "{label}");
         b
     };
-    let s = 4.0;
+    let s = 4.0_f64;
     for kind in [Blend::Round, Blend::Chamfer] {
-        for d in [3.0, 4.0, 5.0, 8.0, 12.0] {
+        for d in [3.0_f64, 4.0, 5.0, 8.0, 12.0] {
             let u = if d > s { d - s } else { 0.0 };
             let (a, face, p) = if kind == Blend::Round {
                 let under = (u * (d * d - u * u).sqrt() + d * d * (u / d).asin()) / 2.0;
