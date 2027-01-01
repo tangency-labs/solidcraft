@@ -13540,6 +13540,38 @@ fn a_bend_through_a_perforation_cut_into_the_solid_keeps_its_holes_out_of_the_b_
     assert!(rel(v, volume(&mut annotated)) < 1e-9, "{v} against {}", volume(&mut annotated));
 }
 
+/// #46563: a flange whose bend starts right at the edge of some holes of a perforation cut into the solid
+/// leaves those holes out of the solid, as the ones it runs through: the body is sound, and the volume is
+/// that of every hole.
+///
+/// A 100 x 60 x 2 plate, Ø4 holes on an 8 mm staggered grid from (6, 6) (the margin of 4 and the radius):
+/// seven rows 4√3 apart, the even ones at x 6, 14 ... and the odd ones at x 10, 18 ... A flange 25 high on
+/// the right edge at radius 2 bends from x 96 to 96 + 3π/2 = 100.71 (K 0.5: the neutral radius is 3), and
+/// its flat part 21 more, to 121.71, where holes reach x 115.71. Each of the four even rows has the holes
+/// 6 ... 94, 102 and 110: 94 touches the bend line at 96, and 102 lies in the bend. Each of the three odd
+/// rows has 10 ... 90, 98, 106 and 114: 98 lies in the bend.
+#[test]
+fn a_flange_that_starts_at_the_edge_of_cut_perforation_holes_makes_a_sound_body() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 2, "bend_radius": 2, "k_factor": 0.5, "active": true}));
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.perforate", json!({"diameter": 4, "pitch": 8, "cut": "model"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 25}));
+    let checked = run(&mut s, "inspect.check_body", json!({}));
+    assert_eq!(checked["verdict"], "sound", "{checked}");
+    let holes = 4 * (12 + 2) + 3 * (11 + 3);
+    assert_eq!(flat(&mut s)["perforations"][0]["count"].as_u64(), Some(holes));
+    let walls = 4 * (11 + 1) + 3 * (11 + 2);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["face_types"]["cylinder"].as_u64(), Some(walls + 2), "a wall a hole, and the bend's two faces");
+    let sheet = 2.0 * 60.0 * (96.0 + 1.5 * PI + 21.0);
+    let hole = PI * 4.0 * 2.0;
+    let (v, want) = (m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN), sheet - holes as f64 * hole);
+    assert!(rel(v, want) < 1e-9, "{v} mm³, not {want}");
+    let (v, want) = (exact_volume(&s), sheet - walls as f64 * hole);
+    assert!(rel(v, want) < 1e-9, "the solid's own volume: {v} mm³, not {want}");
+}
+
 /// #732: a perforation cut into the solid needs a margin, so no hole touches an edge there, and two such fields
 /// whose holes meet are refused; a field left in the flat pattern only may overlap one.
 #[test]
