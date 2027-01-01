@@ -987,7 +987,8 @@ fn a_step_xml_shape_split_into_files_stands_in_whole_or_what_is_missing_is_told(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Two definitions of the document of a part without a model are its shape twice over, so one is read.
+/// Two definitions of the document of a part without a model are its shape twice over, so one is read
+/// even when two assignments name the same version.
 /// By hand: boxes of 1 × 2 × 3 and 4 × 5 × 6, so 6 mm³, or 120 mm³ where the first file is missing.
 #[test]
 fn a_step_xml_part_named_by_a_document_with_two_definitions_is_one_body() {
@@ -1001,16 +1002,23 @@ fn a_step_xml_part_named_by_a_document_with_two_definitions_is_one_body() {
     let document =
         format!("<Document uid=\"d\"><Versions><DocumentVersion uid=\"dv\"><Views>{definitions}</Views></DocumentVersion></Versions></Document>");
     let xml = step_xml("milli metre", &[("Part", "", &[])], &(files + document.as_str()));
-    let conforms = "xsi:type=\"n0:AssemblyDefinition\"><DocumentAssignment uid=\"da\"><AssignedDocument uidRef=\"dv\"/></DocumentAssignment>";
-    let path = written(&dir, "part.stpx", &xml.replace("xsi:type=\"n0:AssemblyDefinition\">", conforms));
-    let import = || {
+    let first = r#"<DocumentAssignment uid="da"><AssignedDocument uidRef="dv"/></DocumentAssignment>"#;
+    let second = r#"<DocumentAssignment uid="db"><AssignedDocument uidRef="dv"/></DocumentAssignment>"#;
+    let paths =
+        [written(&dir, "part.stpx", &with_shapes(&xml, 0, first)), written(&dir, "repeated.stpx", &with_shapes(&xml, 0, &[first, second].concat()))];
+    let import = |path: &str| {
         let mut s = Session::default();
         let r = run(&mut s, "file.insert_step", json!({"path": path}));
         (s.model.state().bodies.len(), (shown_volume(&s) * 1e3).round(), warnings(&r))
     };
-    assert_eq!(import(), (1, 6e3, vec![]));
+    for path in &paths {
+        assert_eq!(import(path), (1, 6e3, vec![]), "{path}");
+    }
     std::fs::remove_file(dir.join("a.stp")).unwrap();
-    assert_eq!(import(), (1, 120e3, vec!["1 part was read from another file: `b.stp` in place of `a.stp` (part `Part`)".to_string()]));
+    for path in &paths {
+        let warning = "1 part was read from another file: `b.stp` in place of `a.stp` (part `Part`)".to_string();
+        assert_eq!(import(path), (1, 120e3, vec![warning]), "{path}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

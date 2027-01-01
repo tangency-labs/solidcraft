@@ -761,7 +761,8 @@ fn suppressed_links(doc: &Document) -> impl Iterator<Item = (u64, &crate::Design
         .map(|(id, link)| (*id, link))
 }
 
-/// The component of each suppressed feature before the marker, including those in linked designs.
+/// The component of each suppressed feature before the marker, including those in linked designs,
+/// and each component a body was to be moved into whose maker is suppressed.
 /// A link brings in its parts without their timelines, so it records these ids when it reads the
 /// design; a link that is itself suppressed suppresses every component it brought in. As with local
 /// parts, only a leaf without bodies is switched off in the bill of materials, and a subassembly of
@@ -774,7 +775,7 @@ pub fn suppressing_components(doc: &Document) -> impl Iterator<Item = u64> + '_ 
         .filter_map(|link| link.tree.as_ref())
         .flat_map(|tree| tree.suppressing.iter().flatten().filter_map(move |id| tree.components.get(id).copied()));
     let whole = suppressed_links(doc).filter_map(|(_, link)| link.tree.as_ref()).flat_map(|tree| tree.components.values().copied());
-    own.chain(linked).chain(whole)
+    own.chain(linked).chain(whole).chain(crate::body_transfer::switched_off_destinations(doc))
 }
 
 /// The subassemblies that suppressed links switch off: the linked component and those inside it,
@@ -849,7 +850,7 @@ impl<'a> Tree<'a> {
     }
 
     /// Component `id` is a part a configuration switches off (it places nothing and has no bodies,
-    /// and a feature of its own is suppressed), or a subassembly a suppressed link does. Lists leave
+    /// and a feature of its own, or the maker of a body moved into it, is suppressed), or a subassembly a suppressed link does. Lists leave
     /// it out unless they ask for it ([`Request::suppressed_parts`]).
     fn switched_off(&self, id: u64) -> bool {
         self.assemblies_off.contains(&id) || !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
@@ -1015,13 +1016,23 @@ impl<'a> Tree<'a> {
         out
     }
 
-    /// What a row of `member` gathers by: its part number when `group` asks for that and it has
-    /// one, else its definition. `None` for a damaged file's occurrence of a component that isn't
+    /// The metal of a weld-on part, whose part number names its size alone: the same stud in two metals is two rows. Empty for
+    /// any other part.
+    fn metal(&self, id: u64) -> &'a str {
+        if !self.doc.weld_parts.contains_key(&id) {
+            return "";
+        }
+        let given = || self.own_bodies(id).first().and_then(|b| self.doc.materials.get(&b.name)).map(String::as_str);
+        self.static_material(id).or_else(given).unwrap_or_default()
+    }
+
+    /// What a row of `member` gathers by: its part number (a weld-on part's metal with it) when `group` asks for that and it
+    /// has one, else its definition. `None` for a damaged file's occurrence of a component that isn't
     /// there, which has no row.
     fn part(&self, member: Member, group: Group) -> Option<Part<'a>> {
         let c: &'a Component = self.components.get(&member.component)?;
         Some(match c.metadata.part_number() {
-            Some(pn) if group == Group::PartNumber => Part::Number(pn),
+            Some(pn) if group == Group::PartNumber => Part::Number(pn, self.metal(member.component)),
             _ => Part::Definition(member.component),
         })
     }
@@ -1354,10 +1365,10 @@ fn list_order(a: &Row, b: &Row) -> Ordering {
     ))
 }
 
-/// What a row gathers by: a part number, borrowed from its definition, or the definition.
+/// What a row gathers by: a part number, borrowed from its definition, with a weld-on part's metal, or the definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Part<'a> {
-    Number(&'a str),
+    Number(&'a str, &'a str),
     Definition(u64),
 }
 
@@ -1544,17 +1555,23 @@ impl Tree<'_> {
     /// The bodies in component `id` (0: the design) that have no material to weigh them by: those its mass
     /// counts ([`Tree::component`]).
     pub fn unmade_in(&mut self, id: u64) -> Unmade {
-        self.unmade(&[id], Holds::All)
+        self.unmade(&[id], Holds::All, false)
+    }
+
+    /// Those of [`Tree::unmade_in`] that weigh something only by the default density: not one given a mass
+    /// (`body.mass`), nor one that weighs nothing or can't be measured, such as a surface body.
+    pub fn at_default_density_in(&mut self, id: u64) -> Unmade {
+        self.unmade(&[id], Holds::All, true)
     }
 
     /// The bodies `row` stands for that have no material to weigh them by.
     pub fn unmade_in_row(&mut self, row: &Row) -> Unmade {
-        self.unmade(&row.components, row.stands_for)
+        self.unmade(&row.components, row.stands_for, false)
     }
 
     /// The bodies the masses of `components` count as `holds` says that have no material, each once, a
-    /// component's own before those of what it holds.
-    fn unmade(&mut self, components: &[u64], holds: Holds) -> Unmade {
+    /// component's own before those of what it holds. `weighed`: only those weighed at the default density.
+    fn unmade(&mut self, components: &[u64], holds: Holds, weighed: bool) -> Unmade {
         let doc = self.doc;
         let all = self.bodies.values().flatten().map(|body| body.name.as_str());
         let unmade = self.unmade.take().unwrap_or_else(|| {
@@ -1574,6 +1591,9 @@ impl Tree<'_> {
             }
             for body in self.own_bodies(id) {
                 let Some(assigned) = unmade.get(body.name.as_str()) else { continue };
+                if weighed && (doc.body_mass(&body.name).is_some() || !self.measure(body).is_some_and(|(grams, _)| grams > 0.0)) {
+                    continue;
+                }
                 match (assigned, &mut out.materials) {
                     (Some(material), Some(materials)) => push_once(materials, (*material).to_string()),
                     (None, materials) => *materials = None,

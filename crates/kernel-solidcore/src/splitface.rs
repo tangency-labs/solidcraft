@@ -1040,6 +1040,12 @@ impl ToolSide {
         ToolSide::against(tool, near, Against::Faces { body: near, faces: &[], solid: false, apart: None })
     }
 
+    /// [`ToolSide::of`] with a face tool as it cuts `near` where it has to part `apart`
+    /// ([`split_apart_if_crossed`]).
+    pub(crate) fn of_apart(tool: &SplitTool, near: &Body, apart: &FarPoints) -> Result<ToolSide> {
+        ToolSide::against(tool, near, Against::Faces { body: near, faces: &[], solid: false, apart: Some(apart) })
+    }
+
     /// [`ToolSide::of`] with a face tool as it stands, never continued: for Mutual Trim's
     /// probes of a sheet of several surfaces, which asks of the face as it is.
     pub(crate) fn of_as_it_is(tool: &SplitTool, near: &Body) -> Result<ToolSide> {
@@ -1087,7 +1093,7 @@ impl ToolSide {
     }
 
     /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
-    fn holds(&self, p: Vec3, tol: f64) -> bool {
+    pub(crate) fn holds(&self, p: Vec3, tol: f64) -> bool {
         self.patches.iter().filter_map(|m| m.near(p, None, true)).any(|(d, _)| d <= tol)
     }
 }

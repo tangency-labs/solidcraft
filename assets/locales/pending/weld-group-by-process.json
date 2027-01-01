@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.weld.group_by_process": "Group by Process",
+    "ui.weld.group_by_review": "Group by Review Mark",
+    "ui.weld.process_group.none": "No process",
+    "ui.weld.review_group.none": "Not marked"
+  },
+  "ar": {
+    "ui.weld.group_by_process": "التجميع حسب عملية اللحام",
+    "ui.weld.group_by_review": "التجميع حسب علامة المراجعة",
+    "ui.weld.process_group.none": "بلا عملية",
+    "ui.weld.review_group.none": "بلا علامة"
+  },
+  "he": {
+    "ui.weld.group_by_process": "קיבוץ לפי תהליך",
+    "ui.weld.group_by_review": "קיבוץ לפי סימון הבדיקה",
+    "ui.weld.process_group.none": "ללא תהליך",
+    "ui.weld.review_group.none": "לא סומן"
+  },
+  "ja": {
+    "ui.weld.group_by_process": "溶接プロセスでグループ化",
+    "ui.weld.group_by_review": "レビューマークでグループ化",
+    "ui.weld.process_group.none": "プロセスなし",
+    "ui.weld.review_group.none": "マークなし"
+  },
+  "vi": {
+    "ui.weld.group_by_process": "Nhóm theo quá trình hàn",
+    "ui.weld.group_by_review": "Nhóm theo dấu duyệt",
+    "ui.weld.process_group.none": "Không có quá trình",
+    "ui.weld.review_group.none": "Chưa đánh dấu"
+  },
+  "zh": {
+    "ui.weld.group_by_process": "按焊接工艺分组",
+    "ui.weld.group_by_review": "按审查标记分组",
+    "ui.weld.process_group.none": "无工艺",
+    "ui.weld.review_group.none": "未标记"
+  }
+}

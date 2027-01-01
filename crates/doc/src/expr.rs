@@ -530,8 +530,8 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
         i = cs.iter().position(|(b, _)| *b > eq).unwrap_or(cs.len());
     }
     // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233):
-    // the bytes from the name to its `=` are left out.
-    let named = halved_definition(s).and_then(|_| {
+    // the bytes from the name to its `=` are left out. And one kept as a factor ([`sized_definition`]).
+    let named = halved_definition(s).or_else(|| sized_definition(s).map(|(name, rhs, _)| (name, rhs))).and_then(|_| {
         let open = s.len() - s.trim_start().len();
         let eq = s.get(open + 1..)?.find('=')? + open + 1;
         Some(open + 1..=eq)
@@ -904,7 +904,7 @@ pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
-    if definition(s).is_some() || halved_definition(s).is_some() {
+    if definition(s).is_some() || halved_definition(s).is_some() || sized_definition(s).is_some() {
         return None;
     }
     let spans = lex_spans(s).ok()?;
@@ -1046,9 +1046,74 @@ pub fn differs_between_design_units(e: &str, lookup: &dyn Fn(&str) -> Result<Val
     first.is_none() || DESIGN_UNIT_SCALES.iter().any(|len| at(*len) != first)
 }
 
+/// Whether `e` is a length that is the same whatever unit the design is in, for every value of the
+/// parameters. Unlike [`eval_with_units_given`] this doesn't let a count pass that is 0 now:
+/// `w + if(gt(n, 100), 1, 0)` adds a number without a unit, whatever `n` is. A `0` written out needs
+/// no unit.
+pub fn length_needs_no_unit(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    let refused = Defaults { len: f64::INFINITY, area: f64::INFINITY, vol: f64::INFINITY, ..Defaults::default() };
+    let given = |e: &str| eval_with_defaults(e, lookup, refused).is_ok_and(|v| v.kind() == Some(Kind::Length));
+    given(e) || with_unit_on_zeros(e).is_some_and(|e| given(&e))
+}
+
+/// `s` with `mm` after each bare `0` that is not in a product, or `None` when it has none.
+fn with_unit_on_zeros(s: &str) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let token = |k: usize| spans.get(k).map(|x| &x.0);
+    let scaling = |t: Option<&Tok>| matches!(t, Some(Tok::Op('*' | '/' | '^' | '%')));
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    for (i, (t, _, end)) in spans.iter().enumerate() {
+        let has_unit = matches!(token(i + 1), Some(Tok::Id(id)) if unit_info(id).is_some());
+        if matches!(t, Tok::Num(v) if *v == 0.0) && !has_unit && !scaling(token(i + 1)) && !scaling(i.checked_sub(1).and_then(token)) {
+            out.push_str(s.get(last..*end)?);
+            out.push_str(" mm");
+            last = *end;
+        }
+    }
+    out.push_str(s.get(last..)?);
+    (last > 0).then_some(out)
+}
+
+/// The length `s`, whose bare numbers are in `unit` (`scale` mm), written so that it is the same in
+/// every design unit: each length parameter as a number of `unit`s, and the whole in `unit`.
+/// `max(w, 1/4)` is `(max((w / 1 mm), 1/4)) * 1 mm`. For a formula in which a unit has no place;
+/// `None` where this can't be done either (it has a unit, or an area or a volume parameter).
+pub fn in_numbers_of(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let mut out = String::from("(");
+    let mut last = 0;
+    for (i, (t, start, end)) in spans.iter().enumerate() {
+        let next = spans.get(i + 1).map(|x| &x.0);
+        match t {
+            Tok::Op('.' | '=') => return None,
+            Tok::Num(_) if matches!(next, Some(Tok::Id(_))) => return None,
+            Tok::Id(name) if !matches!(next, Some(Tok::Op('('))) => match lookup(name).ok().map(|v| v.kind()) {
+                Some(Some(Kind::Length)) => {
+                    out.push_str(s.get(last..*start)?);
+                    out.push_str(&format!("({} / 1 {unit})", s.get(*start..*end)?));
+                    last = *end;
+                }
+                // A count, an angle, or a constant.
+                Some(Some(Kind::Unitless | Kind::Angle)) | None => {}
+                Some(_) => return None,
+            },
+            _ => {}
+        }
+    }
+    out.push_str(s.get(last..)?);
+    out.push_str(&format!(") * 1 {unit}"));
+    let read = |e: &str, len: f64| {
+        let d = Defaults { len, ..Defaults::default() };
+        eval_with_defaults(e, lookup, d).and_then(|v| v.to_kind_in(Kind::Length, d)).ok()
+    };
+    let (was, now) = (read(s, scale)?, read(&out, 1.0)?);
+    (length_needs_no_unit(&out, lookup) && (now - was).abs() <= 1e-9 * was.abs().max(1.0)).then_some(out)
+}
+
 /// `s` with `unit` written after each bare number that is added to or taken from something
-/// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
-/// number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
+/// (`w + 1` as `w + 1 mm`, and a fraction as one, `w + 1/8 mm`), so that it
+/// keeps the length it has when a design's units read a bare number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
 /// a bare number would stay that neither scales nor got the unit (`max(w, 1)`), and unless the
 /// result reads the same in every unit a design can be in, as `s` does with a bare number read
 /// as `scale` millimetres.
@@ -1079,6 +1144,20 @@ pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn 
             k = j.checked_sub(1);
         }
         let prev = k.and_then(token);
+        // `1/8` is one number before a unit, as sizes are written.
+        let fraction = matches!((token(i + 1), token(i + 2)), (Some(Tok::Op('/')), Some(Tok::Num(_))));
+        let after = if fraction { i + 3 } else { i + 1 };
+        if let (true, Some((.., end))) = (fraction, spans.get(i + 2))
+            && (additive(prev) || additive(token(after)))
+            && edge(prev, false)
+            && edge(token(after), true)
+        {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+            continue;
+        }
         let next = token(i + 1);
         if (additive(prev) || additive(next)) && edge(prev, false) && edge(next, true) {
             out.push_str(s.get(last..*end)?);
@@ -1199,7 +1278,23 @@ pub fn diametral_taper_ratio(expression: &str) -> Option<String> {
 /// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
 /// is then kept as `(name) / 2`. `None` for anything else.
 pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
-    let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
+    definition_inside(s.trim().strip_prefix('(')?.strip_suffix(") / 2")?)
+}
+
+/// A size typed as a definition and kept as the factor that reaches it from a size in mm,
+/// `(name = expression) / (40 mm)`, as a Scale to a size keeps it: the definition's name and
+/// expression, and the size in mm as written. The expression has its units written out. Until
+/// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / (40 mm)`,
+/// and is then kept as `(name) / (40 mm)`. `None` for anything else.
+pub fn sized_definition(s: &str) -> Option<(&str, &str, &str)> {
+    let (inner, over) = s.trim().strip_prefix('(')?.strip_suffix(" mm)")?.rsplit_once(") / (")?;
+    over.parse::<f64>().ok()?;
+    let (name, rhs) = definition_inside(inner)?;
+    Some((name, rhs, over))
+}
+
+/// The definition `inner` is, as [`definition`] gives it, where every parenthesis in it closes.
+fn definition_inside(inner: &str) -> Option<(&str, &str)> {
     // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
     // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
     // reads as ASCII ones (`ascii_form`), so they count here too.
@@ -1517,12 +1612,13 @@ impl<N: Number> Parser<'_, N> {
 }
 
 /// A unit-less number next to a value with these powers, in that value's default unit. 0 is 0 in
-/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]).
+/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]), and one that is
+/// infinite refuses a 0 too ([`length_needs_no_unit`]).
 fn scale_bare(x: Value, dims: Dims, d: Defaults) -> Result<f64, DocError> {
     match Kind::of_dims(dims) {
-        Some(k) if x.unitless() && x.v != 0.0 => {
+        Some(k) if x.unitless() && (x.v != 0.0 || d.scale(k).is_infinite()) => {
             let scale = d.scale(k);
-            if scale.is_nan() { Err(DocError::Expr("a number needs a unit".into())) } else { Ok(x.v * scale) }
+            if !scale.is_finite() { Err(DocError::Expr("a number needs a unit".into())) } else { Ok(x.v * scale) }
         }
         _ => Ok(x.v),
     }
@@ -2242,6 +2338,49 @@ mod tests {
         ] {
             assert_eq!(eval_with_units_given(e, &look), None, "{e}");
         }
+    }
+
+    /// A length that is the same in every design unit is so for every value of the parameters: a
+    /// number without a unit added only for some of them (`n` past 100, or not 0) still needs one.
+    #[test]
+    fn a_length_needs_no_unit_only_when_no_value_brings_one_in() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(10.0)),
+            "n" => Ok(Value::num(0.0)),
+            "a" => Ok(Value::with_dims(4.0, [2, 0, 0])),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for e in ["w", "2 * w", "w + 1 mm", "max(w, 0)", "if(gt(w, 0), w, 0)", "if(gt(n, 100), w, 2 * w)", "w * sin(30)", "(n / 8) * 1 in", "sqrt(a)"]
+        {
+            assert!(length_needs_no_unit(e, &look), "{e}");
+        }
+        for e in [
+            "w + 1",
+            "w + n",
+            "w + if(gt(n, 100), 1, 0)",
+            "w + max(n - 100, 0) / 8",
+            "w + floor(n / 100)",
+            "max(w, 1)",
+            "round(w)",
+            "sqrt(a + n)",
+            "n",
+            "7",
+        ] {
+            assert!(!length_needs_no_unit(e, &look), "{e}");
+        }
+        // In a formula with no place for the unit the lengths become numbers instead.
+        for (e, want) in [
+            ("max(w, 1/4)", Some("(max((w / 1 mm), 1/4)) * 1 mm")),
+            ("w + if(gt(n, 100), 1, 0)", Some("((w / 1 mm) + if(gt(n, 100), 1, 0)) * 1 mm")),
+            ("round(w)", Some("(round((w / 1 mm))) * 1 mm")),
+            ("max(w, 1 in)", None),
+            ("sqrt(a + 1)", None),
+        ] {
+            assert_eq!(in_numbers_of(e, "mm", 1.0, &look).as_deref(), want, "{e}");
+        }
+        let inches = in_numbers_of("w + if(gt(n, 100), 1, 0)", "in", INCH_MM, &look).unwrap();
+        let past = |name: &str| if name == "n" { Ok(Value::num(101.0)) } else { look(name) };
+        assert!((eval_with(&inches, &past).unwrap().v - 35.4).abs() < 1e-9, "{inches}");
     }
 
     /// The unit goes where a bare number is a length: into an argument, a product and a branch, and nowhere when
@@ -3241,6 +3380,14 @@ mod tests {
         assert_eq!(ev("(D = \u{FF08}a + 4\u{FF09}) / 2").ok(), Some(4.0));
         assert_eq!(references("(D = a * 2) / 2"), ["a"]);
         assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
+        // A size kept as a factor, with its units written out: 100 mm over 40 mm is 2.5.
+        let factor = |s: &str| eval_with(s, &look).and_then(|v| v.to_kind(Kind::Unitless));
+        assert_eq!(factor("(D = 100 mm) / (40 mm)").ok(), Some(2.5));
+        assert_eq!(sized_definition("(D = (a + 4) * 1 mm) / (40 mm)"), Some(("D", "(a + 4) * 1 mm", "40")));
+        assert_eq!(references("(D = a * 2) / (40 mm)"), ["a"]);
+        for bad in ["(D = 100 mm) / (a mm)", "(D = 100 mm) / (40 in)", "(D = 1) + (2 mm) / (40 mm)", "(2 = 8 mm) / (40 mm)"] {
+            assert!(sized_definition(bad).is_none() && factor(bad).is_err(), "{bad}");
+        }
         for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
             assert!(halved_definition(bad).is_none() && ev(bad).is_err(), "{bad}");
         }

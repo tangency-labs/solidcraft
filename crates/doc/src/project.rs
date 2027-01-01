@@ -33,6 +33,9 @@ const AXIS_HALF: f64 = 100.0;
 const MAX_CHAIN: usize = 4000;
 pub(crate) const MAX_SKETCH_PLACEMENTS: usize = 1_000;
 
+#[path = "project_merged_face.rs"]
+mod merged_face;
+
 #[path = "project_order.rs"]
 mod order;
 // Pierce constraints read their curve again with the links.
@@ -315,6 +318,7 @@ mod cache_test_hooks {
         static MISSES: Cell<usize> = const { Cell::new(0) };
         static BYPASS: Cell<bool> = const { Cell::new(false) };
         static STRETCHES: Cell<usize> = const { Cell::new(0) };
+        static WALL_SILHOUETTES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn bypassed() -> bool {
@@ -339,6 +343,18 @@ mod cache_test_hooks {
         STRETCHES.with(|c| c.set(0));
         let out = f();
         (out, STRETCHES.with(Cell::get))
+    }
+
+    /// The kernel gave `count` silhouettes for one face ([`super::closed_by_silhouettes`]).
+    pub(super) fn note_wall_silhouettes(count: usize) {
+        WALL_SILHOUETTES.with(|c| c.set(c.get() + count));
+    }
+
+    /// `f`'s result, and how many silhouettes it was given for the faces it asked for.
+    pub(super) fn wall_silhouettes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        WALL_SILHOUETTES.with(|c| c.set(0));
+        let out = f();
+        (out, WALL_SILHOUETTES.with(Cell::get))
     }
 
     pub(super) fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
@@ -2974,6 +2990,36 @@ fn saved_spline_pieces(sk: &Sketch, id: &str, geom: Vec<LinkGeom>, names: &[Stri
     (out, out_names, pieces_of)
 }
 
+/// The curves a link to `source` `held`, each with the name of its edge ([`Sketch::curves_by_edge`]),
+/// with the names those edges have on the model now, `names` being the ones just read: an edge beside
+/// a round is named after the side it rounds, which can be drawn on other curves since (#26530).
+/// `None` when no edge was renamed.
+fn held_edges_now(st: &ModelState, source: &LinkSource, held: Vec<(String, String)>, names: &[String]) -> Option<Vec<(String, String)>> {
+    use std::collections::BTreeSet;
+    let read: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let gone: BTreeSet<String> =
+        held.iter().filter(|(_, edge)| !edge.is_empty() && !read.contains(edge.as_str())).map(|(_, edge)| edge.clone()).collect();
+    if gone.is_empty() {
+        return None;
+    }
+    let mut now: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for body in source.bodies().into_iter().filter_map(|body| st.body(body)) {
+        for (edge, name) in crate::name_lookup::edges_renamed(body, &gone) {
+            if read.contains(name.as_str()) {
+                now.entry(edge).or_default().insert(name);
+            }
+        }
+    }
+    if now.is_empty() {
+        return None;
+    }
+    let renamed = held.into_iter().flat_map(|(curve, edge)| match now.get(&edge) {
+        Some(named) => named.iter().map(|n| (curve.clone(), n.clone())).collect(),
+        None => vec![(curve, edge)],
+    });
+    Some(renamed.collect())
+}
+
 /// Store the modelling operation's geometric images as document link state.
 fn projection_links(geometry: Vec<solidcraft_kernel::projection::Projection>) -> Result<Vec<LinkGeom>> {
     use solidcraft_kernel::projection::Projection;
@@ -3595,13 +3641,19 @@ fn resolve_named_face(
     Ok(resolved)
 }
 
+/// Whether `edge` of `body` has one face on both its sides ([`order::face_edges`]).
+fn is_slit(body: &crate::ModelBody, edge: usize) -> bool {
+    body.body.topology().edge_face_pair(edge).is_some_and(|[a, b]| a == b)
+}
+
 fn projection_face_edges(body: &crate::ModelBody, mesh: &Mesh, index: u32, plane: &Plane) -> Result<Vec<usize>> {
     let shell_plane = body
         .body
         .face_sources()
         .and_then(|sources| sources.get(index as usize))
         .is_some_and(|source| matches!(source, Some(solidcraft_kernel::FaceSource::ShellPlanar { .. })));
-    if shell_plane { order::raw_face_edges(mesh, index, plane) } else { order::face_edges(mesh, index, plane) }
+    let slit = |edge: usize| is_slit(body, edge);
+    if shell_plane { order::raw_face_edges(mesh, index, plane, &slit) } else { order::face_edges(mesh, index, plane, &slit) }
 }
 
 fn certified_planar_construction(body: &crate::ModelBody, index: usize) -> bool {
@@ -3754,7 +3806,7 @@ pub fn resolve_face_indices(
                 plane,
             )?
         } else {
-            order::family_edges(&mesh, &selected, plane)?
+            order::family_edges(&mesh, &selected, plane, &|edge| is_slit(body, edge))?
         };
         let edges: Vec<usize> = edges.into_iter().filter(|e| !skip.contains(e)).collect();
         if kind == LinkKind::Include
@@ -4495,6 +4547,14 @@ pub(crate) fn refresh_sketch_links_with(
                 lost_by_name.extend(lose_named(doc, sk, l, name, lost_names, &mut warn));
                 continue;
             };
+            // The name keeps its face. Where the link's own pick lies on another feature's face
+            // now (a join that made one face of two parted again), say so.
+            if let Some(other) = st.body(body).and_then(|b| {
+                let other = crate::name_lookup::face_at_pick_instead(b, &[index], *at)?;
+                crate::naming::face_names(b).get(other).cloned()
+            }) {
+                warn.push(format!("projected {}", crate::name_lookup::picked_on_another("face", name, &other)));
+            }
             *at = p;
             named_face = Some((body.clone(), index, p));
         }
@@ -4553,7 +4613,20 @@ pub(crate) fn refresh_sketch_links_with(
                         .body(&body)
                         .and_then(|b| crate::name_lookup::recover_numbered_projected_edge(b, name, *at))
                         .is_some_and(|saved| saved.edge == hit.edge);
-                warn.extend(hit.note(name).map(|note| format!("projected {note}")));
+                match hit.note(name) {
+                    Some(note) => warn.push(format!("projected {note}")),
+                    // The name keeps its edge. Where the link's own pick lies on another
+                    // feature's edge now (a join that made one edge of two parted again), say so.
+                    None if !hit.on_point => warn.extend(
+                        st.body(&body)
+                            .and_then(|b| {
+                                let other = crate::name_lookup::edge_at_pick_instead(b, hit.edge, *at)?;
+                                crate::naming::edge_name_index(b).names.get(other).cloned()
+                            })
+                            .map(|other| format!("projected {}", crate::name_lookup::picked_on_another("edge", name, &other))),
+                    ),
+                    None => {}
+                }
                 named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
             }
         }
@@ -4685,6 +4758,19 @@ pub(crate) fn refresh_sketch_links_with(
         };
         match resolved {
             Ok(mut r) => {
+                // A face of the old kernel that is part of a wider one now is read as that part.
+                if l.auto_face
+                    && let Some(anchor) = anchor
+                {
+                    match merged_face::sketched_part(doc, st, plane, l.kind, anchor, &r) {
+                        merged_face::Part::Whole => {}
+                        merged_face::Part::Own(geom, edge_names) => (r.geom, r.edge_names) = (geom, edge_names),
+                        merged_face::Part::Unknown => warn.push(format!(
+                            "the face this sketch was made on, `{}`, is one face with its neighbour now and the sketch takes all of it; check what is built from it",
+                            anchor.target.name
+                        )),
+                    }
+                }
                 // A section link made before sections were exact keeps its curves (#40999).
                 let (reading, section) = sampled::read(doc, sketch_id, st, plane, sk, l, &r, by_name);
                 let sampled_now = section.is_some();
@@ -4748,13 +4834,20 @@ pub(crate) fn refresh_sketch_links_with(
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                     // Match a face by its saved model-edge names while retaining the occurrence
                     // motion and the exact list of constraints a rebuild removed.
-                    if renew {
+                    let held = sk.curves_by_edge(&l.id);
+                    let update = if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
                         sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
                     } else {
                         sk.update_link_detail(&l.id, &geom)
+                    };
+                    if update.as_ref().is_ok_and(|update| update.rebuilt)
+                        && let Some(held) = held_edges_now(st, &r.source, held, &edge_names)
+                    {
+                        sk.note_earlier_curves(&l.id, &held);
                     }
+                    update
                 };
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
@@ -5530,12 +5623,21 @@ pub(crate) fn nearest_face(m: &Mesh, p: Vec3) -> Option<(u32, Vec3, f64)> {
 /// A full circle split by a seam comes out as two arcs between the same two points, but some
 /// meshes give the same half twice. That is a circle too: turn the duplicate into the other half
 /// so re-reading an unchanged face always gives the same two complementary arcs.
+///
+/// Only a half turn can be read as either half. Any other arc given twice is two edges on the same
+/// arc, such as both rims of a rounded corner seen along its axis, and stays as it is.
 fn merge_split_circles(geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
     const TOL: f64 = 1e-6;
+    /// How far off its centre a half turn's chord may pass, as a share of the chord: a half fitted
+    /// to a mesh is not exact.
+    const HALF: f64 = 1e-3;
     let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
     let mut out = geom.clone();
     for (i, first) in geom.iter().enumerate() {
         let LinkGeom::Arc { c, a, b } = *first else { continue };
+        if a.lerp(b, 0.5).dist(c) > HALF * a.dist(b) {
+            continue;
+        }
         for (second, slot) in geom.iter().zip(out.iter_mut()).skip(i + 1) {
             if let LinkGeom::Arc { c: c2, a: a2, b: b2 } = *second
                 && near(c, c2)
@@ -6389,7 +6491,9 @@ fn closed_by_silhouettes(
     let reach = if freeform { tol.max(8.0 * def.report.max_trim_chord + size * 1e-7) } else { tol };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
-    let Ok(silhouettes) = hlr::silhouettes(&def, &placed, &view, &opts) else { return outline(geom, names) };
+    let Ok(silhouettes) = hlr::face_silhouettes(&def, face, &placed, &view, &opts) else { return outline(geom, names) };
+    #[cfg(test)]
+    cache_test_hooks::note_wall_silhouettes(silhouettes.len());
     let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
     for s in silhouettes {
@@ -8193,6 +8297,7 @@ mod exact_loop_tests {
                 copy_of: None,
                 sheet: false,
                 unchecked_faces: Vec::new(),
+                own_form: None,
             }],
             Vec::new(),
             Vec::new(),
@@ -9290,6 +9395,37 @@ mod projection_cache_tests {
         let [face] = curved.as_slice() else { panic!("{curved:?}") };
         let prepared = body.outline_prepared_for(*face).unwrap();
         assert_eq!((0..body.face_count()).filter(|&f| prepared.prepared_face(f)).collect::<Vec<_>>(), curved);
+    }
+
+    /// The walls of a stepped shaft projected one after the other: the body keeps the walls
+    /// prepared before, and each is still given its own two silhouettes only (#45476).
+    #[test]
+    fn a_curved_face_is_given_no_silhouettes_of_the_faces_projected_before_it() {
+        let mut doc = Document::new("stepped shaft");
+        for (step, radius) in ["5", "4", "3"].into_iter().enumerate() {
+            doc.add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::X),
+                    radius: radius.into(),
+                    height: (20 * (step + 1)).to_string().into(),
+                    operation: if step == 0 { crate::Operation::NewBody } else { crate::Operation::Join },
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        for at in [Vec3::new(10.0, 0.0, 5.0), Vec3::new(30.0, 0.0, 4.0), Vec3::new(50.0, 0.0, 3.0)] {
+            let wall = LinkSource::Face { body: "Body1".into(), at };
+            let project = || resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &wall).unwrap();
+            let (outline, given) = cache_test_hooks::wall_silhouettes(|| cache_test_hooks::without_cache(project));
+            assert_eq!(outline.geom.len(), 4, "two rims and two silhouettes at {at:?}: {:?}", outline.geom);
+            assert_eq!(given, 2, "silhouettes for the wall at {at:?}");
+        }
     }
 
     /// A body whose outline is left to the mesh for a free-form silhouette the kernel can only
