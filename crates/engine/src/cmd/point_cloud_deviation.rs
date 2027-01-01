@@ -100,9 +100,10 @@ impl Samples<'_> {
     fn describe(&self, s: &Session, shown_only: bool, warnings: &mut Vec<String>) -> DeviationSource {
         match self {
             Self::Cloud(cloud) => {
-                if !shown_only && (!cloud.filters.is_empty() || !self.cloud_shown(s)) {
+                if !shown_only && (!cloud.filters.is_empty() || cloud.trim.is_some() || !self.cloud_shown(s)) {
                     warnings.push(
-                        "the cloud's filters and visibility change only what the view shows: every point was a candidate to measure".to_string(),
+                        "the cloud's filters, trim box and visibility change only what the view shows: every point was a candidate to measure"
+                            .to_string(),
                     );
                 }
                 // Coordinates are 32-bit offsets from the cloud's origin, before placement.

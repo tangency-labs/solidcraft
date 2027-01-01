@@ -2,9 +2,10 @@
 //! and the Edit Point Cloud card: the file's units, the size of the dots (when some points are
 //! dots), how the cloud is coloured (its colours, one colour, a ramp over a property, its range
 //! on a track, or the palette of a label, with its legend), and its filters (a range on a track,
-//! played with ▶ or Space, or the values of a label picked in its legend). Each track shows how
-//! much of the cloud lies at each value, over what the other filters keep. The live edits of
-//! one opening are one undo step.
+//! played with ▶ or Space, or the values of a label picked in its legend), and its trim box (whose
+//! faces are dragged in the view, `crate::cloud_trim`). Each track shows how much of the cloud
+//! lies at each value, over what the other filters and the box keep. The live edits of one
+//! opening are one undo step.
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::ids::ObjectId;
@@ -298,7 +299,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     // The cloud as the view draws it now, a playing filter where it is: the filters the tracks
     // apply, how their bars are coloured, as the cloud is, and the values they snap to, where a
     // label changes.
-    let live = crate::point_clouds::as_drawn(&c, |k| m.playing(c.id, k)).into_owned();
+    let live = crate::point_clouds::as_drawn(&c, app.session.uid, |k| m.playing(c.id, k)).into_owned();
     let drawn: Vec<Filter> = live.filters.iter().take(DRAWN_FILTERS).cloned().collect();
     let paint = match (c.colored_property(), crate::point_clouds::color_range(ctx, &live)) {
         (Some(n), _) if c.complex.integer(n) => Paint::Palette { property: n.to_string() },
@@ -402,6 +403,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                             bins: bins(ui),
                             paint: Paint::Ramp { property: name.to_string(), range: shown },
                             filters: drawn.clone(),
+                            trim: live.trim,
                             changes_of: None,
                         };
                         let answer = m.tracks.answer(ui.ctx(), &c, &key, ask);
@@ -485,6 +487,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                             bins: bins(ui),
                             paint: paint.clone(),
                             filters: others,
+                            trim: live.trim,
                             changes_of: changes_of.clone(),
                         };
                         let answer = m.tracks.answer(ui.ctx(), &c, &key, ask);
@@ -561,6 +564,14 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             }
             if changed {
                 edit = Some(json!({ "cloud": c.id, "filters": filters_json(&filters) }));
+            }
+            // A trim box starts round the whole cloud; its faces are dragged in the view.
+            let trimmed = c.trim.is_some();
+            if ui_kit::checkbox_row(ui, "point_cloud_trim", tr!("ui.point_cloud_trim"), trimmed) {
+                edit = Some(json!({ "cloud": c.id, "trim": !trimmed }));
+            }
+            if trimmed {
+                ui_kit::row(ui, "", |ui| ui.weak(tr!("ui.point_cloud_trim_hint")));
             }
             if !c.source.is_empty() && ui_kit::button(ui, tr!("ui.point_cloud_reload"), ui_kit::Button::Normal).clicked() {
                 reload = true;

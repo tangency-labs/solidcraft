@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 use super::*;
@@ -27,6 +28,7 @@ fn cloud(points: &[[f32; 3]], segments: &[u32], triangles: &[u32], columns: Vec<
         filters: Vec::new(),
         source: String::new(),
         max_points: None,
+        trim: None,
     }
 }
 
@@ -162,4 +164,41 @@ fn the_automatic_range_is_what_every_filter_keeps() {
     assert_eq!(color_range(&c, &g, &x), Some([1.0, 2.0]));
     let h = histogram(&c, &g, "t", [0.0, 1.0], 4, &Colour::One, &x).unwrap();
     assert_eq!(h.extent, Some([2.0, 4.0]), "the extent reaches past the axis");
+}
+
+#[test]
+fn a_trim_box_cuts_an_element_where_it_leaves_the_box_in_the_clouds_own_frame() {
+    // t runs 0 to 10 along a segment 10 long, placed 100 mm along X in the design: the box is in
+    // the cloud's placement, so one from x = 0 to 4 keeps t from 0 to 4 all the same.
+    let mut c = cloud(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], &[0, 1], &[], vec![column("t", On::Point, false, &[0.0, 10.0])]);
+    c.transform[3][0] = 100.0;
+    c.trim = Some(TrimBox { min: [0.0, -1.0, -1.0], max: [4.0, 1.0, 1.0] });
+    // Each side has room for single-precision rounding, a few millionths of a millimetre here:
+    // f32::EPSILON times the side's distance from the origin, 10 at most.
+    let close = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    let g = Geometry::of(&c);
+    let h = histogram(&c, &g, "t", [0.0, 10.0], 5, &Colour::One, &[]).unwrap();
+    assert!(close(&h.slots[0], &[0.2, 0.2, 0.0, 0.0, 0.0]), "{:?}", h.slots);
+    assert!(h.extent.is_some_and(|e| close(&e, &[0.0, 4.0])), "{:?}", h.extent);
+    // A box being dragged counts instead of the cloud's own.
+    let dragged = TrimBox { min: [6.0, -1.0, -1.0], max: [10.0, 1.0, 1.0] };
+    let h = histogram_in(&c, &g, "t", [0.0, 10.0], 5, &Hist { colour: &Colour::One, filters: &[], trim: Some(dragged) }).unwrap();
+    assert!(close(&h.slots[0], &[0.0, 0.0, 0.0, 0.2, 0.2]), "{:?}", h.slots);
+}
+
+/// A part of a triangle keeps every corner the cuts give it: a band of each of the eight filters,
+/// the three axes of the trim box and the colour can each add two.
+#[test]
+fn a_part_of_a_triangle_keeps_every_corner_of_the_most_cuts_a_cloud_can_have() {
+    // Lines touching the triangle's inscribed circle, at angles none of its sides has: each one
+    // cuts a corner off, so the part has one corner more for each.
+    let r = (2.0 - std::f64::consts::SQRT_2) / 2.0;
+    let lines = 2 * (MAX_FILTERS + 3 + 1);
+    let mut p = Polygon::triangle();
+    for j in 0..lines {
+        let a = std::f64::consts::TAU * (j as f64 + 0.5) / lines as f64;
+        let (x, y) = (a.det_cos(), a.det_sin());
+        p = p.clip(|q| r - (x * (q[0] - r) + y * (q[1] - r)));
+    }
+    assert_eq!(p.len, 3 + lines);
 }
