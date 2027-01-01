@@ -1,4 +1,4 @@
-//! Designs saved by 0.70.0 and 0.71.0 in which an edge crosses a face twice a few thousandths of a
+//! Designs saved by 0.70.0, 0.71.0 and 0.73.0 in which an edge crosses a face twice a few thousandths of a
 //! millimetre apart: a box side in a chamfered bore, a ball's trim, a bar past a grooved block.
 
 use super::*;
@@ -104,4 +104,24 @@ fn a_bar_a_hair_past_a_grooved_block_opens_quietly() {
             assert!(m["body_count"] == 1 && rel(volume, expected) < 1e-7, "{file}: {volume}, expected {expected}: {m}");
         });
     }
+}
+
+/// `box-side-at-a-chamfered-bore-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`),
+/// is part 6404 of #38419: a tube, its bore chamfered at one rim, intersected with a box whose side lies
+/// 0.0000014 mm inside the bore's wall. 0.73.0 gave back the whole tube, 4590.721 mm³. Opened, it is
+/// shown as saved, said to come out differently and kept; Undo shows the part in the box, 857.302 mm³
+/// as worked out in the issue from the sizes.
+#[test]
+fn a_box_side_at_a_chamfered_bore_that_0_73_0_missed_is_said_and_right_when_rebuilt() {
+    let mut s = open("box-side-at-a-chamfered-bore-0.73.0.sc");
+    let total = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let got = total(&mut s);
+    assert!((got - 4590.7208).abs() < 1e-3, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("T came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    let got = total(&mut s);
+    assert!((got - 4590.7208).abs() < 1e-3, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = total(&mut s);
+    assert!((got - 857.3017).abs() < 1e-3, "rebuilt: {got}");
 }

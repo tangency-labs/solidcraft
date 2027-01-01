@@ -135,6 +135,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 
 mod imp {
     use cad_geom::det::DetMath;
+    use cad_geom::mitre_box::MitreBox;
     use cad_geom::path_corner::{CollapsedMitre, CornerSide, MitreAdjustment, PathCorner, SectionReach};
     use std::collections::BTreeSet;
 
@@ -376,16 +377,24 @@ mod imp {
     /// checks each step, left with the body for the feature's end when it checks each feature,
     /// and not checked otherwise (`crate::validation`).
     fn body_of(brep: Brep, what: &str) -> Result<Body> {
+        body_of_ordered(brep, what).map(|(body, _)| body)
+    }
+
+    /// [`body_of`], with where each of the SMLib result's faces and edges is in the body's order.
+    fn body_of_ordered(brep: Brep, what: &str) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
         use crate::validation::Step;
         let step = crate::validation::step();
-        let body = crate::native::body_from_smlib(&brep)?;
+        let (body, order) = {
+            let _span = solidcraft_profile::span("kernel", "body_from_smlib");
+            crate::native::body_from_smlib_ordered(&brep)?
+        };
         drop(brep);
         if step == Step::Check
             && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
         {
             return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
         }
-        Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
+        Ok((if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body }, order))
     }
 
     /// [`body_of`] for a result valid by construction (a straight prism over a region proven
@@ -415,6 +424,24 @@ mod imp {
     pub(crate) fn body_from_record(record: &solidcore_record::brep::Brep, what: &str) -> Result<Body> {
         let brep = Brep::from_record(record, true).map_err(|e| failed(what, e))?;
         body_of(brep, what)
+    }
+
+    /// [`body_from_record`], with the record face each face of the body was built from. SMLib's
+    /// face `i` is record face `i`, and the order says where in the body each of its faces is;
+    /// `None` where the import kept another number of faces.
+    fn body_from_record_ordered(record: &solidcore_record::brep::Brep, what: &str) -> Result<(Body, Option<Vec<usize>>)> {
+        let brep = Brep::from_record(record, true).map_err(|e| failed(what, e))?;
+        let [kept, ..] = brep.counts().map_err(|e| failed(what, e))?;
+        let (body, order) = body_of_ordered(brep, what)?;
+        let from = order.filter(|_| kept == record.faces.len()).and_then(|o| {
+            let mut from = vec![None; body.face_count()];
+            for face in 0..kept {
+                let at = if o.faces.is_empty() { face } else { *o.faces.get(face)? };
+                *from.get_mut(at)? = Some(face);
+            }
+            from.into_iter().collect()
+        });
+        Ok((body, from))
     }
 
     /// The sketch segments `segs` on `plane` projected along `direction` onto the face of
@@ -1324,12 +1351,32 @@ mod imp {
     /// The profile `pieces` on `plane` swept along `path`, turning with it, or only moving along
     /// it when `translate`. SMLib's sweep follows a smooth path; at a corner (the direction
     /// jumping) the path is swept piece by piece ([`cornered`]). A profile drawn away from the
-    /// path's start is first carried there ([`at_path_start`]).
+    /// path's start is first carried there ([`profile_at_path_start`]).
+    ///
+    /// A profile that, carried to the start, would lie along the path there is looked at again
+    /// where it is drawn: a closed path is begun at a joint of the drawn profile's plane instead
+    /// ([`from_where_it_leaves_the_plane`]), so which curve the path is given from does not matter.
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
-        let plane = at_path_start(plane, pieces.iter().map(|x| &x.seg), path, translate)?;
-        match sweep_from_start(&plane, pieces, path, translate) {
+        let carried = at_path_start(plane, segs_of(pieces), path, translate)?;
+        let along = cad_geom::path::starts_square_to(path, carried.normal(), 1e-6);
+        if !translate
+            && along
+            && let Some(path) = from_where_it_leaves_the_plane(plane, pieces, path)?
+            && let Some((plane, path)) = begun_beside_its_corner(plane, path)?
+            && mitre_cuts_only_the_ends(&plane, pieces, &path)?
+        {
+            return sweep_naming_folds(&plane, pieces, &path, false);
+        }
+        let carried = profile_at_path_start(plane, pieces, path, translate)?;
+        sweep_naming_folds(&carried, pieces, path, translate)
+    }
+
+    /// [`sweep_from_start`], which says where a bend in the path folds the profile, should the
+    /// sweep or its check fail ([`folding_refusal`]).
+    fn sweep_naming_folds(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
+        match sweep_from_start(plane, pieces, path, translate) {
             // A check left for the feature's end carries the reason, should it refuse.
-            Ok(body) if !translate => Ok(match folding_refusal(&plane, pieces, path) {
+            Ok(body) if !translate => Ok(match folding_refusal(plane, pieces, path) {
                 Some(fold) => body.noting_fold(fold),
                 None => body,
             }),
@@ -1337,13 +1384,149 @@ mod imp {
             Err(e @ (KernelError::Wrapper { .. } | KernelError::Failed(_)))
                 if !translate && crate::rigor::rigor() == crate::rigor::Rigor::Certified =>
             {
-                Err(match folding_refusal(&plane, pieces, path) {
+                Err(match folding_refusal(plane, pieces, path) {
                     Some(fold) => crate::validation::folded(&fold, &e.to_string()),
                     None => e,
                 })
             }
             other => other,
         }
+    }
+
+    /// A closed `path` with a side in the drawn profile's `plane`, where the profile stands, begun
+    /// instead where it leaves that plane, at the corner nearest the profile
+    /// ([`cad_geom::path::closed_path_leaving_plane`]).
+    /// A closed path has no start of its own: a profile drawn on a plate's end face, for a sweep
+    /// round the plate's top, has the end's edge in its plane, and the path's point nearest the
+    /// profile is on that edge, along which the profile sweeps no volume (SMLib fails there with a
+    /// bare status, #38042). None for any other path, and for a profile standing nearer a place
+    /// where the path crosses its plane than any side in it. None too for a profile that reaches
+    /// further inside than a round corner or bend of the path allows.
+    ///
+    /// Refused where the profile reaches so far inside that the mitres at a side's two corners
+    /// cross within it, so the swept body would pass through itself.
+    fn from_where_it_leaves_the_plane(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> Result<Option<Vec<crate::PathSeg>>> {
+        const TOL: f64 = 1e-6;
+        let inside: Vec<crate::PathSeg> = path.iter().filter(|s| s.lies_in(plane, CROSSING_SAMPLES, TOL)).copied().collect();
+        let inside_lens: Vec<f64> = inside.iter().map(seg_len).collect();
+        let from_inside = |q: Vec3| nearest_on_path(&inside, &inside_lens, q).map(|(p, _)| p.dist(q));
+        let centre = middle_of(plane, segs_of(pieces));
+        let Some(near) = from_inside(centre) else { return Ok(None) };
+        let lens: Vec<f64> = path.iter().map(seg_len).collect();
+        let drawn_across =
+            crossings(plane, path, &lens).into_iter().any(|(q, _)| q.dist(centre) < near - TOL && from_inside(q).is_some_and(|d| d > TOL));
+        if drawn_across {
+            return Ok(None);
+        }
+        let outline: Vec<Vec3> =
+            pieces.iter().flat_map(|x| (0..=8).map(move |i| x.seg.point_at(f64::from(i) / 8.0))).map(|q| plane.to_world(q)).collect();
+        let Some(path) = cad_geom::path::closed_path_leaving_plane(path, plane, &outline, CROSSING_SAMPLES, TOL) else { return Ok(None) };
+        // Swept from here, a profile that folds in a bend can come out as a closed body of the wrong size.
+        let segs: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
+        if cad_geom::path::reaches_past_an_arc(&path, plane, &segs) || cad_geom::path::folding_bend(&path, plane, &segs).is_some() {
+            return Ok(None);
+        }
+        if let Some(side) = cad_geom::path::side_short_of_its_mitres(&path, &outline, TOL) {
+            let mm = |v: f64| match crate::blend::trimmed_mm(v) {
+                zero if zero == "-0" => "0".to_owned(),
+                v => v,
+            };
+            let at = |p: Vec3| format!("({}, {}, {})", mm(p.x), mm(p.y), mm(p.z));
+            return Err(KernelError::Invalid(format!(
+                "the profile reaches too far inside the path's corners at {} and {}: the side between them is {} mm long and this profile needs {} mm there, so the swept body would cross itself: make the profile narrower, or draw it on the outside of the path",
+                at(side.from),
+                at(side.to),
+                mm(side.length),
+                mm(side.needed)
+            )));
+        }
+        Ok(Some(path))
+    }
+
+    /// The closed `path` begun at a corner, where the profile on `plane` stands, and the profile
+    /// there. A path with no other corner is one smooth run, whose ends would meet at the corner
+    /// unmitred: it is begun instead at the joint furthest from the corner along the path, with the
+    /// profile carried there, so the corner lies between two long runs and [`cornered`] mitres it.
+    /// None where a segment before every such joint is neither a line nor an arc, whose motion
+    /// [`carried_along`] doesn't give, and where the mitre would cut more than the runs' own ends
+    /// ([`mitre_cuts_only_the_ends`]).
+    fn begun_beside_its_corner(plane: &Plane, path: Vec<crate::PathSeg>) -> Result<Option<(Plane, Vec<crate::PathSeg>)>> {
+        if smooth_runs(&path)?.0.len() > 1 {
+            return Ok(Some((*plane, path)));
+        }
+        let total: f64 = path.iter().map(seg_len).sum();
+        let mut furthest: Option<(f64, Plane, Vec<crate::PathSeg>)> = None;
+        for k in 1..path.len() {
+            let Some((before, after)) = path.split_at_checked(k) else { break };
+            let along: f64 = before.iter().map(seg_len).sum();
+            let Some(motion) = carried_along(before, along) else { break };
+            let away = along.min(total - along);
+            if furthest.as_ref().is_none_or(|f| away > f.0) {
+                furthest = Some((away, placed(plane, &motion), after.iter().chain(before).copied().collect()));
+            }
+        }
+        Ok(furthest.map(|(_, plane, path)| (plane, path)))
+    }
+
+    /// Whether the mitre at the one corner of `path`, which starts at a smooth joint with the
+    /// profile on `plane`, cuts only the ends of the two runs that meet there. What a mitre cuts
+    /// away ([`mitre_cutter`]) is a block beside the corner: a run shorter than the profile reaches
+    /// has nothing left to be cut back, and one that starts near the corner, or comes back past it,
+    /// as along the other side of a thin plate, would lose a piece there too, with nothing to say
+    /// so. In a tight round at the corner a part of the profile can also swing past the mitre beside
+    /// the block, and would be left standing. Each run is looked at in sections along it, the block
+    /// taken larger by the distance between the points looked at. False as well where a run's motion isn't known
+    /// ([`carried_along`]).
+    fn mitre_cuts_only_the_ends(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> Result<bool> {
+        const SECTIONS: u32 = 512;
+        const POINTS: u32 = 32;
+        let (runs, _) = smooth_runs(path)?;
+        let [first, second] = runs.as_slice() else { return Ok(true) };
+        let (Some(arriving), Some(leaving)) = (path.get(first.clone()), path.get(second.clone())) else { return Ok(false) };
+        let (Some(last), Some(next)) = (arriving.last(), leaving.first()) else { return Ok(false) };
+        let (Some((_, t1)), Some((t2, _))) = (last.tangents(), next.tangents()) else { return Ok(false) };
+        let length = |run: &[crate::PathSeg]| run.iter().map(seg_len).sum::<f64>();
+        let Some(motion) = carried_along(arriving, length(arriving)) else { return Ok(false) };
+        let m = mitre_of(seg_ends(last)?.1, t1, t2)?;
+        let exit = placed(plane, &motion);
+        let entry = turned_plane(&exit, m.at, m.axis, m.turn);
+        let post = corner_mitre_lead(exit.origin, exit.x, exit.y, pieces, m, true);
+        let pre = corner_mitre_lead(entry.origin, entry.x, entry.y, pieces, m, false);
+        let cut_out = mitre_cutter(exit.origin, exit.x, exit.y, pieces, m.at, t1, m.normal, m.axis, post, arc_spec(last));
+        let cut_in = mitre_cutter(entry.origin, entry.x, entry.y, pieces, m.at, -t2, -m.normal, m.axis, pre, arc_spec(next));
+        let outline: Vec<Vec<Vec2>> =
+            pieces.iter().map(|x| (0..=POINTS).map(|i| x.seg.point_at(f64::from(i) / f64::from(POINTS))).collect()).collect();
+        let gap = outline.iter().flat_map(|side| side.windows(2)).map(|w| w[0].dist(w[1])).fold(0.0, f64::max);
+        for (route, from, cut, arrives) in [(arriving, plane, &cut_out, true), (leaving, &entry, &cut_in, false)] {
+            let whole = length(route);
+            let step = whole / f64::from(SECTIONS);
+            // the stretch at the corner that the mitre is there to cut
+            let own = 1.1 * cut.back + 3.0 * (step + gap) / m.cos_half;
+            if whole <= own {
+                return Ok(false);
+            }
+            let mut before: Option<Plane> = None;
+            for i in 0..=SECTIONS {
+                let along = step * f64::from(i);
+                let Some(motion) = carried_along(route, along) else { return Ok(false) };
+                let at = placed(from, &motion);
+                let away = if arrives { whole - along } else { along };
+                let wrong = outline.iter().flatten().any(|q| {
+                    let p = at.to_world(*q);
+                    if away > own {
+                        cut.holds(p, gap + before.as_ref().map_or(step, |b| b.to_world(*q).dist(p)))
+                    } else {
+                        // past the mitre and beside the block, as round a tight arc: left standing
+                        cut.past(p) > 1e-6 && !cut.holds(p, 0.0)
+                    }
+                });
+                if wrong {
+                    return Ok(false);
+                }
+                before = Some(at);
+            }
+        }
+        Ok(true)
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
@@ -1407,13 +1590,23 @@ mod imp {
     /// direction of travel square to the plane's normal, to 1e-6 rad) stays in that plane at
     /// every station and sweeps no volume, wherever it sits off the path: SMLib fails on it with a
     /// bare status (#29057). It is refused as [`turning_check`] refuses a profile the path starts
-    /// in. A path that leaves the plane anywhere is left to the sweep, as a profile off the path
-    /// whose plane holds only the start's direction sweeps a volume.
+    /// in. So is one whose plane holds the direction at the start of a path with a straight line in
+    /// it. Any other path that leaves the plane is left to the sweep, as a profile off the path
+    /// whose plane holds only the start's direction sweeps a volume round an arc.
     fn in_path_plane_check(plane: &Plane, path: &[crate::PathSeg]) -> Result<()> {
         if cad_geom::path::runs_square_to(path, plane.normal(), CROSSING_SAMPLES, 1e-6) {
             return Err(KernelError::Invalid(
                 "the profile lies in the path's own plane, so carried along the path it would stay in that plane and sweep no volume: draw the profile across the path".into(),
             ));
+        }
+        // The profile keeps its angle to the path, so one whose plane holds the direction at the
+        // start holds it on every line of the path, and is carried along each within its own
+        // plane, touching the path or not. Round an arc alone a profile off the path still turns.
+        let start = path.first().and_then(crate::PathSeg::tangents);
+        if let Some((t0, _)) = start
+            && path.iter().any(|s| matches!(s, crate::PathSeg::Line { .. }))
+        {
+            crate::sweep_path::crossing_check(plane, &[t0], true)?;
         }
         Ok(())
     }
@@ -1603,25 +1796,8 @@ mod imp {
         (behind / m.cos_half) * 1.1 + section_span * 1e-3 + 1e-6
     }
 
-    /// The oriented box of [`mitre_cutter`] on the `+n` (`+cut_normal`) side of the plane
-    /// through `at`, in the corner's orthonormal frame `(u, v, n) = (axis, n × axis, cut_normal)`.
-    #[derive(Clone, Copy)]
-    struct MitreBox {
-        at: Vec3,
-        u: Vec3,
-        v: Vec3,
-        n: Vec3,
-        u0: f64,
-        u1: f64,
-        v0: f64,
-        v1: f64,
-        depth: f64,
-    }
-
-    /// The oriented box [`mitre_cutter_solid`] extrudes for a corner section (`pieces` in
-    /// `(origin, x, y)`) swept along `dir` over both the forward `lead` and the inner-side
-    /// crossing back to the mitre plane. Sizing in the corner frame keeps an out-of-plane profile
-    /// offset along `axis` from bloating the box across the path's plane (#13543, #23185).
+    /// The box a mitre cuts away ([`MitreBox`]) of the corner section, `pieces` in `(origin, x, y)`,
+    /// swept along `dir`: [`mitre_cutter_solid`] extrudes it.
     #[allow(clippy::too_many_arguments)]
     fn mitre_cutter(
         origin: Vec3,
@@ -1635,66 +1811,13 @@ mod imp {
         lead: f64,
         adjacent_arc: Option<(Vec3, Vec3, f64)>,
     ) -> MitreBox {
-        let n = cut_normal;
-        let u = axis;
-        let v = n.cross(u);
-        let cos_half = dir.dot(n).max(1e-6);
-        let ahead = reach_along(origin, x, y, pieces, at, n).max(0.0);
-        let back = ahead / cos_half;
-
-        let u_min = -reach_along(origin, x, y, pieces, at, -u);
-        let u_max = reach_along(origin, x, y, pieces, at, u);
-        let dv = dir.dot(v);
-        let s_v_min = (-back * dv).min(lead * dv);
-        let s_v_max = (-back * dv).max(lead * dv);
-        let v_min = -reach_along(origin, x, y, pieces, at, -v) + s_v_min;
-        let v_max = reach_along(origin, x, y, pieces, at, v) + s_v_max;
-        let n_max = ahead + lead * cos_half;
-
-        // When the adjacent segment is a circular arc, bound how far rotating the corner section
-        // around the arc's axis over `back / radius` can move it in each cutter coordinate. For a
-        // coplanar arc (`arc_axis ∥ u`), `u_perp` and `u × arc_axis` are both zero, so `arc_pad_u`
-        // stays zero and straight/coplanar runs remain tightly bounded along `u`.
-        let (arc_pad_u, arc_pad_v, arc_pad_n) = match adjacent_arc {
-            Some((center, arc_axis, arc_angle)) if back > 0.0 => {
-                let radius = at.dist(center);
-                match arc_axis.normalized() {
-                    Some(k) if radius > 0.0 => {
-                        let theta = ((back / radius) * 1.1).min(arc_angle.abs());
-                        let one_minus_cos = if theta >= std::f64::consts::PI { 2.0 } else { 1.0 - theta.det_cos() };
-                        let sin_bound = if theta >= std::f64::consts::FRAC_PI_2 { 1.0 } else { theta.det_sin() };
-                        let arc_disp = |w: Vec3| -> f64 {
-                            let w_perp = w - k * w.dot(k);
-                            let w_cross = w.cross(k);
-                            let r_w = if w_perp.len() > 1e-12 {
-                                reach_along(origin, x, y, pieces, center, w_perp).abs().max(reach_along(origin, x, y, pieces, center, -w_perp).abs())
-                            } else {
-                                0.0
-                            };
-                            let c_w = if w_cross.len() > 1e-12 {
-                                reach_along(origin, x, y, pieces, at, w_cross).abs().max(reach_along(origin, x, y, pieces, at, -w_cross).abs())
-                            } else {
-                                0.0
-                            };
-                            one_minus_cos * r_w + sin_bound * c_w
-                        };
-                        (arc_disp(u), arc_disp(v), arc_disp(n))
-                    }
-                    _ => (0.0, 0.0, 0.0),
-                }
-            }
-            _ => (0.0, 0.0, 0.0),
-        };
-        let pad_u = 0.05 * (u_max - u_min).max(0.0) + arc_pad_u + 1e-3;
-        let pad_v = 0.05 * (v_max - v_min).max(0.0) + 0.05 * (lead + back) + arc_pad_v + 1e-3;
-        let pad_n = 0.05 * n_max.max(0.0) + arc_pad_n + 1e-3;
-
-        MitreBox { at, u, v, n, u0: u_min - pad_u, u1: u_max + pad_u, v0: v_min - pad_v, v1: v_max + pad_v, depth: n_max + pad_n }
+        MitreBox::new(|from, d| reach_along(origin, x, y, pieces, from, d), at, dir, cut_normal, axis, lead, adjacent_arc)
     }
 
     /// What a mitre cuts away: the solid of [`mitre_cutter`].
     fn mitre_cutter_solid(b: &MitreBox) -> Result<Brep> {
-        let c = [b.at + b.u * b.u0 + b.v * b.v0, b.at + b.u * b.u1 + b.v * b.v0, b.at + b.u * b.u1 + b.v * b.v1, b.at + b.u * b.u0 + b.v * b.v1];
+        let [(u0, u1), (v0, v1)] = b.across;
+        let c = [b.at + b.u * u0 + b.v * v0, b.at + b.u * u1 + b.v * v0, b.at + b.u * u1 + b.v * v1, b.at + b.u * u0 + b.v * v1];
         let rect: Vec<Curve> = (0..4).map(|i| Curve::Line { start: p(c[i]), end: p(c[(i + 1) % 4]) }).collect();
         Brep::extrude(&rect, p(b.n), b.depth, 0.0, DraftCorner::default(), true).map_err(|e| failed("mitre", e))
     }
@@ -1711,6 +1834,7 @@ mod imp {
         cutter: &MitreBox,
     ) -> bool {
         const TOL: f64 = 1e-6;
+        let [(u0, u1), (v0, v1)] = cutter.across;
         let mut before = 0.0;
         for (idx, s) in route.iter().enumerate() {
             let len = seg_len(s);
@@ -1731,12 +1855,12 @@ mod imp {
                     }
                     let su_max = reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, cutter.u);
                     let su_min = -reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, -cutter.u);
-                    if su_max <= cutter.u0 + TOL || su_min >= cutter.u1 - TOL {
+                    if su_max <= u0 + TOL || su_min >= u1 - TOL {
                         continue;
                     }
                     let sv_max = reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, cutter.v);
                     let sv_min = -reach_along(pl.origin, pl.x, pl.y, pieces, cutter.at, -cutter.v);
-                    if sv_max > cutter.v0 + TOL && sv_min < cutter.v1 - TOL {
+                    if sv_max > v0 + TOL && sv_min < v1 - TOL {
                         return true;
                     }
                 }
@@ -2703,11 +2827,17 @@ mod imp {
             },
             o => at_path_start(plane, segs, path, *o == crate::SweepOrientation::Parallel)?,
         };
-        if ctl.lean == 0.0 {
-            return Ok(at_start);
+        leaned(&at_start, path, ctl.lean)
+    }
+
+    /// `plane`, where `path` starts, turned by `lean` about the direction of travel there.
+    fn leaned(plane: &Plane, path: &[crate::PathSeg], lean: f64) -> Result<Plane> {
+        if lean == 0.0 {
+            return Ok(*plane);
         }
+        let bad = || KernelError::Invalid("a path segment has no direction".into());
         let first = path.first().ok_or_else(bad)?;
-        Ok(turned_plane(&at_start, first.start(), first.tangents().ok_or_else(bad)?.0, ctl.lean))
+        Ok(turned_plane(plane, first.start(), first.tangents().ok_or_else(bad)?.0, lean))
     }
 
     /// Where along `path` (the point, and the length to it) a profile drawn away from its start
@@ -2719,12 +2849,28 @@ mod imp {
         if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
             return None;
         }
+        let centre = middle_of(plane, segs);
+        let nearest = crossings(plane, path, &lens).into_iter().min_by(|a, b| a.0.dist(centre).total_cmp(&b.0.dist(centre)));
+        nearest.or_else(|| nearest_on_path(path, &lens, centre))
+    }
+
+    /// The segments of a profile's `pieces`.
+    fn segs_of(pieces: &[Piece]) -> impl Iterator<Item = &Seg2> {
+        pieces.iter().map(|x| &x.seg)
+    }
+
+    /// The mean of the middles of the profile's segments `segs` on `plane`.
+    fn middle_of<'a>(plane: &Plane, segs: impl Iterator<Item = &'a Seg2>) -> Vec3 {
         let mids: Vec<Vec3> = segs.map(|s| plane.to_world(s.point_at(0.5))).collect();
-        let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
-        // Each crossing as (its point, the length along the path to it).
+        mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64)
+    }
+
+    /// Where `path` (its segments `lens` long) crosses or touches `plane`: each crossing as (its
+    /// point, the length along the path to it).
+    fn crossings(plane: &Plane, path: &[crate::PathSeg], lens: &[f64]) -> Vec<(Vec3, f64)> {
         let mut crossings: Vec<(Vec3, f64)> = Vec::new();
         let mut before = 0.0;
-        for (s, len) in path.iter().zip(&lens) {
+        for (s, len) in path.iter().zip(lens) {
             let height = |f: f64| seg_at(s, f).map(|(q, _)| plane.height(q));
             for i in 0..CROSSING_SAMPLES {
                 let (mut lo, mut hi) = (i as f64 / CROSSING_SAMPLES as f64, (i + 1) as f64 / CROSSING_SAMPLES as f64);
@@ -2748,8 +2894,67 @@ mod imp {
             }
             before += len;
         }
-        let nearest = crossings.into_iter().min_by(|a, b| a.0.dist(centre).total_cmp(&b.0.dist(centre)));
-        nearest.or_else(|| nearest_on_path(path, &lens, centre))
+        crossings
+    }
+
+    /// [`at_path_start`] for a solid sweep's profile. One on a corner of a closed path is carried
+    /// back from that corner, across the side it is drawn across
+    /// ([`cad_geom::path::profile_corner`]), whichever segment the path starts with: the crossings
+    /// cannot tell the two sides of a corner apart, and a start on the profile's plane may be another
+    /// corner than the profile's (#38472). Only for a profile that reaches that corner and no other:
+    /// one standing clear of the corners, or over two of them, or reaching
+    /// further inside than a bend of the path allows, is carried as it always was.
+    fn profile_at_path_start(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
+        let total: f64 = path.iter().map(seg_len).sum();
+        if !translate && total > 0.0 && total.is_finite() {
+            let mids: Vec<Vec3> = pieces.iter().map(|x| plane.to_world(x.seg.point_at(0.5))).collect();
+            let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
+            let near = (total * 1e-9).max(1e-6);
+            if let Some(corner) = cad_geom::path::profile_corner(path, plane, centre, CROSSING_SAMPLES, near)
+                && reaches_only(plane, pieces, centre, path, corner, near)
+                && let Some(forward) = carried_to_corner(path, corner)
+            {
+                let at_start = placed(plane, &affine_inverse(&forward));
+                // One that folds in a bend of the path can come out as a closed body of the wrong size.
+                let segs: Vec<Seg2> = segs_of(pieces).copied().collect();
+                if !cad_geom::path::reaches_past_an_arc(path, &at_start, &segs) && cad_geom::path::folding_bend(path, &at_start, &segs).is_none() {
+                    return Ok(at_start);
+                }
+            }
+        }
+        at_path_start(plane, pieces.iter().map(|x| &x.seg), path, translate)
+    }
+
+    /// Whether the profile `pieces` on `plane`, its middle at `centre`, reaches `corner` of the closed
+    /// `path` and no other of its joints. Each joint within `near` of the plane is looked at a
+    /// millionth of the way to the profile's middle, so one on the profile's outline counts.
+    fn reaches_only(
+        plane: &Plane,
+        pieces: &[Piece],
+        centre: Vec3,
+        path: &[crate::PathSeg],
+        corner: cad_geom::path::ProfileCorner,
+        near: f64,
+    ) -> bool {
+        use cad_geom::path::ProfileCorner;
+        let (ProfileCorner::Arriving(k) | ProfileCorner::Leaving(k)) = corner;
+        let reached = |q: Vec3| plane.height(q).abs() <= near && path_starts_in(plane, pieces, q.lerp(centre, 1e-6));
+        // The joint after the last segment is the first one's start.
+        path.iter().enumerate().all(|(i, s)| reached(s.start()) == (i == k % path.len()))
+    }
+
+    /// The rigid motion carrying a section from the start of `path` to `corner`: to the end of the
+    /// segment that arrives there, or turned through the corner onto the one that leaves.
+    fn carried_to_corner(path: &[crate::PathSeg], corner: cad_geom::path::ProfileCorner) -> Option<Affine> {
+        use cad_geom::path::ProfileCorner;
+        let (ProfileCorner::Arriving(k) | ProfileCorner::Leaving(k)) = corner;
+        let before = path.get(..k)?;
+        let there = carried_through(before, f64::INFINITY)?;
+        if let ProfileCorner::Arriving(_) = corner {
+            return Some(there);
+        }
+        let ((_, arriving), next) = (before.last()?.tangents()?, path.get(k)?);
+        Some(affine_after(&turn_between(next.start(), arriving, next.tangents()?.0), &there))
     }
 
     /// The point of `path` (its segments `lens` long) nearest `q`, and the length along the path
@@ -2973,7 +3178,12 @@ mod imp {
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
         let parallel = ctl.orientation == crate::SweepOrientation::Parallel;
-        let plane = &placed_at_path_start(plane, pieces.iter().map(|x| &x.seg), path, ctl)?;
+        // Over faces the sweep's own stations place it. A profile on a corner of a closed path is
+        // read from the path's start there, not from the side it was drawn across.
+        let plane = &match ctl.orientation {
+            crate::SweepOrientation::Stations(_) => placed_at_path_start(plane, pieces.iter().map(|x| &x.seg), path, ctl)?,
+            _ => leaned(&profile_at_path_start(plane, &pieces, path, parallel)?, path, ctl.lean)?,
+        };
         if !parallel {
             turning_check(plane, &pieces, path)?;
         }
@@ -3912,7 +4122,7 @@ mod imp {
                     let cross = solidcore_ops::sweep::is_walls_cross(&e);
                     let said = match e {
                         solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
-                        e => KernelError::Failed(format!("loft: {e}")),
+                        e => crate::loft_shape::ends_refused(e, ends, first != 0),
                     };
                     LoftFailed::of(cross, said)
                 })?;
@@ -3978,6 +4188,38 @@ mod imp {
         with_history(body, &roles, &columns)
     }
 
+    /// [`loft_roles`] of a loft whose skin says which columns of its rows each face runs along
+    /// (`faces`, in the body's order; none for a cap). A wall comes from its columns' segments in
+    /// every section (`numbers`, by column), also a part of one that reaches no section. The caps
+    /// are told as [`loft_roles`] tells them.
+    fn loft_roles_by_column(
+        body: Body,
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        faces: &[&Vec<usize>],
+        numbers: &[Vec<usize>],
+    ) -> Result<Body> {
+        let (Some((start, lead)), Some(last)) = (sections.get(first), sections.get(if first == 0 { sections.len().saturating_sub(1) } else { 0 }))
+        else {
+            return Err(KernelError::Invalid("loft sections".into()));
+        };
+        let roles = roles(&body, start, Some(&last.0), &seeds(start, lead, |q| q), &[], false)?;
+        if roles.len() != faces.len() {
+            return Err(KernelError::Failed(format!("loft history: {} faces, {} of the skin", roles.len(), faces.len())));
+        }
+        let named = roles
+            .iter()
+            .zip(faces)
+            .map(|(role, columns)| match role {
+                _ if !columns.is_empty() => record::profile(columns.iter().filter_map(|k| numbers.get(*k)).flatten()),
+                Role::Start => record::cap(false),
+                Role::End => record::cap(true),
+                Role::Wall(_) | Role::Unknown => record::generated(Vec::new()),
+            })
+            .collect();
+        Ok(record::attach(body, &[], Some(named), &[]))
+    }
+
     /// The curves of a loft through `sections` (as [`loft`] takes them) guided by one or two
     /// `rails` (polylines from the first section to the last, through every section's curve), each
     /// section's and each station's in loft order, for [`loft_curves`] to skin. Stations follow the
@@ -3992,13 +4234,12 @@ mod imp {
         fit: crate::RailFit,
         runs: bool,
         homogeneous_spacing: bool,
-    ) -> Result<Vec<Vec<Curve>>> {
+    ) -> Result<crate::loft_rails::RailedRows> {
         if rails.is_empty() || rails.len() > 2 {
             return Err(KernelError::Invalid("a loft takes one or two guide rails".into()));
         }
         let secs = rail_sections(sections, runs)?;
-        let all = crate::loft_rails::railed(&secs, true, reversed, rails, fit, homogeneous_spacing)?;
-        Ok(all.iter().map(|section| section.iter().map(rows_curve).collect()).collect())
+        crate::loft_rails::railed_with_contacts(&secs, true, reversed, rails, fit, homogeneous_spacing)
     }
 
     /// A railed loft's row curve (homogeneous control points `[x w, y w, z w, w]`) as SMLib takes
@@ -4015,13 +4256,46 @@ mod imp {
     pub(crate) fn loft_curves(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
-        all: &[Vec<Curve>],
+        all: &crate::loft_rails::RailedRows,
         connected: bool,
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
     ) -> Result<Body> {
+        all.refuse_crossed(loft_through_rows(sections, first, all, connected, ends, homogeneous_spacing), false)
+    }
+
+    /// [`loft_curves`], not asked whether its walls run through each other.
+    fn loft_through_rows(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        all: &crate::loft_rails::RailedRows,
+        connected: bool,
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+        homogeneous_spacing: bool,
+    ) -> Result<Body> {
+        if !all.contacts.is_empty() {
+            let rows: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(crate::loft_rails::loft_curve).collect()).collect();
+            let how = RailLoft { cap: true, ends, homogeneous_spacing, ..RailLoft::relative(1e-4) };
+            let (skin, columns) =
+                crate::watch::under_stop(|| solidcore_ops::sweep::railed::skin_rail_stations(&rows, &all.contacts, &how, PLAIN_ENDS.0))
+                    .map_err(|e| crate::body::ops_failure("loft", e))?;
+            let (record, _) = skin.to_record().map_err(|e| crate::body::ops_failure("loft", e))?;
+            let (body, from) = body_from_record_ordered(&record, "loft")?;
+            // Each face's columns, in the body's order.
+            let faces: Option<Vec<&Vec<usize>>> =
+                columns.as_ref().zip(from).and_then(|(columns, from)| from.into_iter().map(|face| columns.get(face)).collect());
+            return match faces {
+                Some(faces) => loft_roles_by_column(body, sections, first, &faces, &all.numbers),
+                // A skin the kernel did not trace: only the walls on the first section are told.
+                None => {
+                    log::warn!(target: "smlib", "loft history: the skin does not say its walls' columns, so those past a contact have no name");
+                    loft_roles(body, sections, first)
+                }
+            };
+        }
+        let curves: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
         let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, ..Default::default() };
-        loft_through(sections, first, all, 3, (PLAIN_ENDS.0, ends), connected, options)
+        loft_through(sections, first, &curves, 3, (PLAIN_ENDS.0, ends), connected, options)
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
