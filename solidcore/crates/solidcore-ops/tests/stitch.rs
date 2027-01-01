@@ -1098,4 +1098,29 @@ fn overlapping_box_sheets_close_into_two_positive_solids_in_both_orders() {
         let vol = made.volume(1e-6).unwrap();
         assert!((vol - 4800.0).abs() < 1e-6, "cavity rev={rev}: {vol}");
     }
+
+    // Hollow whose side lies flush in an outer wall (across X and along X) still nests as a
+    // cavity inside the 40 x 30 x 20 box: 40*30*20 - 10^3 = 23000.
+    let box_40 = box_sheets([0., 0., 0.], [40., 30., 20.]);
+    for (name, inner_lo, inner_hi) in [
+        ("flush wall across X", [0., 10., 5.], [10., 20., 15.]),
+        ("flush wall along X", [15., 10., 0.], [25., 20., 10.]),
+    ] {
+        let hollow = box_sheets(inner_lo, inner_hi);
+        for rev in [false, true] {
+            let mut picked: Vec<&Body> = box_40.iter().chain(hollow.iter()).collect();
+            if rev {
+                picked.reverse();
+            }
+            let (made, closed) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+            assert!(closed, "{name} rev={rev}");
+            assert_eq!(
+                bounded_spaces(&made),
+                [(false, 12), (true, 6)],
+                "{name} rev={rev}"
+            );
+            let vol = made.volume(1e-6).unwrap();
+            assert!((vol - 23_000.0).abs() < 1e-6, "{name} rev={rev}: {vol}");
+        }
+    }
 }

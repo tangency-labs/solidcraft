@@ -2861,9 +2861,9 @@ fn collect_edge_connected_faceuses(brep: &Brep, start: FaceuseId) -> Result<Vec<
 
 /// Whether `boundary` and `interior` points all remain within `target` (`inner_region`): any
 /// point strictly outside `target`'s certified bounding box or classified outside `inner_region`
-/// by a nesting ray refutes containment. Boundary points lying on `target` (`HitAtRayStart`) are
-/// allowed; interior points must classify inside `inner_region` along `ray` or a fallback tilted
-/// ray.
+/// by a nesting ray refutes containment. Boundary points and interior points lying flush on
+/// `target` (`HitAtRayStart`) are allowed; other interior points must classify inside
+/// `inner_region` along `ray` or a fallback tilted ray.
 #[allow(clippy::too_many_arguments)]
 fn samples_stay_inside_inner(
     k: &mut Kernel,
@@ -2904,9 +2904,25 @@ fn samples_stay_inside_inner(
         let decided = match fire(k, brep, target, pt, ray, tol) {
             Ok(region) => Some(region),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e)
+                if matches!(
+                    e.topology_failure(),
+                    Some(TopologyFailure::HitAtRayStart { .. })
+                ) =>
+            {
+                continue;
+            }
             Err(_) => match fire(k, brep, target, pt, alt_ray, tol) {
                 Ok(region) => Some(region),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(e)
+                    if matches!(
+                        e.topology_failure(),
+                        Some(TopologyFailure::HitAtRayStart { .. })
+                    ) =>
+                {
+                    continue;
+                }
                 Err(_) => None,
             },
         };
