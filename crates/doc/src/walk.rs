@@ -531,7 +531,14 @@ impl Walk for PlaneRef {
                     }
                     p = base;
                 }
-                PlaneRef::AlongPath { t, .. } => return f(("Distance (0 to 1)", t, Kind::Unitless, ExprRole::Input)),
+                PlaneRef::AlongPath { t, distance, .. } => {
+                    f(("Distance (0 to 1)", t, Kind::Unitless, ExprRole::Input));
+                    if let Some(distance) = distance {
+                        f(("Distance", distance, Kind::Length, ExprRole::Input));
+                    }
+                    return;
+                }
+                PlaneRef::SquareToLine { distance: Some(distance), .. } => return f(("Distance", distance, Kind::Length, ExprRole::Input)),
                 PlaneRef::Tangent { angle: Some(angle), .. } => return f(("Angle", angle, Kind::Angle, ExprRole::Input)),
                 // A plane seen from behind keeps its base's expressions (a sketch made with
                 // `flip` on an offset plane did not follow the offset's parameter).
@@ -574,7 +581,14 @@ impl Walk for PlaneRef {
                     }
                     p = base;
                 }
-                PlaneRef::AlongPath { t, .. } => return f(("Distance (0 to 1)", t, Kind::Unitless, ExprRole::Input)),
+                PlaneRef::AlongPath { t, distance, .. } => {
+                    f(("Distance (0 to 1)", t, Kind::Unitless, ExprRole::Input));
+                    if let Some(distance) = distance {
+                        f(("Distance", distance, Kind::Length, ExprRole::Input));
+                    }
+                    return;
+                }
+                PlaneRef::SquareToLine { distance: Some(distance), .. } => return f(("Distance", distance, Kind::Length, ExprRole::Input)),
                 PlaneRef::Tangent { angle: Some(angle), .. } => return f(("Angle", angle, Kind::Angle, ExprRole::Input)),
                 // A plane seen from behind keeps its base's expressions (a sketch made with
                 // `flip` on an offset plane did not follow the offset's parameter).
@@ -647,10 +661,11 @@ impl PlaneRef {
             | Self::TwoEdges { a, b }
             | Self::AxisPoint { axis: a, point: b }
             | Self::Perpendicular { plane: a, line: b }
-            | Self::SquareToLine { line: a, point: b } => {
+            | Self::SquareToLine { line: a, point: b, .. } => {
                 a.walk_feature_refs(f, depth + 1);
                 b.walk_feature_refs(f, depth + 1);
             }
+            Self::BestFit { points } => points.iter().for_each(|g| g.walk_feature_refs(f, depth + 1)),
             Self::ThreePoints { a, b, c } => {
                 a.walk_feature_refs(f, depth + 1);
                 b.walk_feature_refs(f, depth + 1);
@@ -698,10 +713,11 @@ impl PlaneRef {
             | Self::TwoEdges { a, b }
             | Self::AxisPoint { axis: a, point: b }
             | Self::Perpendicular { plane: a, line: b }
-            | Self::SquareToLine { line: a, point: b } => {
+            | Self::SquareToLine { line: a, point: b, .. } => {
                 a.walk_feature_refs_mut(f, depth + 1);
                 b.walk_feature_refs_mut(f, depth + 1);
             }
+            Self::BestFit { points } => points.iter_mut().for_each(|g| g.walk_feature_refs_mut(f, depth + 1)),
             Self::ThreePoints { a, b, c } => {
                 a.walk_feature_refs_mut(f, depth + 1);
                 b.walk_feature_refs_mut(f, depth + 1);
@@ -732,6 +748,7 @@ impl GeoRef {
             Self::Snap { of, .. } => of.walk_feature_refs(f, depth + 1),
             Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
+            | Self::CloudPoint { .. }
             | Self::Datum { .. }
             | Self::Origin
             | Self::Vertex { .. }
@@ -754,6 +771,7 @@ impl GeoRef {
             Self::Snap { of, .. } => of.walk_feature_refs_mut(f, depth + 1),
             Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
+            | Self::CloudPoint { .. }
             | Self::Datum { .. }
             | Self::Origin
             | Self::Vertex { .. }
@@ -767,32 +785,38 @@ impl GeoRef {
     }
 }
 
-/// Whether a pick stands on a point or curve of sketch `sketch`, which it holds by that point's or
-/// curve's id, or on a face, edge or vertex whose persistent name contains `face`. The feature's
-/// references ([`Ref`]) list neither. A pick nested too deep to read counts as one, so a caller
-/// that refuses on a pick refuses what it cannot check.
+/// What a pick stands on, as it holds it: a sketch's point or curve by its id, or a face, edge or
+/// vertex by its persistent name. The feature's references ([`Ref`]) list none of them.
+#[derive(Clone, Copy)]
+pub(crate) enum PickOn<'a> {
+    SketchPoint { sketch: u64, point: &'a str },
+    SketchCurve { sketch: u64 },
+    Named(&'a str),
+}
+
 impl PlaneRef {
-    pub(crate) fn picks_named(&self, sketch: u64, face: &str, depth: usize) -> bool {
+    /// Whether anything the plane is picked on is a `hit`. A pick nested too deep to read counts as
+    /// one, so a caller that refuses on a pick refuses what it cannot check.
+    pub(crate) fn stands_on(&self, hit: &dyn Fn(PickOn<'_>) -> bool, depth: usize) -> bool {
         if depth >= 64 {
             return true;
         }
-        let geo = |g: &GeoRef| g.picks_named(sketch, face, depth + 1);
+        let geo = |g: &GeoRef| g.stands_on(hit, depth + 1);
         match self {
-            Self::Offset { base, .. } | Self::Flipped { base, .. } => base.picks_named(sketch, face, depth + 1),
-            Self::Attached { base, attachment } => base.picks_named(sketch, face, depth + 1) || attachment.refs().any(geo),
-            Self::ThroughPoint { base, point } => base.picks_named(sketch, face, depth + 1) || geo(point),
-            Self::AtAngle { base, line, pivot, .. } => {
-                base.picks_named(sketch, face, depth + 1) || line.as_deref().into_iter().chain(pivot.as_deref()).any(geo)
-            }
+            Self::Offset { base, .. } | Self::Flipped { base, .. } => base.stands_on(hit, depth + 1),
+            Self::Attached { base, attachment } => base.stands_on(hit, depth + 1) || attachment.refs().any(geo),
+            Self::ThroughPoint { base, point } => base.stands_on(hit, depth + 1) || geo(point),
+            Self::AtAngle { base, line, pivot, .. } => base.stands_on(hit, depth + 1) || line.as_deref().into_iter().chain(pivot.as_deref()).any(geo),
             Self::Midplane { a, b, .. }
             | Self::TwoEdges { a, b }
             | Self::AxisPoint { axis: a, point: b }
             | Self::Perpendicular { plane: a, line: b }
-            | Self::SquareToLine { line: a, point: b } => geo(a) || geo(b),
+            | Self::SquareToLine { line: a, point: b, .. } => geo(a) || geo(b),
             Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
+            Self::BestFit { points } => points.iter().any(geo),
             Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
             Self::AlongPath { path, .. } => geo(path),
-            Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| n.contains(face)),
+            Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| hit(PickOn::Named(n))),
             Self::Origin { .. }
             | Self::Custom { .. }
             | Self::Datum { .. }
@@ -804,19 +828,21 @@ impl PlaneRef {
 }
 
 impl GeoRef {
-    /// See [`PlaneRef::picks_named`]. The plane a sketch lies on is no point or curve of it.
-    pub(crate) fn picks_named(&self, sketch: u64, face: &str, depth: usize) -> bool {
+    /// See [`PlaneRef::stands_on`]. The plane a sketch lies on is no point or curve of it.
+    pub(crate) fn stands_on(&self, hit: &dyn Fn(PickOn<'_>) -> bool, depth: usize) -> bool {
         if depth >= 64 {
             return true;
         }
         match self {
-            Self::SketchPoint { sketch: of, .. } | Self::SketchCurve { sketch: of, .. } => *of == sketch,
-            Self::Edge { name, .. } | Self::Face { name, .. } => name.as_deref().is_some_and(|n| n.contains(face)),
-            Self::PlacedEdge { name, .. } => name.contains(face),
-            Self::Vertex { edges, .. } => edges.iter().flatten().any(|n| n.contains(face)),
-            Self::Plane { plane } => plane.picks_named(sketch, face, depth + 1),
-            Self::Snap { of, .. } => of.picks_named(sketch, face, depth + 1),
+            Self::SketchPoint { sketch, point } => hit(PickOn::SketchPoint { sketch: *sketch, point }),
+            Self::SketchCurve { sketch, .. } => hit(PickOn::SketchCurve { sketch: *sketch }),
+            Self::Edge { name, .. } | Self::Face { name, .. } => name.as_deref().is_some_and(|n| hit(PickOn::Named(n))),
+            Self::PlacedEdge { name, .. } => hit(PickOn::Named(name)),
+            Self::Vertex { edges, .. } => edges.iter().flatten().any(|n| hit(PickOn::Named(n))),
+            Self::Plane { plane } => plane.stands_on(hit, depth + 1),
+            Self::Snap { of, .. } => of.stands_on(hit, depth + 1),
             Self::Point { .. }
+            | Self::CloudPoint { .. }
             | Self::Datum { .. }
             | Self::Origin
             | Self::World { .. }
@@ -828,7 +854,7 @@ impl GeoRef {
 }
 
 /// The persistent names of the faces, edges and vertices a pick stands on, at any depth
-/// ([`PlaneRef::picks_named`] asks about one).
+/// ([`PlaneRef::stands_on`] asks about one).
 impl PlaneRef {
     pub(crate) fn walk_names<'a>(&'a self, f: &mut dyn FnMut(&'a str), depth: usize) {
         if depth >= 64 {
@@ -856,10 +882,11 @@ impl PlaneRef {
             | Self::TwoEdges { a, b }
             | Self::AxisPoint { axis: a, point: b }
             | Self::Perpendicular { plane: a, line: b }
-            | Self::SquareToLine { line: a, point: b } => {
+            | Self::SquareToLine { line: a, point: b, .. } => {
                 a.walk_names(f, depth + 1);
                 b.walk_names(f, depth + 1);
             }
+            Self::BestFit { points } => points.iter().for_each(|g| g.walk_names(f, depth + 1)),
             Self::ThreePoints { a, b, c } => {
                 for g in [a, b, c] {
                     g.walk_names(f, depth + 1);
@@ -896,6 +923,7 @@ impl GeoRef {
             Self::Plane { plane } => plane.walk_names(f, depth + 1),
             Self::Snap { of, .. } => of.walk_names(f, depth + 1),
             Self::Point { .. }
+            | Self::CloudPoint { .. }
             | Self::Datum { .. }
             | Self::Origin
             | Self::World { .. }

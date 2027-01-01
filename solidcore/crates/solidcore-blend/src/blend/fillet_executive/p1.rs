@@ -514,7 +514,6 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             keep_edges: false,
             rolled_past_a_rim: false,
             split_ends_at_notches: false,
-            split_inside_ends_at_notches: false,
             tolerance_factor: 1.0,
             took_concave_overflow_trim: false,
             ride_edges: false,

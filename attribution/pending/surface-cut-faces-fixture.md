@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/surface-cut-faces-0.79.0.sc` | SolidCraft | made for the test, not from anyone's model: a block split by a surface body, with a step on each face the surface cut, saved with SolidCraft 0.79.0 | MIT OR Apache-2.0 |

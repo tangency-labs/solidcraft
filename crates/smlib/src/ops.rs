@@ -213,36 +213,6 @@ pub fn paired_riser() -> bool {
     PAIRED_RISER.with(std::cell::Cell::get)
 }
 
-thread_local! {
-    static SPLIT_INSIDE_ENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// This thread's blends may end a round on an inside edge on both faces that meet at the edge's end
-/// ([`solidcore_ops::BlendOptions::inside_ends`]) until it is dropped ([`split_inside_ends_scope`]).
-#[must_use = "such an end is split only while the scope is kept"]
-#[derive(Debug)]
-pub struct SplitInsideEndsScope {
-    before: bool,
-}
-
-impl Drop for SplitInsideEndsScope {
-    fn drop(&mut self) {
-        SPLIT_INSIDE_ENDS.with(|s| s.set(self.before));
-    }
-}
-
-/// This thread's blends may end a round on an inside edge on both faces that meet at the edge's
-/// end, where it is refused on one of them, until the returned scope is dropped.
-pub fn split_inside_ends_scope() -> SplitInsideEndsScope {
-    SplitInsideEndsScope { before: SPLIT_INSIDE_ENDS.with(|s| s.replace(true)) }
-}
-
-/// Whether a [`SplitInsideEndsScope`] is held on this thread.
-#[must_use]
-pub fn split_inside_ends() -> bool {
-    SPLIT_INSIDE_ENDS.with(std::cell::Cell::get)
-}
-
 /// How equal chamfers close a corner where every edge meeting it is chamfered (#14244), for every
 /// chamfer made on this thread while a [`ChamferCornerScope`] is held: with none held,
 /// [`ChamferCorner::Mitre`], as chamfers were built before the choice
@@ -402,6 +372,12 @@ impl Brep {
     /// as [`solidcore_ops::boolean::right_at_every_point`] tells it.
     pub fn right_at_every_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<bool> {
         core::boolean::right_at_every_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    }
+
+    /// Whether a cylinder of one of `self` and `other` lies along a flat face of the other body,
+    /// sunk into it by a hair ([`solidcore_ops::boolean::has_sunk_cylinder`]).
+    pub fn has_sunk_cylinder(&self, other: &Brep) -> Result<bool> {
+        core::boolean::has_sunk_cylinder(self.core(), other.core())
     }
 
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
@@ -1062,21 +1038,20 @@ impl Brep {
     /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
     /// body's face order. An empty selection gives a closed hollow body.
     pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
-        self.shell_faces_with_walls(open, thickness, crate::ShellRules::Usual).map(|(made, _)| made)
+        self.shell_faces_noted(open, thickness, crate::ShellRules::Usual).map(|(made, _)| made)
     }
 
-    /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
-    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells. The
-    /// offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
+    /// [`Brep::shell_faces`], with what the shell made otherwise than asked: nothing for most
+    /// shells. The offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
     /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`].
-    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, Vec<crate::ThickWall>)> {
-        let mut walls = Vec::new();
-        let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, thick)| {
-            walls = thick;
+    pub fn shell_faces_noted(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, crate::ShellNotes)> {
+        let mut notes = crate::ShellNotes::default();
+        let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, said)| {
+            notes = said;
             Brep::made_core(made)
         });
         trace::made("shell", &[self], &r, || json!({"open_faces": traced_face_indices(open), "thickness": thickness}));
-        r.map(|made| (made, walls))
+        r.map(|made| (made, notes))
     }
 
     /// Whether four faces or more meet at a corner of this body, one of them curved: only then can

@@ -1,0 +1,1 @@
+offset: a convex chamfer put back after a face is moved stops on a standing rib or boss instead of cutting a slit behind it (#43489)

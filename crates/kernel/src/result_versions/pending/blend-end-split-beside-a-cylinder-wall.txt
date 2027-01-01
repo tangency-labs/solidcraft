@@ -1,0 +1,1 @@
+blend: a round between a flat wall and a cylinder wall parallel to the edge, ending in the valley between two sloped end faces, is closed on both of them, where it was closed on one with a slightly wrong volume (#39124)

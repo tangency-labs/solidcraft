@@ -26,7 +26,7 @@ use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, ExtrudeSides, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind,
     HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface,
-    HeldTopology, Note, Place, PlaceOn, Primitive, StoredBody, UnitNormal, Validity,
+    HeldTopology, KernelForm, Note, Place, PlaceOn, Primitive, StoredBody, UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -298,6 +298,11 @@ impl HeldBody for ProbeBox {
     fn store(&self) -> Option<Result<StoredBody, BackendError>> {
         let bytes = self.min.iter().chain(&self.max).flat_map(|x| x.to_le_bytes()).collect();
         Some(Ok(StoredBody { version: VERSION.to_owned(), bytes }))
+    }
+
+    fn write_form(&self) -> Option<Result<KernelForm, BackendError>> {
+        let text = self.min.iter().chain(&self.max).map(f64::to_string).collect::<Vec<_>>().join(" ");
+        Some(Ok(KernelForm { kernel: NAME.to_owned(), version: VERSION.to_owned(), text }))
     }
 
     fn face_exact(&self, face: u64) -> Option<Result<FaceExact, BackendError>> {
@@ -626,6 +631,15 @@ impl HeldKernel for ProbeKernel {
         let values: Vec<f64> = stored.bytes.as_chunks::<8>().0.iter().map(|c| f64::from_le_bytes(*c)).collect();
         let body = match values[..] {
             [a, b, c, d, e, f] if stored.bytes.len() == 48 => ProbeBox::new([a, b, c], [d, e, f]),
+            _ => None,
+        };
+        Some(body.map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>).ok_or_else(|| BackendError::Invalid("not a probe box".into())))
+    }
+
+    fn read_form(&self, form: &KernelForm) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        let values: Option<Vec<f64>> = form.text.split(' ').map(|x| x.parse().ok()).collect();
+        let body = match values.as_deref() {
+            Some(&[a, b, c, d, e, f]) => ProbeBox::new([a, b, c], [d, e, f]),
             _ => None,
         };
         Some(body.map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn HeldBody>).ok_or_else(|| BackendError::Invalid("not a probe box".into())))
