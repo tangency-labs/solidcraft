@@ -1584,10 +1584,10 @@ pub(crate) fn unsealed_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: 
 /// triangles whose boundary runs go the same way (`flipped`), and the lowest invalid edge at file
 /// precision (`as_f32` merges vertices that round to the same `f32` coordinates).
 fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> (usize, usize, usize, Option<(u32, u32)>) {
-    use std::collections::HashMap;
     // The vertex each index is in the file: itself, or the first with the same f32 point.
     let canon: Vec<u32> = if as_f32 {
-        let mut first: HashMap<[u32; 3], u32> = HashMap::with_capacity(positions.len());
+        let mut first: cad_geom::hash::BitsMap<[u32; 3], u32> =
+            cad_geom::hash::BitsMap::with_capacity_and_hasher(positions.len(), Default::default());
         positions
             .iter()
             .enumerate()
@@ -1600,26 +1600,13 @@ fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool
         (0..positions.len()).map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect()
     };
     let at = |i: u32| canon.get(i as usize).copied().unwrap_or(i);
-    let mut uses: HashMap<(u32, u32), (u32, u32)> = HashMap::with_capacity(triangles.len() * 3 / 2);
-    for t in triangles {
-        let t = t.map(at);
-        if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
-            continue;
-        }
-        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            let counts = uses.entry((a.min(b), a.max(b))).or_insert((0, 0));
-            if a < b {
-                counts.0 += 1;
-            } else {
-                counts.1 += 1;
-            }
-        }
-    }
+    // The triangles as the file has them, without those that collapse there.
+    let kept: Vec<[u32; 3]> = triangles.iter().map(|t| t.map(at)).filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).collect();
     let (mut over, mut once, mut flipped, mut first) = (0usize, 0usize, 0usize, None::<(u32, u32)>);
-    for (&side, &(fwd, bwd)) in &uses {
-        let n = fwd + bwd;
-        if (fwd == 1 && bwd == 1) || (n == 1 && !require_closed) {
-            continue;
+    cad_geom::mesh_sides::for_each_side(positions.len(), &kept, |side| {
+        let n = side.up.count.saturating_add(side.down.count);
+        if (side.up.count == 1 && side.down.count == 1) || (n == 1 && !require_closed) {
+            return;
         }
         if n > 2 {
             over += 1;
@@ -1628,11 +1615,9 @@ fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool
         } else {
             flipped += 1;
         }
-        // the lowest side, so the place named is the same from one run to the next
-        if first.is_none_or(|f| side < f) {
-            first = Some(side);
-        }
-    }
+        // The sides come lowest first, so the place named is the same from one run to the next.
+        first.get_or_insert((side.low, side.high));
+    });
     (once, over, flipped, first)
 }
 

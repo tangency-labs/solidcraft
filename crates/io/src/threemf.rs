@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 
+use cad_geom::hash::BitsMap;
+use cad_geom::mesh_sides::{OpenSide, for_each_side, for_each_stack};
 use cad_values::Vec3;
 use quick_xml::Reader;
 use quick_xml::events::attributes::Attribute;
@@ -219,7 +221,7 @@ pub fn weld_tagged_lines(
     let mut paths: Vec<Vec<u32>>;
     if spatial {
         // Merge on a mesh-local grid of cell `eps` so large world translations cannot saturate `i64`.
-        let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+        let mut grid = VertexGrid::new(positions.len());
         for p in positions {
             let Some(q) = scaled(*p, MAX_CELL) else {
                 let i = u32::try_from(verts.len()).unwrap_or(u32::MAX);
@@ -227,26 +229,13 @@ pub fn weld_tagged_lines(
                 remap.push(i);
                 continue;
             };
-            let c = [q[0].round() as i64, q[1].round() as i64, q[2].round() as i64];
-            let mut found = None;
-            'search: for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
-                            if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
-                                found = Some(i);
-                                break 'search;
-                            }
-                        }
-                    }
-                }
-            }
-            let i = match found {
+            let c = grid_cell(q);
+            let i = match grid.find(c, *p, eps, &verts, |v| scaled(v, MAX_CELL)) {
                 Some(i) => i,
                 None => {
                     let i = u32::try_from(verts.len()).unwrap_or(u32::MAX);
                     verts.push(*p);
-                    grid.entry(c).or_default().push(i);
+                    grid.add(c, i);
                     i
                 }
             };
@@ -255,25 +244,13 @@ pub fn weld_tagged_lines(
         // The lines' points: the vertex each was welded to.
         let find = |p: &Vec3| -> Option<u32> {
             let q = scaled(*p, MAX_CELL + 2.0)?;
-            let c = [q[0].round() as i64, q[1].round() as i64, q[2].round() as i64];
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
-                            if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
-                                return Some(i);
-                            }
-                        }
-                    }
-                }
-            }
-            None
+            grid.find(grid_cell(q), *p, eps, &verts, |v| scaled(v, MAX_CELL))
         };
         paths = lines.iter().map(|l| l.iter().map(find).collect::<Option<Vec<u32>>>().unwrap_or_default()).collect();
     } else {
         // Exact bit-equality merge (`+ 0.0` normalizes -0.0 to 0.0).
         let key = |p: Vec3| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()];
-        let mut seen: HashMap<[u64; 3], u32> = HashMap::with_capacity(positions.len());
+        let mut seen: BitsMap<[u64; 3], u32> = BitsMap::with_capacity_and_hasher(positions.len(), Default::default());
         for p in positions {
             let next = u32::try_from(verts.len()).unwrap_or(u32::MAX);
             let i = *seen.entry(key(*p)).or_insert_with(|| {
@@ -299,34 +276,30 @@ pub fn weld_tagged_lines(
         .unzip();
     // Folds first: while one is there its sides look matched, so a surface side running along
     // it would not be split at the vertices on it and would stay open once the fold goes.
-    let (mut tris, mut tags) = cancel_folds(tris, tags);
+    let (mut tris, mut tags) = cancel_folds(verts.len(), tris, tags);
     // T-junctions: split open sides at open-side vertices lying on them.
     if spatial {
-        for pass in 0..8 {
+        // Whether triangles were split since the folds were last dropped.
+        let mut split = false;
+        for _ in 0..8 {
             // A split can make a fold too (a piece of a split triangle on the same vertices as another,
             // the other way round): drop it before the next search, for the same reason as above.
-            if pass > 0 {
-                (tris, tags) = cancel_folds(tris, tags);
+            if std::mem::take(&mut split) {
+                (tris, tags) = cancel_folds(verts.len(), tris, tags);
             }
-            let mut half: HashMap<(u32, u32), (usize, u32)> = HashMap::new();
-            for t in &tris {
-                for (a, b, opp) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] {
-                    let entry = half.entry((a, b)).or_insert((0, opp));
-                    entry.0 += 1;
-                }
-            }
-            let open: Vec<(u32, u32)> = half.keys().filter(|(a, b)| !half.contains_key(&(*b, *a))).copied().collect();
+            let mut open: Vec<OpenSide> = Vec::new();
+            for_each_side(verts.len(), &tris, |side| open.extend(side.open()));
             if open.is_empty() || open.len() > 200_000 {
                 break;
             }
-            let mut cand: Vec<u32> = open.iter().flat_map(|(a, b)| [*a, *b]).collect();
+            let mut cand: Vec<u32> = open.iter().flat_map(|side| [side.from, side.to]).collect();
             cand.sort_unstable();
             cand.dedup();
             let near = SideGrid::new(&cand, &verts, &open, eps);
             let mut around = Vec::new();
             // Vertices on each open side, ordered from its start.
             let mut splits: HashMap<(u32, u32), Vec<(f64, u32)>> = HashMap::new();
-            for &(a, b) in &open {
+            for &OpenSide { from: a, to: b, opposite: single_opp } in &open {
                 let (Some(pa), Some(pb)) = (verts.get(a as usize), verts.get(b as usize)) else { continue };
                 let d = *pb - *pa;
                 let l2 = d.dot(d);
@@ -335,7 +308,6 @@ pub fn weld_tagged_lines(
                 }
                 // The open-side vertices near the side, in the order of `cand`; all of them when the
                 // grid cannot narrow it down. Exclude the owning triangle's opposite corner.
-                let single_opp = half.get(&(a, b)).and_then(|&(count, opp)| (count == 1).then_some(opp));
                 let looked = near.as_ref().is_some_and(|g| g.around(*pa, *pb, cand.len(), &mut around));
                 let mut on: Vec<(f64, u32)> = if looked { around.as_slice() } else { cand.as_slice() }
                     .iter()
@@ -385,8 +357,11 @@ pub fn weld_tagged_lines(
             }
             tris = next;
             tags = next_tags;
+            split = true;
         }
-        (tris, tags) = cancel_folds(tris, tags);
+        if split {
+            (tris, tags) = cancel_folds(verts.len(), tris, tags);
+        }
         if !split_sides.is_empty() {
             for path in &mut paths {
                 *path = expand_splits(path, &split_sides);
@@ -394,6 +369,62 @@ pub fn weld_tagged_lines(
         }
     }
     (verts, tris, tags, paths)
+}
+
+/// The cell, one weld distance wide, of a point given in weld distances.
+fn grid_cell(q: [f64; 3]) -> [i64; 3] {
+    q.map(|c| c.round() as i64)
+}
+
+/// The welded vertices binned by where they lie. Each bin is a block of [`BLOCK`]³ cells, so the
+/// cells next to a vertex's own, which all have to be looked at, mostly lie in its own bin.
+struct VertexGrid {
+    /// The vertex last added to each bin.
+    last: BitsMap<[i64; 3], u32>,
+    /// For each vertex, the one added to its bin before it (`u32::MAX`: none).
+    before: Vec<u32>,
+}
+
+/// The cells along a side of one bin of [`VertexGrid`].
+const BLOCK: i64 = 8;
+
+impl VertexGrid {
+    fn new(vertices: usize) -> VertexGrid {
+        VertexGrid { last: BitsMap::with_capacity_and_hasher(vertices, Default::default()), before: Vec::with_capacity(vertices) }
+    }
+
+    /// Adds vertex `i`, in cell `c`. Vertices are added in ascending order.
+    fn add(&mut self, c: [i64; 3], i: u32) {
+        self.before.resize(i as usize, u32::MAX);
+        let before = self.last.insert(c.map(|c| c.div_euclid(BLOCK)), i);
+        self.before.push(before.unwrap_or(u32::MAX));
+    }
+
+    /// The vertex within `eps` of `p` (in cell `c`) that `p` is welded to: of those in `c` and the
+    /// cells next to it, the one in the lowest cell, and there the one added first. `scaled`
+    /// gives a vertex in weld distances.
+    fn find(&self, c: [i64; 3], p: Vec3, eps: f64, verts: &[Vec3], scaled: impl Fn(Vec3) -> Option<[f64; 3]>) -> Option<u32> {
+        let [x, y, z] = c.map(|c| c.saturating_sub(1).div_euclid(BLOCK)..=c.saturating_add(1).div_euclid(BLOCK));
+        let mut found: Option<([i64; 3], u32)> = None;
+        for x in x {
+            for y in y.clone() {
+                for z in z.clone() {
+                    let mut at = self.last.get(&[x, y, z]).copied();
+                    while let Some(i) = at.filter(|i| *i != u32::MAX) {
+                        at = self.before.get(i as usize).copied();
+                        let Some(cell) = verts.get(i as usize).filter(|q| q.dist(p) <= eps).and_then(|q| scaled(*q)).map(grid_cell) else {
+                            continue;
+                        };
+                        let near = cell.iter().zip(c).all(|(a, b)| a.abs_diff(b) <= 1);
+                        if near && found.is_none_or(|f| (cell, i) < f) {
+                            found = Some((cell, i));
+                        }
+                    }
+                }
+            }
+        }
+        found.map(|(_, i)| i)
+    }
 }
 
 /// `path` with the vertices splits put on its sides (either way round) inserted, splits of
@@ -428,12 +459,7 @@ fn expand_splits(path: &[u32], splits: &HashMap<(u32, u32), Vec<u32>>) -> Vec<u3
 /// onto their neighbours. Each side of the pair is then used once more each way than the surface
 /// needs, so the mesh is not manifold there; without the pair every side keeps one use each way.
 /// Copies running the same way are kept: dropping one of them could open the mesh.
-fn cancel_folds(tris: Vec<[u32; 3]>, tags: Vec<u32>) -> (Vec<[u32; 3]>, Vec<u32>) {
-    let key = |t: &[u32; 3]| {
-        let mut k = *t;
-        k.sort_unstable();
-        k
-    };
+fn cancel_folds(vertices: usize, tris: Vec<[u32; 3]>, tags: Vec<u32>) -> (Vec<[u32; 3]>, Vec<u32>) {
     // The same cycle (one way round) whatever corner it starts at.
     let turn = |t: &[u32; 3]| {
         let mut r = *t;
@@ -441,15 +467,10 @@ fn cancel_folds(tris: Vec<[u32; 3]>, tags: Vec<u32>) -> (Vec<[u32; 3]>, Vec<u32>
         r.rotate_left(first);
         r
     };
-    let mut by: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
-    for (i, t) in tris.iter().enumerate() {
-        by.entry(key(t)).or_default().push(i);
-    }
     let mut dropped = vec![false; tris.len()];
     let mut any = false;
-    for group in by.values().filter(|g| g.len() > 1) {
-        let Some(&first) = group.first() else { continue };
-        let Some(one_way) = tris.get(first).map(turn) else { continue };
+    for_each_stack(vertices, &tris, |group| {
+        let Some(one_way) = group.first().and_then(|&first| tris.get(first)).map(turn) else { return };
         let (fwd, back): (Vec<usize>, Vec<usize>) = group.iter().partition(|&&i| tris.get(i).map(turn) == Some(one_way));
         // Paired from the last ones, so where a surface triangle and a fold share vertices the
         // first one (the surface's, meshed before) is kept in its place.
@@ -461,7 +482,7 @@ fn cancel_folds(tris: Vec<[u32; 3]>, tags: Vec<u32>) -> (Vec<[u32; 3]>, Vec<u32>
                 }
             }
         }
-    }
+    });
     if !any {
         return (tris, tags);
     }
@@ -491,9 +512,12 @@ struct SideGrid {
 impl SideGrid {
     /// The grid of `cand` (ascending vertex indices); `None` when the sides have no usable
     /// length (then every side looks at every vertex, as before).
-    fn new(cand: &[u32], verts: &[Vec3], open: &[(u32, u32)], eps: f64) -> Option<SideGrid> {
-        let lengths: Vec<f64> =
-            open.iter().filter_map(|(a, b)| Some(verts.get(*a as usize)?.dist(*verts.get(*b as usize)?))).filter(|l| l.is_finite()).collect();
+    fn new(cand: &[u32], verts: &[Vec3], open: &[OpenSide], eps: f64) -> Option<SideGrid> {
+        let lengths: Vec<f64> = open
+            .iter()
+            .filter_map(|side| Some(verts.get(side.from as usize)?.dist(*verts.get(side.to as usize)?)))
+            .filter(|l| l.is_finite())
+            .collect();
         let mean = lengths.iter().sum::<f64>() / lengths.len().max(1) as f64;
         let size = mean.max(eps * 8.0);
         if !(size.is_finite() && size > 0.0) {
@@ -2727,9 +2751,54 @@ pub(crate) mod tests {
         assert!(warnings.iter().any(|w| w.contains("too many triangles")), "{warnings:?}");
     }
 
-    /// [`weld_tagged`] as it was before the open-side vertices were binned on a grid: every open
-    /// side looks at every open-side vertex. The reference the grid's result must equal.
-    fn weld_tagged_all_pairs(positions: &[Vec3], triangles: &[[u32; 3]], tags: &[u32], eps: f64) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>) {
+    /// [`super::cancel_folds`] with the triangles grouped in a map, as they were before
+    /// [`cad_geom::mesh_sides`]: the reference its result must equal.
+    fn cancel_folds_by_map(tris: Vec<[u32; 3]>, tags: Vec<u32>) -> (Vec<[u32; 3]>, Vec<u32>) {
+        let key = |t: &[u32; 3]| {
+            let mut k = *t;
+            k.sort_unstable();
+            k
+        };
+        // The same cycle (one way round) whatever corner it starts at.
+        let turn = |t: &[u32; 3]| {
+            let mut r = *t;
+            let first = r.iter().enumerate().min_by_key(|(_, v)| **v).map_or(0, |(i, _)| i);
+            r.rotate_left(first);
+            r
+        };
+        let mut by: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+        for (i, t) in tris.iter().enumerate() {
+            by.entry(key(t)).or_default().push(i);
+        }
+        let mut dropped = vec![false; tris.len()];
+        let mut any = false;
+        for group in by.values().filter(|g| g.len() > 1) {
+            let Some(&first) = group.first() else { continue };
+            let Some(one_way) = tris.get(first).map(turn) else { continue };
+            let (fwd, back): (Vec<usize>, Vec<usize>) = group.iter().partition(|&&i| tris.get(i).map(turn) == Some(one_way));
+            // Paired from the last ones, so where a surface triangle and a fold share vertices the
+            // first one (the surface's, meshed before) is kept in its place.
+            for (a, b) in fwd.iter().rev().zip(back.iter().rev()) {
+                for i in [*a, *b] {
+                    if let Some(d) = dropped.get_mut(i) {
+                        *d = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return (tris, tags);
+        }
+        let keep = |i: usize| !dropped.get(i).copied().unwrap_or(false);
+        let tags = if tags.len() == tris.len() { tags.into_iter().enumerate().filter(|(i, _)| keep(*i)).map(|(_, t)| t).collect() } else { tags };
+        let tris = tris.into_iter().enumerate().filter(|(i, _)| keep(*i)).map(|(_, t)| t).collect();
+        (tris, tags)
+    }
+
+    /// The vertices of `positions` welded at `eps`, and which one each became, looking in all 27
+    /// cells around each: the reference for [`VertexGrid`].
+    fn merge_cell_by_cell(positions: &[Vec3], eps: f64) -> (Vec<Vec3>, Vec<u32>) {
         // Merge on a grid of cell `eps` (a vertex joins one already in its own or a neighbour cell).
         let cell = |p: Vec3| [(p.x / eps).round() as i64, (p.y / eps).round() as i64, (p.z / eps).round() as i64];
         let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
@@ -2761,6 +2830,13 @@ pub(crate) mod tests {
             };
             remap.push(i);
         }
+        (verts, remap)
+    }
+
+    /// [`weld_tagged`] as it was before the open-side vertices were binned on a grid: every open
+    /// side looks at every open-side vertex. The reference the grid's result must equal.
+    fn weld_tagged_all_pairs(positions: &[Vec3], triangles: &[[u32; 3]], tags: &[u32], eps: f64) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>) {
+        let (verts, remap) = merge_cell_by_cell(positions, eps);
         let (tris, tags): (Vec<[u32; 3]>, Vec<u32>) = triangles
             .iter()
             .enumerate()
@@ -2769,7 +2845,7 @@ pub(crate) mod tests {
                 (a != b && b != c && c != a).then_some(([a, b, c], tags.get(k).copied().unwrap_or(0)))
             })
             .unzip();
-        let (mut tris, mut tags) = super::cancel_folds(tris, tags);
+        let (mut tris, mut tags) = cancel_folds_by_map(tris, tags);
         // T-junctions: split open sides at open-side vertices lying on them.
         for _ in 0..8 {
             let mut half: HashMap<(u32, u32), usize> = HashMap::new();
@@ -2841,7 +2917,7 @@ pub(crate) mod tests {
             tags = next_tags;
         }
         // The folds are dropped after the search, the same way in both.
-        let (tris, tags) = super::cancel_folds(tris, tags);
+        let (tris, tags) = cancel_folds_by_map(tris, tags);
         (verts, tris, tags)
     }
 
@@ -2856,6 +2932,75 @@ pub(crate) mod tests {
         assert_eq!(t, rt, "triangles");
         assert_eq!(g, rg, "tags");
         t.len()
+    }
+
+    /// A vertex joins the one the search of all 27 cells around it finds first, also where several
+    /// are within the weld distance, at the borders of the grid's bins and on either side of zero.
+    #[test]
+    fn vertices_merge_as_the_cell_by_cell_search() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let eps = 0.25;
+        let mut several = 0;
+        for k in 0..300 {
+            // Steps of a quarter of the weld distance, in a cube a few bins wide. The first point,
+            // which the weld measures the cells from, is the origin.
+            let wide = [10, 40, 140][k % 3];
+            let mut positions = vec![Vec3::ZERO];
+            positions.extend((0..below(120)).map(|_| {
+                let [x, y, z] = [0; 3].map(|_| (below(wide) as f64 - wide as f64 / 2.0) * eps / 4.0);
+                Vec3::new(x, y, if k % 2 == 0 { 0.0 } else { z })
+            }));
+            let (verts, remap) = merge_cell_by_cell(&positions, eps);
+            several += positions.iter().filter(|p| verts.iter().filter(|q| q.dist(**p) <= eps).count() > 1).count();
+            let alone: Vec<Vec<Vec3>> = positions.iter().map(|p| vec![*p]).collect();
+            let (found, _, _, at) = weld_tagged_lines(&positions, &[], &[], eps, &alone);
+            assert_eq!(found, verts);
+            // A line of one point is the vertex the finished grid finds for it: the reference's
+            // answer once every vertex is there.
+            let settled: Vec<Vec3> = verts.iter().chain(&positions).copied().collect();
+            let (again, last) = merge_cell_by_cell(&settled, eps);
+            assert_eq!(again, verts);
+            assert_eq!(at.concat(), last[verts.len()..]);
+            // Triangles name the vertices the points became. Those of a tetrahedron leave no side
+            // open, whichever of its corners merge, so none is split.
+            let n = positions.len() as u32;
+            let triangles: Vec<[u32; 3]> =
+                (0..n).flat_map(|i| [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(|t: [u32; 3]| t.map(|c| (i + c) % n))).collect();
+            let kept = triangles.iter().map(|t| t.map(|i| remap[i as usize])).filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).collect();
+            assert_eq!(weld_tagged(&positions, &triangles, &[], eps).1, cancel_folds_by_map(kept, Vec::new()).0);
+        }
+        assert!(several > 1000, "points with a choice of vertices: {several}");
+    }
+
+    /// Folds are dropped as when the triangles were grouped in a map, the same ones and in the
+    /// same order, also where more than two triangles share their vertices.
+    #[test]
+    fn folds_cancel_as_grouped_in_a_map() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut dropped = 0;
+        for k in 0..400 {
+            let vertices = 3 + below(4) as u32;
+            let tris: Vec<[u32; 3]> = (0..below(30))
+                .map(|_| {
+                    let (a, b) = (below(u64::from(vertices)) as u32, 1 + below(u64::from(vertices) - 2) as u32);
+                    let (b, c) = ((a + b) % vertices, (a + b + 1) % vertices);
+                    if below(2) == 0 { [a, b, c] } else { [a, c, b] }
+                })
+                .collect();
+            let tags: Vec<u32> = if k % 5 == 0 { Vec::new() } else { (0..tris.len() as u32).collect() };
+            let expected = cancel_folds_by_map(tris.clone(), tags.clone());
+            dropped += tris.len() - expected.0.len();
+            assert_eq!(super::cancel_folds(vertices as usize, tris, tags), expected);
+        }
+        assert!(dropped > 500, "{dropped} triangles dropped");
     }
 
     /// The grid search of the T-junctions splits as the all-pairs search did, in the same order:
