@@ -92,9 +92,12 @@ fn a_box_cut_by_a_side_that_changes_sides_along_its_top_is_right_or_refused() {
     }
 }
 
-/// #36862: a side 0.13 below a box's top that touches it at x = 13.514, dips 5e-5 under it again and
+/// #36862: a side 0.13 below a box's top that touches it at x = 13.516, dips 5e-5 under it again and
 /// comes through it at x = 15.511, by 1.3e-4. With that crossing split, the overlap kept the piece
-/// between the two, 0.00003 mm³, and lost the rest. It is the integral, 0.226227 mm³, or refused.
+/// between the two, 0.00003 mm³, and lost the rest. It is the integral, 0.226227 mm³, or refused. The
+/// overlap has no height at the touch, so it is two bodies that end there: the integral of the side's
+/// cubic below the top, times 0.5, is 0.226196981 mm³ up to the touch and 0.000029912 mm³ from there
+/// to the crossing.
 #[test]
 fn an_overlap_beside_a_touch_and_a_shallow_crossing_is_whole_or_refused() {
     let commands = [
@@ -115,11 +118,16 @@ fn an_overlap_beside_a_touch_and_a_shallow_crossing_is_whole_or_refused() {
         ),
         ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "intersect"})),
     ];
-    let near = |volume: std::result::Result<f64, String>, exact: f64| match volume {
-        Ok(volume) => assert!((volume - exact).abs() < 1e-4, "{volume}"),
+    match combined_pieces(&commands) {
+        Ok(mut pieces) => {
+            pieces.sort_by(f64::total_cmp);
+            assert_eq!(pieces.len(), 2, "{pieces:?}");
+            for (piece, exact) in pieces.iter().zip([0.000029912, 0.226196981]) {
+                assert!((piece - exact).abs() < 1e-8, "{pieces:?}");
+            }
+        }
         Err(why) => assert!(why.contains("SMLib boolean"), "{why}"),
-    };
-    near(combined(&commands), 0.226227);
+    }
     // the plate cut by the box, which is made
     let mut cut = commands;
     cut[cut.len() - 1].1["operation"] = json!("cut");
@@ -161,13 +169,13 @@ fn an_overlap_refused_with_the_crossings_split_is_made_without() {
 /// and in the app's own mode ("Certify geometry" off) the check refuses it, as before. The answer is
 /// that refusal, not the one with the crossings split: the app runs an operation refused in that way
 /// again, certified, and showed the body then, 0.142115 mm³. It is the integral, 0.143195 mm³, or
-/// refused.
+/// refused: since #37415 for the rise it lost, which is not run again.
 #[test]
 fn an_overlap_refused_both_ways_gives_the_refusal_there_was_before() {
     let volume = solidcraft_kernel::rigor::following_designs(|| overlap_beside_a_low_rise(-0.01, 0.02, 4));
     match volume {
         Ok(volume) => assert!((volume - 0.143195).abs() < 1e-4, "{volume}"),
-        Err(why) => assert!(why.contains("SMLib's check refuses the result"), "{why}"),
+        Err(why) => assert!(why.contains("SMLib's check refuses the result") || why.contains("an intersection was missed"), "{why}"),
     }
 }
 
@@ -256,6 +264,202 @@ fn a_split_along_a_flush_side_that_dips_gives_no_material_twice() {
         let m = run(&mut s, "inspect.measure", json!({}));
         let pieces: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
         assert!((pieces.iter().sum::<f64>() - 84.785045).abs() < 1e-4, "{pieces:?}");
+    }
+}
+
+/// #37415: a box less a plate whose lower side starts flush with the box's top, rises from it by
+/// 0.0021 and then dips into it by 0.08. The right body was refused: it was held against a point of the
+/// rise in the plane of the plate's end face, where it was read as inside. The volume is the box's less
+/// the integral of the spline's negative part (by Gauss's rule over 1500 pieces), 2 high.
+#[test]
+fn a_box_cut_by_a_side_that_rises_before_it_dips_is_not_refused() {
+    let volume = solidcraft_kernel::rigor::following_designs(|| {
+        combined(&[
+            ("sketch.create", json!({"plane": "XY", "name": "S"})),
+            (
+                "sketch.spline.control_knots",
+                json!({"points": [[0, 0], [1.2521888463635782, 0], [2.5043776927271564, 0], [3.7565665390907346, 0.02665775190716007], [5.008755385454313, -0.08055816559637684]], "degree": 4, "knots": [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]}),
+            ),
+            ("sketch.line", json!({"points": [[0, 0], [0, 3], [5.008755385454313, 3], [5.008755385454313, -0.08055816559637684]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 2, "operation": "new", "body_name": "Plate"})),
+            (
+                "solid.box",
+                json!({"corner": [-1, -5, -1], "length": 7.008755385454313, "width": 5, "height": 4, "operation": "new", "body_name": "Box"}),
+            ),
+            ("solid.combine", json!({"target": "Box", "tools": ["Plate"], "operation": "cut"})),
+        ])
+    });
+    assert!(volume.as_ref().is_ok_and(|v| (v - 140.061494380979).abs() < 2e-6), "{volume:?}");
+}
+
+/// #37415: a 40 x 8 x 1 plate whose lower side waves through a box's top by up to 0.004 mm, joined to
+/// the box and a lid at once, and one joined to a box and a cube 9 mm away from it. Both unions are
+/// right and were refused: at the plate's lower edge the dip is 0.0017 deep, and the plate's flat face
+/// comes out of the union with a tolerance of 0.0034, so the check of the dips took a point in the
+/// material for one on that face. The volumes are those of the bodies less what two of them share: the
+/// plate is 320 less the integral of its side, 319.970250690 and 320.012848999 mm³. The first box
+/// (252) holds 0.009547709 of its plate and the lid (72) 24; the second box (378) holds 0.023534885.
+#[test]
+fn a_plate_whose_side_waves_through_a_box_is_joined_to_two_bodies_at_once() {
+    let one = [
+        0.0023970917930908296,
+        -0.004665439444396798,
+        0.003666651336964463,
+        -0.00016623633691389365,
+        -0.003407764476166045,
+        0.005824367056444193,
+        -0.0036842855098869584,
+        0.0017632913653513448,
+        0.005552328989163737,
+        -0.0011239151556916278,
+        0.0031662878056985546,
+    ];
+    let two = [
+        0.0013589204153233983,
+        -0.0026105838129512754,
+        -0.0006723792261101622,
+        -0.0010404939793138192,
+        0.0022207945453708686,
+        0.0002633094582004447,
+        0.0007878844037220875,
+        -0.0012542309189838763,
+        -0.0011759526416283716,
+        -0.002482321352085883,
+        0.0021047472949493515,
+        -0.0010400050183638778,
+    ];
+    let first_box = json!({"corner": [6, -3, -1], "length": 28, "width": 3, "height": 3, "operation": "new", "body_name": "Box"});
+    let lid = json!({"corner": [8, 7, 0], "length": 24, "width": 3, "height": 1, "operation": "new", "body_name": "Other"});
+    let second_box = json!({"corner": [-1, -3, -1], "length": 42, "width": 3, "height": 3, "operation": "new", "body_name": "Box"});
+    let cube = json!({"corner": [49, 0, 0], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Other"});
+    for (heights, others, want) in [(&one[..], [first_box, lid], 619.960702980868), (&two[..], [second_box, cube], 698.989314114860)] {
+        let volume = solidcraft_kernel::rigor::following_designs(|| {
+            let last = (heights.len() - 1) as f64;
+            let points: Vec<[f64; 2]> = heights.iter().enumerate().map(|(i, &y)| [40.0 * i as f64 / last, y]).collect();
+            let mut commands = plate_with_side(&points, 3, 1.0);
+            for (id, params) in &mut commands {
+                if *id == "sketch.line" {
+                    *params = json!({"points": [points[0], [0, 8], [40, 8], points[points.len() - 1]], "infer": false});
+                }
+            }
+            commands.extend(others.map(|other| ("solid.box", other)));
+            commands.push(("solid.combine", json!({"target": "Plate", "tools": ["Box", "Other"], "operation": "join"})));
+            combined(&commands)
+        });
+        assert!(volume.as_ref().is_ok_and(|v| (v - want).abs() < 2e-5), "{volume:?} for {want}");
+    }
+}
+
+/// #37415: a 40 x 8 x 1 plate whose side waves up to 0.008 mm through the top of two boxes that meet
+/// end to end, joined to them, a peg, a lid and a cube apart from it at once. The union is right and was
+/// refused: beside a loose edge the points between the dip and the box's top lie on the plate's end face.
+/// By hand: the plate is 320 less the integral of its side (0.013510); the boxes add 42 x 3 x 1.75, of
+/// which 0.75 times the dips' area (0.047281) is the plate's; the peg 1 x 2 x 1.55 below them, the lid 48 and
+/// the cube 1.
+#[test]
+fn a_plate_whose_side_waves_through_two_boxes_is_joined_to_five_bodies_at_once() {
+    let heights = [
+        0.0,
+        0.0,
+        -0.006682103983160345,
+        0.004910732438078974,
+        -0.003962047534737047,
+        0.0077566587352757435,
+        -0.00546110817588104,
+        0.0018924899661169124,
+        0.010427038335641148,
+        -0.002604410261160233,
+        -0.005796573879402325,
+    ];
+    let points: Vec<[f64; 2]> = (0_u32..).zip(heights).map(|(i, y)| [4.0 * f64::from(i), y]).collect();
+    let mut commands = plate_with_side(&points, 2, 1.0);
+    for (id, params) in &mut commands {
+        if *id == "sketch.line" {
+            *params = json!({"points": [points[0], [0, 8], [40, 8], points[points.len() - 1]], "infer": false});
+        }
+    }
+    let bodies = [
+        ("B1", [-1.0, -3.0, 0.25], [20.84, 3.0, 1.75]),
+        ("B2", [19.84, -3.0, 0.25], [21.16, 3.0, 1.75]),
+        ("Peg", [-0.7, -5.0, 0.35], [1.0, 2.5, 1.55]),
+        ("Lid", [8.0, 7.0, 0.0], [24.0, 3.0, 1.0]),
+        ("Far", [49.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
+    ];
+    commands.extend(bodies.map(|(name, corner, [length, width, height])| {
+        ("solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "new", "body_name": name}))
+    }));
+    commands.push(("solid.combine", json!({"target": "Plate", "tools": bodies.map(|b| b.0), "operation": "join"})));
+    let volume = combined(&commands);
+    assert!(volume.as_ref().is_ok_and(|v| (v - 592.55103).abs() < 2e-5), "{volume:?}");
+}
+
+/// #37415: a plate whose lower side waves through the box's top at a clear angle, joined to the box,
+/// to the box and a peg that stands 2 mm out of it (1 x 2 x 4 mm more) at once, and cut by a box. The
+/// first join and the cut came out with a rise or dip of the side lost, 0.0085 and 0.138 mm³ too large:
+/// the body was held against a side's dips only where the side met the face all but flush. Right or
+/// refused, but not wrong. The volumes are the integrals of the splines.
+#[test]
+fn a_side_that_waves_through_a_face_loses_no_rise_without_a_word() {
+    let (joined, all_joined, cut) = solidcraft_kernel::rigor::following_designs(|| {
+        let plate_and_box = [
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-25.093478921666794, -12.18145253815144, 11.594475900296132], "x_dir": [0.9445348952283061, -0.2496736284915601, 0.21334692623028606], "y_dir": [0.2555574545637114, 0.9667938701796348, 0.0]}, "name": "S"}),
+            ),
+            (
+                "sketch.spline.control_knots",
+                json!({"points": [[0.0, -0.0057408791216837715], [1.0, -0.023821768560421532], [2.0, 0.04509216778846635], [3.0, -0.041496292835053517], [4.0, -0.04285168493442146], [5.0, 0.03925342518757956], [6.0, 0.046318485421873654], [7.0, -0.009699926855520277], [8.0, -0.029245016184441953], [9.0, 0.03435581802565861], [10.0, 0.03020745376145144], [11.0, 0.043206799708380414]], "degree": 5, "knots": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0]}),
+            ),
+            ("sketch.line", json!({"points": [[0.0, -0.0057408791216837715], [0, 3], [11.0, 3], [11.0, 0.043206799708380414]], "infer": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 2.0, "operation": "new", "body_name": "Plate"})),
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-24.887216421165686, -12.235974935557843, 10.617499396449652], "x_dir": [0.9445348952283061, -0.2496736284915601, 0.21334692623028606], "y_dir": [0.2555574545637114, 0.9667938701796348, 0.0]}, "name": "Q"}),
+            ),
+            ("sketch.rectangle.two_point", json!({"p0": [-1, -5], "p1": [12.0, 0]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Q", "distance": 4.0, "operation": "new", "body_name": "Box"})),
+        ];
+        let join = ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "join"}));
+        let joined = combined(&[&plate_and_box[..], &[join]].concat());
+        let with_a_peg = [
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-24.887216421165686, -12.235974935557843, 10.617499396449652], "x_dir": [0.9445348952283061, -0.2496736284915601, 0.21334692623028606], "y_dir": [0.2555574545637114, 0.9667938701796348, 0.0]}, "name": "R"}),
+            ),
+            ("sketch.rectangle.two_point", json!({"p0": [0, -7], "p1": [1, -4]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "R", "distance": 4.0, "operation": "new", "body_name": "Peg"})),
+            ("solid.combine", json!({"target": "Plate", "tools": ["Box", "Peg"], "operation": "join"})),
+        ];
+        let all_joined = combined(&[&plate_and_box[..], &with_a_peg].concat());
+        let cut = combined(&[
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-21.49761449122316, -23.08609714303607, 36.216787353168996], "x_dir": [0.7203982595586294, -0.27807663972911373, 0.6353736932403343], "y_dir": [0.3601073650578569, 0.932910866927322, 0.0]}, "name": "S"}),
+            ),
+            (
+                "sketch.spline.control_knots",
+                json!({"points": [[0.0, -0.02377789510795435], [1.0, -0.0069699291551383324], [2.0, 0.0010783636743662353], [3.0, -0.02731993848773706], [4.0, 0.009627787428355863], [5.0, 0.04681911169128769], [6.0, 0.020195415932098254], [7.0, 0.012146601385989463], [8.0, -0.038820206962766], [9.0, 0.029285503223196382], [10.0, 0.007337382797547601], [11.0, -0.041917516959769474], [12.0, -0.024931985877128506]], "degree": 3, "knots": [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 10.0, 10.0, 10.0]}),
+            ),
+            ("sketch.line", json!({"points": [[0.0, -0.02377789510795435], [0, 3], [12.0, 3], [12.0, -0.024931985877128506]], "infer": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 8.0, "operation": "new", "body_name": "Plate"})),
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-20.904867468239505, -23.314899889535926, 35.44458254229423], "x_dir": [0.7203982595586294, -0.27807663972911373, 0.6353736932403343], "y_dir": [0.3601073650578569, 0.932910866927322, 0.0]}, "name": "Q"}),
+            ),
+            ("sketch.rectangle.two_point", json!({"p0": [-1, -5], "p1": [13.0, 0]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Q", "distance": 10.0, "operation": "new", "body_name": "Box"})),
+            ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "cut"})),
+        ]);
+        (joined, all_joined, cut)
+    });
+    for (volume, want) in [(joined, 325.7410388840242), (all_joined, 333.7410388840242), (cut, 287.2782756878351)] {
+        assert!(volume.as_ref().map_or(true, |v| (v - want).abs() < 2e-5), "{volume:?} for {want}");
     }
 }
 

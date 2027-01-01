@@ -459,11 +459,17 @@ fn has_wall_within(body: &Body, at: [f64; 3], reach: f64) -> Result<bool> {
 /// or that is clear of both boundaries. The result's boundary, its material or its void is known there
 /// from the two alone. A point that does not lie so, or that the kernel cannot place, shows nothing.
 /// Nor does one the result's boundary is known to go through where the result has a wall within
-/// `reach` of it: the operation moved its wall by that little (0: only as far as
-/// [`Body::locate_points`] allows for).
+/// `reach` of it: the operation moved its wall by that little. With a `reach` of 0, a point of one of
+/// the two boundaries that the result has on its own is looked at closer (tangency-labs/solidcraft#37415).
+/// The boundary's own nearest point is asked of too: it can be where a boundary may be, the point only
+/// held for on it within a tolerance. And a union leaves an edge as it was, with a tolerance as wide
+/// as a side dips through a face there, where the two meet along the face: the edge then runs through
+/// the dip, and the body is right within that tolerance ([`may_be_loose_at`]). A side the result kept
+/// inside the other body has its face there, which no such tolerance excuses.
 ///
 /// # Errors
-/// Those of [`Body::locate_points`], and with a `reach` those of [`Body::face_distances_within`].
+/// Those of [`Body::locate_points`] and [`Body::nearest_of_boundary`], and with a `reach` those of
+/// [`Body::face_distances_within`].
 pub fn refuting_point(
     a: &Body,
     b: &Body,
@@ -472,19 +478,51 @@ pub fn refuting_point(
     points: &[[f64; 3]],
     reach: f64,
 ) -> Result<Option<[f64; 3]>> {
-    let told = told_at(a, b, op, result, points)?;
-    for (point, told) in points.iter().zip(told) {
-        let Some((known, _)) = told.filter(|(known, found)| known != found) else {
-            continue;
-        };
-        if let (Some(result), true, PointLocation::OnBoundary) = (result, reach > 0.0, known) {
-            if has_wall_within(result, *point, reach)? {
-                continue;
-            }
-        }
-        return Ok(Some(*point));
-    }
-    Ok(None)
+    first_refuting(&[a, b], result, points, reach, false, |at| {
+        known_of_two(a, b, op, at)
+    })
+}
+
+/// [`refuting_point`] of `result`, the union of all of `bodies`: the first of `points` on the
+/// boundary of one of them that is not in the result where another holds it, or not on its boundary
+/// where all others leave it. A point on the boundary of two shows nothing, nor does one on none.
+/// One on a face of the result within the tolerance of a loose edge of that face shows nothing
+/// either: such a union is made once, with no other answer to take in its place.
+///
+/// # Errors
+/// Those of [`refuting_point`].
+pub fn refuting_point_of_union(
+    bodies: &[&Body],
+    result: &Body,
+    points: &[[f64; 3]],
+) -> Result<Option<[f64; 3]>> {
+    first_refuting(bodies, Some(result), points, 0.0, true, |at| {
+        let located = bodies
+            .iter()
+            .map(|b| b.locate_points(at))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((0..at.len())
+            .map(|i| {
+                let (mut on, mut inside) = (0_usize, false);
+                for of in &located {
+                    match of.get(i) {
+                        Some(Ok(PointLocation::OnBoundary)) => on += 1,
+                        Some(Ok(PointLocation::Inside)) => inside = true,
+                        Some(Ok(PointLocation::Outside)) => {}
+                        _ => return None,
+                    }
+                }
+                (on == 1).then_some(Known {
+                    result: if inside {
+                        PointLocation::Inside
+                    } else {
+                        PointLocation::OnBoundary
+                    },
+                    on_one: true,
+                })
+            })
+            .collect())
+    })
 }
 
 /// Whether every one of `points` shows that `result` is right there, as [`refuting_point`] tells it:
@@ -499,26 +537,41 @@ pub fn right_at_every_point(
     result: Option<&Body>,
     points: &[[f64; 3]],
 ) -> Result<bool> {
-    let told = told_at(a, b, op, result, points)?;
-    Ok(told
+    if points.is_empty() {
+        return Ok(true);
+    }
+    let known = known_of_two(a, b, op, points)?;
+    let found = located_in(result, points)?;
+    Ok(known
         .iter()
-        .all(|t| t.is_some_and(|(known, found)| known == found)))
+        .zip(found)
+        .all(|(known, found)| known.is_some_and(|known| Some(known.result) == found)))
 }
 
-/// Where each of `points` is in `a` op `b` by the two alone, and where it is in `result`: `None` for
-/// one that shows nothing ([`refuting_point`]).
-fn told_at(
+/// Where a point is in the answer of an operation, told by its operands alone.
+#[derive(Clone, Copy)]
+struct Known {
+    /// Where it is.
+    result: PointLocation,
+    /// Whether it is on the boundary of one of the operands, not clear of them all.
+    on_one: bool,
+}
+
+impl Known {
+    /// Whether the answer can have no boundary at a point of an operand's boundary.
+    const fn no_boundary(self) -> bool {
+        self.on_one && !matches!(self.result, PointLocation::OnBoundary)
+    }
+}
+
+/// What `a` op `b` is at each of `points`: `None` for one that shows nothing ([`refuting_point`]).
+fn known_of_two(
     a: &Body,
     b: &Body,
     op: BooleanOp,
-    result: Option<&Body>,
     points: &[[f64; 3]],
-) -> Result<Vec<Option<(PointLocation, PointLocation)>>> {
-    if points.is_empty() {
-        return Ok(Vec::new());
-    }
+) -> Result<Vec<Option<Known>>> {
     let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
-    let in_result = result.map(|r| r.locate_points(points)).transpose()?;
     let at = |i: usize| {
         let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
             return None;
@@ -530,29 +583,22 @@ fn told_at(
             BooleanOp::Subtract => in_a && !in_b,
         };
         // on a boundary, the result there on either side of it
-        let sides = match (material_at(*of_a), material_at(*of_b)) {
-            (Some(in_a), Some(in_b)) => [made(in_a, in_b); 2],
+        let (on_one, sides) = match (material_at(*of_a), material_at(*of_b)) {
+            (Some(in_a), Some(in_b)) => (false, [made(in_a, in_b); 2]),
             (None, Some(in_b)) if matches!(of_a, PointLocation::OnBoundary) => {
-                [made(true, in_b), made(false, in_b)]
+                (true, [made(true, in_b), made(false, in_b)])
             }
             (Some(in_a), None) if matches!(of_b, PointLocation::OnBoundary) => {
-                [made(in_a, true), made(in_a, false)]
+                (true, [made(in_a, true), made(in_a, false)])
             }
             _ => return None,
         };
-        let known = match sides {
+        let result = match sides {
             [true, true] => PointLocation::Inside,
             [false, false] => PointLocation::Outside,
             _ => PointLocation::OnBoundary,
         };
-        let found = match &in_result {
-            None => PointLocation::Outside,
-            Some(located) => match located.get(i) {
-                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => return None,
-                Some(Ok(found)) => *found,
-            },
-        };
-        Some((known, found))
+        Some(Known { result, on_one })
     };
     Ok((0..points.len()).map(at).collect())
 }
@@ -565,6 +611,110 @@ const fn material_at(location: PointLocation) -> Option<bool> {
         PointLocation::Outside => Some(false),
         _ => None,
     }
+}
+
+/// Where each of `points` is in `result` (`None`: empty): `None` for one that cannot be told.
+fn located_in(result: Option<&Body>, points: &[[f64; 3]]) -> Result<Vec<Option<PointLocation>>> {
+    let Some(result) = result else {
+        return Ok(vec![Some(PointLocation::Outside); points.len()]);
+    };
+    let located = result.locate_points(points)?;
+    Ok((0..points.len())
+        .map(|i| match located.get(i) {
+            Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => None,
+            Some(Ok(found)) => Some(*found),
+        })
+        .collect())
+}
+
+/// The first of `points` that is not in `result` (`None`: the result is empty) where `known`, what the
+/// operands tell of each point asked, has it, as [`refuting_point`] says. With `beside`, a loose edge
+/// excuses a point on the faces beside it too ([`refuting_point_of_union`]).
+///
+/// # Errors
+/// Those of `known` and of [`refuting_point`].
+fn first_refuting(
+    bodies: &[&Body],
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+    reach: f64,
+    beside: bool,
+    known: impl Fn(&[[f64; 3]]) -> Result<Vec<Option<Known>>>,
+) -> Result<Option<[f64; 3]>> {
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let right = known(points)?;
+    let located = located_in(result, points)?;
+    // the points on the result's boundary that should not be, up to the first that is wrong for sure
+    let (mut near, mut wrong) = (Vec::new(), None);
+    for ((point, right), found) in points.iter().zip(right).zip(located) {
+        let (Some(right), Some(found)) = (right, found) else {
+            continue;
+        };
+        if found == right.result {
+            continue;
+        }
+        if reach > 0.0 {
+            if let (Some(result), PointLocation::OnBoundary) = (result, right.result) {
+                if has_wall_within(result, *point, reach)? {
+                    continue;
+                }
+            }
+        } else if found == PointLocation::OnBoundary && right.on_one {
+            near.push(*point);
+            continue;
+        }
+        wrong = Some(*point);
+        break;
+    }
+    let Some(result) = result.filter(|_| !near.is_empty()) else {
+        return Ok(wrong);
+    };
+    // (a point whose nearest one is not found shows nothing)
+    let (of, feet): (Vec<_>, Vec<_>) = near
+        .iter()
+        .zip(result.nearest_of_boundary(&near)?)
+        .filter_map(|(point, foot)| Some((*point, foot?.to)))
+        .unzip();
+    for (point, right) in of.iter().zip(known(&feet)?) {
+        if right.is_some_and(Known::no_boundary)
+            && !may_be_loose_at(bodies, result, *point, beside, &known)?
+        {
+            return Ok(Some(*point));
+        }
+    }
+    Ok(wrong)
+}
+
+/// Whether `point`, on an edge or a vertex of `result`, is no farther than the tolerance of that edge
+/// or vertex from where the boundary of what `bodies` give can be: from the nearest point of one of
+/// their boundaries that is not inside or outside for sure, as `known` tells. With `beside`, a point on
+/// a face of `result` within the tolerance of one of its edges counts as on that edge.
+///
+/// # Errors
+/// Those of `known`, of [`Body::edge_tolerance_at`] and of [`Body::nearest_of_boundary`].
+fn may_be_loose_at(
+    bodies: &[&Body],
+    result: &Body,
+    point: [f64; 3],
+    beside: bool,
+    known: &impl Fn(&[[f64; 3]]) -> Result<Vec<Option<Known>>>,
+) -> Result<bool> {
+    let Some(tolerance) = result.edge_tolerance_at(point, beside)? else {
+        return Ok(false);
+    };
+    let mut near = Vec::new();
+    for body in bodies {
+        let foot = body.nearest_of_boundary(&[point])?.into_iter().next();
+        near.extend(
+            foot.flatten()
+                .and_then(|foot| (foot.distance <= tolerance).then_some(foot.to)),
+        );
+    }
+    Ok(known(&near)?
+        .iter()
+        .any(|right| !right.is_some_and(Known::no_boundary)))
 }
 
 /// Whether a cylinder of one of `a` and `b` lies along a flat face of the other, sunk into it by a
@@ -3167,6 +3317,51 @@ mod tests {
         assert_eq!(refuted(0.1, 0.02), Some(start));
         let empty = refuting_point(&a, &b, BooleanOp::Union, None, &[start], 0.02).unwrap();
         assert_eq!(empty, Some(start));
+    }
+
+    /// #37415: the same of a union of many: two cubes that overlap and one clear of both. The right
+    /// union passes at a point of each boundary; one that lost a part, or a whole cube, is shown
+    /// wrong, and a point on two boundaries, or on none, shows nothing.
+    #[test]
+    fn a_point_on_one_boundary_shows_a_union_of_many_that_lost_its_part() {
+        all_fixes();
+        let bodies = [cube([0.0; 3]), cube([0.5, 0.0, 0.0]), cube([3.0, 0.0, 0.0])];
+        let copies = |of: &[usize]| of.iter().map(|&i| bodies[i].copy().unwrap()).collect();
+        let (inside, clear, far) = ([1.0, 0.5, 0.5], [0.0, 0.5, 0.5], [4.0, 0.5, 0.5]);
+        let refuted = |result: &Body, points: &[[f64; 3]]| {
+            refuting_point_of_union(&bodies.each_ref(), result, points).unwrap()
+        };
+        let right = union_all(copies(&[0, 1, 2])).unwrap();
+        assert_eq!(refuted(&right, &[inside, clear, far]), None);
+        let no_far = union_all(copies(&[0, 1])).unwrap();
+        assert_eq!(refuted(&no_far, &[inside, clear, far]), Some(far));
+        let no_second = union_all(copies(&[0, 2])).unwrap();
+        assert_eq!(refuted(&no_second, &[clear, far, inside]), Some(inside));
+        assert_eq!(refuted(&no_far, &[[0.7, 0.5, 0.0], [9.0; 3]]), None);
+    }
+
+    /// #37415: a bar stands 0.002 deep in a block and is joined to it. A point on the bar's foot is in
+    /// the union's material. The bar alone has its boundary there, inside the block, 0.002 from where
+    /// the two meet: far more than its edges' tolerance, so it is shown wrong, on the foot's edge and
+    /// on its face. The union has none there and passes.
+    #[test]
+    fn a_boundary_kept_inside_the_other_body_is_shown_wrong_however_shallow() {
+        all_fixes();
+        let block = cube([0.0; 3]);
+        let bar = make_box([0.25, 0.998, 0.25], [0.5, 1.0, 0.5]).unwrap();
+        let right = boolean(block.copy().unwrap(), bar.copy().unwrap(), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        for point in [[0.5, 0.998, 0.25], [0.5, 0.998, 0.5]] {
+            let refuted = |result: &Body| {
+                let two =
+                    refuting_point(&block, &bar, BooleanOp::Union, Some(result), &[point], 0.0);
+                let many = refuting_point_of_union(&[&block, &bar], result, &[point]);
+                (two.unwrap(), many.unwrap())
+            };
+            assert_eq!(refuted(&right), (None, None));
+            assert_eq!(refuted(&bar), (Some(point), Some(point)));
+        }
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each

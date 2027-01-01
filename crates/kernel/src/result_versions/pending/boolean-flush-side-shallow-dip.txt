@@ -1,0 +1,1 @@
+boolean: a shallow dip or bulge of a curved side that starts flush with the other body's flat face is cut, joined or overlapped instead of read as lying on that face (#37415)

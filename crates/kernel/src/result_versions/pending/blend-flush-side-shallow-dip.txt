@@ -1,0 +1,1 @@
+blend: a round or chamfer made with a cut or a union inside it reads a shallow dip of a side that starts flush with a flat face as a dip, not as lying on that face (#37415)

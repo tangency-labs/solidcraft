@@ -5060,6 +5060,23 @@ impl Surface {
             _ => Ok(()),
         };
         native_failure(added)?;
+        // (not upstream, #37415) a flat face along a swept wall read back from a record: the
+        // lines at the profile's crossings, where the solve left one out
+        let (pair, flat_domain) = match (self.kind(), other.kind()) {
+            (SurfaceKind::BSpline(_), SurfaceKind::Plane(_)) => ((self, other), other_uv_domain),
+            (SurfaceKind::Plane(_), SurfaceKind::BSpline(_)) => ((other, self), uv_domain),
+            _ => return Ok(()),
+        };
+        if let Some(lines) = crate::surface::surf_of_extrusion::p2::missed_wall_lines(
+            k,
+            pair,
+            flat_domain,
+            approx_tol_3d,
+            out,
+        )? {
+            // (no UV curves, so both orders are the same)
+            *out = SurfaceIntersection::from(lines);
+        }
         Ok(())
     }
 

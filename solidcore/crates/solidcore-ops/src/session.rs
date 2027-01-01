@@ -437,6 +437,10 @@ fn with_readings<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// such crossings, and what it answers then is returned, a refusal too: the answer there was before
 /// crossings were added, which a caller may act on.
 ///
+/// The places where a side's profile dips through a flat face are added first
+/// ([`AddedCrossings::further`], tangency-labs/solidcraft#37415). Where some were and no answer
+/// stands, all of the above is done as without them.
+///
 /// `stands` is asked of an answer only where a contact or a thin dip was in doubt, a crossing was
 /// added or withheld or such a piece was read. It is to be `true` for stopped work, which is then
 /// passed on and not tried again.
@@ -453,6 +457,10 @@ pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) 
 /// How deep a dip is, in tolerances of the solve it is from, for an answer with the crossings beside
 /// it added to be held against it. No crossing is added between two shallower ones.
 const HELD: f64 = 100.0;
+
+/// How deep it is for an answer with [`AddedCrossings::further`] ones: every dip that is noted, as the
+/// answer made without them is there to fall back to.
+const HELD_FURTHER: f64 = 0.0;
 
 /// How deep it is for the answer without such crossings, the one there was before they were added:
 /// that one leaves out thin gaps, and only a dip far from thin shows that it is wrong.
@@ -474,6 +482,12 @@ const HELD_BEFORE: f64 = 30.0;
 /// to it, and between each dip and the plane too: the check refused the first answer, and does not see
 /// a dip that is lost.
 ///
+/// The first try adds the places where a side's profile dips through a flat face too
+/// ([`AddedCrossings::further`], tangency-labs/solidcraft#37415). Where some were, its answer is taken
+/// if it stands and is right at every dip. Else all that follows is done as without them, and those
+/// answers are held against the dips far from thin that the first try noted. A second try adds none
+/// of these.
+///
 /// Where a crossing was added to where a wall and a plane meet ([`AddedCrossings::of_a_wall`]), the
 /// answer without comes first: the one with it is taken only where the other does not stand, or is
 /// wrong at one of those points.
@@ -484,11 +498,15 @@ const HELD_BEFORE: f64 = 30.0;
 /// of that curve, and halfway from there to the plane, for an edge of its own can lie over a dip it
 /// lost. Where it does not stand or has lost one, the operation is done again with such crossings
 /// added too, then also with such a curve solved for its touches ([`AddedCrossings::with_touches`]).
-/// In place of a wrong answer the first of the two is taken that stands and is right at those dips: a
-/// shallower one can lie within the tolerance an edge of the result has. In place of a refusal it is
+/// In place of a wrong answer the first of the two is taken that stands and is right at those dips and
+/// halfway from there to the plane, or else the first that is right at the dips: a shallower one can
+/// lie within the tolerance an edge of the result has, and so can a lost one. In place of a refusal it is
 /// taken only where no dip is left in doubt: nothing was left out in it, and `shown` tells that it is
 /// right at every dip and halfway from there to the plane. A dip too close to the plane to be placed
-/// is in doubt: a part that lost it is off by its volume, and nothing says so.
+/// is in doubt: a part that lost it is off by its volume, and nothing says so. An answer that is not
+/// wrong at those dips, but that `shown` does not tell to be right there either, has one that only the
+/// tolerance of an edge excuses: the two are made then too, and the first that is shown right at every
+/// one of those points is taken in its place, or else it stays (tangency-labs/solidcraft#37415).
 pub fn settling_contacts_held<T>(
     attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
@@ -508,52 +526,127 @@ fn settling_crossed<T>(
     shown: impl Fn(&T, &[[f64; 3]]) -> bool,
     held: bool,
 ) -> T {
-    let second = second_try();
-    let crossings = if second {
-        AddedCrossings::noting_every_dip()
-    } else {
-        AddedCrossings::default()
+    let mut settle = |crossings: AddedCrossings, deep: &[[f64; 3]]| {
+        let (first, stood) = settled(&crossings, &mut attempt, &stands);
+        if crossings.any_further() {
+            return (first, stood, crossings);
+        }
+        let answer = settled_withheld(
+            (first, stood),
+            (&crossings, deep),
+            &mut attempt,
+            (&stands, &refuted, &shown),
+            held,
+        );
+        (answer, None, crossings)
     };
-    let (first, stood) = settled(&crossings, &mut attempt, &stands);
-    let withheld = crossings.withheld();
-    let answer = settled_crossed(
-        first,
-        stood,
-        &crossings,
-        &mut attempt,
-        &stands,
-        &refuted,
-        held,
-    );
-    if withheld.is_empty() || !held {
+    if second_try() {
+        return settle(AddedCrossings::noting_every_dip(), &[]).0;
+    }
+    let (first, stood, further) = settle(AddedCrossings::further(), &[]);
+    if !further.any_further() {
+        return first;
+    }
+    let dips = further.dips();
+    let right = stood.unwrap_or_else(|| stands(&first))
+        && refuted(&first, &deeper_than(HELD_FURTHER, &dips, false)).is_none()
+        && refuted(&first, &deeper_than(HELD, &further.withheld(), true)).is_none();
+    if right && !(held && further.of_a_wall()) {
+        return first;
+    }
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    let deep = deeper_than(HELD_WITHOUT, &dips, false);
+    let answer = settle(AddedCrossings::default(), &deep).0;
+    let there = stands(&answer);
+    if right && !(there && refuted(&answer, &deeper_than(HELD_BEFORE, &dips, false)).is_none()) {
+        let _ = (take_failure_detail(), take_failure_code());
+        return first;
+    }
+    if !there {
+        // (the check refuses it: what is done then stays as it was, a second try too)
         return answer;
+    }
+    refuted(&answer, &deep).unwrap_or(answer)
+}
+
+/// What an answer is asked in [`settling_crossed`]: whether it stands, its refusal where one of the
+/// points given shows it is wrong, and whether each of them shows it is right.
+type Asked<'a, T> = (
+    &'a dyn Fn(&T) -> bool,
+    &'a dyn Fn(&T, &[[f64; 3]]) -> Option<T>,
+    &'a dyn Fn(&T, &[[f64; 3]]) -> bool,
+);
+
+/// [`settling_crossed`] from `first`, the answer with the crossings `crossings` adds, and `stood`,
+/// whether it stands where that was asked. An answer that is wrong at one of `deep` is none to stay
+/// with, as one that lost a dip withheld.
+fn settled_withheld<T>(
+    (first, stood): (T, Option<bool>),
+    (crossings, deep): (&AddedCrossings, &[[f64; 3]]),
+    attempt: &mut impl FnMut() -> T,
+    (stands, refuted, shown): Asked<'_, T>,
+    held: bool,
+) -> T {
+    let second = second_try();
+    let withheld = crossings.withheld();
+    let answer = settled_crossed(first, stood, crossings, attempt, &stands, &refuted, held);
+    let noted = if crossings.any() || second {
+        Vec::new()
+    } else {
+        deeper_than(HELD_WITHOUT, &crossings.dips(), false)
+    };
+    if withheld.is_empty() || !held {
+        return refuted(&answer, &noted).unwrap_or(answer);
     }
     // (its failure's words and code are put back where it stays the answer)
     let (words, code) = (take_failure_detail(), take_failure_code());
+    let there_too =
+        |answer: &T, points: Vec<[f64; 3]>| refuted(answer, &[&points, deep, &noted].concat());
     let stood = stands(&answer);
-    if stood && refuted(&answer, &deeper_than(HELD, &withheld, true)).is_none() {
+    let asked = deeper_than(HELD, &withheld, true);
+    let passes = stood && there_too(&answer, asked.clone()).is_none();
+    // (a dip that the tolerance of an edge there excuses is not shown wrong, nor shown right)
+    if passes && (asked.is_empty() || shown(&answer, &asked)) {
         return answer;
     }
+    // (the first that is right at the dips, but not halfway from there to the plane)
+    let mut close = None;
     for more in [AddedCrossings::with_thin(), AddedCrossings::with_touches()] {
-        let other = settled(&more, &mut attempt, &stands).0;
+        let other = settled(&more, attempt, &stands).0;
         let mut dips = more.dips();
         dips.extend_from_slice(&withheld);
         let right = || {
             if stood {
-                refuted(&other, &deeper_than(HELD, &dips, second)).is_none()
+                there_too(&other, deeper_than(HELD, &dips, second)).is_none()
             } else {
                 more.withheld().is_empty() && shown(&other, &deeper_than(0.0, &dips, true))
             }
         };
-        if stands(&other) && right() {
-            return other;
+        if passes {
+            let there = || there_too(&other, deeper_than(HELD, &dips, true)).is_none();
+            if stands(&other) && shown(&other, &asked) && there() {
+                return other;
+            }
+        } else if stands(&other) && right() {
+            if !stood || there_too(&other, deeper_than(HELD, &dips, true)).is_none() {
+                return other;
+            }
+            close.get_or_insert(other);
         }
         let _ = (take_failure_detail(), take_failure_code());
     }
+    if let Some(other) = close {
+        return other;
+    }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
+    if passes {
+        return answer;
+    }
     let than = if second { HELD } else { HELD_WITHOUT };
-    refuted(&answer, &deeper_than(than, &withheld, second)).unwrap_or(answer)
+    let lost = [deeper_than(than, &withheld, second), noted].concat();
+    refuted(&answer, &lost).unwrap_or(answer)
 }
 
 /// The points of those of `dips` that are deeper than `than` tolerances: where the curve is, and
@@ -577,11 +670,12 @@ fn settled_crossed<T>(
     held: bool,
 ) -> T {
     let second = second_try();
-    if !crossings.any() && !second {
-        return first;
-    }
     let dips = crossings.dips();
     let deeper = |than: f64| deeper_than(than, &dips, second);
+    if !crossings.any() && !second {
+        // (a side's dips are noted here too, #37415: [`settled_withheld`] holds the answer against them)
+        return first;
+    }
     let right = stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none();
     if right && !(held && crossings.of_a_wall()) {
         return first;
@@ -852,6 +946,9 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
         return first;
     }
     // (an attempt this one is part of adds them too)
+    if crossings.any_further() {
+        own.crossings().note_further();
+    }
     own.crossings().note();
     if matches!(
         first,
@@ -862,6 +959,19 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
+    if crossings.any_further() {
+        let default = AddedCrossings::default();
+        let second = reading_contacts(own.clone().with_crossings(&default), &mut attempt);
+        if !default.any()
+            || matches!(
+                second,
+                Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. })
+            )
+        {
+            return second;
+        }
+        let _ = (take_failure_detail(), take_failure_code());
+    }
     let without = own.with_crossings(&AddedCrossings::left_out());
     reading_contacts(without, &mut attempt)
 }

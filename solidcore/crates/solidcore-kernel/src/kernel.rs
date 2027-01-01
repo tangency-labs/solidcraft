@@ -712,10 +712,11 @@ struct LooseEdges {
 /// notes into the same record.
 #[derive(Clone, Debug, Default)]
 pub struct AddedCrossings {
-    left_out: bool,
+    which: WhichCrossings,
     every_dip: bool,
     shallow: Shallow,
     added: Arc<AtomicBool>,
+    added_further: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
     withheld: Arc<Mutex<Vec<Dip>>>,
     walls: Arc<AtomicBool>,
@@ -733,6 +734,22 @@ enum Shallow {
     Crossings,
     /// With those, and with its touches in place of the whole ([`AddedCrossings::with_touches`]).
     Touches,
+}
+
+/// Which crossings an operation's intersections add ([`AddedCrossings`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WhichCrossings {
+    /// None: as the solves left them.
+    LeftOut,
+    /// Those of an edge with a flat face.
+    #[default]
+    Edges,
+    /// Those, and the places where a flat face meets a side whose profile dips through it: the
+    /// lines of the side's section by the face, the ends of the profile's pieces on a face square
+    /// to the side, and a dip that runs so near the side's edge that it would be taken for the
+    /// edge (tangency-labs/solidcraft#37415). Only for an operation that is done again without
+    /// them where its result does not stand.
+    Further,
 }
 
 /// A place where a curve of one body that goes through a plane of the other, by a crossing that was
@@ -754,7 +771,17 @@ impl AddedCrossings {
     #[must_use]
     pub fn left_out() -> Self {
         Self {
-            left_out: true,
+            which: WhichCrossings::LeftOut,
+            ..Self::default()
+        }
+    }
+
+    /// The crossings of flat faces with whole sides are added too, for an operation that is done
+    /// again with the default ones where [`Self::any_further`] and its result does not stand.
+    #[must_use]
+    pub fn further() -> Self {
+        Self {
+            which: WhichCrossings::Further,
             ..Self::default()
         }
     }
@@ -833,7 +860,7 @@ impl AddedCrossings {
     #[must_use]
     pub fn watched(&self) -> Self {
         Self {
-            left_out: self.left_out,
+            which: self.which,
             every_dip: self.every_dip,
             shallow: self.shallow,
             ..Self::default()
@@ -843,6 +870,18 @@ impl AddedCrossings {
     /// Notes that some crossing was added.
     pub fn note(&self) {
         self.added.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that some crossing was added that only [`Self::further`] adds.
+    pub fn note_further(&self) {
+        self.note();
+        self.added_further.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added that only [`Self::further`] adds.
+    #[must_use]
+    pub fn any_further(&self) -> bool {
+        self.added_further.load(Ordering::Relaxed)
     }
 
     /// Whether some crossing was added.
@@ -942,7 +981,12 @@ impl ContactReadings {
 
     /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
     pub(crate) const fn adds_crossings(&self) -> bool {
-        !self.crossings.left_out
+        !matches!(self.crossings.which, WhichCrossings::LeftOut)
+    }
+
+    /// Whether the crossings of flat faces with whole sides are added ([`AddedCrossings::further`]).
+    pub(crate) const fn adds_further(&self) -> bool {
+        matches!(self.crossings.which, WhichCrossings::Further)
     }
 
     /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.

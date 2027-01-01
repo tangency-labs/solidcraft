@@ -1381,6 +1381,41 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     set_thread_second_try(own);
 }
 
+/// #37415: of the answers made again for a lost dip, one that is right halfway from the dip to the plane
+/// too comes before one that is only right at the dip, which an edge's tolerance can hold for right;
+/// where none is, the first that is right at the dip is taken.
+#[test]
+fn an_answer_right_halfway_to_a_dip_comes_before_one_right_at_the_dip_only() {
+    use solidcore::kernel::Dip;
+    let run = |halfway: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                if ran == 1 {
+                    CONTACTS.with(|c| {
+                        c.borrow().crossings().note_withheld(&[Dip {
+                            at: [0.0; 3],
+                            middle: [1.0; 3],
+                            tolerances: 500.0,
+                        }]);
+                    });
+                }
+                ran
+            },
+            |_| true,
+            |r, points| {
+                let wrong = *r == 1 || (points.contains(&[1.0; 3]) && !halfway.contains(r));
+                (!points.is_empty() && wrong).then_some(100 + r)
+            },
+            |_, _| false,
+        )
+    };
+    assert_eq!(run(&[2, 3]), 2);
+    assert_eq!(run(&[3]), 3);
+    assert_eq!(run(&[]), 2);
+}
+
 /// #41551: where a thin crossing was withheld, an answer that does not stand or is wrong at a dip of
 /// that curve is made again with it. That answer is taken only where it is right at the dips too, and
 /// else the first is, or its refusal where the dip it lost is far from thin.
@@ -1426,6 +1461,45 @@ fn an_answer_wrong_at_a_dip_is_made_again_with_the_thin_crossing() {
     assert_eq!(run(500.0, &[1], &[]), 3);
     doubted.set(3);
     assert_eq!(run(500.0, &[1, 2], &[]), 1);
+}
+
+/// tangency-labs/solidcraft#37415: an answer that stands with a dip of a withheld curve only excused, not
+/// shown right there, gives way to one with the thin crossing, or with the touches, that is shown right
+/// at the dip. Where neither is, it stays; where it is shown right itself, or no dip is deep enough to
+/// ask about, nothing is made again.
+#[test]
+fn an_answer_with_a_dip_only_excused_gives_way_to_one_shown_right_there() {
+    use solidcore::kernel::Dip;
+    let run = |tolerances: f64, falls: &[u8], wrong: &[u8], shown: &[u8]| {
+        let mut ran = 0_u8;
+        let answer = settling_contacts_held(
+            || {
+                ran += 1;
+                if ran == 1 {
+                    CONTACTS.with(|c| {
+                        c.borrow().crossings().note_withheld(&[Dip {
+                            at: [0.0; 3],
+                            middle: [1.0; 3],
+                            tolerances,
+                        }]);
+                    });
+                }
+                ran
+            },
+            |r| !falls.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+            |r, _| shown.contains(r),
+        );
+        (answer, ran)
+    };
+    assert_eq!(run(500.0, &[], &[], &[1, 2, 3]), (1, 1));
+    assert_eq!(run(500.0, &[], &[], &[2, 3]), (2, 2));
+    assert_eq!(run(500.0, &[], &[], &[3]), (3, 3));
+    assert_eq!(run(500.0, &[2], &[], &[2, 3]), (3, 3));
+    assert_eq!(run(500.0, &[], &[2], &[2, 3]), (3, 3));
+    assert_eq!(run(500.0, &[], &[], &[]), (1, 3));
+    assert_eq!(run(5000.0, &[], &[], &[]), (1, 3));
+    assert_eq!(run(50.0, &[], &[], &[2, 3]), (1, 1));
 }
 
 /// #35484: work tried again because the body check refused it does not settle for the answer
@@ -1487,6 +1561,46 @@ fn an_operation_with_a_short_line_in_doubt_is_tried_with_it_crossing() {
     assert_eq!(run(true, [false, false]), (1, 2));
     assert_eq!(run(true, [true, true]), (1, 1));
     assert_eq!(run(false, [false, true]), (1, 1));
+}
+
+/// tangency-labs/solidcraft#37415: an answer made with further crossings is held against every dip,
+/// and where it is wrong the operation is made again as without them. An answer no crossing was
+/// added to is refused where it is wrong at a dip far from thin, and not made again.
+#[test]
+fn an_answer_with_further_crossings_is_held_against_every_dip() {
+    use solidcore::kernel::Dip;
+    let run = |further: bool, tolerances: f64, wrong: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    if ran == 1 {
+                        if further {
+                            c.crossings().note_further();
+                        }
+                        c.crossings().note_dips(&[Dip {
+                            at: [0.0; 3],
+                            middle: [0.0; 3],
+                            tolerances,
+                        }]);
+                    }
+                });
+                ran
+            },
+            |_| true,
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+            |_, _| false,
+        )
+    };
+    assert_eq!(run(true, 5.0, &[]), 1);
+    assert_eq!(run(true, 5.0, &[1]), 2);
+    assert_eq!(run(true, 500.0, &[1, 2]), 2);
+    assert_eq!(run(true, 5000.0, &[1, 2]), 102);
+    assert_eq!(run(false, 5000.0, &[]), 1);
+    assert_eq!(run(false, 5000.0, &[1]), 101);
+    assert_eq!(run(false, 500.0, &[1]), 1);
 }
 
 /// solidcraft#29806: an answer that stands but keeps apart what the short line would join is given

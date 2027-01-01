@@ -8,22 +8,29 @@
 //! crossing was lost: the faces that meet there were never split. The height of the curve over
 //! the plane is a polynomial in each span, so its crossings are known without a search; the
 //! solve is then asked again beside each one it left out.
+//!
+//! The section of an extrusion by a plane along it asks the same of the profile (#37415): each
+//! place where the profile goes through the plane is a line of the section.
 
 use crate::curve::curve::Curve;
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::revolve_plane::bernstein_roots;
 use crate::kernel::{Dip, Kernel};
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::crv_basic::Curve as NlCurve;
 
 /// Points at which the height is read between two crossings.
 const SAMPLES: u32 = 16;
 
+/// The least sine of the angle between a curve and a plane at a crossing that is clear of any rise
+/// or dip beside it ([`crossed_once`]).
+const CLEAR: f64 = 0.1;
+
 /// A parameter where a curve goes through a plane, and how far it is to the nearest other
 /// place where the curve meets the plane (or the end of the interval looked at).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Crossing {
+pub(crate) struct Crossing {
     /// The curve parameter.
     pub t: f64,
     /// The parameter distance to the nearest other one, or to an end.
@@ -32,7 +39,7 @@ pub(super) struct Crossing {
 
 /// What [`crossings_left_out`] gives.
 #[derive(Default)]
-pub(super) struct LeftOut {
+pub(crate) struct LeftOut {
     /// The crossings to be solved for again.
     pub crossings: Vec<Crossing>,
     /// Whether `crossings` is empty only because one of them is thin.
@@ -44,19 +51,7 @@ pub(super) struct LeftOut {
 /// (weights that are not positive, or a height that is no number).
 fn meetings(nurb: &NlCurve, interval: &Extent1d, origin: Point3, normal: Vec3) -> Option<Vec<f64>> {
     let (p, cpts, knots) = (nurb.degree(), nurb.cpts(), nurb.knots());
-    let rational = nurb.is_rational();
-    let mut heights = Vec::new();
-    for q in cpts {
-        let w = if rational { q.w } else { 1.0 };
-        // the height times the weight: the numerator, whose zeros are the height's
-        let height = normal.x * (q.x - w * origin.x)
-            + normal.y * (q.y - w * origin.y)
-            + normal.z * (q.z - w * origin.z);
-        if !(w > 0.0 && height.is_finite()) {
-            return None;
-        }
-        heights.push(height);
-    }
+    let heights = heights(nurb, origin, normal)?;
     let mut at = Vec::new();
     for s in p..cpts.len() {
         let (lo, hi) = (*knots.get(s)?, *knots.get(s + 1)?);
@@ -83,6 +78,96 @@ fn meetings(nurb: &NlCurve, interval: &Extent1d, origin: Point3, normal: Vec3) -
     at.sort_by(f64::total_cmp);
     at.dedup();
     Some(at)
+}
+
+/// The heights of the control points of `nurb` over the plane through `origin` with unit normal
+/// `normal`, each times its weight. `None` for weights that are not positive or a height that is
+/// no number.
+fn heights(nurb: &NlCurve, origin: Point3, normal: Vec3) -> Option<Vec<f64>> {
+    let rational = nurb.is_rational();
+    let mut heights = Vec::new();
+    for q in nurb.cpts() {
+        let w = if rational { q.w } else { 1.0 };
+        // the height times the weight: the numerator, whose zeros are the height's
+        let height = normal.x * (q.x - w * origin.x)
+            + normal.y * (q.y - w * origin.y)
+            + normal.z * (q.z - w * origin.z);
+        if !(w > 0.0 && height.is_finite()) {
+            return None;
+        }
+        heights.push(height);
+    }
+    Some(heights)
+}
+
+/// The stretches of `range`, a parameter range over which the profile `nurb` was found to
+/// coincide with the plane through `origin` with unit normal `normal`, that lie on the plane, and
+/// the ends of `range` on the plane that are on none of them (not upstream, #37415). A stretch
+/// lies on the plane where all the control points of its span do, to rounding. `None` where the
+/// whole range stays within `tolerance` of the plane, and where the profile cannot be read.
+///
+/// The solve for a profile and a plane can give the half span beside a flush end for a range,
+/// though the profile leaves the plane there by hundredths.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+pub(crate) fn on_plane_within(
+    k: &Kernel,
+    curve: &Curve,
+    nurb: &NlCurve,
+    range: (f64, f64),
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<Option<OnPlane>> {
+    let (a, b) = (range.0.min(range.1), range.0.max(range.1));
+    let (Ok(normal), true) = (normal.unitize(), a < b) else {
+        return Ok(None);
+    };
+    let height =
+        |t: f64| -> Result<f64> { Ok(normal.dot(curve.evaluate_point(k, t)? - origin).abs()) };
+    let mut leaves = false;
+    for i in 1..SAMPLES {
+        leaves |= height(a + (b - a) * f64::from(i) / f64::from(SAMPLES))? > tolerance;
+    }
+    let (true, Some(heights)) = (leaves, heights(nurb, origin, normal)) else {
+        return Ok(None);
+    };
+    let mut on = OnPlane::default();
+    let p = nurb.degree();
+    for s in p..heights.len() {
+        let (Some(&lo), Some(&hi)) = (nurb.knots().get(s), nurb.knots().get(s + 1)) else {
+            break;
+        };
+        let (lo, hi) = (lo.max(a), hi.min(b));
+        let flat = s
+            .checked_sub(p)
+            .and_then(|first| heights.get(first..=s))
+            .is_some_and(|own| own.iter().all(|h| h.abs() <= EFF_ZERO));
+        if !(lo < hi && flat) {
+            continue;
+        }
+        match on.stretches.last_mut() {
+            Some(last) if last.1 == lo => last.1 = hi,
+            _ => on.stretches.push((lo, hi)),
+        }
+    }
+    for end in [a, b] {
+        let within = on.stretches.iter().any(|&(lo, hi)| lo <= end && end <= hi);
+        if !within && height(end)? <= tolerance {
+            on.ends.push(end);
+        }
+    }
+    Ok(Some(on))
+}
+
+/// What of a parameter range lies on a plane ([`on_plane_within`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OnPlane {
+    /// The stretches that do, in order.
+    pub stretches: Vec<(f64, f64)>,
+    /// The range's ends on the plane that belong to no stretch.
+    pub ends: Vec<f64>,
 }
 
 /// The Bernstein coefficients over `[lo, hi]` of the polynomial piece of a B-spline with the
@@ -143,7 +228,7 @@ struct Excursion {
 ///
 /// Those of the curve's evaluation.
 #[allow(clippy::too_many_arguments)] // the solve's own values, each used once
-pub(super) fn crossings_left_out(
+pub(crate) fn crossings_left_out(
     k: &Kernel,
     curve: &Curve,
     nurb: &NlCurve,
@@ -220,7 +305,7 @@ pub(super) fn crossings_left_out(
 /// # Errors
 ///
 /// Those of the curve's evaluation.
-pub(super) fn dips_between(
+pub(crate) fn dips_between(
     k: &Kernel,
     curve: &Curve,
     nurb: &NlCurve,
@@ -236,6 +321,79 @@ pub(super) fn dips_between(
     };
     let excursions = excursions(k, curve, interval, at, (origin, normal), tolerance)?;
     Ok(dips(&excursions, tolerance))
+}
+
+/// The points where `curve`, whose control points are `nurb`'s, is farthest from the plane through
+/// `origin` with unit normal `normal` between its meetings with it, where it lies on both sides of
+/// it (not upstream, #37415). Whatever the solves find of such a curve, the body made is to hold
+/// these points on the right side: also where it crosses the plane at a clear angle, as a rise
+/// between two such crossings can be lost too. None for any other curve, and none for one that only
+/// crosses the plane once ([`crossed_once`]): it has no rise or dip there to be lost, and a side
+/// that runs past the many teeth of a comb crosses the plane of each tooth's flanks so.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+pub(crate) fn dips_through(
+    k: &Kernel,
+    curve: &Curve,
+    nurb: &NlCurve,
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<Vec<Dip>> {
+    let interval = curve.natural_interval();
+    let Ok(normal) = normal.unitize() else {
+        return Ok(Vec::new());
+    };
+    let Some(at) = meetings(nurb, &interval, origin, normal) else {
+        return Ok(Vec::new());
+    };
+    if crossed_once(k, curve, &interval, &at, (origin, normal), tolerance)? {
+        return Ok(Vec::new());
+    }
+    let excursions = excursions(k, curve, &interval, at, (origin, normal), tolerance)?;
+    let above = excursions.iter().any(|e| e.far > 0.0);
+    let below = excursions.iter().any(|e| e.far < 0.0);
+    Ok(if above && below {
+        dips(&excursions, tolerance)
+    } else {
+        Vec::new()
+    })
+}
+
+/// Whether `curve` meets the plane only once inside `interval`, at a clear angle ([`CLEAR`]). `at`
+/// are the parameters where it does, in order. An end of `interval` on the plane, to within what
+/// counts as an excursion ([`excursions`]), is a meeting too: a side that starts flush with a face,
+/// rises from it and dips through it meets it twice.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+fn crossed_once(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    at: &[f64],
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<bool> {
+    let (Some(&first), Some(&last)) = (at.first(), at.last()) else {
+        return Ok(false);
+    };
+    // (a crossing at a knot is a root of both its spans, a rounding apart)
+    if last - first > 1e-9 * interval.length() {
+        return Ok(false);
+    }
+    for end in [interval.min(), interval.max()] {
+        let height = normal.dot(curve.evaluate_point(k, end)? - origin);
+        if height.abs() <= 4.0 * tolerance {
+            return Ok(false);
+        }
+    }
+    let along = curve.evaluate(k, first, 1, true, false)?;
+    Ok(along
+        .get(1)
+        .is_some_and(|along| normal.dot(*along).abs() > CLEAR * along.length()))
 }
 
 /// `excursions` as the operation's record takes them.
@@ -331,6 +489,70 @@ mod tests {
             thin,
         )
         .expect("crossings")
+    }
+
+    /// #37415: a curve that goes through the plane has the farthest point of each stretch between its
+    /// crossings noted, however steeply it crosses; one that stays on one side has none.
+    #[test]
+    fn the_dips_of_a_curve_are_noted_however_steeply_it_crosses() {
+        let noted = |heights: &[f64; 4]| {
+            let k = Kernel::default();
+            let cpts = (0_u32..)
+                .zip(heights)
+                .map(|(i, &y)| CPoint::new(f64::from(i), y, 0.0, 1.0))
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let nurb = NlCurve::new(cpts, 3, knots).expect("curve");
+            let curve = Curve::from(BSplineCurve::from_nurb(nurb.clone(), 3, false));
+            let plane = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+            let dips = dips_through(&k, &curve, &nurb, plane, 5e-6).expect("dips");
+            dips.iter().map(|d| d.at[1]).collect::<Vec<_>>()
+        };
+        for steep in [0.001, 0.1, 1.0] {
+            // y = 3 h t (1 - t) (1 - 2 t), farthest from the plane at t = (3 -+ sqrt 3) / 6, where it
+            // is h / (2 sqrt 3)
+            let far = steep / (2.0 * 3.0_f64.sqrt());
+            let dips = noted(&[0.0, steep, -steep, 0.0]);
+            assert!(
+                matches!(dips[..], [a, b] if (a - far).abs() < 1e-3 * far && (b + far).abs() < 1e-3 * far),
+                "{steep}: {dips:?}"
+            );
+            assert!(noted(&[0.0, steep, steep, 0.0]).is_empty());
+        }
+    }
+
+    /// #37415: a curve that only crosses the plane once, at a clear angle, has no point noted: no rise
+    /// or dip of it can be lost there. One that starts or ends on the plane, or that lies along it
+    /// where it crosses, still has its points noted.
+    #[test]
+    fn a_curve_that_crosses_the_plane_once_has_no_dip_noted() {
+        // the cubic with control points (i, `heights`) and the inner knots `inner`
+        let noted = |heights: &[f64], inner: &[f64]| {
+            let k = Kernel::default();
+            let cpts = (0_u32..)
+                .zip(heights)
+                .map(|(i, &y)| CPoint::new(f64::from(i), y, 0.0, 1.0))
+                .collect();
+            let knots = [&[0.0; 4][..], inner, &[1.0; 4][..]].concat();
+            let nurb = NlCurve::new(cpts, 3, knots).expect("curve");
+            let curve = Curve::from(BSplineCurve::from_nurb(nurb.clone(), 3, false));
+            let plane = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+            dips_through(&k, &curve, &nurb, plane, 5e-6)
+                .expect("dips")
+                .len()
+        };
+        // y = 6 t - 3, and the same line with the crossing at a knot
+        assert_eq!(noted(&[-3.0, -1.0, 1.0, 3.0], &[]), 0);
+        assert_eq!(noted(&[-3.0, -2.0, 0.0, 2.0, 3.0], &[0.5]), 0);
+        // y = 8 (t - 1/2)^3: it lies along the plane where it crosses
+        assert_eq!(noted(&[-1.0, 1.0, -1.0, 1.0], &[]), 2);
+        // y = 3 t (1 - t) (1 - 2 t) - t^3: from the plane up, and once through it
+        assert_eq!(noted(&[0.0, 1.0, -1.0, -1.0], &[]), 2);
+        // the same from the other end, and from a start less than a tolerance off the plane
+        assert_eq!(noted(&[-1.0, -1.0, 1.0, 0.0], &[]), 2);
+        assert_eq!(noted(&[1e-6, 1.0, -1.0, -1.0], &[]), 2);
+        // three crossings, each at a clear angle, and both ends far from the plane
+        assert_eq!(noted(&[-1.0, 5.0, -5.0, 1.0], &[]), 4);
     }
 
     /// #36862: a clean crossing is given; one whose rise the bodies' tolerance hides is not; and

@@ -74,6 +74,12 @@ fn union_again(a: &Body, b: &Body, refused: &Error) -> solidcore_ops::Result<Opt
     }
 }
 
+/// The first of `points` that shows `result` is not the union of `bodies`
+/// ([`ops::refuting_point_of_union`]).
+pub(crate) fn refuting_point_of_union(bodies: &[&Body], result: &Body, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
+    call::ops_on("classify_points", &operands(bodies), || ops::refuting_point_of_union(bodies, result, points))
+}
+
 /// Whether a cylinder of one of `a` and `b` is sunk a hair into a flat face of the other
 /// ([`ops::has_sunk_cylinder`]).
 pub(crate) fn has_sunk_cylinder(a: &Body, b: &Body) -> Result<bool> {

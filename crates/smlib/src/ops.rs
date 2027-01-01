@@ -374,6 +374,13 @@ impl Brep {
         core::boolean::right_at_every_point(self.core(), other.core(), op, result.map(Brep::core), points)
     }
 
+    /// The first of `points` that shows `self` is not the union of `bodies`, as
+    /// [`solidcore_ops::boolean::refuting_point_of_union`] finds it.
+    pub fn refuting_point_of_union(&self, bodies: &[&Brep], points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
+        let bodies: Vec<_> = bodies.iter().map(|b| b.core()).collect();
+        core::boolean::refuting_point_of_union(&bodies, self.core(), points)
+    }
+
     /// Whether a cylinder of one of `self` and `other` lies along a flat face of the other body,
     /// sunk into it by a hair ([`solidcore_ops::boolean::has_sunk_cylinder`]).
     pub fn has_sunk_cylinder(&self, other: &Brep) -> Result<bool> {
