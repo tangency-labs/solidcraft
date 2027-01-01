@@ -1713,6 +1713,54 @@ fn a_thin_strip_is_one_patch_only_where_no_try_before_stands() {
     assert_eq!(shared, (First, vec![First, Unsplit, Apart]));
 }
 
+/// tangency-labs/solidcraft#43110: a strip of two flat faces that lacks an edge is given it only
+/// where no answer before stands, so what another try builds stays as it was; not in a later try,
+/// nor in the one with a vertex for two crossings.
+///
+/// Each attempt joins two boxes that share a side, one turned by 0.2 degrees about the middle line
+/// of that side: their bottoms cross in a strip whose edges lie 1.2e-5 off the other bottom. Its
+/// answer is the test's: whether the strip gets its edges, told from the readings.
+#[test]
+#[allow(clippy::disallowed_methods)] // places the test's own box, not ops geometry
+fn a_strip_gets_its_missing_edges_only_where_no_try_before_stands() {
+    use crate::boolean::boolean;
+    use crate::BooleanOp;
+    all_fixes();
+    let (s, c) = solidcore::math::det::sin_cos(0.2_f64.to_radians());
+    let a = make_box([-50.0, 0.0, -2.0], [50.0, 60.0, 4.0]).unwrap();
+    let b = make_box([0.0, 0.0, -2.0], [50.0, 60.0, 4.0]).unwrap();
+    b.transform(&[
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let tries = |stands_at_first: bool| {
+        let mut ran = Vec::new();
+        let answer = settling_splits(
+            || {
+                let _ = boolean(a.copy().unwrap(), b.copy().unwrap(), BooleanOp::Union);
+                let edged = CONTACTS.with(|c| format!("{:?}", c.borrow()));
+                let edged = edged.contains("strip_edges: true");
+                // (each is done by more than one reading of the contacts)
+                if ran.last() != Some(&edged) {
+                    ran.push(edged);
+                }
+                edged
+            },
+            |&edged| edged || stands_at_first,
+            |_| true,
+        );
+        (answer, ran)
+    };
+    assert_eq!(tries(true), (false, vec![false]));
+    assert_eq!(tries(false), (true, vec![false, true]));
+    assert_eq!(trying_again(|| tries(false)), (false, vec![false]));
+    let shared = holding_grazes(Grazes::shared(), || tries(false));
+    assert_eq!(shared, (false, vec![false]));
+}
+
 /// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
 /// taken as on it there from the start, and is not first tried as off it again.
 #[test]
@@ -2055,4 +2103,36 @@ fn a_try_with_a_ball_turned_starts_no_second_try_for_poles_or_splits() {
     ));
     assert_eq!(later, BallTurn::ALL.map(|turn| (turn, true)));
     assert!(!again());
+}
+
+/// tangency-labs/solidcraft#21194: the try with a sunk cylinder told apart from its flat face comes
+/// only after an answer that does not stand, once, and as a later try. A line in doubt starts no try
+/// of its own in it. It is not made inside a later try, and its answer counts only where it stands.
+#[test]
+fn a_sunk_cylinder_is_told_apart_once_and_starts_no_other_try() {
+    let apart = || SUNK_APART.with(Cell::get);
+    let run = |first: usize, stands_at: usize| {
+        let mut ran = 0_usize;
+        let made = settling_sunk_cylinders(
+            first,
+            || {
+                settling_short_lines(
+                    || {
+                        ran += 1;
+                        assert!(apart() && later_try());
+                        CONTACTS.with(|c| c.borrow().note_short_line());
+                        ran
+                    },
+                    |_| false,
+                )
+            },
+            |&made| made == stands_at,
+        );
+        (made, ran)
+    };
+    assert_eq!(run(0, 0), (0, 0));
+    assert_eq!(run(0, 1), (1, 1));
+    assert_eq!(run(0, 2), (0, 1));
+    assert_eq!(trying_again(|| run(0, 1)), (0, 0));
+    assert!(!apart() && !later_try());
 }

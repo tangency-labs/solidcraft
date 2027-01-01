@@ -85,7 +85,19 @@ impl Document {
         if !self.browser_groups.iter().any(|g| g.folder == "bodies") {
             return Vec::new();
         }
-        let Some(mut at) = self.group_of_item(self.model_body_component(body), "bodies", body.definition_name()) else {
+        self.group_path(self.model_body_component(body), "bodies", body.definition_name())
+    }
+
+    /// The names of the groups of a converted weld's body (`weld.to_bodies`), as
+    /// [`Document::model_body_group_path`]; none for any other body.
+    pub fn weld_body_group_path(&self, body: &crate::ModelBody) -> Vec<String> {
+        if self.weld_bodies.iter().any(|b| b.feature == body.feature) { self.model_body_group_path(body) } else { Vec::new() }
+    }
+
+    /// The names of the groups holding the item `key` of a component's folder, from the folder's
+    /// top level down (empty for an item in no group).
+    pub fn group_path(&self, component: u64, folder: &str, key: &str) -> Vec<String> {
+        let Some(mut at) = self.group_of_item(component, folder, key) else {
             return Vec::new();
         };
         let mut names = vec![at.name.clone()];

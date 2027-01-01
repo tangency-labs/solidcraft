@@ -619,7 +619,8 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
 #[test]
 fn a_part_of_a_linked_design_opens_from_its_own_file() {
     use crate::network_prompt::{Answer, answer};
-    let dir = scratch("nested-part");
+    // The part opens by its resolved path, and macOS keeps its temporary folder behind a link.
+    let dir = scratch("nested-part").canonicalize().unwrap();
     let (plate, unit, case) = (dir.join("plate.sc"), dir.join("unit.sc"), dir.join("case.sc"));
     let save_unit = |link: Option<&str>| {
         let mut s = solidcraft_engine_app::session();
@@ -687,6 +688,39 @@ fn switching_designs_drops_a_pending_network_question() {
     assert_eq!(h.app.docs.active, 0);
     assert_eq!(h.app.network_prompt, None);
     assert!(h.app.file_load.idle());
+}
+
+/// W978: an extrusion stands on a sketch, so Delete of the sketch asks. The tab of a design with the
+/// same features comes up meanwhile: no question is left to answer there, and it deletes nothing. The question waits
+/// with the design it asked about (documents::tests::a_delete_confirmation_stays_with_the_design_it_asked_about).
+#[test]
+fn switching_designs_leaves_a_pending_delete_question_with_its_design_w978() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("solid.extrude", json!({"sketch": sketch, "distance": 5})).unwrap();
+    let features = h.app.session.doc.features.len();
+    let twin = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+    crate::documents::open_tab(&mut h.app, twin).unwrap();
+    crate::documents::switch(&mut h.app, 0);
+    h.app.run("select.set", json!({"items": [{"type": "feature", "id": sketch}]})).unwrap();
+    crate::delete::delete_selection(&mut h.app);
+    for _ in 0..200 {
+        if h.app.menu.confirm.is_some() {
+            break;
+        }
+        h.frames(1);
+    }
+    assert!(h.app.menu.confirm.is_some(), "the extrusion goes with its sketch: it asks");
+    crate::documents::switch(&mut h.app, 1);
+    assert!(!crate::delete::confirm(&mut h.app, true), "no question is left to answer");
+    assert_eq!(h.app.session.doc.features.len(), features, "the design that came up is whole");
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!(h.app.session.doc.features.len(), features, "and so is the one asked about");
+    assert!(crate::delete::confirm(&mut h.app, false), "its own question still waits");
+    assert_eq!(h.app.session.doc.features.len(), features, "and No keeps everything");
 }
 
 /// Reload from file on a cloud whose file a design names on another computer asks first, naming
@@ -1872,6 +1906,30 @@ fn a_file_opened_while_a_dialog_is_open_goes_in_a_tab_behind() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file opened in a tab behind keeps its warnings in Messages, as one shown at once does.
+#[test]
+fn a_file_opened_behind_a_dialog_keeps_its_warnings_in_messages() {
+    let dir = scratch("open-behind-warnings");
+    let path = dir.join("triangle.obj");
+    std::fs::write(&path, "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 1 nope 2\nf 1 2 3\n").unwrap();
+    let mut w = Win::new();
+    w.app.home.open = false;
+    let (started, release) = hold_next(&mut w);
+    w.app.open_path_async_with_options(&path.to_string_lossy(), json!({"units": "mm"}));
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("sketch.create");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "a dialog opened while the file opens");
+    release.send(()).unwrap();
+    frames_until(&mut w, "the open lands", |app| app.file_load.idle());
+    assert_eq!((w.app.docs.count(), w.app.docs.active), (2, 0), "in a new tab, behind");
+    let kept = w.app.messages.iter().filter(|m| m.text.contains("could not be read and were left out")).count();
+    assert_eq!(kept, 1, "{:?}", w.app.messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An insert whose design changes while it runs runs again for the design as it is, and lands
 /// after the edit: the edit and the inserted body are both there.
 #[test]
@@ -2104,6 +2162,8 @@ fn control_sheet_export_to_file_lands_immediately_without_waiting() {
 
     // 2. Worker finishes while a modal dialog is open on the active tab.
     crate::documents::switch(&mut w.app, 0);
+    // The design comes back in its drawing (#44004); Extrude opens in the model.
+    crate::drawing_workspace::enter(&mut w.app, false).unwrap();
     let svg_dialog = dir.join("dialog.svg").to_string_lossy().into_owned();
     let (started, release) = hold_next(&mut w);
     let (req, reply_rx) = crate::control::ControlRequest::new(

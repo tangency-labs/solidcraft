@@ -21,7 +21,7 @@ pub const STORAGE_KEY: &str = "solidcraft.prefs";
 
 /// Keys inside `preferences` that hold personal libraries merged entry-by-entry across
 /// concurrent writes from two tabs (#33554).
-pub const PERSONAL_LIBRARY_KEYS: &[&str] = &["hole_presets", "personal_sheet_rules", "thread_sizes"];
+pub const PERSONAL_LIBRARY_KEYS: &[&str] = &["hole_presets", "personal_sheet_rules", "thread_sizes", "weld_presets"];
 
 /// Most entries kept when merging a personal library array across concurrent writes.
 pub const MAX_MERGED_LIBRARY_ENTRIES: usize = 64;
@@ -530,6 +530,50 @@ impl NavigatorPosition {
             Self::TopRight => "navbar.custom.anchor.top_right",
             Self::BottomLeft => "navbar.custom.anchor.bottom_left",
             Self::BottomRight => "navbar.custom.anchor.bottom_right",
+        }
+    }
+}
+
+/// How large the view navigator is drawn (#38988).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigatorSize {
+    Small,
+    /// The size it always had. Also what a value this version doesn't know reads as (`lenient`).
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+impl NavigatorSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Normal, Self::Large, Self::ExtraLarge];
+
+    /// Times the Normal size.
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.8,
+            Self::Normal => 1.0,
+            Self::Large => 1.5,
+            Self::ExtraLarge => 2.0,
+        }
+    }
+
+    /// The size to try where this one has no room: the next smaller one, down to Normal.
+    pub fn smaller(self) -> Option<Self> {
+        match self {
+            Self::ExtraLarge => Some(Self::Large),
+            Self::Large => Some(Self::Normal),
+            Self::Normal | Self::Small => None,
+        }
+    }
+
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::Small => "view_gizmo.size_small",
+            Self::Normal => "view_gizmo.size_normal",
+            Self::Large => "view_gizmo.size_large",
+            Self::ExtraLarge => "view_gizmo.size_extra_large",
         }
     }
 }
@@ -1150,6 +1194,23 @@ pub enum SpaceMouseMotion {
 
 impl SpaceMouseMotion {
     pub const ALL: [Self; 2] = [Self::Object, Self::TargetCamera];
+}
+
+/// How the 3D mouse orbits (Preferences: "Orbit style" on the 3D mouse page).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceMouseOrbit {
+    /// As the mouse does: free or turntable, whichever `free_orbit` says. How it has always been.
+    #[default]
+    SameAsMouse,
+    /// About the screen's axes, on through the top and bottom views.
+    Free,
+    /// Upright, stopping at the top and bottom views.
+    Turntable,
+}
+
+impl SpaceMouseOrbit {
+    pub const ALL: [Self; 3] = [Self::SameAsMouse, Self::Free, Self::Turntable];
 }
 
 impl SpaceMouseDriver {
@@ -1815,6 +1876,12 @@ impl Snapshot {
         let own_finishes = std::mem::take(&mut app.preferences.own_finishes);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
         let library_recent = std::mem::take(&mut app.preferences.library_recent);
+        // So are saved Hole presets and sheet rules (in their dialogs) and the Render library's
+        // favorites and recent items: Cancel keeps them.
+        let hole_presets = std::mem::take(&mut app.preferences.hole_presets);
+        let personal_sheet_rules = std::mem::take(&mut app.preferences.personal_sheet_rules);
+        let render_library_favorites = std::mem::take(&mut app.preferences.render_library_favorites);
+        let render_library_recent = std::mem::take(&mut app.preferences.render_library_recent);
         app.preferences = self.prefs;
         app.policy.chosen = self.policy_chosen;
         app.policy.untouched = self.policy_untouched;
@@ -1835,6 +1902,10 @@ impl Snapshot {
         app.preferences.own_finishes = own_finishes;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
+        app.preferences.hole_presets = hole_presets;
+        app.preferences.personal_sheet_rules = personal_sheet_rules;
+        app.preferences.render_library_favorites = render_library_favorites;
+        app.preferences.render_library_recent = render_library_recent;
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -1933,6 +2004,10 @@ impl Snapshot {
             held.own_finishes.clone_from(&app.preferences.own_finishes);
             held.library_favorites.clone_from(&app.preferences.library_favorites);
             held.library_recent.clone_from(&app.preferences.library_recent);
+            held.hole_presets.clone_from(&app.preferences.hole_presets);
+            held.personal_sheet_rules.clone_from(&app.preferences.personal_sheet_rules);
+            held.render_library_favorites.clone_from(&app.preferences.render_library_favorites);
+            held.render_library_recent.clone_from(&app.preferences.render_library_recent);
             held == app.preferences
         };
         same_prefs
@@ -1968,9 +2043,9 @@ pub fn dialog_open(app: &SolveApp) -> bool {
 
 /// Store a choice the Send to Slicer window remembers for its next Send (the slicer, its format,
 /// the design's copy folder, overwrite, separate objects, the app to open) or the list of apps it
-/// alone edits. It goes into the live settings and, while Preferences is open, into what its
-/// Cancel puts back as well: Cancel keeps it and a save while the dialog is open writes it, while
-/// an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
+/// alone edits, or the layout Save As Mesh remembers for its next file. It goes into the live
+/// settings and, while Preferences is open, into what its Cancel puts back as well: Cancel keeps it
+/// and a save while the dialog is open writes it, while an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
 /// the one of them a policy can recommend, goes through [`remember_send_slicer`].
 pub(crate) fn remember_send_choice(app: &mut SolveApp, set: impl Fn(&mut Prefs)) {
     set(&mut app.preferences);
@@ -2022,6 +2097,10 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.own_finishes.clone_from(&app.preferences.own_finishes);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
+    prefs.hole_presets.clone_from(&app.preferences.hole_presets);
+    prefs.personal_sheet_rules.clone_from(&app.preferences.personal_sheet_rules);
+    prefs.render_library_favorites.clone_from(&app.preferences.render_library_favorites);
+    prefs.render_library_recent.clone_from(&app.preferences.render_library_recent);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -3481,6 +3560,7 @@ pub fn restore_space_mouse_defaults(app: &mut SolveApp) {
     p.space_mouse_motion = d.space_mouse_motion;
     p.space_mouse_sketch_orbit = d.space_mouse_sketch_orbit;
     p.space_mouse_horizon_lock = d.space_mouse_horizon_lock;
+    p.space_mouse_orbit_style = d.space_mouse_orbit_style;
 }
 
 /// The device's picture with the coordinate circles under it, and a box with a small model that
@@ -3990,7 +4070,12 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         Ok(new) => (new, None),
         Err(whole) if whole_only => return Err(whole),
         Err(whole) => {
-            let Some((new, taken, refused)) = without_refused(&rest, prepare) else { return Err(whole) };
+            let Some((mut new, taken, refused)) = without_refused(&rest, prepare) else { return Err(whole) };
+            // A retry without the refused wheel field looks like a legacy step_values request.
+            // Keep the saved wheel choice when the original request explicitly addressed it.
+            if rest.contains_key("step_values_wheel") && !taken.contains_key("step_values_wheel") && taken.contains_key("step_values") {
+                new.step_values_wheel = staged.step_values_wheel;
+            }
             // Picking a theme has stopped the followed one above; a refused pick must not.
             let follows = app.prefs_window.follow.path(&app.preferences.theme_follow);
             if rest.contains_key("theme") && !taken.contains_key("theme") && follow.path(&staged.theme_follow) != follows {
@@ -5206,6 +5291,12 @@ pub fn lenient(saved: &serde_json::Value) -> Prefs {
     serde_json::from_value(cur).map(migrate).map(limit_disabled_plugins).map(limit_toolbar_tabs).unwrap_or_default()
 }
 
+impl Prefs {
+    pub(crate) fn wheel_steps_values(&self) -> bool {
+        self.step_values_wheel.unwrap_or(self.step_values)
+    }
+}
+
 /// Validate a proposed preference state without applying it or performing writes.
 fn prepare_preferences(
     app: &SolveApp,
@@ -5226,6 +5317,10 @@ fn prepare_preferences(
     // it can't read and cuts a long list, which is right for a file, but a request is refused instead.
     let mut asked_places = None;
     if let (Some(o), Some(src)) = (cur.as_object_mut(), p.as_object()) {
+        // Legacy requests set both inputs. An explicit wheel choice in the same request wins.
+        if src.contains_key("step_values") && !src.contains_key("step_values_wheel") && !app.policy.locks("step_values_wheel") {
+            o.insert("step_values_wheel".into(), serde_json::Value::Null);
+        }
         for (k, v) in src {
             if RETIRED_PREFERENCES.contains(&k.as_str()) {
                 continue;
@@ -6130,6 +6225,36 @@ mod tests {
         assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
     }
 
+    /// #38988: the navigator's size is Normal until its menu sets another one, is kept, and a
+    /// value this version doesn't know reads as Normal.
+    #[test]
+    fn navigator_size_defaults_persists_validates_and_resets() {
+        assert_eq!(Prefs::default().navigator_size, NavigatorSize::Normal);
+        assert_eq!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigator_size, NavigatorSize::Normal);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for (id, value) in [
+            ("small", NavigatorSize::Small),
+            ("large", NavigatorSize::Large),
+            ("extra_large", NavigatorSize::ExtraLarge),
+            ("normal", NavigatorSize::Normal),
+        ] {
+            let reply = control(&mut app, &json!({"navigator_size": id})).unwrap();
+            assert_eq!(reply["navigator_size"], id);
+            assert_eq!(app.preferences.navigator_size, value);
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&app.prefs());
+            assert_eq!(restored.preferences.navigator_size, value);
+        }
+        for invalid in [json!("huge"), json!(1.5), json!(true)] {
+            assert!(control(&mut app, &json!({"navigator_size": invalid})).is_err());
+            assert_eq!(app.preferences.navigator_size, NavigatorSize::Normal);
+            assert_eq!(lenient(&json!({"navigator_size": invalid, "length_decimals": 4})).navigator_size, NavigatorSize::Normal);
+        }
+        app.preferences.navigator_size = NavigatorSize::Large;
+        defaults(&mut app, PAGE_NAVIGATION);
+        assert_eq!(app.preferences.navigator_size, NavigatorSize::Normal);
+    }
+
     #[test]
     fn navigator_turn_around_defaults_on_persists_and_resets() {
         assert!(Prefs::default().navigation.navigator_turn_around);
@@ -6356,6 +6481,30 @@ mod tests {
         assert_eq!(held["preferences"]["revision_drawn_last"], json!("R. Brown"), "a save while it is open writes the name");
         h.call("ui.prefs", json!({"button": "cancel"}));
         assert_eq!(h.app.preferences.revision_drawn_last, "R. Brown");
+    }
+
+    /// Choices and saved lists that other windows write while Preferences is open are not its
+    /// edits: its Cancel keeps them.
+    #[test]
+    fn cancel_keeps_what_other_windows_remembered_while_preferences_is_open() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        crate::parts_library::control(&mut h.app, &json!({"size": "large", "sort": "modified_descending"})).unwrap();
+        let folder = std::env::temp_dir();
+        crate::parts_library::set_folder(&mut h.app, &folder.to_string_lossy());
+        h.app.preferences.hole_presets = serde_json::from_value(json!([hole_preset_row("M6")])).unwrap();
+        h.app.preferences.render_library_recent.push_front(("appearance".into(), "steel".into()));
+        let stored = |p: &crate::prefs::Prefs| json!([p.library_sort, p.library_size, p.library_folder, p.hole_presets, p.render_library_recent]);
+        let chosen = stored(&h.app.preferences);
+        assert_ne!(chosen, stored(&crate::prefs::Prefs::default()));
+        let held = super::held_overlay(&h.app).expect("Preferences is open");
+        let saved: crate::prefs::Prefs = serde_json::from_value(held["preferences"].clone()).unwrap();
+        assert_eq!(stored(&saved), chosen, "a save while it is open writes them");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.prefs_window.shell.open, "Cancel closed Preferences");
+        assert_eq!(stored(&h.app.preferences), chosen);
     }
 
     #[test]
@@ -7369,6 +7518,7 @@ mod tests {
         p.space_mouse_motion = SpaceMouseMotion::TargetCamera;
         p.space_mouse_sketch_orbit = true;
         p.space_mouse_horizon_lock = true;
+        p.space_mouse_orbit_style = SpaceMouseOrbit::Free;
         let before = h.app.preferences.clone();
         let camera = h.app.cam;
         restore_space_mouse_defaults(&mut h.app);
@@ -7383,6 +7533,7 @@ mod tests {
         assert_eq!((p.space_mouse_model_pivot, p.space_mouse_sketch_orbit), (d.space_mouse_model_pivot, d.space_mouse_sketch_orbit));
         assert_eq!(p.space_mouse_horizon_lock, d.space_mouse_horizon_lock);
         assert_eq!(p.space_mouse_motion, d.space_mouse_motion);
+        assert_eq!(p.space_mouse_orbit_style, d.space_mouse_orbit_style);
         // Kept: the calibration (dead zone too), the buttons, the offered and adopted sets, never, enabled, the rest of the page.
         assert_eq!(p.space_mouse_calibrations, before.space_mouse_calibrations);
         assert_eq!(p.space_mouse_buttons, before.space_mouse_buttons);
@@ -7407,6 +7558,69 @@ mod tests {
         assert_eq!(h.app.preferences.space_mouse_motion, SpaceMouseMotion::Object, "object again");
         let saved = serde_json::to_value(Prefs { space_mouse_motion: SpaceMouseMotion::TargetCamera, ..Default::default() }).unwrap_or_default();
         assert_eq!(saved["space_mouse_motion"], "target_camera", "saved by a stable name");
+    }
+
+    /// The 3D mouse's orbit style is a choice of three beside the mouse's own, which it leaves alone.
+    #[test]
+    fn the_3d_mouse_orbit_style_is_its_own_choice() {
+        let mut h = changed_3d_mouse_settings(None);
+        assert_eq!(h.app.preferences.space_mouse_orbit_style, SpaceMouseOrbit::SameAsMouse, "as the mouse is the default");
+        for (target, style) in [
+            ("prefs:3d_mouse_orbit_style_free", SpaceMouseOrbit::Free),
+            ("prefs:3d_mouse_orbit_style_turntable", SpaceMouseOrbit::Turntable),
+            ("prefs:3d_mouse_orbit_style_same_as_mouse", SpaceMouseOrbit::SameAsMouse),
+        ] {
+            scroll_to_and_click(&mut h, target);
+            assert_eq!(h.app.preferences.space_mouse_orbit_style, style);
+            assert!(!h.app.preferences.navigation.free_orbit, "{style:?}: the mouse's orbit is unchanged");
+        }
+    }
+
+    #[test]
+    fn the_3d_mouse_orbit_style_is_saved_and_older_preferences_follow_the_mouse() {
+        for free_orbit in [false, true] {
+            let old = lenient(&json!({"free_orbit": free_orbit}));
+            assert_eq!((old.space_mouse_orbit_style, old.navigation.free_orbit), (SpaceMouseOrbit::SameAsMouse, free_orbit));
+            let unknown = lenient(&json!({"free_orbit": free_orbit, "space_mouse_orbit_style": "sideways"}));
+            assert_eq!((unknown.space_mouse_orbit_style, unknown.navigation.free_orbit), (SpaceMouseOrbit::SameAsMouse, free_orbit));
+        }
+        for (name, style) in ["same_as_mouse", "free", "turntable"].into_iter().zip(SpaceMouseOrbit::ALL) {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            let reply = control(&mut app, &json!({"open": "3D mouse", "space_mouse_orbit_style": name})).unwrap();
+            assert_eq!(reply["space_mouse_orbit_style"], name);
+            control(&mut app, &json!({"button": "apply"})).unwrap();
+            let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            other.load_prefs(&app.prefs());
+            assert_eq!(other.preferences.space_mouse_orbit_style, style, "{name} is saved");
+            control(&mut app, &json!({"open": "Navigation", "button": "defaults"})).unwrap();
+            assert_eq!(app.preferences.space_mouse_orbit_style, style, "Navigation defaults leave 3D mouse settings alone");
+            control(&mut app, &json!({"open": "3D mouse", "button": "defaults"})).unwrap();
+            assert_eq!(app.preferences.space_mouse_orbit_style, SpaceMouseOrbit::SameAsMouse);
+        }
+    }
+
+    /// The test model beside the 3D mouse's settings turns as the view will.
+    #[test]
+    fn the_3d_mouse_test_model_follows_its_orbit_style() {
+        for (style, mouse_free, over) in [
+            (SpaceMouseOrbit::SameAsMouse, false, false),
+            (SpaceMouseOrbit::SameAsMouse, true, true),
+            (SpaceMouseOrbit::Free, false, true),
+            (SpaceMouseOrbit::Turntable, true, false),
+        ] {
+            let mut h = changed_3d_mouse_settings(Some("hid 046d:c62b"));
+            h.app.preferences.space_mouse_orbit_style = style;
+            h.app.preferences.navigation.free_orbit = mouse_free;
+            let mut boat = h.app.space_mouse.boat.expect("the test model is drawn");
+            boat.cam = solidcraft_viewport::Camera { yaw: 0.0, pitch: 1.5, roll: 0.0, ..boat.cam };
+            h.app.space_mouse.boat = Some(boat);
+            let motion = crate::space_mouse::Motion { translation: [0.0; 3], rotation: [1.0, 0.0, 0.0] };
+            h.app.space_mouse.motion = Some(crate::space_mouse::DeviceMotion { motion, seconds: 0.25 });
+            h.frames(1);
+            let cam = h.app.space_mouse.boat.expect("still drawn").cam;
+            assert_ne!(cam, boat.cam, "{style:?}, mouse free {mouse_free}: the model turned");
+            assert_eq!(cam.basis().1.dot(cam.up_dir()) < 0.0, over, "{style:?}, mouse free {mouse_free}: {cam:?}");
+        }
     }
 
     /// The 3D mouse's orbit is a choice of two: Classic turns around the view's centre, Traced
@@ -8567,6 +8781,19 @@ mod tests {
         assert_eq!(h.app.preferences.mass_unit, "kg");
     }
 
+    #[test]
+    fn refusing_a_wheel_value_keeps_the_explicit_choice_when_arrows_change() {
+        let mut h = crate::scenario::Harness::new();
+        for wheel in [false, true] {
+            h.call("ui.prefs", json!({"step_values": wheel, "step_values_wheel": wheel}));
+            let out = h.call("ui.prefs", json!({"step_values": !wheel, "step_values_wheel": "invalid"}));
+            let error = out["error"].as_str().unwrap_or_default();
+            assert!(error.contains("step_values_wheel") && error.contains("other settings were applied"), "{out}");
+            assert_eq!(h.app.preferences.step_values, !wheel);
+            assert_eq!(h.app.preferences.step_values_wheel, Some(wheel));
+        }
+    }
+
     /// `ui.prefs` refuses a mass unit that isn't one and more decimals than a mass shows, and the
     /// Design page shows the most it accepts without changing it (#4866).
     #[test]
@@ -8673,6 +8900,34 @@ mod tests {
         assert_eq!(h.app.preferences.stand_up_unknown, StandUpUnknown::Note);
     }
 
+    /// #23906: Insert Design, STEP and Mesh ask for their own folder, each for its dialog only.
+    #[test]
+    fn insert_commands_open_their_dialogs_in_their_own_folder() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let (one, many) = (asked.clone(), asked.clone());
+        let (folder, folder_many) = (h.app.services.open_dialog_folder.clone(), h.app.services.open_dialog_folder.clone());
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            one.borrow_mut().push(folder.borrow().clone());
+            Box::pin(async { None })
+        }));
+        h.app.services.pick_open_many = Some(Box::new(move |_| {
+            many.borrow_mut().push(folder_many.borrow().clone());
+            Box::pin(async { Vec::new() })
+        }));
+        let ask = |h: &mut crate::scenario::Harness| {
+            for command in ["component.insert_design", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "doc.open"] {
+                h.app.start(command);
+                h.frames(2);
+            }
+            std::mem::take(&mut *asked.borrow_mut())
+        };
+        assert_eq!(ask(&mut h), [""; 5], "no folder set: the dialogs open where they did");
+        h.call("ui.prefs", json!({"insert_design_folder":"/parts/designs","insert_step_folder":" /parts/step ","insert_mesh_folder":"/parts/mesh"}));
+        assert_eq!(ask(&mut h), ["/parts/designs", "/parts/step", "/parts/mesh", "", ""], "Open and other inserts stay as they are");
+    }
+
     /// #5522: Browse… fills a folder setting with the folder chosen, starting in the one it
     /// names; Clear empties it; Defaults empties both; a host without folders shows neither.
     #[test]
@@ -8713,6 +8968,22 @@ mod tests {
         assert_eq!(h.app.preferences.designs_folder, "/home/sam/Designs", "scripts set it by name");
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert_eq!((h.app.preferences.designs_folder.as_str(), h.app.preferences.exports_folder.as_str()), ("", ""));
+
+        // Insert Design, STEP and Mesh have one each, as #23906 asks; Defaults empties them too.
+        for name in ["insert_design_folder", "insert_step_folder", "insert_mesh_folder"] {
+            h.app.prefs_window.shell.filter = "Insert".into();
+            h.frames(5);
+            super::reveal_preference(&mut h, &format!("prefs:{name}:browse"));
+            h.step(&json!({"click":{"handle":format!("prefs:{name}:browse")}})).unwrap();
+            h.frames(3);
+        }
+        let inserts = |h: &crate::scenario::Harness| {
+            let p = &h.app.preferences;
+            [&p.insert_design_folder, &p.insert_step_folder, &p.insert_mesh_folder].map(|folder| folder.clone())
+        };
+        assert_eq!(inserts(&h), ["/home/sam/Picked"; 3]);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert_eq!(inserts(&h), [""; 3]);
 
         // The web app has no folders: no rows to show.
         h.app.services.pick_folder = None;
@@ -8807,6 +9078,7 @@ mod tests {
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
             ("step_values", json!(true), PAGE_DESIGN),
+            ("step_values_wheel", json!(true), PAGE_DESIGN),
             ("fine_step_key", json!("shift"), PAGE_DESIGN),
             ("value_boxes_in_view", json!(false), PAGE_DESIGN),
             ("up_axis", json!("y"), PAGE_DESIGN),
@@ -8821,6 +9093,7 @@ mod tests {
             ("ui_font", json!("test font"), PAGE_APPEARANCE),
             ("layout", json!("compact"), PAGE_LAYOUT),
             ("live_panel_drag_preview", json!(false), PAGE_LAYOUT),
+            ("drawing_dimension_card", json!(true), PAGE_LAYOUT),
             ("ribbon_labels", json!(false), PAGE_LAYOUT),
             ("persistent_ribbon_pressed", json!(false), PAGE_LAYOUT),
             ("viewport_analysis_status", json!(false), PAGE_GRAPHICS),
@@ -9565,6 +9838,15 @@ mod tests {
         let names: Vec<&str> = merged["preferences"]["hole_presets"].as_array().unwrap().iter().filter_map(|v| v["name"].as_str()).collect();
         assert_eq!(names, ["Keep", "B", "A"], "{merged}");
         assert_eq!(merged["dark"], false, "tab B's scalar change is kept");
+
+        // Every personal library is merged so: each tab's weld preset is kept too.
+        for library in super::PERSONAL_LIBRARY_KEYS {
+            let tab = |name: &str| json!({"preferences": {*library: [{"name": name}]}}).to_string();
+            let none = json!({"preferences": {*library: []}}).to_string();
+            let merged: Value = serde_json::from_str(&super::merge_concurrent_prefs(Some(&none), &tab("B"), Some(&tab("A")))).unwrap();
+            assert_eq!(merged["preferences"][*library], json!([{"name": "B"}, {"name": "A"}]), "{library}");
+        }
+        assert!(super::PERSONAL_LIBRARY_KEYS.contains(&"weld_presets"));
 
         // Deleting a record in one tab respects the deletion unless the other tab replaced it.
         let base2 = json!({"preferences": {"hole_presets": [{"name": "Old", "v": 1}, {"name": "Gone", "v": 1}]}}).to_string();
@@ -16739,7 +17021,8 @@ mod ambient_occlusion_tests {
     }
 }
 
-/// Manual edits are preserved and shown as Custom rather than claiming to match a preset.
+/// Manual edits are preserved and shown as Custom rather than claiming to match a preset. The looks of weld beads
+/// a preset also sets do not count.
 pub(crate) fn graphics_preset(prefs: &Prefs) -> &'static str {
     match (prefs.ambient_occlusion, prefs.display_quality.as_str(), prefs.supersampling, prefs.supersampling_adaptive) {
         (true, "normal", 1.0, _) => "default",
@@ -17079,6 +17362,25 @@ mod graphics_preset_tests {
             }
             assert_eq!(h.app.preferences.perspective_fov, 0.6);
         }
+    }
+
+    /// W66: choosing Performance draws weld beads plainly and Quality in full. A new user keeps both looks, and one
+    /// switched on again by hand stays on.
+    #[test]
+    fn the_performance_preset_draws_weld_beads_plainly() {
+        let mut h = crate::scenario::Harness::new();
+        let shown = |h: &crate::scenario::Harness| {
+            let p = &h.app.preferences;
+            (graphics_preset(p), p.weld_section_lines, p.process_textures)
+        };
+        assert_eq!(shown(&h), ("default", true, true), "the defaults keep both looks");
+        for (preset, on) in [("performance", false), ("quality", true), ("performance", false)] {
+            h.call("engine.execute", json!({"command":"view.graphics_preset","params":{"preset":preset}}));
+            assert_eq!(shown(&h), (preset, on, on));
+        }
+        h.app.preferences.process_textures = true;
+        h.frames(2);
+        assert_eq!(shown(&h), ("performance", false, true));
     }
 
     #[test]
@@ -18337,7 +18639,9 @@ mod settings_search_tests {
             h.app.home.open = false;
             h.call("ui.prefs", serde_json::json!({"language":language,"open":"General"}));
             for (query, id, page, handle) in [
-                ("Step values with the arrow keys and the wheel", "ui.step_values", crate::prefs::PAGE_DESIGN, "prefs:step_values"),
+                ("Step values with the arrow keys and the wheel", "prefs.step_arrows", crate::prefs::PAGE_DESIGN, "prefs:step_values"),
+                ("Spinbox", "prefs.step_arrows", crate::prefs::PAGE_DESIGN, "prefs:step_values"),
+                ("Mouse wheel", "prefs.step_wheel", crate::prefs::PAGE_DESIGN, "prefs:step_values_wheel"),
                 ("For files from unknown programs", "prefs.stand_up_unknown", crate::prefs::PAGE_DESIGN, "prefs:stand_up_unknown"),
                 ("Hide origin by default", "prefs.origin_display", crate::prefs::PAGE_DESIGN, "prefs:hide_origin:automatic"),
                 ("Snap to face and edge centres", "Snap to face and edge centres", crate::prefs::PAGE_TOOLS, "prefs:hole_snaps"),
