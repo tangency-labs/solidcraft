@@ -465,6 +465,22 @@ fn a_half_drawn_line_and_a_waiting_extrude_go_on() {
     h.step(&json!({"click": {"sketch": [30, 30]}})).unwrap();
     h.frames(2);
     assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
+    // Its length and angle boxes and the pointer's coordinates are not in the frame that is taken, and come back after it.
+    let box_shown = |h: &Harness| {
+        let area = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("sc_dim_area", 0usize)));
+        let boxes = h.ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|layer| layer.id == area.id));
+        assert_eq!(boxes, crate::scenario::rect_of("viewport:readout").is_some(), "they come and go together");
+        boxes
+    };
+    h.call("ui.move", json!({"x": 700.0, "y": 500.0}));
+    h.frames(2);
+    assert!(box_shown(&h));
+    h.app.start(COMMAND);
+    h.frames(3);
+    assert!(waiting(&h.app) && !box_shown(&h));
+    close(&mut h.app);
+    h.frames(3);
+    assert!(box_shown(&h));
     drawn_over(&mut h);
     h.app.tool = None;
     h.app.finish_sketch();
@@ -543,4 +559,22 @@ fn a_tool_that_is_computing_is_not_drawn_over() {
     h.app.start(COMMAND);
     assert!(!markup::drawing(&h.app) && h.app.applying.is_some());
     assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Finish the open tool first, then draw on the view"));
+}
+
+/// A section stays in the picture; the bar that floats over the view to name and close it does not.
+#[test]
+fn the_bar_of_a_section_gives_way_to_the_drawing() {
+    let mut h = boxed();
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 1})).unwrap();
+    h.frames(4);
+    let bar = || solidcraft_ui_registry::handle_at("viewport_status:Section:inspect.section:close").is_some();
+    assert!(bar(), "the bar is there without the drawing");
+    h.app.start(COMMAND);
+    h.frames(3);
+    assert!(waiting(&h.app) && !bar());
+    arrives(&mut h);
+    assert!(!bar());
+    h.call("ui.key", json!({"key": "Escape"}));
+    h.frames(3);
+    assert!(bar(), "it is back, and the section with it");
 }

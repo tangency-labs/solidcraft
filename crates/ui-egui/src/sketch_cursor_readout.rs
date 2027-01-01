@@ -27,6 +27,12 @@ pub(crate) fn plane_point(plane: &Plane, origin: Vec3, direction: Vec3) -> Optio
     local.is_finite().then_some(local)
 }
 
+/// A drawing tool shows the pointer's coordinates: they are on in Preferences, and this frame is not
+/// the one In-View Annotation draws on.
+pub(crate) fn shown(app: &SolveApp) -> bool {
+    app.preferences.sketch_cursor_coordinates && !crate::view_annotate::waiting(app)
+}
+
 /// The readout's text for the sketch point `p`: X and Y in the design's units.
 pub(crate) fn text(app: &SolveApp, p: Vec2) -> String {
     format!("{}, {}", crate::prefs::show_mm(app, p.x, 1), crate::prefs::show_mm(app, p.y, 1))

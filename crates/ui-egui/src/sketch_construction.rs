@@ -470,7 +470,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
 /// `point`'s sketch coordinates in grey below and right of the pointer at `at`, where the Line
 /// tool shows them.
 fn readout(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: egui::Pos2, point: Vec2) {
-    if !app.preferences.sketch_cursor_coordinates {
+    if !crate::sketch_cursor_readout::shown(app) {
         return;
     }
     let start = crate::tool_cursor::readout_at(painter, proj.rect, at);

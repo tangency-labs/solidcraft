@@ -943,6 +943,10 @@ pub fn restore_box_focus(app: &SolveApp, ctx: &egui::Context) {
 
 /// Draw the boxes of the active tool next to what they measure. Enter places the point.
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
+    // The picture In-View Annotation takes has the line being drawn, not the boxes to type in.
+    if crate::view_annotate::waiting(app) {
+        return;
+    }
     // Esc in a box ends the shape (the box had the keyboard, so the shortcut didn't see it).
     let in_box =
         app.tool.as_ref().is_some_and(|t| (0..t.dims.len()).any(|i| ui.ctx().memory(|m| m.had_focus_last_frame(egui::Id::unique(("sc_dim", i))))));

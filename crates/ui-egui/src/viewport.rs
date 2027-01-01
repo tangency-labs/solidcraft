@@ -16814,7 +16814,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(tl) = app.tool.as_ref() {
         crate::tools::number_picks(app, tl, &painter, &proj);
     }
-    if !card {
+    // A drawing over the view is of the model alone: no bar, popup or readout floats over it.
+    let bare = card || marking;
+    if !bare {
         crate::select_other::show(app, ui.ctx());
         app.record_viewport_module(ui.ctx(), "viewport_overlay");
         crate::viewport_status::show(app, ui.ctx(), notice);
@@ -16823,10 +16825,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The operations under way first, then the selection's measurement in the corner (clear of
     // them), then the notices and the agent chip above both, so the 3D mouse picture can keep
     // clear of them all.
-    if !card {
+    if !bare {
         crate::operations::show(app, ui, overlay_rect);
     }
-    let readout = if card { None } else { quick_measure_readout(app, ui, overlay_rect) };
+    let readout = if bare { None } else { quick_measure_readout(app, ui, overlay_rect) };
     let mut toasts = if card { Vec::new() } else { transient_messages(app, ui, notice, readout) };
     toasts.extend(app.operations.rect.filter(|_| !card));
     // The scale bar in the opposite corner, clear of all of the above (#375).
@@ -16883,6 +16885,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let badge_at = hover.filter(|p| {
         inside
             && !navigating
+            && !marking
             && resp.hovered()
             && ui.ctx().layer_id_at(*p).is_none_or(|layer| layer == ui.layer_id())
             && !crate::shell::covered(app, *p)
