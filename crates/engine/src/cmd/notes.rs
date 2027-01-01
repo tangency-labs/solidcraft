@@ -1,9 +1,10 @@
 //! Note commands (#1631): personal notes anchored to points in model space, saved with the
 //! design and drawn in the viewport as screen-facing callouts. `note.add` anchors a note,
-//! `note.update` edits its text, anchor, color, link, or hidden flag, `note.delete` removes it, and
-//! `note.list` reads them back. Everything lives in the document, so notes are saved and
+//! `note.update` edits its text, anchor, color, link, or its hidden or requirement flag, `note.delete`
+//! removes it, and `note.list` reads them back. Everything lives in the document, so notes are saved and
 //! undone like any other design change. A linked note follows a face, an edge, a corner, a body, a
-//! construction plane or a feature (#34414).
+//! construction plane or a feature (#34414). A note with `requirement` set is an instruction for
+//! whoever makes the part (#36559); without it, a note is personal.
 
 use serde_json::{Value, json};
 
@@ -35,12 +36,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<NoteId>)
-        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); color?: red, orange, yellow, green, blue or purple (the callout's fill; default: none); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root); link?: true (follow the corner, edge or face the anchor lies on; a point on none of them stays a point; on a face, the note is at the face's point nearest its place on the body, so a face that moves away along itself has it on its rim) | {body: name, path?, offset?} | {feature: id, path?, offset?} (follow it; offset: [x,y,z] in its own frame, in place of anchor; a body's turns and shifts with its Moves); default: a point in space → note: id"),
+        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); requirement?: bool (part of the requirements: an instruction for whoever makes the part; default false, a personal note); color?: red, orange, yellow, green, blue or purple (the callout's fill; default: none); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root); link?: true (follow the corner, edge or face the anchor lies on; a point on none of them stays a point; on a face, the note is at the face's point nearest its place on the body, so a face that moves away along itself has it on its rim) | {body: name, path?, offset?} | {feature: id, path?, offset?} (follow it; offset: [x,y,z] in its own frame, in place of anchor; a body's turns and shifts with its Moves); default: a point in space → note: id"),
     CommandSpec::new("note.update", "Edit Note", crate::checked!("note.update", note_update)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .contract(&UPDATE)
         .output(output_schema_for::<NoteId>)
-        .params("note: id; text?: the new text; anchor?: [x,y,z] (move the anchor; a linked note stays linked); link?: true | false | {body: name, path?, offset?} | {feature: id, path?, offset?} (what it follows, as note.add takes it; true links it where it is, false lets its link go); hidden?: bool (show or hide); color?: red, orange, yellow, green, blue, purple, or default (no color) → note: id"),
+        .params("note: id; text?: the new text; anchor?: [x,y,z] (move the anchor; a linked note stays linked); link?: true | false | {body: name, path?, offset?} | {feature: id, path?, offset?} (what it follows, as note.add takes it; true links it where it is, false lets its link go); hidden?: bool (show or hide); requirement?: bool (part of the requirements, or a personal note again); color?: red, orange, yellow, green, blue, purple, or default (no color) → note: id"),
     CommandSpec::new("note.delete", "Delete Note", crate::checked!("note.delete", note_delete))
         .icon("delete")
         .contract(&DELETE)
@@ -52,7 +53,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<NotesList>)
         .noundo()
         .read_only()
-        .params("→ notes: [{id, anchor: [x,y,z] (where a linked note is now), text, hidden, component, plane?, color?, link?: {kind: face|edge|corner|body|plane|feature, body?, name?, feature?, path?, status: ok|ambiguous|lost, why?}}] in creation order"),
+        .params("requirement?: bool (true: only the notes that are part of the requirements; false: only the personal ones; default: all) → notes: [{id, anchor: [x,y,z] (where a linked note is now), text, hidden, component, plane?, requirement, color?, link?: {kind: face|edge|corner|body|plane|feature, body?, name?, feature?, path?, status: ok|ambiguous|lost, why?}}] in creation order"),
 ];
 
 /// The `link` parameter of `cmd`, when it is given.
@@ -86,7 +87,17 @@ fn linked(s: &Session, cmd: &str, link: &NoteLinkParam, given: Option<Vec3>, at:
 
 /// `link` with the note where it finds it: a link just made that isn't found is refused.
 fn found_at(s: &Session, cmd: &str, anchor: Vec3, link: Option<NoteLink>) -> Result<(Vec3, Option<NoteLink>)> {
-    let note = Note { id: ObjectId::numbered(0), anchor, text: String::new(), hidden: false, component: 0, plane: None, color: None, link };
+    let note = Note {
+        id: ObjectId::numbered(0),
+        anchor,
+        text: String::new(),
+        hidden: false,
+        component: 0,
+        plane: None,
+        requirement: false,
+        color: None,
+        link,
+    };
     let place = s.doc.note_place(&s.model, &note);
     match place.state {
         LinkState::Lost(why) => Err(bad(cmd, format!("the note can't be linked: {why}"))),
@@ -135,6 +146,39 @@ pub(crate) fn keep_places(s: &mut Session) -> bool {
     true
 }
 
+/// The start of a note's text, to name it by.
+pub(super) fn note_name(note: &Note) -> String {
+    let text: String = note.text.lines().next().unwrap_or_default().chars().take(40).collect();
+    format!("the note \"{text}\"")
+}
+
+/// Put the links of the notes from place `from` on, which were brought in from another design or part, where the notes
+/// are on the bodies evaluated now. A link that is not found is let go, its note a point in space: returns those notes,
+/// by name.
+pub(super) fn settle_links(s: &mut Session, from: usize) -> Vec<String> {
+    let mut let_go = Vec::new();
+    let mut settled = Vec::new();
+    for (i, note) in s.doc.notes.iter().enumerate().skip(from) {
+        if note.link.is_none() {
+            continue;
+        }
+        let link = s.doc.note_link_at_anchor(&s.model, note);
+        if link.is_none() {
+            let_go.push(note_name(note));
+        }
+        settled.push((i, link));
+    }
+    if !settled.is_empty() {
+        let notes = &mut s.doc_mut().notes;
+        for (i, link) in settled {
+            if let Some(note) = notes.get_mut(i) {
+                note.link = link;
+            }
+        }
+    }
+    let_go
+}
+
 fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "note.add";
     // Without an anchor the note lands where the selection points, or at the origin (#16015).
@@ -178,7 +222,8 @@ fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
     let color = color(CMD, p)?.flatten();
     let id = s.doc_mut().new_object_id()?;
     let hidden = bool_(p, "hidden").unwrap_or(false);
-    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane, color, link });
+    let requirement = bool_(p, "requirement").unwrap_or(false);
+    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane, color, requirement, link });
     Ok(json!({ "note": id }))
 }
 
@@ -215,10 +260,11 @@ fn note_update(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let hidden = bool_(p, "hidden");
+    let requirement = bool_(p, "requirement");
     let color = color(CMD, p)?;
     let link = link_param(CMD, p)?;
-    if text.is_none() && anchor.is_none() && hidden.is_none() && color.is_none() && link.is_none() {
-        return Err(bad(CMD, "give at least one of `text`, `anchor`, `link`, `hidden`, `color`"));
+    if text.is_none() && anchor.is_none() && hidden.is_none() && color.is_none() && link.is_none() && requirement.is_none() {
+        return Err(bad(CMD, "give at least one of `text`, `anchor`, `link`, `hidden`, `color`, `requirement`"));
     }
     let placed = match (link, anchor, s.doc.notes.get(i)) {
         (Some(link), given, Some(note)) => {
@@ -240,6 +286,9 @@ fn note_update(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(h) = hidden {
             n.hidden = h;
         }
+        if let Some(r) = requirement {
+            n.requirement = r;
+        }
         if let Some(c) = color {
             n.color = c;
         }
@@ -254,12 +303,14 @@ fn note_delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "deleted": n.id }))
 }
 
-fn note_list(s: &mut Session, _p: &Value) -> Result<Value> {
+fn note_list(s: &mut Session, p: &Value) -> Result<Value> {
+    let requirement = bool_(p, "requirement");
     let notes: Vec<NoteItem> = s
         .doc
         .notes
         .iter()
         .zip(s.doc.note_places(&s.model))
+        .filter(|(n, _)| requirement.is_none_or(|r| n.requirement == r))
         .map(|(n, place)| NoteItem {
             id: n.id,
             anchor: [place.anchor.x, place.anchor.y, place.anchor.z],
@@ -267,6 +318,7 @@ fn note_list(s: &mut Session, _p: &Value) -> Result<Value> {
             hidden: n.hidden,
             component: n.component,
             plane: n.plane,
+            requirement: n.requirement,
             color: n.color.map(NoteColor::name),
             link: n.link.as_ref().map(|link| {
                 let (status, why) = match place.state {

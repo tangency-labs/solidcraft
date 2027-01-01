@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.weld.edit_later": "{name} needs a weld that is still being worked out. Do it again once the weld is done."
+  },
+  "de": {
+    "ui.weld.edit_later": "{name} braucht eine Schweißnaht, die noch berechnet wird. Danach erneut versuchen."
+  },
+  "ar": {
+    "ui.weld.edit_later": "يحتاج {name} إلى لحام ما زال قيد الحساب. أعد المحاولة بعد اكتماله."
+  },
+  "he": {
+    "ui.weld.edit_later": "{name} זקוק לריתוך שעדיין מחושב. יש לנסות שוב לאחר שיסתיים."
+  },
+  "ja": {
+    "ui.weld.edit_later": "{name} に必要な溶接を計算中です。完了後にもう一度実行してください。"
+  },
+  "vi": {
+    "ui.weld.edit_later": "{name} cần một mối hàn vẫn đang được tính. Hãy làm lại sau khi mối hàn xong."
+  },
+  "zh": {
+    "ui.weld.edit_later": "{name} 需要的焊缝仍在计算中。请在完成后重试。"
+  }
+}

@@ -1217,6 +1217,26 @@ fn a_3d_line_placed_by_expressions_follows_the_parameters() {
 }
 
 #[test]
+fn a_3d_point_is_dimensioned_from_3d_and_2d_lines() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let flat = run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 40], [50, 0, 40]]}))["curves"][0].as_str().unwrap().to_string();
+    let point = run(&mut s, "sketch.point3d", json!({"point": [80, 6, 8]}))["point"].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [point, flat], "value": 20}));
+    assert_eq!(d["type"], "distance", "{d}");
+    near(fit(&s, &point, 0), Vec3::new(80.0, 12.0, 16.0));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [line, point], "type": "distance", "driven": true}));
+    // 12 across and 24 down.
+    assert!((d["measured"].as_f64().unwrap() - 720.0_f64.sqrt()).abs() < 1e-6, "{d}");
+    // A point that starts on the line goes to the distance asked for.
+    let on = run(&mut s, "sketch.point3d", json!({"point": [5, 0, 40]}))["point"].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [on, line], "value": 2}));
+    assert!((d["measured"].as_f64().unwrap() - 2.0).abs() < 1e-6, "{d}");
+}
+
+#[test]
 fn symmetry_holds_3d_lines_across_an_origin_plane_and_a_model_face() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20}));
@@ -1418,6 +1438,67 @@ fn a_redundant_3d_dimension_can_be_placed_driven_and_toggled() {
     assert_eq!(r["driven"], false, "{r}");
     let e = s.execute("sketch.dimension_text", &json!({"dimension": k, "at": [1, 2]})).unwrap_err().to_string();
     assert!(e.contains("#10617"), "{e}");
+}
+
+/// A 3D sketch with a point fixed at the origin and one 12 mm along X and 16 mm along Y from it, `z`
+/// up. Only its height is free, and it is sqrt(12² + 16² + z²) mm from the origin. Returns the ids.
+fn point_over_a_corner(s: &mut Session, z: i32) -> (String, String) {
+    run(s, "sketch.create3d", json!({}));
+    let [o, p] =
+        [json!([0, 0, 0]), json!([12, 16, z])].map(|at| run(s, "sketch.point3d", json!({"point": at}))["point"].as_str().unwrap().to_string());
+    run(s, "sketch.constraint.fix", json!({"entity": o}));
+    for (axis, value) in [("distance_x", 12), ("distance_y", 16)] {
+        run(s, "sketch.dimension", json!({"entities": [o, p], "type": axis, "value": value}));
+    }
+    (o, p)
+}
+
+/// At 20 mm the point is level with the origin and cannot leave it: the distance drives it, and it
+/// is not one the others settle (#44708).
+#[test]
+fn a_3d_distance_at_its_shortest_drives() {
+    let mut s = Session::default();
+    let (o, p) = point_over_a_corner(&mut s, 0);
+    let distance = |value: f64| json!({"entities": [o, p], "value": value, "if_redundant": "driven"});
+    let r = run(&mut s, "sketch.dimension", distance(20.0));
+    assert!(r["driven"].is_null() && r["redundant"].is_null() && r["sketch"]["dof"] == 0, "{r}");
+    let k = r["constraint"].as_str().unwrap().to_string();
+    near(fit(&s, &p, 0), Vec3::new(12.0, 16.0, 0.0));
+    assert!(s.execute("sketch.move3d", &json!({"wire": p, "index": 0, "to": [12, 16, 0.1]})).is_err(), "it holds");
+    // The same distance again is refused, and one along Z says nothing new: it is 0 already.
+    assert!(s.execute("sketch.dimension", &distance(20.0)).is_err());
+    let r = run(&mut s, "sketch.dimension", json!({"entities": [o, p], "type": "distance_z", "if_redundant": "driven"}));
+    assert_eq!((r["driven"].as_bool(), r["redundant"].as_bool()), (Some(true), Some(true)), "{r}");
+
+    // As a reference it lets the point go: 25 mm from the origin at 15 mm up. Driving again it keeps
+    // that, and 20 mm brings the point back.
+    let r = run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": true}));
+    assert_eq!(r["sketch"]["dof"], 1, "{r}");
+    run(&mut s, "sketch.move3d", json!({"wire": p, "index": 0, "to": [12, 16, 15]}));
+    let r = run(&mut s, "sketch.toggle_driven", json!({"constraint": k, "driven": false}));
+    assert_eq!(r["sketch"]["dof"], 0, "{r}");
+    near(fit(&s, &p, 0), Vec3::new(12.0, 16.0, 15.0));
+}
+
+/// 25 mm has a height on either side and keeps the one it is on, 20 mm ends level with the origin,
+/// and 19.999 mm is refused, the design unchanged.
+#[test]
+fn a_3d_distance_near_its_shortest_solves_from_both_sides() {
+    for z in [15, 0, -15] {
+        for (value, height) in [(25.0, 15.0), (20.0, 0.0)] {
+            let mut s = Session::default();
+            let (o, p) = point_over_a_corner(&mut s, z);
+            let r = run(&mut s, "sketch.dimension", json!({"entities": [o, p], "value": value}));
+            assert_eq!(r["sketch"]["dof"], 0, "{value} from {z}: {r}");
+            let up = fit(&s, &p, 0).z;
+            assert!((up.abs() - height).abs() < 1e-6 && up * f64::from(z) >= -1e-9, "{value} from {z}: {up}");
+        }
+        let mut s = Session::default();
+        let (o, p) = point_over_a_corner(&mut s, z);
+        let before = s.doc.to_json();
+        assert!(s.execute("sketch.dimension", &json!({"entities": [o, p], "value": 19.999})).is_err(), "from {z}");
+        assert_eq!(s.doc.to_json(), before);
+    }
 }
 
 #[test]

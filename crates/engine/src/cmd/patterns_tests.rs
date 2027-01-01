@@ -15928,6 +15928,7 @@ mod combine_placement_reads {
                 plane: None,
                 color: None,
                 link: None,
+                requirement: false,
             });
         }
         Ok((target, tools, done))

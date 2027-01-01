@@ -1450,3 +1450,630 @@ fn a_drafted_pocket_rim_at_a_wide_chamfer_keeps_the_first_split() {
 fn a_reflected_pocket_rim_at_a_wide_chamfer_keeps_the_first_split() {
     check_pocket_rim_keeps_the_first_split(true);
 }
+
+type BlindHole = ([f64; 3], f64, f64);
+
+/// The five-sided extruded prism of tangency-labs/solidcraft#43975 (height 17.691, acute 48.74°
+/// corner at `(17.957509, 0)`) and the two blind holes straddling the two top corner edges' bands.
+fn corner_prism_43975() -> (Body, [[f64; 3]; 3], [BlindHole; 2]) {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let pts = [
+        [0.0, 0.0],
+        [17.957_509, 0.0],
+        [11.255_094, 7.640_501],
+        [-8.208_859, 26.320_537],
+        [-18.535_489, 35.685_697],
+        [0.0, 0.0],
+    ];
+    let profile: Vec<Curve> = pts
+        .windows(2)
+        .map(|w| Curve::Line {
+            start: [w[0][0], w[0][1], 0.0],
+            end: [w[1][0], w[1][1], 0.0],
+        })
+        .collect();
+    let prism = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        17.691,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let edges = [
+        [14.606_301_5, 3.820_250_5, 17.691],
+        [8.978_754_5, 0.0, 17.691],
+        [17.957_509, 0.0, 7.076_4],
+    ];
+    let holes = [
+        (
+            [11.013_096_858_764_156, 4.427_416_717_481_606, 13.768],
+            0.7656,
+            30.0,
+        ),
+        (
+            [9.853_539_438_686_854, 1.948_654_942_942_867_5, 15.672],
+            1.1511,
+            30.0,
+        ),
+    ];
+    (prism, edges, holes)
+}
+
+fn cut_blind_holes(mut body: Body, holes: &[([f64; 3], f64, f64)]) -> Body {
+    for &(base, radius, height) in holes {
+        let cyl = solidcore_ops::make_cylinder(base, radius, height).unwrap();
+        body = solidcore_ops::boolean::boolean(body, cyl, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    body
+}
+
+/// tangency-labs/solidcraft#43975: rounding the three edges meeting at the acute corner across
+/// two blind holes in the top rails' bands must match fillet-first-then-holes (same volume,
+/// same 16 faces including the corner Ball sphere, and `CheckLevel::All` valid) across radii
+/// where one top rail crosses a hole (`R = 1.0, 1.2, 1.4`) and where both top rails cross holes
+/// (`R = 1.6, 1.7359, 2.3`). Previously `overflow_first` did not couple the three edges of a
+/// `Ball` corner, splitting two overflowing top edges (mitred) from the upright edge (dropping
+/// the sphere patch and leaving `+0.1506 * R^3` extra material) or refusing single-overflow radii.
+#[test]
+fn a_three_edge_corner_fillet_crossing_blind_holes_matches_fillet_first() {
+    use solidcore::blend::fillet_executive::session::FilletSession;
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    // Verify the session itself couples all three edges of the Ball corner at OverflowFirst.
+    {
+        let (prism, pick_pts, holes) = corner_prism_43975();
+        let holed = cut_blind_holes(prism, &holes);
+        let picked_idx = notch_rim_edges(&holed, &pick_pts);
+        let mut k = Kernel {
+            fixes: solidcraft_fixes::solidcraft_fixes(),
+            ..Kernel::default()
+        };
+        let mut held = holed.lock();
+        let picked: Vec<_> = picked_idx.iter().map(|&i| held.edge_list()[i]).collect();
+        let mut s = FilletSession::new(&mut k, &mut held).unwrap();
+        s.set_overflow_first(true);
+        s.prepare_constant_radius_edges(&mut k, &picked, 1.7359, 1, 1, 1.0)
+            .unwrap();
+        assert!(s.do_fillet(&mut k).is_err());
+        assert_eq!(s.error_info().code, FilletErrorType::OverflowFirst as i32);
+        let coupled = s.mitred_edges();
+        assert_eq!(
+            coupled.len(),
+            4,
+            "Ball corner couples all 3 edges in 2 pairs"
+        );
+        for &e in &picked {
+            assert!(
+                coupled.contains(&e),
+                "edge {e:?} missing from coupled {coupled:?}"
+            );
+        }
+    }
+    for radius in [1.0, 1.2, 1.4, 1.6, 1.7359, 2.3] {
+        let (prism_hf, pick_pts, holes) = corner_prism_43975();
+        let hf = cut_blind_holes(prism_hf, &holes);
+        let hf_edges = notch_rim_edges(&hf, &pick_pts);
+        let made = blend(
+            &hf,
+            Blend::Round,
+            &hf_edges,
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("holes-first r={radius}: {e}"));
+        assert_eq!(made.dropped, vec![false; 3], "r={radius}");
+        assert!(hf.check(CheckLevel::All).unwrap().is_valid(), "r={radius}");
+
+        let (prism_ff, _, _) = corner_prism_43975();
+        let ff_edges = notch_rim_edges(&prism_ff, &pick_pts);
+        blend(
+            &prism_ff,
+            Blend::Round,
+            &ff_edges,
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let ff = cut_blind_holes(prism_ff, &holes);
+        assert!(ff.check(CheckLevel::All).unwrap().is_valid(), "r={radius}");
+
+        let (vf, vr) = (hf.volume(1e-8).unwrap(), ff.volume(1e-8).unwrap());
+        assert_eq!(
+            hf.counts().unwrap()[0],
+            ff.counts().unwrap()[0],
+            "r={radius}"
+        );
+        // 7 prism + 3 fillet rounds + 1 spherical corner patch + 4 hole faces (2 blind holes) +
+        // the cap where the E1 round ends square on the 4.92° neighbouring wall.
+        assert_eq!(hf.counts().unwrap()[0], 16, "r={radius}");
+        assert!(
+            (vf - vr).abs() <= 1e-8 * vr,
+            "r={radius}: holes-first {vf} vs fillet-first {vr}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#43975: single-hole controls, no-hole control, edge subsets, and
+/// chord-length rounds (whose acute-corner corner event is a `Setback` rather than a `Ball`)
+/// all match fillet-first-then-holes with the same face count and volume.
+#[test]
+fn a_three_edge_corner_with_single_hole_subsets_and_chord_matches_fillet_first() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (_, pick_pts, holes) = corner_prism_43975();
+    // Single-hole and no-hole controls at R = 1.7359
+    // (7 prism + 3 rounds + 1 corner patch + 1 cap + 2 faces per blind hole).
+    for (label, subset, want_faces) in [
+        ("H1 only", &holes[..1], 14usize),
+        ("H2 only", &holes[1..], 14usize),
+        ("no holes", &holes[..0], 12usize),
+    ] {
+        let (prism_hf, _, _) = corner_prism_43975();
+        let hf = cut_blind_holes(prism_hf, subset);
+        let hf_edges = notch_rim_edges(&hf, &pick_pts);
+        let made = blend(
+            &hf,
+            Blend::Round,
+            &hf_edges,
+            &[1.7359],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(made.dropped, vec![false; 3], "{label}");
+        assert!(hf.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+
+        let (prism_ff, _, _) = corner_prism_43975();
+        let ff_edges = notch_rim_edges(&prism_ff, &pick_pts);
+        blend(
+            &prism_ff,
+            Blend::Round,
+            &ff_edges,
+            &[1.7359],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let ff = cut_blind_holes(prism_ff, subset);
+
+        let (vf, vr) = (hf.volume(1e-8).unwrap(), ff.volume(1e-8).unwrap());
+        assert_eq!(hf.counts().unwrap()[0], want_faces, "{label}");
+        assert_eq!(hf.counts().unwrap()[0], ff.counts().unwrap()[0], "{label}");
+        assert!((vf - vr).abs() <= 1e-8 * vr, "{label}: {vf} vs {vr}");
+    }
+    // Single-edge and two-edge subsets with both holes at R = 1.7359.
+    let [e1, e2, e3] = pick_pts;
+    for (label, pts) in [
+        ("E1", &[e1][..]),
+        ("E2", &[e2][..]),
+        ("E3", &[e3][..]),
+        ("E1+E2", &[e1, e2][..]),
+        ("E1+E3", &[e1, e3][..]),
+        ("E2+E3", &[e2, e3][..]),
+    ] {
+        let (prism_hf, _, _) = corner_prism_43975();
+        let hf = cut_blind_holes(prism_hf, &holes);
+        let hf_edges = notch_rim_edges(&hf, pts);
+        blend(
+            &hf,
+            Blend::Round,
+            &hf_edges,
+            &[1.7359],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(hf.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+
+        let (prism_ff, _, _) = corner_prism_43975();
+        let ff_edges = notch_rim_edges(&prism_ff, pts);
+        blend(
+            &prism_ff,
+            Blend::Round,
+            &ff_edges,
+            &[1.7359],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let ff = cut_blind_holes(prism_ff, &holes);
+
+        let (vf, vr) = (hf.volume(1e-8).unwrap(), ff.volume(1e-8).unwrap());
+        assert_eq!(hf.counts().unwrap()[0], ff.counts().unwrap()[0], "{label}");
+        assert!((vf - vr).abs() <= 1e-8 * vr, "{label}: {vf} vs {vr}");
+    }
+    // Chord round W = 2.4 (Setback corner due to 48.74° vs 90° wedges) with both holes and H1 only.
+    for (label, subset, want_faces) in [
+        ("chord 2 holes", &holes[..], 16usize),
+        ("chord H1 only", &holes[..1], 14usize),
+    ] {
+        let (prism_hf, _, _) = corner_prism_43975();
+        let hf = cut_blind_holes(prism_hf, subset);
+        let hf_edges = notch_rim_edges(&hf, &pick_pts);
+        let made = blend(&hf, Blend::Chord, &hf_edges, &[2.4], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(made.dropped, vec![false; 3], "{label}");
+        assert!(hf.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+
+        let (prism_ff, _, _) = corner_prism_43975();
+        let ff_edges = notch_rim_edges(&prism_ff, &pick_pts);
+        blend(
+            &prism_ff,
+            Blend::Chord,
+            &ff_edges,
+            &[2.4],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let ff = cut_blind_holes(prism_ff, subset);
+
+        let (vf, vr) = (hf.volume(1e-8).unwrap(), ff.volume(1e-8).unwrap());
+        assert_eq!(hf.counts().unwrap()[0], want_faces, "{label}");
+        assert_eq!(hf.counts().unwrap()[0], ff.counts().unwrap()[0], "{label}");
+        assert!((vf - vr).abs() <= 1e-8 * vr, "{label}: {vf} vs {vr}");
+    }
+}
+
+/// On a 15 x 15 x 10 box with two blind holes straddling the top rails at `R = 2.0`:
+/// - a third blind hole on the bisector at `(3, 3)` of radius `0.5` sits at bisector radius
+///   `3 - 0.5 / sqrt(2) = 2.6464 > R = 2.0` (clear of the corner ball at `(2, 2)` yet within
+///   `2 R = 4.0`), so `overflows_meet_at_a_corner` must NOT refuse it, and holes-first matches
+///   fillet-first (`16` faces, `CheckLevel::All` valid);
+/// - a blind hole centred on the ball contact `(2, 2)` of radius `0.8` puts the ball contact
+///   past the hole's rim from `r* = 2 - 0.8 / sqrt(2) = 1.434315` up, so `R = 2.0` is refused
+///   naming `r*` less the open fit margin.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form limit in test
+fn a_three_edge_corner_with_distant_bisector_hole_builds_and_contact_hole_refuses() {
+    use solidcore_ops::{Error, FitKind};
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let corner_pts = [[7.5, 0.0, 10.0], [0.0, 7.5, 10.0], [0.0, 0.0, 5.0]];
+    let far_holes = [
+        ([8.0, 2.0, 6.0], 0.8, 10.0),
+        ([2.0, 8.0, 6.0], 0.8, 10.0),
+        ([3.0, 3.0, 6.0], 0.5, 10.0),
+    ];
+    let hf = cut_blind_holes(
+        solidcore_ops::make_box([0.0; 3], [15.0, 15.0, 10.0]).unwrap(),
+        &far_holes,
+    );
+    let hf_edges = notch_rim_edges(&hf, &corner_pts);
+    let made = blend(&hf, Blend::Round, &hf_edges, &[2.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false; 3]);
+    assert!(hf.check(CheckLevel::All).unwrap().is_valid());
+
+    let ff_base = solidcore_ops::make_box([0.0; 3], [15.0, 15.0, 10.0]).unwrap();
+    let ff_edges = notch_rim_edges(&ff_base, &corner_pts);
+    blend(
+        &ff_base,
+        Blend::Round,
+        &ff_edges,
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let ff = cut_blind_holes(ff_base, &far_holes);
+    assert_eq!(hf.counts().unwrap()[0], ff.counts().unwrap()[0]);
+    assert_eq!(hf.counts().unwrap()[0], 16);
+    let (vf, vr) = (hf.volume(1e-8).unwrap(), ff.volume(1e-8).unwrap());
+    assert!((vf - vr).abs() <= 1e-8 * vr, "{vf} vs {vr}");
+    // By hand: the box less the rounds' sections `(1 - pi/4) R^2` over the 13 + 13 + 8 of the
+    // edges past the ball, the corner `(1 - pi/6) R^3` at the ball, and the holes, 4 deep from the
+    // top. The two of radius `a = 0.8` lie centred on a round's contact line: over half of each the
+    // top is `R - sqrt(R^2 - u^2)` lower at `u = a sin t` from that line, over the hole's width
+    // `2 a cos t` there. Under the third the top is flat.
+    let (r, a) = (2.0_f64, 0.8_f64);
+    let n = 1_000_u32;
+    let half_turn = std::f64::consts::FRAC_PI_2;
+    let missing: f64 = (0..n)
+        .map(|i| {
+            let (sin, cos) = ((f64::from(i) + 0.5) / f64::from(n) * half_turn).sin_cos();
+            (r - (r * r - (a * sin).powi(2)).sqrt()) * 2.0 * (a * cos).powi(2) * half_turn
+                / f64::from(n)
+        })
+        .sum();
+    let pi = std::f64::consts::PI;
+    let rounded = 2250.0 - (1.0 - pi / 4.0) * r * r * 34.0 - (1.0 - pi / 6.0) * r.powi(3);
+    let want = rounded - 2.0 * (pi * a * a * 4.0 - missing) - pi * 0.25 * 4.0;
+    assert!((vf - want).abs() <= 1e-7 * want, "{vf}, by hand {want}");
+
+    let on_contact = [([2.0, 2.0, 6.0], 0.8, 10.0)];
+    let blocked = cut_blind_holes(
+        solidcore_ops::make_box([0.0; 3], [15.0, 15.0, 10.0]).unwrap(),
+        &on_contact,
+    );
+    let edges = notch_rim_edges(&blocked, &corner_pts);
+    let r_star = 2.0 - 0.8 / 2.0_f64.sqrt();
+    match blend(&blocked, Blend::Round, &edges, &[2.0], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            ..
+        }) => {
+            assert!(
+                size < r_star && (r_star - size) <= 0.02,
+                "size {size} against r* {r_star}"
+            );
+        }
+        other => panic!("expected TooLarge naming <= r*={r_star}, got {other:?}"),
+    }
+}
+
+/// Unequal radii (`1.0` and `2.0`) on the two overflowing top edges of a 3-edge corner meeting
+/// a corner hole whose common-ball limit lies between them (`r* = 2 - 0.8 / sqrt(2) = 1.4343`)
+/// must refuse identically regardless of which top edge receives the smaller vs. larger radius
+/// (or the order in which the edges are picked).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form limit in test
+fn an_unequal_radius_three_edge_corner_meeting_a_corner_hole_refuses_in_either_edge_order() {
+    use solidcore_ops::{Error, FitKind};
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let e_x = [10.0, 0.0, 12.0];
+    let e_y = [0.0, 10.0, 12.0];
+    let e_z = [0.0, 0.0, 6.0];
+    // Two band holes straddling both R = 1.0 and R = 2.0 (distance [0.7, 2.3] from each edge)
+    // plus a corner hole on the bisector at (2, 2), r = 0.8 (common-ball r* = 1.434315).
+    let holes = [
+        ([10.0, 1.5, 8.0], 0.8, 10.0),
+        ([1.5, 10.0, 8.0], 0.8, 10.0),
+        ([2.0, 2.0, 8.0], 0.8, 10.0),
+    ];
+    let r_star = 2.0 - 0.8 / 2.0_f64.sqrt();
+
+    let mut reported_sizes = Vec::new();
+    for (label, pick_pts, radii) in [
+        ("ex=1.0, ey=2.0", [e_x, e_y, e_z], [1.0, 2.0, 1.5]),
+        ("ex=2.0, ey=1.0", [e_x, e_y, e_z], [2.0, 1.0, 1.5]),
+        ("ey=1.0, ex=2.0", [e_y, e_x, e_z], [1.0, 2.0, 1.5]),
+        ("ey=2.0, ex=1.0", [e_y, e_x, e_z], [2.0, 1.0, 1.5]),
+    ] {
+        let body = cut_blind_holes(
+            solidcore_ops::make_box([0.0; 3], [20.0, 20.0, 12.0]).unwrap(),
+            &holes,
+        );
+        let edges = notch_rim_edges(&body, &pick_pts);
+        match blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                ..
+            }) => {
+                assert!(
+                    size < r_star && (r_star - size) <= 0.02,
+                    "{label}: size {size} against r* {r_star}"
+                );
+                reported_sizes.push(size);
+            }
+            other => panic!("{label}: expected TooLarge naming <= r*={r_star}, got {other:?}"),
+        }
+    }
+    for &s in &reported_sizes[1..] {
+        assert!(
+            (s - reported_sizes[0]).abs() <= 1e-6,
+            "order-dependent refusal sizes: {reported_sizes:?}"
+        );
+    }
+}
+
+/// PR #44564 geometry review: a 3-edge corner where two small top rounds (`1.038 mm`) meet a
+/// single wide upright round (`20.9568 mm`, wider than the `17.7569 mm` face beside it) must
+/// fall back to the two-pass cliff-overflow build when the single pass over all three edges is
+/// refused, matching the two-pass rolling-ball-on-cylinder solid (`~8080.14 mm³`, 8 faces).
+#[test]
+fn a_wide_upright_round_beside_two_small_top_rounds_falls_back_to_two_passes() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (bx, by, bz) = (24.9647, 17.7569, 23.1367);
+    let corner_pts = [
+        [bx * 0.5, 0.0, bz],
+        [0.0, by * 0.5, bz],
+        [0.0, 0.0, bz * 0.5],
+    ];
+    let body = solidcore_ops::make_box([0.0; 3], [bx, by, bz]).unwrap();
+    let edges = notch_rim_edges(&body, &corner_pts);
+    let made = blend(
+        &body,
+        Blend::Round,
+        &edges,
+        &[1.038, 1.038, 20.9568],
+        &[],
+        Corners::Filled,
+    )
+    .expect("wide upright + two small top rounds must build via two-pass fallback");
+    assert_eq!(made.dropped, vec![false; 3]);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(body.counts().unwrap()[0], 8);
+
+    let v = body.volume(1e-8).unwrap();
+    // Rolling-ball upright cylinder R=20.9568 trimmed at y=17.7569 leaves 8081.8052 mm³; the two
+    // 1.038 mm top rounds trim another ~1.6628 mm³ off the surviving y=0 edge and upright transition.
+    assert!(
+        (v - 8_080.142_445).abs() <= 1e-3,
+        "expected ~8080.1424 mm³, got {v}"
+    );
+}
+
+/// PR #44564 geometry review: a box (`16.8315 x 24.8690 x 25.8412`) with two top blind holes
+/// where Hole 1 (`r = 2.5329` at `(2.2930, 3.0687)`) breaks through the `x = 0` side wall and
+/// splits the `x = 0` top edge into `[0, 1.9927]` and `[4.1447, 24.8690]`:
+/// - when all 9 edge pieces (4 top + 4 upright, including the short `[0, 1.9927]` segment) are
+///   picked at `R = 2.7393`, holes-first matches fillet-first exactly (`10204.457720 mm³`,
+///   23 faces, sound);
+/// - when only 8 edges are picked (omitting the short `[0, 1.9927]` segment at `(0, 0, bz)`),
+///   corner `(0, 0, bz)` has only two picked edges and builds the exact 2-edge-mitre solid
+///   (`22` faces, sound, exceeding fillet-first by the exact analytical integral
+///   `0.444533264 mm³` between the 2-edge mitre and 3-edge ball outside Hole 1).
+#[test]
+fn a_box_with_a_side_breaking_hole_matches_fillet_first_when_all_split_edge_pieces_are_picked() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (bx, by, bz) = (16.8315, 24.8690, 25.8412);
+    let holes = [
+        ([2.2930, 3.0687, 11.9366], 2.5329, 30.0),
+        ([1.9875, 7.1071, 16.2589], 1.4087, 30.0),
+    ];
+    let r = 2.7393;
+    let eight_pts = [
+        [bx * 0.5, 0.0, bz],
+        [bx, by * 0.5, bz],
+        [bx * 0.5, by, bz],
+        [0.0, by * 0.75, bz],
+        [0.0, 0.0, bz * 0.25],
+        [bx, 0.0, bz * 0.5],
+        [bx, by, bz * 0.5],
+        [0.0, by, bz * 0.5],
+    ];
+    let mut nine_pts = eight_pts.to_vec();
+    nine_pts.push([0.0, 1.0, bz]); // short x = 0 top segment [0, 1.9927] split off by Hole 1
+
+    // Fillet-first reference (rounds the entire x = 0 top edge before Hole 1 splits it).
+    let ff_box = solidcore_ops::make_box([0.0; 3], [bx, by, bz]).unwrap();
+    let ff_edges = notch_rim_edges(&ff_box, &eight_pts);
+    blend(&ff_box, Blend::Round, &ff_edges, &[r], &[], Corners::Filled).unwrap();
+    let ff = cut_blind_holes(ff_box, &holes);
+    assert!(ff.check(CheckLevel::All).unwrap().is_valid());
+    let vr = ff.volume(1e-8).unwrap();
+    let fr = ff.counts().unwrap()[0];
+
+    // All 9 pieces picked (including the short x = 0 top segment): exact match to fillet-first.
+    let hf9 = cut_blind_holes(
+        solidcore_ops::make_box([0.0; 3], [bx, by, bz]).unwrap(),
+        &holes,
+    );
+    let e9 = notch_rim_edges(&hf9, &nine_pts);
+    let made9 = blend(&hf9, Blend::Round, &e9, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made9.dropped, vec![false; 9]);
+    assert!(hf9.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(hf9.counts().unwrap()[0], fr);
+    let v9 = hf9.volume(1e-8).unwrap();
+    assert!((v9 - vr).abs() <= 1e-8 * vr, "9-edge {v9} vs FF {vr}");
+
+    // Only 8 pieces picked (short x = 0 segment omitted): exact 2-edge mitre at (0, 0, bz).
+    let hf8 = cut_blind_holes(
+        solidcore_ops::make_box([0.0; 3], [bx, by, bz]).unwrap(),
+        &holes,
+    );
+    let e8 = notch_rim_edges(&hf8, &eight_pts);
+    let made8 = blend(&hf8, Blend::Round, &e8, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made8.dropped, vec![false; 8]);
+    assert!(hf8.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(hf8.counts().unwrap()[0], fr - 1);
+    let v8 = hf8.volume(1e-8).unwrap();
+    let exact_mitre_minus_ball_outside_hole1 = 0.444_533_264_349;
+    assert!(
+        ((v8 - vr) - exact_mitre_minus_ball_outside_hole1).abs() <= 1e-5,
+        "8-edge delta {} vs exact analytical {}",
+        v8 - vr,
+        exact_mitre_minus_ball_outside_hole1
+    );
+}
+
+/// A loft through three closed chains of 36 arcs (#18859), the drawn points at `digits` decimals.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn fluted_loft(digits: i32) -> Body {
+    use solidcore_ops::sweep::{loft, Curve};
+    let q = 10f64.powi(digits);
+    let at = |r: f64, d: f64, z: f64| {
+        let (s, c) = d.to_radians().sin_cos();
+        [(r * c * q).round() / q, (r * s * q).round() / q, z]
+    };
+    let section = |z: f64, r: f64| -> Vec<Curve> {
+        (0..36)
+            .map(|i| {
+                let d = 10.0 * f64::from(i);
+                let (a, m, b) = (
+                    at(r * 0.963, d - 5.0, z),
+                    at(r, d, z),
+                    at(r * 0.963, 10.0 * f64::from((i + 1) % 36) - 5.0, z),
+                );
+                // the circle through the three points
+                let (ux, uy, vx, vy) = (m[0] - a[0], m[1] - a[1], b[0] - a[0], b[1] - a[1]);
+                let (u2, v2, cross) = (
+                    ux * ux + uy * uy,
+                    vx * vx + vy * vy,
+                    2.0 * (ux * vy - uy * vx),
+                );
+                let (cx, cy) = ((vy * u2 - uy * v2) / cross, (ux * v2 - vx * u2) / cross);
+                let radius = cx.hypot(cy);
+                let turn = (-cy).atan2(-cx);
+                let end = (vy - cy).atan2(vx - cx) - turn;
+                Curve::Arc {
+                    center: [a[0] + cx, a[1] + cy, z],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [-cx / radius, -cy / radius, 0.0],
+                    radius,
+                    start: 0.0,
+                    end: end.rem_euclid(std::f64::consts::TAU),
+                }
+            })
+            .collect()
+    };
+    loft(
+        &[section(0.0, 20.0), section(10.0, 15.0), section(20.0, 8.0)],
+        2,
+        true,
+    )
+    .unwrap()
+}
+
+/// The volume a round of radius `r` takes off the top rim's flutes `picked`, checked in full.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn fluted_rim_round(digits: i32, picked: &[u32], r: f64) -> f64 {
+    let plate = fluted_loft(digits);
+    let tops: Vec<[f64; 3]> = picked
+        .iter()
+        .map(|&i| {
+            let (s, c) = (10.0 * f64::from(i)).to_radians().sin_cos();
+            [8.0 * c, 8.0 * s, 20.0]
+        })
+        .collect();
+    let edges = edges_at(&plate.to_smb(false).unwrap(), &tops);
+    let before = plate.volume(1e-6).unwrap();
+    let made = blend(&plate, Blend::Round, &edges, &[r], &[], Corners::Filled);
+    let found = session::take_check_findings();
+    assert!(
+        made.is_ok(),
+        "{picked:?} at {r}: {:?} {found:?}",
+        made.err()
+    );
+    let made = made.unwrap();
+    assert!(
+        !made.dropped.contains(&true),
+        "{picked:?} at {r}: {:?}",
+        made.dropped
+    );
+    assert!(
+        plate.check(CheckLevel::All).unwrap().is_valid(),
+        "{picked:?} at {r}"
+    );
+    before - plate.volume(1e-6).unwrap()
+}
+
+/// A round on the end rim of a loft with 36 flutes, whose points are given to four decimals
+/// (#18859). In some valleys the two rounds then meet the wall's edge 1.3e-5 mm apart, and the
+/// piece left between them kinked the rim. The same loft with its points to nine decimals has
+/// no such gap and always built: the round takes as much there.
+#[test]
+fn rounds_that_meet_a_hair_apart_in_a_lofts_valley_leave_no_kink() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    session::set_thread_certify(false);
+    for (from, r) in [(7, 0.3), (7, 0.35), (16, 0.3), (25, 0.3), (34, 0.3)] {
+        let picked = [from, from + 1];
+        let (near, exact) = (
+            fluted_rim_round(4, &picked, r),
+            fluted_rim_round(9, &picked, r),
+        );
+        assert!(
+            exact > 0.0 && (near - exact).abs() < 1e-3 * exact,
+            "{picked:?} at {r}: {near} for {exact}"
+        );
+    }
+}

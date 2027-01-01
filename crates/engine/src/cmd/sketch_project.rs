@@ -545,6 +545,46 @@ pub(super) fn author_path(s: &Session, doc: &Document, id: u64, sk: &Sketch) -> 
     Ok(doc.first_path(comp))
 }
 
+/// The placement of sketch `id`'s component in whose frame points given in `from` are. A body of the
+/// component picked at that placement is the one the sketch reads by the body's own name, with the
+/// point as it is given (#45591). `None` for a sketch on a face of another placement of its own
+/// component: it reads the body that face is on, by its own name, at that other placement.
+fn picked_through(s: &Session, doc: &Document, id: u64, from: PickedIn) -> Option<Vec<u64>> {
+    let component = doc.sketch_component(id);
+    let anchor = attachment(doc, id);
+    if anchor.is_some_and(|a| a.component == component && a.path != a.author_path) {
+        return None;
+    }
+    match (from, anchor) {
+        (PickedIn::Sketch, Some(anchor)) => Some(anchor.author_path.clone()),
+        _ if component == s.active_component => Some(s.feature_path(component)),
+        _ => Some(doc.first_path(component)),
+    }
+}
+
+/// `src`, picked for the sketch being edited, with the bodies of the sketch's own part by their own
+/// names (`Bar`) where they are named by the placement it is edited through (`Bar (Part:2)`, #45591).
+/// The sketch is one for every placement of the part and is evaluated in the first one's frame, where
+/// a body kept by the other name is that placement's, away from the part. A body picked at any other
+/// placement keeps its name (#9957).
+pub(super) fn own_part_source(s: &Session, mut src: LinkSource) -> LinkSource {
+    let Some(id) = sketch_store::active(s) else { return src };
+    let Some(through) = picked_through(s, &s.doc, id, PickedIn::Component) else { return src };
+    let component = s.doc.sketch_component(id);
+    let state = s.model.state();
+    let own: std::collections::HashMap<String, String> = src
+        .bodies()
+        .into_iter()
+        .filter(|name| !name.is_empty() && state.body(name).is_none())
+        .filter_map(|name| {
+            let found = world_body(s, name, None)?;
+            (found.component == component && found.path == through).then(|| (name.to_string(), found.own))
+        })
+        .collect();
+    rename_link_body(&mut src, &own);
+    src
+}
+
 /// A pick in the sketch's frame (as `frames` put it there), in the picked body's own frame.
 fn body_point(s: &Session, receiver: u64, found: &WorldBody, at: Vec3, cmd: &str) -> Result<Vec3> {
     let placed = s.placed_document();
@@ -655,7 +695,8 @@ impl Session {
 /// component the exact placement it is read from (its `path`, or the instance its world body
 /// name names: "Body1 (A:2)"), with picked points moved into that body's own frame. A part
 /// placed only once keeps the ordinary link path, including uncaptured source moves. Geometry
-/// of the sketch's own component at its own placement is also an ordinary link. Another placement
+/// of the sketch's own component at its own placement is also an ordinary link, and names the body
+/// by its own name at the placement it was picked through ([`picked_through`]). Another placement
 /// of the sketch's own component, or a part inside one, is refused only with `strict`: the sketch
 /// would shape every copy of the part from one copy's position. Otherwise main's source and ordinary
 /// placement are kept. Unambiguous references to another component still follow the picked copy.
@@ -688,6 +729,7 @@ pub(super) fn pick(
         let inside = path.iter().any(|o| doc.occurrences.iter().any(|x| x.id == *o && x.component == receiver));
         inside && !path.starts_with(author)
     };
+    let through = picked_through(s, doc, id, from);
     match &mut src {
         LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at } => {
             let Some(found) = projection_body(s, id, &legacy, body, explicit.as_deref(), cmd)? else {
@@ -699,7 +741,9 @@ pub(super) fn pick(
             let author = author_path(s, doc, id, sk)?;
             *body = found.own.clone();
             if found.component == receiver {
-                return if found.path == author || !strict {
+                return if through.as_ref() == Some(&found.path) {
+                    Ok((src, None))
+                } else if found.path == author || !strict {
                     Ok((legacy, None))
                 } else {
                     Err(bad(cmd, "a sketch cannot read another placement of its own component"))
@@ -732,7 +776,9 @@ pub(super) fn pick(
             let author = author_path(s, doc, id, sk)?;
             *body = found.own.clone();
             if found.component == receiver {
-                return if found.path == author || !strict {
+                return if through.as_ref() == Some(&found.path) {
+                    Ok((src, None))
+                } else if found.path == author || !strict {
                     Ok((legacy, None))
                 } else {
                     Err(bad(cmd, "a sketch cannot read another placement of its own component"))
@@ -812,10 +858,10 @@ fn sketch_plane_with(
     id: u64,
     st: &solidcraft_doc::ModelState,
 ) -> Result<Plane> {
-    match doc.feature(id).map(|f| &f.kind) {
-        Some(FeatureKind::Sketch { plane, sketch }) => {
+    match doc.feature(id).map(|f| (f, &f.kind)) {
+        Some((f, FeatureKind::Sketch { plane, sketch })) => {
             let component = doc.sketch_component(id);
-            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(st))?)
+            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(&doc.state_to_build(st, f)))?)
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
@@ -1014,7 +1060,8 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
     changed
 }
 
-fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
+/// Each body `source` reads that `renames` names is called what it gives. Returns whether any was.
+pub(super) fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
     match source {
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
@@ -1970,6 +2017,7 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
 pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     check_link_source(s, id, &src, cmd)?;
+    let src = own_part_source(s, src);
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let what = src.describe();
@@ -2000,11 +2048,12 @@ pub(super) fn relink<T>(
     s: &mut Session,
     cmd: &str,
     link: &str,
-    mut src: LinkSource,
+    src: LinkSource,
     is_kind: impl Fn(&LinkSource) -> bool,
     check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource, &mut LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
 ) -> Result<(LinkMade, T)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+    let mut src = own_part_source(s, src);
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let old = match sk.link(link) {
@@ -2161,6 +2210,7 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
                     fitted_turns: false,
                 };
                 check_link_source(s, id, &src, cmd)?;
+                let src = own_part_source(s, src);
                 let what = src.describe();
                 match add_link_noting_cut(s, doc, id, sk, LinkKind::Project, src, None).map_err(|e| bad(cmd, format!("{what}: {e}"))) {
                     Ok((link, cut)) => {

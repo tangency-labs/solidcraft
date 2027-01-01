@@ -48,6 +48,10 @@ pub struct NoteAddParams {
     /// What the note follows as the model changes (default: nothing, a point in space).
     #[serde(default)]
     pub link: Option<NoteLinkParam>,
+    /// Part of the requirements: an instruction for whoever makes or checks the part. Default:
+    /// false, a personal note.
+    #[serde(default)]
+    pub requirement: bool,
 }
 
 /// What a note follows. True: the corner, edge or face its anchor lies on, by persistent name (a
@@ -90,7 +94,7 @@ pub struct NoteFeatureParam {
     pub offset: Option<Point3>,
 }
 
-/// Change a note's text, anchor, color, link, or hidden flag.
+/// Change a note's text, anchor, color, link, or its hidden or requirement flag.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NoteUpdateParams {
@@ -110,6 +114,9 @@ pub struct NoteUpdateParams {
     /// Show or hide the note.
     #[serde(default)]
     pub hidden: Option<bool>,
+    /// Make the note part of the requirements, or a personal note again.
+    #[serde(default)]
+    pub requirement: Option<bool>,
     /// The colour its callout is filled with; `default` takes it away.
     #[serde(default)]
     pub color: Option<NoteColorParam>,
@@ -123,10 +130,15 @@ pub struct NoteDeleteParams {
     pub note: u64,
 }
 
-/// List the design's notes (takes nothing).
+/// List the design's notes, all of them or one kind.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct NoteListParams {}
+pub struct NoteListParams {
+    /// `true`: only the notes that are part of the requirements; `false`: only the personal ones.
+    /// Default: every note.
+    #[serde(default)]
+    pub requirement: Option<bool>,
+}
 
 /// The result of `note.add` and `note.update`: the note's id.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -180,6 +192,8 @@ pub struct NoteItem {
     /// The annotation plane it lies on, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// Part of the requirements; false for a personal note.
+    pub requirement: bool,
     /// The colour its callout is filled with, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<&'static str>,

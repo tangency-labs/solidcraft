@@ -157,6 +157,86 @@ fn deleting_a_component_takes_its_notes_and_annotation_planes() {
     assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"].as_array().unwrap().len(), 2);
 }
 
+/// #36559: a note is personal unless `requirement` is set, on adding or later; `note.list` lists
+/// both kinds or one, each change is one undo step, and a design keeps the flag when saved.
+#[test]
+fn a_note_can_be_part_of_the_requirements() {
+    let mut s = crate::session();
+    let personal = run(&mut s, "note.add", json!({"anchor": [0.0, 0.0, 0.0], "text": "Ask about the finish"}))["note"].as_u64().unwrap();
+    let required =
+        run(&mut s, "note.add", json!({"anchor": [1.0, 0.0, 0.0], "text": "Ream after plating", "requirement": true}))["note"].as_u64().unwrap();
+    let ids = |s: &mut Session, params: Value| -> Vec<u64> {
+        run(s, "note.list", params)["notes"].as_array().unwrap().iter().map(|n| n["id"].as_u64().unwrap()).collect()
+    };
+    let listed = run(&mut s, "note.list", json!({}));
+    assert_eq!((&listed["notes"][0]["requirement"], &listed["notes"][1]["requirement"]), (&json!(false), &json!(true)));
+    assert_eq!(ids(&mut s, json!({})), [personal, required], "without the filter, every note");
+    assert_eq!(ids(&mut s, json!({"requirement": true})), [required]);
+    assert_eq!(ids(&mut s, json!({"requirement": false})), [personal]);
+
+    // Changing the text leaves the flag; changing the flag leaves the text, and Undo takes it back.
+    run(&mut s, "note.update", json!({"note": required, "text": "Ream after plating, both holes"}));
+    assert_eq!(ids(&mut s, json!({"requirement": true})), [required]);
+    run(&mut s, "note.update", json!({"note": personal, "requirement": true}));
+    assert_eq!(ids(&mut s, json!({"requirement": true})), [personal, required]);
+    assert_eq!(s.doc.notes[0].text, "Ask about the finish");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(ids(&mut s, json!({"requirement": true})), [required]);
+    run(&mut s, "note.update", json!({"note": required, "requirement": false}));
+    assert!(ids(&mut s, json!({"requirement": true})).is_empty(), "a personal note again");
+    run(&mut s, "edit.undo", json!({}));
+
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_str(&saved).unwrap());
+    assert_eq!(ids(&mut reopened, json!({"requirement": true})), [required]);
+
+    // Only true or false: a caller that has its parameters checked is refused anything else.
+    s.param_check = crate::schema::ParamCheck::Strict;
+    for (id, params) in [
+        ("note.add", json!({"text": "x", "requirement": "yes"})),
+        ("note.update", json!({"note": required, "requirement": 1})),
+        ("note.list", json!({"requirement": "all"})),
+    ] {
+        assert!(s.execute(id, &params).is_err(), "{id} {params}");
+    }
+    assert_eq!(s.doc.notes.len(), 2);
+}
+
+/// A linked note can be part of the requirements: marking it leaves its link, moving it or letting its link go leaves
+/// the mark, and a list of one kind has each note where it is now.
+#[test]
+fn a_linked_note_can_be_part_of_the_requirements() {
+    let mut s = crate::session();
+    let block = json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block", "operation": "new"});
+    run(&mut s, "solid.box", block);
+    run(&mut s, "note.add", json!({"anchor": [50, 0, 0], "text": "Ask about the finish"}));
+    let linked = json!({"text": "Ream after plating", "link": {"body": "Block", "offset": [1, 2, 3]}, "requirement": true});
+    let required = run(&mut s, "note.add", linked)["note"].as_u64().unwrap();
+    let of_kind = |s: &mut Session, requirement: bool| -> Vec<Value> {
+        run(s, "note.list", json!({"requirement": requirement}))["notes"].as_array().unwrap().clone()
+    };
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [100, 0, 0]}));
+    let listed = of_kind(&mut s, true);
+    assert_eq!((listed.len(), &listed[0]["id"], &listed[0]["link"]["status"]), (1, &json!(required), &json!("ok")));
+    assert_at(&listed[0], [101.0, 2.0, 3.0]);
+    assert_at(&of_kind(&mut s, false)[0], [50.0, 0.0, 0.0]);
+
+    run(&mut s, "note.update", json!({"note": required, "requirement": false}));
+    assert_eq!(of_kind(&mut s, false)[1]["link"]["body"], "Block");
+    run(&mut s, "note.update", json!({"note": required, "requirement": true}));
+    run(&mut s, "note.update", json!({"note": required, "anchor": [105, 5, 5]}));
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_str(&saved).unwrap());
+    reopened.refresh();
+    for s in [&mut s, &mut reopened] {
+        let listed = of_kind(s, true);
+        assert_eq!((&listed[0]["link"]["body"], &listed[0]["link"]["status"]), (&json!("Block"), &json!("ok")));
+        assert_at(&listed[0], [105.0, 5.0, 5.0]);
+    }
+    run(&mut s, "note.update", json!({"note": required, "link": false}));
+    assert_eq!((of_kind(&mut s, true).len(), &of_kind(&mut s, true)[0]["link"]), (1, &Value::Null));
+}
+
 /// #40210: a note's color is set, changed and taken away, each one undo step, and saved.
 #[test]
 fn a_note_keeps_its_color() {
@@ -546,6 +626,25 @@ fn a_linked_note_keeps_its_place_when_a_deferred_edit_is_evaluated() {
     assert_eq!(s.doc.notes[0].anchor.z, 35.0, "saved, not only shown");
     run(&mut s, "timeline.suppress", json!({"feature": block, "suppressed": true}));
     assert_at(&listed(&mut s)[0], [10.0, 10.0, 35.0]);
+}
+
+/// #34414: so it is after a deferred change of a parameter, evaluated with the edit after it or on its own.
+#[test]
+fn a_linked_note_keeps_its_place_when_a_deferred_parameter_is_evaluated() {
+    for with_an_edit in [false, true] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+        let block = run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "h", "body_name": "Block"}))["feature"].clone();
+        run(&mut s, "note.add", json!({"anchor": [10, 10, 20], "text": "Top", "link": true}));
+        s.set_defer_edit_refreshes(true);
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "35 mm"}));
+        if with_an_edit {
+            run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": "50"}}));
+        }
+        s.set_defer_edit_refreshes(false);
+        assert_at(&listed(&mut s)[0], [10.0, 10.0, 35.0]);
+        assert_eq!(s.doc.notes[0].anchor.z, 35.0, "saved, with an edit: {with_an_edit}");
+    }
 }
 
 /// #34414: a note stays on its spot of the body when the body is aligned, as when it is moved: by a

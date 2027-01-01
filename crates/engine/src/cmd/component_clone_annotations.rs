@@ -2,7 +2,7 @@
 //! on its own faces and edges and as far from them as the original's are (#42642).
 use super::{CMD, FrozenBodyInfo, Mat, Result, Session, bad, cloned_path};
 use crate::cmd::annotation_check::measures_askew;
-use crate::cmd::notes::MAX_NOTES;
+use crate::cmd::notes::{MAX_NOTES, note_name};
 use solidcraft_doc::annotations::{AnnotationPlane, MAX_PLANES, ModelControls, ModelDatum, ModelFrame, PlaneSource};
 use solidcraft_doc::model_ref::{BodyPoint, ModelEdge, ModelFace, Status};
 use solidcraft_doc::notes::{Note, NoteLink};
@@ -205,12 +205,6 @@ impl CopyMaps<'_> {
     }
 }
 
-/// The start of a note's text, to name it by.
-fn note_name(note: &Note) -> String {
-    let text: String = note.text.lines().next().unwrap_or_default().chars().take(40).collect();
-    format!("the note \"{text}\"")
-}
-
 fn stays(what: &str) -> String {
     format!("{what} stays with the original: what it is on could not be copied")
 }
@@ -337,6 +331,7 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             text: note.text.clone(),
             hidden: note.hidden,
             color: note.color,
+            requirement: note.requirement,
             component,
             // A note whose plane stays is the component's.
             plane: note.plane.and_then(|id| planes.get(&id).copied()),
@@ -361,30 +356,9 @@ fn past_limit(count: usize, what: &str, most: usize) -> String {
 }
 
 /// Put the links of the notes copied, from place `from` on, where the notes are on the copy's own bodies, evaluated now:
-/// one that an import stands in for was made in another frame. A link that is not found is let go and returned as a
-/// notice, the note a point in space.
+/// one that an import stands in for was made in another frame. A link that is not found is returned as a notice.
 pub(super) fn settle_links(scratch: &mut Session, from: usize) -> Vec<String> {
-    let mut left = Vec::new();
-    let mut settled = Vec::new();
-    for (i, note) in scratch.doc.notes.iter().enumerate().skip(from) {
-        if note.link.is_none() {
-            continue;
-        }
-        let link = scratch.doc.note_link_at_anchor(&scratch.model, note);
-        if link.is_none() {
-            left.push(stays(&format!("the link of {}", note_name(note))));
-        }
-        settled.push((i, link));
-    }
-    if !settled.is_empty() {
-        let notes = &mut scratch.doc_mut().notes;
-        for (i, link) in settled {
-            if let Some(note) = notes.get_mut(i) {
-                note.link = link;
-            }
-        }
-    }
-    left
+    crate::cmd::notes::settle_links(scratch, from).iter().map(|note| stays(&format!("the link of {note}"))).collect()
 }
 
 /// Take away what the copy, evaluated now, does not have a face or an edge for, on its planes from place `from` on, and
