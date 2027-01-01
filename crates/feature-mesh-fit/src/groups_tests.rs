@@ -330,13 +330,14 @@ fn a_face_the_builder_left_as_facets_is_unresolved() {
     let painted = paint::auto_paint_watched(&mesh, &Watch::none()).unwrap();
     let whole = brep::build(&mesh, &painted).unwrap();
     assert_eq!(kept_surfaces(&mesh, &painted, &whole), vec![true; 8]);
-    for gone in 0..8 {
+    assert_eq!(whole.faces.len(), 8);
+    for (gone, face) in whole.faces.iter().enumerate() {
         let mut brep = brep::build(&mesh, &painted).unwrap();
         brep.faces.remove(gone);
         let groups = report(&mesh, &painted, &brep);
         let left: Vec<&FaceGroup> = groups.groups.iter().filter(|g| g.state == State::Unresolved).collect();
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0].surface, whole.faces[gone].fit);
+        assert_eq!(left[0].surface, face.fit);
     }
 }
 
