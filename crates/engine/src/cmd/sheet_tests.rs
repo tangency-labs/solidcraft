@@ -21576,74 +21576,6 @@ fn a_flange_through_a_wall_it_cannot_clear_says_which() {
     assert!(said.contains("leaves nothing of it past its bend"), "{said}");
 }
 
-/// Refusing either role leaves the 73*47*2 = 6862 mm³ sheet and its 3431 mm²
-/// flat pattern intact, including when a solid appears before the sheet in the targets.
-#[test]
-fn amalgamate_refuses_sheet_targets_before_reading_the_tool_and_keeps_the_design() {
-    let dir = crate::tests::Folder::new("amalgamate-sheet-refusal");
-    let path = dir.path("tool.sc");
-    let mut tool = Session::default();
-    run(&mut tool, "solid.cylinder", json!({"radius": 2, "height": 8, "base": [0, 0, -3], "body_name": "Bore"}));
-    run(&mut tool, "solid.box", json!({"length": 9, "width": 6, "height": 7, "corner": [-4.5, -3, 1], "body_name": "Boss", "operation": "new"}));
-    run(&mut tool, "solid.amalgam_tag", json!({"remove": "Bore", "name": "Cut"}));
-    run(&mut tool, "solid.amalgam_tag", json!({"add": "Boss", "name": "Add"}));
-    run(&mut tool, "solid.amalgam_tag", json!({"remove": "Bore", "add": "Boss", "name": "Both"}));
-    run(&mut tool, "file.save", json!({"path": path}));
-
-    let mut s = Session::default();
-    run(&mut s, "sheet.manage_rules", json!({"name": "Gauge", "thickness": 2, "active": true}));
-    base(&mut s, 73.0, 47.0);
-    let body = s.model.state().surface_sheets[0].body.clone();
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [100, 0, 0], "body_name": "Solid", "operation": "new"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Place"}));
-    run(&mut s, "sketch.point", json!({"point": [31, 23], "id": "place"}));
-    run(&mut s, "sketch.finish", json!({}));
-    let pattern = flat(&mut s);
-    let before = s.doc.to_json();
-    let sheet = s.model.state().body(&body).unwrap().body.clone();
-    let solid = s.model.state().body("Solid").unwrap().body.clone();
-    for (file, targets) in [
-        (path.clone(), json!({"tag": "Cut", "remove_from": [body]})),
-        (path.clone(), json!({"tag": "Add", "add_to": [body]})),
-        (path.clone(), json!({"tag": "Both", "remove_from": ["Solid"], "add_to": [body]})),
-        (path.clone(), json!({"tag": "Both", "remove_from": ["Solid", body], "add_to": ["Solid"]})),
-        (path.clone(), json!({"tag": "Cut", "remove_from": ["*"]})),
-        // Even an unreadable source cannot hide the target preflight.
-        (dir.path("missing.sc"), json!({"tag": "Cut", "remove_from": [body]})),
-    ] {
-        let mut params = targets;
-        params["path"] = json!(file);
-        params["seeds"] = json!([{"sketch": "Place", "point": "place"}]);
-        let error = s.execute("solid.amalgamate", &params).unwrap_err().to_string();
-        assert!(error.contains(&body) && error.contains("sheet metal") && error.contains("Hole or Extrude"), "{error}");
-        assert_eq!(s.doc.to_json(), before);
-        let state = s.model.state();
-        assert!(state.body(&body).unwrap().body.same_shape(&sheet));
-        assert!(state.body("Solid").unwrap().body.same_shape(&solid));
-        assert!((solidcraft_kernel::measure(&sheet).unwrap().volume - 6862.0).abs() < 1e-6);
-        assert_eq!(flat(&mut s), pattern);
-    }
-    // A stored feature bypasses the command preflight. Rebuilding must give the same
-    // refusal and retain the sheet and the uncut 10*10*2 solid in the preceding state.
-    let id = run(
-        &mut s,
-        "solid.amalgamate",
-        json!({"path": path, "tag": "Cut", "seeds": [{"sketch": "Place", "point": "place"}], "remove_from": ["Solid"]}),
-    )["feature"]
-        .as_u64()
-        .unwrap();
-    let feature = s.doc_mut().features.iter_mut().find(|f| f.id == id).unwrap();
-    let solidcraft_doc::FeatureKind::Amalgamate { remove_from, .. } = &mut feature.kind else { panic!("not an Amalgamate") };
-    *remove_from = vec![body.clone().into()];
-    s.refresh();
-    let error = s.model.result(id).unwrap().error.as_ref().unwrap().to_string();
-    assert!(error.contains(&body) && error.contains("Hole or Extrude"), "{error}");
-    let state = s.model.state();
-    assert!(state.body(&body).unwrap().body.same_shape(&sheet));
-    assert!(state.body("Solid").unwrap().body.same_shape(&solid));
-    assert_eq!(flat(&mut s), pattern);
-}
-
 /// A separate 73*47*2 sheet stays at 6862 mm³ and keeps its flat pattern. A bore
 /// through the selected 10*10*2 solid removes pi*2²*2 = 8*pi mm³ from that solid only.
 #[test]
@@ -21673,4 +21605,212 @@ fn amalgamate_on_a_solid_leaves_an_unselected_sheet_and_its_flat_pattern_alone()
     assert!((solid_volume - (200.0 - 8.0 * PI)).abs() < 1e-3, "{solid_volume}");
     assert_eq!(flat(&mut s), pattern);
     assert!(s.model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// A 9 x 6 x 7 boss overlaps one millimetre of a 73 x 47 x 2 sheet. The union
+/// adds 9*6*(7-1)=324 mm³. As for Join, this valid solid is kept with a warning,
+/// and exports refuse a flat pattern that cannot include its raised material.
+#[test]
+fn an_amalgamate_add_on_a_sheet_has_the_same_flat_pattern_refusal_as_join() {
+    let dir = crate::tests::Folder::new("amalgamate-sheet-add");
+    let path = dir.path("boss-tool.sc");
+    let mut tool = Session::default();
+    run(&mut tool, "solid.box", json!({"length": 9, "width": 6, "height": 7, "corner": [-4.5, -3, 1], "body_name": "Boss"}));
+    run(&mut tool, "solid.amalgam_tag", json!({"add": "Boss"}));
+    run(&mut tool, "file.save", json!({"path": path}));
+
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Gauge", "thickness": 2, "active": true}));
+    base(&mut s, 73.0, 47.0);
+    let body = s.model.state().surface_sheets[0].body.clone();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Boss place"}));
+    run(&mut s, "sketch.point", json!({"point": [31, 23], "id": "boss"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = run(
+        &mut s,
+        "solid.amalgamate",
+        json!({"path": path, "seeds": [{"sketch": "Boss place", "point": "boss"}], "add_to": [body], "name": "Mounting boss"}),
+    );
+    assert!(reply["warning"].as_str().unwrap_or_default().contains("is sheet metal: its flat pattern, DXF and bend table"), "{reply}");
+    assert!((exact_volume(&s) - (73.0 * 47.0 * 2.0 + 324.0)).abs() < 1e-6);
+    for result in flat_exports(&mut s) {
+        let error = result.expect_err("a raised boss is not in the flat pattern");
+        assert!(error.contains("can't include Mounting boss"), "{error}");
+    }
+}
+
+/// The same tool first drills a radius 2.7 bore at its seed, then joins a raised boss 12 mm
+/// to its right. The hole's area stays recorded even though the boss has Join's flat refusal.
+#[test]
+fn an_amalgamate_keeps_its_sheet_cut_before_reporting_an_add_the_flat_cannot_include() {
+    let dir = crate::tests::Folder::new("amalgamate-sheet-cut-and-add");
+    let path = dir.path("bore-and-boss-tool.sc");
+    let mut tool = Session::default();
+    run(&mut tool, "solid.cylinder", json!({"radius": 2.7, "height": 8, "base": [0, 0, -3], "body_name": "Bore"}));
+    run(&mut tool, "solid.box", json!({"length": 9, "width": 6, "height": 7, "corner": [7.5, -3, 1], "body_name": "Boss", "operation": "new"}));
+    run(&mut tool, "solid.amalgam_tag", json!({"remove": "Bore", "add": "Boss"}));
+    run(&mut tool, "file.save", json!({"path": path}));
+
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Gauge", "thickness": 2, "active": true}));
+    base(&mut s, 73.0, 47.0);
+    let body = s.model.state().surface_sheets[0].body.clone();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Mount"}));
+    run(&mut s, "sketch.point", json!({"point": [31, 23], "id": "mount"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = run(
+        &mut s,
+        "solid.amalgamate",
+        json!({"path": path, "seeds": [{"sketch": "Mount", "point": "mount"}], "remove_from": [body], "add_to": [body], "name": "Bore and boss"}),
+    );
+    assert!(reply["warning"].as_str().unwrap_or_default().contains("is sheet metal: its flat pattern, DXF and bend table"), "{reply}");
+    // 73*47*2 minus the bore's pi*2.7²*2, plus the boss's 9*6*(7-1).
+    let expected = 73.0 * 47.0 * 2.0 - 14.58 * PI + 324.0;
+    assert!((exact_volume(&s) - expected).abs() < 0.01);
+    let state = s.model.state();
+    let sheet_area = state.surface_sheets[0].shown().regions.iter().map(cad_values::Region2::area).sum::<f64>();
+    assert!((sheet_area - (73.0 * 47.0 - 7.29 * PI)).abs() < 0.01);
+    assert!(state.surface_sheets[0].altered_by.is_some());
+    for result in flat_exports(&mut s) {
+        assert!(result.expect_err("the raised boss is not in the flat pattern").contains("can't include Bore and boss"));
+    }
+}
+
+/// Each radius 2 bore removes 4*pi mm² from a 73*47 = 3431 mm² blank, and
+/// 8*pi mm³ from its 2 mm gauge. The two places are apart, so these losses add. Unfolding and refolding conserve them.
+#[test]
+fn amalgamate_sheet_holes_are_in_the_flat_pattern_at_every_place() {
+    let dir = crate::tests::Folder::new("amalgamate-sheet-holes");
+    let path = dir.path("tool.sc");
+    let mut tool = Session::default();
+    run(&mut tool, "solid.cylinder", json!({"radius": 2, "height": 8, "base": [0, 0, -3], "body_name": "Bore"}));
+    run(&mut tool, "solid.amalgam_tag", json!({"remove": "Bore"}));
+    run(&mut tool, "file.save", json!({"path": path}));
+
+    for (case, holes) in [("single", 1), ("seeds", 2)] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Gauge", "thickness": 2, "active": true}));
+        base(&mut s, 73.0, 47.0);
+        let body = s.model.state().surface_sheets[0].body.clone();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Places"}));
+        run(&mut s, "sketch.point", json!({"point": [15, 23], "id": "a"}));
+        run(&mut s, "sketch.point", json!({"point": [55, 23], "id": "b"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut seeds = vec![json!({"sketch": "Places", "point": "a"})];
+        if case == "seeds" {
+            seeds.push(json!({"sketch": "Places", "point": "b"}));
+        }
+        run(&mut s, "solid.amalgamate", json!({"path": path, "seeds": seeds, "remove_from": [body], "name": "Bores"}));
+        let area = 3431.0 - f64::from(holes) * 4.0 * PI;
+        for command in [None, Some("sheet.unfold"), Some("sheet.refold")] {
+            if let Some(command) = command {
+                run(&mut s, command, json!({}));
+            }
+            let pattern = flat(&mut s);
+            assert_eq!(pattern["cutouts"].as_array().map(Vec::len), Some(holes as usize), "{case}: {pattern}");
+            let state = s.model.state();
+            let exact_area = state.surface_sheets[0].shown().regions.iter().map(cad_values::Region2::area).sum::<f64>();
+            assert!((exact_area - area).abs() < 1e-6, "{case} {command:?}: {exact_area} versus {area}");
+            assert!((exact_volume(&s) - 2.0 * area).abs() < 1e-3, "{case} {command:?}: {}", exact_volume(&s));
+            assert!(state.surface_sheets[0].altered_by.is_none(), "{case}: read back only once");
+            assert!(state.surface_sheets[0].hardware.is_empty(), "tool bores are not press-in hardware");
+            assert!(no_errors_or_warnings(&s), "{case}: {:?}", s.model.results);
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((exact_volume(&reopened) - 2.0 * area).abs() < 1e-3, "{case}: reopened");
+        assert_eq!(flat(&mut reopened)["cutouts"].as_array().map(Vec::len), Some(holes as usize));
+    }
+}
+
+/// T 2, R 3, K 0.5: an outside 17 mm flange adds a 12 mm leg and 2*pi mm
+/// neutral bend width to the 73*47 base. A radius 2 hole in the upright leg
+/// leaves area 73*(47+12+2*pi)-4*pi, and twice that volume at mid-surface K.
+#[test]
+fn an_amalgamate_hole_in_a_flange_survives_unfold_and_refold() {
+    let dir = crate::tests::Folder::new("amalgamate-flange-hole");
+    let path = dir.path("tool.sc");
+    let mut tool = Session::default();
+    run(&mut tool, "solid.cylinder", json!({"radius": 2, "height": 8, "base": [0, 0, -3], "body_name": "Bore"}));
+    run(&mut tool, "solid.amalgam_tag", json!({"remove": "Bore"}));
+    run(&mut tool, "file.save", json!({"path": path}));
+
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Gauge", "thickness": 2, "bend_radius": 3, "k_factor": 0.5, "active": true}));
+    base(&mut s, 73.0, 47.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[36.5, 0, 2]], "height": 17, "position": "outside"}));
+    let body = s.model.state().surface_sheets[0].body.clone();
+    // The upright occupies y=-5..-3, z=5..17. This sketch's z points through it,
+    // and its point at x=31, z=11 stays 6 mm from either end of the leg.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -4, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Flange place"}));
+    run(&mut s, "sketch.point", json!({"point": [31, 11], "id": "bore"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.amalgamate", json!({"path": path, "seeds": [{"sketch": "Flange place", "point": "bore"}], "remove_from": [body]}));
+
+    let area = 4307.0 + 142.0 * PI;
+    // The hole is 6 mm up the leg, after the 2*pi bend in the flat.
+    let centre = [31.0, -2.0 * PI - 6.0];
+    for command in [None, Some("sheet.unfold"), Some("sheet.refold")] {
+        if let Some(command) = command {
+            run(&mut s, command, json!({}));
+        }
+        let pattern = flat(&mut s);
+        assert_eq!(pattern["cutouts"].as_array().map(Vec::len), Some(1), "{pattern}");
+        assert!(has_round_cutout(&pattern, centre, 2.0), "{pattern}");
+        let state = s.model.state();
+        let exact_area = state.surface_sheets[0].shown().regions.iter().map(cad_values::Region2::area).sum::<f64>();
+        assert!((exact_area - area).abs() < 1e-6, "{command:?}: {exact_area} versus {area}");
+        assert!((exact_volume(&s) - 2.0 * area).abs() < 0.01, "{command:?}: {}", exact_volume(&s));
+    }
+}
+
+/// A radius 1 cylinder along X, centred at z=0.5, reaches z=-0.5..1.5:
+/// it opens only one face of a 2.5 mm sheet, so its walls do not run through.
+/// Extrude refuses this round-bottomed pocket; Amalgamate must give the same
+/// reason and leave 100*60*2.5=15000 mm³ and the flat pattern intact.
+#[test]
+fn an_amalgamate_refuses_a_blind_pocket_as_extrude_does_atomically() {
+    let dir = crate::tests::Folder::new("amalgamate-sheet-pocket");
+    let path = dir.path("tool.sc");
+    let mut tool = Session::default();
+    run(&mut tool, "sketch.create", json!({"plane": {"origin": [0, 0, 0.5], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Pocket"}));
+    run(&mut tool, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+    run(&mut tool, "sketch.finish", json!({}));
+    run(&mut tool, "solid.extrude", json!({"sketch": "Pocket", "distance": 10, "body_name": "Pocket"}));
+    run(&mut tool, "solid.amalgam_tag", json!({"remove": "Pocket"}));
+    run(&mut tool, "file.save", json!({"path": path}));
+
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    let body = s.model.state().surface_sheets[0].body.clone();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 20, 0.5], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Pocket"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Place"}));
+    run(&mut s, "sketch.point", json!({"point": [20, 20], "id": "pocket"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pattern = flat(&mut s);
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let sheet = s.model.state().body(&body).unwrap().body.clone();
+    let sheet_record = s.model.state().surface_sheets[0].clone();
+    let extrude =
+        s.execute("solid.extrude", &json!({"sketch": "Pocket", "distance": 10, "operation": "cut", "name": "Blind pocket"})).unwrap_err().to_string();
+    assert!(extrude.contains("don't run through"), "{extrude}");
+    assert_eq!(s.doc.to_json(), before);
+    let amalgamate = s
+        .execute(
+            "solid.amalgamate",
+            &json!({"path": path, "seeds": [{"sketch": "Place", "point": "pocket"}], "remove_from": [body], "name": "Blind pocket"}),
+        )
+        .unwrap_err()
+        .to_string();
+    // Command names may prefix the error; the sheet reader's complete reason must match.
+    let reason = extrude.split_once("what Blind pocket cut ").unwrap().1;
+    assert!(amalgamate.contains(&format!("what Blind pocket cut {reason}")), "{amalgamate} versus {extrude}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.undo.len(), undo);
+    assert!(s.model.state().body(&body).unwrap().body.same_shape(&sheet));
+    assert_eq!(s.model.state().surface_sheets[0], sheet_record);
+    assert!((exact_volume(&s) - 15000.0).abs() < 1e-6);
+    assert_eq!(flat(&mut s), pattern);
 }

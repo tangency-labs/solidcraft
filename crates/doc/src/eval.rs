@@ -18086,13 +18086,28 @@ fn absorb_sheet_cuts(
     validation: kernel::Validation,
     warning: &mut Option<String>,
 ) -> Result<()> {
+    absorb_sheet_changes(doc, vals, before, after, f, validation, warning, takes_material(doc, f, 0))
+}
+
+/// [`absorb_sheet_cuts`] for a change that `cuts` or adds. An Amalgamate reads its two phases one
+/// after the other: what it adds is read as a join is, also when its tool takes material away too.
+#[allow(clippy::too_many_arguments)]
+fn absorb_sheet_changes(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    before: &ModelState,
+    after: &mut ModelState,
+    f: &Feature,
+    validation: kernel::Validation,
+    warning: &mut Option<String>,
+    cuts: bool,
+) -> Result<()> {
     let weigh = validation == kernel::Validation::EachStep;
     // Only a sheet that takes the cut reads its letters: without one they would be worked out and dropped.
     let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(vals, after, f) };
     // What takes material away that the sheet can't hold (a cut, a hole, a chamfer or fillet on
     // a face's edge) is refused; any other change (a join, a mirror into it, a modelled thread)
     // stays on the body, and marks the sheet (see `SurfaceSheet::altered_by`).
-    let cuts = takes_material(doc, f, 0);
     // What isn't a cut is always weighed: material the sheet doesn't show (a join into a bend)
     // is caught there.
     let drawn = after.cut_extents.get(&f.id).copied();
@@ -18255,6 +18270,7 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
 /// of bodies copies them.
 fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
     match &f.kind {
+        FeatureKind::Amalgamate { tool, .. } => tool.has(crate::amalgam::Role::Remove),
         FeatureKind::Hole { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. } | FeatureKind::Fillet { .. } => true,
         FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
@@ -19752,6 +19768,7 @@ fn empty_boolean_targets(doc: &Document, state: &ModelState, f: &Feature, tools:
 #[allow(clippy::too_many_arguments)]
 fn eval_amalgamate(
     doc: &Document,
+    vals: &BTreeMap<String, Value>,
     st: &mut ModelState,
     f: &Feature,
     tool: &crate::amalgam::AmalgamTool,
@@ -19760,6 +19777,7 @@ fn eval_amalgamate(
     flip: bool,
     remove_from: &[crate::BodyName],
     add_to: &[crate::BodyName],
+    warning: &mut Option<String>,
 ) -> Result<()> {
     use crate::amalgam::{Role, check_placement, copy_roles};
     check_placement(tool, seeds.len(), turns, remove_from, add_to)?;
@@ -19767,7 +19785,7 @@ fn eval_amalgamate(
         let names = crate::plain::<String, _>(targets);
         for index in boolean_targets(doc, st, f, &names, false)? {
             if let Some(body) = st.bodies.get(index) {
-                crate::amalgam::check_target(st, body)?;
+                crate::amalgam::check_target(body)?;
             }
         }
     }
@@ -19819,13 +19837,21 @@ fn eval_amalgamate(
     };
     let cut = copies(Role::Remove)?;
     if !cut.is_empty() {
+        let before = (!st.surface_sheets.is_empty()).then(|| st.clone());
         apply_traced(doc, st, f, cut, Operation::Cut, &crate::plain::<String, _>(remove_from))?;
+        if let Some(before) = before {
+            absorb_sheet_changes(doc, vals, &before, st, f, kernel::Validation::EachStep, warning, true)?;
+        }
     }
     let added = copies(Role::Add)?;
     if !added.is_empty() {
         // The pieces the cut made are targets now too, each where its component is placed.
         let _frames = ToolFrames::install(doc, f, st);
+        let before = (!st.surface_sheets.is_empty()).then(|| st.clone());
         apply_traced(doc, st, f, added, Operation::Join, &crate::plain::<String, _>(add_to))?;
+        if let Some(before) = before {
+            absorb_sheet_changes(doc, vals, &before, st, f, kernel::Validation::EachStep, warning, false)?;
+        }
     }
     Ok(())
 }
@@ -46921,7 +46947,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::Amalgamate { tool, seeds, turns, flip, remove_from, add_to } => {
-            eval_amalgamate(doc, st, f, tool, seeds, *turns, *flip, remove_from, add_to)
+            eval_amalgamate(doc, vals, st, f, tool, seeds, *turns, *flip, remove_from, add_to, warning)
         }
         FeatureKind::AmalgamTag { remove, add, new, seat } => crate::amalgam::check_tag(doc, st, remove, add, new, seat.as_ref()),
         FeatureKind::Repair { body, gap, patch_holes } => {

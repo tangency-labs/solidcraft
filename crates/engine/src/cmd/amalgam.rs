@@ -84,7 +84,7 @@ fn amalgamate(s: &mut Session, p: &Value) -> Result<Value> {
     for targets in [&remove_from, &add_to] {
         let all = targets.len() == 1 && targets.first().is_some_and(|name| name.0 == "*");
         for body in st.bodies.iter().filter(|body| (all && !body.envelope) || targets.iter().any(|name| name.0 == body.name)) {
-            solidcraft_doc::amalgam::check_target(&st, body).map_err(|e| bad(cmd, e.to_string()))?;
+            solidcraft_doc::amalgam::check_target(body).map_err(|e| bad(cmd, e.to_string()))?;
         }
     }
     let tool = read_tool(s, p, given, args.tag.as_deref(), cmd)?;

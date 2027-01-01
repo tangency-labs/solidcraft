@@ -1251,9 +1251,10 @@ feature are refused with a reason; place it at more seeds instead.
 
 The tool's exact bodies are embedded in the receiving design, which opens and
 rebuilds without the tool file. Editing that file leaves existing placements alone.
-Tools with New bodies are refused for now. Sheet metal targets are refused before
-placement to preserve their flat patterns: make the hole with Hole or Extrude instead.
-A sheet body elsewhere in the design does not prevent placement on ordinary solids.
+Tools with New bodies are refused for now. A Remove body that cuts through a sheet metal
+target cuts its flat pattern too, as Extrude does; a pocket that does not run through the
+sheet is refused. What an Add body joins to a sheet stays on the body, with the same limits
+in the flat pattern as Join.
 
 ### Tool sizes
 

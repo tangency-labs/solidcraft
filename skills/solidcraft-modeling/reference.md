@@ -237,8 +237,9 @@ anywhere in the design. Direct face centres, ordinary edges, ellipse centres and
 points are refused.
 The tool file is read when creating or redefining the feature, never by an ordinary
 rebuild. New roles and Pattern/Mirror of the feature are refused for now.
-Sheet metal targets are refused before placement to keep their flat patterns intact;
-make the hole with Hole or Extrude. Unselected sheets are left alone.
+A Remove body that cuts through a sheet metal target cuts its flat pattern too; a pocket that
+does not run through the sheet is refused, as with Extrude. Add keeps its material on the body,
+with Join's limits in the flat pattern. Unselected sheets are left alone.
 
 Amalgamate also takes `parameters: {name: expression | number}` on top of its configuration
 row, subject to the tool design's parameter rules. Values and embedded geometry are saved
