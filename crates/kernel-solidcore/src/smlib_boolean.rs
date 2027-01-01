@@ -23,6 +23,7 @@ mod smlib {
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
+    use solidcore_record::Vec3;
 
     #[cfg(test)]
     thread_local! {
@@ -115,7 +116,7 @@ mod smlib {
             });
             let stands = crate::par::map_on_threads(&unjudged, JUDGED_AT_ONCE, |u| {
                 let [a, b] = &u.operands;
-                passes(Ok(Some(&u.made)), &[a, b])
+                passes(Ok(Some(&u.made)), &[a, b]) && !gained_material(&u.made, a, b, BoolOp::Cut)
             });
             let refused = stands.iter().position(|s| *s != Some(true));
             #[cfg(test)]
@@ -163,14 +164,17 @@ mod smlib {
     /// #29854), and where a body with a spherical face still fails, up to three times more with its
     /// sphere read another way ([`settled`]). A union of a body with a spherical face that holds
     /// less than one of its pieces is tried again too, and refused where no try holds them
-    /// ([`lost_a_piece`]). Where an edge that grazes a face crossed it twice close together, the
+    /// ([`lost_a_piece`]), and so is a cut or an intersection of one that holds more than it can
+    /// ([`gained_material`]). Where an edge that grazes a face crossed it twice close together, the
     /// answer is held against points of the two bodies ([`disproved`]): where all that fails or a
     /// point proves it wrong, it is tried again with one vertex for both
     /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
-    /// ([`agrees`]).
+    /// ([`agrees`]). Last, a boolean refused in all these ways, with a cylinder sunk a hair into a
+    /// flat face, is tried once with the two told apart ([`past_sunk_cylinders`], #21194).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
-        let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
+        let guarded = [a, b].into_iter().any(has_ball_face);
+        let wrong = |made: &Body| if op == BoolOp::Union { lost_a_piece(made, &[a, b]) } else { gained_material(made, a, b, op) };
+        let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(wrong));
         let contacts = |turn| {
             solidcore_ops::session::settling_splits_held(
                 || boolean_as_read(a, b, op, turn),
@@ -216,7 +220,20 @@ mod smlib {
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
         );
-        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
+        let made = past_sunk_cylinders(
+            &[a, b],
+            made,
+            || attempt(None),
+            |r| {
+                // (a union that leaves the bodies in touching pieces is no answer: the refusal stands)
+                let whole = op != BoolOp::Union || r.as_ref().map_or(true, |made| joined(made.as_ref(), &[a, b]));
+                whole && leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r) && agrees(a, b, op, r.as_ref().map(Option::as_ref)))
+            },
+        );
+        if lost(&made) {
+            return Err(if op == BoolOp::Union { lost_material() } else { added_material(op) });
+        }
+        made.map_err(|e| naming_a_fold(e, &[a, b]))
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -234,8 +251,10 @@ mod smlib {
     const CLEAR: f64 = 10.0 * crate::body::ROUGH;
 
     /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
-    /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
-    /// union that cannot be measured says nothing here, nor do sheets, which have no volume.
+    /// can: its faces were put together wrongly, however valid each is (#38360). A union that
+    /// cannot be measured, though a piece of it can, encloses no volume and holds none of them
+    /// (solidcore#3780); a measurement that was stopped says nothing. A piece that cannot be
+    /// measured says nothing either, nor do sheets, which have no volume.
     ///
     /// Most unions stand well clear, and a rough volume shows it: a piece holds at most its box,
     /// so only the pieces whose box is larger than the union are measured, roughly too. Where
@@ -244,9 +263,12 @@ mod smlib {
         if clear_of(body, pieces) {
             return false;
         }
-        let Ok(volume) = body.measured_volume() else { return false };
         let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
-        volume < largest * (1.0 - LOST)
+        match body.measured_volume() {
+            Ok(volume) => volume < largest * (1.0 - LOST),
+            Err(KernelError::Stopped(_)) => false,
+            Err(_) => largest > 0.0,
+        }
     }
 
     /// Whether rough volumes already show that `body` holds more than each of `pieces`.
@@ -264,6 +286,63 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// Whether `body`, `a` cut by `b` or their intersection, holds more than `a`, or than the
+    /// smaller of the two, which neither can: a ball that touched a ring all round its hole within
+    /// the tolerance came back joined to it from an intersection (#31836). Measured as in
+    /// [`lost_a_piece`]; a sheet among them, which has no volume, says nothing.
+    ///
+    /// Asked only where a ball of one only just touches or crosses a wall of the other
+    /// ([`a_ball_nearly_touches`]): integrating the volumes takes longer than the cut itself.
+    fn gained_material(body: &Body, a: &Body, b: &Body, op: BoolOp) -> bool {
+        if !a_ball_nearly_touches(a, b) {
+            return false;
+        }
+        let holds = |b: &Body| b.measured_volume().ok().filter(|v| *v > 0.0);
+        let most = match op {
+            BoolOp::Intersect => holds(a).zip(holds(b)).map(|(a, b)| a.min(b)),
+            _ => holds(a),
+        };
+        holds(body).zip(most).is_some_and(|(volume, most)| volume > most * (1.0 + LOST))
+    }
+
+    /// How far a ball's radius may be from one that touches a wall, mm, for the boolean to be able
+    /// to miss the circle they cross in: well past the tolerances the kernel meets faces to (0.00001
+    /// and 0.00002 mm) and a ball a tenth of a micrometre off a ring's axis, far below any cut.
+    const NEARLY_TOUCHES: f64 = 1e-3;
+
+    /// Whether a spherical face of `a` or `b` lies on a sphere that only just touches or crosses
+    /// a wall of the other body ([`cad_geom::ball_touch`]), or may: a wall that does not tell
+    /// counts where its box comes as near the sphere's centre as the sphere is large.
+    fn a_ball_nearly_touches(a: &Body, b: &Body) -> bool {
+        use solidcore_record::brep::Surface;
+        [(a, b), (b, a)].into_iter().any(|(balls, walls)| {
+            let walls_of = &walls.kernel_record().faces;
+            balls.kernel_record().faces.iter().any(|ball| {
+                let Surface::Sphere { frame, radius } = &ball.surface else { return false };
+                let asked: Vec<_> =
+                    walls_of.iter().map(|w| cad_geom::ball_touch::ball_nearly_touches(frame.origin, *radius, &w.surface, NEARLY_TOUCHES)).collect();
+                asked.contains(&Some(true))
+                    || asked.contains(&None) && {
+                        let [x, y, z] = frame.origin;
+                        let near = walls.faces_near(Vec3::new(x, y, z), radius + NEARLY_TOUCHES);
+                        near.is_none_or(|near| asked.iter().zip(near).any(|(told, near)| told.is_none() && near))
+                    }
+            })
+        })
+    }
+
+    /// The refusal of a cut or an intersection that [`gained_material`].
+    fn added_material(op: BoolOp) -> KernelError {
+        let than = if op == BoolOp::Intersect {
+            "the common part would hold more than the smaller body"
+        } else {
+            "the cut body would hold more than it did before"
+        };
+        KernelError::Failed(format!(
+            "SMLib boolean: {than}, so the two were put together wrongly. Move or turn one of the bodies a little and try again"
+        ))
     }
 
     /// `e`, with what to change where the kernel refused a union for lost material
@@ -345,7 +424,8 @@ mod smlib {
         let mut points: Vec<[f64; 3]> = Vec::new();
         for body in [a, b] {
             // (a spacing this small is coarsened to give the most points allowed)
-            points.extend(body.area_samples(1e-3, HELD_AGAINST)?.points.into_iter().map(|p| p.point));
+            let samples = body.area_samples(1e-3, HELD_AGAINST, solidcraft_kernel_api::AreaPart::ALL)?;
+            points.extend(samples.points.into_iter().map(|p| p.point));
         }
         let loosest = |body: &Body| (0..body.edge_count()).filter_map(|e| body.edge_tolerance(e)).fold(0.0, f64::max);
         let moved = MOVED.max(loosest(a)).max(loosest(b));
@@ -425,6 +505,31 @@ mod smlib {
         has_ball_face(body) && body.kernel_record().faces.len() == 1
     }
 
+    /// `first`, the answer of a boolean of `operands` after every other way it is tried, or where that
+    /// is a refusal and a cylinder of one operand is sunk a hair into a flat face of another, the answer
+    /// of `once`, the same made once at the finer tolerance that tells the two apart, where that `holds`
+    /// ([`solidcore_ops::session::settling_sunk_cylinders`], #21194). It starts no other second try. A
+    /// boolean that builds at the bodies' own tolerance keeps that result, though the groove is lost in
+    /// it: a shell of the body is refused, or comes apart, at a groove that shallow.
+    fn past_sunk_cylinders<T>(
+        operands: &[&Body],
+        first: Result<T>,
+        once: impl FnOnce() -> Result<T>,
+        holds: impl Fn(&Result<T>) -> bool,
+    ) -> Result<T> {
+        match &first {
+            Err(e) if !stopped(e) && has_sunk_cylinder(operands) => solidcore_ops::session::settling_sunk_cylinders(first, once, holds),
+            _ => first,
+        }
+    }
+
+    /// Whether a cylinder of one of `bodies` is sunk a hair into a flat face of another. `false`
+    /// where that cannot be told: the refusal it is asked for then stands.
+    fn has_sunk_cylinder(bodies: &[&Body]) -> bool {
+        let forms: Vec<_> = bodies.iter().filter_map(|b| b.smlib().ok()).collect();
+        forms.iter().enumerate().any(|(n, a)| forms.iter().skip(n + 1).any(|b| a.has_sunk_cylinder(b).unwrap_or(false)))
+    }
+
     /// Whether the feature takes the answer of a boolean of `operands`: a body the full check
     /// accepts or that fails only what `operands` already fail
     /// ([`would_keep`](crate::validation::would_keep)), an empty result, or stopped work. The
@@ -467,6 +572,13 @@ mod smlib {
         made.is_none_or(|made| made.material_region_count() <= of.material_region_count().max(1))
     }
 
+    /// Whether the union `made` is in fewer pieces than `bodies` are together. Where it is not and
+    /// a short line was taken as running along an edge, two edges may cross by a hair and be read as
+    /// touching at a point, which joins nothing (#29806).
+    fn joined(made: Option<&Body>, bodies: &[&Body]) -> bool {
+        made.is_none_or(|made| made.material_region_count() < bodies.iter().map(|b| b.material_region_count()).sum())
+    }
+
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
     /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
     /// the end of the feature is checked here, while the operation can still be done another way.
@@ -495,7 +607,11 @@ mod smlib {
         if turn.is_some() {
             return boolean_once(a, b, op, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| boolean_once(a, b, op, None), |r| stands(r.as_ref().map(Option::as_ref)))
+        solidcore_ops::session::settling_short_lines_that_join(
+            || boolean_once(a, b, op, None),
+            |r| stands(r.as_ref().map(Option::as_ref)),
+            |r| op != BoolOp::Union || r.as_ref().map_or(true, |made| joined(made.as_ref(), &[a, b])),
+        )
     }
 
     /// One try of [`boolean_as_read`].
@@ -591,7 +707,7 @@ mod smlib {
                     match (retry_a, retry_b) {
                         (Ok(ra), Ok(rb)) => match ra.boolean_tagged(&rb, kind) {
                             ok @ Ok(Some(_)) => ok,
-                            Err(e @ solidcraft_smlib::Error::Cancelled(_)) => Err(e),
+                            Err(e) if crate::smlib_stopped(&e) => Err(e),
                             _ => first,
                         },
                         _ => first,
@@ -635,15 +751,27 @@ mod smlib {
         };
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
-        let attempt = || settled(bodies, |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates), passes);
+        let once = |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates);
+        let attempt = || settled(bodies, once, passes);
         // (only the union of two can be held against points of its pieces)
         let made = match bodies {
-            [a, b] => solidcore_ops::session::settling_grazes(
-                attempt,
-                |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
-                |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
-                |r| leaving_no_form(r.as_ref().ok(), || agrees(a, b, BoolOp::Union, r.as_ref().map(Some))),
-            ),
+            [a, b] => {
+                let agrees = |r: &Result<Body>| agrees(a, b, BoolOp::Union, r.as_ref().map(Some));
+                let made = solidcore_ops::session::settling_grazes(
+                    attempt,
+                    |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
+                    |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
+                    |r| leaving_no_form(r.as_ref().ok(), || agrees(r)),
+                );
+                past_sunk_cylinders(
+                    bodies,
+                    made,
+                    || once(None),
+                    |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)) && leaving_no_form(r.as_ref().ok(), || passes(r) && agrees(r)),
+                )
+            }
+            // More than two that are refused go back as they are: a join then takes its tools one at
+            // a time (`join_union_batch` in solidcraft-doc), and each pair gets the try above.
             _ => attempt(),
         };
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
@@ -655,7 +783,11 @@ mod smlib {
         if turn.is_some() {
             return union_all_once(bodies, turn);
         }
-        solidcore_ops::session::settling_short_lines(|| union_all_once(bodies, None), |r| stands(r.as_ref().map(Some)))
+        solidcore_ops::session::settling_short_lines_that_join(
+            || union_all_once(bodies, None),
+            |r| stands(r.as_ref().map(Some)),
+            |r| r.as_ref().map_or(true, |made| joined(Some(made), bodies)),
+        )
     }
 
     /// One try of [`union_all_as_read`].

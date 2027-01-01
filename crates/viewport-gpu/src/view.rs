@@ -42,6 +42,7 @@ mod opaque_overdraw_measurement;
 mod pass_times;
 pub use pass_times::PassTimes;
 mod product_highlights;
+mod slope_bias;
 #[cfg(not(target_arch = "wasm32"))]
 pub use msaa_check::MsaaCheck;
 
@@ -928,6 +929,9 @@ pub const EDGE_SEG_SIZE: usize = 32;
 #[derive(Clone, Debug, Default)]
 pub struct SharedEdges {
     pub levels: Vec<(Vec<u8>, f32)>,
+    /// The box round the edges, in the part's frame; `None` when they are none. They can go with a
+    /// part of the mesh's triangles only ([`InstancedMesh::edges`]), whose own box is smaller.
+    pub bounds: Option<[[f32; 3]; 2]>,
 }
 
 /// A level's simplified edges, each with the index of its edge in the mesh ([`SharedEdges::sided`]).
@@ -961,12 +965,15 @@ impl SharedEdges {
     ) -> SharedEdges {
         let word = |i: usize| sides.get(i).and_then(Option::as_ref).map_or(0, |s| sided_width(s, false));
         let mut full = Vec::new();
+        let mut bounds: Option<[[f32; 3]; 2]> = None;
         for (i, polyline) in mesh.edges.iter().enumerate().filter(|(i, _)| shown(*i)) {
             for w in polyline.windows(2) {
-                push_edge_seg(&mut full, w[0].to_f32(), w[1].to_f32(), word(i), u32::try_from(i).unwrap_or(u32::MAX));
+                let (a, b) = (w[0].to_f32(), w[1].to_f32());
+                push_edge_seg(&mut full, a, b, word(i), u32::try_from(i).unwrap_or(u32::MAX));
+                bounds = Some(round_both(round_both([a, a], Some([b, b])), bounds));
             }
         }
-        let mut out = SharedEdges { levels: vec![(full, 0.0)] };
+        let mut out = SharedEdges { levels: vec![(full, 0.0)], bounds };
         for (tolerance, polylines) in levels {
             let mut records = Vec::new();
             for (i, polyline) in &polylines {
@@ -1767,6 +1774,10 @@ pub struct Frame {
     pub slot: SceneSlot,
     pub sketch_key: u64,
     pub sketch_slot: SceneSlot,
+    /// The ground or sketch grid ([`GpuScene::under`] alone), a scene of its own: it follows the
+    /// view exactly, also while the sketch scene is kept.
+    pub grid_key: u64,
+    pub grid_slot: SceneSlot,
     /// The highlight scene and its key.
     pub hl_key: u64,
     pub hl_slot: SceneSlot,
@@ -1817,7 +1828,8 @@ pub struct Frame {
     pub clouds: Vec<GpuCloud>,
     /// Surface analysis: (mode: 0 none, 1 zebra, 2 draft, 3 curvature, 4 environment,
     /// 5 accessibility, 6 values; parameter; scale, the zebra's white share or the values'
-    /// high end; size) and the pull / access / zebra bar direction.
+    /// high end; size, or 1 for a zebra of isophotes) and the pull / access / zebra bar direction,
+    /// or the isophotes' light.
     pub analysis: [f32; 8],
     /// The analysis colours and the stripe flag ([`analysis_colors`]).
     pub analysis_colors: [f32; 44],
@@ -1978,6 +1990,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         Some(A::Zebra { stripes, direction, width }) => {
             [1.0, stripes as f32, width.clamp(0.05, 0.95) as f32, 0.0, direction.x as f32, direction.y as f32, direction.z as f32, 0.0]
         }
+        Some(A::Isophotes { stripes, light }) => [1.0, stripes as f32, 0.5, 1.0, light.x as f32, light.y as f32, light.z as f32, 0.0],
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
         Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
             let (sine, cosine) = angle.to_radians().sin_cos();
@@ -2270,6 +2283,18 @@ struct InstancedDraw {
     edges: Option<Arc<SharedEdges>>,
     /// Which placements' edges are drawn now, with their edge level (`None`: all, in full).
     edges_shown: Option<Vec<(u32, u8)>>,
+}
+
+/// The box round `tris` and `edges`, the triangles and the edges drawn at one placement: whether
+/// it is in view is asked once for both (#42956 review).
+fn round_both([lo, hi]: [[f32; 3]; 2], edges: Option<[[f32; 3]; 2]>) -> [[f32; 3]; 2] {
+    match edges {
+        // Not `f32::min`, which drops a NaN: triangles of no finite box are never left out.
+        Some([l, h]) => {
+            [std::array::from_fn(|i| if l[i] < lo[i] { l[i] } else { lo[i] }), std::array::from_fn(|i| if h[i] > hi[i] { h[i] } else { hi[i] })]
+        }
+        None => [lo, hi],
+    }
 }
 
 impl InstancedDraw {
@@ -3341,7 +3366,7 @@ impl Batches {
                     look: m.look,
                     closed: m.closed,
                     levels,
-                    bounds: m.tris.bounds,
+                    bounds: round_both(m.tris.bounds, m.edges.as_ref().and_then(|e| e.bounds)),
                     placements,
                     shown: None,
                     edges: m.edges.clone(),
@@ -3799,6 +3824,7 @@ struct Cut {
 
 /// The viewport's pipelines and the scenes uploaded to one device, for one kind of target.
 pub struct Renderer {
+    slope_bias: slope_bias::Pipelines,
     /// Lazily created depth-only pipelines for feedback over a live product image.
     product_depth: Option<product_highlights::DepthPipelines>,
     /// Why the last `prepare` could not upload a scene (the device refused a buffer), if so.
@@ -4008,6 +4034,7 @@ struct Picture {
     moving: Batches,
     moving_on: bool,
     sketch: Batches,
+    grid: Batches,
     highlight: Batches,
     ground_ao_key: Option<(u64, u64, bool, u32, bool)>,
     /// The frame's own ground ([`Frame::ground`]) the receiver was last built for.
@@ -4596,6 +4623,8 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(motions.view()) },
             ],
         });
+        let slope_bias = slope_bias::Pipelines::default();
+        let create_pipeline = |desc: &wgpu::RenderPipelineDescriptor<'_>| slope_bias.create(device, desc);
         let reversed = t.reversed_depth();
         let gain = slope_gain(device.adapter_info().backend);
         let depth = |compare: wgpu::CompareFunction, write: bool| -> Option<wgpu::DepthStencilState> {
@@ -4629,7 +4658,7 @@ impl Renderer {
                         blend: Option<wgpu::BlendState>| {
             let (ds, push) = split_push(ds);
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), buffers: &[Some(buf)], compilation_options: push_options(&push) },
@@ -4651,7 +4680,7 @@ impl Renderer {
         let glass = |label: &str, cull: wgpu::Face| {
             let (ds, push) = see_through_depth();
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -4678,7 +4707,7 @@ impl Renderer {
         let see_through = |label: &str, source: TriSource, cull: Option<wgpu::Face>| {
             let (ds, push) = see_through_depth();
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -4728,7 +4757,7 @@ impl Renderer {
         });
         const IA: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32, 3 => Uint32];
         let image = || {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_image"),
                 layout: Some(&image_layout),
                 vertex: wgpu::VertexState {
@@ -4775,7 +4804,7 @@ impl Renderer {
             immediate_size: 0,
         });
         let ground_ao = || {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_ground_ao"),
                 layout: Some(&solid_layout),
                 vertex: wgpu::VertexState {
@@ -4805,7 +4834,7 @@ impl Renderer {
             let fs = source.fragment(fs);
             let (ds, push) = split_push(ds);
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&solid_layout),
                 vertex: wgpu::VertexState {
@@ -4933,7 +4962,7 @@ impl Renderer {
         // The frame is premultiplied (drawn over transparent black), so it goes over the
         // viewport's background premultiplied; the viewport's depth is left as it is.
         let blit = |entry: &str, samples: u32, depth_stencil: Option<wgpu::DepthStencilState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_ssaa"),
                 layout: Some(&ss_layout),
                 vertex: wgpu::VertexState { module: &ss_module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
@@ -4963,7 +4992,7 @@ impl Renderer {
                 blit("fs", 1, None),
             )
         };
-        let oit = || oit::Pipelines::new(device, &module, &layout, t.format, t.depth, t.samples);
+        let oit = || oit::Pipelines::new(device, &module, &layout, t.format, t.depth, t.samples, &slope_bias);
         let resets = || (window.reversed_depth().then(|| depth_reset_pipeline(device, window)).flatten(), stencil_set_pipeline(device, t));
         let opaque = || pushed(wgpu::CompareFunction::Less, true, FACE_BIAS);
         // One job per fragment shader, the costly part: wgpu compiles a shader for the first
@@ -5039,7 +5068,7 @@ impl Renderer {
             (
                 pipeline("sc_pbr", "vs_pbr", "fs_pbr", pbr_layout(), opaque(), None),
                 pipeline("sc_pbr_palette", "vs_pbr_palette", "fs_pbr", tri_layout(), opaque(), None),
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                create_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("sc_pbr_instanced"),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
@@ -5094,7 +5123,7 @@ impl Renderer {
         let guide_trans = || pipeline("sc_guide_trans", "vs_tri", "fs_tri_all", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha);
         // Each job on a thread of its own where the device allows it: D3D12 compiles every shader
         // as its pipeline is made, which took seconds one after another (#4860).
-        crate::concurrent::scope(device, |jobs| {
+        let mut renderer = crate::concurrent::scope(device, |jobs| {
             let tris = jobs.spawn(tris);
             let caps = jobs.spawn(caps);
             let flat = jobs.spawn(flat);
@@ -5150,7 +5179,7 @@ impl Renderer {
                 let pipe_with = |label: &str, vs: &str, fs: &str, depth_stencil: Option<wgpu::DepthStencilState>, blend: Option<wgpu::BlendState>| {
                     let (depth_stencil, push) = split_push(depth_stencil);
                     let push = face_push(push);
-                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    create_pipeline(&wgpu::RenderPipelineDescriptor {
                         label: Some(label),
                         layout: Some(&layout),
                         vertex: wgpu::VertexState {
@@ -5196,6 +5225,7 @@ impl Renderer {
             environment.set(studio.join());
             Renderer {
                 product_depth: None,
+                slope_bias: slope_bias::Pipelines::default(),
                 refused_upload: None,
                 ao: ao.join(),
                 ground_ao: ground_ao.join(),
@@ -5301,7 +5331,9 @@ impl Renderer {
                 empty: Batches::default(),
                 preview: Batches::default(),
             }
-        })
+        });
+        renderer.slope_bias = slope_bias;
+        renderer
     }
 }
 
@@ -5334,13 +5366,15 @@ pub const FACE_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: FAC
 /// The depth steps of [`FACE_BIAS`]: f32 rounding between a face and what lies on it (the GPU
 /// evaluates planned bodies in f32; edges and overlays come from the CPU).
 pub const FACE_STEPS: i32 = 8;
-/// The pixels of [`FACE_BIAS`]: half a 2 px line, so edges (1.2 px) draw whole on a steep face.
+/// The logical viewport pixels of [`FACE_BIAS`]: half a 2 px line, so edges (1.2 px) draw whole on a steep face.
 /// It is also how far behind a face an edge may show, in that face's own depth per pixel: at 10 m
 /// a pixel is about 9 mm, and a face turned 25° gains 4 mm of depth across it, so a larger value
 /// let a washer 12 mm behind a plate show through it (#1434). A thicker line (a selected edge,
 /// 3.5 px) may lose its outer edge on one side where it lies on a steep face. The section cap,
 /// which writes its own depth, adds the same in the shader.
 pub const FACE_SLOPE: f32 = 1.0;
+/// Offset of U.depth.z, the section cap's slope bias (see `uniform_bytes_placing`).
+const DEPTH_SLOPE_OFFSET: u64 = 4 * (98 + 4 * MAX_SECTION_PLANES as u64);
 /// The model's edges' depth, written before its see-through faces are drawn (`line_depth`): pushed
 /// back as [`FACE_BIAS`] pushes an opaque face, so a see-through face at or behind an edge fails
 /// and leaves the edge crisp, while a see-through face in front of an edge still passes and tints
@@ -5728,6 +5762,7 @@ fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
     cb.product_lights.as_ref().map(|lights| lights.iter().take(21).map(|light| light.map(f32::to_bits)).collect::<Vec<_>>()).hash(&mut h);
     cb.key.hash(&mut h);
     cb.sketch_key.hash(&mut h);
+    cb.grid_key.hash(&mut h);
     cb.hl_key.hash(&mut h);
     cb.pv_key.hash(&mut h);
     cb.pv_hide.hash(&mut h);
@@ -5942,9 +5977,10 @@ impl Renderer {
         if cb.product {
             let _ = res.prepare_product_geometry(device, queue, cb);
             res.product.sort_glass(queue, cb.back);
+            res.prepare_images(device, queue, cb);
             // The product picture goes through the window's pass too: offscreen when the targets
             // differ or it is drawn smaller, else straight into the window's pass.
-            res.pic.ss_ready = (isolated || res.window_differs() || cb.ssaa != 1.0) && res.supersample(device, encoder, cb, false);
+            res.pic.ss_ready = (isolated || res.window_differs() || cb.ssaa != 1.0) && res.supersample(device, queue, encoder, cb, false);
             res.pic.ss_key = (res.pic.ss_ready && res.refused_upload.is_none()).then_some(key);
             return;
         }
@@ -6005,6 +6041,7 @@ impl Renderer {
             None => {}
         }
         uploads.push(res.pic.sketch.take(device, queue, &res.uniform, &res.uniform_bgl, cb.sketch_key, &cb.sketch_slot, None, oit));
+        uploads.push(res.pic.grid.take(device, queue, &res.uniform, &res.uniform_bgl, cb.grid_key, &cb.grid_slot, None, oit));
         // The highlight evaluates plans of its own where the model has none to draw again (in
         // Wireframe, a whole lit body's faces).
         let tess = res.tess.as_ref().map(|t| (t, &mut *encoder));
@@ -6112,31 +6149,36 @@ impl Renderer {
                 .collect();
         res.ao.prepare(device, encoder, cb.ao_radius, cb.size_px, res.target.reversed_depth(), &layers, res.timer.as_ref());
         // Images: upload new or changed textures, drop removed ones, rebuild the quads.
-        res.textures.retain(|id, _| cb.images.iter().any(|i| i.id == *id));
-        res.quads.clear();
-        for img in &cb.images {
-            if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
-                let Some(bind) = res.uniform_bgl.image.bind(device, queue, img) else { continue };
-                res.textures.insert(img.id, (img.version, bind));
-            }
-            let bytes = image_vertices(img);
-            if bytes.is_empty() {
-                continue;
-            }
-            if let Some(b) = upload(device, "sc_image_quad", &bytes, IMG_SIZE) {
-                res.quads.push((img.id, b));
-            }
-        }
+        res.prepare_images(device, queue, cb);
         res.clouds.prepare(device, queue, &res.cloud_pipes, &cb.clouds);
         res.pic.ss_ready = own.is_some();
         if let Some(size) = own {
-            res.draw_own_frame(encoder, cb, size, see_through);
+            res.draw_own_frame(device, queue, encoder, cb, size, see_through);
         }
         res.frames += 1;
         res.build_depth_pyramid(device, queue, encoder, cb);
         // A picture drawn with occlusion is not cached: an identical frame would reuse it before
         // the cull could draw a placement the previous pyramid hid.
         res.pic.ss_key = (res.pic.ss_ready && res.refused_upload.is_none() && !used_history).then_some(key);
+    }
+
+    /// Upload new or changed `cb.images` textures, drop removed ones, and rebuild the quads.
+    fn prepare_images(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cb: &Frame) {
+        self.textures.retain(|id, _| cb.images.iter().any(|i| i.id == *id));
+        self.quads.clear();
+        for img in &cb.images {
+            if self.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
+                let Some(bind) = self.uniform_bgl.image.bind(device, queue, img) else { continue };
+                self.textures.insert(img.id, (img.version, bind));
+            }
+            let bytes = image_vertices(img);
+            if bytes.is_empty() {
+                continue;
+            }
+            if let Some(b) = upload(device, "sc_image_quad", &bytes, IMG_SIZE) {
+                self.quads.push((img.id, b));
+            }
+        }
     }
 
     /// Draw the frame into `pass` within `viewport` (x, y, width, height in physical pixels):
@@ -6328,6 +6370,10 @@ impl Renderer {
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         lines(pass, &res.overlay, &m.under);
         in_moving(pass, &|pass, mv| lines(pass, &res.overlay, &mv.under));
+        if !cb.product {
+            pass.set_bind_group(0, scene_bind(&res.pic.grid, &res.bind), &[]);
+            lines(pass, &res.overlay, &res.pic.grid.under);
+        }
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         lines(pass, &res.overlay, &sk.under);
         pass.set_bind_group(1, &res.access_bind, &[]);
@@ -6609,7 +6655,7 @@ impl Renderer {
         if !cb.product && cb.ao_radius > 0.0 {
             tris(pass, &res.ground_ao, &m.ground_ao);
         }
-        for (id, q) in res.quads.iter().filter(|_| !cb.product) {
+        for (id, q) in &res.quads {
             if let Some((_, bind)) = res.textures.get(id) {
                 pass.set_pipeline(&res.image);
                 pass.set_bind_group(1, bind, &[]);
@@ -7036,10 +7082,88 @@ impl Renderer {
         Some(size)
     }
 
+    /// Select the depth bias for the actual offscreen raster, including a fitted frame.
+    fn select_slope_bias(&mut self, device: &wgpu::Device, scale: slope_bias::Scale) {
+        let mut pipelines = vec![
+            &mut self.tri,
+            &mut self.tri_planned,
+            &mut self.tri_instanced,
+            &mut self.tri_instanced_flat,
+            &mut self.tri_hl,
+            &mut self.tri_hl_hover,
+            &mut self.tri_hl_selected,
+            &mut self.tri_hl_hover_built,
+            &mut self.tri_hl_hover_instanced,
+            &mut self.tri_hl_hover_instanced_flat,
+            &mut self.tri_hl_selected_built,
+            &mut self.tri_hl_instanced,
+            &mut self.tri_hl_instanced_flat,
+            &mut self.tri_hl_planned,
+            &mut self.pbr,
+            &mut self.pbr_palette,
+            &mut self.pbr_instanced,
+            &mut self.faded,
+            &mut self.glass_far,
+            &mut self.glass_near,
+            &mut self.ghost,
+            &mut self.preview_over,
+            &mut self.line_depth,
+            &mut self.glass_far_instanced.0,
+            &mut self.glass_far_instanced.1,
+            &mut self.glass_near_instanced.0,
+            &mut self.glass_near_instanced.1,
+            &mut self.trans_instanced.0,
+            &mut self.trans_instanced.1,
+        ];
+        pipelines.extend(&mut self.tri_whole);
+        for cut in [&mut self.tri_cut, &mut self.tri_cut_planned, &mut self.tri_cut_instanced, &mut self.tri_cut_instanced_flat].into_iter().flatten()
+        {
+            pipelines.push(&mut cut.rest);
+        }
+        if let Some(edges) = &mut self.edge_pipes {
+            pipelines.push(&mut edges.depth);
+        }
+        if let Some(oit) = &mut self.oit {
+            pipelines.extend([&mut oit.built, &mut oit.planned, &mut oit.instanced, &mut oit.instanced_flat]);
+        }
+        if let Some(depth) = &mut self.product_depth {
+            pipelines.extend(depth.slope_pipelines());
+        }
+        self.slope_bias.select(device, &mut pipelines, scale);
+    }
+
+    fn draw_own_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        cb: &Frame,
+        size: [u32; 2],
+        see_through: bool,
+    ) {
+        let scale = slope_bias::Scale::for_raster(device.adapter_info().backend, cb.size_px, size);
+        if scale == slope_bias::Scale::ONE {
+            self.draw_own_frame_inner(encoder, cb, size, see_through);
+            return;
+        }
+        self.select_slope_bias(device, scale);
+        // The cap computes the same depth slope with fragment derivatives. Its uniform still
+        // carries the logical viewport size for line expansion and section hatching.
+        let slope = (FACE_SLOPE * self.slope_gain * scale.factor()).to_le_bytes();
+        queue.write_buffer(&self.uniform, DEPTH_SLOPE_OFFSET, &slope);
+        if self.pic.moving_on {
+            queue.write_buffer(&self.moving_uniform, DEPTH_SLOPE_OFFSET, &slope);
+        }
+        self.draw_own_frame_inner(encoder, cb, size, see_through);
+        // A subsequent direct draw, including the fallback after an allocation refusal, uses
+        // the original hardware pipelines. Offscreen commands retain their selected pipelines.
+        self.select_slope_bias(device, slope_bias::Scale::ONE);
+    }
+
     /// Draw `cb` into the frame [`Renderer::own_frame`] made, of `size` pixels: the model with its
     /// see-through surfaces (order-independent transparency, where the device takes it), and what
     /// is drawn over them.
-    fn draw_own_frame(&mut self, encoder: &mut wgpu::CommandEncoder, cb: &Frame, size: [u32; 2], see_through: bool) {
+    fn draw_own_frame_inner(&mut self, encoder: &mut wgpu::CommandEncoder, cb: &Frame, size: [u32; 2], see_through: bool) {
         let Some(ss) = &self.pic.ss else { return };
         let depth_format = self.target.depth;
         let stencil = depth_format.is_some_and(|f| f.has_stencil_aspect());
@@ -7103,9 +7227,9 @@ impl Renderer {
     /// [`Renderer::own_frame`] and [`Renderer::draw_own_frame`] in one go: `false` when the frame
     /// cannot be drawn into one of its own (too small a gain, a zero-sized viewport, a refusal),
     /// and is drawn as usual.
-    fn supersample(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, cb: &Frame, see_through: bool) -> bool {
+    fn supersample(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, cb: &Frame, see_through: bool) -> bool {
         let Some(size) = self.own_frame(device, encoder, cb, see_through) else { return false };
-        self.draw_own_frame(encoder, cb, size, see_through);
+        self.draw_own_frame(device, queue, encoder, cb, size, see_through);
         true
     }
 
@@ -8103,6 +8227,7 @@ mod tests {
             ("capture_background", crate::capture::BACKGROUND_SHADER, 330),
         ];
         let mut saw_invariant_vertex = 0usize;
+        let mut saw_line_vertex = 0usize;
         let mut saw_fragment = 0usize;
         for (name, source, version) in shaders {
             let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
@@ -8150,10 +8275,37 @@ mod tests {
                         ep.name
                     );
                 }
+                // Intel Ivy Bridge OpenGL 4.0 (`ig7icd64.dll`) corrupts subsequent UI draws when
+                // `vs_line` / `vs_line_lit` spills registers via local stack arrays (`float[6]`).
+                if name == "viewport" && matches!(ep.name.as_str(), "vs_line" | "vs_line_lit") {
+                    assert!(
+                        !glsl_out.contains("float[6]"),
+                        "{name}::{} allocates a local `float[6]` stack array (triggers Intel Ivy Bridge GL 4.0 spill bug):\n{glsl_out}",
+                        ep.name
+                    );
+                    saw_line_vertex += 1;
+                }
             }
         }
+        let line =
+            super::SHADER.split("fn line_vertex_as(").nth(1).and_then(|rest| rest.split("\n}").next()).expect("line_vertex_as in viewport shader");
+        assert_eq!(line.matches("octahedral(").count(), 2, "decode both normals once: Intel HD 4000 spills otherwise");
+        assert_eq!(line.matches("turned_by(").count(), 2, "turn both normals once: Intel HD 4000 spills otherwise");
         assert_eq!(saw_invariant_vertex, 4);
+        assert_eq!(saw_line_vertex, 2);
         assert!(saw_fragment > 0);
+    }
+
+    /// The zebra's reflection sends what it did before the isophotes, whose switch is the fourth
+    /// value and whose light takes the bars' place.
+    #[test]
+    fn isophotes_are_a_switch_in_the_zebra_uniform() {
+        use super::Vec3;
+        use solidcraft_viewport::AnalysisMode as A;
+        let zebra = A::Zebra { stripes: 12.0, direction: Vec3::new(0.0, 0.0, 1.0), width: 0.5 };
+        assert_eq!(super::analysis_uniform(Some(zebra), None), [1.0, 12.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let isophotes = A::Isophotes { stripes: 12.0, light: Vec3::new(0.0, -0.5, 0.25) };
+        assert_eq!(super::analysis_uniform(Some(isophotes), None), [1.0, 12.0, 0.5, 1.0, 0.0, -0.5, 0.25, 0.0]);
     }
 
     /// The ambient occlusion sample count rides in the uniform's `ao.y`, beside the radius, kept
@@ -8203,8 +8355,10 @@ mod tests {
         let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
         let uniform = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("U")).unwrap().1;
-        let naga::TypeInner::Struct { span, .. } = &uniform.inner else { panic!("U is a uniform struct") };
+        let naga::TypeInner::Struct { span, members } = &uniform.inner else { panic!("U is a uniform struct") };
         assert_eq!(u64::from(*span), super::UNIFORM_SIZE);
+        let depth = members.iter().find(|member| member.name.as_deref() == Some("depth")).unwrap();
+        assert_eq!(u64::from(depth.offset) + 8, super::DEPTH_SLOPE_OFFSET);
         let mut frame = cached_frame();
         let previous = super::frame_key(&frame);
         frame.product_lights = Some(vec![[0.0; 16]]);
@@ -8285,6 +8439,8 @@ mod tests {
             slot: slot(),
             sketch_key: 2,
             sketch_slot: slot(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: 3,
             hl_slot: slot(),
             pv_key: 4,
@@ -8518,6 +8674,7 @@ mod tests {
             ("product", key(|f| f.product = true)),
             ("model", key(|f| f.key += 1)),
             ("sketch", key(|f| f.sketch_key += 1)),
+            ("grid", key(|f| f.grid_key += 1)),
             ("highlight", key(|f| f.hl_key += 1)),
             ("preview", key(|f| f.pv_key += 1)),
             ("preview hidden", key(|f| f.pv_hide = true)),
@@ -9065,6 +9222,59 @@ mod glass_tests {
         }
     }
 
+    /// A selected profile's fill is drawn twice (#36849): most of it behind the bodies (`trans`) and a
+    /// quarter of it through them (`xray`). With nothing in front, the two make the whole colour; under a
+    /// body, only the quarter shows. Skipped without a GPU.
+    #[test]
+    fn a_fill_drawn_behind_and_through_is_faint_only_under_a_body() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], add: fn(&mut GpuScene, [f32; 3], PaletteIndex)| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for p in [at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0), at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)] {
+                add(sc, p, c);
+            }
+        };
+        // The eye looks down from +z: the face the profile lies on at z 0, and a body over it at z 10.
+        let model = |cover: bool| {
+            let mut sc = GpuScene::default();
+            for z in if cover { [0.0, 10.0].as_slice() } else { &[0.0] } {
+                square(&mut sc, *z, [128, 128, 128, 255], |sc, p, c| sc.tri(p, [0.0, 0.0, 1.0], c));
+            }
+            sc
+        };
+        // The whole fill drawn once, over everything.
+        let once = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [26, 84, 167, 255], |sc, p, c| sc.xray_tri(p, [0.0, 0.0, 1.0], c));
+            Some(sc)
+        };
+        let pick = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [26, 84, 167, 255], |sc, p, c| sc.trans_tri(p, [0.0, 0.0, 1.0], c));
+            square(&mut sc, 0.1, [26, 84, 167, 64], |sc, p, c| sc.xray_tri(p, [0.0, 0.0, 1.0], c));
+            Some(sc)
+        };
+        for oit in [false, true] {
+            let pixel = |cover: bool, highlight: Option<GpuScene>| {
+                let layers = [highlight, None];
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(cover), GpuScene::default(), layers, oit, 1, [0.0; 4])
+            };
+            let [Some(whole), Some(open), Some(covered), Some(body)] =
+                [pixel(false, once()), pixel(false, pick()), pixel(true, pick()), pixel(true, None)]
+            else {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+                return;
+            };
+            assert!(whole[0].abs_diff(body[0]) > 40, "the fill and the body differ: {whole:?}, {body:?}");
+            for i in 0..3 {
+                let [whole, open, covered, body] = [whole, open, covered, body].map(|p| f64::from(p[i]));
+                assert!((open - whole).abs() <= 2.0, "whole in the open (oit {oit}, channel {i}): {open}, expected {whole}");
+                let quarter = body + (whole - body) * 64.0 / 255.0;
+                assert!((covered - quarter).abs() <= 2.0, "faint under a body (oit {oit}, channel {i}): {covered}, expected {quarter}");
+            }
+        }
+    }
+
     /// The sketch an Extrude grows from, drawn on top (its lines in `overlay`), stays over the
     /// preview of the extrude while its profile is picked and x-rayed: the preview's faces drawn
     /// again over the pick came after the sketch's lines and covered them, so the sketch went as
@@ -9195,6 +9405,29 @@ mod glass_tests {
         let shadow = renderer.pic.shadow.as_ref().expect("the ground shadow is drawn");
         assert!(!shadow.kept.first_is_shared(), "the quad has a buffer of its own on a fresh shadow");
         assert_eq!(shadow.kept.made, 2, "one buffer for the quad, one for the placements");
+    }
+
+    /// #42956 review: a mesh drawn in several looks has its edges drawn with one of its parts. That
+    /// part's placement is in view where any of the edges are, not only where its own triangles are.
+    #[test]
+    fn a_placement_is_in_view_where_its_edges_reach() {
+        let (a, b, c) = (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let far = Vec3::new(40.0, -2.0, 7.0);
+        let mesh = cad_mesh::Mesh {
+            positions: vec![a, b, c],
+            normals: vec![Vec3::Z; 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            edges: vec![vec![a, b], vec![b, far], vec![a, Vec3::new(0.0, 0.0, 900.0)]],
+            ..Default::default()
+        };
+        let tris = SharedTris::new(&mesh).bounds;
+        let edges = SharedEdges::new(&mesh, |i| i < 2, Vec::new()).bounds;
+        assert_eq!(edges, Some([[0.0, -2.0, 0.0], [40.0, 0.0, 7.0]]), "the shown edges alone");
+        assert_eq!(round_both(tris, edges), [[0.0, -2.0, 0.0], [40.0, 1.0, 7.0]]);
+        assert_eq!(round_both(tris, SharedEdges::new(&mesh, |_| false, Vec::new()).bounds), tris);
+        let unknown = round_both([[f32::NAN; 3]; 2], edges);
+        assert!(unknown.iter().flatten().all(|x| x.is_nan()), "a box of no finite size stays one: {unknown:?}");
     }
 
     /// #25519: the eye looks down on an edge at an inner corner of a face that looks down, as where
@@ -9412,6 +9645,97 @@ mod glass_tests {
         let [s1, t1] = tile.uv([3.0 + tile.length_mm, 0.25]);
         assert!((s1 - s0 - 1.0).abs() < 1e-5 && t0 == t1, "{s0} {s1}");
         assert!((t0 - 0.625).abs() < 1e-6);
+    }
+
+    /// A product preview frame (`Frame::product == true`) draws `Frame::images` quads (such as
+    /// face decals and live plugin screens) over product faces, rather than filtering them out.
+    #[test]
+    fn product_frame_draws_frame_images_over_product_faces() {
+        const SIZE: u32 = 64;
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let depth = crate::depth_format(&device, true);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let render = |images: Vec<GpuImage>| {
+            let mut r = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false }, None);
+            let mut b = BlockBuilder::default();
+            let p = [[-20.0_f32, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+            b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
+            let scene = GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[40, 80, 210, 255]])),
+                blocks: vec![SceneBlock { key: 7, bytes: b.freeze() }],
+                ..GpuScene::default()
+            };
+            let frame = Frame {
+                hover_body: None,
+                product_lights: None,
+                product: true,
+                upload_error: None,
+                key: 1,
+                slot: Arc::new(Mutex::new(Some(scene))),
+                sketch_key: 0,
+                sketch_slot: Default::default(),
+                grid_key: 0,
+                grid_slot: Default::default(),
+                hl_key: 0,
+                hl_slot: Default::default(),
+                pv_key: 0,
+                pv_slot: Default::default(),
+                pv_hide: false,
+                preview_bounds: None,
+                view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],
+                turned_depth: None,
+                back: [0.0, 0.0, 1.0],
+                size_px: [SIZE as f32; 2],
+                clip: [[0.0; 4]; super::MAX_SECTION_PLANES],
+                clip_hatch: [0; super::MAX_SECTION_PLANES],
+                cap: [0.0; 4],
+                images,
+                clouds: Vec::new(),
+                analysis: [0.0; 8],
+                analysis_colors: [0.0; 44],
+                access: None,
+                outline: false,
+                eye: [0.0, 0.0, 100.0, 0.0],
+                ao_radius: 0.0,
+                ao_samples: crate::view::AO_SAMPLES,
+                coarse_lod_px: None,
+                edge_px: crate::view::EDGE_PX,
+                occlusion: false,
+                sky: [0.0; 4],
+                ssaa: 1.0,
+                hover_tint: [0.0; 3],
+                selection_all: false,
+                selection_tint: [0.0; 3],
+                hatch: Default::default(),
+                moving: None,
+                motions: Default::default(),
+                ground: None,
+            };
+            let bytes = render_frame(&mut r, &device, &queue, &frame, true);
+            let i = ((SIZE / 2) * SIZE + (SIZE / 2)) as usize * 4;
+            [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+        };
+        let plain = render(Vec::new());
+        assert!(plain[2] > plain[0], "plain product face should be blue, got {plain:?}");
+        let decal = GpuImage {
+            id: 42,
+            version: 1,
+            size: [2, 2],
+            rgba: Arc::new([230, 30, 30, 255].repeat(4)),
+            corners: [[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]],
+            opacity: 1.0,
+            region: None,
+            moved_by: Vec::new(),
+            tiled: false,
+        };
+        let with_decal = render(vec![decal]);
+        assert!(
+            u16::from(with_decal[0]) > u16::from(with_decal[2]) + 80,
+            "product frame must draw decal quad pixels: plain={plain:?}, with_decal={with_decal:?}"
+        );
     }
 
     /// A product scene whose PBR material changes (the same blocks, another material table)
@@ -9639,6 +9963,8 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 2,
             sketch_slot: Arc::new(Mutex::new(Some(sketch))),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: if highlight.is_some() { 3 } else { 0 },
             hl_slot: Arc::new(Mutex::new(highlight)),
             pv_key: if preview.is_some() { 4 } else { 0 },
@@ -9851,6 +10177,8 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 0,
             sketch_slot: none(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: 0,
             hl_slot: none(),
             pv_key: 0,
@@ -9939,8 +10267,8 @@ mod glass_tests {
     }
 
     /// A raised line lying on a sloping face shows its whole width however finely the frame is
-    /// supersampled. The faces' own push back shrinks with the frame's pixels, so a plain line
-    /// loses part of its width there (a Form's patch lines broke into dashes).
+    /// supersampled. Face bias covers ordinary edges, but a thick highlight still needs its
+    /// own lift on steep faces. Keep both the narrow Form line and the thick highlight covered.
     #[test]
     fn a_raised_line_on_a_sloping_face_stays_whole_when_supersampled() {
         let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
@@ -9959,7 +10287,7 @@ mod glass_tests {
             OnTop,
         }
         let mut key = 0;
-        let mut drawn = |tilt: f32, ssaa: f32, line: Line| -> i64 {
+        let mut drawn = |tilt: f32, ssaa: f32, width: f32, line: Line| -> i64 {
             let slope = tilt.to_radians().tan();
             let normal = [0.0, -tilt.to_radians().sin(), tilt.to_radians().cos()];
             let mut scene = GpuScene::default();
@@ -9970,9 +10298,12 @@ mod glass_tests {
             let ends = [[-4.0, 0.4, 0.4 * slope], [4.0, 0.7, 0.7 * slope]];
             match line {
                 Line::None => {}
-                Line::Plain => scene.line(ends[0], ends[1], black, 1.4, false),
-                Line::Raised => scene.lifted_line(ends[0], ends[1], black, 1.4, [[0.0; 3]; 2]),
-                Line::OnTop => scene.line(ends[0], ends[1], black, 1.4, true),
+                Line::Plain => scene.line(ends[0], ends[1], black, width, false),
+                Line::Raised => {
+                    let normals = if width > 2.0 { [normal; 2] } else { [[0.0; 3]; 2] };
+                    scene.lifted_line(ends[0], ends[1], black, width, normals)
+                }
+                Line::OnTop => scene.line(ends[0], ends[1], black, width, true),
             }
             key += 1;
             let mut frame = test_frame(scene, ssaa);
@@ -9981,14 +10312,20 @@ mod glass_tests {
         };
         for tilt in [0.0, 45.0, 70.0, 80.0] {
             for ssaa in [1.0, 2.0] {
-                let bare = drawn(tilt, ssaa, Line::None);
-                let whole = bare - drawn(tilt, ssaa, Line::OnTop);
-                assert!(whole > 1000, "tilt {tilt}, {ssaa}x: the line itself ({whole})");
-                let raised = bare - drawn(tilt, ssaa, Line::Raised);
-                assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: {raised} of {whole} drawn");
-                if tilt > 60.0 && ssaa > 1.0 {
-                    let plain = bare - drawn(tilt, ssaa, Line::Plain);
-                    assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: a plain line is whole too, so this shows nothing: {plain} of {whole}");
+                for width in [1.4, 3.5] {
+                    let bare = drawn(tilt, ssaa, width, Line::None);
+                    let whole = bare - drawn(tilt, ssaa, width, Line::OnTop);
+                    assert!(whole > 1000, "tilt {tilt}, {ssaa}x, {width} px: the line itself ({whole})");
+                    let raised = bare - drawn(tilt, ssaa, width, Line::Raised);
+                    assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x, {width} px: {raised} of {whole} drawn");
+                    if tilt > 60.0 && ssaa > 1.0 {
+                        let plain = bare - drawn(tilt, ssaa, width, Line::Plain);
+                        if width > 2.0 {
+                            assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: the thick line needs a lift: {plain} of {whole}");
+                        } else {
+                            assert!(plain * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: the ordinary line draws whole: {plain} of {whole}");
+                        }
+                    }
                 }
             }
         }
@@ -10006,6 +10343,119 @@ mod glass_tests {
         scene.tri([5.0, -5.0, 0.0], [0.0, 0.0, 1.0], color);
         scene.tri([0.0, 5.0, 0.0], [0.0, 0.0, 1.0], color);
         scene
+    }
+
+    #[test]
+    fn perspective_floor_lighting_stays_stable_across_level_view() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        // The eye stays above this Z-up face for every camera pitch.
+        let mut scene = GpuScene::default();
+        let ink = scene.color([195, 155, 105, 255]);
+        let corners = [[-2.0, 2.0, -1.0], [2.0, 2.0, -1.0], [2.0, 6.0, -1.0], [-2.0, 6.0, -1.0]];
+        for i in [0, 1, 2, 0, 2, 3] {
+            scene.tri(corners[i], [0.0, 0.0, 1.0], ink);
+        }
+        let mut renderer = Renderer::new(&device, target, None);
+        let mut frame = test_frame(scene, 1.0);
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let (near, far) = (0.1f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        for ao_radius in [0.0, 0.4] {
+            frame.ao_radius = ao_radius;
+            let mut reference: Option<f32> = None;
+            for pitch in [-0.025f32, 0.025] {
+                let (s, c) = pitch.sin_cos();
+                frame.back = [0.0, -c, s];
+                frame.view_proj = [[1.0, 0.0, 0.0, 0.0], [0.0, s, -a * c, c], [0.0, c, a * s, -s], [0.0, 0.0, b, 0.0]];
+                let pixels = render_frame(&mut renderer, &device, &queue, &frame, true);
+                let mut sum = 0.0;
+                for y in 40..44 {
+                    for x in 29..35 {
+                        let at = (y * 64 + x) * 4;
+                        assert_ne!(&pixels[at..at + 3], &[255; 3]);
+                        sum += f32::from(pixels[at]);
+                    }
+                }
+                let mean = sum / 24.0;
+                assert!(mean > 100.0, "AO={ao_radius}, pitch={pitch}, mean red={mean}");
+                if let Some(first) = reference {
+                    assert!((mean - first).abs() < 15.0, "AO={ao_radius}, pitch={pitch}, mean={mean}, first={first}");
+                } else {
+                    reference = Some(mean);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn perspective_bore_has_no_false_silhouette_stripes() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        // A smooth, inward-facing cylindrical wall, viewed from a point on its axis.
+        // No point on that wall is tangent to the perspective ray from the eye.
+        let mut scene = GpuScene::default();
+        let ink = scene.color([195, 155, 105, 255]);
+        let vertex = |segment: u32, z: f32| {
+            let angle = segment as f32 * std::f32::consts::TAU / 64.0;
+            let (s, c) = angle.sin_cos();
+            ([c, s, z], [-c, -s, 0.0])
+        };
+        for segment in 0..64 {
+            let a = vertex(segment, -6.0);
+            let b = vertex(segment + 1, -6.0);
+            let c = vertex(segment + 1, -2.0);
+            let d = vertex(segment, -2.0);
+            for (p, n) in [a, c, b, a, d, c] {
+                scene.tri(p, n, ink);
+            }
+        }
+        let mut renderer = Renderer::new(&device, target, None);
+        let mut frame = test_frame(scene, 1.0);
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let (near, far) = (0.1f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        let (s, c) = 0.1f32.sin_cos();
+        frame.back = [s, 0.0, c];
+        frame.view_proj = [[c, 0.0, a * s, -s], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, a * c, -c], [0.0, 0.0, b, 0.0]];
+
+        let plain = render_frame(&mut renderer, &device, &queue, &frame, true);
+        frame.outline = true;
+        let outlined = render_frame(&mut renderer, &device, &queue, &frame, true);
+        // Points inside the wall's projection, near the two false silhouettes
+        // produced by the old centre-ray test; away from either open end.
+        for y in [21, 22, 23, 40, 41, 42] {
+            let at = (y * 64 + 35) * 4;
+            assert_ne!(&plain[at..at + 3], &[255; 3]);
+            assert!(
+                plain[at..at + 3].iter().zip(&outlined[at..at + 3]).all(|(a, b)| a.abs_diff(*b) <= 2),
+                "false silhouette at (35, {y}): plain={:?}, outlined={:?}",
+                &plain[at..at + 3],
+                &outlined[at..at + 3],
+            );
+        }
     }
 
     #[test]

@@ -183,7 +183,7 @@ pub(crate) fn entries(ids: Vec<String>) -> Vec<String> {
 /// them out unless their exact id is typed.
 pub(crate) fn listed(app: &SolveApp, c: &solidcraft_engine::CommandSpec) -> bool {
     crate::workspace::destination(c).is_some()
-        || !needs_values(c.id)
+        || !(needs_values(c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id))
         || app.starts_its_own_way(c.id)
         || crate::drawing_workspace::can_open_options(c.id)
 }
@@ -200,6 +200,30 @@ fn refresh_hidden(app: &mut SolveApp) {
         app.sbox.hidden = Some((app.session.revision, hidden));
     }
 }
+
+/// Commands that refuse to run without values although their input schema requires none: the
+/// schema leaves each key optional, the command wants one of them. Picking one from search only
+/// fails, so search leaves them out as it does the others.
+const NEEDS_ONE_OF_SEVERAL: &[&str] = &[
+    "assembly.bom.item.set",
+    "body.edge_lines",
+    "body.mass",
+    "body.triangle_edges",
+    "browser.find",
+    "browser.group",
+    "browser.reparent",
+    "component.copy_bodies",
+    "config.rule",
+    "document.metadata.remove",
+    "inspect.section.measure",
+    "library.entry.update",
+    "occurrence.reparent",
+    "solid.loft.handles",
+    "surface.loft.handles",
+    "tab.view.activate",
+    "view.isolate_others",
+    "view.pick",
+];
 
 /// Whether command `id` refuses to run without values: its input schema requires a key. A
 /// command without a schema yet (`schema/unconverted.txt`) counts as running without, so search
@@ -319,7 +343,8 @@ pub(crate) fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
     Some((id, result))
 }
 
-fn closest(query: &str) -> Option<&'static str> {
+/// The label nearest a query that matched nothing, among the commands search lists.
+fn closest(query: &str, hidden: &BTreeSet<&str>) -> Option<&'static str> {
     let q: Vec<_> = query.trim().to_lowercase().chars().take(128).collect();
     let limit = match q.len() {
         0..=2 => return None,
@@ -328,6 +353,7 @@ fn closest(query: &str) -> Option<&'static str> {
     };
     command_specs()
         .into_iter()
+        .filter(|c| !hidden.contains(c.id))
         .map(|c| {
             let label = solidcraft_ui_text::tr_command(c.id, c.label);
             (edit_distance(&q, label), label)
@@ -663,7 +689,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                         ui.add_space(t.space_16);
                                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                                             ui_kit::text(ui, &tr!("search.no_match", query = &query), ui_kit::Text::Heading("search_no_match"));
-                                            if let Some(label) = closest(&query) {
+                                            let hidden = app.sbox.hidden.as_ref().map(|(_, hidden)| hidden.clone()).unwrap_or_default();
+                                            if let Some(label) = closest(&query, &hidden) {
                                                 ui_kit::text(
                                                     ui,
                                                     &tr!("search.suggest", label = label),
@@ -808,7 +835,9 @@ mod tests {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let hidden = hidden_now(&app);
         for c in command_specs() {
-            let keeps = crate::workspace::destination(c).is_some() || crate::tools::Tool::for_command(c.id).is_some() || !needs_values(c.id);
+            let keeps = crate::workspace::destination(c).is_some()
+                || crate::tools::Tool::for_command(c.id).is_some()
+                || !(needs_values(c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id));
             if keeps {
                 assert!(!hidden.contains(c.id), "{} has a ribbon place, a tool or needs no values, but search leaves it out", c.id);
             }
@@ -819,6 +848,37 @@ mod tests {
         // The window works the set out once per revision of the design.
         refresh_hidden(&mut app);
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
+    }
+
+    /// A command that wants one of several values, none of them required by its schema, fails
+    /// when picked, whatever is selected: search leaves it out, and its exact id still finds it.
+    #[test]
+    fn search_leaves_out_commands_that_only_fail_without_values() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        let body = solidcraft_engine::Sel::Body { name: "Body1".into() };
+        let hidden = hidden_now(&app);
+        let mut wrong = Vec::new();
+        for id in NEEDS_ONE_OF_SEVERAL {
+            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is a command");
+            if !hidden.contains(id) {
+                wrong.push(format!("search offers {id}"));
+            }
+            if !search(&app, id).iter().any(|row| row.0 == *id) {
+                wrong.push(format!("the exact id {id} is not found"));
+            }
+            app.session.selection = vec![body.clone()];
+            app.status = None;
+            app.start(id);
+            if !app.status.as_ref().is_some_and(|s| s.2) {
+                wrong.push(format!("{id} does something with a body selected"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(search(&app, "move to component").iter().all(|row| !row.0.ends_with(".reparent")));
+        // Nor is a command search leaves out offered as what was meant.
+        assert_eq!(closest("move to component", &BTreeSet::new()), Some("Move to Component"));
+        assert_eq!(closest("move to component", &hidden), None);
     }
 
     /// In the Drawing workspace, picking a drawing command that opens its options panel does
@@ -1401,8 +1461,8 @@ mod tests {
         assert_eq!(command_score("mesure", "Remove Surface Binding"), 0);
         assert!(command_score("mesure", "Measure") > 0);
         assert!(command_score("ppl", "Press Pull") > 0);
-        assert_eq!(closest("xyzzy nothing"), None);
-        assert_eq!(closest("fliet"), Some("Fillet"));
+        assert_eq!(closest("xyzzy nothing", &BTreeSet::new()), None);
+        assert_eq!(closest("fliet", &BTreeSet::new()), Some("Fillet"));
     }
 
     #[test]
@@ -1415,7 +1475,7 @@ mod tests {
         assert_eq!(h.app.sbox.text.chars().count(), MAX_QUERY);
         assert!(crate::scenario::rect_of("ribbon:search_popup").unwrap().is_finite());
         assert!(crate::scenario::handles("menu:").len() <= MAX_RESULTS);
-        assert_eq!(closest("fliet"), Some("Fillet"));
+        assert_eq!(closest("fliet", &BTreeSet::new()), Some("Fillet"));
         h.call("ui.palette", json!({"open":false}));
         assert!(!h.app.ui.palette_open);
     }

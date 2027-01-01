@@ -13,6 +13,7 @@ use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{CurveKind, Result, Sketch, SketchError};
+use crate::wire_solve::{WireConstraint, WireConstraintKind};
 
 /// Longest formula or range expression an equation curve takes (characters).
 pub const MAX_EQUATION_TEXT: usize = 1024;
@@ -43,12 +44,63 @@ impl VariableUnit {
     }
 }
 
+/// The coordinates an equation curve's formulas give (#35574). The formulas keep their places: the
+/// first is in `x`, the second in `y` and the third in `z`, whatever they are called.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Coordinates {
+    /// x, y and z.
+    #[default]
+    Cartesian,
+    /// rho, the distance from the z axis; phi, the angle about it from x; and z. Without z(t) the
+    /// curve is on the sketch plane, in polar coordinates.
+    Cylindrical,
+    /// r, the distance from the origin; theta, the angle from the z axis; and phi, the angle about
+    /// it from x. Always a 3D curve.
+    Spherical,
+}
+
+impl Coordinates {
+    /// The word a command or a design spells it with.
+    pub fn parse(word: &str) -> Option<Coordinates> {
+        match word {
+            "cartesian" => Some(Coordinates::Cartesian),
+            "cylindrical" => Some(Coordinates::Cylindrical),
+            "spherical" => Some(Coordinates::Spherical),
+            _ => None,
+        }
+    }
+
+    /// What the three formulas give, in order.
+    pub fn names(self) -> [&'static str; 3] {
+        match self {
+            Coordinates::Cartesian => ["x", "y", "z"],
+            Coordinates::Cylindrical => ["rho", "phi", "z"],
+            Coordinates::Spherical => ["r", "theta", "phi"],
+        }
+    }
+
+    /// Which of the three formulas give an angle; the others give a length.
+    pub fn angles(self) -> [bool; 3] {
+        match self {
+            Coordinates::Cartesian => [false, false, false],
+            Coordinates::Cylindrical => [false, true, false],
+            Coordinates::Spherical => [false, true, true],
+        }
+    }
+
+    pub fn is_cartesian(&self) -> bool {
+        *self == Coordinates::Cartesian
+    }
+}
+
 /// A curve drawn from formulas: x(t) and y(t) over t from `start` to `end`, or (with `x` left
 /// out) the explicit y = f(x) over x from `start` to `end`. The formulas use the design's
 /// expression language and parameters. The variable is a plain number unless `variable_unit`
 /// says otherwise. Plain angles read degrees unless `radians_trig` preserves the older radians
 /// convention. A formula's result without a unit is in the design's length unit. A `z` formula
-/// (#12662) lifts the curve off the plane into a 3D curve.
+/// (#12662) lifts the curve off the plane into a 3D curve. In cylindrical or spherical
+/// `coordinates` (#35574) the three formulas give distances and angles instead of x, y and z.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EquationCurve {
     /// The fit point spline it places (a curve id of the sketch), or the drawn 3D curve it
@@ -82,11 +134,15 @@ pub struct EquationCurve {
     /// `None`: the design's unit, whatever that is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<String>,
+    /// What the formulas give. Left out of the file for x, y and z.
+    #[serde(default, skip_serializing_if = "Coordinates::is_cartesian")]
+    pub coordinates: Coordinates,
 }
 
 /// The sketch's saved list contains the original flat records for radians curves and tagged
 /// records for degrees curves. Old readers must not mistake a degrees curve for a radians
-/// curve just because they recognise all its formula fields.
+/// curve just because they recognise all its formula fields, nor a distance or an angle for x or
+/// y: a curve in cylindrical or spherical coordinates has a tag of its own (#35574).
 pub(crate) mod saved_equations {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -96,11 +152,16 @@ pub(crate) mod saved_equations {
     #[serde(untagged)]
     enum Saved<T> {
         Degrees { degrees: T },
+        Polar { polar: T },
         Radians(T),
     }
 
     pub fn serialize<S: Serializer>(curves: &[EquationCurve], s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(curves.iter().map(|curve| if curve.radians_trig { Saved::Radians(curve) } else { Saved::Degrees { degrees: curve } }))
+        s.collect_seq(curves.iter().map(|curve| match curve {
+            EquationCurve { coordinates, .. } if !coordinates.is_cartesian() => Saved::Polar { polar: curve },
+            EquationCurve { radians_trig: true, .. } => Saved::Radians(curve),
+            _ => Saved::Degrees { degrees: curve },
+        }))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<EquationCurve>, D::Error> {
@@ -111,6 +172,8 @@ pub(crate) mod saved_equations {
                     degrees.radians_trig = false;
                     degrees
                 }
+                // Its own mark says how it reads plain angles.
+                Saved::Polar { polar } => polar,
                 Saved::Radians(mut curve) => {
                     // An old reader can add a flat curve without a mark while saving a newer file.
                     curve.radians_trig = true;
@@ -275,6 +338,17 @@ impl Sketch {
         Ok(())
     }
 
+    /// The 3D curves whose points their formulas place. Those points are fixed, as a plane
+    /// equation curve's are: no constraint or drag moves them (#45530).
+    pub(crate) fn equation_wires(&self) -> impl Iterator<Item = &str> {
+        self.equations.iter().filter(|e| e.is_3d()).map(|e| e.curve.as_str())
+    }
+
+    /// Whether 3D curve `wire` is one whose points its formulas place.
+    pub fn is_equation_wire(&self, wire: &str) -> bool {
+        self.equation_wires().any(|w| w == wire)
+    }
+
     /// Add a 3D equation curve (#12662): a drawn 3D curve through `at` (fit points, as a 3D
     /// spline's), with `equation` kept beside it. Returns the wire's id. The curve closes
     /// smoothly where its last point is its first again, and its coordinates are the sketch's own
@@ -289,17 +363,85 @@ impl Sketch {
 
     /// Give a 3D equation curve new points (its formulas were edited), keeping its id: the drawn
     /// curve's fit points are replaced (however many the new formulas need) and its polyline is
-    /// made from them again.
+    /// made from them again. What a 3D constraint joins to its start or end stays joined there
+    /// (#45626).
     pub fn replace_equation_wire(&mut self, wire: &str, at: &[Vec3], mut equation: EquationCurve) -> Result<()> {
         let index = self.wire_index(wire).ok_or_else(|| SketchError::Invalid("unknown 3D curve".into()))?;
-        if self.wires.get(index).is_none_or(|w| w.link.is_some()) {
+        let Some(old) = self.wires.get(index).filter(|w| w.link.is_none()).map(|w| w.fit.clone()) else {
             return Err(SketchError::Invalid("a linked 3D curve is not an equation curve".into()));
-        }
+        };
         self.set_equation_wire_fit(index, at)?;
+        self.renumber_equation_wire_constraints(wire, &old, at);
         equation.curve = wire.to_string();
         self.equations.retain(|e| e.curve != wire);
         self.equations.push(equation);
         Ok(())
+    }
+
+    /// The 3D constraints on equation curve `wire`, whose fit points were `old` and are `at` now.
+    /// They name a fit point by its index: those on the start and the end keep to them. With
+    /// another number of points, the ones in between are made again and the constraints on the
+    /// old ones go, as on a plane equation curve ([`Sketch::replace_equation_curve`]).
+    fn renumber_equation_wire_constraints(&mut self, wire: &str, old: &[Vec3], at: &[Vec3]) {
+        let closed = |fit: &[Vec3]| fit.len() > 2 && fit.first() == fit.last();
+        // A closed curve's end is its start, so what is joined there stays at the start when the
+        // curve opens; the new end is free, as a plane curve's is.
+        let opens = closed(old) && !closed(at);
+        let old_end = old.len().saturating_sub(1);
+        let end = if opens { 0 } else { at.len().saturating_sub(1) };
+        let mut kept: Vec<WireConstraint> = Vec::with_capacity(self.wire_constraints.len());
+        for mut c in std::mem::take(&mut self.wire_constraints) {
+            let mut names_end = false;
+            let holds = c.kind.named_points_mut().into_iter().filter(|p| p.wire == wire).all(|p| match p.index {
+                0 => {
+                    names_end = true;
+                    true
+                }
+                i if i == old_end => {
+                    p.index = end;
+                    names_end = true;
+                    true
+                }
+                _ => old.len() == at.len(),
+            });
+            if !holds {
+                continue;
+            }
+            // A Fix holds the point where the formulas put it, not where they had it.
+            if let WireConstraintKind::Fix { p, at: held, .. } = &mut c.kind
+                && p.wire == wire
+                && let Some(now) = at.get(p.index)
+            {
+                *held = *now;
+            }
+            if opens && names_end {
+                // Both ends are the start now. A point that is its own mirror image is on the
+                // plane; joined to itself, or at a distance from itself, it says nothing.
+                match &c.kind {
+                    WireConstraintKind::Symmetric { a, b, plane } if a == b => {
+                        c.kind = WireConstraintKind::OnPlane { p: a.clone(), plane: plane.clone() };
+                    }
+                    WireConstraintKind::Coincident { a, b }
+                    | WireConstraintKind::Distance { a, b, .. }
+                    | WireConstraintKind::AxisDistance { a, b, .. }
+                        if a == b =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                // What held both ends alike says one thing twice: once is enough, and a
+                // dimension that drives is the one to keep.
+                if let Some(twice) = kept.iter_mut().find(|k| k.kind.same_as(&c.kind) || k.kind.same_dimension(&c.kind)) {
+                    if twice.driven && !c.driven {
+                        *twice = c;
+                    }
+                    continue;
+                }
+            }
+            kept.push(c);
+        }
+        self.wire_constraints = kept;
     }
 
     /// Move a 3D equation curve's fit points to `at`, one per fit point: the polyline follows
