@@ -60,13 +60,13 @@ fn bare_name(text: &str) -> Option<String> {
 }
 
 /// The size that can drive a parameter. Extrude's main field is its axial distance.
-/// A switch to Thin omits the offset, including any pending parameter change.
+/// Thin hides the offset. Keep its text accessible for cleanup after Apply.
 fn size_text(d: &mut Dialog) -> Option<&mut String> {
     if !matches!(d.kind, Kind::Extrude { .. }) {
         return d.primary().map(|(_, _, text)| text);
     }
     match &mut d.kind {
-        Kind::Extrude { profile_offset, thin: false, .. } => Some(profile_offset),
+        Kind::Extrude { profile_offset, .. } => Some(profile_offset),
         _ => None,
     }
 }
@@ -74,6 +74,9 @@ fn size_text(d: &mut Dialog) -> Option<&mut String> {
 /// An arrow has just written a number over the dialog's size, which was `before`: put it
 /// where it belongs when `before` names a parameter.
 pub(crate) fn pulled(doc: &Document, d: &mut Dialog, before: &str) {
+    if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
+        return;
+    }
     let defined = expr::definition(before).map(|(name, _)| name.to_string());
     let named = if defined.is_none() { parameter(doc, before) } else { None };
     let Some(name) = defined.or_else(|| named.clone()) else { return };
@@ -108,15 +111,21 @@ pub(crate) fn settle(d: &mut Dialog) {
     }
 }
 
+/// A hidden profile offset can still contain the temporary definition from a pull.
+/// Restore the name on Apply, but never send the change to the model for Thin.
+fn active(d: &Dialog) -> bool {
+    d.extra.contains_key(PULLED) && !matches!(d.kind, Kind::Extrude { thin: true, .. })
+}
+
 /// Whether OK changes a parameter besides the feature.
 pub(crate) fn changes(d: &Dialog) -> bool {
-    d.extra.contains_key(PULLED) && pull_of(&mut d.clone()).is_some()
+    active(d) && pull_of(&mut d.clone()).is_some()
 }
 
 /// The dialog as it makes its feature, and the command that sets the parameter pulled, which runs
 /// first. `None` when none was.
 pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Dialog, (String, Value))> {
-    if !d.extra.contains_key(PULLED) {
+    if !active(d) {
         return None;
     }
     let mut own = d.clone();

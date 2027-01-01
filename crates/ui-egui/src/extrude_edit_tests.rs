@@ -2071,6 +2071,40 @@ fn profile_offset_keeps_a_parameter_and_leaves_a_formula_alone() {
 }
 
 #[test]
+fn profile_offset_apply_while_thin_restores_the_name_without_changing_the_parameter() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"gap","expression":"1 mm"})).unwrap();
+    let mut h = make_in(h, json!({}));
+    h.app.run("timeline.delete", json!({"feature":"Depth"})).unwrap();
+    offset_view(&mut h);
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    let crate::dialogs::Kind::Extrude { profile_offset, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Extrude") };
+    *profile_offset = "gap".into();
+    h.settle();
+    // With the sketch fitted, one candidate lies under the ribbon. Another side is free.
+    let tip = crate::scenario::handle_at("size:profile_offset").unwrap();
+    assert!(!crate::shell::covered(&h.app, tip), "offset arrow hidden at {tip:?}");
+    pull_offset(&mut h, 1.0);
+    assert!(crate::dialog_pulled_parameter::changes(h.app.dialog.as_ref().unwrap()));
+    let thin = json!({"click":{"handle":"dialog:Thin Extrude"}});
+    h.step(&thin).unwrap();
+    h.settle();
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "solid.extrude");
+    assert!(cmds[0].1.get("profile_offset").is_none());
+    let before = h.app.session.doc.features.len();
+    h.step(&json!({"widget":"Apply"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.features.len(), before + 1);
+    assert_eq!(h.app.session.doc.eval("gap", solidcraft_engine::doc::expr::Kind::Length).unwrap(), 1.0);
+    h.step(&thin).unwrap();
+    h.settle();
+    assert_eq!(offset_text(&h), "gap");
+}
+
+#[test]
 fn profile_offset_collapse_is_refused_like_the_same_typed_value() {
     let mut h = make(json!({}));
     offset_view(&mut h);

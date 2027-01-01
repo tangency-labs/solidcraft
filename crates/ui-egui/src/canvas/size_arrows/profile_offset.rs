@@ -49,15 +49,16 @@ fn choose(app: &SolveApp, proj: &Proj, d: &Dialog, scale: f32, mm: f64, kept: Op
     let candidates = regions.iter().flat_map(|region| {
         profile_walls(plane, &region.outer, false).chain(region.holes.iter().flat_map(move |hole| profile_walls(plane, hole, true)))
     });
+    // The fitted profile can put a tip under the ribbon. Check the same panels
+    // and command window that cover the view, once per frame for all candidates.
+    let covers = crate::shell::covered_rects(app);
     let mut best = None;
     for (wall, length) in candidates {
         let at = wall.at(mm);
         let (Some(tail), Some(tip)) = (proj.to_screen(at), proj.to_screen(at + wall.dir * reach)) else { continue };
         let span = (tip - tail).length();
-        if span < super::SHORTEST
-            || !proj.rect.contains(tip)
-            || app.viewport.dialog_rect.is_some_and(|r| r.expand(crate::canvas::ARROW_TIP * 0.5 * scale).contains(tip))
-        {
+        let grip = crate::canvas::arrow_tip_area(tip, scale);
+        if span < super::SHORTEST || !proj.rect.contains(tip) || covers.iter().any(|r| r.intersects(grip)) {
             continue;
         }
         if kept == Some(wall) {
