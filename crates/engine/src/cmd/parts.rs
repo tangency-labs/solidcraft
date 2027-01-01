@@ -228,8 +228,10 @@ fn materials(family: &str) -> &'static [&'static str] {
 /// reverse-DNS key, kept by the metadata as it is (no change to the design format).
 const PART_PROPERTIES: &str = "com.solidcraft.part";
 
-/// ISO 4762: (size, head diameter dk, head height k, socket s, socket depth t).
-const SHCS: [(&str, f64, f64, f64, f64); 14] = [
+/// ISO 4762: (size, head diameter dk, head height k, socket s, socket depth t). The standard runs
+/// M1.6 to M64, with no M18, M22, M27 or M33.
+const SHCS: [(&str, f64, f64, f64, f64); 20] = [
+    ("M1.6", 3.0, 1.6, 1.5, 0.7),
     ("M2", 3.8, 2.0, 1.5, 1.0),
     ("M2.5", 4.5, 2.5, 2.0, 1.1),
     ("M3", 5.5, 3.0, 2.5, 1.3),
@@ -244,6 +246,11 @@ const SHCS: [(&str, f64, f64, f64, f64); 14] = [
     ("M20", 30.0, 20.0, 17.0, 10.0),
     ("M24", 36.0, 24.0, 19.0, 12.0),
     ("M30", 45.0, 30.0, 22.0, 15.5),
+    ("M36", 54.0, 36.0, 27.0, 19.0),
+    ("M42", 63.0, 42.0, 32.0, 24.0),
+    ("M48", 72.0, 48.0, 36.0, 28.0),
+    ("M56", 84.0, 56.0, 41.0, 34.0),
+    ("M64", 96.0, 64.0, 46.0, 38.0),
 ];
 
 /// ISO 7380-1: (size, head diameter dk, head height k, socket s, socket depth t, the last being
@@ -330,10 +337,12 @@ const PAN: &[(&str, f64, f64, f64, f64, f64)] = &[
 const CROSS_ARM: f64 = 1.0 / 3.0;
 
 /// ISO 4014/4017 hex head: (size, across flats s, head height k).
-const HEX_BOLT: [(&str, f64, f64); 14] = [
+const HEX_BOLT: [(&str, f64, f64); 29] = [
+    ("M1.6", 3.2, 1.1),
     ("M2", 4.0, 1.4),
     ("M2.5", 5.0, 1.7),
     ("M3", 5.5, 2.0),
+    ("M3.5", 6.0, 2.4),
     ("M4", 7.0, 2.8),
     ("M5", 8.0, 3.5),
     ("M6", 10.0, 4.0),
@@ -342,9 +351,22 @@ const HEX_BOLT: [(&str, f64, f64); 14] = [
     ("M12", 18.0, 7.5),
     ("M14", 21.0, 8.8),
     ("M16", 24.0, 10.0),
+    ("M18", 27.0, 11.5),
     ("M20", 30.0, 12.5),
+    ("M22", 34.0, 14.0),
     ("M24", 36.0, 15.0),
+    ("M27", 41.0, 17.0),
     ("M30", 46.0, 18.7),
+    ("M33", 50.0, 21.0),
+    ("M36", 55.0, 22.5),
+    ("M39", 60.0, 25.0),
+    ("M42", 65.0, 26.0),
+    ("M45", 70.0, 28.0),
+    ("M48", 75.0, 30.0),
+    ("M52", 80.0, 33.0),
+    ("M56", 85.0, 35.0),
+    ("M60", 90.0, 38.0),
+    ("M64", 95.0, 40.0),
 ];
 
 /// ISO 4161, the hexagon nut with flange: (size, across flats s, height m, flange diameter dc, flange edge thickness c).
@@ -364,10 +386,12 @@ const FLANGE_NUT: [(&str, f64, f64, f64, f64); 8] = [
 const FLANGE_SLOPE: f64 = 20.0;
 
 /// ISO 4032: (size, across flats s, height m).
-const HEX_NUT: [(&str, f64, f64); 14] = [
+const HEX_NUT: [(&str, f64, f64); 29] = [
+    ("M1.6", 3.2, 1.3),
     ("M2", 4.0, 1.6),
     ("M2.5", 5.0, 2.0),
     ("M3", 5.5, 2.4),
+    ("M3.5", 6.0, 2.8),
     ("M4", 7.0, 3.2),
     ("M5", 8.0, 4.7),
     ("M6", 10.0, 5.2),
@@ -376,9 +400,22 @@ const HEX_NUT: [(&str, f64, f64); 14] = [
     ("M12", 18.0, 10.8),
     ("M14", 21.0, 12.8),
     ("M16", 24.0, 14.8),
+    ("M18", 27.0, 15.8),
     ("M20", 30.0, 18.0),
+    ("M22", 34.0, 19.4),
     ("M24", 36.0, 21.5),
+    ("M27", 41.0, 23.8),
     ("M30", 46.0, 25.6),
+    ("M33", 50.0, 28.7),
+    ("M36", 55.0, 31.0),
+    ("M39", 60.0, 33.4),
+    ("M42", 65.0, 34.0),
+    ("M45", 70.0, 36.0),
+    ("M48", 75.0, 38.0),
+    ("M52", 80.0, 42.0),
+    ("M56", 85.0, 45.0),
+    ("M60", 90.0, 48.0),
+    ("M64", 95.0, 51.0),
 ];
 
 /// ISO 4035 thin hex nuts (jam nuts), chamfered, with the coarse thread ([`metric`]): (size, across
@@ -423,10 +460,12 @@ const COUPLING_NUT: &[(&str, f64, f64)] = &[
 ];
 
 /// ISO 7089: (size, inner d1, outer d2, thickness h).
-const WASHER: [(&str, f64, f64, f64); 14] = [
+const WASHER: [(&str, f64, f64, f64); 29] = [
+    ("M1.6", 1.7, 4.0, 0.3),
     ("M2", 2.2, 5.0, 0.3),
     ("M2.5", 2.7, 6.0, 0.5),
     ("M3", 3.2, 7.0, 0.5),
+    ("M3.5", 3.7, 8.0, 0.5),
     ("M4", 4.3, 9.0, 0.8),
     ("M5", 5.3, 10.0, 1.0),
     ("M6", 6.4, 12.0, 1.6),
@@ -435,9 +474,22 @@ const WASHER: [(&str, f64, f64, f64); 14] = [
     ("M12", 13.0, 24.0, 2.5),
     ("M14", 15.0, 28.0, 2.5),
     ("M16", 17.0, 30.0, 3.0),
+    ("M18", 19.0, 34.0, 3.0),
     ("M20", 21.0, 37.0, 3.0),
+    ("M22", 23.0, 39.0, 3.0),
     ("M24", 25.0, 44.0, 4.0),
+    ("M27", 28.0, 50.0, 4.0),
     ("M30", 31.0, 56.0, 4.0),
+    ("M33", 34.0, 60.0, 5.0),
+    ("M36", 37.0, 66.0, 5.0),
+    ("M39", 42.0, 72.0, 6.0),
+    ("M42", 45.0, 78.0, 8.0),
+    ("M45", 48.0, 85.0, 8.0),
+    ("M48", 52.0, 92.0, 8.0),
+    ("M52", 56.0, 98.0, 8.0),
+    ("M56", 62.0, 105.0, 10.0),
+    ("M60", 66.0, 110.0, 10.0),
+    ("M64", 70.0, 115.0, 10.0),
 ];
 
 /// ISO 7092 (DIN 433) narrow plain washers, small series: (size, inner d1, outer d2, thickness h).
@@ -1642,7 +1694,8 @@ fn off_standard(family: &str, size: &str) -> bool {
 }
 
 /// The size Insert Part opens a family on, when it is not the family's first: the button head,
-/// countersunk and set screws opened on M3 before M2 and M2.5 were added, and still do. The inch
+/// countersunk and set screws opened on M3 before M2 and M2.5 were added, and still do, and the
+/// socket head cap screw, hex bolt, hex nut and washer on M2 before M1.6 was added. The inch
 /// families whose tables start at the number sizes open on 1/4, as the inch hex cap screw does, and
 /// the machine screw nut, which stops short of it, on #10. `parts.library` marks its row
 /// `default_size`.
@@ -1652,12 +1705,20 @@ fn default_size(family: &str) -> Option<&'static str> {
         "socket_head_cap_screw_inch" | "button_head_cap_screw_inch" | "countersunk_socket_screw_inch" | "set_screw_cup_inch" => Some("1/4-20 UNC"),
         "machine_screw_nut_inch" => Some("#10-24 UNC"),
         "lock_washer_inch" => Some("1/4"),
+        // These four opened on M2 before M1.6 was added, and still do.
+        "socket_head_cap_screw" | "hex_bolt" | "hex_nut" | "washer" => Some("M2"),
         _ => None,
     }
 }
 
 fn default_length(d: f64) -> f64 {
     LENGTHS.iter().copied().find(|l| *l >= 2.5 * d).unwrap_or(100.0)
+}
+
+/// [`default_length`] for the ISO 4762 and ISO 4014 screws, which run past M48: those go on to the
+/// longer lengths of [`SCREW_LENGTHS`], so that the default is not shorter than 2.5 d.
+fn default_screw_length(d: f64) -> f64 {
+    if 2.5 * d <= 120.0 { default_length(d) } else { first_length(&SCREW_LENGTHS, 2.5 * d) }
 }
 
 /// How far a screw's thread dies out at its tip: the 45° chamfer the standards draw there, 0.6134
@@ -1797,7 +1858,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             Shape::Screw {
                 d,
                 pitch: Some(pitch),
-                len: len(d),
+                len: length.unwrap_or_else(|| default_screw_length(d)),
                 head: Head::Round { dk, k, chamfer: head_round(d) },
                 socket: Some((s, t)),
                 tip: thread_chamfer(pitch),
@@ -1859,7 +1920,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
         "hex_bolt" => {
             let PartThread { nominal, d, pitch, .. } = part_thread(family, size).ok_or_else(|| need("metric"))?;
             let (_, s, k) = HEX_BOLT.iter().find(|r| r.0 == nominal).copied().ok_or_else(|| need("ISO 4014"))?;
-            Shape::Screw { d, pitch: Some(pitch), len: len(d), head: Head::Hex { s, k }, socket: None, tip: thread_chamfer(pitch) }
+            Shape::Screw { d, pitch: Some(pitch), len: length.unwrap_or_else(|| default_screw_length(d)), head: Head::Hex { s, k }, socket: None, tip: thread_chamfer(pitch) }
         }
         "hex_nut" => {
             let PartThread { nominal, d, pitch, .. } = part_thread(family, size).ok_or_else(|| need("metric"))?;

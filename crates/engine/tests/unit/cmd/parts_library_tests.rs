@@ -785,3 +785,31 @@ fn a_pick_beside_a_shaft_still_finds_the_shaft() {
     let refused = s.execute("parts.insert", &washer(0.0)).map_err(|e| e.to_string());
     assert!(refused.as_ref().is_err_and(|e| e.contains("no cylindrical face there")), "{refused:?}");
 }
+
+/// The ISO 4762, ISO 4014/4017, ISO 4032 and ISO 7089 sizes past the first tables, checked against the
+/// standards' figures: the part's width and height are the head's, nut's or washer's.
+#[test]
+fn iso_screws_bolts_nuts_and_washers_come_from_m1_6_to_m64() {
+    for (family, size, across, height) in [
+        ("socket_head_cap_screw", "M1.6", 3.0, 1.6 + 5.0),
+        ("socket_head_cap_screw", "M64", 96.0, 64.0 + 160.0),
+        ("hex_bolt", "M18", 27.0, 11.5 + 45.0),
+        ("hex_nut", "M27", 41.0, 23.8),
+        ("hex_nut", "M64", 95.0, 51.0),
+        ("washer", "M39", 72.0, 6.0),
+    ] {
+        let mut s = crate::session();
+        let out = run(&mut s, "parts.insert", json!({"family": family, "size": size}));
+        let (lo, hi) = bounds(&s, out["name"].as_str().unwrap());
+        // A hexagon's flats face ±y; its corners face ±x.
+        let w = hi[1] - lo[1];
+        assert!((w - across).abs() < 1e-6 && (hi[2] - lo[2] - height).abs() < 1e-6, "{family} {size}: {lo:?} {hi:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{family} {size}");
+    }
+    // The families that gained a smaller first row still open on M2.
+    for family in ["socket_head_cap_screw", "hex_bolt", "hex_nut", "washer"] {
+        let listed = run(&mut crate::session(), "parts.library", json!({"family": family}));
+        let opens: Vec<_> = listed["family"]["sizes"].as_array().unwrap().iter().filter(|r| r["default_size"] == true).map(|r| r["size"].clone()).collect();
+        assert_eq!(opens, ["M2"], "{family}");
+    }
+}
