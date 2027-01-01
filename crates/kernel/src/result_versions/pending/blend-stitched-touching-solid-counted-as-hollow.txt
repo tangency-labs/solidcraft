@@ -1,1 +1,0 @@
-blend: a round on a stitched body of two touching solids no longer counts one solid as the other's hollow (#43775)

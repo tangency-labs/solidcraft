@@ -35,7 +35,7 @@ pub struct ExportParams {
     pub new_file: bool,
     /// PNG only: its resolution in dots per inch, 25 to 2400 (the sheet's own when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 25.0, max = 2400.0))]
     pub dpi: Option<f64>,
     /// PNG only: how it stores its pixels (grey when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
