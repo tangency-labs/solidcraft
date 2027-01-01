@@ -224,7 +224,9 @@ fn a_shell_off_tangent_refused_by_0_69_0_builds_when_its_design_is_opened() {
 /// it is the pin less the cylinder below the round, the core below the lid and the ring of the
 /// round. Saved it is a quarter of the way from the one to the other, and rebuilt half of it.
 ///
-/// The design opens as saved, the note names the part, and Undo shows it with its half open.
+/// The design opens as saved, the note names the part, and Undo shows it with its half open. The part
+/// kept as saved no longer has the line of the split, so the pieces of the round on either side
+/// of it, each a face still, count as one.
 #[test]
 fn a_shell_open_at_half_a_round_saved_by_0_79_0_opens_the_whole_half() {
     // What a round of radius `q` takes off the edge of a cylinder of radius `r`.
@@ -235,11 +237,11 @@ fn a_shell_open_at_half_a_round_saved_by_0_79_0_opens_the_whole_half() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-half-of-a-split-round-0.79.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let saved = [("P", closed - (closed - open) / 4.0, 13)];
-    holds(&mut s, "shown as saved", &saved);
+    let saved = closed - (closed - open) / 4.0;
+    holds(&mut s, "shown as saved", &[("P", saved, 13)]);
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("P came out differently"), "{said}");
-    holds(&mut s, "kept as saved", &saved);
+    holds(&mut s, "kept as saved", &[("P", saved, 12)]);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("P", closed - (closed - open) / 2.0, 12)]);
