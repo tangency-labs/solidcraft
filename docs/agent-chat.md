@@ -176,7 +176,10 @@ files with its own tools: it gets every file and folder by its path instead
   the Browser shows the drawing tools: pen, line, arrow, rectangle, ellipse, text and eraser, with
   a colour and a width. **Add to Assistant chat** adds the picture with the marks to the message,
   and **Copy image** puts it on the clipboard for a chat elsewhere. **Annotate → Annotate View** is
-  the same tool, and works with the Assistant off. The marks are not part of the design.
+  the same tool, and works with the Assistant off. The marks are not part of the design. Split views
+  are one picture, and a mark can cross from one to the next. A tool that is open waits: its preview
+  is in the picture without its card, and it goes on as it was when the drawing closes. Starting
+  another command closes the drawing.
 - **Pictures** (PNG, JPEG, GIF, WebP) go to the agent as they are when they are at most 2048 px
   on the long side and 3.75 MB (a picture's base64 then stays under 5 MB, so eight still fit in a
   prompt). Otherwise they are scaled down to 2048 px and re-encoded: as PNG when that fits, as

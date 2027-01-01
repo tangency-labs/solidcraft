@@ -260,7 +260,7 @@ pub fn end(app: &mut SolveApp) {
 
 /// Forget the last pull's step once the window is gone.
 pub fn tick(app: &mut SolveApp) {
-    if app.dialog.is_none() {
+    if app.dialog.is_none() && !crate::agent_chat::markup::drawing(app) {
         app.viewport.drag_extrude.last_step = None;
     }
 }

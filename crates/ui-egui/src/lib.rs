@@ -3652,6 +3652,7 @@ impl SolveApp {
                     stand_up::clear_offer(self);
                     // The old document is already replaced: discard its editor without
                     // applying cancellation hooks (such as restoring its timeline marker).
+                    view_annotate::park(self);
                     self.dialog = None;
                     self.inline_sketch = None;
                     self.applying = None;
@@ -3936,6 +3937,7 @@ impl SolveApp {
         // A tool can be started outside the frame's scope (a direct `start`, a shortcut in
         // `logic`): build its hint in the user's language, not the thread default.
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        view_annotate::before_start(self, id);
         if id == brush_3d::ERASE {
             brush_3d::select_mode(self, brush_3d::Mode::Erase);
             return;
@@ -7486,7 +7488,7 @@ impl SolveApp {
         let set = &self.preferences;
         value_step::configure(ui.ctx(), set.step_values, set.wheel_steps_values(), set.wheel_focused_only);
         value_step::set_fine_key(ui.ctx(), self.preferences.fine_step_key);
-        canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
+        canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view && !view_annotate::waiting(self));
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
             let dock = canvas::BarDock::pref(dock);
@@ -7574,6 +7576,7 @@ impl SolveApp {
             view_windows::show_clean(self, ui);
             if matches!(self.dialog.as_ref().map(|dialog| &dialog.kind), Some(dialogs::Kind::InsertDesign(_))) {
                 dialogs::show(self, ui.ctx());
+                view_annotate::back(self);
             } else {
                 dialogs::poll_apply(self, ui.ctx());
             }
@@ -7681,6 +7684,7 @@ impl SolveApp {
         small_window::show_buttons(self, ui.ctx());
         if tool_here {
             dialogs::show(self, ui.ctx());
+            view_annotate::back(self);
         }
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
@@ -7801,6 +7805,7 @@ impl SolveApp {
         } else {
             viewport::show(self, ui);
         }
+        view_annotate::show(self, ui);
         view_window_drag::paint_hover_outline(self, ui);
     }
 

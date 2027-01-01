@@ -100,7 +100,7 @@ fn the_browser_shows_the_tools_until_the_marked_picture_is_copied() {
     assert_eq!((at(0.3, 0.5), at(0.5, 0.7)), (Color32::from_rgb(59, 130, 246), Color32::from_rgb(59, 130, 246)), "on the frame");
     assert_eq!((at(0.5, 0.5), at(0.1, 0.1)), (GREY, GREY), "the view beside it");
     h.frames(3);
-    assert!(h.app.dialog.is_none() && tree(&h) == (false, true), "the tree is back");
+    assert!(!markup::drawing(&h.app) && tree(&h) == (false, true), "the tree is back");
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), design);
     // The colour and the tool are kept for the next picture.
     opened(&mut h, COMMAND);
@@ -139,7 +139,7 @@ fn a_closed_browser_opens_for_the_tools_only() {
     assert!(crate::browser::panel_open(&h.app) && h.widget("Eraser").is_some());
     click(&mut h, "annotate:cancel");
     h.frames(4);
-    assert!(h.app.dialog.is_none() && !crate::browser::panel_open(&h.app));
+    assert!(!markup::drawing(&h.app) && !crate::browser::panel_open(&h.app));
 }
 
 /// In a window with no room for the Browser the same tools are in a card over the view.
@@ -190,7 +190,7 @@ fn words_are_typed_in_the_view_and_the_eraser_takes_them() {
     assert_eq!(marks(&h), 1, "Undo gives an erased mark back");
     h.call("ui.key", json!({"key": "Escape"}));
     h.frames(3);
-    assert!(h.app.dialog.is_none());
+    assert!(!markup::drawing(&h.app));
 }
 
 /// The picture goes on the Assistant's next message, whichever way the tool was opened; with the
@@ -222,13 +222,13 @@ fn the_picture_goes_on_the_assistants_next_message() {
             let full = markup::files(&h.app);
             click(&mut h, "annotate:assistant");
             h.frames(2);
-            let error = h.app.dialog.as_ref().and_then(|d| d.error.clone()).expect("the tools say why");
+            let error = window(&h.app).and_then(|d| d.error.clone()).expect("the tools say why");
             assert!(h.widget(&error).is_some() && markup::files(&h.app) == full, "{error}");
             break;
         }
         click(&mut h, "annotate:assistant");
         h.frames(3);
-        assert!(h.app.dialog.is_none());
+        assert!(!markup::drawing(&h.app));
         assert_eq!(markup::files(&h.app), files + 1);
     }
 }
@@ -251,7 +251,7 @@ fn a_window_without_a_frame_is_drawn_on_itself() {
 }
 
 fn drag_nothing(h: &mut Harness) {
-    let view = free_part(&h.app).unwrap();
+    let view = free_part(&h.app, h.app.viewport.rect.unwrap()).unwrap();
     let (a, b) = (view.lerp_inside(vec2(0.3, 0.3)), view.lerp_inside(vec2(0.5, 0.5)));
     h.call("ui.drag", json!({"x0": a.x, "y0": a.y, "x1": b.x, "y1": b.y, "steps": 4}));
     h.frames(1);
@@ -278,5 +278,269 @@ fn a_programs_call_copies_a_picture_and_opens_no_tool() {
     let reply = h.app.run(COMMAND, marks);
     let size = h.app.annotate.clipboard.as_ref().map(|image| image.resolution());
     assert_eq!(reply.ok(), size.map(|[width, height]| json!({"marks": 2, "width": width, "height": height})));
-    assert!(h.app.dialog.is_none());
+    assert!(h.app.dialog.is_none() && !markup::drawing(&h.app));
+}
+
+/// Split views, each with its own angle: the focused view, the layout and every camera.
+fn split(h: &mut Harness, preset: solidcraft_views::Preset) -> impl Fn(&Harness) -> String + use<> {
+    let views = crate::documents::view_layout(&mut h.app, preset);
+    assert_eq!(views, preset.tiles());
+    h.frames(4);
+    |h: &Harness| {
+        let views = &h.app.docs.views;
+        let cameras: Vec<_> = views.views().iter().map(|view| (view.id, view.spec.map(|spec| spec.camera))).collect();
+        format!("{:?} {:?} {:?} {cameras:?}", views.active().id, views.tiles(), h.app.cam)
+    }
+}
+
+/// Split views are one picture: a mark crosses from one view to the next, and neither the views nor
+/// the splitter between them take what the pointer does.
+#[test]
+fn split_views_are_one_picture_a_mark_can_cross() {
+    for preset in [solidcraft_views::Preset::SideBySide, solidcraft_views::Preset::Grid] {
+        let mut h = boxed();
+        let stands = split(&mut h, preset);
+        let before = stands(&h);
+        opened(&mut h, COMMAND);
+        let picture = picture_rect();
+        let views: Vec<Rect> = h.app.viewport.cards.iter().map(|(_, rect)| *rect).chain(h.app.viewport.rect).collect();
+        // All of every view but what the drawing tools cover, on the left.
+        let shown = |view: &Rect| picture.expand(1.0).contains_rect(view.with_min_x(view.left().max(picture.left())));
+        assert!(views.len() == preset.tiles() && views.iter().all(shown), "{picture:?} {views:?}");
+        click(&mut h, "annotate:line");
+        h.frames(2);
+        // From the middle of one view, over the gap, to the middle of another; then along the gap.
+        let at = |p: egui::Pos2| <[f32; 2]>::from((p - picture.min) / picture.size());
+        for [from, to] in [[views[0].center(), views[1].center()], [picture.center(), picture.center() + vec2(90.0, 60.0)]] {
+            drag(&mut h, at(from), at(to));
+        }
+        assert_eq!(marks(&h), 2, "one mark for each drag");
+        let over = views[0].center();
+        h.call("ui.scroll", json!({"x": over.x, "y": over.y, "delta": 120.0}));
+        // Until the wheel's smooth scrolling has ended.
+        h.frames(40);
+        assert_eq!(stands(&h), before, "{preset:?}: focus, layout and cameras");
+        let copy = copied(&mut h, "annotate:copy");
+        assert_eq!(copy.resolution(), [picture.width().round() as usize, picture.height().round() as usize]);
+        h.frames(3);
+        assert_eq!(stands(&h), before);
+    }
+}
+
+/// Without a frame of the window there is a picture of the focused view, and the marks go there.
+#[test]
+fn split_views_without_a_frame_are_drawn_on_the_focused_one() {
+    let mut h = boxed();
+    let stands = split(&mut h, solidcraft_views::Preset::SideBySide);
+    let before = stands(&h);
+    h.app.start(COMMAND);
+    h.frames(2);
+    markup::open_mut(&mut h.app).unwrap().frame = Frame::Live;
+    h.frames(2);
+    assert!(h.app.viewport.rect.unwrap().expand(1.0).contains_rect(picture_rect()));
+    let card = h.app.viewport.cards[0].1.center();
+    h.call("ui.click", json!({"x": card.x, "y": card.y}));
+    h.frames(3);
+    assert_eq!((marks(&h), stands(&h)), (0, before), "a click on the other view neither draws nor focuses it");
+}
+
+/// Extrude with its profile picked and a distance typed.
+fn extruding() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.start("solid.extrude");
+    h.frames(4);
+    if let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *distance = "37.5".into();
+    }
+    h.frames(10);
+    assert!(card(&h), "its card is open");
+    h
+}
+
+/// The open tool's card is on the screen.
+fn card(h: &Harness) -> bool {
+    h.app.viewport.dialog_rect.is_some() || solidcraft_ui_registry::handle_at("dialog:OK").is_some()
+}
+
+/// All of the open tool: its values, its picks, the active input, and the design under it.
+fn tool(h: &Harness) -> String {
+    let dialog = h.app.dialog.as_ref().map(|d| (d.opened, format!("{:?}", d.kind), format!("{:?}", d.inputs), d.active, d.editing, d.error.clone()));
+    let line = h.app.tool.as_ref().map(|t| (t.cmd, format!("{:?}", t.pts), format!("{:?}", t.picks)));
+    let design = (h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.doc.marker, h.app.session.active_sketch);
+    let waits = (h.app.editing_state.is_some(), h.app.inline_sketch.is_some());
+    format!("{dialog:?} {line:?} {design:?} {waits:?} {}", h.app.session.doc.to_json())
+}
+
+/// Draw on the view over the open tool and close with each of its buttons and with Esc, also before
+/// the picture is there; the tool is as it was each time.
+fn drawn_over(h: &mut Harness) {
+    let before = tool(h);
+    for end in ["annotate:copy", "annotate:cancel", "Escape", "early"] {
+        h.app.start(COMMAND);
+        h.frames(2);
+        assert!(waiting(&h.app) && !card(h), "{end}: the frame that is taken has no card");
+        assert_eq!(tool(h), before);
+        if end != "early" {
+            arrives(h);
+            assert!(!card(h));
+            click(h, "annotate:pen");
+            h.frames(2);
+            drag(h, [0.4, 0.4], [0.6, 0.6]);
+            // Typed keys are not the tool's, and Undo takes back the mark.
+            h.call("ui.key", json!({"key": "Z", "cmd": true}));
+            h.frames(2);
+            assert_eq!(marks(h), 0);
+            drag(h, [0.4, 0.4], [0.6, 0.6]);
+            assert_eq!((marks(h), tool(h)), (1, before.clone()), "{end}");
+        }
+        match end {
+            "annotate:copy" => drop(copied(h, end)),
+            "annotate:cancel" => click(h, end),
+            _ => drop(h.call("ui.key", json!({"key": "Escape"}))),
+        }
+        h.frames(4);
+        assert!(!markup::drawing(&h.app), "{end}");
+        assert_eq!(tool(h), before, "{end}");
+    }
+}
+
+/// An open Extrude waits under the drawing, with its preview shown and its card not, and goes on with
+/// the distance typed and the profile picked.
+#[test]
+fn an_open_extrude_waits_under_the_drawing_and_goes_on() {
+    let mut h = extruding();
+    drawn_over(&mut h);
+    assert!(card(&h), "its card is back");
+    let undo = h.app.session.undo.len();
+    click(&mut h, "dialog:OK");
+    h.settle();
+    assert_eq!((h.app.dialog.is_none(), h.app.session.undo.len()), (true, undo + 1));
+    assert!(h.app.session.doc.to_json().to_string().contains("37.5"), "OK used the distance typed before the drawing");
+}
+
+/// An edit of an earlier feature keeps the design rolled back under the drawing, and its Cancel
+/// still puts the design back. A feature a program deletes meanwhile ends its edit, not the drawing.
+#[test]
+fn a_feature_edit_waits_under_the_drawing_and_cancels_as_before() {
+    let mut h = boxed();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 30})).unwrap();
+    let whole = (h.app.session.doc.features.len(), h.app.session.doc.marker, h.app.session.undo.len());
+    let first = h.app.session.doc.features.first().unwrap().id;
+    let edit = |h: &mut Harness| {
+        h.call("ui.editFeature", json!({"feature": first}));
+        h.frames(4);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some()));
+    };
+    edit(&mut h);
+    drawn_over(&mut h);
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(2);
+    assert_eq!((h.app.session.doc.features.len(), h.app.session.doc.marker, h.app.session.undo.len()), whole);
+
+    edit(&mut h);
+    opened(&mut h, COMMAND);
+    drag(&mut h, [0.4, 0.4], [0.6, 0.6]);
+    h.app.run("timeline.delete", json!({"feature": first})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none() && h.app.editing_state.is_none() && marks(&h) == 1);
+}
+
+/// A sketch's Line with one point placed waits, and so does the Extrude whose New Sketch is open.
+#[test]
+fn a_half_drawn_line_and_a_waiting_extrude_go_on() {
+    let mut h = extruding();
+    crate::dialogs::cancel(&mut h.app);
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("solid.extrude");
+    h.frames(3);
+    let d = h.app.dialog.take().unwrap();
+    crate::command_sketch::begin(&mut h.app, d, Some(solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }));
+    h.frames(3);
+    assert!(h.app.session.active_sketch.is_some() && h.app.inline_sketch.is_some(), "its sketch is open");
+    h.app.start("sketch.line");
+    h.frames(2);
+    h.step(&json!({"click": {"sketch": [30, 30]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
+    drawn_over(&mut h);
+    h.app.tool = None;
+    h.app.finish_sketch();
+    h.frames(3);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Extrude { .. })), "the Extrude is back after its sketch");
+}
+
+/// Another design's tab leaves the drawing and the tool under it with their own design.
+#[test]
+fn another_tab_leaves_the_drawing_with_its_tool() {
+    let mut h = extruding();
+    h.app.preferences.keep_work_on_tab_switch = true;
+    let before = tool(&h);
+    opened(&mut h, COMMAND);
+    drag(&mut h, [0.4, 0.4], [0.6, 0.6]);
+    crate::documents::new_design(&mut h.app);
+    h.frames(3);
+    assert!(!markup::drawing(&h.app) && h.app.dialog.is_none() && h.app.session.doc.features.is_empty());
+    crate::documents::switch(&mut h.app, 0);
+    h.frames(3);
+    assert_eq!((marks(&h), tool(&h)), (1, before.clone()));
+    h.call("ui.key", json!({"key": "Escape"}));
+    h.frames(3);
+    // The Extrude works out its automatic operation again in the design it came back to.
+    let kept = |tool: &str| {
+        tool.split_once("profiles_chosen").map(|(values, rest)| (values.to_string(), rest.split_once("point_cut").map(|(_, rest)| rest.to_string())))
+    };
+    assert!(kept(&before).is_some_and(|(values, rest)| values.contains("37.5") && rest.is_some()));
+    assert_eq!((markup::drawing(&h.app), kept(&tool(&h))), (false, kept(&before)));
+}
+
+/// Another command closes the drawing and does to the open tool what it does without one. A look at
+/// the model closes nothing.
+#[test]
+fn another_command_closes_the_drawing_and_takes_over_from_the_tool() {
+    let after = |command: &str, draw: bool, key: bool| {
+        let mut h = extruding();
+        if draw {
+            opened(&mut h, COMMAND);
+        }
+        if key {
+            h.call("ui.key", json!({"key": "Q"}));
+        } else {
+            h.app.start(command);
+        }
+        h.frames(4);
+        let kind = h.app.dialog.as_ref().map(|d| std::mem::discriminant(&d.kind));
+        (markup::drawing(&h.app), kind, h.app.tool.as_ref().map(|t| t.cmd), h.app.session.undo.len())
+    };
+    for command in ["solid.fillet", "solid.box", "sketch.create", "solid.press_pull"] {
+        assert_eq!(after(command, true, false), after(command, false, false), "{command}");
+    }
+    assert_eq!(after("", true, true), after("", false, true), "a shortcut");
+    let mut h = extruding();
+    let before = tool(&h);
+    opened(&mut h, COMMAND);
+    h.app.start("view.fit");
+    h.frames(3);
+    assert_eq!((markup::drawing(&h.app), tool(&h)), (true, before));
+}
+
+/// A tool computing its OK can't wait, so nothing starts and the status line says so.
+#[test]
+fn a_tool_that_is_computing_is_not_drawn_over() {
+    let mut h = extruding();
+    let (_finish, done) = std::sync::mpsc::channel();
+    h.app.applying = Some(crate::dialogs::Applying {
+        done,
+        ready: None,
+        seen: true,
+        started: crate::now_ms(),
+        cmds: Vec::new(),
+        progress: Default::default(),
+        quality: Default::default(),
+    });
+    h.app.start(COMMAND);
+    assert!(!markup::drawing(&h.app) && h.app.applying.is_some());
+    assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Finish the open tool first, then draw on the view"));
 }

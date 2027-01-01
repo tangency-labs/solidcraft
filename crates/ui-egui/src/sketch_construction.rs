@@ -37,7 +37,7 @@ pub(crate) fn typed_length(t: &Tool) -> Option<&str> {
 /// of a parallel one (#15618). The length is typed after the first click, as the Line tool's is.
 /// A letter still reaches the shortcuts.
 pub fn claim_typed_length(app: &SolveApp, ctx: &egui::Context) {
-    let Some(t) = app.tool.as_ref() else { return };
+    let Some(t) = app.tool.as_ref().filter(|_| !crate::agent_chat::markup::drawing(app)) else { return };
     if !construction_line_mode(t.cmd).is_some_and(length_box_at_start) || !t.pts.is_empty() || t.hover.is_none() {
         return;
     }

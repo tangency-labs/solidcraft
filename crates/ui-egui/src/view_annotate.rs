@@ -7,6 +7,11 @@
 //! shows (dimensions, section, styles), and an agent changing the design meanwhile changes nothing
 //! under the marks. Where the window gives no frame, the marks go over the view itself and the
 //! picture is drawn when it is sent.
+//!
+//! Split views are one picture. An open tool or dialog stays where it is, in `app.dialog` and
+//! `app.tool`, and waits: its preview is in the picture, its card is not, and it goes on once the
+//! drawing is over. The drawing stands in its place ([`front`]) only while the window's keys, the
+//! covered view and the card are run.
 
 use std::sync::Arc;
 
@@ -18,7 +23,7 @@ use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
 use crate::agent_chat::markup::{self, Markup, Style};
-use crate::dialogs::Kind;
+use crate::dialogs::{Dialog, Kind};
 use crate::panel_runtime::PanelPresentation;
 use crate::ui_kit;
 
@@ -97,9 +102,17 @@ struct Before {
     active: InstanceId,
 }
 
+/// The tool the drawing stands in for: the design it is in, its dialog and its sketch tool.
+type Held = (u64, Option<Dialog>, Option<crate::tools::Tool>);
+
 /// What the window keeps for the tool; never saved in the design.
 #[derive(Default)]
 pub(crate) struct State {
+    /// The open drawing, while it doesn't stand in the place of the tool under it.
+    drawing: Option<Dialog>,
+    held: Option<Held>,
+    /// The dialog that was open when the drawing started.
+    over: Option<u64>,
     style: Style,
     before: Option<Before>,
     /// The frame the Browser last drew the tools in.
@@ -108,23 +121,97 @@ pub(crate) struct State {
     clipboard: Option<ColorImage>,
 }
 
-/// Start drawing on the view. Another open tool or dialog stays, and so does a view that shows no
-/// model: the status line says why nothing starts.
+/// Start drawing on the view. An open tool waits under it; one that is computing doesn't, and a view
+/// that shows no model stays: the status line says why nothing starts.
 pub(crate) fn start(app: &mut SolveApp, to: To) {
+    if markup::drawing(app) {
+        return;
+    }
     let why = if to == To::Assistant && markup::assistant(app).is_none() {
         tr!("ui.markup.off")
     } else if !markup::view_shown(app) {
         tr!("ui.markup.needs_view")
-    } else if app.dialog.is_some() || app.tool.is_some() {
+    } else if app.view_windows.is_child() || app.view_windows.child_tool_owner(app.docs.current_tab()).is_some() {
+        tr!("ui.markup.main_window")
+    } else if busy(app) {
         tr!("ui.markup.dialog_open")
     } else {
         // A view still turning would leave the first marks behind.
         app.cancel_view_animation();
-        app.dialog = Some(markup::dialog(to, app.annotate.style));
+        app.annotate.over = app.dialog.as_ref().map(|d| d.opened);
+        app.annotate.drawing = Some(markup::dialog(to, app.annotate.style));
         show_browser(app);
         return;
     };
     app.set_status(why, true);
+}
+
+/// The open tool can't wait: it is computing its OK, or an edit is still opening.
+pub(crate) fn busy(app: &SolveApp) -> bool {
+    app.applying.is_some() || app.pending_feature_edit.is_some()
+}
+
+/// The open drawing's window.
+pub(crate) fn window(app: &SolveApp) -> Option<&Dialog> {
+    app.annotate.drawing.as_ref().or(app.dialog.as_ref()).filter(|d| matches!(d.kind, Kind::Markup(_)))
+}
+
+pub(crate) fn window_mut(app: &mut SolveApp) -> Option<&mut Dialog> {
+    app.annotate.drawing.as_mut().or(app.dialog.as_mut()).filter(|d| matches!(d.kind, Kind::Markup(_)))
+}
+
+/// Put the drawing in the place of the tool under it, so that keys, the view and the card are the
+/// drawing's, until [`back`].
+pub(crate) fn front(app: &mut SolveApp) {
+    // A tool in a window of its own has its card and its keys there.
+    if app.view_windows.child_tool_owner(app.docs.current_tab()).is_some() {
+        return;
+    }
+    if let Some(drawing) = app.annotate.drawing.take() {
+        app.annotate.held = Some((app.session.uid, app.dialog.replace(drawing), app.tool.take()));
+    }
+}
+
+/// Give the tool under the drawing its place back. Where another tool opened meanwhile, both end for
+/// it, as an open tool does.
+pub(crate) fn back(app: &mut SolveApp) {
+    let Some((design, dialog, tool)) = app.annotate.held.take() else { return };
+    if design != app.session.uid {
+        return;
+    }
+    let (new, new_tool) = (std::mem::replace(&mut app.dialog, dialog), std::mem::replace(&mut app.tool, tool));
+    if new.as_ref().is_some_and(|d| matches!(d.kind, Kind::Markup(_))) {
+        app.annotate.drawing = new;
+    } else if new.is_some() || new_tool.is_some() {
+        crate::dialogs::cancel(app);
+        (app.dialog, app.tool) = (new, new_tool);
+    }
+}
+
+/// End the drawing without a picture. The tool under it goes on.
+pub(crate) fn close(app: &mut SolveApp) {
+    back(app);
+    app.annotate.drawing = None;
+}
+
+/// Command `id` starts: it finds the tool under the drawing as if nothing had been drawn. One that
+/// opens a tool of its own ends the drawing.
+pub(crate) fn before_start(app: &mut SolveApp, id: &str) {
+    back(app);
+    if markup::drawing(app) && !matches!(id, COMMAND | markup::COMMAND) && app.interactive(id) {
+        close(app);
+    }
+}
+
+/// The drawing goes with its design to the design's tab ([`unpark`]).
+pub(crate) fn park(app: &mut SolveApp) -> Option<Dialog> {
+    back(app);
+    app.annotate.drawing.take()
+}
+
+pub(crate) fn unpark(app: &mut SolveApp, drawing: Dialog) {
+    app.annotate.over = app.dialog.as_ref().map(|d| d.opened);
+    app.annotate.drawing = Some(drawing);
 }
 
 /// `view.annotate` called by a program: the picture with the marks as they are given goes to the
@@ -180,6 +267,15 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(image) = app.annotate.clipboard.take() {
         ctx.copy_image(image);
     }
+    // Something else opened over the tool that waits: the timeline's edit, a row's menu.
+    let opened = app.dialog.as_ref().map(|d| d.opened).filter(|opened| Some(*opened) != app.annotate.over);
+    if app.annotate.drawing.is_some() && (opened.is_some() || busy(app)) {
+        close(app);
+    }
+    // Esc before the picture is there: not for a value box of the tool that waits.
+    if waiting(app) && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        close(app);
+    }
     if !markup::drawing(app)
         && let Some(before) = app.annotate.before.take()
     {
@@ -187,10 +283,9 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The part of the view no panel or window covers.
-fn free_part(app: &SolveApp) -> Option<Rect> {
+/// The part of `view` (the shown view, or all of the split ones) no panel or window covers.
+fn free_part(app: &SolveApp, view: Rect) -> Option<Rect> {
     use crate::panel_runtime::egui_rect;
-    let view = app.viewport.rect?;
     let content = crate::shell::workspace_content(app, crate::shell::content_rect(app, view)).intersect(view);
     let part = crate::shell::host_usable_in(app, Some(content)).map_or(content, |usable| {
         let covers: Vec<Rect> = usable.obstacles.iter().copied().map(egui_rect).collect();
@@ -215,6 +310,12 @@ pub(crate) fn pending(app: &SolveApp) -> bool {
     markup::open(app).is_some_and(|markup| matches!(markup.frame, Frame::Asked { .. }))
 }
 
+/// The still picture is not there yet. What floats over the view stays out of it: the open tool's
+/// card and value boxes, and notices.
+pub(crate) fn waiting(app: &SolveApp) -> bool {
+    markup::open(app).is_some_and(|markup| !markup.ready())
+}
+
 /// The view's own controls give way: all of them once the still picture stands in for the view, and
 /// those that only move the camera already while its frame is awaited.
 pub(crate) fn hides_controls(app: &SolveApp) -> [bool; 2] {
@@ -233,14 +334,24 @@ pub(crate) fn receive(app: &mut SolveApp, token: u64, image: &Arc<ColorImage>) {
     }
 }
 
-/// Draw the tool over the view. Called after the view has drawn.
+/// Draw the tool over the view, or over all of the split ones. Called after they have drawn.
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-    if !markup::drawing(app) {
+    if !markup::drawing(app) || app.view_windows.is_child() {
         return;
     }
-    let Some(part) = free_part(app) else { return };
     let ctx = ui.ctx().clone();
     let now = crate::now_ms();
+    // Nothing under the drawing takes the pointer: no header, no splitter, no empty cell.
+    ui.interact(ui.max_rect(), ui.scope_id().with("view_annotate"), egui::Sense::click_and_drag());
+    if let Some(markup) = markup::open_mut(app)
+        && matches!(markup.frame, Frame::Asked { until, .. } if now > until)
+    {
+        markup.frame = Frame::Live;
+    }
+    // Without a frame there is only a picture of the focused view.
+    let live = markup::open(app).is_some_and(|markup| matches!(markup.frame, Frame::Live));
+    let area = app.viewport.rect.filter(|_| live).unwrap_or(ui.max_rect());
+    let Some(part) = free_part(app, area) else { return };
     if markup::open(app).is_some_and(|markup| matches!(markup.frame, Frame::Wanted)) {
         let opened = app.annotate.before.as_ref().is_some_and(|before| !before.open || before.collapsed);
         let settle = if opened { SETTLE_OPENED_MS } else { SETTLE_MS };
@@ -255,7 +366,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Some(markup) = markup::open_mut(app) else { return };
     markup.assistant = assistant;
     let view = match &mut markup.frame {
-        Frame::Asked { until, part: kept, .. } if now <= *until => {
+        Frame::Asked { part: kept, .. } => {
             *kept = part;
             ctx.request_repaint();
             return;
@@ -272,20 +383,17 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             painter.image(texture.id(), view, whole, egui::Color32::WHITE);
             view
         }
-        frame => {
-            *frame = Frame::Live;
-            part
-        }
+        Frame::Live | Frame::Wanted => part,
     };
     app.annotate.style = markup.style;
     crate::scenario::publish_rect("viewport:annotate", view);
     markup::show(app, ui, view);
     if let Some(to) = markup::open_mut(app).and_then(|markup| markup.send.take()) {
         match send(app, &ctx, to) {
-            Ok(()) => crate::dialogs::cancel(app),
+            Ok(()) => close(app),
             // The still picture covers the view's notices: the tools say it.
             Err(why) => {
-                if let Some(d) = app.dialog.as_mut() {
+                if let Some(d) = window_mut(app) {
                     d.error = Some(why);
                 }
             }
@@ -330,7 +438,7 @@ fn deliver(app: &mut SolveApp, ctx: &egui::Context, markup: &Markup, to: To) -> 
 /// The free part of the view as the app draws it now.
 fn live(app: &SolveApp) -> Result<(Arc<ColorImage>, f32), String> {
     let none = || tr!("ui.markup.needs_view").to_string();
-    let (view, part) = app.viewport.rect.zip(free_part(app)).ok_or_else(none)?;
+    let (view, part) = app.viewport.rect.and_then(|view| Some((view, free_part(app, view)?))).ok_or_else(none)?;
     let (width, height, scale) = markup::picture_size(view, app.viewport.pixels_per_point());
     let rgba = crate::control::view_rgba_from(app, &crate::viewport::drawn_camera(app), width, height)?;
     let image = Arc::new(ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba));
@@ -344,7 +452,7 @@ pub(crate) fn in_browser(app: &SolveApp, ctx: &egui::Context, markup: &Markup) -
 
 /// The Browser panel's header while it has the tools.
 pub(crate) fn presentation(app: &SolveApp) -> Option<PanelPresentation> {
-    let command = app.dialog.as_ref().filter(|_| markup::drawing(app))?.command()?;
+    let command = window(app)?.command()?;
     let spec = solidcraft_engine::find_command(command)?;
     Some(PanelPresentation {
         title: app.tr_label(spec.label).into(),
@@ -366,7 +474,7 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.annotate.hosted = ctx.cumulative_frame_nr();
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let Some(header) = presentation(app) else { return };
-    let Some(d) = app.dialog.as_mut() else { return };
+    let Some(d) = window_mut(app) else { return };
     let (opened, error) = (d.opened, d.error.clone());
     let Kind::Markup(markup) = &mut d.kind else { return };
     let (first, second) = (markup.to, markup.to.other());
@@ -404,7 +512,7 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     crate::panel_runtime::report_content_extent(ui, top, output.content_size.y, true);
     if cancel {
-        crate::dialogs::cancel(app);
+        close(app);
     }
 }
 

@@ -331,6 +331,7 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A foreground popover (such as a card's display menu) owns presses over the canvas.
     let press = ui
         .input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten())
+        .filter(|_| !crate::agent_chat::markup::drawing(app))
         .filter(|p| app.docs.view_placement.is_none() && ui.is_enabled() && ui.rect_contains_pointer(area) && !crate::shell::covered(app, *p));
     app.viewport.pending_tile_focus = None;
     let mut cards = Vec::new();

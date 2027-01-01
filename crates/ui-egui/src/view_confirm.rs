@@ -26,7 +26,9 @@ enum Answers {
 }
 
 fn answers(app: &SolveApp) -> Option<Answers> {
-    if !app.preferences.view_confirm_corner || app.home.open || crate::render_workspace::active(app) {
+    // The drawing's own buttons answer for it, not those of the tool that waits under it.
+    let drawing = crate::agent_chat::markup::drawing(app);
+    if !app.preferences.view_confirm_corner || app.home.open || crate::render_workspace::active(app) || drawing {
         return None;
     }
     match &app.dialog {

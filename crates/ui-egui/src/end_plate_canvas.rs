@@ -635,6 +635,9 @@ fn centre(k: &mut EndPlate, vals: &Vals) {
 /// (elsewhere S stays the app's command search). Escape is the window's while it is drawn. The
 /// dialog's preview takes none.
 pub fn claim_keys(app: &mut SolveApp, ctx: &egui::Context) {
+    if crate::agent_chat::markup::drawing(app) {
+        return;
+    }
     let Some(Kind::EndPlate(k)) = app.dialog.as_mut().map(|d| &mut d.kind) else { return };
     if ctx.text_edit_focused() {
         return;

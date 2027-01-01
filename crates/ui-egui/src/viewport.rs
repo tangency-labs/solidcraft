@@ -14508,8 +14508,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A sketch tool belongs to its editing view, including when that view is a card or hidden.
     let sketch = app.session.active_sketch;
     let held_tool = if sketch.is_some() && crate::sketch_view::active_sketch(app).is_none() { app.tool.take() } else { None };
+    // Under the still picture the view is the drawing's: the tool that waits puts no box over it.
+    if !crate::view_annotate::waiting(app) {
+        crate::view_annotate::front(app);
+    }
     show_view(app, ui);
-    crate::view_annotate::show(app, ui);
+    crate::view_annotate::back(app);
     if let Some(tool) = held_tool
         && app.session.active_sketch == sketch
         && app.tool.is_none()

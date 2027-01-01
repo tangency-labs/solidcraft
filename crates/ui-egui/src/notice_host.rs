@@ -145,7 +145,7 @@ pub(crate) fn report_status(app: &mut SolveApp) {
 pub(crate) fn paint(app: &mut SolveApp, ui: &egui::Ui, free: egui::Rect, fallback: Option<egui::Rect>, only: Option<&str>) -> Vec<egui::Rect> {
     let mut shown = Vec::new();
     // No notice is in the picture of the view In-View Annotation takes.
-    if crate::view_annotate::pending(app) {
+    if crate::view_annotate::waiting(app) {
         return shown;
     }
     if let Some(module) = app.ui_runtime.placement(app, "notices", None) {

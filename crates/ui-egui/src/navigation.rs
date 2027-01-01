@@ -953,6 +953,10 @@ pub(crate) struct CameraInput {
 /// selectable, so a press that would start a selection navigates as on empty space; with
 /// `caps.orbit` off, orbit is suppressed. A drawing sheet uses the middle orbit drag to pan.
 pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: impl Into<NavCanvas>) -> CameraInput {
+    // No split view moves under the marks drawn over them all.
+    if crate::agent_chat::markup::drawing(app) {
+        return still(app, rect);
+    }
     if app.viewport.selection_preview_centre.is_none() {
         remember_selection_pivot(app);
     }

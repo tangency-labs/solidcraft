@@ -268,14 +268,14 @@ pub(crate) fn annotate_registration() -> Result<solidcraft_ui_intent::form::regi
 
 /// The open tool.
 pub(crate) fn open(app: &SolveApp) -> Option<&Markup> {
-    match app.dialog.as_ref().map(|d| &d.kind) {
+    match crate::view_annotate::window(app).map(|d| &d.kind) {
         Some(Kind::Markup(markup)) => Some(markup),
         _ => None,
     }
 }
 
 pub(crate) fn open_mut(app: &mut SolveApp) -> Option<&mut Markup> {
-    match app.dialog.as_mut().map(|d| &mut d.kind) {
+    match crate::view_annotate::window_mut(app).map(|d| &mut d.kind) {
         Some(Kind::Markup(markup)) => Some(markup),
         _ => None,
     }

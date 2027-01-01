@@ -9604,6 +9604,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_feature_edit(app);
     app.op_check.poll();
     crate::command_sketch::tick(app);
+    // A tool that waits under In-View Annotation has kept up with the design; its card is not shown.
+    // The caller gives it its place back (`view_annotate::back`).
+    crate::view_annotate::front(app);
     // Where last frame's dialog stood, which this frame's view controls were placed around.
     let placed_around = app.viewport.dialog_rect;
     if app.tree.redefine.is_none() {
@@ -10324,6 +10327,11 @@ pub(crate) fn poll_apply(app: &mut SolveApp, ctx: &egui::Context) {
 
 fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, completion: Completion) {
     let Completion { keep, mut cancel, mut applied, mut adopted, apply_again, then_start, convert_mesh } = completion;
+    // It changes no design, and the tool under it goes on.
+    if matches!(d.kind, Kind::Markup(_)) {
+        app.dialog = (keep && !cancel).then_some(d);
+        return;
+    }
     // Adopt the complete transaction. Never rerun a Boolean on the window thread.
     let finished = if cancel { None } else { app.applying.as_mut().and_then(Applying::finished) };
     // Preferences received after this frame's renderer setup take effect next frame.
@@ -11009,6 +11017,12 @@ pub(crate) fn escape(app: &mut SolveApp) {
 
 /// Close the dialog without applying it. An edit puts the timeline marker back.
 pub fn cancel(app: &mut SolveApp) {
+    // In-View Annotation ends alone; the tool under it goes on.
+    if app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Markup(_))) {
+        app.dialog = None;
+        return;
+    }
+    crate::view_annotate::close(app);
     if let Some(mut d) = app.dialog.take() {
         if let Kind::Appearance(k) = &mut d.kind {
             crate::dialogs_appearance::cancelled(app, k);

@@ -15,10 +15,7 @@ fn open_chat() -> Harness {
 }
 
 fn markup(h: &Harness) -> &Markup {
-    match h.app.dialog.as_ref().map(|d| &d.kind) {
-        Some(Kind::Markup(markup)) => markup,
-        _ => panic!("the tool is open"),
-    }
+    open(&h.app).expect("the tool is open")
 }
 
 fn drag(h: &mut Harness, from: [f32; 2], to: [f32; 2]) {
@@ -217,7 +214,7 @@ fn drags_draw_marks_while_the_view_and_the_design_stay() {
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), format!("{:?}", h.app.cam)), before);
     h.call("ui.key", json!({"key": "Escape"}));
     h.frames(3);
-    assert!(h.app.dialog.is_none() && h.app.agent_chat.files() == 0, "Esc leaves nothing behind");
+    assert!(!drawing(&h.app) && h.app.dialog.is_none() && h.app.agent_chat.files() == 0, "Esc leaves nothing behind");
 }
 
 /// With Shift a line keeps to an eighth of a turn and a box is a square.
@@ -229,28 +226,37 @@ fn shift_keeps_lines_straight_and_boxes_square() {
     assert_eq!(squared(MarkKind::Rectangle, from, pos2(-30.0, 90.0)), pos2(-30.0, 50.0));
 }
 
-/// Another tool's dialog and a switched-off Assistant start nothing; the Annotate tab's tool needs no
-/// Assistant.
+/// A switched-off Assistant and a view without the model start nothing; the Annotate tab's tool needs
+/// no Assistant. Another tool's dialog and a sketch's Line stay open under the drawing.
 #[test]
 fn the_tool_starts_only_over_the_model_view_with_the_assistant_on() {
     let mut h = open_chat();
     h.app.start("solid.box");
     h.app.start(COMMAND);
-    assert!(!drawing(&h.app));
+    assert!(drawing(&h.app) && h.app.dialog.as_ref().is_some_and(|d| d.command() == Some("solid.box")));
     crate::dialogs::cancel(&mut h.app);
+    assert!(!drawing(&h.app) && h.app.dialog.is_none(), "what closes the tool closes the drawing over it");
     h.app.start(COMMAND);
     assert!(drawing(&h.app));
     crate::dialogs::cancel(&mut h.app);
-    // A sketch's Line has no dialog, and keeps the pointer all the same.
+    // A sketch's Line has no dialog, and waits all the same.
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
     h.app.start("sketch.line");
     assert!(h.app.tool.is_some() && h.app.dialog.is_none());
     for command in [COMMAND, crate::view_annotate::COMMAND] {
         h.app.start(command);
+        assert!(drawing(&h.app) && h.app.tool.is_some(), "{command}");
+        crate::view_annotate::close(&mut h.app);
         assert!(!drawing(&h.app) && h.app.tool.is_some(), "{command}");
     }
     h.app.tool = None;
     h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.home.open = true;
+    for command in [COMMAND, crate::view_annotate::COMMAND] {
+        h.app.start(command);
+        assert!(!drawing(&h.app), "{command} on the start page");
+    }
+    h.app.home.open = false;
     h.call("ui.agent_chat", json!({"features": false}));
     h.app.start(COMMAND);
     assert!(!drawing(&h.app));

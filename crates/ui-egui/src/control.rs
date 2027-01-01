@@ -209,7 +209,8 @@ const SKETCHES_FOLDER: &str = "c0/sketches";
 /// picks and what OK runs, in the commands' own terms rather than the form's internals (#9087).
 fn dialog_state(app: &SolveApp) -> Value {
     // No feature dialog: the "Recover unsaved design?" prompt, if it is up (answer it with ui.recover).
-    let Some(d) = app.dialog.as_ref() else { return crate::recovery_ui::describe(app).unwrap_or(Value::Null) };
+    // The drawing on the view comes before the tool that waits under it.
+    let Some(d) = crate::view_annotate::window(app).or(app.dialog.as_ref()) else { return crate::recovery_ui::describe(app).unwrap_or(Value::Null) };
     let runs = crate::dialogs::apply_commands(app, d);
     json!({
         "command": d.command(),

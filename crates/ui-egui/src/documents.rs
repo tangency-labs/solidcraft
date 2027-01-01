@@ -101,6 +101,8 @@ struct DocWork {
     params: Option<crate::params_dialog::ParamsDialog>,
     design_properties: Option<crate::design_properties::DesignProperties>,
     dialog: Option<crate::dialogs::Dialog>,
+    /// The drawing on a picture of the view, over that dialog or tool.
+    drawing: Option<crate::dialogs::Dialog>,
     /// A New Sketch of that dialog (#6383): its checkpoint is in this design's session.
     inline_sketch: Option<crate::command_sketch::InlineSketch>,
     editing_state: Option<crate::dialogs::EditingState>,
@@ -187,10 +189,13 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone()));
         return DocWork { bom, params, design_properties, tab, ..DocWork::default() };
     }
+    // Another view of the window keeps the drawing over them all.
+    let drawing = if presenting { None } else { crate::view_annotate::park(app) };
     DocWork {
         bom,
         params,
         design_properties,
+        drawing,
         dialog: app.dialog.take(),
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
@@ -214,6 +219,9 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
     app.inline_sketch = work.inline_sketch;
     app.editing_state = work.editing_state;
     app.tool = work.tool;
+    if let Some(drawing) = work.drawing {
+        crate::view_annotate::unpark(app, drawing);
+    }
     match work.tab {
         Some((tab, context, back)) => {
             app.ui.tab = tab;
