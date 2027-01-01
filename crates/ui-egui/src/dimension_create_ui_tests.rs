@@ -4997,6 +4997,31 @@ fn editing_a_dimension_to_a_definition_names_its_parameter() {
     assert!(sk.constraints.iter().any(|c| c.param.as_deref() == Some("width") && c.kind.value().is_some_and(|v| (v - 30.0).abs() < 1e-6)));
 }
 
+/// A variable created over a dimension takes its size, whichever unit the dimension and the design
+/// are in: a saved bare number is in the dimension's own unit.
+#[test]
+fn a_created_variable_takes_the_size_of_a_dimension_with_another_unit() {
+    for (saved, unit, design, mm) in
+        [("20", "in", "mm", 508.0), ("20", "in", "in", 508.0), ("12 + 8", "mm", "in", 20.0), ("12 + 8", "cm", "mm", 200.0), ("=20", "mm", "mm", 20.0)]
+    {
+        let mut h = line([30., 0.]);
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"30 mm"})).unwrap();
+        h.app.run("document.units", json!({"units":design})).unwrap();
+        h.app.run("parameters.change", json!({"name":"d1","expression":saved,"unit":unit})).unwrap();
+        h.settle();
+        crate::dim_view::edit_param(&h.app, "d1");
+        h.settle();
+        type_value(&mut h, "breite");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dim:create_variable"}})).unwrap();
+        h.settle();
+        let value = h.app.session.doc.eval("breite", solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        assert!((value - mm).abs() < 1e-9, "{saved} {unit} in a {design} design: {value} mm, {:?}", h.app.status);
+        crate::dim_view::cancel();
+    }
+}
+
 /// #18721: mistyping an unknown parameter must preserve the error. A single explicit
 /// Create variable action then seeds the new parameter with the dimension's value, in
 /// one undo step; cancelling instead creates nothing.

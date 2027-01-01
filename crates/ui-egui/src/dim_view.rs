@@ -1938,7 +1938,17 @@ fn dimension_value_or_definition(
     if let Some(p) = source.param(param) {
         let length = solidcraft_engine::doc::expr::unit_info(&p.unit).is_some_and(|(k, _)| k == solidcraft_engine::doc::expr::Kind::Length);
         let expr = if length {
-            crate::length_input::stored(source, &p.expr)
+            // A bare value is read in the dimension's own unit here, but in the design's unit in
+            // the new variable: write the unit out.
+            let value = without_formula_marker(&p.expr).trim();
+            let unit = p.unit.trim();
+            if solidcraft_engine::doc::expr::is_bare_number(value) {
+                format!("{value} {unit}")
+            } else if unit != crate::length_input::unit(source) && source.eval(value, solidcraft_engine::doc::expr::Kind::Unitless).is_ok() {
+                format!("({value}) * 1 {unit}")
+            } else {
+                value.to_string()
+            }
         } else if let Some(ratio) = diametral_taper_ratio(&p.expr)
             && solidcraft_engine::cmd::is_taper_dimension(source, param)
         {
