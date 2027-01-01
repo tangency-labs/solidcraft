@@ -13697,6 +13697,58 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!saving.rechecking());
         assert_eq!(saving.doc.features.len(), 4, "the window settles the rebuild itself");
 
+        // Or it takes the rebuilds the copy took (#45861), as a save run here would have: also
+        // when the design was edited after it opened, which takes two. An edit made while the
+        // save ran has the design rebuilt as it is now.
+        for edits in [0, 1] {
+            let opened = || {
+                let mut s = windowed();
+                s.execute("doc.open", &json!({"path": path})).unwrap();
+                for _ in 0..edits {
+                    s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "corner": [500, 0, 0]})).unwrap();
+                }
+                assert!(s.rechecking());
+                s
+            };
+            let here = {
+                let mut s = opened();
+                s.execute("file.save_as", &json!({"path": again})).unwrap();
+                s
+            };
+            let saved_beside = |meanwhile: bool| {
+                let mut s = opened();
+                let mut copy = s.scratch();
+                copy.execute("file.save_as", &json!({"path": again})).unwrap();
+                if meanwhile {
+                    s.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap();
+                }
+                s.adopt_save(&copy);
+                s.take_rebuilds_of(&copy);
+                s
+            };
+            let taken = saved_beside(false);
+            assert!(!taken.rechecking() && !taken.is_dirty(), "{edits}");
+            assert_eq!(taken.doc.to_json(), here.doc.to_json(), "{edits}");
+            assert_eq!((volumes(&taken), taken.undo.len()), (volumes(&here), here.undo.len()), "{edits}");
+            let mut edited = saved_beside(true);
+            assert!(edited.rechecking() && edited.is_dirty(), "{edits}");
+            let _ = edited.settle_recheck(true);
+            assert!(!edited.rechecking() && edited.is_dirty(), "{edits}");
+            assert_eq!(volumes(&edited).len(), volumes(&here).len() + 1, "{edits}");
+        }
+        // Where no rebuild was pending, the design stays as the save's end left it.
+        let mut plain = Session::default();
+        plain.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let mut copy = plain.scratch();
+        copy.execute("file.save_as", &json!({"path": dir.path().join("plain.sc")})).unwrap();
+        plain.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap();
+        plain.adopt_save(&copy);
+        let (doc, steps) = (plain.doc.clone(), plain.undo.len());
+        plain.take_rebuilds_of(&copy);
+        assert!(std::sync::Arc::ptr_eq(&plain.doc, &doc) && plain.undo.len() == steps);
+        assert_eq!(plain.doc.features.len(), 2, "the edit is in the design");
+        assert!(plain.is_dirty() && !plain.rechecking(), "and not in the file");
+
         // A feature that failed in that build: taken as it is, and tried again by the rebuild.
         let mut failed = s.model.saved(&s.doc).unwrap();
         // As a failing feature is saved: its error, and the state it left (the one before it).

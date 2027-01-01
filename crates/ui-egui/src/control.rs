@@ -1299,7 +1299,9 @@ pub(crate) fn handle_saving_off_thread(app: &mut SolveApp, ctx: &egui::Context, 
 
 /// The save command an agent's request runs, when the desktop writes it on the `save` worker:
 /// only where [`SolveApp::run`] would go straight to writing it, so every refusal and wait it has
-/// (a file operation under way, a design still rebuilding, a Form being edited) stays as it was.
+/// (a file operation under way, a tab showing its saved model view-only, a Form being edited) stays
+/// as it was. A design rebuilt beside the window ([`solidcraft_engine::Session::rechecking`]) is
+/// written there too: the save waits for that rebuild, which the window must not (#45861).
 /// The agents' off-thread preference and a headless app (`apply_off_thread` unset) keep it here.
 fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str> {
     if !agent_saves_off_thread(app) || !matches!(req.method.as_str(), "engine.execute" | "command") {
@@ -1323,7 +1325,6 @@ fn save_waits(app: &SolveApp) -> bool {
         || crate::edit_in_place::saving_finish_host(app)
         || session.forms_prototype.is_some()
         || session.provisional
-        || session.rechecking()
 }
 
 /// Whether an agent's `engine.batch` may write the save it ends with on the `save` worker

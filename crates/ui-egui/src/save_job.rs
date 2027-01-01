@@ -415,6 +415,11 @@ fn take_up_control(
             Ok(v) => {
                 let previous = app.session.path.clone();
                 app.session.adopt_save(&copy);
+                // The rebuild the save waited for, as a save run here takes it: the agent's next
+                // save has none to wait for. Not under a feature editor, which holds the design.
+                if !crate::timeline::holds_the_design(app) {
+                    app.session.take_rebuilds_of(&copy);
+                }
                 crate::control::post_design_saved(app, &copy.document_id, previous);
                 // An agent's save follows the preference too, unless the save already wrote them.
                 if !exported_with_save {
@@ -2648,6 +2653,91 @@ mod tests {
         assert!(!worker_left.3, "saved");
         assert_eq!(entries_differing(&worker_file, &here_file), Vec::<String>::new());
         assert!(h.app.home.recent.iter().any(|r| r.as_str() == worker_file.to_str().unwrap()), "{:?}", h.app.home.recent);
+    }
+
+    /// A design another version saved, opened and given one more box (#45861): its rebuild beside
+    /// the window has not started, so a save has to wait for it.
+    fn still_to_be_rebuilt() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let old = h.dir.join("Old.sc");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/pattern-splits-two-0.71.0.sc"), &old).unwrap();
+        h.app.open_path_async(&old.to_string_lossy());
+        // A moving pointer keeps the window from being idle, so the rebuild does not start.
+        let began = std::time::Instant::now();
+        while !h.app.file_load.idle() && began.elapsed() < std::time::Duration::from_secs(120) {
+            h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(640.0, 400.0))]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.app.session.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "corner": [500, 0, 0]})).unwrap();
+        assert!(h.app.session.recheck_waiting(), "the rebuild has not started");
+        h
+    }
+
+    /// #45861: an agent's save that has to wait for the design's rebuild waits on the save worker,
+    /// alone or as the last step of a batch. The window goes on, and the file and the reply are
+    /// those of a save on the window thread.
+    #[test]
+    fn an_agents_save_waits_for_a_rebuild_on_the_save_worker() {
+        let [here, worker] = [false, true].map(|off_thread| {
+            let mut h = still_to_be_rebuilt();
+            let path = h.dir.join("Plate.sc");
+            let reply = agent_save(&mut h, "file.save", json!({"path": path}), off_thread);
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert!(!h.app.session.rechecking(), "the next save has no rebuild to wait for");
+            (left_by_save(&h, &reply, &path), path, h)
+        });
+        assert_eq!(worker.0, here.0);
+        assert!(!worker.0.3, "saved");
+        assert_eq!(worker.2.app.session.doc.to_json(), here.2.app.session.doc.to_json());
+        assert_eq!(entries_differing(&worker.1, &here.1), Vec::<String>::new());
+
+        let mut h = still_to_be_rebuilt();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let path = h.dir.join("Batch.sc");
+        let sphere = json!({"command": "solid.sphere", "params": {"diameter": 1, "center": [600, 0, 0]}});
+        let steps = json!({"commands": [sphere, {"command": "file.save", "params": {"path": path}}]});
+        let (request, reply) = crate::control::ControlRequest::new("engine.batch", steps);
+        h.app.run_control(&h.ctx, request);
+        assert_eq!(h.app.saving.as_ref().map(super::Saving::command), Some("file.save"));
+        super::tick(&mut h.app, true);
+        let reply = reply.try_recv().unwrap();
+        assert!(!h.app.session.rechecking());
+        assert!(reply["ok"] == true && path.exists() && !h.app.session.is_dirty(), "{reply}");
+    }
+
+    /// #45861: such a save is answered only once it has ended. One that fails or is cancelled says
+    /// so, writes nothing and leaves the design to save, also once the rebuild is taken. An edit
+    /// made meanwhile is not in the file, stays in the design and leaves it to save.
+    #[test]
+    fn an_agents_save_beside_a_rebuild_that_fails_is_cancelled_or_meets_an_edit_loses_nothing() {
+        for (ends, folder) in [("failed", "missing"), ("cancelled", "."), ("edited", ".")] {
+            let mut h = still_to_be_rebuilt();
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            let (old, path) = (h.app.session.path.clone(), h.dir.join(folder).join("Plate.sc"));
+            let steps = h.app.session.doc.features.len();
+            let (request, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.save", "params": {"path": path}}));
+            h.app.run_control(&h.ctx, request);
+            match ends {
+                "cancelled" => drop(crate::operations::control(&mut h.app, &json!({"cancel": "save:file.save"})).unwrap()),
+                "edited" => drop(h.app.session.execute("solid.sphere", &json!({"diameter": 1, "center": [600, 0, 0]})).unwrap()),
+                _ => {}
+            }
+            assert!(h.app.saving.is_some() && reply.try_recv().is_err(), "{ends}: answered once the save is taken up");
+            super::tick(&mut h.app, true);
+            let reply = reply.try_recv().unwrap();
+            h.app.session.settle_recheck(true);
+            let edited = ends == "edited";
+            assert_eq!((&reply["ok"], path.exists()), (&json!(edited), edited), "{ends}: {reply}");
+            assert!(h.app.session.is_dirty(), "{ends}: there is something to save");
+            assert_eq!(h.app.session.doc.features.len(), steps + usize::from(edited), "{ends}");
+            if edited {
+                let written = solidcraft_engine::io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(written.features.len(), steps, "the sphere is not in the file");
+            } else {
+                assert_eq!(h.app.session.path, old, "{ends}: still the file it was opened from");
+            }
+        }
     }
 
     /// #29137: an agent's save that fails says so as one written on the window thread does: the
