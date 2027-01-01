@@ -16,8 +16,20 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "construct.plane.best_fit",
+            reason: "takes its points as parameters, and has no button or dialog yet",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.graphics.read",
             reason: "searches the text of an imported STEP file and returns the evidence",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.datum_system.list",
+            reason: "lists the datum systems the saved tolerance frames use, and changes nothing",
         })
     },
     || {
@@ -33,6 +45,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         })
     },
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.camera",
+            reason: "reads where the view looks from and to, and changes nothing",
+        })
+    },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "view.roll_left",
@@ -71,8 +89,26 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "select.components",
+            reason: "it selects at once, from the component given or the selection",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.section.curves",
+            reason: "a query for scripts and agents: it returns the cut's curves, and has no button or dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "browser.name_order",
             reason: "sorts Browser rows using the placement path and direction supplied by the menu",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.see_through",
+            reason: "switches how the selected parts are drawn",
         })
     },
     || {
@@ -125,8 +161,20 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.list",
+            reason: "lists files in an allowed folder and never opens a tool",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "file.export_parts",
             reason: "takes the folder and the file names as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.fillet.edit",
+            reason: "takes rounds already in the sketch and has no window yet",
         })
     },
     || {
@@ -139,6 +187,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",
             reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.rebuild",
+            reason: "it has no window: the spline and its counts come with the call",
         })
     },
     || {
@@ -169,6 +223,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "select.same_surface",
             reason: "changes the selection at once, from the faces selected or named",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.own_grants",
+            reason: "tells a running plugin what the user approved for it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.undo_own",
+            reason: "a running plugin asks for its own last step to be undone",
         })
     },
     || {
@@ -1254,6 +1320,7 @@ pub(crate) fn draw(app: &mut SolveApp, t: &Tool, mut params: Value) -> Result<Va
         // type while retaining the draw's undo history, including at the history limit.
         let history = std::mem::take(&mut app.session.undo);
         crate::sketch_palette::apply_mode(app, t.cmd, &result);
+        crate::sketch_palette::apply_mirror(app, t.cmd, None, &result);
         app.session.undo = history;
         // A box typed `name = expression` defined the parameter `name` (#7567).
         let defined: Vec<_> = result["defined"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|name| format!("`{name}`")).collect();

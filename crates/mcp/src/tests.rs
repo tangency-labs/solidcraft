@@ -824,7 +824,11 @@ fn handshake_and_tools_list() {
 
     let cmds = tool(&mut s, "list_commands", json!({"filter": "fillet"}));
     assert!(cmds.as_array().unwrap().iter().any(|c| c["id"] == "solid.fillet"), "{cmds}");
-    assert!(cmds.as_array().unwrap().len() < 5);
+    // Each has the word where the filter reads, not only in the words about its parameters.
+    for c in cmds.as_array().unwrap() {
+        let named = |key: &str| c[key].as_str().is_some_and(|text| text.to_lowercase().contains("fillet"));
+        assert!(["id", "label", "panel", "tab"].into_iter().any(named), "{c}");
+    }
     // Headless, calls run one at a time: none is running while `running` is asked (#3654).
     assert_eq!(tool(&mut s, "running", json!({})), json!({"running": []}));
 
@@ -1065,6 +1069,12 @@ fn export_tool_lays_bodies_on_their_print_faces() {
     let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": {"path": at("laid.3mf"), "lay_on_print_faces": true}}]}));
     assert_eq!(r["completed"], 1, "{r}");
     assert_eq!(r["results"][0]["print_faces"], json!(["Block"]), "a batch step lays it too: {r}");
+    // `side_by_side` goes the same two ways (#36380), and lays the body on its print face too.
+    let apart = json!({"path": at("apart.stl"), "side_by_side": true});
+    let r = tool(&mut s, "export", apart.clone());
+    assert_eq!((&r["print_faces"], &r["side_by_side"]["parts"]), (&json!(["Block"]), &json!(1)), "{r}");
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": apart}]}));
+    assert_eq!(r["results"][0]["side_by_side"]["parts"], 1, "{r}");
     // Without it the body is written as it lies, as before.
     let r = tool(&mut s, "export", json!({"path": at("as-is.stl")}));
     assert!(r.get("print_faces").is_none_or(|p| p.as_array().is_some_and(Vec::is_empty)), "{r}");
@@ -2674,6 +2684,130 @@ fn batch_coalesces_parameter_edits() {
     assert!(h1.contains("11 mm"), "h1 kept its value after the refused batch: {h1}");
 }
 
+/// #33320: `coalesce_edits` in MCP `batch` — exposed in the tool schema (default false), coalesces
+/// a mixed 12-step run (`set_parameter` / `parameters.change` + `timeline.edit` +
+/// `timeline.delete`) into 1 evaluation in headless mode, preserves bit-for-bit results and undo
+/// history, replays step by step on mid-batch errors (with `rollback: true` and `rollback: false`),
+/// never returns stale values with `delta: true`, and forwards `coalesce_edits: true` to a bridged
+/// app only when asked and `delta` is off.
+#[test]
+fn batch_coalesce_edits_schema_headless_and_bridged_forwarding() {
+    // 1. Schema exposes `coalesce_edits` boolean property.
+    let mut s = server();
+    let list = call(&mut s, 1, "tools/list", json!({}));
+    let batch_tool = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "batch").unwrap();
+    assert_eq!(batch_tool["inputSchema"]["properties"]["coalesce_edits"]["type"], "boolean", "schema must expose coalesce_edits");
+
+    // 2. Headless 12-step mixed batch: 1 evaluation vs step-by-step, bit-for-bit equivalent.
+    let build = |srv: &mut Server| {
+        let r = tool(
+            srv,
+            "batch",
+            json!({"commands": [
+                {"command": "parameters.add", "params": {"name": "p1", "expression": "10 mm"}},
+                {"command": "parameters.add", "params": {"name": "p2", "expression": "12 mm"}},
+                {"command": "parameters.add", "params": {"name": "p3", "expression": "14 mm"}},
+                {"command": "parameters.add", "params": {"name": "p4", "expression": "16 mm"}},
+                {"command": "solid.box", "params": {"length": "p1", "width": "p2", "height": "p3", "body_name": "Base"}},
+                {"command": "solid.box", "params": {"length": "p4", "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B2"}},
+                {"command": "solid.box", "params": {"length": 8, "width": 8, "height": 8, "corner": [80, 0, 0], "operation": "new_body", "body_name": "B3"}},
+                {"command": "solid.box", "params": {"length": 6, "width": 6, "height": 6, "corner": [120, 0, 0], "operation": "new_body", "body_name": "B4"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [160, 0, 0], "operation": "new_body", "body_name": "D1"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "body_name": "D2"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [240, 0, 0], "operation": "new_body", "body_name": "D3"}},
+            ]}),
+        );
+        let res = r["results"].as_array().unwrap();
+        let fid = |i: usize| res[i]["feature"].as_u64().unwrap();
+        (fid(6), fid(7), fid(8), fid(9), fid(10))
+    };
+    let (b3, b4, d1, d2, d3) = build(&mut s);
+    let mut plain = server();
+    assert_eq!(build(&mut plain), (b3, b4, d1, d2, d3));
+
+    let mixed = json!([
+        {"command": "set_parameter", "params": {"name": "p1", "value": "15 mm"}},
+        {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "11"}}},
+        {"command": "timeline.delete", "params": {"feature": d1}},
+        {"command": "parameters.change", "params": {"name": "p2", "expression": "18 mm"}},
+        {"command": "timeline.edit", "params": {"feature": b4, "set": {"length": "9"}}},
+        {"command": "parameters.change", "params": {"name": "p3", "expression": "20 mm"}},
+        {"command": "timeline.delete", "params": {"feature": d2}},
+        {"command": "timeline.edit", "params": {"feature": b3, "set": {"width": "13"}}},
+        {"command": "set_parameter", "params": {"name": "p4", "value": "22 mm"}},
+        {"command": "timeline.delete", "params": {"feature": d3}},
+        {"command": "timeline.edit", "params": {"feature": b4, "set": {"height": "12"}}},
+        {"command": "parameters.change", "params": {"name": "p1", "expression": "25 mm"}},
+    ]);
+    let rc = tool(&mut s, "batch", json!({"commands": mixed, "coalesce_edits": true}));
+    let rp = tool(&mut plain, "batch", json!({"commands": mixed}));
+    let res_c = rc["results"].as_array().unwrap();
+    let res_p = rp["results"].as_array().unwrap();
+    assert_eq!(res_c.len(), 12, "{rc}");
+    let eval_steps_c = res_c.iter().filter(|r| r.get("recomputed").and_then(Value::as_u64).unwrap_or(0) > 0).count();
+    let eval_steps_p = res_p.iter().filter(|r| r.get("recomputed").and_then(Value::as_u64).unwrap_or(0) > 0).count();
+    assert_eq!(eval_steps_c, 1, "only the final step should evaluate in coalesced 12-step run: {rc}");
+    assert!(eval_steps_p >= 9, "default without coalesce_edits evaluates each param/edit step: {eval_steps_p}");
+    assert_eq!(tool(&mut s, "measure", json!({})), tool(&mut plain, "measure", json!({})));
+    assert_eq!(
+        tool(&mut s, "execute", json!({"command": "parameters.list", "params": {}})),
+        tool(&mut plain, "execute", json!({"command": "parameters.list", "params": {}}))
+    );
+    assert_eq!(
+        tool(&mut s, "inspect_design", json!({"measure": false}))["undo"],
+        tool(&mut plain, "inspect_design", json!({"measure": false}))["undo"]
+    );
+
+    // 3. `delta: true` must never return stale step deltas even if `coalesce_edits: true` is passed.
+    let delta_steps = json!([
+        {"command": "parameters.change", "params": {"name": "p1", "expression": "30 mm"}},
+        {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "14"}}},
+    ]);
+    let dc = tool(&mut s, "batch", json!({"commands": delta_steps, "coalesce_edits": true, "delta": true}));
+    let dp = tool(&mut plain, "batch", json!({"commands": delta_steps, "delta": true}));
+    assert_eq!(dc["results"][0]["delta"], dp["results"][0]["delta"], "step 0 delta must not be stale");
+    assert_eq!(dc["results"][1]["delta"], dp["results"][1]["delta"], "step 1 delta must not be stale");
+
+    // 4. Mid-batch failure replays step by step with both rollback: true and rollback: false.
+    for rollback in [true, false] {
+        let mut sc = server();
+        let mut sp = server();
+        let (cb3, _, cd1, _, _) = build(&mut sc);
+        let (pb3, _, pd1, _, _) = build(&mut sp);
+        assert_eq!((cb3, cd1), (pb3, pd1));
+        let failing = json!([
+            {"command": "parameters.change", "params": {"name": "p1", "expression": "35 mm"}},
+            {"command": "timeline.edit", "params": {"feature": cb3, "set": {"height": "0"}}},
+            {"command": "timeline.delete", "params": {"feature": cd1}},
+        ]);
+        let r_c = raw_tool(&mut sc, "batch", json!({"commands": failing, "rollback": rollback, "coalesce_edits": true}));
+        let r_p = raw_tool(&mut sp, "batch", json!({"commands": failing, "rollback": rollback}));
+        let bc: Value = serde_json::from_str(r_c["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let bp: Value = serde_json::from_str(r_p["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bc["failed"], bp["failed"], "rollback={rollback}: {bc} vs {bp}");
+        assert_eq!(bc["completed"], bp["completed"], "rollback={rollback}");
+        assert_eq!(bc["rolled_back"], bp["rolled_back"], "rollback={rollback}");
+        assert_eq!(bc["undone"], bp["undone"], "rollback={rollback}");
+        assert_eq!(tool(&mut sc, "measure", json!({})), tool(&mut sp, "measure", json!({})));
+        assert_eq!(
+            tool(&mut sc, "execute", json!({"command": "parameters.list", "params": {}})),
+            tool(&mut sp, "execute", json!({"command": "parameters.list", "params": {}}))
+        );
+    }
+
+    // 5. Bridged forwarding: forwards `coalesce_edits: true` only when asked and `delta` is false.
+    let batch_params = |b: &Recorder| b.calls.iter().find(|(m, _)| m == "engine.batch").map(|(_, p)| p.clone()).unwrap();
+    let ok_reply = json!({"completed": 2, "results": [{"name": "w"}, {"feature": 1}], "undone": 0});
+    let steps = json!([
+        {"command": "parameters.change", "params": {"name": "w", "expression": "10 mm"}},
+        {"command": "timeline.edit", "params": {"feature": 1, "set": {"height": "12"}}},
+    ]);
+    let (b, _, _) = recorded_batch(Ok(ok_reply.clone()), json!({"commands": steps, "coalesce_edits": true}));
+    assert_eq!(batch_params(&b)["coalesce_edits"], true);
+    let (b, _, _) = recorded_batch(Ok(ok_reply), json!({"commands": steps}));
+    assert!(batch_params(&b).get("coalesce_edits").is_none());
+}
+
 /// Regression: with a full undo history a failed batch reported `undone: 0` and left its
 /// sketches behind (an empty "Sketch1", two sketches named "TapHole").
 #[test]
@@ -2988,6 +3122,26 @@ fn batch_report_sees_holes_moved_apart_symmetrically() {
     assert!(iyy("after") < iyy("before"), "the holes moved out: {report}");
 }
 
+/// The same symmetric edit with `delta`: the body is listed for its inertia alone. A step that
+/// rebuilds it where it was lists nothing.
+#[test]
+fn execute_delta_sees_holes_moved_apart_symmetrically() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "s", "value": "20 mm"}));
+    let hole = |x: &str| json!({"command": "solid.hole", "params": {"position": [x, "15 mm", "10 mm"], "diameter": 5, "depth": 10}});
+    let box_ = json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}});
+    tool(&mut s, "batch", json!({"commands": [box_, hole("20 mm - s / 2"), hole("20 mm + s / 2")]}));
+    let mut widen = |to: &str| {
+        let params = json!({"name": "s", "expression": to});
+        tool(&mut s, "execute", json!({"command": "parameters.change", "params": params, "delta": true}))
+    };
+    let r = widen("26 mm");
+    let changed = &r["delta"]["bodies"]["changed"];
+    assert_eq!(changed, &json!([{"name": "Body1", "inertia_changed": true}]), "{r}");
+    let r = widen("13 mm * 2");
+    assert_eq!(r["delta"]["bodies"]["changed"], json!([]), "{r}");
+}
+
 /// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
 /// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
 /// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
@@ -3034,6 +3188,19 @@ fn execute_delta_reports_what_each_step_did() {
     assert_eq!((changed["faces_change"].as_i64(), changed["edges_change"].as_i64()), (Some(1), Some(3)), "{d}");
     assert!(changed.get("bbox").is_none(), "the box is where it was: {d}");
     assert!(rel(d["total"]["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
+
+    // Moving the hole keeps the volume, area, box and counts: only the centre of mass says so.
+    let r = tool(
+        &mut s,
+        "execute",
+        json!({"command": "timeline.edit", "params": {"feature": "Hole1", "set": {"position": [30, 10, 10]}}, "delta": true}),
+    );
+    let d = &r["delta"];
+    let changed = &d["bodies"]["changed"][0];
+    assert_eq!(changed["name"], "Body1", "{d}");
+    assert!(changed.get("volume_change_mm3").is_none() && changed.get("bbox").is_none(), "{d}");
+    let x = (12000.0 * 20.0 - hole * 30.0) / (12000.0 - hole);
+    assert!((changed["center_of_mass"][0].as_f64().unwrap() - x).abs() < 1e-4, "{d}");
 
     let r = tool(&mut s, "execute", json!({"command": "inspect.measure", "params": {}, "delta": true}));
     assert!(r.get("delta").is_none(), "a read keeps no undo step and gets no delta: {r}");
@@ -9802,6 +9969,75 @@ fn notifications_cancelled_ends_an_endless_script_and_rolls_back() {
     assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
 }
 
+/// Over `--http` the calls of every client wait for the one running, so a cancel has to reach it
+/// while it runs (stdio's reader does the same).
+#[test]
+fn notifications_cancelled_ends_an_endless_script_over_http() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use solidcraft_mcp_server::{HttpConfig, HttpStop};
+
+    let token = "http-cancel-token-0123456789abcdef";
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = HttpConfig::new(token);
+    let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+    let server_thread = std::thread::spawn(move || server().serve_http_listener(listener, config));
+    let post = |session: Option<&str>, body: &Value| {
+        let payload = body.to_string();
+        let session = session.map_or_else(String::new, |id| format!("Mcp-Session-Id: {id}\r\n"));
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Accept: application/json\r\n{session}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+        .unwrap();
+        stream
+    };
+    let read = |stream: TcpStream| {
+        let mut reader = BufReader::new(stream);
+        let (mut head, mut body) = (String::new(), String::new());
+        while reader.read_line(&mut head).unwrap() > 2 && !head.ends_with("\r\n\r\n") {}
+        reader.read_to_string(&mut body).unwrap();
+        (head, body)
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}});
+    let (head, _) = read(post(None, &init));
+    let session = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string())).unwrap();
+
+    let call = json!({"name": "run_script", "arguments": {"source": "while (true) {}", "timeout_ms": 20000}});
+    let running = post(Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}));
+    let done = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let reply = std::thread::scope(|scope| {
+        // Sent until answered: one that lands before the server has the call changes nothing.
+        scope.spawn(|| {
+            let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+            let mut sent = Vec::new();
+            while !done.load(Ordering::SeqCst) && sent.len() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                sent.push(post(Some(&session), &cancel));
+            }
+        });
+        let (_, body) = read(running);
+        done.store(true, Ordering::SeqCst);
+        body
+    });
+    stop.stop();
+    server_thread.join().unwrap().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}: {reply}", started.elapsed());
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["error"]["type"], "cancelled", "{body}");
+}
+
 /// #40374 with #39579: Stop in the middle of a dry run goes back to the checkpoint held at its
 /// start, and holds it no longer.
 #[test]
@@ -11986,6 +12222,48 @@ fn conjure_auto_rollback_and_silent_noop_warning() {
     assert!(miss_body["conjure_warning"].as_str().is_some_and(|w| w.contains("No body geometry changed")), "{miss_body}");
 }
 
+/// Outside Conjure mode the options work when they are given, and nothing else is added to the
+/// reply (#45283).
+#[test]
+fn set_parameter_undo_and_redo_keep_to_their_options_in_every_mode() {
+    let has_gpu = renders();
+    let mut s = server();
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    tool(&mut s, "call_command", json!({"id": "parameters.add", "params": {"name": "hdepth", "expression": "8 mm"}}));
+    tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}));
+    tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 6, "depth": "hdepth"}}));
+    let volume = |s: &mut Server| tool(s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let good = volume(&mut s);
+
+    let r = raw_tool(&mut s, "set_parameter", json!({"name": "hdepth", "value": "0 mm", "auto_rollback": true}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["rolled_back"], true, "{body}");
+    assert!((volume(&mut s) - good).abs() < 1e-3);
+    assert!(!has_image_block(&r), "no picture was asked for");
+
+    // Asked for, a picture comes with it; a change that works stays, and has no `delta`.
+    for (name, args) in [
+        ("set_parameter", json!({"name": "hdepth", "value": "7 mm", "auto_rollback": true, "screenshot": true})),
+        ("undo", json!({"screenshot": true})),
+        ("redo", json!({"screenshot": true})),
+    ] {
+        let r = raw_tool(&mut s, name, args);
+        assert_ne!(r["result"]["isError"], true, "{name}: {r}");
+        assert_eq!(has_image_block(&r), has_gpu, "{name}");
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(body.get("delta").is_none(), "{name}: {body}");
+    }
+    assert!(volume(&mut s) > good, "a shallower hole");
+
+    // Without the options the change stays, broken as it is, and the reply says so.
+    let r = raw_tool(&mut s, "set_parameter", json!({"name": "hdepth", "value": "0 mm"}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["errors"][0]["feature"], "Hole1", "{body}");
+    assert!(body.get("delta").is_none() && !has_image_block(&r), "{body}");
+}
+
 #[test]
 fn conjure_capture_views_cross_section_and_checkpoints() {
     let has_gpu = renders();
@@ -12032,6 +12310,108 @@ fn conjure_capture_views_cross_section_and_checkpoints() {
     }
     let vol_restored = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((vol_restored - 6000.0).abs() < 1e-2, "restore_checkpoint must restore 30x20x10 box: {vol_restored}");
+}
+
+#[test]
+fn capture_views_forwards_opt_in_labels_and_visibility_overrides() {
+    // 1. Invalid `labels` fails fast at schema validation before looping views.
+    let mut s = conjure_server(false);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let bad = raw_tool(&mut s, "capture_views", json!({"labels": "invalid"}));
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    assert!(bad["error"]["message"].as_str().is_some_and(|t| t.contains("capture_views: `labels`")), "{bad}");
+
+    // 2. Deterministic mock backend verifies forwarding of labels/hide/isolate/opacity,
+    // surfacing of labelled/unlabelled/hidden, null-control omission, and camera restoration.
+    let render_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let render_calls_srv = render_calls.clone();
+    let camera_restores = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let camera_restores_srv = camera_restores.clone();
+    let initial_cam = json!({"eye": [40.0, -30.0, 25.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0], "fov": 0.56});
+    let cam_for_srv = initial_cam.clone();
+
+    let (addr, _guard) = scripted_app(move |request| {
+        let method = request["method"].as_str().unwrap_or("");
+        let params = request["params"].clone();
+        if method == "control.capabilities" {
+            return json!({"ok": true, "result": {"screenshot_labels": ["bodies"], "screenshot_shown": ["isolate", "hide", "opacity"]}});
+        }
+        if method == "ui.camera" {
+            if params.as_object().is_some_and(|m| !m.is_empty()) {
+                camera_restores_srv.lock().unwrap().push(params.clone());
+            }
+            return json!({"ok": true, "result": cam_for_srv});
+        }
+        if method == "ui.view" {
+            return json!({"ok": true, "result": {}});
+        }
+        if method == "ui.render" {
+            render_calls_srv.lock().unwrap().push(params.clone());
+            if let Some(path) = params["path"].as_str() {
+                let _ = std::fs::write(path, b"\x89PNG\r\n\x1a\nfake");
+            }
+            let mut res = json!({"renderer": "mock"});
+            if params.get("labels").and_then(Value::as_str) == Some("bodies") {
+                res["labels"] = json!("bodies");
+                res["labelled"] = json!(["BoxA"]);
+                res["unlabelled"] = json!([]);
+                res["hidden"] = json!(["BoxB"]);
+            }
+            return json!({"ok": true, "result": res});
+        }
+        json!({"ok": true, "result": {}})
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut ms = Server::new(Box::new(remote)).with_options(crate::Options {
+        core_tools: true,
+        conjure: true,
+        conjure_text_only: false,
+        ..Default::default()
+    });
+    let _ = call(&mut ms, 1, "tools/list", json!({}));
+
+    // Null control: omitting overrides produces no label metadata and forwards no override keys.
+    let plain = raw_tool(&mut ms, "capture_views", json!({"views": ["iso"]}));
+    assert_ne!(plain["result"]["isError"], true, "{plain}");
+    let plain_summary: Value = serde_json::from_str(plain["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(plain_summary["views"][0].get("labelled").is_none(), "{plain_summary}");
+
+    // Opt-in overrides forwarded and label metadata surfaced per view.
+    let styled = raw_tool(
+        &mut ms,
+        "capture_views",
+        json!({
+            "views": ["top", "iso"],
+            "labels": "bodies",
+            "isolate": ["BoxA"],
+            "hide": ["BoxB"],
+            "opacity": [{"percent": 25, "bodies": ["BoxA"]}],
+        }),
+    );
+    assert_ne!(styled["result"]["isError"], true, "{styled}");
+    let styled_summary: Value = serde_json::from_str(styled["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(styled_summary["views"][0]["labelled"], json!(["BoxA"]), "{styled_summary}");
+    assert_eq!(styled_summary["views"][0]["hidden"], json!(["BoxB"]), "{styled_summary}");
+    assert_eq!(styled_summary["views"][1]["labelled"], json!(["BoxA"]), "{styled_summary}");
+
+    let calls = render_calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls[0].get("labels").is_none() && calls[0].get("hide").is_none() && calls[0].get("isolate").is_none() && calls[0].get("opacity").is_none()
+    );
+    for c in &calls[1..] {
+        assert_eq!(c["labels"], json!("bodies"), "{c}");
+        assert_eq!(c["isolate"], json!(["BoxA"]), "{c}");
+        assert_eq!(c["hide"], json!(["BoxB"]), "{c}");
+        assert_eq!(c["opacity"], json!([{"percent": 25, "bodies": ["BoxA"]}]), "{c}");
+    }
+    let restores = camera_restores.lock().unwrap();
+    assert_eq!(restores.len(), 2, "{restores:?}");
+    for r in restores.iter() {
+        for key in ["eye", "target", "up", "fov"] {
+            assert_eq!(r[key], initial_cam[key], "{r}");
+        }
+    }
 }
 
 #[test]
@@ -12813,6 +13193,59 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
     let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "rollback": false}));
     assert_eq!(r["value"], "not reached", "{r}");
     assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");
+}
+
+/// Deleting a sketch behind a rollback marker whose extrude feeds a post-marker pattern leaves
+/// the post-marker feature absent from `StepState::failing`; `timeline.delete` reports it in
+/// `reply.failing`, so `run_script` surfaces it in the step delta and stops with `invalid_step`
+/// (#36073).
+#[test]
+fn run_script_surfaces_post_marker_failure_from_delete_reply() {
+    let mut s = Server::new(Box::new(plain_headless()));
+    let source = "sketch.create({ plane: 'XY', name: 'SeedSketch' });\n\
+        sketch.rectangle.two_point({ p0: [0, 0], p1: [10, 10] });\n\
+        sketch.finish({});\n\
+        solid.extrude({ distance: 5, operation: 'new', name: 'SeedExt', body_name: 'Seed' });\n\
+        solid.pattern.rectangular({ bodies: ['Seed'], dir1: [1, 0, 0], count1: 2, spacing1: 40, name: 'Pat' });\n\
+        timeline.rollback({ position: 2 });\n\
+        timeline.delete({ feature: 'SeedSketch' });\n\
+        'not reached'";
+    let r = failed_script(&mut s, json!({"source": source}));
+    assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
+    assert_eq!(r["failed_step"]["line"], 7, "{r}");
+    assert_eq!(r["failed_step"]["command"], "timeline.delete", "{r}");
+    assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    assert_eq!(r["failed_step"]["delta"]["valid"], false, "{r}");
+    assert!(
+        r["failed_step"]["delta"]["problems"].as_array().is_some_and(|p| p.iter().any(|e| e.as_str().is_some_and(|s| s.starts_with("Pat fails: ")))),
+        "{r}"
+    );
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("Pat fails: ")), "{r}");
+}
+
+/// `batch` reports newly failing features with `name` (not `feature`): the step delta reads
+/// `name` before falling back to `"a feature"`, so each broken feature appears once in `problems`.
+#[test]
+fn batch_delta_lists_newly_failing_feature_once() {
+    let mut s = conjure_server(true);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let _ = tool(
+        &mut s,
+        "batch",
+        json!({
+            "commands": [
+                {"command": "parameters.add", "params": {"name": "W", "expression": "20 mm"}},
+                {"command": "solid.box", "params": {"length": "W", "width": 20, "height": 20, "body_name": "Base"}},
+                {"command": "solid.shell", "params": {"body": "Base", "faces": [[10, 10, 20]], "thickness": 3, "name": "Hollow"}},
+            ]
+        }),
+    );
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "parameters.change", "params": {"name": "W", "expression": "2 mm"}}]}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let broken: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let problems = broken["problems"].as_array().expect("problems");
+    assert_eq!(problems.len(), 1, "expected exactly one problem entry without fallback duplicate: {broken}");
+    assert!(problems[0].as_str().is_some_and(|p| p.starts_with("Hollow fails: ")), "{broken}");
 }
 
 /// #40563: a parameter change that puts a joint in conflict only warns, and `steps: false` keeps

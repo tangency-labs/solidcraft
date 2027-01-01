@@ -31,17 +31,30 @@ fn schemas_and_the_key_check_agree() {
             "sketch_curves",
             "stamp",
             "structure",
+            "units",
             "visible_only",
         ],
     );
     assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
-        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids", "visible_only"],
+        &[
+            "ascii",
+            "bodies",
+            "chord",
+            "curved_faces",
+            "flat_faces",
+            "lay_on_print_faces",
+            "path",
+            "quality",
+            "side_by_side",
+            "solids",
+            "visible_only",
+        ],
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "visible_only"],
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "side_by_side", "visible_only"],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
@@ -105,8 +118,10 @@ fn schemas_and_the_key_check_agree() {
             "pose",
             "purpose",
             "quality",
+            "read_back",
             "render_setup",
             "self_collision",
+            "side_by_side",
             "simple_collisions",
             "sketch_curves",
             "sketch_curves_only",
@@ -184,6 +199,17 @@ fn the_step_edition_schema_lists_what_the_type_reads() {
     ] {
         let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "ap242_edition": edition}));
         assert_eq!(read.is_ok(), reads, "{edition}");
+    }
+}
+
+/// The schema lists the STEP length units the type reads, and nothing else.
+#[test]
+fn the_step_unit_schema_lists_what_the_type_reads() {
+    let schema = input_schema_for::<ExportStepParams>();
+    assert_eq!(schema.as_value()["$defs"]["StepUnitParam"]["enum"], json!(["mm", "cm", "m", "in", "ft"]));
+    for (units, reads) in [(json!("mm"), true), (json!("ft"), true), (json!(null), true), (json!("inch"), false), (json!(1), false)] {
+        let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "units": units}));
+        assert_eq!(read.is_ok(), reads, "{units}");
     }
 }
 
@@ -575,6 +601,14 @@ fn the_export_type_reads_each_key_only_for_its_format() {
     }
     let e = read(json!({"path": "a.stl", "lay_on_print_faces": "yes"})).expect_err("a string");
     assert!(e.contains("must be true or false"), "{e}");
+    // `side_by_side`: read the same way.
+    assert_eq!(ok(json!({"path": "a.3mf", "side_by_side": true})).side_by_side, Some(true));
+    assert_eq!(ok(json!({"path": "a.step", "side_by_side": false})).side_by_side, Some(false));
+    assert!(ok(json!({"path": "a.urdf", "side_by_side": "yes"})).side_by_side.is_none());
+    for (path, given, why) in [("a.step", json!(true), "STL and 3MF"), ("a.stl", json!(1), "must be true or false")] {
+        let e = read(json!({"path": path, "side_by_side": given})).expect_err(path);
+        assert!(e.contains("side_by_side") && e.contains(why), "{path}: {e}");
+    }
     // `purpose` is one of OpenUSD's two forms, as the type, the schema and the handler read it.
     assert_eq!(ok(json!({"path": "a.usda", "purpose": "distribution"})).purpose, Some(UsdPurpose::Distribution));
     let e = read(json!({"path": "a.usda", "purpose": "viewer"})).expect_err("a purpose OpenUSD does not have");
@@ -711,6 +745,7 @@ fn export_replies_match_the_output_schema() {
         // body is a part of a component's object, so it stays as it lies).
         json!({"path": at("i.stl"), "lay_on_print_faces": true}),
         json!({"path": at("j.3mf"), "objects": "component", "lay_on_print_faces": true}),
+        json!({"path": at("n.3mf"), "side_by_side": true}),
         json!({"path": at("k.step"), "writer": "cadmpeg"}),
         json!({"path": at("l.igs"), "writer": "cadmpeg"}),
         json!({"path": at("m.3dm")}),

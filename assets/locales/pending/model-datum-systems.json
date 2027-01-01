@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.annotation.datum_system.list": "عرض أنظمة المراجع في النموذج"
+  },
+  "de": {
+    "cmd.annotation.datum_system.list": "Bezugssysteme des Modells auflisten"
+  },
+  "en": {
+    "cmd.annotation.datum_system.list": "List Model Datum Systems"
+  },
+  "he": {
+    "cmd.annotation.datum_system.list": "הצגת מערכות הייחוס של המודל"
+  },
+  "ja": {
+    "cmd.annotation.datum_system.list": "モデルのデータム系を一覧表示"
+  },
+  "ko": {
+    "cmd.annotation.datum_system.list": "모델 데이텀 체계 목록 보기"
+  },
+  "vi": {
+    "cmd.annotation.datum_system.list": "Liệt kê hệ chuẩn của mô hình"
+  },
+  "zh": {
+    "cmd.annotation.datum_system.list": "列出模型基准体系"
+  }
+}
