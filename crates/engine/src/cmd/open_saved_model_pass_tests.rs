@@ -135,3 +135,37 @@ fn settle_recheck_passes() {
         );
     }
 }
+
+/// A save beside a rebuild that never ends (#46033): it writes the design as it is now without
+/// waiting for long, and one that is cancelled ends at once and writes nothing.
+#[test]
+fn a_save_beside_a_rebuild_that_never_ends_is_written_and_can_be_cancelled() {
+    use solidcraft_doc::progress::{Progress, watch};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let mut shown = window_on(&combined_row(3));
+    shown.recheck.as_ref().unwrap().never_ends();
+    shown.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "body_name": "Edit"})).unwrap();
+    assert!(shown.rechecking());
+    // What the save gave, or `None` when it has not ended `wait` seconds after it began or was cancelled.
+    let save = |file: &str, cancel: bool, wait: u64| {
+        let (mut copy, path) = (shown.scratch(), dir.path().join(file));
+        let progress = Arc::new(Progress::default());
+        let (watched, (tx, rx)) = (progress.clone(), mpsc::channel());
+        std::thread::spawn(move || {
+            let saved = watch(watched, || copy.execute("file.save_as", &json!({"path": path})));
+            let _ = tx.send(saved.map(|_| ()).map_err(|e| e.to_string()));
+        });
+        if cancel {
+            std::thread::sleep(Duration::from_millis(100));
+            progress.cancel();
+        }
+        rx.recv_timeout(Duration::from_secs(wait)).ok()
+    };
+    let (cancelled, saved) = (save("cancelled.sc", true, 2), save("saved.sc", false, 15));
+    assert!(matches!(cancelled, Some(Err(_))) && saved == Some(Ok(())), "cancelled: {cancelled:?}, saved: {saved:?}");
+    assert!(!dir.path().join("cancelled.sc").exists());
+    let mut again = Session::default();
+    again.execute("doc.open", &json!({"path": dir.path().join("saved.sc")})).unwrap();
+    assert_eq!(again.doc.features, shown.doc.features, "every step is in the file");
+}

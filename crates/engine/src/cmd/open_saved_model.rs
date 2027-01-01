@@ -3592,6 +3592,12 @@ impl Recheck {
         }
     }
 
+    /// For a test: a rebuild that starts and never ends.
+    #[cfg(test)]
+    pub(crate) fn never_ends(&self) {
+        *self.waiting.lock().unwrap() = Some(Box::new(|| {}));
+    }
+
     /// Start the rebuild, once.
     fn begin(&self) {
         if let Some(spawn) = self.waiting.lock().ok().and_then(|mut w| w.take()) {
