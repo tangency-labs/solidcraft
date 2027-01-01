@@ -403,7 +403,7 @@ fn a_wall_moved_under_a_split_flat_top_ends_on_it() {
     };
     let mut said = Vec::new();
     for walls in [&[1][..], &[2]] {
-        for by in [OUT, Move::Offset(3.0), Move::Offset(-3.0)] {
+        for by in EVERY_MOVE {
             let b = split_by_plane(
                 &part.build(),
                 [10.0, 15.0, 32.0],
