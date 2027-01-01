@@ -21,8 +21,8 @@
 //! along its own normal leaves the tip: the offset is cut off short of it or opens round it, and
 //! the faces beside the cone meet it there no more. The cone that the offset is a part of is the
 //! same cone further along its axis, tip and all. The plane that its tip lies on closes over the
-//! place a cone leaves. A hole that ends under the cone, or a pin that reaches into the groove, would
-//! come through the plane there, so such a move is refused.
+//! place a cone leaves. A hole that ends under the cone, or a pin that reaches into the groove,
+//! would come through the plane there, so such a move is refused.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 

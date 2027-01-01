@@ -9589,8 +9589,8 @@ fn a_cone_to_a_tip_inside_the_block_moves_along_its_wall() {
     }
 }
 
-/// Why the faces of `b` through `at` cannot be moved `d` along their normals; the body is then as it
-/// was.
+/// Why the faces of `b` through `at` cannot be moved `d` along their normals; the body is then as
+/// it was.
 fn move_refused(b: &Body, at: &[[f64; 3]], d: f64) -> Error {
     let (o, before) = (order(b), volume(b));
     let picked: Vec<usize> = at.iter().map(|&p| through(b, &o, p)).collect();
@@ -9602,10 +9602,10 @@ fn move_refused(b: &Body, at: &[[f64; 3]], d: f64) -> Error {
     why
 }
 
-/// solidcraft#46300: a part of a whole turn about the cones' axis, standing alone. The axis is an edge
-/// of it between its two flat sides, sharp up to half a turn and hollow beyond, and both tips are
-/// ends of that edge. Over a whole turn no flat side is left, and each tip is a point of its cone
-/// alone. The section is that part of a disc of radius 4.
+/// solidcraft#46300: a part of a whole turn about the cones' axis, standing alone. For a quarter
+/// and for three quarters the axis is an edge of it between its two flat sides, and both tips are
+/// ends of that edge. Half a turn has one flat side. A whole turn has none, and each tip is a point
+/// of its cone alone. The section is that part of a disc of radius 4.
 #[test]
 #[allow(clippy::disallowed_methods)] // placement, not ops geometry
 fn part_turns_with_cones_to_their_tips_move_them() {
@@ -9635,9 +9635,9 @@ fn part_turns_with_cones_to_their_tips_move_them() {
     }
 }
 
-/// solidcraft#46300: the flat top that the tips lie on goes down 0.5 in the same move, with one cone or
-/// with both and the floor. The tips then lie above the top, and each cone ends on it along a
-/// hyperbola. By hand, a round section of radius `r` holds `a(r) = r^2 acos(0.5 / r) - 0.5
+/// solidcraft#46300: the flat top that the tips lie on goes down 0.5 in the same move, with one
+/// cone or with both and the floor. The tips then lie above the top, and each cone ends on it along
+/// a hyperbola. By hand, a round section of radius `r` holds `a(r) = r^2 acos(0.5 / r) - 0.5
 /// sqrt(r^2 - 0.25)` below the new top. Along a cone, which gains 4 in radius over 3 in length,
 /// `3/4` of its integral up to the floor's radius is taken.
 #[test]
@@ -9673,8 +9673,8 @@ fn a_cone_to_its_tip_moves_with_the_flat_top_beside_it() {
 
 /// solidcraft#46300: the top closes over the place a cone leaves. A hole from below that ends under
 /// the cone of a boss, or a pin from above that reaches into the groove, would come through the top
-/// there, or its end would lie on it: such a move is refused. Short of the hole, or where the hole and
-/// the pin end on their own side of the top, the cone moves.
+/// there, or its end would lie on it: such a move is refused. Short of the hole, or where the hole
+/// and the pin end on their own side of the top, the cone moves.
 #[test]
 fn a_cone_to_its_tip_is_not_moved_past_a_hole_or_a_pin() {
     all_fixes();
