@@ -118,8 +118,10 @@ pub(crate) fn no_definition(text: &str, label: &str) -> Result<(), String> {
     }
 }
 
+/// What a typed `text` comes to, in mm or radians. A length is read as the features read it: a bare
+/// number is in the design's unit, beside a parameter too (`w + 1/8`, #9015).
 pub(crate) fn eval(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
-    doc.eval(&expression(doc, text, kind), kind)
+    doc.eval_in_design_unit(&expression(doc, text, kind), kind)
 }
 
 /// Evaluate a value field where blank text means "not typed" (`None`), never handing `""` to
@@ -560,6 +562,34 @@ mod tests {
             let mm = eval(&doc, text, Kind::Length).unwrap();
             assert!((mm - inches * 25.4).abs() < 1e-9, "{text}: {mm}");
         }
+    }
+
+    /// Every number typed for a length in an inch design is in inches, beside a parameter or a
+    /// length with its unit too, as in the features.
+    #[test]
+    fn a_number_beside_a_parameter_is_in_the_designs_unit() {
+        let mut doc = Document { units: "in".into(), ..Document::default() };
+        doc.set_param("w", "1/8 in", None, None).unwrap();
+        doc.set_param("n", "2", Some(""), None).unwrap();
+        for (text, mm) in [
+            ("0.25", 6.35),
+            ("1/4", 6.35),
+            ("w + 1/8", 6.35),
+            ("max(w, 1/4)", 6.35),
+            ("w * 2", 6.35),
+            ("n / 8", 6.35),
+            ("1/4 - w", 3.175),
+            ("1 in + 1/8", 28.575),
+            ("w + 1 mm", 4.175),
+        ] {
+            let got = eval(&doc, text, Kind::Length).unwrap();
+            assert!((got - mm).abs() < 1e-9, "{text}: {got} mm, not {mm}");
+        }
+        assert_eq!(eval(&doc, "n + 1", Kind::Unitless).unwrap(), 3.0);
+        assert!((eval(&doc, "45", Kind::Angle).unwrap().to_degrees() - 45.0).abs() < 1e-9);
+        doc.units = "mm".into();
+        let got = eval(&doc, "w + 1/8", Kind::Length).unwrap();
+        assert!((got - 3.3).abs() < 1e-9, "a millimetre design: {got}");
     }
 
     #[test]

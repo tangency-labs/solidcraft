@@ -12753,13 +12753,28 @@ impl Document {
 
     /// Evaluate an expression against the document's parameters.
     pub fn eval(&self, e: &str, kind: Kind) -> Result<f64> {
+        self.eval_with_defaults(e, kind, expr::Defaults::default())
+    }
+
+    /// An expression as the features read it ([`Document::eval_as_features`]): a bare number beside
+    /// a parameter is in the design's length unit (#9015), where [`Document::eval`] reads it in mm.
+    /// As there, only the parameters it names are worked out.
+    pub fn eval_in_design_unit(&self, e: &str, kind: Kind) -> Result<f64> {
+        let len = match expr::unit_info(self.units.trim()) {
+            Some((Kind::Length, scale)) if kind == Kind::Length && !expr::is_literal(e) => scale,
+            _ => 1.0,
+        };
+        self.eval_with_defaults(e, kind, expr::Defaults { len, ..expr::Defaults::default() })
+    }
+
+    fn eval_with_defaults(&self, e: &str, kind: Kind, defaults: expr::Defaults) -> Result<f64> {
         // The parameters are evaluated only when the expression names one: most expressions an
         // agent sends are plain values, and evaluating every parameter of a large design for
         // each of them made every new feature cost more than the last. Then only the ones it
         // reads are: a field that names a parameter is evaluated on every frame, and evaluating
         // them all took milliseconds each time in a large design.
         let read: std::cell::RefCell<Option<std::collections::BTreeMap<String, Option<expr::Value>>>> = std::cell::RefCell::new(None);
-        expr::eval_with(e, &|n| {
+        let look = |n: &str| {
             let known = read.borrow().as_ref().and_then(|read| read.get(n).copied());
             let value = match known {
                 Some(value) => value,
@@ -12778,8 +12793,8 @@ impl Document {
                 }
             };
             value.ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
-        })?
-        .to_kind(kind)
+        };
+        expr::eval_with_defaults(e, &look, defaults)?.to_kind_in(kind, defaults)
     }
 
     pub fn eval_in(vals: &std::collections::BTreeMap<String, expr::Value>, e: &str, kind: Kind) -> Result<f64> {

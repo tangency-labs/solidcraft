@@ -286,7 +286,7 @@ impl MovePreview {
                 let doc = &app.session.doc;
                 let length = |v: &Value| match v {
                     Value::Number(n) => n.as_f64(),
-                    Value::String(e) => doc.eval(e, Kind::Length).ok(),
+                    Value::String(e) => doc.eval_in_design_unit(e, Kind::Length).ok(),
                     _ => None,
                 };
                 let translate = match params.get("translate") {

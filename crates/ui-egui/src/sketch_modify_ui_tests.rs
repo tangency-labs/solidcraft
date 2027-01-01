@@ -1010,6 +1010,28 @@ fn an_expression_and_a_bare_angle_are_evaluated() {
     assert!((out[0].1["angle"].as_f64().unwrap() - 45.0).abs() < 1e-9, "{}", out[0].1["angle"]);
 }
 
+/// In an inch design with `p` at 1/8 in, `p + 1/8` is a quarter of an inch in Move and in Chamfer, which
+/// send their command the number.
+#[test]
+fn move_and_chamfer_read_a_number_beside_a_parameter_in_the_designs_unit() {
+    let mut h = rectangle();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "p", "expression": "1/8"})).unwrap();
+    let out = commands(&h.app, &moved("p + 1/8", "max(p, 1/4)", ""), &move_inputs(&h), &serde_json::Map::new()).unwrap();
+    let by: Vec<f64> = serde_json::from_value(out[0].1["translate"].clone()).unwrap();
+    assert!(by.len() == 2 && by.iter().all(|mm| (mm - 6.35).abs() < 1e-9), "{by:?}");
+
+    let lines = curve_ids(&h);
+    h.step(&json!({"start": "sketch.chamfer.two_distance"})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = lines.iter().take(2).map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    let Kind::SketchModify(Mod::Corner { size, distance2, .. }) = &mut d.kind else { panic!("the chamfer window") };
+    (*size, *distance2) = ("p + 1/8".into(), "1/2 - p".into());
+    let p = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    let legs = ["distance", "distance2"].map(|key| p[key].as_f64().unwrap_or(f64::NAN));
+    assert!((legs[0] - 6.35).abs() < 1e-9 && (legs[1] - 9.525).abs() < 1e-9, "{p}");
+}
+
 #[test]
 fn an_empty_window_or_a_zero_move_is_an_error_instead_of_a_command() {
     let h = rectangle();
@@ -1442,6 +1464,26 @@ fn two_sided_offset_shows_a_dimension_for_each_distance() {
     let first = crate::scenario::handle_at("arrow").expect("Distance stays on the sketch");
     let second = crate::scenario::handle_at("arrow2").expect("Distance 2 gets its own dimension");
     assert!(first.distance(second) > 20.0, "the two dimensions sit on opposite sides: {first:?} {second:?}");
+}
+
+/// In an inch design both dimensions of a two-sided offset stand where its curves go: `p + 1/10` with `p`
+/// at 1/16 in is 4.1275 mm.
+#[test]
+fn two_sided_offset_dimensions_read_a_number_beside_a_parameter_in_the_designs_unit() {
+    let (mut h, id) = open("sketch.offset");
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "p", "expression": "1/16"})).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id, sketch: None }];
+    let mut at = |text: &str| {
+        let Some(Kind::SketchModify(Mod::Offset { distance, distance2, mode, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+            panic!("the offset window")
+        };
+        (*mode, *distance, *distance2) = (1, text.into(), text.into());
+        h.settle();
+        ["arrow", "arrow2"].map(|name| crate::scenario::handle_at(name).unwrap_or_else(|| panic!("{text}: no {name}")))
+    };
+    let (want, got) = (at("4.1275 mm"), at("p + 1/10"));
+    assert!(got[0].distance(want[0]) < 0.5 && got[1].distance(want[1]) < 0.5, "{got:?}, not {want:?}");
 }
 
 #[test]

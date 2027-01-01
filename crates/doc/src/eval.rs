@@ -17763,6 +17763,28 @@ mod design_unit_val_tests {
         let got = val(&vals, "2", Kind::Length).unwrap();
         assert!((got - 2.0).abs() < 1e-12, "got {got}");
     }
+
+    /// One expression read on its own, as a window reads what is typed, comes to what the features
+    /// make of it, in every length unit.
+    #[test]
+    fn eval_in_design_unit_reads_what_the_features_read() {
+        let lengths = ["0.25", "1/4", "w", "w + 1/8", "1/4 - w", "max(w, 1/4)", "w * 2", "1 in + 1/8", "n / 8", "sqrt(w * w + 1)", "w + 1 mm"];
+        for units in ["mm", "cm", "in", "ft"] {
+            let mut doc = Document { units: units.into(), ..Document::default() };
+            doc.set_param("w", "1/8 in", None, None).unwrap();
+            doc.set_param("n", "2", Some(""), None).unwrap();
+            let vals = doc.evaluation_values();
+            let others = [("n + 1", Kind::Unitless), ("45", Kind::Angle), ("45 + n", Kind::Angle)];
+            for (e, kind) in lengths.map(|e| (e, Kind::Length)).into_iter().chain(others) {
+                let (got, want) = (doc.eval_in_design_unit(e, kind).unwrap(), Document::eval_as_features(&vals, e, kind).unwrap());
+                assert!((got - want).abs() < 1e-12, "{units}, {e}: {got}, not {want}");
+            }
+        }
+        let mut doc = Document { units: "in".into(), ..Document::default() };
+        doc.set_param("w", "1/8 in", None, None).unwrap();
+        let got = doc.eval_in_design_unit("w + 1/8", Kind::Length).unwrap();
+        assert!((got - 6.35).abs() < 1e-9, "got {got} mm, want 1/4 in");
+    }
 }
 
 /// (#15860) A loft through three or more sections the first or last of which is a sketch point:
