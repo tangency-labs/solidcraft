@@ -11,7 +11,7 @@
   "nav.creo.help": "Vidējās pogas vilkšana orbitē, Shift+vidējā panoramē, Ctrl+vidējās pogas vertikāla vilkšana tuvina/tālina (uz leju — tuvina); ritentiņa ritināšana tuvina/tālina",
   "nav.drag_keeps_mode.help": "Vilkšana ar vidējo vai labo pogu turpina orbitēt, panoramēt vai tālummainīt tā, kā sākusi, līdz poga tiek atlaista, neatkarīgi no tā, kādi taustiņi pa to laiku tiek nospiesti vai atlaisti. Izslēgts: turētie taustiņi nosaka darbību katrā vilkšanas brīdī.",
   "nav.drag_keeps_mode.label": "Vilkšana saglabā navigāciju, ar kuru sākusi",
-  "nav.free_orbit.snap_help": "Pele un 3D pele griež skatu cauri abiem poliem un saglabā sasvērumu. Orbitēšanas vilkšanas laikā turiet Shift, lai piesaistītu skata virzienu un sasvērumu.",
+  "nav.free_orbit.snap_help": "Pele griež skatu cauri abiem poliem un saglabā sasvērumu. 3D pele ievēro šo iestatījumu, ja vien tās lapā neizvēlaties citu orbitēšanas stilu. Orbitēšanas vilkšanas laikā turiet Shift, lai piesaistītu skata virzienu un sasvērumu.",
   "nav.free_orbit_key.help": "Turiet šo taustiņu, kad sākas orbitēšanas vilkšana, un šī vilkšana būs brīva orbitēšana vai, ja augstāk izvēlēts Brīvs, grozāmgalda orbitēšana. Ja ir ieslēgts \"Vilkšana saglabā navigāciju, ar kuru sākusi\", vilkšana saglabā savu veidu līdz pogas atlaišanai; ja izslēgts, noteicošais ir katrā brīdī turētais taustiņš. Taustiņam, kas peles kartējumā jau vajadzīgs orbitēšanai, nav nekādas ietekmes.",
   "nav.free_orbit_key.label": "Brīva orbitēšana, turot",
   "nav.free_orbit_upright.help": "Vilkšana ar peli uz sāniem griež modeli ap pasaules vertikālo asi; vilkšana augšup un lejup sasver to pāri augšpusei bez ierobežojuma.",
