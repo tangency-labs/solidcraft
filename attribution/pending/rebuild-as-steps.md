@@ -1,0 +1,1 @@
+| assets/locales/pending/rebuild-as-steps.json | SolidCraft contributors | Original Rebuild as Timeline strings for parts read as steps and their translations; no commercial CAD text used | MIT OR Apache-2.0 |

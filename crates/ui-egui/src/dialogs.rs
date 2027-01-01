@@ -1312,6 +1312,11 @@ impl DialogComputation {
         // With Allow acceptance of failed features on, OK keeps a feature whose build fails, in its
         // failed state (#34504). Only OK's copy: the preview, scripts and agents still refuse it.
         session.set_keep_failed_features(app.preferences.accept_failed_features);
+        // Its part is rebuilt where it shows, as the window checked it.
+        if matches!(d.kind, Kind::RebuildTimeline(_)) {
+            session.pending_poses.clone_from(&app.session.pending_poses);
+            session.drag_preview.clone_from(&app.session.drag_preview);
+        }
         // The window's check already evaluated this Join (#6901) or Cut (#35111).
         if let Some(joined) = app.evaluated_beside(d, &cmds) {
             session.prime(&joined);

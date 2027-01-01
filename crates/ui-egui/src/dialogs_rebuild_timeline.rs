@@ -30,10 +30,11 @@ use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
 use crate::frame_section_picker::paint_dim_pill;
-use crate::selection::{AXES, BODIES, EDGES, FACES, SelInput};
+use crate::selection::{BODIES, SelInput};
 use crate::tool_form::Field;
 use crate::viewport::Proj;
 
+pub(crate) mod definition;
 mod steps;
 
 const COMMAND: &str = "import.rebuild_timeline";
@@ -216,6 +217,8 @@ impl RebuildForm {
         let shown = self.shown.as_ref().filter(|_| self.ready(app)).ok_or_else(|| tr!("rebuild_timeline.wait").to_string())?;
         let mut params = shown.params.clone();
         params["here"] = json!(true);
+        // Of any other part than the one checked nothing is made.
+        params["digest"] = json!(self.proposal().map(|p| &p.record.digest));
         Ok(Some((COMMAND.to_owned(), params)))
     }
 }
@@ -231,7 +234,8 @@ pub(crate) fn start(s: &Session) -> Dialog {
     if let Some(Sel::Face { body: name, .. }) = s.selection.iter().find(|x| matches!(x, Sel::Face { .. })) {
         body.items = vec![Sel::Body { name: name.clone() }];
     }
-    let axis = SelInput::new("Axis", AXES | EDGES | FACES, true).tip("rebuild_timeline.axis_help");
+    // Several faces say which axis is meant.
+    let axis = SelInput { multi: true, ..SelInput::direction("Axis") }.tip("rebuild_timeline.axis_help");
     let onto = SelInput::new(EARLIER, BODIES, true).tip("rebuild_timeline.onto_help");
     Dialog::new(Kind::RebuildTimeline(Box::default()), vec![body, axis, onto])
 }

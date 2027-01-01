@@ -793,10 +793,11 @@ pub struct Support {
 }
 
 impl Support {
-    /// Whether it goes all the way round: no angle wider than 30 degrees without a corner.
+    /// Whether it goes all the way round: no angle wider than 30 degrees without a corner. An arc
+    /// no wider than that still has corners of its own.
     #[must_use]
     pub fn enough(&self) -> bool {
-        self.gap <= PI / 6.0 + 1e-6
+        self.directions > 0 && self.gap <= PI / 6.0 + 1e-6
     }
 
     /// How far inside a circle of `radius` the middle of a flat facet over the widest gap lies.

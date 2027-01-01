@@ -6550,7 +6550,14 @@ fn fields_of_one_purpose_take_the_same_picks() {
     axes.sort_unstable();
     assert_eq!(
         axes,
-        ["construct.plane.at_angle: Axis", "solid.coil: Axis", "solid.pattern.circular: Axis", "solid.revolve: Axis", "surface.revolve: Axis"],
+        [
+            "construct.plane.at_angle: Axis",
+            "import.rebuild_timeline: Axis",
+            "solid.coil: Axis",
+            "solid.pattern.circular: Axis",
+            "solid.revolve: Axis",
+            "surface.revolve: Axis"
+        ],
         "the axis fields a command's window opens with"
     );
     // Fields a window shows for one of its types only.

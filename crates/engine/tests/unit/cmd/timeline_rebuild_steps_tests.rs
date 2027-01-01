@@ -275,7 +275,8 @@ fn a_round_and_a_bore_are_changed_and_left_out_each_on_its_own() {
         check(&mut s, params)["trials"][0].clone()
     };
     assert!((after(&moved) - plate_volume(3.0, 6.0)).abs() < 1e-3 && moved["broken"] == json!([]), "{moved}");
-    assert!(moved["moved"].as_array().unwrap().iter().all(|m| m["step"] == "hole_1"), "{moved}");
+    let faces = moved["moved"].as_array().unwrap();
+    assert!(!faces.is_empty() && faces.iter().all(|m| m["step"] == "hole_1"), "{moved}");
 }
 
 #[test]
@@ -287,6 +288,9 @@ fn a_plan_is_for_the_body_it_was_made_for_and_only_models() {
     let mut other = plan.clone();
     other["source"]["digest"] = json!("0".repeat(32));
     assert!(refuse(&mut s, &other).contains("has changed"));
+    // Nor does a digest that is right make up for a plan's that isn't.
+    let both = json!({"plan": other, "digest": plan["source"]["digest"]});
+    assert!(s.execute("inspect.check_timeline", &both).unwrap_err().to_string().contains("has changed"));
     for (command, params) in [
         ("file.export_step", json!({"path": dir.path().join("out.step").to_str().unwrap()})),
         ("sketch.insert_dxf", json!({"path": dir.path().join("in.dxf").to_str().unwrap()})),
@@ -359,6 +363,92 @@ fn a_step_left_out_stays_in_the_base() {
 }
 
 /// Goes on from a body of the design with its parameter and features: only what is new is made.
+/// The step `id` of `plan`.
+fn step_of<'a>(plan: &'a mut Value, id: &str) -> &'a mut Value {
+    plan["steps"].as_array_mut().unwrap().iter_mut().find(|s| s["id"] == id).unwrap()
+}
+
+/// What a design has: its document, and its bodies with what they are made of.
+fn all_of(s: &mut Session) -> (std::sync::Arc<solidcraft_doc::Document>, Vec<(String, Option<u64>)>) {
+    let bodies = s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), b.geometry_key())).collect();
+    (s.doc.clone(), bodies)
+}
+
+/// The rounded plate of a file in a design that has a pin of its own in the bore, called what the
+/// first body of a design is called; the plate's name, and a plan that cuts the bore with a pin it
+/// makes, called `name` or whatever it comes to be called.
+fn beside_a_pin(dir: &Path, name: Option<&str>) -> (Session, String, Value) {
+    let mut s = as_step(&mut rounded(), dir);
+    let part = s.world_state().unwrap().bodies[0].name.clone();
+    let mut pin = json!({"base": [12, 12, 0], "axis": [0, 0, 1], "radius": 3, "height": 10, "operation": "new"});
+    run(&mut s, "solid.cylinder", pin.clone());
+    assert!(s.world_state().unwrap().body("Body1").is_some());
+    run(&mut s, "parameters.add", json!({"name": "pin", "expression": "1 mm"}));
+    let mut plan = check(&mut s, json!({"body": part, "kinds": ["features"]}))["proposal"]["plan"].clone();
+    if let Some(name) = name {
+        pin["body_name"] = json!(name);
+    }
+    step_of(&mut plan, "hole_1")["commands"] = json!([
+        {"command": "solid.cylinder", "params": pin},
+        {"command": "solid.combine", "params": {"target": part, "tools": ["Body1"], "operation": "cut"}},
+    ]);
+    (s, part, plan)
+}
+
+/// `plan` with a command at the end of the step `id`.
+fn and_then(plan: &Value, id: &str, command: &str, params: Value) -> Value {
+    let mut plan = plan.clone();
+    step_of(&mut plan, id)["commands"].as_array_mut().unwrap().push(json!({"command": command, "params": params}));
+    plan
+}
+
+/// A plan taken into the design it was made for adds its own component and leaves the rest alone,
+/// also where a body it makes on the way is called what the design's own is called, and where a
+/// cut that names no target goes through the design's own.
+#[test]
+fn a_plan_taken_into_the_design_leaves_the_rest_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, part, plan) = beside_a_pin(dir.path(), Some("Body1"));
+    let along = json!({"base": [12, 12, 0], "axis": [0, 0, 1], "radius": 2, "height": 10, "operation": "cut"});
+    let plan = and_then(&plan, "hole_1", "solid.cylinder", along);
+    let (doc, bodies) = all_of(&mut s);
+    let reply = run(&mut s, "import.rebuild_timeline", json!({"body": part, "plan": plan, "here": true}));
+    let (after, now) = all_of(&mut s);
+    assert_eq!(now.len(), bodies.len() + 1, "{reply}");
+    assert!(bodies.iter().all(|b| now.contains(b)), "{now:?}");
+    assert!(now.iter().any(|(name, _)| reply["body"] == **name));
+    assert_eq!(after.features[..doc.features.len()], doc.features[..]);
+    assert_eq!(after.params[..doc.params.len()], doc.params[..]);
+    assert_eq!(after.occurrences[..doc.occurrences.len()], doc.occurrences[..]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(all_of(&mut s), (doc, bodies));
+}
+
+/// A design of its own has none but the plan's bodies, so one left to be named is `Body1` there. In
+/// the one the part is in that is another: the plan would use it up, and come to as many bodies. It
+/// is refused, as is one that names what only the design has, and everything is as it was.
+#[test]
+fn a_plan_that_changes_something_else_in_the_design_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, part, plan) = beside_a_pin(dir.path(), None);
+    let before = all_of(&mut s);
+    let refuse = |s: &mut Session, plan: &Value| {
+        let asked = json!({"body": part, "plan": plan, "here": true});
+        let why = s.execute("import.rebuild_timeline", &asked).unwrap_err().to_string();
+        assert!(all_of(s) == before, "{why}");
+        why
+    };
+    let alone = json!({"body": part, "plan": plan, "path": dir.path().join("own.solidcraft").to_str().unwrap()});
+    assert_eq!(run(&mut s, "import.rebuild_timeline", alone)["check"]["status"], "matches", "alone it is right");
+    let why = refuse(&mut s, &plan);
+    assert!(why.contains("would change the body `Body1`"), "{why}");
+    let bore = json!({"base": [12, 12, 0], "axis": [0, 0, 1], "radius": 1, "height": 10, "operation": "cut", "targets": ["Body1"]});
+    let why = refuse(&mut s, &and_then(&plan, "fillet_1", "solid.cylinder", bore));
+    assert!(why.contains("must list existing bodies"), "{why}");
+    let why = refuse(&mut s, &and_then(&plan, "fillet_1", "sketch.create", json!({"name": "Left open", "plane": "xy"})));
+    assert!(why.contains("leave a sketch open"), "{why}");
+}
+
 #[test]
 fn features_the_design_has_are_kept_with_their_expressions() {
     let dir = tempfile::tempdir().unwrap();
@@ -375,11 +465,54 @@ fn features_the_design_has_are_kept_with_their_expressions() {
     let found = check(&mut s, asked.clone());
     assert_eq!(steps("onto", &found, 8904.0), ["existing", "pocket_1", "opening_1"]);
     assert_eq!(step(&found, "existing")["status"], "read");
-    let (_, mut opened) = rebuild(&mut s, dir.path(), asked);
+    let (reply, mut opened) = rebuild(&mut s, dir.path(), asked.clone());
+    assert!(reply["parameters"].as_array().unwrap().contains(&json!("pocket_1_depth")), "{reply}");
     assert_eq!(opened.world_state().unwrap().bodies.len(), 1, "one body");
     near(&mut opened, 8904.0);
     change(&mut opened, "wide", "44 mm");
     near(&mut opened, 8904.0 + 4.0 * 240.0);
+    // A parameter of the design's own by a dimension's name: the new one is called otherwise, the
+    // edit tries that one, and the reply names it.
+    run(&mut s, "parameters.add", json!({"name": "pocket_1_depth", "expression": "9 mm"}));
+    let mut with = asked.clone();
+    with["trials"] = json!([{"set": {"pocket_1_depth": 5}, "keep": ["pocket_1_width"]}]);
+    let found = check(&mut s, with);
+    let edit = &found["trials"][0];
+    assert!((after(edit) - 8680.0).abs() < 1e-3 && edit["moved"] != json!([]) && edit["broken"] == json!([]), "{edit}");
+    let mut again = asked;
+    again["overwrite"] = json!(true);
+    let (reply, mut opened) = rebuild(&mut s, dir.path(), again);
+    assert!(reply["parameters"].as_array().unwrap().contains(&json!("pocket_1_depth_2")), "{reply}");
+    change(&mut opened, "pocket_1_depth_2", "5 mm");
+    near(&mut opened, 8680.0);
+}
+
+/// What follows from other dimensions no step has, so its faces are not measured: to keep it, it is
+/// driven. And a plan's command with a length of its own does not follow its dimension: an edit that
+/// does not get there is none.
+#[test]
+fn an_edit_names_what_it_can_and_gets_where_it_was_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Session::default();
+    run(&mut made, "sketch.create", json!({"name": "S", "plane": "xy"}));
+    run(&mut made, "sketch.slot.overall", json!({"p0": [0, 0], "p1": [40, 0], "width": 16}));
+    run(&mut made, "sketch.finish", json!({}));
+    run(&mut made, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new"}));
+    block(&mut made, [15.0, -4.0, 7.0], [14.0, 8.0, 10.0], "cut");
+    let mut s = as_step(&mut made, dir.path());
+    let found = check(&mut s, json!({}));
+    let asked = json!({"trials": [{"set": {"pocket_1_depth": 5}, "keep": ["width_straight"]}]});
+    let why = s.execute("inspect.check_timeline", &asked).unwrap_err().to_string();
+    assert!(why.contains("`width_straight`") && why.contains("`drive`"), "{why}");
+    let mut plan = found["proposal"]["plan"].clone();
+    let cut = step_of(&mut plan, "pocket_1")["commands"].as_array_mut().unwrap().last_mut().unwrap();
+    assert_eq!(cut["params"]["distance"], "pocket_1_depth", "{cut}");
+    cut["params"]["distance"] = json!("3 mm");
+    let found = check(&mut s, json!({"plan": plan, "trials": [{"set": {"pocket_1_depth": 5}}, {"set": {"pocket_1_x": 16}}]}));
+    assert_eq!(found["status"], "matches", "{found}");
+    let why = found["trials"][0]["why"].as_str().unwrap_or_default();
+    assert!(why.contains("`pocket_1_depth` at 5 mm") && why.contains("3.000000 mm"), "{}", found["trials"]);
+    assert!(found["trials"][1]["why"].is_null(), "{}", found["trials"]);
 }
 
 #[test]
@@ -439,6 +572,35 @@ fn holes_slots_and_keyways_have_their_own_steps() {
         let mut want = want.to_vec();
         want.sort_unstable();
         assert_eq!(found, want, "{name}");
+    }
+}
+
+/// A blind bore in a shaft is as deep as from where its axis meets the round, from (10, y, 30) out:
+/// square to the shaft √(20² - y²) - 10, leaning by 30° along it 10 / cos 30°, and by 30° round it
+/// -(10 cos 30° + 2.5) + √((10 cos 30° + 2.5)² + 275). However the bore's own axis is given.
+#[test]
+fn a_blind_bore_in_a_round_is_as_deep_as_from_where_it_enters() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = 0.75_f64.sqrt();
+    let b = 10.0 * c + 2.5;
+    for (y, axis, deep) in [
+        (0.0, [1.0, 0.0, 0.0], 10.0),
+        (5.0, [1.0, 0.0, 0.0], 375.0_f64.sqrt() - 10.0),
+        (0.0, [c, 0.0, 0.5], 10.0 / c),
+        (5.0, [c, 0.5, 0.0], (b * b + 275.0).sqrt() - b),
+    ] {
+        let base = [10.0, y, 30.0];
+        let end = [0, 1, 2].map(|k| base[k] + 40.0 * axis[k]);
+        for (from, way) in [(base, axis), (end, axis.map(|v| -v))] {
+            let mut made = Session::default();
+            run(&mut made, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 60, "operation": "new"}));
+            bore(&mut made, from, way, 6.0, 40.0);
+            let want = volume(&mut made);
+            let found = check(&mut as_step(&mut made, dir.path()), json!({"kinds": ["features"]}));
+            assert_eq!(steps("bore", &found, want), ["stock", "hole_1"]);
+            let d = found["proposal"]["dimensions"].as_array().unwrap().iter().find(|d| d["id"] == "hole_1_depth").unwrap();
+            assert!((d["measured"].as_f64().unwrap() - deep).abs() < 1e-6, "{d}, not {deep}");
+        }
     }
 }
 

@@ -80,6 +80,12 @@ impl Made {
         self
     }
 
+    /// The faces of `other` with these: two lumps of one part.
+    pub(crate) fn with(mut self, other: Made) -> Made {
+        self.0.extend(other.0);
+        self
+    }
+
     pub(crate) fn shell(&self) -> Shell {
         let edges = |k: usize| self.0[k].2.iter().flatten();
         let middle = |e: &Vec<Vec3>| e[e.len() / 2];
@@ -344,6 +350,54 @@ fn a_box_reaches_as_far_as_its_rounds() {
     assert!((most.y - 5.0).abs() < 1e-12, "{most:?}");
     assert!((most.x - 5.0 * 10.0_f64.to_radians().det_cos()).abs() < 1e-12);
     assert_eq!((least.z, most.z), (0.0, 2.0));
+}
+
+/// A cap of a ball of R 1 above z = 0.8 reaches 0.6 to the sides, and what is left of the ball
+/// under it all round. Of a hollow the edges run the other way: the part is outside it.
+#[test]
+fn a_piece_of_a_ball_ends_at_its_edges() {
+    let (south, side) = (p(0.0, 0.0, -1.0), p(1.0, 0.0, 0.0));
+    let ball = |outward: bool, loops: Vec<Vec<Vec<Vec3>>>| {
+        let shape = Shape::Sphere {
+            centre: Vec3::ZERO,
+            radius: 1.0,
+            outward,
+        };
+        Made::default().round(shape, 1.0, loops).shell()
+    };
+    let edge = |turn: f64| vec![ring(p(0.0, 0.0, 0.8), 0.6, turn)];
+    for outward in [true, false] {
+        let turn = if outward { 1.0 } else { -1.0 };
+        let cap = ball(outward, vec![edge(turn)]);
+        assert!(cap.holds(0, p(0.0, 0.0, 1.0), 1e-6) && !cap.holds(0, south, 1e-6));
+        assert!(cap.holds(0, p(0.6, 0.0, 0.8), 1e-6) && !cap.holds(0, side, 1e-6));
+        let [low, high] = cap.bounds().unwrap();
+        assert!(low.dist(p(-0.6, -0.6, 0.8)) < 1e-9 && high.dist(p(0.6, 0.6, 1.0)) < 1e-9);
+        let rest = ball(outward, vec![edge(-turn)]);
+        assert!(rest.holds(0, south, 1e-6) && !rest.holds(0, p(0.0, 0.0, 1.0), 1e-6));
+        let [low, high] = rest.bounds().unwrap();
+        assert!(low.dist(p(-1.0, -1.0, -1.0)) < 1e-9 && high.dist(p(1.0, 1.0, 0.8)) < 1e-9);
+        // Between two edges neither end is on it.
+        let under = vec![ring(p(0.0, 0.0, -0.8), 0.6, turn)];
+        let belt = ball(outward, vec![edge(-turn), under]);
+        assert!(belt.holds(0, side, 1e-6) && !belt.holds(0, south, 1e-6));
+        assert!(!belt.holds(0, p(0.0, 0.0, 1.0), 1e-6));
+    }
+    assert!(ball(true, Vec::new()).holds(0, south, 1e-6), "a whole ball");
+}
+
+/// The middle of a facet over 30° is r (1 - cos 15°) inside its round.
+#[test]
+fn the_coarsest_facet_says_how_far_it_goes_round() {
+    let inside = |sag: f64| Region {
+        sag,
+        ..Region::default()
+    };
+    let sag = 3.0 * (1.0 - 15.0_f64.to_radians().det_cos());
+    assert!((inside(sag).widest(3.0).to_degrees() - 30.0).abs() < 1e-9);
+    assert!(inside(0.0).widest(3.0).abs() < 1e-12 && inside(1.0).widest(0.0).abs() < 1e-12);
+    // Past the axis: no more than round to the other side and back.
+    assert!((inside(9.0).widest(3.0) - PI).abs() < 1e-12);
 }
 
 #[test]

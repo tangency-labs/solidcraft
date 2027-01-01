@@ -110,7 +110,12 @@ fn a_bore_in_two_halves_is_one_hole_through() {
 /// The plate with a hole at (12, 12) of stretches from the top down: each its radius at its upper
 /// and lower end and how deep it goes; what is between two of them is flat.
 fn drilled(stretches: &[[f64; 3]]) -> Shell {
-    let at = |z: f64| p(12.0, 12.0, z);
+    drilled_from(0.0, stretches).shell()
+}
+
+/// The same with the plate's lower end at `low`.
+fn drilled_from(low: f64, stretches: &[[f64; 3]]) -> Made {
+    let at = |z: f64| p(12.0, 12.0, low + z);
     let through = stretches.last().unwrap()[2] >= 10.0;
     let last = stretches.last().unwrap()[1];
     let under = if through {
@@ -119,7 +124,7 @@ fn drilled(stretches: &[[f64; 3]]) -> Shell {
         vec![]
     };
     let over = vec![vec![ring(at(10.0), stretches[0][0], -1.0)]];
-    let mut made = block(&PLATE, [0.0, 10.0], under, over);
+    let mut made = block(&PLATE, [low, low + 10.0], under, over);
     let mut top = 0.0;
     for (k, &[a, b, deep]) in stretches.iter().enumerate() {
         let shape = if a == b {
@@ -149,6 +154,9 @@ fn drilled(stretches: &[[f64; 3]]) -> Shell {
             Some(r) if r < b => {
                 made.flat(Z, vec![own(b, 1.0), own(r, -1.0)]);
             }
+            Some(r) if r > b => {
+                made.flat(Z * -1.0, vec![own(r, -1.0), own(b, 1.0)]);
+            }
             None if !through && b > 0.0 => {
                 made.flat(Z, vec![own(b, 1.0)]);
             }
@@ -156,13 +164,49 @@ fn drilled(stretches: &[[f64; 3]]) -> Shell {
         }
         top = deep;
     }
-    made.shell()
+    made
 }
 
 fn one(shell: &Shell) -> Hole {
     let found = holes(shell, &TOL);
     assert_eq!(found.len(), 1, "{found:?}");
     found.into_iter().next().unwrap()
+}
+
+/// Two walls 20 apart on one axis: one hole from the mouth that both are ahead of. With the
+/// counterbore in between there is none, and each is a hole of its own. In either order.
+#[test]
+fn bores_over_a_gap_are_one_hole_only_from_a_mouth_before_both() {
+    let plain = [[3.0, 3.0, 10.0]];
+    let above = [[5.0, 5.0, 4.0], [3.0, 3.0, 10.0]];
+    let below = [[3.0, 3.0, 6.0], [5.0, 5.0, 10.0]];
+    let both = |lower: &[[f64; 3]], upper: &[[f64; 3]]| {
+        let plates = || (drilled_from(0.0, lower), drilled_from(30.0, upper));
+        let ((a, b), (c, d)) = (plates(), plates());
+        [a.with(b).shell(), d.with(c).shell()].map(|s| holes(&s, &TOL))
+    };
+    for (lower, upper, start, way) in [
+        (&plain[..], &plain[..], 40.0, -1.0),
+        (&plain, &above, 40.0, -1.0),
+        (&below, &plain, 0.0, 1.0),
+    ] {
+        for found in both(lower, upper) {
+            let [h] = found.as_slice() else {
+                panic!("{found:?}")
+            };
+            assert!((h.depth - 40.0).abs() < 1e-9, "{h:?}");
+            assert!(h.axis.origin.dist(p(12.0, 12.0, start)) < 1e-9, "{h:?}");
+            assert!(h.axis.direction.dist(Z * way) < 1e-9 && h.through);
+            assert_eq!(h.faces.len(), if h.seat.is_some() { 4 } else { 2 });
+        }
+    }
+    for (lower, upper) in [(&above[..], &plain[..]), (&plain, &below)] {
+        for found in both(lower, upper) {
+            assert_eq!(found.len(), 2, "{found:?}");
+            let near = |h: &Hole| (h.depth - 10.0).abs() < 1e-9;
+            assert!(found.iter().all(near), "{found:?}");
+        }
+    }
 }
 
 #[test]

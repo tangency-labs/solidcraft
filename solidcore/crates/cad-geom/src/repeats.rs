@@ -66,15 +66,12 @@ pub fn in_rows(points: &[Vec2], at: &Plane, tol: f64) -> Option<Rows> {
 /// The rows that three or more alike pieces, given by their faces, stand in on the plane `at`.
 #[must_use]
 pub fn in_rows_of(shell: &Shell, pieces: &[&[usize]], at: &Plane, near: f64) -> Option<Rows> {
+    // The middle of its box: the average of an edge's points moves with how many it has.
     let middle = |faces: &&[usize]| {
-        let rim = || {
-            let faces = faces.iter().filter_map(|f| shell.faces.get(*f));
-            faces.flat_map(|f| f.rim.iter().copied())
-        };
-        let sum = rim().fold(Vec3::ZERO, |sum, p| sum + p);
-        at.to_local(sum * (1.0 / rim().count().max(1) as f64))
+        let [low, high] = shell.bounds_of(faces.iter().copied())?;
+        Some(at.to_local(low.lerp(high, 0.5)))
     };
-    let points: Vec<Vec2> = pieces.iter().map(middle).collect();
+    let points: Vec<Vec2> = pieces.iter().map(middle).collect::<Option<_>>()?;
     let rows = in_rows(&points, at, near)?;
     let (own, start) = (*pieces.get(rows.first)?, *points.get(rows.first)?);
     let there = |(to, p): (&&[usize], &Vec2)| {
@@ -96,7 +93,7 @@ pub fn apart(
 ) -> Option<[usize; 2]> {
     let step = row.way * row.spacing;
     let measures = |f: &&usize| match shell.faces.get(**f).map(|f| f.shape) {
-        Some(Shape::Plane { normal, .. }) => parallel(normal, row.way),
+        Some(Shape::Plane { normal, .. }) => parallel(normal, row.way, 1e-6),
         Some(Shape::Cylinder { axis, .. }) => axis.dot(row.way).abs() < 1e-6,
         _ => false,
     };
@@ -247,6 +244,14 @@ mod tests {
         let faces = apart(&shell, &pieces[found.first], &pieces[row.next], &row, 0.02).unwrap();
         assert!(pieces[found.first].contains(&faces[0]) && pieces[row.next].contains(&faces[1]));
         assert!((places[found.first].dist(places[row.next]) - 10.0).abs() < 1e-9);
+        // A file that splits an edge of one more finely changes nothing.
+        let mut split = shell.clone();
+        for f in &pieces[1] {
+            let rim = &mut split.faces[*f].rim;
+            let more = vec![rim[0].lerp(rim[1], 0.5); 40];
+            rim.splice(1..1, more);
+        }
+        assert!(in_rows_of(&split, &refs(&pieces), &Plane::XY, 0.02).is_some());
         // Evenly spaced, but one is wider.
         let mut odd = pieces.clone();
         odd[1].pop();

@@ -1262,44 +1262,30 @@ impl RingFilletRemoval {
             face_surface(b, faces[0])?.clone(),
             face_surface(b, faces[1])?.clone(),
         ];
-        if self.kind == RingRails::Chamfer {
-            self.open_supports(k, faces, &mut supports)?;
-        }
-        if let Err(refused) = self.intersect_tangent_surfaces(k, b, &supports) {
-            // A round read from a file: its cylinder ends at the rail, so the search window
-            // stops short of the sharp circle. Only that refusal opens the supports, so no
-            // round removed without it changes.
-            if self.kind == RingRails::Chamfer || !self.not_exact {
-                return Err(refused);
-            }
-            match self.open_supports(k, faces, &mut supports) {
-                Ok(true) => {}
-                Err(e) if e.is_cancelled() => return Err(e),
-                Ok(false) | Err(_) => return Err(refused),
-            }
-            self.not_exact = false;
-            self.intersect_tangent_surfaces(k, b, &supports)?;
-        }
+        // A round read from a file: its cylinder ends at the rail, short of the sharp circle.
+        // The section says so before the search for it.
+        self.open_supports(k, faces, &mut supports)?;
+        self.intersect_tangent_surfaces(k, b, &supports)?;
         for (ii, support) in supports.iter().enumerate() {
             self.find_side_edge_extension(k, b, ii, support)?;
         }
         Ok(())
     }
 
-    /// Not upstream: the search windows of a plane and a cylinder opened to their section.
-    /// Whether either had to be.
+    /// Not upstream: the search windows of a plane and a cylinder opened to their section, where
+    /// that reaches past them.
     fn open_supports(
         &mut self,
         k: &Kernel,
         [first, second]: [FaceId; 2],
         [a, b]: &mut [Surface; 2],
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let is_cylinder =
             |s: &Surface| matches!(s.kind(), SurfaceKind::Cone(c) if c.is_cylinder_class());
         let (plane, cylinder, face) = match (a.kind(), b.kind()) {
             (SurfaceKind::Plane(_), _) if is_cylinder(b) => (a, b, second),
             (_, SurfaceKind::Plane(_)) if is_cylinder(a) => (b, a, first),
-            _ => return Ok(false),
+            _ => return Ok(()),
         };
         let SurfaceKind::Plane(plane) = plane.kind_mut() else {
             return Err(defect("the ring's plane was classified before extension"));
@@ -1320,7 +1306,7 @@ impl RingFilletRemoval {
             *cylinder = continued;
             self.opened_supports = true;
         }
-        Ok(self.opened_supports)
+        Ok(())
     }
 
     /// Not upstream: whether `face` is a ring chamfer, decided from its geometry before any

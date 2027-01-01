@@ -404,8 +404,9 @@ pub fn audit<'a>(
                 if modes.is_empty() {
                     return Err(format!("{command}: no declared modes"));
                 }
+                let named: BTreeSet<&str> = modes.iter().flat_map(|mode| &mode.parameters).map(String::as_str).collect();
                 let contract = match (schema(command), inventory) {
-                    (Some(schema), None) => Contract::from_schema(&schema).map_err(|e| format!("{command}: {e}"))?,
+                    (Some(schema), None) => Contract::from_schema(&schema, &named).map_err(|e| format!("{command}: {e}"))?,
                     (None, Some(keys)) => {
                         let unique: BTreeSet<_> = keys.iter().map(|s| (*s).to_owned()).collect();
                         if unique.len() != keys.len() || unique.iter().any(|key| key.trim().is_empty()) {

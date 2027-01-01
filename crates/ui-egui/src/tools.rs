@@ -57,6 +57,19 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "it switches the Line tool that is already out between lines and arcs",
         })
     },
+    crate::dialogs_rebuild_timeline::definition::definition,
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.propose_timeline",
+            reason: "it only reads a body and returns what it could be made of",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.check_timeline",
+            reason: "it only reads a body and returns a report: the window of import.rebuild_timeline shows one",
+        })
+    },
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

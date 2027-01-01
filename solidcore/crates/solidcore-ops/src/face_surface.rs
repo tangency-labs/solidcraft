@@ -6,7 +6,6 @@
 //! when it does not settle. The kernel computes every value (`surface::face_evaluation`); this
 //! module reads the record and converts.
 
-use cad_geom::det::DetMath;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::surface::face_evaluation as fe;
@@ -422,8 +421,8 @@ pub fn spline_torus(record: &Brep, face: usize) -> Result<Option<SplineTorus>> {
 /// [`Error::Argument`] for a face past the record's, or a surface the conversion refuses; the
 /// kernel's refusals.
 pub fn spline_analytic(record: &Brep, face: usize) -> Result<Option<Analytic>> {
-    use solidcore::nurbs::srf_attach::field::cone_apex;
     use solidcore::surface::implicit::Implicit;
+    use solidcore::surface::recognise::cone_from_apex;
     let f = record.faces.get(face).ok_or(Error::Argument)?;
     if !matches!(
         f.surface,
@@ -447,12 +446,11 @@ pub fn spline_analytic(record: &Brep, face: usize) -> Result<Option<Analytic>> {
                 axis,
                 radius,
                 tan_angle,
-            } => match cone_apex(origin, axis, radius, tan_angle) {
-                // The radius grows along the axis, or the other way for a negative angle.
-                Some(apex) => Analytic::Cone {
-                    apex: triple(apex),
-                    axis: triple(if tan_angle < 0.0 { -axis } else { axis }),
-                    half_angle: tan_angle.abs().det_atan(),
+            } => match cone_from_apex(origin, axis, radius, tan_angle) {
+                Some(cone) => Analytic::Cone {
+                    apex: triple(cone.apex),
+                    axis: triple(cone.axis),
+                    half_angle: cone.half_angle,
                 },
                 None => Analytic::Cylinder {
                     origin: triple(origin),

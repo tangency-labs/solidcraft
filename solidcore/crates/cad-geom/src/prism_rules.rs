@@ -157,6 +157,8 @@ impl Settled {
 /// radius.
 struct Layout<'a> {
     of: &'a Profile,
+    /// Within how much two places are one.
+    near: f64,
     starts: Vec<usize>,
     count: usize,
 }
@@ -164,7 +166,7 @@ struct Layout<'a> {
 type Row = Vec<f64>;
 
 impl<'a> Layout<'a> {
-    fn new(of: &'a Profile) -> Layout<'a> {
+    fn new(of: &'a Profile, near: f64) -> Layout<'a> {
         let mut starts = Vec::new();
         let mut n = 0;
         for l in &of.loops {
@@ -173,6 +175,7 @@ impl<'a> Layout<'a> {
         }
         Layout {
             of,
+            near,
             starts,
             count: 5 * n,
         }
@@ -351,7 +354,7 @@ impl<'a> Layout<'a> {
         self.of
             .sides()
             .map(|(at, s)| (at, far(s)))
-            .filter(|(_, (v, _))| out - v <= 1e-6 * out.abs().max(1.0))
+            .filter(|(_, (v, _))| out - v <= self.near.max(1e-12 * out.abs()))
             .min_by_key(|(at, (_, hold))| (order(*hold), *at))
             .map(|(at, (_, hold))| (at, hold))
     }
@@ -432,7 +435,7 @@ impl Profile {
     #[must_use]
     pub fn rules(&self, drive: &[Size], tol: &Tolerance) -> Option<Rules> {
         let square = self.squared(tol);
-        let layout = Layout::new(&square);
+        let layout = Layout::new(&square, tol.length);
         let mut settled = Settled::default();
         for (at, s) in square.sides() {
             settled.take(&layout.given(at, s));

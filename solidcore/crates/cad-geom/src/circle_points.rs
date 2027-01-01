@@ -553,9 +553,8 @@ pub fn hole_ring(points: &[Vec2], tol: f64) -> Option<HoleRing> {
     // Of points all round, the middle is the centre.
     let centre = points.iter().fold(Vec2::ZERO, |sum, p| sum + *p) * (1.0 / total as f64);
     let first = *points.first()? - centre;
-    let radius = first.len();
     // Neighbours are farther apart than what each may be off.
-    if TAU * radius / total as f64 <= 2.0 * tol {
+    if TAU * first.len() / total as f64 <= 2.0 * tol {
         return None;
     }
     let turn = |p: Vec2| -> f64 {
@@ -568,16 +567,21 @@ pub fn hole_ring(points: &[Vec2], tol: f64) -> Option<HoleRing> {
         at(a).total_cmp(&at(b))
     });
     order.insert(0, 0);
+    let turned = |v: Vec2, k: usize, way: f64| {
+        let (sin, cos) = (way * TAU * k as f64 / total as f64).det_sin_cos();
+        Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
+    };
+    // Every point turned back to the first place: what they are about there is off the least.
+    let back = |(k, i): (usize, &usize)| points.get(*i).map(|p| turned(*p - centre, k, -1.0));
+    let sum = order.iter().enumerate().filter_map(back);
+    let start = sum.fold(Vec2::ZERO, |sum, p| sum + p) * (1.0 / total as f64);
     let there = |(k, i): (usize, &usize)| {
-        let (sin, cos) = (TAU * k as f64 / total as f64).det_sin_cos();
-        let place = Vec2::new(first.x * cos - first.y * sin, first.x * sin + first.y * cos);
-        points
-            .get(*i)
-            .is_some_and(|p| (centre + place).dist(*p) <= tol)
+        let place = centre + turned(start, k, 1.0);
+        points.get(*i).is_some_and(|p| place.dist(*p) <= tol)
     };
     order.iter().enumerate().all(there).then_some(HoleRing {
         centre,
-        radius,
+        radius: start.len(),
         order,
     })
 }
@@ -1166,6 +1170,22 @@ mod tests {
         assert!(hole_ring(&out, TOL).is_none());
         assert!(hole_ring(&[centre; 4], TOL).is_none());
         assert!(hole_ring(&[Vec2::new(f64::NAN, 0.0); 3], TOL).is_none());
+        // Each three quarters of the tolerance off its place on R 10, whichever is named first.
+        let off = 0.75 * TOL;
+        let mut four = [
+            (10.0 + off, 0.0),
+            (0.0, 10.0 - off),
+            (-10.0, 0.0),
+            (0.0, -10.0),
+        ];
+        for _ in 0..4 {
+            let found = hole_ring(&four.map(|(x, y)| Vec2::new(x, y)), TOL);
+            assert!(
+                found.is_some_and(|f| (f.radius - 10.0).abs() < TOL),
+                "{four:?}"
+            );
+            four.rotate_left(1);
+        }
     }
 
     #[test]

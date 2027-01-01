@@ -59,6 +59,36 @@ fn the_straight_stretch_drives_when_asked_and_the_height_follows() {
     );
 }
 
+/// A step of half a thousandth in a wall 1000 away is there: the whole width is the outer wall's,
+/// and the other one's place is its own.
+#[test]
+fn the_whole_size_is_that_of_the_outermost_side() {
+    let (near, far) = (999.9995, 1000.0);
+    let loops = vec![vec![
+        line([0.0, 0.0], [near, 0.0]),
+        line([near, 0.0], [near, 10.0]),
+        line([near, 10.0], [far, 10.0]),
+        line([far, 10.0], [far, 20.0]),
+        line([far, 20.0], [0.0, 20.0]),
+        line([0.0, 20.0], [0.0, 0.0]),
+    ]];
+    let p = read(&part(&loops, &[5.0], &Plane::XY), &Plane::XY).unwrap();
+    let rules = p.rules(&[], &TOL).unwrap();
+    let whole = rules
+        .dimensions
+        .iter()
+        .find(|d| d.size.what == Measure::Width)
+        .unwrap();
+    assert!((whole.measured - far).abs() < 1e-9);
+    assert!(
+        (p.side(whole.size.on).unwrap().a.x - far).abs() < 1e-9,
+        "{whole:?}"
+    );
+    let own = of(&rules, Measure::X);
+    assert!(own.iter().any(|(x, _)| (x - near).abs() < 1e-9), "{own:?}");
+    assert!(!own.iter().any(|(x, _)| (x - far).abs() < 1e-9), "{own:?}");
+}
+
 /// Every outline is held, and by no more than it has to be: as many dimensions as it has left.
 #[test]
 fn other_outlines_are_held_too() {

@@ -197,6 +197,9 @@ pick can supply several explicit schema paths through one role. See
 
 The registry test compares each mode with the input schema, including
 `profile.id`, `rows[].height` and tuple components such as `point[0]`.
+An input whose members the schema cannot list, such as a map with keys the
+caller makes up, is one input under its own name. Any other has to name each
+member.
 Supply an explicit inventory only if the schema is absent. A finite top-level
 `mode` enumerates required modes. Check other mode lists during review.
 When migrating a legacy tool, remove its ID from `xtask/viewport-legacy.txt`
