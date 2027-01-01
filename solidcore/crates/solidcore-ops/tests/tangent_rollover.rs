@@ -15792,6 +15792,66 @@ mod round_consumes_small_arc {
         check(&b, before);
     }
 
+    /// A wall in two pieces of one plane, 10 and 5 down from the edge, beside a hollow side of radius 34
+    /// that leaves it at 120 degrees. The foot 28 down the wall lies past both pieces, on their plane:
+    /// the flat meets the bottom instead, and the chamfer is the one asked for.
+    #[test]
+    fn a_chamfer_past_a_wall_in_two_pieces_of_one_plane_ends_on_the_bottom() {
+        use solidcore_ops::{chamfer_sides_facing, ChamferSecond};
+        use solidcore_record::Seg2;
+        fixes();
+        let (r, out) = (34.0, 30.0_f64.to_radians());
+        let c = [-r * out.sin(), r * out.cos()];
+        let at = |turned: f64| {
+            let t = out + turned;
+            [c[0] + r * t.sin(), c[1] - r * t.cos()]
+        };
+        let turn = 15.0 / r;
+        let far = at(turn);
+        let (rise, run) = ((out + turn).sin(), (out + turn).cos());
+        let end = [far[0] + 30.0 * run, far[1] + 30.0 * rise];
+        let v = |q: [f64; 2]| Vec2::new(q[0], q[1]);
+        let line = |a, b| Seg2::Line { a: v(a), b: v(b) };
+        let right = end[0] + 10.0;
+        let segs = vec![
+            line([0.0, 0.0], [0.0, -10.0]),
+            line([0.0, -10.0], [0.0, -15.0]),
+            line([0.0, -15.0], [right, -15.0]),
+            line([right, -15.0], [right, end[1]]),
+            line([right, end[1]], end),
+            line(end, far),
+            Seg2::Arc {
+                center: v(c),
+                radius: r,
+                start: out + turn - PI / 2.0,
+                sweep: -turn,
+            },
+        ];
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let outline = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let b = extrude_planar_regions(&plane, &[outline], 0.0, 12.0).unwrap();
+        let before = b.volume(1e-10).unwrap();
+        // the foot a chord of 14 from the edge on the hollow side, and where the flat's line from
+        // (0, -28) to it meets the bottom y = -15
+        let round = 2.0 * (7.0_f64 / r).asin();
+        let foot = at(round);
+        let low = foot[0] * 13.0 / (foot[1] + 28.0);
+        // the edge, the wall's foot, the bottom and the chamfer's end, less the hollow under the chord
+        let twice = 15.0 * low + low * foot[1] + 15.0 * foot[0];
+        let taken = (twice - r * r * (round - round.sin())) / 2.0;
+        let e = edge_at(&b, [0.0, 0.0, 6.0]);
+        let wall = [-1.0, 0.0, 0.0];
+        chamfer_sides_facing(&b, &[e], 28.0, ChamferSecond::Distance(14.0), wall).unwrap();
+        check(&b, before - 12.0 * taken);
+    }
+
     /// A slot in the small arc's face, deeper than the chamfer that takes that face whole, stays open
     /// in the chamfer's flat: the slot's walls and floor cut it. Such a chamfer was refused, or the slot
     /// closed over and what was left of it under the flat filled. A slot shallower than the flat

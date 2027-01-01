@@ -595,8 +595,8 @@ pub(crate) type RolledFlat = ([Option<Rollover>; 2], Option<CarriedFlat>);
 /// where the flat through `feet` meets them: at its foot on a face it stays on, else where its line
 /// crosses the face beyond. `false` too where that line crosses a face beside the edge, within its far
 /// edge, before its foot there: the chamfer would run through the part. And where the foot lies past a
-/// smooth far edge that the chamfer doesn't roll over, unless the flat meets the face beyond before
-/// it: the flat is built as far as its foot, and would end inside the part.
+/// smooth far edge that the chamfer doesn't roll over, onto a face of another surface, unless the
+/// flat meets that face before it: the flat is built as far as its foot, and would end inside the part.
 ///
 /// # Errors
 ///
@@ -671,8 +671,16 @@ fn held_on_the_flat(
                 if let Some((beyond, _)) =
                     smooth_beyond(k, target, face, far.edge, tangency_tol_rad)?
                 {
-                    let end = end_beyond(k, target, section, &far, beyond, (from, foot))?;
-                    if end.is_none_or(|end| (end.at - 1.0) * length > tol) {
+                    let far_point = m + x * far.point.0 + y * far.point.1;
+                    let goes_on =
+                        prismatic_profile(k, target, beyond, far_point, m, [d, x, y], tol)?
+                            .is_some_and(|beyond| same_profile(own, beyond, tol));
+                    let end = if goes_on {
+                        None
+                    } else {
+                        end_beyond(k, target, section, &far, beyond, (from, foot))?
+                    };
+                    if !goes_on && end.is_none_or(|end| (end.at - 1.0) * length > tol) {
                         return Ok(false);
                     }
                 }
