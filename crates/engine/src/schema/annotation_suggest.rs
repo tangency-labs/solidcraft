@@ -601,6 +601,8 @@ pub struct SuggestedRole {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<ContactWord>,
     pub faces: Vec<RoleFaceResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mates_with: Option<RoleFaceResult>,
     pub compatible: Vec<RoleFaceResult>,
 }
 

@@ -97,7 +97,15 @@ impl Spot {
     }
 
     fn look_up(&mut self, session: &Session) {
-        let Some(face) = &self.face else { return };
+        let Some(face) = &mut self.face else { return };
+        // A renamed body is the one its feature made, as long as that is one body.
+        let state = session.model.state();
+        if !state.bodies.iter().any(|b| b.name == face.body) {
+            let mut made = state.bodies.iter().filter(|b| b.feature == face.origin_feature);
+            if let (Some(body), None) = (made.next(), made.next()) {
+                face.body.clone_from(&body.name);
+            }
+        }
         self.pick = match session.placed_document().contact_face(&session.model, face) {
             Ok(found) => json!({"body": found.body, "index": found.index}),
             // Gone: the command says what is at its point now.

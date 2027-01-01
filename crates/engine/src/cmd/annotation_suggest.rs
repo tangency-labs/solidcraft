@@ -1457,6 +1457,7 @@ fn shown_role(fact: &Fact) -> SuggestedRole {
         why: found.err().cloned(),
         shape: found.ok().map(Contact::word),
         faces: faces_result(&fact.role.faces),
+        mates_with: fact.role.mates_with.as_ref().and_then(|m| faces_result(std::slice::from_ref(m)).pop()),
         compatible: found.map_or_else(|_| Vec::new(), |c| faces_result(&c.compatible)),
     }
 }

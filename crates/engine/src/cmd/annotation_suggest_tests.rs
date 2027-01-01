@@ -545,6 +545,7 @@ fn a_mating_face_is_kept_with_its_function() {
     let role = made["role"].clone();
     let changed = run(&mut s, "annotation.role.set", json!({"role": role, "set": {"function": "seal", "faces": [[20, 10, 0]]}}));
     assert_eq!(changed["mates_with"], made["mates_with"], "{changed}");
+    assert_eq!(suggest(&mut s, json!({}))["roles"][0]["mates_with"], made["mates_with"]);
     assert_eq!(serde_json::from_str::<solidcraft_doc::Document>(&saved(&s)).unwrap().face_roles, s.doc.face_roles);
 }
 
