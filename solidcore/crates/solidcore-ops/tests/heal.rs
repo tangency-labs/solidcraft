@@ -3612,10 +3612,10 @@ fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
     assert!(matches!(cancelled, Err(solidcore_ops::Error::Cancelled)));
 }
 
-/// A box with two edges that turn too sharply, one within its tolerance and one far past it. The
+/// A box with three edges that turn too sharply, one within its tolerance and two far past it. The
 /// heal of what can be healed keeps the first and pays for the body's check to decide that. The heal
-/// of every cusp gives nothing back and leaves that check out, as its caller would refuse the body
-/// with one cusp left anyway.
+/// of every cusp gives nothing back, ends at the first edge it can't heal and leaves that check out,
+/// as its caller would refuse the body with one cusp left anyway.
 #[test]
 fn heal_every_curve_cusp_gives_nothing_for_a_body_with_one_left() {
     let tols = Tols {
@@ -3696,6 +3696,7 @@ fn heal_every_curve_cusp_gives_nothing_for_a_body_with_one_left() {
 
     let front = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
     let back = [[0.0, 10.0, 0.0], [10.0, 10.0, 0.0]];
+    let top = [[0.0, 10.0, 10.0], [10.0, 10.0, 10.0]];
     let one = with_cusp(
         polyhedron(&box_corners(10.0, 10.0, 10.0), BOX_CYCLES, tols),
         front,
@@ -3707,12 +3708,14 @@ fn heal_every_curve_cusp_gives_nothing_for_a_body_with_one_left() {
     let left = healed.unwrap().body.check(CheckLevel::All).unwrap();
     assert_eq!(left.failures, 0, "{}", left.text);
 
-    let (body, order) = Body::from_record(&with_cusp(one, back, 0.05), true).unwrap();
+    let three = with_cusp(with_cusp(one, back, 0.05), top, 0.05);
+    let (body, order) = Body::from_record(&three, true).unwrap();
     let (_, some) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
     assert!(
         some.split_edges + some.refit_edges > 0 && some.before.is_some(),
         "{some:?}"
     );
+    assert_eq!(some.refused.len(), 2, "{some:?}");
     let (healed, report) = solidcore_ops::heal::heal_every_curve_cusp(&body, &order).unwrap();
     assert!(healed.is_none() && !report.kept, "{report:?}");
     assert!(report.before.is_none(), "{report:?}");

@@ -172,7 +172,7 @@ pub fn heal_curve_cusps(
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
-    heal_3d_edge_cusps(k, b, env, &mut out)?;
+    heal_3d_edge_cusps(k, b, env, false, &mut out)?;
     heal_2d_uv_trim_cusps(k, b, env, &[13], false, false, &mut out)?;
     Ok(out)
 }
@@ -188,7 +188,7 @@ pub fn heal_every_curve_cusp(
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
-    heal_3d_edge_cusps(k, b, env, &mut out)?;
+    heal_3d_edge_cusps(k, b, env, true, &mut out)?;
     if out.refused_edges.is_empty() {
         heal_2d_uv_trim_cusps(k, b, env, &[13], false, true, &mut out)?;
     }
@@ -206,7 +206,7 @@ pub fn heal_fitted_curves(
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
-    heal_3d_edge_cusps(k, b, env, &mut out)?;
+    heal_3d_edge_cusps(k, b, env, false, &mut out)?;
     heal_2d_uv_trim_cusps(k, b, env, &[13, 7], false, false, &mut out)?;
     Ok(out)
 }
@@ -948,16 +948,21 @@ fn try_reparameterize_edge_cusp(
     )
 }
 
-/// Phase 1: repairs 3D edge curves failing `SmBSplineCurve::Test #14`.
+/// Phase 1: repairs 3D edge curves failing `SmBSplineCurve::Test #14`. With `every` it ends at the
+/// first one it can't repair.
 fn heal_3d_edge_cusps(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
+    every: bool,
     out: &mut CurveCuspHealed,
 ) -> Result<()> {
     let edges = p1::edges(b, None)?;
     for e in edges {
         k.check_cancelled(OP)?;
+        if every && !out.refused_edges.is_empty() {
+            return Ok(());
+        }
         if b.edge(e).is_err() {
             continue;
         }

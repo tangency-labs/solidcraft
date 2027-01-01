@@ -449,8 +449,10 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
 /// # Errors
 /// As [`heal_curve_cusps`].
 pub(crate) fn heal_every_curve_cusp(body: &Body) -> Result<Option<(Body, CurveCuspHeal)>> {
-    let Some(form) = body.ops_body() else {
-        return Ok(None);
+    let form = match body.ops_body_result("curve cusp heal", || KernelError::Invalid("a mesh body has no curves to heal".into())) {
+        Ok(form) => form,
+        Err(KernelError::Stopped(_)) => return Err(KernelError::Heal(HealFailure::Stopped)),
+        Err(_) => return Ok(None),
     };
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_every_curve_cusp(ops, order);
