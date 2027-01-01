@@ -6555,8 +6555,8 @@ fn one_open_half_of_a_split_dome_keeps_its_rim() {
 /// [`one_open_half_of_a_split_dome_keeps_its_rim`] on pins that lie along X or Y or lean. A ball's
 /// poles are along Z wherever the pin points, so here they are on the rim of its dome or near it,
 /// where on an upright pin they are as far from it as can be: the steps beside the open half then
-/// failed the body check, and the shell was refused. Each pin is made and split upright, its ball
-/// turned the other way, and is then laid down.
+/// failed the body check, and the shell was refused, behind a thin wall too, where no split is in the
+/// rim's way. Each pin is made and split upright, its ball turned the other way, and is then laid down.
 #[test]
 fn one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans() {
     all_fixes();
@@ -6592,6 +6592,8 @@ fn one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans() {
             (45.0, 1.0),
             (110.0, 1.0),
             (225.0, 1.0),
+            (45.0, 0.4),
+            (225.0, 0.4),
             (20.0, 2.5),
             (45.0, 2.5),
             (90.0, 2.5),
@@ -6617,6 +6619,59 @@ fn one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// Half of a dome open, with a flat or a hole beside the open half that cuts its rim short (#46125,
+/// #46115). The ball's own seam, at 0 degrees, parts the half open from 225 into two faces, with the
+/// cut in one of them: both keep their rim, or neither. Filled, the dome keeps it at the splits, and
+/// the cut, grown by the wall, is taken out of that hollow.
+///
+/// The flat is upright, `off` the axis, and the hole runs down to z = 8, both towards 300 degrees. Each
+/// volume is worked out without the kernel, by integrating over the angle about the axis or the
+/// distance from it: the hollow is what lies within r 4 - t and a wall clear of the cut, from z = t up
+/// to the ball moved in, and over the open half up to the ball.
+#[test]
+fn an_open_half_of_a_dome_beside_a_cut_keeps_its_rim() {
+    all_fixes();
+    let towards = 300.0 * PI / 180.0;
+    let hole = || {
+        let (s, c) = det::sin_cos(towards);
+        make_cylinder([2.6 * c, 2.6 * s, 8.0], 0.4, 10.0).unwrap()
+    };
+    let mut wrong = Vec::new();
+    for (off, from, t, want) in [
+        (Some(3.8), 225.0, 1.0, 306.124_375_580_511),
+        (Some(3.8), 225.0, 1.9, 488.263_643_845_308),
+        (Some(3.8), 225.0, 2.5, 565.199_217_381_708),
+        (Some(3.8), 150.0, 1.0, 306.124_375_580_511),
+        (Some(3.8), 45.0, 1.0, 305.518_602_371_361),
+        (Some(3.4), 225.0, 1.0, 304.535_257_405_921),
+        (Some(3.4), 150.0, 1.0, 304.446_156_770_293),
+        (Some(3.4), 150.0, 2.2, 525.051_311_142_911),
+        (None, 225.0, 1.0, 328.055_955_321_397),
+        (None, 225.0, 2.2, 563.846_879_899_290),
+        (None, 150.0, 1.0, 327.962_070_314_022),
+    ] {
+        let cut = off.map_or_else(hole, |off| beyond_flat(towards, off, 0.0));
+        let b = dome_split(less(turned_pin(4.0, 35.1), cut), upright_plane(from, 0.0));
+        let b = read_back(&b);
+        let o = order(&b);
+        let open = dome_between(&b, &o, 4.0, from, from + 180.0);
+        let what = match shell(&b, &o, &open, -t) {
+            Err(e) => format!("refused: {e:?}"),
+            Ok(()) => {
+                let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+                let v = volume(&b);
+                if b.is_manifold_solid().unwrap() && failures == 0 && rel(v, want) < 1e-9 {
+                    continue;
+                }
+                format!("{v}, not {want}, {failures} failures")
+            }
+        };
+        let cut = off.map_or("hole".into(), |off| format!("flat at {off}"));
+        wrong.push(format!("{cut}, open from {from}, wall {t}: {what}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Where a split does not end a rim that an open part can keep, the shell is the one made before

@@ -2023,6 +2023,9 @@ pub enum SplitRim {
     /// The split is an edge in the rim's way, as before any such rim was kept.
     #[default]
     InTheWay,
+    /// As [`Self::Placed`], after a shell that met no split in a rim's way: that one was made as
+    /// before any such rim was kept, and what came of it stands where this does not.
+    PlacedLast,
     /// The rim is kept up to its splits, and the dome's pieces are placed about the axis of the
     /// wall below first: on a pin that does not stand along Z the ball's poles are elsewhere.
     Placed,
@@ -2063,7 +2066,13 @@ impl SplitRims {
     /// Whether they are kept up to their splits.
     #[must_use]
     pub fn taken(&self) -> bool {
-        matches!(self.way.get(), SplitRim::Placed | SplitRim::AsItLies)
+        self.sought() && self.way.get() != SplitRim::Unneeded
+    }
+
+    /// Whether the dome's pieces are placed about the axis of the wall below.
+    #[must_use]
+    pub fn placed(&self) -> bool {
+        matches!(self.way.get(), SplitRim::Placed | SplitRim::PlacedLast)
     }
 
     /// Takes them by `way` from here on, in a shell begun now.
@@ -2091,9 +2100,9 @@ impl SplitRims {
         self.kept.set(true);
     }
 
-    /// Notes that the body has one on a dome that is not placed about its wall's axis.
+    /// Notes that the body has a rim beside splits, one of these or one that no split is in the way
+    /// of, on a dome that is not placed about its wall's axis.
     pub fn lean(&self) {
-        self.met.set(true);
         self.leans.set(true);
     }
 
@@ -2109,15 +2118,16 @@ impl SplitRims {
         self.taken() && !self.kept.get()
     }
 
-    /// The way to make the shell begun last by, where it does not stand; `None` where it met no such
-    /// rim, and no other way makes another shell. It is always a later one than the shell's own.
+    /// The way to make the shell begun last by, where it does not stand; `None` where no other way
+    /// makes another shell. It is always a later one than the shell's own.
     #[must_use]
     pub fn next_way(&self) -> Option<SplitRim> {
         match self.way.get() {
-            SplitRim::Unneeded => self.met.get().then_some(SplitRim::AsItLies),
+            SplitRim::Unneeded if self.met.get() => Some(SplitRim::AsItLies),
+            SplitRim::Unneeded => self.leans.get().then_some(SplitRim::PlacedLast),
             SplitRim::AsItLies if self.leans.get() => Some(SplitRim::Placed),
             SplitRim::AsItLies | SplitRim::Placed => Some(SplitRim::InTheWay),
-            SplitRim::InTheWay => None,
+            SplitRim::PlacedLast | SplitRim::InTheWay => None,
         }
     }
 

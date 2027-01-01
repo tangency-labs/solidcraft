@@ -1802,7 +1802,9 @@ that check, or for want of the rim once the seams are turned:
    (`open_splits::place`), where they are not about it yet. A ball's poles are along Z, on the rim of
    a pin that lies, and at some angles of the split the steps beside the open piece then fail the body
    check (`one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans`). The seam goes to a
-   split: one inside an open piece parts it in two, and only one of them would be open;
+   split: one inside an open piece parts it in two, and only one of them would be open. Behind a thin
+   wall the rim is held by the distance, and the first way is the shell as before; where that is
+   refused, this way follows at once, and the first refusal stands where it does not help;
 4. without the rim, as before any was kept. That is the answer then, a refusal too, so what was built
    before still is, with the same faces.
 

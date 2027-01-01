@@ -6459,9 +6459,10 @@ pub struct SimpleShell {
 /// (not upstream, solidcraft#46125) An inward shell open at a part of a dome, whose rim ends at
 /// splits, is made in all of these ways by one way to take that rim after the other, as the kernel
 /// says ([`crate::kernel::SplitRims`]): at last as it was before such rims were kept, with nothing
-/// left of what the ways before that one noted.
+/// left of what the ways before that one noted. One whose first way met none is that shell already,
+/// and its refusal is the answer: the caller tries the one way left ([`SplitRim::PlacedLast`]).
 ///
-/// Bounds: each round takes a later way ([`SplitRim`]), of four.
+/// Bounds: each round takes a later way ([`SplitRim`]).
 ///
 /// # Errors
 ///
@@ -6486,7 +6487,7 @@ pub fn shell_brep_simple_reporting(
         kernel.split_rims.begin(way);
         let made = shell_by_its_way(kernel, original, options, faces);
         match (made, kernel.split_rims.next_way()) {
-            (Err(e), Some(next)) if !e.is_cancelled() => {
+            (Err(e), Some(next)) if next != SplitRim::PlacedLast && !e.is_cancelled() => {
                 // (every other mark is taken back where a shell by it begins)
                 kernel.narrow_gaps.close(closing);
                 if gap_met {
@@ -6879,11 +6880,13 @@ fn shell_trying_splits(
     })
 }
 
-/// Whether a shell refused now is made next with the pieces of a dome placed about its wall's axis
-/// ([`shell_brep_simple_reporting`], solidcraft#46125). That turns their seams: turning them in
-/// another way first, or taking the open pieces apart, is left to that shell.
+/// Whether a shell that keeps a dome's rim up to its splits, refused now, is made next with that
+/// dome's pieces placed about its wall's axis ([`shell_brep_simple_reporting`], solidcraft#46125).
+/// That turns their seams: turning them in another way first, or taking the open pieces apart, is
+/// left to that shell.
 fn places_a_dome_next(kernel: &Kernel) -> bool {
-    kernel.split_rims.next_way() == Some(SplitRim::Placed)
+    let rims = &kernel.split_rims;
+    rims.taken() && rims.next_way() == Some(SplitRim::Placed)
 }
 
 /// The shell `make` gives with the rims of open domes taken whole ([`crate::kernel::WholeRims`]);

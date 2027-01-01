@@ -1030,12 +1030,13 @@ pub(crate) fn note_narrow_gaps() {
 /// needs none. Where it has such a rim and the answer does not stand (`stands`), the shell is made by
 /// the next way the kernel names, at last by the one from before such rims were kept. That answer is
 /// the operation's, a refusal too, with its failure's words: what was built then still is, and
-/// with the same faces and names where it had its rims.
+/// with the same faces and names where it had its rims. Where no split was in a rim's way, the first
+/// answer is that one, and the shell is made once more at most ([`SplitRim::PlacedLast`]).
 ///
 /// `stands` is to be `true` for stopped work, which is then passed on and not tried again. Outside
 /// this no shell keeps such a rim.
 ///
-/// Bounds: each round takes a later way, of four.
+/// Bounds: each round takes a later way.
 pub fn settling_split_rims<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     struct Restore((SplitRim, Option<SplitRim>));
     impl Drop for Restore {
@@ -1052,6 +1053,9 @@ pub fn settling_split_rims<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T
     while let Some(way) = next {
         if stands(&answer) {
             break;
+        }
+        if way == SplitRim::PlacedLast {
+            return settling_by(answer, || by(way).0, stands);
         }
         // (its failure's words and code are not the next answer's)
         let _ = (take_failure_detail(), take_failure_code());

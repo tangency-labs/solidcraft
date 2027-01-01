@@ -212,19 +212,43 @@ fn kept_to_splits(
     open: &[FaceId],
     held: &[(FaceId, Held)],
 ) -> Result<BTreeSet<FaceId>> {
-    let with = |how: Held| held.iter().filter(move |&&(_, own)| own == how);
-    let mut kept: BTreeSet<FaceId> = with(Held::BySplits).map(|&(face, _)| face).collect();
-    if kept.is_empty() || with(Held::No).next().is_none() {
+    held_together(k, b, open, held, &[Held::BySplits])
+}
+
+/// [`kept_to_splits`] with a crossing held in one of the ways `by`.
+///
+/// # Errors
+///
+/// Those of [`kept_to_splits`].
+fn held_together(
+    k: &Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    held: &[(FaceId, Held)],
+    by: &[Held],
+) -> Result<BTreeSet<FaceId>> {
+    let (mut kept, mut cut) = (BTreeSet::new(), BTreeSet::new());
+    for &(face, how) in held {
+        if how == Held::No {
+            cut.insert(face);
+        } else if by.contains(&how) {
+            kept.insert(face);
+        }
+    }
+    if kept.is_empty() || cut.is_empty() {
         return Ok(kept);
     }
     let splits = splits(k, b, open)?;
-    for &(face, _) in with(Held::No) {
+    for face in cut {
         for beside in piece(&splits, face).0 {
             kept.remove(&beside);
         }
     }
     Ok(kept)
 }
+
+/// Every way an open face can hold a crossing.
+const HELD: &[Held] = &[Held::Clear, Held::CutOff, Held::BySplits];
 
 /// [`kept_to_splits`] of the shell at hand, and what it says of the way the kernel makes that shell
 /// ([`SplitRim`]), noted there.
@@ -245,7 +269,12 @@ pub(super) fn keep_to_splits(
         return Ok(BTreeSet::new());
     }
     let kept = kept_to_splits(k, b, open, held)?;
-    if !kept.is_empty() {
+    // (a dome is placed for a rim that no split is in the way of too)
+    let placed = rims.placed() && {
+        let whole = held_together(k, b, open, held, HELD)?;
+        on_a_parted_dome(k, b, whole.into_iter())?
+    };
+    if placed || !kept.is_empty() {
         rims.keep();
     }
     let answers = if rims.taken() {
@@ -281,9 +310,10 @@ fn on_a_parted_dome(k: &Kernel, b: &Brep, faces: impl Iterator<Item = FaceId>) -
 
 /// Places the pieces of a dome of `source` about the axis of the wall below it, which runs through
 /// the ball's centre, where one of them is in `open` (the faces an inward shell with the wall
-/// `wall` > 0 keeps open) and holds the wall's crossing by the splits at its rim's ends. Whether any
-/// were. Where the kernel takes such rims on the dome as it lies ([`SplitRim::AsItLies`]), it is
-/// told that there is one to place, and the dome is left.
+/// `wall` > 0 keeps open) and holds the wall's crossing by the splits at its rim's ends, or in
+/// another way where the dome goes on closed past it. Whether any were. Where the kernel takes the
+/// dome as it lies ([`SplitRim::Unneeded`], [`SplitRim::AsItLies`]), it is told that there is one to
+/// place, and the dome is left.
 ///
 /// A ball's poles are not a feature of the body, but on a pin that lies along X or Y they are on the
 /// rim of its dome. The steps the shell makes beside the splits of an open half then fail the body
@@ -294,11 +324,28 @@ fn on_a_parted_dome(k: &Kernel, b: &Brep, faces: impl Iterator<Item = FaceId>) -
 ///
 /// Those of the tangency test, of `source`'s faces and of copying it; those of a turn. Where no seam
 /// keeps the pieces whole, which of them are open is not said by `open`: [`not_kept`], for the shell
-/// to be made in another way.
+/// to be made in another way. Where the dome is left, a cancellation or an unported step only.
 pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f64) -> Result<bool> {
-    if !k.split_rims.taken() {
-        return Ok(false);
+    if k.split_rims.placed() {
+        return place_about_the_wall(k, source, open, wall);
     }
+    if k.split_rims.sought() {
+        ignored(place_about_the_wall(k, source, open, wall))?;
+    }
+    Ok(false)
+}
+
+/// [`place`], which says when the dome is left.
+///
+/// # Errors
+///
+/// Those of [`place`] where the dome is placed.
+fn place_about_the_wall(
+    k: &mut Kernel,
+    source: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
     let mut domes = Vec::new();
     for &face in open {
         if is_sphere(source, face)? {
@@ -322,6 +369,9 @@ pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f6
             continue;
         };
         let pieces = pieces_of(k, source, at.open)?;
+        if pieces.len() < 2 {
+            continue;
+        }
         let (mut leans, mut defined) = (false, false);
         for &piece in &pieces {
             leans |= sphere_about(k, source, piece, axis)?.is_some();
@@ -338,13 +388,16 @@ pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f6
     }
     let (held, _) = held_crossings(k, source, &domes, open, open, wall)?;
     let kept = kept_to_splits(k, source, open, &held)?;
+    let whole = held_together(k, source, open, &held, HELD)?;
     let mut turns = BTreeMap::new();
     for (face, axis, pieces) in leaning {
-        if turns.contains_key(&face) || !kept.contains(&face) {
+        let goes_on = pieces.iter().any(|f| !open.contains(f));
+        let stands = kept.contains(&face) || (goes_on && whole.contains(&face));
+        if turns.contains_key(&face) || !stands {
             continue;
         }
         k.split_rims.lean();
-        if k.split_rims.way() != SplitRim::Placed {
+        if !k.split_rims.placed() {
             return Ok(false);
         }
         let Some(x) = way_to_a_split(k, source, face, open, axis)? else {
