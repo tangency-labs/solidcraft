@@ -1180,7 +1180,7 @@ impl WeldSettings {
     /// to the bytes a tail may hold.
     fn symbol_tail(&self, tack: Option<String>) -> Option<String> {
         use crate::symbol_drawing::MAX_TAIL_BYTES;
-        let wps = self.wps.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("WPS {t}"));
+        let wps = self.wps.as_deref().filter(|t| !t.trim().is_empty()).map(procedure_words);
         let insert = self.root_insert_words();
         let part = self.part_words();
         let parts: Vec<&str> = [
@@ -1219,12 +1219,14 @@ impl WeldSettings {
     /// ([`Weld::draw_tail_lines`]): what its `/` separate (ISO 2553:2019 4.8). What was typed in one
     /// box stays whole where it has a `/` of its own.
     pub fn tail_items(&self, tail: &str) -> Vec<String> {
-        let wps = self.wps.as_deref().map(|t| format!("WPS {}", t.trim()));
+        let wps = self.wps.as_deref().map(procedure_words);
+        // (a symbol saved before W220 names "WPS 12/3" as "WPS WPS 12/3")
+        let doubled = self.wps.as_deref().map(|t| format!("WPS {}", t.trim()));
         let insert = self.root_insert_words();
         // (a thread's name has a `/` of its own: 1/4-20 UNC)
         let part = self.part_words();
         let counted = self.part_counted().map(|(_, counted)| counted);
-        let typed = [&self.process, &counted, &part, &self.quality, &self.position, &self.filler, &insert, &wps, &self.tail_text];
+        let typed = [&self.process, &counted, &part, &self.quality, &self.position, &self.filler, &insert, &wps, &doubled, &self.tail_text];
         let typed: Vec<&str> = typed.into_iter().flatten().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
         let (mut items, mut rest) = (Vec::new(), tail.trim_start());
         while !rest.is_empty() {
@@ -2037,6 +2039,15 @@ pub(crate) fn even_row(mut points: Vec<[f64; 3]>) -> Option<(u16, f64)> {
     }
     Some((u16::try_from(n).ok()?, pitch))
 }
+
+/// The weld procedure `name` as a symbol's tail shows it: with `WPS` before it, unless the name starts with that word
+/// itself, or with `pWPS` of a preliminary one, in capitals or not (`WPS-017`, `wps 12`, `pWPS-3`).
+fn procedure_words(name: &str) -> String {
+    let name = name.trim();
+    let word = name.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+    if ["WPS", "pWPS"].iter().any(|own| word.eq_ignore_ascii_case(own)) { name.to_owned() } else { format!("WPS {name}") }
+}
+
 /// ISO 4063:2023 forms: `135`, a group `13`, a variant `131-D`, a hybrid `522+15`.
 // shortcut: a variant is 1-3 capital letters, not checked against ISO 4063:2023's own list (paywalled); narrow once it is read.
 pub fn process_valid(p: &str) -> bool {
