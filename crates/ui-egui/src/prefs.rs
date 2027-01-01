@@ -8335,6 +8335,47 @@ mod tests {
         assert!(wide.is_empty(), "{}", wide.join("\n"));
     }
 
+    /// The Layout page's window preview keeps each panel's name inside its panel, in every language.
+    #[test]
+    fn the_layout_previews_labels_fit_their_panels_in_every_language() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let state = crate::ui_kit::LayoutPreview { compact: false, labels: true, history_in_browser: false };
+        let mut cut = Vec::new();
+        for catalog in crate::i18n::LOCALES {
+            let _language = solidcraft_ui_text::scope(catalog.id);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(255.0);
+                crate::ui_kit::layout_preview(ui, state, "");
+            });
+            out.textures_delta.clear();
+            let mut labels = 0;
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    labels += 1;
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    if !clipped.clip_rect.contains_rect(ink) {
+                        cut.push(format!("{} \"{}\" {ink:?} in {:?}", catalog.id, text.galley.job.text, clipped.clip_rect));
+                    }
+                }
+            }
+            assert_eq!(labels, 3, "{}", catalog.id);
+            // Nor does a tree row's mark cross a name.
+            for clipped in &out.shapes {
+                let egui::Shape::Text(text) = &clipped.shape else { continue };
+                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                for line in &out.shapes {
+                    if let egui::Shape::LineSegment { points: [a, b], .. } = &line.shape
+                        && ink.intersects(egui::Rect::from_two_pos(*a, *b))
+                    {
+                        cut.push(format!("{} \"{}\" {ink:?} crossed at {a:?}", catalog.id, text.galley.job.text));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{}", cut.join("\n"));
+    }
+
     /// The circles' tooltips come from the one function the rows' labels come from, after a
     /// reassignment, for both kinds of driver mapping (and none), and an inverted axis reads the same.
     #[test]
@@ -8900,6 +8941,34 @@ mod tests {
         assert_eq!(h.app.preferences.stand_up_unknown, StandUpUnknown::Note);
     }
 
+    /// #23906: Insert Design, STEP and Mesh ask for their own folder, each for its dialog only.
+    #[test]
+    fn insert_commands_open_their_dialogs_in_their_own_folder() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let (one, many) = (asked.clone(), asked.clone());
+        let (folder, folder_many) = (h.app.services.open_dialog_folder.clone(), h.app.services.open_dialog_folder.clone());
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            one.borrow_mut().push(folder.borrow().clone());
+            Box::pin(async { None })
+        }));
+        h.app.services.pick_open_many = Some(Box::new(move |_| {
+            many.borrow_mut().push(folder_many.borrow().clone());
+            Box::pin(async { Vec::new() })
+        }));
+        let ask = |h: &mut crate::scenario::Harness| {
+            for command in ["component.insert_design", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "doc.open"] {
+                h.app.start(command);
+                h.frames(2);
+            }
+            std::mem::take(&mut *asked.borrow_mut())
+        };
+        assert_eq!(ask(&mut h), [""; 5], "no folder set: the dialogs open where they did");
+        h.call("ui.prefs", json!({"insert_design_folder":"/parts/designs","insert_step_folder":" /parts/step ","insert_mesh_folder":"/parts/mesh"}));
+        assert_eq!(ask(&mut h), ["/parts/designs", "/parts/step", "/parts/mesh", "", ""], "Open and other inserts stay as they are");
+    }
+
     /// #5522: Browse… fills a folder setting with the folder chosen, starting in the one it
     /// names; Clear empties it; Defaults empties both; a host without folders shows neither.
     #[test]
@@ -8940,6 +9009,22 @@ mod tests {
         assert_eq!(h.app.preferences.designs_folder, "/home/sam/Designs", "scripts set it by name");
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert_eq!((h.app.preferences.designs_folder.as_str(), h.app.preferences.exports_folder.as_str()), ("", ""));
+
+        // Insert Design, STEP and Mesh have one each, as #23906 asks; Defaults empties them too.
+        for name in ["insert_design_folder", "insert_step_folder", "insert_mesh_folder"] {
+            h.app.prefs_window.shell.filter = "Insert".into();
+            h.frames(5);
+            super::reveal_preference(&mut h, &format!("prefs:{name}:browse"));
+            h.step(&json!({"click":{"handle":format!("prefs:{name}:browse")}})).unwrap();
+            h.frames(3);
+        }
+        let inserts = |h: &crate::scenario::Harness| {
+            let p = &h.app.preferences;
+            [&p.insert_design_folder, &p.insert_step_folder, &p.insert_mesh_folder].map(|folder| folder.clone())
+        };
+        assert_eq!(inserts(&h), ["/home/sam/Picked"; 3]);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert_eq!(inserts(&h), [""; 3]);
 
         // The web app has no folders: no rows to show.
         h.app.services.pick_folder = None;
