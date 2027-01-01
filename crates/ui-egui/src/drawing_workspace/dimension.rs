@@ -54,7 +54,8 @@ use crate::{
     SolveApp,
     dim_view::DimensionOrientation,
     drawing_sheet_page::{OnScreen, text_snap::TextSnap},
-    ui_kit::{self, Button},
+    drawing_tool_panel::{LockRows, RotatedRows},
+    ui_kit::{self, Action, Button},
 };
 
 const COMMAND: &str = "drawing.dimension.add";
@@ -747,6 +748,12 @@ pub(crate) fn lock(app: &SolveApp) -> &Lock {
     &app.drawing_workspace.dimension_lock
 }
 
+/// Rotated's Angle field holds something that isn't an angle.
+pub(crate) fn angle_unread(app: &SolveApp) -> bool {
+    let lock = lock(app);
+    lock.rotated && lock.rotation(&app.session.doc).is_none()
+}
+
 /// Changes the lock and lays the open dimension's preview out again at once.
 fn set_lock(app: &mut SolveApp, lock: Lock) {
     if app.drawing_workspace.dimension_lock != lock {
@@ -1031,26 +1038,44 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     }
 }
 
-/// The card's direction lock (#32740): the sketch tool's four choices, in its words and order, then
-/// Rotated with its Angle field and Pick edge button. A change shows in the preview at once.
-fn lock_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let current = lock(app).clone();
-    let mut options: Vec<&str> = DimensionOrientation::ALL.iter().map(|choice| app.tr_by_id(choice.label_id())).collect();
+/// The direction lock's choices (#32740): the sketch tool's four, in its words and order, then
+/// Rotated. With them, which one the tool measures by.
+fn lock_choices(app: &SolveApp) -> (Vec<&'static str>, usize) {
+    let mut options: Vec<&str> = DimensionOrientation::ALL.iter().map(|choice| solidcraft_ui_text::tr_by_id(choice.label_id())).collect();
     options.push(tr!("ui.drawing_dimension_tool.rotated"));
-    let mut selected = if current.rotated {
+    let current = lock(app);
+    let selected = if current.rotated {
         DimensionOrientation::ALL.len()
     } else {
         DimensionOrientation::ALL.iter().position(|choice| *choice == current.orientation).unwrap_or(0)
     };
+    (options, selected)
+}
+
+/// Locks the tool to the choice at `selected` in [`lock_choices`].
+fn choose_lock(app: &mut SolveApp, selected: usize) {
+    match DimensionOrientation::ALL.get(selected) {
+        Some(choice) => set_orientation(app, *choice),
+        None => choose_rotated(app),
+    }
+}
+
+/// Starts Pick edge, or ends it when it waits for its edge.
+fn toggle_picking_edge(app: &mut SolveApp) {
+    let lock = Lock { picking_edge: !lock(app).picking_edge, ..lock(app).clone() };
+    set_lock(app, lock);
+}
+
+/// The docked panel's direction lock: its choices, then Rotated's Angle field and Pick edge button.
+/// A change shows in the preview at once. The card has the same rows ([`lock_draft`]).
+fn lock_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let (options, mut selected) = lock_choices(app);
     let mut changed = false;
     ui_kit::row(ui, app.tr_by_id("sketch.dimension_orientation"), |ui| {
         changed = ui_kit::dropdown(ui, "drawing_dimension_orientation", &mut selected, &options).changed();
     });
     if changed {
-        match DimensionOrientation::ALL.get(selected) {
-            Some(choice) => set_orientation(app, *choice),
-            None => choose_rotated(app),
-        }
+        choose_lock(app, selected);
     }
     if !lock(app).rotated {
         return;
@@ -1065,13 +1090,39 @@ fn lock_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let style = if picking { Button::SmallSelected } else { Button::Small };
     if ui_kit::button(ui, tr!("ui.drawing_dimension_tool.pick_edge"), style).clicked() {
-        let lock = Lock { picking_edge: !picking, ..lock(app).clone() };
-        set_lock(app, lock);
+        toggle_picking_edge(app);
     }
     if lock(app).picking_edge {
         ui_kit::text(ui, tr!("ui.drawing_dimension_tool.pick_edge_hint"), ui_kit::Text::Note("ui.drawing_dimension_tool.pick_edge_hint"));
-    } else if lock(app).rotation(&app.session.doc).is_none() {
+    } else if angle_unread(app) {
         ui_kit::text(ui, tr!("ui.drawing_dimension_tool.not_an_angle"), ui_kit::Text::Error("ui.drawing_dimension_tool.not_an_angle"));
+    }
+}
+
+/// The card's direction rows this frame, as [`lock_rows`] has them.
+fn lock_draft(app: &SolveApp) -> LockRows {
+    let (options, selected) = lock_choices(app);
+    let current = lock(app);
+    let rotated = current.rotated.then(|| RotatedRows {
+        angle: current.angle.clone(),
+        pick_edge: false,
+        picking: current.picking_edge,
+        wrong: angle_unread(app),
+    });
+    LockRows { options, selected, rotated }
+}
+
+/// Takes what the card's direction rows changed from `before`, one change a frame.
+fn take_lock_draft(app: &mut SolveApp, before: &LockRows, after: &LockRows) {
+    if after.selected != before.selected {
+        return choose_lock(app, after.selected);
+    }
+    let (Some(was), Some(now)) = (&before.rotated, &after.rotated) else { return };
+    if now.angle != was.angle {
+        set_rotated(app, &now.angle);
+    }
+    if now.pick_edge {
+        toggle_picking_edge(app);
     }
 }
 
@@ -1109,7 +1160,12 @@ fn flat_kind(doc: &Document, lock: &Lock, picks: &[Picked], at: Vec2) -> Option<
     }
 }
 
-pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
+pub(super) enum Host<'a> {
+    Docked(&'a mut egui::Ui),
+    Card(&'a egui::Context),
+}
+
+pub(super) fn show(app: &mut SolveApp, host: Host<'_>) {
     let picked = has_picks(app);
     let refused = refusal(app).map(str::to_owned);
     let waits = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::waits_for_second)
@@ -1132,35 +1188,69 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut slot_centres = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.slot_centres);
     let round_end =
         app.drawing_workspace.dimension.as_ref().filter(|draft| !(slots && slot_centres) && draft.offers_round_end(app)).map(|draft| draft.round_end);
-    let close = super::inset(ui, |ui| {
-        ui_kit::text(ui, &text, ui_kit::Text::Note(key));
-        lock_rows(app, ui);
-        ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.prefer_hidden"), &mut app.drawing_workspace.prefer_hidden_dimension);
-        if straight && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall).changed() {
-            set_overall(app, overall);
-        }
-        if slots && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.slot_centre"), &mut slot_centres).changed() {
-            set_slot_centres(app, slot_centres);
-        }
-        if let Some(end) = round_end {
-            let labels = [
-                tr!("ui.drawing_dimension_tool.round_end.centre"),
-                tr!("ui.drawing_dimension_tool.round_end.near"),
-                tr!("ui.drawing_dimension_tool.round_end.far"),
-            ];
-            let mut chosen = ROUND_ENDS.iter().position(|one| *one == end).unwrap_or(0);
-            ui_kit::choice_row(ui, tr!("ui.drawing_dimension_tool.round_end"), "drawing:dimension:round-end", &mut chosen, &labels);
-            if let Some(&chosen) = ROUND_ENDS.get(chosen)
-                && chosen != end
-            {
-                set_round_end(app, chosen);
+    let previous = (overall, slot_centres);
+    let mut chosen = round_end.and_then(|end| ROUND_ENDS.iter().position(|one| *one == end));
+    let answer = match host {
+        Host::Docked(ui) => super::inset(ui, |ui| {
+            ui_kit::text(ui, &text, ui_kit::Text::Note(key));
+            lock_rows(app, ui);
+            ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.prefer_hidden"), &mut app.drawing_workspace.prefer_hidden_dimension);
+            if straight {
+                ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall);
             }
+            if slots {
+                ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.slot_centre"), &mut slot_centres);
+            }
+            if let Some(index) = &mut chosen {
+                let labels = [
+                    tr!("ui.drawing_dimension_tool.round_end.centre"),
+                    tr!("ui.drawing_dimension_tool.round_end.near"),
+                    tr!("ui.drawing_dimension_tool.round_end.far"),
+                ];
+                ui_kit::choice_row(ui, tr!("ui.drawing_dimension_tool.round_end"), "drawing:dimension:round-end", index, &labels);
+            }
+            ui.separator();
+            ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked().then_some(Action::Cancel)
+        }),
+        Host::Card(ctx) => {
+            let title = super::Tool::Dimension(None).title();
+            let before = lock_draft(app);
+            let mut lock = before.clone();
+            let answer = crate::drawing_tool_panel::placing(app, ctx, "drawing:dimension", "drawing.dimension", title, None, |app, body| {
+                crate::drawing_tool_panel::dimension_fields(
+                    body,
+                    (key, &text),
+                    &mut lock,
+                    &mut app.drawing_workspace.prefer_hidden_dimension,
+                    straight.then_some(&mut overall),
+                    slots.then_some(&mut slot_centres),
+                    chosen.as_mut(),
+                );
+            });
+            take_lock_draft(app, &before, &lock);
+            answer
         }
-        ui.separator();
-        ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked()
-    });
-    if close {
-        close_panel(app);
+    };
+    if overall != previous.0 {
+        set_overall(app, overall);
+    }
+    if slot_centres != previous.1 {
+        set_slot_centres(app, slot_centres);
+    }
+    if let Some(&end) = chosen.and_then(|i| ROUND_ENDS.get(i))
+        && Some(end) != round_end
+    {
+        set_round_end(app, end);
+    }
+    match answer {
+        Some(Action::Ok) => {
+            super::finish_tool(app);
+        }
+        Some(Action::Cancel) if app.esc_handled && clear_picks(app) => {}
+        Some(Action::Cancel) => {
+            close_panel(app);
+        }
+        _ => {}
     }
 }
 
@@ -2313,6 +2403,38 @@ mod tests {
                 let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
                 let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
                 assert!((value - want).abs() < 1e-6, "coped {coped}: got {value}, expected {want}: {kind}");
+            }
+        }
+    }
+
+    /// A post of radius 8 at x = 15 on a 60 x 10 block: it overhangs the block, which splits its
+    /// lower rim. Its sides at x = 7 and 23 are 7 and 23 from the block's left end at x = 0, and 53
+    /// and 37 from its right end at x = 60, whichever is picked first (#33143).
+    #[test]
+    fn an_overhanging_cylinders_outline_measures_with_an_edge_on_either_side() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 60, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 8, "height": 30, "base": [15, 5, 10], "operation": "join"})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]});
+        let view = s.execute("drawing.view.base", &base).unwrap()["view"].clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let (sheet, id) = (app.session.doc.drawings[0].sheets[0].id, app.session.doc.drawings[0].views[0].id);
+        // At 1:1 the part's box (x 0..60, z 0..40) is centred on (200, 150).
+        let place = |x: f64, z: f64| Vec2::new(200.0 + x - 30.0, 150.0 + z - 20.0);
+        let mut picked = |x: f64, z: f64| {
+            let (picked_view, picked) = pick(&mut app, sheet, place(x, z), 0.5, true).unwrap().unwrap_or_else(|| panic!("nothing at {x}, {z}"));
+            with_outline(&app, picked_view, picked)
+        };
+        let (near, far, left, right) = (picked(7.0, 25.0), picked(23.0, 25.0), picked(0.0, 5.0), picked(60.0, 5.0));
+        assert!(near.is_outline() && far.is_outline() && !left.is_outline() && !right.is_outline());
+        for (side, edge, want) in [(&near, &left, 7.0), (&far, &left, 23.0), (&near, &right, 53.0), (&far, &right, 37.0)] {
+            for picks in [[side.clone(), edge.clone()], [edge.clone(), side.clone()]] {
+                let kind = made_kind(&app, id, &picks, place(30.0, 60.0), RoundEnd::Centre);
+                let kind = kind.unwrap_or_else(|| panic!("no kind for {want}: {picks:?}"));
+                let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+                let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+                assert!((value - want).abs() < 1e-6, "got {value}, expected {want}: {kind}");
             }
         }
     }

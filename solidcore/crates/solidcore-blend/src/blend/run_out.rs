@@ -39,7 +39,11 @@
 //! far edge is concave (the side of a low step, the face beyond it the floor the step stands
 //! on): the round keeps that far edge, the ball touching it and tangent to the edge's other face
 //! ([`RunOutSection::PastSide`] ending at the far edge), or with the far edge rolled past, is
-//! trimmed at its crease with the floor's plane carried on under the step.
+//! trimmed at its crease with the floor's plane carried on under the step. Rolled past, the
+//! narrow face can also be the flat top of a boss that sticks out of a flat wall by less than the
+//! radius, its edge an arc: the round's section is then turned about the arc's axis and cut off by
+//! the wall's plane carried on through the boss ([`RunOut::about`], [`WallCut`],
+//! solidcraft#22150).
 //!
 //! [`plan_to_square_ends`] plans a convex round that stops at the planes its edge ends on, where a
 //! face in such a plane covers only part of the round's end: a slab on part of a block's top.
@@ -57,6 +61,7 @@ use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::outward;
 use crate::blend::fill_past_rim::{exact_implicit_of, exact_ruling, Ruling, SQUARE};
 use crate::blend::fillet_executive::session::edge_section;
+use crate::blend::fillet_overflow::outward_plane;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{
     flat_wedge, straight_along, straight_wedge, StraightWedge, CORNER,
@@ -230,12 +235,16 @@ pub struct RunOut {
     pick_ends: [Option<[PickEnd; 2]>; 2],
     /// How near an end face's plane a vertex is on it ([`Takes::on_end`]).
     on_end: f64,
-    /// Where set, the edge is a whole circle about this axis ([`crate::blend::rim_run_out`]):
+    /// Where set, the edge is a whole circle about this axis ([`crate::blend::rim_run_out`]), or
+    /// the arcs of one circle round a boss's top that [`Self::wall`] cuts off:
     /// the section is turned a whole turn about it, not carried along the edge's line, and
     /// [`RunOut::from`] and [`RunOut::to`] are not read.
     pub about: Option<RevolveAxis>,
+    /// With [`Self::about`], for the arcs round a boss's top ([`plan_past_narrow_side`]): the wall
+    /// that cuts the turned section off. `None` where the whole turn is the blend's.
+    pub wall: Option<WallCut>,
     /// For a round past a narrow face ([`plan_past_narrow_side`]): how it is built where
-    /// something stands off that face ([`RunOut::flush_with_side`]). `None` for a whole circle
+    /// something stands off that face ([`RunOut::flush_with_side`]). `None` for a turned section
     /// ([`RunOut::about`]): the air past its narrow face is no straight prism.
     side: Option<SideClosing>,
 }
@@ -271,6 +280,18 @@ pub struct RevolveAxis {
     pub origin: Point3,
     /// Its unit direction.
     pub direction: Vec3,
+}
+
+/// The flat wall that cuts a turned section off ([`RunOut::wall`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallCut {
+    /// The corners, in order, of a rectangle in the wall's plane that reaches past the turned
+    /// section on every side.
+    pub corners: [Point3; 4],
+    /// The wall's outward unit normal: only what lies on this side of its plane is taken off.
+    pub out: Vec3,
+    /// How far along [`Self::out`] the turned section can reach from the wall.
+    pub depth: f64,
 }
 
 /// One piece of a run-out's section in space ([`RunOut::section_pieces`]).
@@ -1334,7 +1355,15 @@ fn plan_swallowed(
             .filter(|&&(a, c, _)| a == i || c == i)
             .map(|&(_, _, f)| f)
             .collect();
-        if !band_on_its_faces(k, b, w, p.reach, tolerance, &skip)? {
+        if !band_on_its_faces_impl(
+            k,
+            b,
+            w,
+            p.reach,
+            tolerance,
+            &skip,
+            kind == RunOutKind::Chamfer && !strips.is_empty(),
+        )? {
             return Ok(None);
         }
         for v in w.vertices {
@@ -1636,6 +1665,45 @@ pub fn leaves_sharp(
         }
     }
     Ok(None)
+}
+
+/// Whether every one of `rounds` that meets the edge `lost` at one of its ends stops on a face they
+/// share at `lost`'s far end, or before it, and one does. The first of `edges` is `lost`, the others are
+/// the rounds' with their radii `each`. `false` where one runs on past the far end and so takes `lost`
+/// along whole, and where one of the edges is no straight convex one between flat faces.
+///
+/// # Errors
+/// The kernel's errors from the wedges and the bounding box.
+pub fn rounds_end_within(k: &Kernel, b: &mut Brep, edges: &[EdgeId], each: &[f64]) -> Result<bool> {
+    let Some((wedges, tolerance)) = convex_bands(k, b, edges, RunOutKind::Round, each)? else {
+        return Ok(false);
+    };
+    let Some(((0, a, _), rounds)) = wedges.split_first() else {
+        return Ok(false);
+    };
+    if wedges.len() != edges.len() {
+        return Ok(false);
+    }
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    let length = (a.end - a.start).length();
+    let mut met = false;
+    for (_, c, reach) in rounds {
+        let shared = c
+            .faces
+            .iter()
+            .zip(c.into)
+            .find(|(f, _)| a.faces.contains(f));
+        // the contact line lies `reach` square to `c`: this far along `a`
+        let across = shared.map_or(0.0, |(_, into)| a.along.dot(into).abs());
+        if across <= ONE_PRISM_ANGLE || !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+            continue;
+        }
+        if *reach > (length + zone) * across {
+            return Ok(false);
+        }
+        met = true;
+    }
+    Ok(met)
 }
 
 /// Whether the round of radius `rc` of the convex edge `c`, its contact lines `tc` from the edge,
@@ -3021,11 +3089,12 @@ fn chains(wedges: &[StraightWedge]) -> Vec<usize> {
 /// edge leaves the narrow face only there (`keep_edges`), or the arc meets the floor's plane
 /// before the narrow face's line; and no two edges' sections come near each other.
 ///
-/// With `rims`, a lone whole circular edge (a rim) is planned by
-/// [`crate::blend::rim_run_out::plan_past_narrow_side`] instead; without it a rim gets no
-/// plan. A caller that tries this plan before the executives passes `false`: the executives'
-/// own result for a rim (a chamfer carried on as #27668's shelf, say) stands, and the rim's
-/// plan is made only once they have refused it.
+/// With `rims`, the edges can also be a lone whole circle (a rim), planned by
+/// [`crate::blend::rim_run_out::plan_past_narrow_side`], or, for a round rolled past, the arcs of
+/// one circle round the flat top of a boss that sticks out of a flat wall by less than the radius
+/// ([`past_narrow_segment`]); without it neither gets a plan. A caller that tries this plan before
+/// the executives passes `false`: the executives' own result for a rim (a chamfer carried on as
+/// #27668's shelf, say) stands, and these plans are made only once they have refused it.
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
@@ -3048,6 +3117,11 @@ pub fn plan_past_narrow_side(
         return Ok(None);
     }
     let tolerance = (size * 1e-9).max(1e-9);
+    if rims && kind == RunOutKind::Round && !keep_edges {
+        if let Some(p) = past_narrow_segment(k, b, edges, each, tolerance)? {
+            return Ok(Some(vec![p]));
+        }
+    }
     let mut wedges = Vec::new();
     let mut plans: Vec<RunOut> = Vec::new();
     for (&e, &r) in edges.iter().zip(each) {
@@ -3096,6 +3170,235 @@ pub fn plan_past_narrow_side(
         bound_run(k, b, &wedges, w, p)?;
     }
     Ok(Some(plans))
+}
+
+/// The run-out of the round of the arcs `edges` (one circle's, all of one radius in `each`) round
+/// the flat top of a boss that sticks out of a flat wall by less than that radius
+/// (solidcraft#22150). `None` where that is not the case.
+///
+/// The top is a segment of the circle: the arcs, and one straight concave edge where the wall
+/// rises from it. With the circle's radius `rho` and its axis `d` behind the wall, the top is
+/// `rho - d` wide. The ball touches the top's plane on the circle of radius `rho - r` about the
+/// axis: where `rho - r < d`, the whole of that circle lies behind the wall, so the ball
+/// touches no point of the top and the round takes all of it. As past a straight step
+/// ([`plan_past_narrow_side`]), the round is the one on the faces carried on, trimmed at its
+/// crease with the wall's plane: the plain round's section turned about the axis, cut off by that
+/// plane.
+///
+/// The boss's side must hold the ball's other contact, `r` down from the top, all along: each edge
+/// of the side is one of `edges`, or lies in the wall, or is deeper than `r` (by the hull of its
+/// control points, so whole and not sampled). A ball as wide as the circle has no such section
+/// (`r < rho`).
+///
+/// # Errors
+/// The kernel's errors from the topology walks and the curves.
+fn past_narrow_segment(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    tolerance: f64,
+) -> Result<Option<RunOut>> {
+    let (Some(&first), Some(&r)) = (edges.first(), each.first()) else {
+        return Ok(None);
+    };
+    if !(r > tolerance && r.is_finite()) || each.iter().any(|&x| x != r) {
+        return Ok(None);
+    }
+    // the top (flat) and the boss's side (a cylinder square to it), from the first arc
+    let mut top = None;
+    let mut side = None;
+    for f in edge::faces(b, first, None)? {
+        match exact_ruling(k, b, f)? {
+            Some(Ruling::Plane { .. }) if top.is_none() => top = Some(f),
+            Some(Ruling::Axis {
+                origin,
+                axis,
+                radius,
+            }) if side.is_none() => side = Some((origin, axis, radius)),
+            _ => return Ok(None),
+        }
+    }
+    let (Some(top), Some((origin, axis, rho))) = (top, side) else {
+        return Ok(None);
+    };
+    let (level, up) = outward_plane(k, b, top)?;
+    if axis.cross(up).length() > SQUARE || rho <= r + tolerance {
+        return Ok(None);
+    }
+    let centre = origin + up * (level - origin).dot(up);
+    // every arc convex, between the top and that cylinder
+    let mut sides: Vec<FaceId> = Vec::new();
+    for &e in edges {
+        if is_concave_edge(k, b, e)? {
+            return Ok(None);
+        }
+        let faces = edge::faces(b, e, None)?;
+        let other = match faces.as_slice() {
+            [f, g] if *f == top => *g,
+            [g, f] if *f == top => *g,
+            _ => return Ok(None),
+        };
+        if !sides.contains(&other) {
+            if !on_cylinder(k, b, other, centre, up, rho, tolerance)? {
+                return Ok(None);
+            }
+            sides.push(other);
+        }
+    }
+    // the top's one other edge: the wall's foot
+    let feet: Vec<EdgeId> = face_edges(b, top)?
+        .into_iter()
+        .filter(|e| !edges.contains(e))
+        .collect();
+    let &[foot] = feet.as_slice() else {
+        return Ok(None);
+    };
+    if !is_concave_edge(k, b, foot)? {
+        return Ok(None);
+    }
+    let mut walls = edge::faces(b, foot, None)?;
+    walls.retain(|&w| w != top);
+    let &[wall] = walls.as_slice() else {
+        return Ok(None);
+    };
+    if !matches!(exact_ruling(k, b, wall)?, Some(Ruling::Plane { .. })) {
+        return Ok(None);
+    }
+    let (Some(sv), Some(tv)) = (edge::start_vertex(b, foot)?, edge::end_vertex(b, foot)?) else {
+        return Ok(None);
+    };
+    let (s, t) = (vertex::point(b, sv)?, vertex::point(b, tv)?);
+    let (_, out) = outward_plane(k, b, wall)?;
+    // from the axis square to the foot, out through the boss
+    let ahead = out - up * out.dot(up);
+    let lean = ahead.length();
+    if lean.is_nan() || lean <= CORNER {
+        return Ok(None);
+    }
+    let ahead = ahead * (1.0 / lean);
+    let behind = (s - centre).dot(ahead);
+    let width = rho - behind;
+    if !(width > tolerance && width < r - tolerance) {
+        return Ok(None);
+    }
+    // the side holds the ball's contact on it
+    for &f in &sides {
+        for e in face_edges(b, f)? {
+            if edges.contains(&e) {
+                continue;
+            }
+            let others = edge::faces(b, e, None)?;
+            if others.contains(&wall) || others.iter().all(|o| sides.contains(o)) {
+                continue;
+            }
+            match highest(k, b, e, centre, up)? {
+                Some(at) if at < -r - tolerance => {}
+                _ => return Ok(None),
+            }
+        }
+    }
+    // the plain round's section, laid out on the far side of the axis from the boss, so the seam
+    // of the turned section lies behind the wall
+    let start = centre - ahead * rho;
+    let along = ahead.cross(up);
+    let w = StraightWedge {
+        edge: first,
+        start,
+        end: start,
+        along,
+        into: [ahead, -up],
+        normals: [up, -ahead],
+        faces: [top, wall],
+        vertices: [sv, tv],
+        concave: false,
+    };
+    let Some(plain) = one(&w, RunOutKind::Round, r, rho, tolerance) else {
+        return Ok(None);
+    };
+    // on the round's face halfway in across the top, and halfway up from there to the top
+    let across = width * 0.5;
+    let drop = r - (r * r - (r - across) * (r - across)).sqrt();
+    let rim = centre + ahead * (rho - across);
+    let (face_point, inside) = (rim - up * drop, rim - up * (drop * 0.5));
+    if [face_point, inside]
+        .iter()
+        .any(|p| (*p - s).dot(out) <= tolerance)
+    {
+        return Ok(None);
+    }
+    // the turned section lies within this of the middle of the foot
+    let mid = (s + t) * 0.5;
+    let far = 2.0 * (mid - centre).length() + 4.0 * (rho + r);
+    let Ok(d) = (t - s).unitize() else {
+        return Ok(None);
+    };
+    let q = out.cross(d);
+    Ok(Some(RunOut {
+        inside,
+        face_point,
+        about: Some(RevolveAxis {
+            origin: centre,
+            direction: up,
+        }),
+        wall: Some(WallCut {
+            corners: [
+                mid - d * far - q * far,
+                mid + d * far - q * far,
+                mid + d * far + q * far,
+                mid - d * far + q * far,
+            ],
+            out,
+            depth: far,
+        }),
+        // the bands are read as planes along a straight edge; the top has no edge but the arcs and
+        // the wall's foot, and the side holds the contact, so nothing stands within them
+        bands: [None; 2],
+        ..plain
+    }))
+}
+
+/// Whether face `f` lies on the cylinder of radius `rho` about the line through `centre` along the
+/// unit `axis`, to `tolerance`.
+fn on_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    centre: Point3,
+    axis: Vec3,
+    rho: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    Ok(match exact_ruling(k, b, f)? {
+        Some(Ruling::Axis {
+            origin,
+            axis: a,
+            radius,
+        }) => {
+            a.cross(axis).length() <= SQUARE
+                && (origin - centre).cross(axis).length() <= tolerance
+                && (radius - rho).abs() <= tolerance
+        }
+        _ => false,
+    })
+}
+
+/// How far along the unit `up` from `o` the edge `e` reaches at most: its highest control point,
+/// whose hull holds it. `None` for a curve with no B-spline form.
+fn highest(k: &Kernel, b: &Brep, e: EdgeId, o: Point3, up: Vec3) -> Result<Option<f64>> {
+    let Some(c) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
+        return Ok(None);
+    };
+    let Ok(curve) = crate::blend::fillet_corner::p1::nurbs_curve(&c) else {
+        return Ok(None);
+    };
+    Ok(curve
+        .canonical()?
+        .control_points
+        .iter()
+        .map(|p| (Point3::new(p.x, p.y, p.z) - o).dot(up))
+        .reduce(f64::max)
+        .filter(|h| h.is_finite()))
 }
 
 /// The far side of the flat face `f` of `w` (into it along `into`): its one edge other than
@@ -4146,6 +4449,34 @@ pub fn beside_a_round_face(b: &Brep, edge: EdgeId) -> Result<bool> {
     Ok(round && faces.len() == 2)
 }
 
+/// Whether the chamfer of `size`, the first size along `first`, on `edge` with a round face beside it
+/// has both its ends on the faces' curves, each carried on, and no offsets from them that hold it.
+/// Larger ones, which run on past the round face, can have them again.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and the section.
+pub fn held_by_no_offsets(
+    k: &Kernel,
+    b: &mut Brep,
+    edge: EdgeId,
+    first: FaceId,
+    size: ChamferSize,
+) -> Result<bool> {
+    if !beside_a_round_face(b, edge)? {
+        return Ok(false);
+    }
+    let Some(s) = edge_section(k, b, edge, first)? else {
+        return Ok(false);
+    };
+    Ok(s.wedge > 0.0
+        && s.wedge < crate::math::PI
+        && chamfer_section::ends(s.wedge, s.bends, size).is_some()
+        && !matches!(
+            chamfer_section::offsets(s.wedge, s.bends, size)?,
+            chamfer_section::Section::Fits(_)
+        ))
+}
+
 /// The chamfer of `size`, the first size along `first`, on the convex straight `edge` with a round
 /// face beside it: where it lies, and the cut that makes it (solidcraft#40686). `None` where this
 /// is not such an edge.
@@ -4302,6 +4633,7 @@ pub fn plan_sized_chamfer_cut(
         pick_ends: [None; 2],
         on_end: tolerance,
         about: None,
+        wall: None,
         side: None,
     };
     let sized = SizedChamferCut {
@@ -5654,6 +5986,7 @@ pub(crate) fn one(
         pick_ends: [None; 2],
         on_end: tolerance,
         about: None,
+        wall: None,
         side: None,
     })
 }
@@ -5791,6 +6124,20 @@ fn band_on_its_faces(
     tolerance: f64,
     skip: &[FaceId],
 ) -> Result<bool> {
+    band_on_its_faces_impl(k, b, w, reach, tolerance, skip, false)
+}
+
+/// [`band_on_its_faces`], optionally allowing a chamfer beside a swallowed strip to run past a
+/// narrow convex side face onto a flat face beyond it ([`chamfer_lands_past_convex_side`]).
+fn band_on_its_faces_impl(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+    skip: &[FaceId],
+    allow_past_convex_chamfer: bool,
+) -> Result<bool> {
     // an edge another edge goes on from tangentially (the section of an earlier round running
     // out along a face of it) is not one a narrow round or cove cuts across: the prism would
     // cross that round in a crease, so it is the executives' to settle or refuse
@@ -5808,11 +6155,13 @@ fn band_on_its_faces(
     }
     let length = (w.end - w.start).length();
     let inset = reach.min(length * 0.5);
-    for (&face, &into) in w.faces.iter().zip(&w.into) {
+    let [f0, f1] = w.faces;
+    let [i0, i1] = w.into;
+    for (face, into, other_into) in [(f0, i0, i1), (f1, i1, i0)] {
         if skip.contains(&face) {
             continue;
         }
-        if !holds_contact_line(
+        if holds_contact_line(
             k,
             b,
             w,
@@ -5822,10 +6171,112 @@ fn band_on_its_faces(
             reach,
             tolerance,
         )? {
-            return Ok(false);
+            continue;
         }
+        if allow_past_convex_chamfer
+            && chamfer_lands_past_convex_side(
+                k,
+                b,
+                w,
+                (face, into, other_into),
+                reach,
+                inset,
+                length,
+                tolerance,
+            )?
+        {
+            continue;
+        }
+        return Ok(false);
     }
     Ok(true)
+}
+
+/// Whether `w`'s symmetric chamfer of distance `reach` crosses a narrow flat face `face` (into it
+/// along `into`, with `other_into` into `w`'s other face) over a straight parallel convex far edge
+/// (and, if needed, further such narrow convex faces) and lands cleanly on a flat face beyond it
+/// within the chamfer hypotenuse.
+///
+/// Never crosses a concave far edge (which would groove into a wall) or a face with inner loops.
+#[allow(clippy::too_many_arguments)]
+fn chamfer_lands_past_convex_side(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    (face, into, other_into): (FaceId, Vec3, Vec3),
+    reach: f64,
+    inset: f64,
+    length: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    const MAX_CONVEX_STEPS: usize = 8;
+    let e1 = into;
+    let e2 = w.along.cross(e1);
+    let to_2d = |v: Vec3| Vec2::new(v.dot(e1), v.dot(e2));
+    let p_side = Vec2::new(reach, 0.0);
+    let p_other = to_2d(other_into) * reach;
+    let ab = p_side - p_other;
+    let bis = to_2d(into + other_into);
+    let bis_len = det::hypot(bis.x, bis.y);
+    if !(bis_len > 1e-9 && bis_len.is_finite()) {
+        return Ok(false);
+    }
+    let bis = bis * (1.0 / bis_len);
+    let hyp_offset = p_side.x * bis.x + p_side.y * bis.y;
+    let p0 = w.start + w.along * inset;
+    let p1 = w.start + w.along * (length - inset);
+    let cross2 = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+
+    let mut curr_w = *w;
+    let mut curr_face = face;
+    let mut curr_into = into;
+    let mut visited = Vec::new();
+
+    for _ in 0..MAX_CONVEX_STEPS {
+        visited.push(curr_face);
+        if face_get_boundary_loops(b, curr_face)?.edge_counts.len() != 1 {
+            return Ok(false);
+        }
+        let Some((far, _width)) = far_side(k, b, &curr_w, curr_face, curr_into, tolerance)? else {
+            return Ok(false);
+        };
+        if far.concave {
+            return Ok(false);
+        }
+        let (beyond, beyond_into) = match far.faces {
+            [f, g] if f == curr_face => (g, far.into[1]),
+            [g, f] if f == curr_face => (g, far.into[0]),
+            _ => return Ok(false),
+        };
+        if visited.contains(&beyond) || w.faces.contains(&beyond) {
+            return Ok(false);
+        }
+        let e = to_2d(far.start - w.start);
+        if e.x * bis.x + e.y * bis.y >= hyp_offset - tolerance {
+            return Ok(false);
+        }
+        let dir = to_2d(beyond_into);
+        let denom = cross2(dir, ab);
+        if denom.abs() <= 1e-9 * reach {
+            return Ok(false);
+        }
+        let ae = p_other - e;
+        let s = cross2(ae, ab) / denom;
+        let t = cross2(ae, dir) / denom;
+        if !(s > tolerance && t > tolerance / reach && t < 1.0 - tolerance / reach) {
+            return Ok(false);
+        }
+        let u0 = (p0 - far.start).dot(far.along);
+        let u1 = (p1 - far.start).dot(far.along);
+        let along = [u0.min(u1), u0.max(u1)];
+        if holds_contact_line(k, b, &far, beyond, beyond_into, along, s, tolerance)? {
+            return Ok(true);
+        }
+        curr_w = far;
+        curr_face = beyond;
+        curr_into = beyond_into;
+    }
+    Ok(false)
 }
 
 /// Whether the planar `face` of `w` holds the whole contact line `reach` in from the edge along
@@ -7645,6 +8096,48 @@ mod tests {
         ] {
             let left = leaves_sharp(&k, &mut b, &picks, &sizes, &dropped)?;
             assert_eq!(left, sharp, "dropped {dropped:?}");
+        }
+        Ok(())
+    }
+
+    /// Two or three top edges of a 20 x 30 x 25 block, asked of the one along its 20. A round beside
+    /// it stops within it where its radius is 20 or a hair less, and runs past it at 21; of one at each
+    /// end both have to stop.
+    #[test]
+    fn rounds_that_stop_within_an_edge_are_told_from_one_that_runs_past_it() -> Result<()> {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::default(), 20.0, 30.0, 25.0)?;
+        let mut picks = Vec::new();
+        for middle in [[10.0, 0.0], [0.0, 15.0], [20.0, 15.0], [10.0, 30.0]] {
+            for e in b.edges().ids().collect::<Vec<_>>() {
+                let (Some(s), Some(t)) = (edge::start_vertex(&b, e)?, edge::end_vertex(&b, e)?)
+                else {
+                    continue;
+                };
+                let (s, t) = (vertex::point(&b, s)?, vertex::point(&b, t)?);
+                let off = (s.x + t.x - 2.0 * middle[0]).abs() + (s.y + t.y - 2.0 * middle[1]).abs();
+                if off + (s.z + t.z - 50.0).abs() < 1e-9 {
+                    picks.push(e);
+                }
+            }
+        }
+        let &[asked, left, right, across] = picks.as_slice() else {
+            panic!("{picks:?}");
+        };
+        for (rounds, sizes, within) in [
+            (vec![left], vec![20.0], true),
+            (vec![left], vec![20.0 - 5e-5], true),
+            (vec![left], vec![12.0], true),
+            (vec![left], vec![21.0], false),
+            (vec![left, right], vec![18.0, 18.0], true),
+            (vec![left, right], vec![18.0, 21.0], false),
+            (vec![across], vec![12.0], false),
+        ] {
+            let edges: Vec<EdgeId> = std::iter::once(asked).chain(rounds).collect();
+            let each: Vec<f64> = std::iter::once(3.0).chain(sizes).collect();
+            let got = rounds_end_within(&k, &mut b, &edges, &each)?;
+            assert_eq!(got, within, "{each:?}");
         }
         Ok(())
     }

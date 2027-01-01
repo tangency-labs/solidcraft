@@ -8,6 +8,8 @@
 //!   ([`Document::weld_joints`]), held where the parts stand, as a rigid group's are: drags,
 //!   joints and motion carry the weldment, and a joint that would pull it apart conflicts with
 //!   the weld's joint, which every conflict names `W1 weld` ([`weld_joint_name`]).
+//! - A part that was moved and that its joints put back leaves the parts welded to it where they
+//!   were: the solve after a move takes the hold from before it ([`solve_after_moves`]).
 //!
 //! The parts a bead touches are known once its beads are built ([`Document::weld_touches`], filled
 //! by the engine: by the view, or before a command that moves or solves parts where no view
@@ -16,9 +18,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use super::{Joint, occurrence_world, rigid_groups::rigid_joint};
+use super::{
+    Analysis, Held, Joint, Solution, occurrence_world, occurrence_worlds, placed::Worlds, placement_moved, rigid_groups::rigid_joint,
+    solve_holding_with_analysis,
+};
 use crate::weld::WeldRecord;
-use crate::{Document, ModelState, mat_inverse, mat_mul};
+use crate::{Document, Mat, ModelState, mat_inverse, mat_mul};
 
 /// Per weld id, the parts its beads touch, by body name ([`Document::weld_touches`]).
 pub type WeldTouches = Arc<Mutex<BTreeMap<u64, BTreeSet<String>>>>;
@@ -27,9 +32,12 @@ impl Document {
     /// The parts weld `record` ties, by body name: those its picks name and those its beads touch.
     /// A suppressed weld builds nothing and ties nothing.
     fn weld_parts(&self, record: &WeldRecord) -> BTreeSet<String> {
-        if record.suppressed {
-            return BTreeSet::new();
-        }
+        if record.suppressed { BTreeSet::new() } else { self.parts_at_weld(record) }
+    }
+
+    /// The parts weld `record` is on, by body name, also while it is suppressed: those its picks
+    /// name and those its beads touched when they were built.
+    pub fn parts_at_weld(&self, record: &WeldRecord) -> BTreeSet<String> {
         let mut parts: BTreeSet<String> = record.settings.picks.values().flatten().filter_map(|p| p.body.clone()).collect();
         if let Ok(touched) = self.weld_touches.lock()
             && let Some(more) = touched.get(&record.id)
@@ -113,4 +121,46 @@ impl Document {
         }
         out
     }
+}
+
+/// Where every occurrence of `doc` is in the world, by id, for [`solve_after_moves`].
+pub fn worlds_by_id(doc: &Document) -> BTreeMap<u64, Mat> {
+    let mut worlds = BTreeMap::new();
+    // The first occurrence of an id is the one a search finds.
+    for (o, world) in doc.occurrences.iter().zip(occurrence_worlds(doc)) {
+        worlds.entry(o.id).or_insert(world);
+    }
+    worlds
+}
+
+/// [`solve_holding_with_analysis`] of a design whose parts were moved since its joints last placed
+/// them. `stood`: where they were then ([`worlds_by_id`]).
+///
+/// A weld holds its parts where they stand, which after a move is where the move put them. A part
+/// its joints put back would so take the parts welded to it along by as much as it goes back
+/// (#45332). Its move does not hold, so the joints are solved again as if it had not been made.
+pub fn solve_after_moves(doc: &Document, stood: &BTreeMap<u64, Mat>, st: &ModelState, held: &Held, analysis: Analysis) -> Solution {
+    let sol = solve_holding_with_analysis(doc, st, held, analysis);
+    if doc.welds.is_empty() || sol.world.is_empty() {
+        return sol;
+    }
+    let now = Worlds::of(doc);
+    let put_back = |(id, to): (&u64, &Mat)| {
+        let (was, at) = (stood.get(id)?, now.world(*id));
+        (placement_moved(was, &at) && placement_moved(&at, to)).then_some((*id, *was))
+    };
+    let back: BTreeMap<u64, Mat> = sol.world.iter().filter_map(put_back).collect();
+    if back.is_empty() {
+        return sol;
+    }
+    let Some(unmoved) = doc.with_joint_solution(&Solution { world: back.clone(), ..Solution::default() }) else { return sol };
+    let mut sol = solve_holding_with_analysis(&unmoved, st, held, analysis);
+    // A part back where it was is exactly there, without the solve's rounding.
+    for (id, was) in back {
+        let to = sol.world.entry(id).or_insert(was);
+        if !placement_moved(&was, to) {
+            *to = was;
+        }
+    }
+    sol
 }

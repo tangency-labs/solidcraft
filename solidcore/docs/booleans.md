@@ -262,8 +262,15 @@ the edge's points where the two are more than the tolerance apart on the side th
 on. Faces that only touch never are, so a coil cut out of the rod it touches keeps the first
 reading. A cylinder's wall that leaves a plane at 0.0061° along the cylinder's axis crosses it in a
 hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's other branch, the
-walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
-class: `region_keep` reads its void flag.
+walls within 2e-5 between them, an Intersect kept the whole cylinder. A coincidence read in the same
+way, where the steps never part the faces, gives way likewise to another point of the edge where they
+part by more than the tolerance (`coincidence_held`, `topology/edge.rs`), unless both faces lie on
+planes, which then lie on one plane. A plane tilted 0.0001 rad that cuts a cap 0.0001 deep off the top
+of a torus meets it in a loop 9 long and 0.05 wide, the two within 1e-5 of each other over about 0.4
+at each end of it; where the cap lies across the torus's seam, the loop is two edges between two
+vertices on the seam, each with its middle at an end, and the plane read as coincident there left the
+torus whole (`solidcore-ops` `boolean.rs`, `a_tilted_slab_cuts_a_thin_cap_off_the_top_of_a_torus`).
+The sector's region gives the class: `region_keep` reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 
@@ -462,7 +469,17 @@ points, normals and normal curvatures match, the curvatures in three directions:
 surface's two parameter directions and the one between them (`check_shape_match`,
 `surface/surface/p3.rs`). The normal curvature is a quadratic form in the direction, so two
 directions leave its twist free: two saddles z = cxy and z = -cxy touching at the origin agree
-along x and y and differ only along the diagonal. A sampled check is not a proof; deciding coincidence from the
+along x and y and differ only along the diagonal. Agreement at one point can also be a contact of
+higher order: a profile swept along a bending path and the same profile extruded straight touch
+along the profile, and where its arc runs into a wall the path's bend lies in both surfaces, so the
+two agree to second order at that point and part as the cube of the distance
+(`a_profile_swept_past_its_own_straight_cut_touches_it_at_one_line`, `solidcore-ops/tests/boolean.rs`).
+So a point where one of the two is a cone or a sphere counts only when they are not proved apart
+beside it. A smooth piece that shares a patch with a cone or a sphere lies on it all over, so a
+point of the piece off the whole cone or sphere, by a closed-form lower bound with its rounding,
+proves that they share none; it must lie off by a hundred tolerances, towards every corner of
+every smooth piece that holds the point (`match_is_one_point`,
+`surface/surface/one_point_match.rs`). A sampled check is not a proof; deciding coincidence from the
 definitions (two quadrics by their coefficients, a definition against its own copy by identity, a
 B-spline pair from the composed implicit field as `ssi/src/coincide.rs` does) is open work. Only the merge gate decides from definitions: `faces_coincide` (`merge/p1.rs`) decides cone (a cylinder is a cone of semi-angle 0), sphere and torus pairs by `Surface::same_analytic_surface`. Two cones or two spheres that are not one surface (axes or centres apart) still count as one over the two faces' boxes when an enclosed bound keeps them within the tolerance there: the box is halved across the axes until a Lipschitz bound on their separation decides each part that can hold either surface (`revolved_within`, `surface/surface/p8.rs`; two arcs through the same corners about centres 8.4e-5 apart stay within 1e-10 over the sliver they share). The intersector's coincidence check is still the sampled one. It compares whole surfaces, so for two round walls the intersector also decides from the definitions where both faces reach (`Surface::is_one_wall_inside`, #36787): a pocket wall that leans by 1e-5 rad and the straight wall raised from the pocket's floor part by 1e-3 at 100 mm, but over the pocket's 1 mm they are one wall, and the crossing the two surfaces have in that band is no edge. The two axes must lie within the faces' intersection tolerance of each other over the box both faces share, and the same enclosed bound must keep the walls within it there; two walls that touch from outside have their axes apart and stay a tangent contact. Two walls standing end to end share only a rim, whose box is as thick along the axis as the two tolerances it was grown by, and are no pair (`Surface::axis_runs_farther_than`). Taking two such walls as one can also leave their rims farther apart than the merge closes (a pocket of radius 1.94 filled by a cylinder of radius 1.940015). A boolean refused on two operands with such a pair therefore runs once more with those walls apart (`Kernel::with_leaning_walls_apart`), and the second answer stands, whether built or refused; so does one whose result the operation layer's own tests refuse (`past_leaning_walls`, `solidcore-ops/src/boolean.rs`); a cancellation or a spent work limit ends the first try as ever. The merge gate, the sector test (`faces_share_one_wall`, `query/face/p1.rs`) and the run along a copied edge (`coincident_copy_run.rs`) accept the same pairs. The sector test also tells two planes apart from their faces (`faces_on_other_surfaces`, `query/face/p1.rs`): two planes closer than 0.001° at a common edge are not coincident when a point of either face is proved to lie farther than the two faces' coincidence tolerance (the coincidence rule below) from the other's plane (walls through a common edge at a tiny angle, within tolerance near it and apart beyond); two planes whose gap cannot change by that tolerance over the faces (the sine of their angle times the diagonal of the faces' box) stand at an offset and part only past the two zone tolerances' sum, the intersection tolerance at which `edge_solutions` placed their common edge on both. The gap is read on each edge curve dropped onto its face's own plane, since the exact edge lies on the plane within the edge's tolerance τ_e of the curve while the curve may stand τ_e + τ_f off it; the band grows by τ_e times the sine of the planes' angle for that. The proof is an enclosure, never samples: a line's ends, and on a B-spline or conic edge the ends of its Bézier pieces, halved by de Casteljau while their hull leaves the band. Two planes, two different kinds (tangent, they can stay within the tolerance over a patch) and any pair with an offset, B-spline, extrusion or revolution keep the sector's answer.
 
@@ -770,7 +787,37 @@ In that band, a groove more than 1e-5 and up to 2e-5 deep cut into a block face 
 block less a box reaching `depth` past its face, 10 wide) comes out as the block unchanged,
 and a boss overhanging a cut ball's rim by as much is dropped by the union.
 
+Two parallel planes in that band are told apart before the imprint: the operands are read at a
+finer zone, so that every site that still reads the sum tells the two from each other
+(`distinct_parallel_planes`, `boolean/operand_tolerances.rs`). A cylinder lying along a flat face
+that crosses it by a depth in the band (`distinct_sunk_cylinders`) is told apart only on request
+(`Kernel::set_sunk_cylinders_apart`). The plane and the strip of the cylinder between their two
+lines part by at most the depth, so at the sum the radial sector (§4.2) reads the strip as the
+plane, and a difference keeps the flat face whole. That result stands: a shell of the body is
+refused, or comes apart, at a groove that shallow. Close to the sum the steps no longer agree, and
+the union is refused. A caller whose boolean was refused in every other way it tries makes it once
+more with the two told apart (`session::settling_sunk_cylinders` in `solidcore-ops`); that try
+starts no other. The depth is the reach of the cylinder's rims square to the plane less its axis's
+distance from it, smallest at an end of the stretch of the axis that both faces reach.
+
+The finer zone holds for the whole of both operands, so it can also open a contact. Two flat faces
+resting on each other are joined up to a gap of half the zone (the approximation tolerance), and
+two cylindrical faces likewise. Where the operands' own zone joins such a pair and the finer one
+would not (a foot 3e-6 above the face the cylinder is sunk into), the operands keep the tolerances
+they came with (`rests_past`). They keep them too where one of them is not valid at the finer zone.
+The finer zone is the boolean's alone: the result gets the zone its operands came with
+(`CoarserTolerance::give_back`), so that a later shell or fillet is not held to the finer one. A
+result that is valid only at the finer zone, such as a sliver no wider than the operands' own,
+keeps it.
+
 The sites move to the rule one at a time (§10, "The coincidence rule in migration"). Reading it:
+- two parallel planar faces in the intersector's coincidence check (`intersect_topology`,
+  `topology_intersector/p2.rs`): one place within `coincidence_reach_3d` of each other,
+  whatever the shape of their edges, where the check read the operation's own tolerance and
+  only faces with a mated line edge pair more. Two equal cylinders end to end 7e-6 apart had
+  their rims related and their end faces not, so the union left two solids
+  (`solidcore-ops` `boolean.rs`,
+  `flat_faces_apart_by_up_to_the_tolerance_join_whatever_their_outline`);
 - the side test of an edge use (`is_edgeuse_side_in_surface`, `topology/edgeuse/p2.rs`; the
   check's Loop test 2): a sample of the edge, dropped onto the surface, lies on a non-periodic
   side of the surface's domain within the larger of the surface's zone tolerance and the
@@ -1463,6 +1510,21 @@ What the port does today:
   band (status 1001, or a body the check fails), as it did before #24065; and the strips of
   cones, and of one cylinder inside another, are not merged, except the bands all round of a
   ball centred on a cone's or a cylinder's axis.
+  Two cylinders whose axes run at an angle and pass each other δ nearer than touching cross in
+  one small loop, and each wall's patch inside the loop takes the class of the point a hundred
+  intersection tolerances inside the other wall on the axes' common perpendicular (
+  `crossed_strip_witness`). No point of the wall lies nearer the other axis than r₂ − δ; the
+  distance to an axis is convex, so an edge lies within the farthest of its hull's points, and
+  where those are within r₂ + t the face is too, since the points of the wall that near the other
+  axis form a disc. The patch must hold its point on the common perpendicular, and the other
+  face its own. The point steps no more than half the way to the nearest other face of the other
+  operand (in a tube 0.001 thick a hundred tolerances in is the bore, and a union kept the patch);
+  where that is under the intersection tolerance the patch is classified as any other face.
+  This point is read only in a second attempt (`ContactReading::CrossedStrips`,
+  `session::settling_contacts`): the first classifies the patch as any other face and notes that
+  such walls were met, and only where its answer does not stand does the operation run again.
+  The radial sector builds some of these cuts that the point loses, and which ones turns on the
+  rounding, so no tolerance or angle separates them.
   Such a ball (#29896, `band_witness`) whose radius R is a hair δ more than its centre's
   distance from the wall crosses the wall in two circles about the axis, and the two bands
   between them took no class in the same way; up to 2.5e-5 past touching the cut and the union
@@ -1503,7 +1565,11 @@ What the port does today:
   in each piece the circle is cut in by its quarters and by the face's vertices, so that a wall
   kept over a narrow sector counts; a wall that dips to the circle between two of its vertices
   can still be passed over. The same holds for a torus's own seam beside a ball, whose cut out of
-  the ball ran out of steps at 1.05e-5.
+  the ball ran out of steps at 1.05e-5, and for the end of a cylinder's wall beside another
+  cylinder: the wall comes to that corner at its own radius, so the gap is the two walls' all
+  along, and a plain pin 1.05e-5 to 2e-5 clear of its hole was drawn on the hole's wall and
+  refused, or taken for part of the plate. So was a pin as much too thick for it. A corner beside
+  any other wall is left as it was, since the gap there can close right beside it.
   Left to the pieces below: a cone's or a cylinder's band split by a circle.
   A band can also come in more pieces (`piece_region`, `boolean/band_pieces.rs`). A torus's
   seam circle runs along its outer equator, where a coaxial cylinder comes nearest it, so there
@@ -2003,7 +2069,8 @@ A reviewer can check each of these on a change to the boolean.
   touch to a crossing along both edges (a boss 5e-8 past a rim at a zone tolerance of 1e-7),
   is kept as a curve; the contact makes it no event (§6).
 - The coincidence rule in migration (§5, "The coincidence rule"): the side test of an edge use
-  reads `zone_reach_3d` (the body's own tolerances, no contact floor); the proto vertices
+  reads `zone_reach_3d` (the body's own tolerances, no contact floor); parallel planar faces
+  in the intersector's coincidence check read `coincidence_reach_3d`; the proto vertices
   (`find_proto_vertex_within`, `DeclaredContact::overlaps`) and a seam's end vertex in the
   seam stretch of `edge_solutions` read `coincidence_tol_3d`; the intersection
   curve along an edge (`edge_solutions`), a vertex on a line edge (`split_edges_at_vertices`),

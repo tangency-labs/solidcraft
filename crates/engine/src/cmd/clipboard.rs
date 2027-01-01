@@ -64,6 +64,51 @@ pub(crate) fn component_path_form(v: &Value) -> Option<Vec<u64>> {
     v.as_array().filter(|a| a.len() <= 64).and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
 }
 
+/// What `timeline.copy` kept of the features it copied, for a paste that computes beside the window
+/// while something else is copied (#43814).
+#[derive(Clone, Default)]
+pub struct CopiedFeatures {
+    features: Vec<solidcraft_doc::Feature>,
+    profiles: BTreeMap<u64, CopiedProfile>,
+    ups: BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
+    picks: BTreeMap<u64, BTreeMap<String, MadeIn>>,
+    splits: BTreeMap<u64, Vec<(String, String)>>,
+    names: BTreeMap<u64, std::collections::BTreeSet<String>>,
+    splits_own: std::collections::BTreeSet<u64>,
+    doc: Option<std::sync::Arc<solidcraft_doc::Document>>,
+}
+
+impl Session {
+    /// The features copied last.
+    pub fn copied_features(&self) -> CopiedFeatures {
+        CopiedFeatures {
+            features: self.clipboard.clone(),
+            profiles: self.copied_profiles.clone(),
+            ups: self.clipboard_ups.clone(),
+            picks: self.clipboard_picks.clone(),
+            splits: self.clipboard_splits.clone(),
+            names: self.clipboard_names.clone(),
+            splits_own: self.clipboard_splits_own.clone(),
+            doc: self.clipboard_doc.clone(),
+        }
+    }
+
+    /// Make `copied` what `timeline.paste` pastes; what it was before comes back.
+    pub fn replace_copied_features(&mut self, copied: CopiedFeatures) -> CopiedFeatures {
+        let CopiedFeatures { features, profiles, ups, picks, splits, names, splits_own, doc } = copied;
+        CopiedFeatures {
+            features: std::mem::replace(&mut self.clipboard, features),
+            profiles: std::mem::replace(&mut self.copied_profiles, profiles),
+            ups: std::mem::replace(&mut self.clipboard_ups, ups),
+            picks: std::mem::replace(&mut self.clipboard_picks, picks),
+            splits: std::mem::replace(&mut self.clipboard_splits, splits),
+            names: std::mem::replace(&mut self.clipboard_names, names),
+            splits_own: std::mem::replace(&mut self.clipboard_splits_own, splits_own),
+            doc: std::mem::replace(&mut self.clipboard_doc, doc),
+        }
+    }
+}
+
 fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.copy";
     let keys = copy_keys(p)?;
@@ -539,7 +584,6 @@ fn held_planes(
     use solidcraft_sketch::{LinkSource, PlaneOf};
     let FeatureKind::Sketch { sketch, .. } = &f.kind else { return Default::default() };
     let state = s.model.state();
-    let built = state.sketch(f.id);
     // A further placement's body (`Block (Part:2)`) is in the placed model only.
     let world = std::cell::OnceCell::new();
     let placed = |name: &str| world.get_or_init(|| s.world_state().ok()).as_ref().and_then(|w| w.body(name));
@@ -579,10 +623,26 @@ fn held_planes(
         let shift = match translate.filter(|&t| !copied && t != Vec3::ZERO) {
             None => 0.0,
             Some(by) => {
-                // Where the plane is: as the original is built, else as it was when it was copied.
-                let live = built.and_then(|b| b.sketch.wire_constraints.iter().find(|x| x.id == c.id)).and_then(|x| x.kind.model_plane());
-                let at = live.filter(|p| *p == original && p.resolved.is_some()).unwrap_or(original);
-                let (_, normal) = PlaneOf::Model(Box::new(at.clone())).frame()?;
+                // Where the plane is now: it may have moved since the copy.
+                let mut at = original.clone();
+                let home = s.doc.component_transform(f.component);
+                let to_home = match &at.source {
+                    LinkSource::Face { body, at: point } => {
+                        let target = placed(renames.get(body).unwrap_or(body))?;
+                        let point = solidcraft_doc::apply_point(&home, *point);
+                        let (face, _) = solidcraft_doc::naming::face_on_body(target, at.face_name.as_ref()?, point)?;
+                        at.resolved = target.body.planar_face(face);
+                        solidcraft_doc::mat_inverse(&home)?
+                    }
+                    _ => {
+                        let values = s.doc.param_values().0;
+                        solidcraft_doc::project::resolve_model_plane(&s.design_document(), &values, &state, &mut at, Some(&(f.component, home)))
+                            .ok()?;
+                        solidcraft_doc::IDENTITY
+                    }
+                };
+                let (_, normal) = PlaneOf::Model(Box::new(at)).frame()?;
+                let normal = solidcraft_doc::apply_vector(&to_home, normal);
                 solidcraft_kernel::affine::distance_along([0.0; 3], solidcraft_doc::apply_vector(frame, normal).into(), by.into())
             }
         };
@@ -675,6 +735,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         shift[3][1] = t.y;
         shift[3][2] = t.z;
     }
+    // Whether the copies are placed elsewhere in the design, and not just in another component's frame.
+    let elsewhere = shift.iter().zip(&solidcraft_doc::IDENTITY).any(|(row, own)| row.iter().zip(own).any(|(v, o)| (v - o).abs() > 1e-12));
     let world_shift = solidcraft_doc::mat_mul(&target_frame, &solidcraft_doc::mat_mul(&shift, &to_target));
     let copied_frames: BTreeMap<u64, solidcraft_doc::Mat> =
         feats.iter().map(|f| (f.id, solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY)))).collect();
@@ -990,6 +1052,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             dropped = super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift, held)?;
         }
+        if elsewhere || scaled.is_some() || plane_translation.is_some() {
+            // Placed elsewhere, a plane on a scan cannot follow the scan where it is.
+            doc.fix_scan_points(f.component, &mut kind);
+        }
         if let Some(by) = plane_translation {
             kind.transform_geometry(frame);
             if let FeatureKind::Sketch { plane, sketch } = &mut kind {
@@ -1069,6 +1135,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // A copied Import of a linked design names its faces after that design's, as its original
             // does: the features pasted with it pick them by those names.
             nf.link_faces = f.link_faces.clone();
+            // And by the numbers an update of a linked file kept for them (#39268).
+            nf.link_face_numbers = f.link_face_numbers.clone();
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // And its reading of units (#33773).
@@ -1120,6 +1188,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         // Moved away from the bodies it is held to, it may lie over others it leaves alone.
         if translate.is_some_and(|t| t != Vec3::ZERO) && !left.is_empty() {
             notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
+        }
+        // Picks pasted with it keep their numbers, so the copy counts its pieces as it does (#38805).
+        if let Some(nf) = doc.feature_mut(id).filter(|_| !f.piece_axes.is_empty()) {
+            nf.piece_axes = f.piece_axes.clone();
+            nf.piece_axes.iter_mut().for_each(|kept| kept.remap(&sketches, &bodies));
         }
         // An import has no point or plane of its own for `translate` to move (#44028).
         if translate.is_some_and(|t| t != Vec3::ZERO) && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
