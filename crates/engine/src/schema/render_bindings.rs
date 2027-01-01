@@ -62,7 +62,7 @@ fn set_schema(_: &mut SchemaGenerator) -> Schema {
 /// A body of the design, by the identity a render setup keeps for it: its definition, the
 /// feature that made it, and the component occurrence it's in. The ids survive a rebuild, so a
 /// binding follows the body, and never another body that took its place in the list.
-fn target_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn target_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "description": "A body, by the identity a render setup keeps for it, as the setup's `surfaces` or `optics` list gives it. A component and its occurrence path are both 0 and empty for a body outside components.",
         "type": "object",

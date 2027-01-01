@@ -40,6 +40,19 @@ fn change(s: &mut Session, params: &Value, operation: ShotOperation) -> Result<V
         }
         Some(destination)
     };
+    for variant in settings.variants.values_mut() {
+        if operation == ShotOperation::Remove {
+            variant.shots.retain(|name| name != &input.name);
+        } else if operation == ShotOperation::Rename
+            && let Some(name) = &output
+        {
+            for shot in &mut variant.shots {
+                if *shot == input.name {
+                    shot.clone_from(name);
+                }
+            }
+        }
+    }
     settings.validate().map_err(|e| bad(command, e.to_string()))?;
     s.doc_mut().render = Arc::new(settings);
     let reply = ShotChange {

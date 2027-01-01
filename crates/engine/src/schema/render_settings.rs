@@ -37,6 +37,7 @@ pub const SETUP_FIELDS: &[&str] = &[
     "surfaces",
     "optics",
     "coats",
+    "finishes",
     "stage",
 ];
 

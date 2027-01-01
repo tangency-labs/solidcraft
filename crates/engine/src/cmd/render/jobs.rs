@@ -204,6 +204,7 @@ struct ProgressiveSceneKey {
     texture_filtering: bool,
     saved_surfaces: Option<solidcraft_doc::render_surface::SurfaceBindings>,
     saved_optics: Option<solidcraft_doc::render_optics::OpticalBindings>,
+    finishes: Vec<solidcraft_doc::render_finish::Finish>,
     coats: solidcraft_doc::render_coat::CoatBindings,
     saved_aging: solidcraft_doc::render_aging::SavedAgingStack,
     stage: solidcraft_render::stage::Stage,
@@ -220,6 +221,7 @@ impl ProgressiveSceneKey {
             && self.texture_filtering == other.texture_filtering
             && self.saved_surfaces == other.saved_surfaces
             && self.saved_optics == other.saved_optics
+            && self.finishes == other.finishes
             && self.coats == other.coats
             && self.saved_aging == other.saved_aging
             && self.stage == other.stage
@@ -747,6 +749,10 @@ fn prepare_setup(
     }
     let mut input: Start = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     let explicit_settings_camera = has_explicit_settings_camera(params);
+    let finishes = input.settings.as_mut().map_or_else(
+        || input.setup.as_ref().and_then(|name| s.doc.render.setups.get(name)).map(|setup| setup.finishes.clone()).unwrap_or_default(),
+        |settings| std::mem::take(&mut settings.finishes),
+    );
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     // A checked file HDR uses the runtime request lane, but its optical targets
     // remain stable authored identities. Extract them before validating job:null
@@ -952,6 +958,7 @@ fn prepare_setup(
         None
     };
     let mut scene = cached_base_scene(s)?;
+    super::variants::apply(s, &mut scene, &finishes, command)?;
     // (the profile's limits, before the beads are more than it takes: the parts are still drawn)
     let limits = input.raytrace.as_ref().map_or(solidcraft_render::job::CpuBudget::Compact, |o| o.budget).limits();
     let beads = crate::product_scene::ShownBeads::of(s, s.world_state()?);
@@ -1262,6 +1269,10 @@ fn prepare_progressive(
         // Registration permits explicit requests only, never automatic promotion or fallback.
         backend.executors.retain(|executor| executor.id.as_str() != v2);
     }
+    let finishes = input.settings.as_mut().map_or_else(
+        || input.setup.as_ref().and_then(|name| s.doc.render.setups.get(name)).map(|setup| setup.finishes.clone()).unwrap_or_default(),
+        |settings| std::mem::take(&mut settings.finishes),
+    );
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     let inline_optics = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.optics));
     let normalized_optics = saved_optics.filter(|bindings| !bindings.is_empty());
@@ -1340,6 +1351,7 @@ fn prepare_progressive(
         texture_filtering: input.texture_filtering,
         saved_surfaces: has_saved_surfaces.then(|| saved_surfaces.cloned()).flatten(),
         saved_optics: has_saved_optics.then(|| saved_optics.cloned()).flatten(),
+        finishes,
         coats: coats.clone(),
         saved_aging: input.aging.clone(),
         stage: settings.stage.clone(),
@@ -1373,6 +1385,7 @@ fn prepare_progressive(
         #[cfg(test)]
         capture_cache_counters().progressive_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut scene = cached_base_scene(s)?;
+        super::variants::apply(s, &mut scene, &progressive_key.finishes, command)?;
         let (triangles, bodies) = (solidcraft_render::job::MAX_GPU_PATH_TRIANGLES, solidcraft_render::job::MAX_GPU_PATH_BODIES);
         progressive_key.base.beads.take_out_over(&mut scene, triangles, bodies);
         if let Some(bindings) = saved_surfaces.filter(|bindings| !bindings.is_empty()) {
@@ -2264,6 +2277,7 @@ mod capture_cache_tests {
                 texture_filtering: false,
                 saved_surfaces: None,
                 saved_optics: None,
+                finishes: Vec::new(),
                 coats: Default::default(),
                 saved_aging: Default::default(),
                 stage: Default::default(),

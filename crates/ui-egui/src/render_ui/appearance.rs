@@ -11,6 +11,7 @@ use ui_kit::LookStep;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct View {
+    variants: Variants,
     selection: Vec<Sel>,
     mode: usize,
     pick_mode: usize,
@@ -339,6 +340,7 @@ pub(in crate::render_workspace) fn controls(app: &mut SolveApp, ui: &mut egui::U
     }
     view.pick_mode = pick_mode;
     if view.selection != app.session.selection {
+        view.variants.review = None;
         view.selection = app.session.selection.clone();
         view.mode = if app.picks_components() || view.selection.iter().any(|s| matches!(s, Sel::Occurrence { .. })) {
             2
@@ -395,6 +397,10 @@ pub(in crate::render_workspace) fn controls(app: &mut SolveApp, ui: &mut egui::U
     } else {
         None
     };
+    let heading = tr!(app, "render.finish_variants").to_owned();
+    if let Some(Err(message)) = ui_kit::editor_section(ui, "render:variants", &heading, false, |ui| view.variants.show(app, ui, &view.replacements)) {
+        app.set_status(message, true);
+    }
     ui_kit::settings_form(ui, t.form_label_width + t.space_8, |ui| super::materials::selection_controls(app, ui, body));
     // Resource forms keep their existing explicit prepare/review/apply flow until
     // the Surfaces and references editor owns them. They never duplicate optics.
@@ -504,19 +510,21 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, selected: &Targe
         view.all_users = false;
         return Ok(());
     }
+    let picked = mode_step(view.mode);
+    let step = view.inspected.unwrap_or(picked);
+    // Material is read-only. Replace adds an override at the picked scope.
+    let replace_step = if step == LookStep::Material { picked } else { step };
     if let Some(to) = replacement.and_then(|id| id.parse::<usize>().ok()).and_then(|index| replacements.get(index)) {
         let to = Look { name: to.name.clone(), color: to.color, opacity: to.opacity, pbr: to.pbr, emissive: to.emissive, origin: None };
-        let step = view.inspected.filter(|step| *step != LookStep::Material).unwrap_or(mode_step(view.mode));
-        let replace_targets = targets(app, step);
+        let replace_targets = targets(app, replace_step);
         assign(app, &replace_targets, from, &to, view.all_users)?;
         view.revision = None;
         return Ok(());
     }
-    let step = view.inspected.unwrap_or(mode_step(view.mode));
     let mut scope = usize::from(view.all_users);
     let all_label = tr!("render.inspector_all_users", count = &count.to_string());
     let this_label = app
-        .tr_by_id(match step {
+        .tr_by_id(match replace_step {
             LookStep::Face => "render.inspector_this_face",
             LookStep::Component => "render.inspector_this_component",
             _ => "render.inspector_this_body",
@@ -619,4 +627,135 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, selected: &Targe
     }
     view.draft = Some(draft);
     Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+struct Variants {
+    name: String,
+    new_name: String,
+    review: Option<(Weak<Document>, u64, super::materials::Target)>,
+    replace_faces: bool,
+    search: String,
+}
+
+impl Variants {
+    fn edit(&mut self, app: &mut SolveApp, name: &str, edit: Value) -> Result<(), String> {
+        app.run("render.variant.edit", json!({"name":name,"expected_revision":app.session.revision,"edit":edit}))?;
+        self.review = None;
+        self.name = name.to_owned();
+        Ok(())
+    }
+
+    fn show(&mut self, app: &mut SolveApp, ui: &mut egui::Ui, library: &[dialogs_appearance::Look]) -> Result<(), String> {
+        if ui_kit::text_button(ui, tr!(app, "render.open_design"), true).clicked() {
+            return crate::workspace::enter(app, "design");
+        }
+        let settings = app.session.doc.render.clone();
+        let choice = settings.variants.get_key_value(&self.name);
+        let label = choice.map_or_else(|| tr!(app, "render.finish_variants").to_owned(), |(name, _)| name.clone());
+        ui_kit::dropdown_menu(ui, "render_variants", &label, |ui| {
+            for name in settings.variants.keys() {
+                if ui_kit::list_picker(ui, &format!("render:variant:{name}"), name, self.name == *name).clicked() {
+                    self.name.clone_from(name);
+                    self.review = None;
+                    ui.close();
+                }
+            }
+        });
+        let name = self.name.clone();
+        let variant = settings.variants.get(&name);
+        let field =
+            ui_kit::bounded_cell_editor(ui, ui.scope_id().with("variant_name"), &mut self.new_name, tr!(app, "render.frame_name"), false, 128);
+        crate::scenario::publish_target("render:variant:name", field.rect);
+        let dest = self.new_name.trim().to_owned();
+        let available = !dest.is_empty() && !settings.variants.contains_key(&dest);
+        let create = ui_kit::text_button(ui, tr!(app, "render.create_variant"), available).clicked();
+        let duplicate = ui_kit::text_button(ui, tr!(app, "render.copy_variant"), available && variant.is_some()).clicked();
+        if create || duplicate {
+            self.edit(app, &dest, if create { json!({"op":"create"}) } else { json!({"op":"duplicate","source":name}) })?;
+            self.new_name.clear();
+            return Ok(());
+        }
+        let Some(v) = variant else { return Ok(()) };
+        ui_kit::text(ui, tr!(app, "render.variant_help"), ui_kit::Text::Note("render.variant_help"));
+        for f in &v.finishes {
+            let path = f.target.occurrence_path.iter().map(u64::to_string).collect::<Vec<_>>().join("/");
+            let target = if path.is_empty() {
+                format!("{} · {}", f.target.definition, f.name)
+            } else {
+                format!("{} / {path} · {}", f.target.definition, f.name)
+            };
+            ui_kit::text(ui, &target, ui_kit::Text::NameCell(true));
+            if ui_kit::text_button(ui, tr!(app, "render.follow_design"), true).clicked() {
+                return self.edit(app, &name, json!({"op":"inherit","target":f.target}));
+            }
+        }
+        let selected = targets(app, LookStep::Body);
+        if app.session.selection.len() == 1
+            && let [Sel::Body { name: body }] = selected.items.as_slice()
+        {
+            let review = ui_kit::text_button(ui, &tr!(app, "render.review_finish", body = body), true);
+            crate::scenario::publish_target("render:variant:review", review.rect);
+            if review.clicked() {
+                self.review = None;
+                let list = super::materials::read_targets(app)?;
+                let mut matching = list.into_iter().filter(|t| t.name == *body && t.stable_target.is_some());
+                let target =
+                    matching.next().filter(|_| matching.next().is_none()).ok_or_else(|| tr!(app, "render.error_scene_identity").to_string())?;
+                self.replace_faces = v.finishes.iter().find(|f| Some(&f.target) == target.stable_target.as_ref()).is_some_and(|f| !f.keep_faces);
+                self.review = Some((Arc::downgrade(&app.session.doc), app.session.revision, target));
+            }
+            if let Some((doc, rev, target)) = &self.review
+                && *rev == app.session.revision
+                && Weak::ptr_eq(doc, &Arc::downgrade(&app.session.doc))
+                && target.name == *body
+            {
+                ui_kit::checkbox(ui, tr!(app, "render.replace_faces"), &mut self.replace_faces);
+                ui_kit::bounded_cell_editor(ui, ui.scope_id().with("variant_filter"), &mut self.search, tr!(app, "render.finish_filter"), false, 128);
+                let query = self.search.trim().to_lowercase();
+                let mut paint = None;
+                let picker = ui_kit::dropdown_menu(ui, "render_variant_finish", tr!(app, "render.inspector_finish"), |ui| {
+                    for (i, look) in library
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| l.opacity == 1.0 && l.emissive.is_none() && l.name.to_lowercase().contains(&query))
+                        .take(128)
+                    {
+                        if ui_kit::list_picker(ui, &format!("render:variant:paint:{i}"), &look.name, false).clicked() {
+                            paint = Some(json!({"op":"paint","body":body,"target":target.stable_target,"finish":look.name,"color":look.color,
+                                "pbr":look.pbr.map(|p|[p.metallic(),p.roughness(),p.dielectric_ior()]),"keep_faces":!self.replace_faces}));
+                            ui.close();
+                        }
+                    }
+                });
+                crate::scenario::publish_target("render:variant:finish", picker.rect);
+                if let Some(edit) = paint {
+                    return self.edit(app, &name, edit);
+                }
+            }
+        }
+        if ui_kit::text_button(ui, tr!(app, "render.reset_variant"), !v.finishes.is_empty()).clicked() {
+            return self.edit(app, &name, json!({"op":"reset"}));
+        }
+        for shot in settings.setups.keys() {
+            let mut include = v.shots.contains(shot);
+            let row = ui_kit::checkbox(ui, shot, &mut include);
+            crate::scenario::publish_target(&format!("render:variant:shot:{shot}"), row.rect);
+            if row.changed() {
+                let mut shots = v.shots.clone();
+                if include {
+                    shots.push(shot.clone());
+                } else {
+                    shots.retain(|n| n != shot);
+                }
+                return self.edit(app, &name, json!({"op":"assign","shots":shots}));
+            }
+        }
+        let count = settings.variants.values().map(|v| v.shots.len()).sum::<usize>();
+        let run = tr!(app, "render.batch_variants", count = &count.to_string()).to_owned();
+        if ui_kit::text_button(ui, &run, (1..=32).contains(&count)).clicked() {
+            super::super::ribbon::submit_variants(app)?;
+        }
+        Ok(())
+    }
 }

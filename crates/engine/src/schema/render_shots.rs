@@ -52,3 +52,47 @@ pub enum ShotOperation {
     Rename,
     Remove,
 }
+
+/// Only the named variant changes. Its targets come from render.scene.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VariantEdit {
+    pub name: String,
+    pub expected_revision: u64,
+    pub edit: VariantAction,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VariantAction {
+    Create {},
+    Duplicate {
+        source: String,
+    },
+    Assign {
+        shots: Vec<String>,
+    },
+    Paint {
+        #[schemars(schema_with = "super::render_bindings::target_schema")]
+        target: solidcraft_doc::render_surface::RenderBodyTarget,
+        body: String,
+        finish: String,
+        color: [u8; 3],
+        /// Metallic, roughness and dielectric IOR. Absent for a plain color.
+        pbr: Option<[f64; 3]>,
+        keep_faces: bool,
+    },
+    Inherit {
+        #[schemars(schema_with = "super::render_bindings::target_schema")]
+        target: solidcraft_doc::render_surface::RenderBodyTarget,
+    },
+    Reset {},
+    Delete {},
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct VariantInfo {
+    pub variants: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

@@ -38,6 +38,9 @@ pub struct RenderSetup {
     pub optics: crate::render_optics::OpticalBindings,
     #[serde(skip_serializing_if = "crate::render_coat::CoatBindings::is_empty")]
     pub coats: crate::render_coat::CoatBindings,
+    /// Snapshot carried by a queued shot, so later variant edits cannot recolor it.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::render_surface::bounded_sequence::<_, _, 64>")]
+    pub finishes: Vec<crate::render_finish::Finish>,
     #[serde(skip_serializing_if = "solidcraft_render::stage::Stage::is_empty")]
     pub stage: solidcraft_render::stage::Stage,
 }
@@ -84,6 +87,7 @@ impl Default for RenderSetup {
             job: None,
             optics: Default::default(),
             coats: Default::default(),
+            finishes: Vec::new(),
             surfaces: Default::default(),
             stage: Default::default(),
         }
@@ -151,6 +155,7 @@ impl RenderSetup {
         self.surfaces.validate()?;
         self.optics.validate()?;
         self.coats.validate()?;
+        crate::render_finish::validate_finishes(&self.finishes)?;
         if !self.coats.is_empty() && !matches!(self.job, Some(RenderJob::CpuRaytrace { .. } | RenderJob::GpuPath { .. })) {
             return Err(DocError::Invalid("saved clear coats require an explicit CPU or GPU raytrace job".into()));
         }
@@ -283,6 +288,8 @@ impl RenderSetup {
 #[serde(try_from = "UncheckedSettings")]
 pub struct RenderSettings {
     pub setups: BTreeMap<String, RenderSetup>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub variants: BTreeMap<String, crate::render_finish::FinishVariant>,
     #[serde(skip_serializing_if = "crate::render_resources::HdrResources::is_empty")]
     pub resources: crate::render_resources::HdrResources,
     #[serde(skip_serializing_if = "crate::render_texture_resources::TextureResources::is_empty")]
@@ -292,6 +299,7 @@ pub struct RenderSettings {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct UncheckedSettings {
+    variants: BTreeMap<String, crate::render_finish::FinishVariant>,
     setups: BTreeMap<String, RenderSetup>,
     resources: crate::render_resources::HdrResources,
     texture_resources: crate::render_texture_resources::TextureResources,
@@ -300,7 +308,8 @@ struct UncheckedSettings {
 impl TryFrom<UncheckedSettings> for RenderSettings {
     type Error = DocError;
     fn try_from(value: UncheckedSettings) -> Result<Self> {
-        let settings = Self { setups: value.setups, resources: value.resources, texture_resources: value.texture_resources };
+        let settings =
+            Self { variants: value.variants, setups: value.setups, resources: value.resources, texture_resources: value.texture_resources };
         settings.validate()?;
         Ok(settings)
     }
@@ -308,7 +317,7 @@ impl TryFrom<UncheckedSettings> for RenderSettings {
 
 impl RenderSettings {
     pub fn is_empty(&self) -> bool {
-        self.setups.is_empty() && self.resources.is_empty() && self.texture_resources.is_empty()
+        self.variants.is_empty() && self.setups.is_empty() && self.resources.is_empty() && self.texture_resources.is_empty()
     }
 
     pub fn validate_name(name: &str) -> Result<()> {
@@ -319,6 +328,21 @@ impl RenderSettings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.variants.len() > MAX_RENDER_SETUPS {
+            return Err(DocError::Invalid("too many finish variants (maximum 32)".into()));
+        }
+        let mut labels = std::collections::BTreeSet::new();
+        for (name, variant) in &self.variants {
+            Self::validate_name(name)?;
+            crate::render_finish::validate_finishes(&variant.finishes)?;
+            for shot in &variant.shots {
+                let label = format!("{shot} · {name}");
+                Self::validate_name(&label)?;
+                if !self.setups.contains_key(shot) || !labels.insert(label) {
+                    return Err(DocError::Invalid("unknown shot or ambiguous finish variant label".into()));
+                }
+            }
+        }
         if self.setups.len() > MAX_RENDER_SETUPS {
             return Err(DocError::Invalid("too many render setups (maximum 32)".into()));
         }
@@ -364,6 +388,28 @@ mod tests {
     use super::*;
     use crate::Document;
     use std::sync::Arc;
+
+    #[test]
+    fn finish_variants_are_sparse_bounded_and_unambiguous() {
+        use serde_json::json;
+        let old: RenderSettings = serde_json::from_value(json!({"setups":{"Top":{}}})).unwrap();
+        let plain = serde_json::to_value(old).unwrap();
+        assert!(plain.get("variants").is_none());
+        assert!(plain["setups"]["Top"].get("finishes").is_none());
+        let target = json!({"definition":"Panel","feature":1,"component":1,"occurrence_path":[1]});
+        let finish = json!({"name":"Blue","color":[0,0,200],"target":target,"keep_faces":true});
+        let mut saved = plain;
+        saved["variants"] = json!({"Blue":{"shots":["Top"],"finishes":[finish]}});
+        let settings: RenderSettings = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(settings.variants["Blue"].finishes[0].target.occurrence_path, [1]);
+        for invalid in [json!([finish, finish]), json!(vec![finish.clone(); 65]), json!([{"target":target}])] {
+            saved["variants"]["Blue"]["finishes"] = invalid;
+            assert!(serde_json::from_value::<RenderSettings>(saved.clone()).is_err());
+        }
+        let mut many = serde_json::to_value(settings).unwrap();
+        many["variants"]["Blue"]["shots"] = json!(vec!["Top"; 33]);
+        assert!(serde_json::from_value::<RenderSettings>(many).is_err());
+    }
 
     #[test]
     fn saved_light_coordinates_are_admitted_only_when_the_document_can_reopen() {
