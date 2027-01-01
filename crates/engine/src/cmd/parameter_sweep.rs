@@ -57,8 +57,8 @@ struct Look {
     warnings: BTreeMap<u64, (String, String)>,
     /// Per joint: its name, its two origins (none: not found, with why).
     joints: BTreeMap<u64, (String, std::result::Result<Frame, String>, std::result::Result<Frame, String>)>,
-    /// Joints the solve could not apply.
-    unsolved: BTreeMap<u64, String>,
+    /// Joints the solve could not apply or could not satisfy at the resulting placement.
+    unsolved: crate::JointIssues,
     /// Per sketch: its name, its plane's normal and whether its solve is sound (failing and
     /// folded constraints).
     sketches: BTreeMap<u64, (String, Vec3, Vec<String>, Vec<String>)>,
@@ -88,9 +88,9 @@ fn look(s: &Session) -> Look {
     let joints =
         s.doc.assembly.joints.iter().filter(|j| !j.suppressed).map(|j| (j.id, (j.name.clone(), frame(&j.a, Some(j)), frame(&j.b, None)))).collect();
     let unsolved = if s.doc.assembly.joints.is_empty() {
-        BTreeMap::new()
+        crate::JointIssues::default()
     } else {
-        solidcraft_doc::joints::solve(&s.doc, &st).errors.into_iter().map(|(id, _, why)| (id, why)).collect()
+        crate::JointIssues::of(&solidcraft_doc::joints::solve(&s.doc, &st))
     };
     let sketches = st
         .sketches
@@ -138,11 +138,14 @@ fn compare(base: &Look, at: &Look) -> SweepChanges {
                 _ => {}
             }
         }
-        if let (Some(why), None) = (at.unsolved.get(id), base.unsolved.get(id))
-            && a.is_ok()
-            && b.is_ok()
-        {
-            joints_lost.push(JointLost { joint: *id, name: name.clone(), origin: None, why: why.clone() });
+        // An existing conflict must not hide a new solver error on the same mate.
+        if a.is_ok() && b.is_ok() {
+            for (now, before) in [(&at.unsolved.errors, &base.unsolved.errors), (&at.unsolved.conflicts, &base.unsolved.conflicts)] {
+                if let Some(why) = now.get(id).filter(|_| !before.contains_key(id)) {
+                    joints_lost.push(JointLost { joint: *id, name: name.clone(), origin: None, why: why.clone() });
+                    break;
+                }
+            }
         }
     }
     let mut sketches_flipped = Vec::new();
@@ -257,6 +260,9 @@ impl Session {
         let diagnostics = compare(&base, &look(candidate));
         if let Some(f) = diagnostics.failed.first() {
             return Err(bad(VARIANTS_CMD, format!("{}: {}", f.name, f.error)));
+        }
+        if let Some(j) = diagnostics.joints_lost.first() {
+            return Err(bad(VARIANTS_CMD, format!("{}: {}", j.name, j.why)));
         }
         if has_regressions(&diagnostics) || candidate.model.results.iter().any(|r| !r.skipped && r.stale) {
             return Err(bad(VARIANTS_CMD, "the variant did not rebuild cleanly"));

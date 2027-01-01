@@ -59,17 +59,20 @@ impl Trial {
     }
 
     fn changes(&self, doc: &Document, rows: &[Row]) -> Option<Value> {
-        if self.inputs.len() != rows.len() || !(1..=MAX_VARIANT_PARAMETERS).contains(&rows.len()) || self.inputs.iter().any(|e| invalid(e)) {
+        if self.inputs.len() != rows.len() || !(1..=MAX_VARIANT_PARAMETERS).contains(&rows.len()) || self.invalid(rows) {
             return None;
         }
         let mut set = serde_json::Map::new();
         for (r, input) in rows.iter().zip(&self.inputs) {
-            let value = if input != &r.expression && !is_text_param(r) && matches!(expr::unit_info(&r.unit), Some((expr::Kind::Length, _))) {
+            // The command needs a nonblank expression even when the value is empty text.
+            let value = if is_text_param(r) && input.trim().is_empty() {
+                "''".to_owned()
+            } else if input != &r.expression && !is_text_param(r) && matches!(expr::unit_info(&r.unit), Some((expr::Kind::Length, _))) {
                 crate::length_input::expression(doc, input, expr::Kind::Length)
             } else {
                 input.clone()
             };
-            if invalid(&value) {
+            if value.len() > 1000 || value.trim().is_empty() {
                 return None;
             }
             set.insert(r.name.clone(), Value::String(value));
@@ -77,13 +80,17 @@ impl Trial {
         Some(Value::Object(set))
     }
 
+    fn invalid(&self, rows: &[Row]) -> bool {
+        self.inputs.iter().zip(rows).any(|(input, row)| invalid(row, input))
+    }
+
     fn ready(&self) -> bool {
         self.result.as_ref().is_some_and(|r| r["ok"] == true && r["metrics"].is_object())
     }
 }
 
-fn invalid(text: &str) -> bool {
-    text.len() > 1000 || text.trim().is_empty()
+fn invalid(row: &Row, text: &str) -> bool {
+    text.len() > 1000 || (!is_text_param(row) && text.trim().is_empty())
 }
 
 enum Request {
@@ -311,10 +318,7 @@ impl Comparison {
         let values: Vec<_> = self.rows.iter().map(show_value).collect();
         let width = solidcraft_theme::Tokens::get().form_label_width;
         let (names, current) = self.column_widths(ui, &values, &metrics);
-        let leading = [
-            ui_kit::Column::new(tr!("variants.parameter"), 1.0).min_content_width(names).frozen(),
-            ui_kit::Column::new(tr!("variants.baseline"), 1.0).min_content_width(current),
-        ];
+        let leading = [parameter_column(ui, names), ui_kit::Column::new(tr!("variants.baseline"), 1.0).min_content_width(current)];
         // The table unpins every column if the frozen group takes over half the viewport.
         // Include headings and card margins so long values yield to the row labels first.
         let pin_current = ui_kit::table_min_width(ui, &leading) <= ui.available_width() * 0.5;
@@ -344,7 +348,7 @@ impl Comparison {
                         row.cell(|ui| {
                             let Some(input) = trial.inputs.get_mut(index) else { return };
                             let id = ui.make_persistent_id(("trial", opening, trial.id, &r.name));
-                            let bad = invalid(input);
+                            let bad = invalid(r, input);
                             let response = ui_kit::cell_editor(ui, id, input, &r.unit, bad);
                             scenario::publish_target(&format!("variants:{}:{}", trial.id, r.name), response.rect);
                             let completed = !is_text_param(r) && super::complete(ui, &response, input);
@@ -374,18 +378,18 @@ impl Comparison {
                 });
                 for t in &self.trials {
                     row.cell(|ui| {
-                        let label = t.status();
+                        let label = t.status(&self.rows);
                         ui_kit::text(ui, label, ui_kit::Text::MonoCell).backing_on_hover_text(label);
                     });
                 }
             });
-            if self.trials.iter().any(|t| t.problem().is_some()) {
+            if self.trials.iter().any(|t| t.problem(&self.rows).is_some()) {
                 table.row(ui, "problem", false, |row| {
                     row.cell(|ui| ui_kit::text(ui, tr!("variants.problem"), ui_kit::Text::MonoCell));
                     row.cell(|_| ());
                     for t in &self.trials {
                         row.cell(|ui| {
-                            if let Some(problem) = t.problem() {
+                            if let Some(problem) = t.problem(&self.rows) {
                                 ui_kit::text(ui, &problem, ui_kit::Text::MonoCell).backing_on_hover_text(&problem);
                             }
                         });
@@ -422,9 +426,21 @@ impl Comparison {
             ui_kit::text(ui, e, ui_kit::Text::Error("variants_error"));
         }
         for t in &self.trials {
-            ui.push_id(t.id, |ui| t.details(ui));
+            ui.push_id(t.id, |ui| t.details(ui, &self.rows));
         }
     }
+}
+
+fn parameter_column(ui: &egui::Ui, names: f32) -> ui_kit::Column<'static> {
+    let mut parameter = ui_kit::Column::new(tr!("variants.parameter"), 1.0).min_content_width(names).frozen();
+    // A wide name alone can unpin the entire group. Include the frame and the
+    // gap after the frozen column, even when the heading is wider than its cells.
+    let overhead = ui_kit::table_min_width(ui, &[]);
+    let room = (ui.available_width() - overhead) * 0.5 - solidcraft_theme::Tokens::get().space_8;
+    if ui_kit::table_min_width(ui, std::slice::from_ref(&parameter)) - overhead > room {
+        parameter = parameter.manual_width(Some(room.max(1.0)));
+    }
+    parameter
 }
 
 fn incomplete(m: &Value) -> bool {
@@ -452,8 +468,8 @@ fn metric(ui: &mut egui::Ui, metrics: Option<&Value>, key: &str) {
 
 impl Trial {
     // Put the first failure in its column. The full list below also fits a narrow panel.
-    fn problem(&self) -> Option<String> {
-        if self.rejected || self.inputs.iter().any(|e| invalid(e)) {
+    fn problem(&self, rows: &[Row]) -> Option<String> {
+        if self.rejected || self.invalid(rows) {
             return Some(tr!("variants.limit").to_owned());
         }
         let r = self.result.as_ref()?;
@@ -461,11 +477,15 @@ impl Trial {
         if let (Some(name), Some(reason)) = (failed["name"].as_str(), failed["error"].as_str()) {
             return Some(format!("{name} · {reason}"));
         }
+        let joint = &r["diagnostics"]["joints_lost"][0];
+        if let (Some(name), Some(why)) = (joint["name"].as_str(), joint["why"].as_str()) {
+            return Some(format!("{name} · {why}"));
+        }
         r["error"].as_str().map(str::to_owned)
     }
 
-    fn status(&self) -> &'static str {
-        if self.rejected || self.inputs.iter().any(|e| invalid(e)) {
+    fn status(&self, rows: &[Row]) -> &'static str {
+        if self.rejected || self.invalid(rows) {
             return tr!("variants.invalid");
         }
         let Some(r) = &self.result else {
@@ -482,13 +502,13 @@ impl Trial {
         }
     }
 
-    fn details(&self, ui: &mut egui::Ui) {
+    fn details(&self, ui: &mut egui::Ui, rows: &[Row]) {
         let title = self.title();
         let note = |ui: &mut egui::Ui, text: &str, warning: bool| {
             let style = if warning { ui_kit::Text::Hint("variant_note") } else { ui_kit::Text::Error("variant_problem") };
             ui_kit::text(ui, &format!("{title} · {text}"), style);
         };
-        if self.rejected || self.inputs.iter().any(|e| invalid(e)) {
+        if self.rejected || self.invalid(rows) {
             note(ui, tr!("variants.limit"), false);
         }
         let Some(r) = &self.result else { return };
@@ -509,5 +529,54 @@ impl Trial {
                 note(ui, &format!("{name} · {why}"), kind == "warned");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variants_accept_empty_text_beside_a_number_but_reject_an_empty_number() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"span","expression":"24 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name":"label","expression":"''","unit":"text"})).unwrap();
+        h.app.run("solid.box", json!({"length":"span","width":12,"height":6})).unwrap();
+        let all = super::super::rows(&mut h.app);
+        let span = all.iter().find(|r| r.name == "span").unwrap();
+        let label = all.iter().find(|r| r.name == "label").unwrap();
+        let mut c = Comparison::new(&h.app.session, vec![span, label]);
+        c.fill_first_row(&["32 mm", " "]);
+        for trial in &mut c.trials {
+            trial.inputs[1].clear();
+        }
+        let doc = &h.app.session.doc;
+        assert_eq!(c.trials[0].changes(doc, &c.rows).unwrap()["label"], "''");
+        assert!(c.trials[0].problem(&c.rows).is_none());
+        assert_eq!(c.trials[1].status(&c.rows), tr!("variants.invalid"));
+        assert!(c.trials[1].changes(doc, &c.rows).is_none());
+        c.start(&mut h.app, None).unwrap();
+        assert!(!c.poll(&mut h.app, &h.ctx));
+        assert!(c.trials[0].ready());
+        let volume = c.trials[0].result.as_ref().unwrap()["metrics"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 2304.0).abs() < 1e-6);
+        assert_eq!(c.trials[0].status(&c.rows), tr!("variants.ok"));
+        assert!(!c.trials[1].ready());
+        c.start(&mut h.app, Some(0)).unwrap();
+        assert!(c.poll(&mut h.app, &h.ctx));
+        assert_eq!(h.app.session.doc.text_param("label").unwrap().text, "");
+    }
+
+    #[test]
+    fn variants_leave_half_a_narrow_table_for_scrolling_trials() {
+        let h = crate::scenario::Harness::new();
+        let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(400.0);
+            let overhead = ui_kit::table_min_width(ui, &[]);
+            let width = ui_kit::table_min_width(ui, &[parameter_column(ui, 210.0)]) - overhead;
+            assert!(width >= solidcraft_theme::Tokens::get().form_label_width);
+            assert!(width + solidcraft_theme::Tokens::get().space_8 <= (400.0 - overhead) * 0.5);
+        });
     }
 }

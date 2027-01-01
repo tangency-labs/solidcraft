@@ -3766,6 +3766,37 @@ fn a_parameter_change_that_leaves_a_mate_in_conflict_says_which_and_by_how_much(
     assert_eq!(many["mate_warnings"].as_array().map(Vec::len), Some(1), "{many}");
 }
 
+#[test]
+fn parameter_variants_reject_a_new_mate_conflict_but_allow_an_existing_one() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    let conflict = json!({"G": "8 mm"});
+    let report = run(
+        &mut s,
+        "inspect.parameter_variants",
+        json!({"variants": [
+            {"name": "conflict", "set": conflict}, {"name": "fits", "set": {"G": "5 mm"}}
+        ]}),
+    );
+    let failed = &report["results"][0];
+    assert_eq!(failed["ok"], false, "{report}");
+    assert!(failed["metrics"].is_null());
+    let joint = &failed["diagnostics"]["joints_lost"][0];
+    assert_eq!(joint["name"], "D2");
+    assert!(joint["why"].as_str().is_some_and(|why| why.contains("6.0000 mm")), "{joint}");
+    assert_eq!(report["results"][1]["ok"], true);
+    let Err(error) = s.scratch().prepare_parameter_variant(&conflict) else { panic!("conflicting trial was accepted") };
+    let error = error.to_string();
+    assert!(error.contains("D2") && error.contains("6.0000 mm"), "{error}");
+    assert_eq!(expr_of(&mut s, "G"), "5 mm");
+
+    // An ordinary parameter change can leave this conflict in the starting design.
+    run(&mut s, "parameters.change", json!({"changes": conflict}));
+    s.scratch().prepare_parameter_variant(&json!({"G": "8 mm"})).unwrap();
+    s.prepare_parameter_variant(&json!({"G": "5 mm"})).unwrap();
+}
+
 /// A mate that was saved failing or in conflict is no news of the first change after the design is
 /// opened, whose joints nothing has solved yet (#43993); one that this change breaks is.
 #[test]
