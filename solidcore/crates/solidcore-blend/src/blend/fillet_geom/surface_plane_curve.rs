@@ -484,6 +484,10 @@ pub fn surface_plane_curve(
     let dom = surf.natural_uv_domain_with_nurb(k)?;
     let mut end_uv = [Point2::new(0.0, 0.0); 2];
     let mut end_x = [start, end];
+    // where the surface's evaluation clamps uv into a domain, an end solved past that domain's
+    // side is the side's own point: the solve saw the side's point and partials there, while
+    // a blend's point by its definition is read past the side, off the plane (#41144)
+    let evaluated = surf.evaluation_domain(k)?;
     for (((uv, x), &p), at_end) in end_uv
         .iter_mut()
         .zip(end_x.iter_mut())
@@ -497,6 +501,9 @@ pub fn surface_plane_curve(
         } else {
             false
         };
+        if let Some(side) = evaluated.as_ref().filter(|_| ok) {
+            *uv = side.clamp_point(*uv);
+        }
         let on = surf.evaluate_point(k, *uv)?;
         if !ok || on.distance(p) > tol || (p - origin).dot(normal).abs() > tol {
             return Err(SolidError::blend(

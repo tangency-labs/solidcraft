@@ -1,0 +1,47 @@
+{
+  "en": {
+    "measure.enclosed_area": "Enclosed area",
+    "measure.enclosed_hint": "pick every edge of a closed loop",
+    "measure.enclosed_option": "Area inside several edges"
+  },
+  "ar": {
+    "measure.enclosed_area": "المساحة المحصورة",
+    "measure.enclosed_hint": "اختر كل حواف حلقة مغلقة",
+    "measure.enclosed_option": "المساحة داخل عدة حواف"
+  },
+  "de": {
+    "measure.enclosed_area": "Eingeschlossene Fläche",
+    "measure.enclosed_hint": "alle Kanten einer geschlossenen Schleife wählen",
+    "measure.enclosed_option": "Fläche innerhalb mehrerer Kanten"
+  },
+  "he": {
+    "measure.enclosed_area": "שטח כלוא",
+    "measure.enclosed_hint": "בחרו את כל הקצוות של לולאה סגורה",
+    "measure.enclosed_option": "השטח שבתוך כמה קצוות"
+  },
+  "ja": {
+    "measure.enclosed_area": "囲まれた面積",
+    "measure.enclosed_hint": "閉じたループのエッジをすべて選択",
+    "measure.enclosed_option": "複数のエッジで囲まれた面積"
+  },
+  "ko": {
+    "measure.enclosed_area": "둘러싸인 면적",
+    "measure.enclosed_hint": "닫힌 루프의 모서리를 모두 선택",
+    "measure.enclosed_option": "여러 모서리로 둘러싸인 면적"
+  },
+  "vi": {
+    "measure.enclosed_area": "Diện tích bao kín",
+    "measure.enclosed_hint": "chọn mọi cạnh của một vòng khép kín",
+    "measure.enclosed_option": "Diện tích bên trong nhiều cạnh"
+  },
+  "zh": {
+    "measure.enclosed_area": "围成的面积",
+    "measure.enclosed_hint": "选择闭合环的所有边",
+    "measure.enclosed_option": "多条边围成的面积"
+  },
+  "fr": {
+    "measure.enclosed_area": "Aire délimitée",
+    "measure.enclosed_hint": "choisissez toutes les arêtes d'une boucle fermée",
+    "measure.enclosed_option": "Aire à l'intérieur de plusieurs arêtes"
+  }
+}

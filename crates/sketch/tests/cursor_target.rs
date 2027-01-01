@@ -63,6 +63,50 @@ fn circle_oracle_all_directions_and_large_targets() {
     }
 }
 
+/// #38367: an arm of length 10 turns about the origin, and carries a corner of two sides of 8, one
+/// upright and one level, that are symmetric about a line from the arm's end. Every pose of the arm
+/// moves that line. The arm's end comes to the point of its circle nearest the cursor in one call,
+/// as it does without the symmetry: (12, 16) is 20 from the origin, so (6, 8).
+#[test]
+fn an_arm_that_carries_a_mirror_axis_reaches_the_cursor() {
+    for by_line in [false, true] {
+        let mut sk = Sketch::new();
+        let arm = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let up = sk.add_point(Vec2::new(10.0, 8.0), None).unwrap();
+        let along = sk.add_point(Vec2::new(18.0, 0.0), None).unwrap();
+        let half = 18.0_f64.sqrt();
+        let tip = sk.add_point(Vec2::new(10.0 + half, half), None).unwrap();
+        let link = sk.add_line_pts(0, arm, None).unwrap();
+        let upright = sk.add_line_pts(arm, up, None).unwrap();
+        let level = sk.add_line_pts(arm, along, None).unwrap();
+        let axis = sk.add_line_pts(arm, tip, None).unwrap();
+        for kind in [
+            ConstraintKind::Distance { p: 0, q: arm, value: 10.0 },
+            ConstraintKind::Distance { p: arm, q: up, value: 8.0 },
+            ConstraintKind::Distance { p: arm, q: tip, value: 6.0 },
+            ConstraintKind::Vertical { l: upright },
+            ConstraintKind::Horizontal { l: level },
+            ConstraintKind::Symmetric { p: up, q: along, l: axis },
+        ] {
+            sk.add_constraint(kind, None).unwrap();
+        }
+        assert!(solve(&mut sk).ok());
+        let target = Vec2::new(12.0, 16.0);
+        let moved = if by_line {
+            move_line_towards(&mut sk, link, Vec2::X, target, 1.25, None, |_, _| true)
+        } else {
+            move_point_towards(&mut sk, arm, target, 1.25, None, |_, _| true)
+        };
+        assert!(moved);
+        for (point, want) in
+            [(arm, Vec2::new(6.0, 8.0)), (up, Vec2::new(6.0, 16.0)), (along, Vec2::new(14.0, 8.0)), (tip, Vec2::new(6.0 + half, 8.0 + half))]
+        {
+            let at = sk.points[point].pos;
+            assert!(at.dist(want) < 1e-4, "by line {by_line}: {at:?}, not {want:?}");
+        }
+    }
+}
+
 #[test]
 fn fixed_axis_and_rejected_candidates_keep_design_constraints() {
     let mut sk = Sketch::new();

@@ -1,0 +1,225 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 30.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 12.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                20.0,
+                6.0,
+                18.0
+              ],
+              "start": [
+                -20.0,
+                6.0,
+                18.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                20.0,
+                16.0,
+                18.0
+              ],
+              "start": [
+                20.0,
+                6.0,
+                18.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -20.0,
+                16.0,
+                18.0
+              ],
+              "start": [
+                20.0,
+                16.0,
+                18.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -20.0,
+                6.0,
+                18.0
+              ],
+              "start": [
+                -20.0,
+                16.0,
+                18.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b9"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b12"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 2
+            }
+          ]
+        },
+        "kind": "chamfer",
+        "sizes": [
+          1.0
+        ],
+        "turn": "mitre"
+      }
+    }
+  ],
+  "case": "36165-chamfer-an-upright-edge-beside-a-cylinder-seam",
+  "expected": {
+    "body_count": 1,
+    "method": "The shaft R10 x 30 less the flat y >= 6 over its top 12 mm: 3000 pi - 12 (100 acos(0.6) - 48) = 8888.023699. The chamfer's feet lie 1 mm from the edge: at (7, 6) on the flat and at the chord 1 round the wall. It takes off their triangle with the edge and the wall's circular segment on that chord, 0.4228393 mm2, over the edge's 12 mm: 5.074071.",
+    "shells": 1,
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#36165"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "valid": true,
+    "volume_mm3": 8882.94962782153,
+    "what": "a shaft with a flat over its top 12 mm, one upright edge of the flat chamfered 1 mm, the cylinder's seam 1.74 degrees outside that edge: the shaft below the flat must stay"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "36165-chamfer-an-upright-edge-beside-a-cylinder-seam.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b12"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#36165"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "a shaft with a flat over its top 12 mm, one upright edge of the flat chamfered 1 mm, the cylinder's seam 1.74 degrees outside that edge: the shaft below the flat must stay",
+  "why_not": []
+}

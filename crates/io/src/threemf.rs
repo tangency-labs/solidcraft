@@ -2,13 +2,15 @@
 //! `[Content_Types].xml`, `_rels/.rels` and the model part `3D/3dmodel.model`.
 //!
 //! Writing: one mesh object per body (shared vertices, outward winding), named after the body,
-//! one build item each, colours as base materials. Objects with face tags also carry, per
-//! triangle, the B-rep face it lies on (`ft:face`, SolidCraft's face-tag namespace; spec:
-//! docs/formats/3mf-face-tags.md) and are written at full `f64`
+//! one build item each, colours as base materials. A body that is another one moved ([`MeshCopy`])
+//! is an object that places the other's mesh with a component transform. Objects with face tags
+//! also carry, per triangle, the B-rep face it lies on (`ft:face`, SolidCraft's face-tag
+//! namespace; spec: docs/formats/3mf-face-tags.md) and are written at full `f64`
 //! precision so the receiver gets the tessellation exactly. Reading: every build item becomes one mesh
 //! (components flattened with their transforms), converted to millimetres. Components and build
 //! items may name an object in another model part of the package (`p:path`, the 3MF Production
-//! extension, which slicers use for multi-part projects); those parts are read too. Only the root
+//! extension, which slicers use for multi-part projects); those parts are read too. A body's
+//! colour comes from base materials or from a colour group (the Materials extension). Only the root
 //! model's build counts (readers must ignore the others), and a part that can't be read fails
 //! only the placements that need it. Bodies are named after their objects; a slicer project whose
 //! objects have no name in the model names them in its settings (Bambu Studio's
@@ -16,7 +18,7 @@
 //! entry counts, model parts, mesh sizes and component nesting are capped.
 
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 
@@ -35,11 +37,16 @@ const MAX_PART: u64 = 1 << 30;
 const MAX_ENTRIES: usize = 10_000;
 /// Most vertices or triangles in one file.
 const MAX_ELEMENTS: usize = 20_000_000;
+/// The most different triangle property attributes held while one object is read: past this many,
+/// its triangles are not said to show one colour.
+const MAX_PROPS: usize = 256;
 /// A placement can require an object definition, a component reference and a
 /// build item. Bound the model records across all parts before flattening.
 const MAX_MODEL_RECORDS: usize = 3 * solidcraft_doc::MAX_PLACEMENTS;
 const MAX_COMPONENT_DEPTH: usize = 16;
 const MAX_XML_DEPTH: usize = 256;
+/// A number in a transform reaches less than this.
+const MAX_TRANSFORM: f64 = 1e12;
 
 const CORE_NS: &str = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
 const MODEL_REL: &str = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel";
@@ -83,6 +90,35 @@ impl MeshObject {
     /// No colour, see-through or face look of its own.
     fn plain(&self) -> bool {
         self.color.is_none() && self.transparency <= 0.0 && self.looks.is_empty()
+    }
+}
+
+/// An object written as another object's mesh, moved ([`write_3mf_placed`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MeshCopy {
+    /// The index of the object whose mesh it is, which is no copy itself.
+    pub of: usize,
+    /// The rigid motion from that object to this one, as 3MF writes a transform.
+    pub transform: [f64; 12],
+}
+
+impl MeshCopy {
+    /// Object `of` moved by the column-major matrix `m`. `None` when `m` is no rotation and
+    /// translation: slicers differ in how they read a mirroring transform, so a mirrored body
+    /// keeps a mesh of its own.
+    pub(crate) fn new(of: usize, m: &solidcraft_doc::Mat) -> Option<Self> {
+        // Moving no mesh at all only asks whether the matrix is a rigid motion.
+        solidcraft_kernel::placed_mesh(&solidcraft_geom::Mesh::default(), m)?;
+        let [x, y, z, t] = m;
+        // `+ 0.0` turns -0 into 0.
+        let transform = [x[0], x[1], x[2], y[0], y[1], y[2], z[0], z[1], z[2], t[0], t[1], t[2]].map(|v| v + 0.0);
+        transform.iter().all(|v| v.abs() < MAX_TRANSFORM).then_some(MeshCopy { of, transform })
+    }
+
+    /// The component that places the mesh, its numbers in the shortest form that reads back exactly.
+    fn component(&self) -> String {
+        let t = self.transform.map(|v| v.to_string()).join(" ");
+        format!("    <component objectid=\"{}\" transform=\"{t}\"/>\n", self.of + 2)
     }
 }
 
@@ -547,6 +583,20 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
 /// fewer than two objects is not made: those objects are built on their own, as every object not
 /// in a part is.
 pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)], parts_as: PartsAs) -> String {
+    model_xml_placed(objects, &BTreeMap::new(), parts, metadata, parts_as)
+}
+
+/// [`model_xml_parts_as`], with `copies`: the objects, by index, that are another object's mesh
+/// moved. Of such an object only the name is read; it is written as an object of that name with
+/// that mesh as its one component, or in a part as a component of the part. With copies, parts
+/// are written as components.
+fn model_xml_placed(
+    objects: &[MeshObject],
+    copies: &BTreeMap<usize, MeshCopy>,
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    parts_as: PartsAs,
+) -> String {
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let ft = if objects.iter().any(MeshObject::tagged) { format!(" xmlns:ft=\"{FACE_TAGS_NS}\"") } else { String::new() };
@@ -568,8 +618,12 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
     if colored {
         x.push_str("  <basematerials id=\"1\">\n");
         let mut n = 0usize;
-        for o in objects {
+        for (k, o) in objects.iter().enumerate() {
             first.push(n);
+            // a copy has the colours of the mesh it places
+            if copies.contains_key(&k) {
+                continue;
+            }
             let _ =
                 writeln!(x, "   <base name=\"{}\" displaycolor=\"{}\"/>", esc(&o.name), display(o.color.unwrap_or([0.7, 0.7, 0.7]), o.transparency));
             n += 1;
@@ -599,7 +653,8 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
         }
         kept_parts.push((name, kept));
     }
-    let one_mesh = |members: &[usize]| parts_as == PartsAs::OneMesh && members.iter().all(|&k| objects.get(k).is_some_and(|o| !o.tagged()));
+    let one_mesh =
+        |members: &[usize]| parts_as == PartsAs::OneMesh && copies.is_empty() && members.iter().all(|&k| objects.get(k).is_some_and(|o| !o.tagged()));
     let mut merged = vec![false; objects.len()];
     for (_, kept) in kept_parts.iter().filter(|(_, kept)| one_mesh(kept)) {
         for &k in kept {
@@ -609,8 +664,9 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
         }
     }
     for (k, o) in objects.iter().enumerate() {
-        // a member of a part written as one mesh is written in that part's object only
-        if merged.get(k).copied().unwrap_or(false) {
+        // a member of a part written as one mesh is written in that part's object only, and a
+        // copy after the meshes (a component refers back)
+        if merged.get(k).copied().unwrap_or(false) || copies.contains_key(&k) {
             continue;
         }
         let id = k + 2;
@@ -643,6 +699,12 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
         }
         x.push_str("    </triangles>\n   </mesh>\n  </object>\n");
     }
+    for (k, copy) in copies {
+        if let (Some(o), Some(false)) = (objects.get(*k), in_part.get(*k)) {
+            let _ = writeln!(x, "  <object id=\"{}\" type=\"model\" name=\"{}\">", k + 2, esc(&o.name));
+            let _ = writeln!(x, "   <components>\n{}   </components>\n  </object>", copy.component());
+        }
+    }
     // Each part an object after the meshes it names (a component refers back), built in their
     // place; the meshes in it are not built on their own.
     let mut built: Vec<usize> = Vec::new();
@@ -655,7 +717,12 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
             let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\">", esc(name));
             x.push_str("   <components>\n");
             for &k in kept {
-                let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+                match copies.get(&k) {
+                    Some(copy) => x.push_str(&copy.component()),
+                    None => {
+                        let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+                    }
+                }
             }
             x.push_str("   </components>\n  </object>\n");
         }
@@ -737,6 +804,19 @@ pub fn write_3mf_parts_as(
     thumbnail: Option<&[u8]>,
     parts_as: PartsAs,
 ) -> Result<Vec<u8>> {
+    write_3mf_placed(objects, &BTreeMap::new(), parts, metadata, thumbnail, parts_as)
+}
+
+/// [`write_3mf_parts_as`], with the objects that are another object's mesh moved
+/// ([`model_xml_placed`]).
+pub(crate) fn write_3mf_placed(
+    objects: &[MeshObject],
+    copies: &BTreeMap<usize, MeshCopy>,
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    thumbnail: Option<&[u8]>,
+    parts_as: PartsAs,
+) -> Result<Vec<u8>> {
     if objects.is_empty() {
         return Err(IoError::Empty);
     }
@@ -753,7 +833,7 @@ pub fn write_3mf_parts_as(
     let rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n{thumbnail_rel}</Relationships>\n"
     );
-    let model = model_xml_parts_as(objects, parts, metadata, parts_as);
+    let model = model_xml_placed(objects, copies, parts, metadata, parts_as);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let package = [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())];
     for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))) {
@@ -896,10 +976,40 @@ fn parse_vertex_attrs_checked(e: &BytesStart<'_>) -> Option<(f64, f64, f64)> {
     Some((x?, y?, z?))
 }
 
+/// A triangle's property attributes: the group `pid` names and each corner's index in it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Props {
+    pid: Option<u32>,
+    p: [Option<usize>; 3],
+    /// One of them is there and is not a number: the triangle says no colour.
+    malformed: bool,
+}
+
+impl Props {
+    fn read(&mut self, name: &[u8], a: &Attribute<'_>) {
+        let corner = match name {
+            b"pid" => None,
+            b"p1" => Some(0),
+            b"p2" => Some(1),
+            b"p3" => Some(2),
+            _ => return,
+        };
+        let Some(value) = parse_attr_u32(a) else {
+            self.malformed = true;
+            return;
+        };
+        match corner.and_then(|c| self.p.get_mut(c)) {
+            Some(slot) => *slot = usize::try_from(value).ok(),
+            None => self.pid = Some(value),
+        }
+    }
+}
+
 /// Stream `<triangle v1="…" v2="…" v3="…"/>` attributes into stack locals with zero heap
 /// allocations on well-formed tags, matching [`attrs`] semantics on all edge cases.
-fn parse_triangle_attrs(e: &BytesStart<'_>) -> Option<[u32; 3]> {
+fn parse_triangle_attrs(e: &BytesStart<'_>) -> Option<([u32; 3], Props)> {
     let (mut v1, mut v2, mut v3) = (None, None, None);
+    let mut props = Props::default();
     let mut seen: [&[u8]; 8] = [&[]; 8];
     let mut it = e.attributes();
     it.with_checks(false);
@@ -916,24 +1026,25 @@ fn parse_triangle_attrs(e: &BytesStart<'_>) -> Option<[u32; 3]> {
             b"v1" => v1 = parse_attr_u32(&a),
             b"v2" => v2 = parse_attr_u32(&a),
             b"v3" => v3 = parse_attr_u32(&a),
-            _ => {}
+            name => props.read(name, &a),
         }
     }
-    Some([v1?, v2?, v3?])
+    Some(([v1?, v2?, v3?], props))
 }
 
 #[cold]
-fn parse_triangle_attrs_checked(e: &BytesStart<'_>) -> Option<[u32; 3]> {
+fn parse_triangle_attrs_checked(e: &BytesStart<'_>) -> Option<([u32; 3], Props)> {
     let (mut v1, mut v2, mut v3) = (None, None, None);
+    let mut props = Props::default();
     for a in e.attributes().flatten() {
         match a.key.local_name().as_ref() {
             b"v1" => v1 = parse_attr_u32(&a),
             b"v2" => v2 = parse_attr_u32(&a),
             b"v3" => v3 = parse_attr_u32(&a),
-            _ => {}
+            name => props.read(name, &a),
         }
     }
-    Some([v1?, v2?, v3?])
+    Some(([v1?, v2?, v3?], props))
 }
 
 /// Row-vector affine transform `[m00 m01 m02 m10 … m32]` (3MF order).
@@ -944,7 +1055,7 @@ fn parse_xf(s: Option<&String>) -> Result<Xf> {
     let Some(s) = s else { return Ok(IDENTITY) };
     let v: Vec<f64> = s
         .split_whitespace()
-        .map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite() && x.abs() < 1e12))
+        .map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite() && x.abs() < MAX_TRANSFORM))
         .collect::<Option<_>>()
         .ok_or_else(|| IoError::Invalid(format!("3MF: bad transform `{s}`")))?;
     let mut m = IDENTITY;
@@ -1000,6 +1111,10 @@ struct Object {
     triangles: Vec<[u32; 3]>,
     components: Vec<Ref>,
     material: Option<(u32, usize)>,
+    /// The one colour all the triangles show, as bytes ([`triangles_colour`]).
+    shown: Option<[u8; 4]>,
+    /// The triangles show more than one colour, which one body cannot keep.
+    painted: bool,
 }
 
 /// One model part. Positions and translations are in millimetres (converted with the part's
@@ -1008,8 +1123,16 @@ struct Object {
 #[derive(Default)]
 struct Model {
     objects: BTreeMap<u32, Object>,
-    materials: HashMap<u32, Vec<Option<[f32; 3]>>>,
+    /// Each base material's colour and alpha, as bytes.
+    materials: HashMap<u32, Vec<Option<[u8; 4]>>>,
     build: Vec<Ref>,
+    /// The slice stacks of the slice extension, which are not read: their `vertex` elements are
+    /// 2D points of a layer, not the vertices of a mesh.
+    slice_stacks: usize,
+    /// `<m:texture2dgroup>` elements of the materials extension, which are not read.
+    texture_groups: usize,
+    /// `<b:beamlattice>` elements of the beam lattice extension, which are not read.
+    beam_lattices: usize,
 }
 
 /// The model parts of a package by key: the root model's key, the parts read, the parts that are
@@ -1028,10 +1151,20 @@ impl Package {
     }
 }
 
-/// A `displaycolor` (`#RRGGBB` or `#RRGGBBAA`, sRGB) as 0–1 fractions; its alpha isn't read.
+/// A `displaycolor`, or a colour group's `color` (`#RRGGBB` or `#RRGGBBAA`, sRGB) as bytes, opaque without an alpha.
+fn rgba(s: &str) -> Option<[u8; 4]> {
+    let ([r, g, b], a) = solidcraft_color::hex::parse(s.trim())?;
+    Some([r, g, b, a.unwrap_or(u8::MAX)])
+}
+
+/// A colour channel byte as a 0–1 fraction.
+fn fraction(v: u8) -> f32 {
+    f32::from(v) / 255.0
+}
+
+#[cfg(test)]
 fn color(s: &str) -> Option<[f32; 3]> {
-    let (rgb, _) = solidcraft_color::hex::parse(s.trim())?;
-    Some(rgb.map(|v| f32::from(v) / 255.0))
+    rgba(s).map(|[r, g, b, _]| [r, g, b].map(fraction))
 }
 
 fn unit_mm(u: &str) -> Option<f64> {
@@ -1061,8 +1194,14 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
     let mut depth = 0usize;
     let mut cur: Option<(u32, Object)> = None;
     let mut cur_mat: Option<u32> = None;
+    // The different property attributes of the current object's triangles, at most `MAX_PROPS`,
+    // and whether there were more.
+    let mut props = BTreeSet::new();
+    let mut more_props = false;
     let mut elements = 0usize;
     let mut seen_model = false;
+    // Inside a slice stack, whose elements are not read.
+    let mut in_slice_stack = false;
     loop {
         let ev = rd.read_event().map_err(|e| IoError::Invalid(format!("3MF model XML: {e}")))?;
         let (e, empty) = match &ev {
@@ -1072,11 +1211,20 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                 depth = depth.saturating_sub(1);
                 match end.local_name().as_ref() {
                     b"object" => {
-                        if let Some((id, o)) = cur.take() {
+                        if let Some((id, mut o)) = cur.take() {
+                            // A part defines its materials before the objects that use them.
+                            match triangles_colour(&m, &o, &props) {
+                                Ok(shown) if !more_props => o.shown = shown,
+                                // Past [`MAX_PROPS`] not every property was kept, so one colour
+                                // among the kept ones is not shown to be the only one.
+                                Ok(_) => {}
+                                Err(Painted) => o.painted = true,
+                            }
                             m.objects.insert(id, o);
                         }
                     }
-                    b"basematerials" => cur_mat = None,
+                    b"basematerials" | b"colorgroup" => cur_mat = None,
+                    b"slicestack" => in_slice_stack = false,
                     _ => {}
                 }
                 continue;
@@ -1095,7 +1243,20 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
             return bad("model too large");
         }
         let tag = e.local_name();
+        if in_slice_stack {
+            continue;
+        }
         match tag.as_ref() {
+            b"slicestack" => {
+                m.slice_stacks += 1;
+                in_slice_stack = !empty;
+            }
+            b"texture2dgroup" => {
+                m.texture_groups += 1;
+            }
+            b"beamlattice" => {
+                m.beam_lattices += 1;
+            }
             b"vertex" => {
                 let Some((_, o)) = cur.as_mut() else { return bad("vertex outside an object") };
                 if o.positions.len() >= MAX_ELEMENTS {
@@ -1110,7 +1271,12 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                     return bad("too many triangles");
                 }
                 let Some(tri) = parse_triangle_attrs(e) else { return bad("triangle without v1, v2, v3") };
-                o.triangles.push(tri);
+                o.triangles.push(tri.0);
+                if props.len() < MAX_PROPS || props.contains(&tri.1) {
+                    props.insert(tri.1);
+                } else {
+                    more_props = true;
+                }
             }
             b"model" => {
                 let a = attrs(e);
@@ -1131,7 +1297,22 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
             b"base" => {
                 if let Some(g) = cur_mat.and_then(|g| m.materials.get_mut(&g)) {
                     let a = attrs(e);
-                    g.push(a.get("displaycolor").and_then(|c| color(c)));
+                    g.push(a.get("displaycolor").and_then(|c| rgba(c)));
+                }
+            }
+            // A colour group (the Materials extension) is named by `pid` and indexed by `pindex` as
+            // base materials are: a part's resources share one numbering. One without an id can't be
+            // named, so it is passed over.
+            b"colorgroup" => {
+                let id = attrs(e).get("id").and_then(|v| v.trim().parse::<u32>().ok());
+                if let Some(gid) = id {
+                    m.materials.insert(gid, Vec::new());
+                }
+                cur_mat = id.filter(|_| !empty);
+            }
+            b"color" => {
+                if let Some(g) = cur_mat.and_then(|g| m.materials.get_mut(&g)) {
+                    g.push(attrs(e).get("color").and_then(|c| rgba(c)));
                 }
             }
             b"object" => {
@@ -1153,6 +1334,8 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                     m.objects.insert(oid, o);
                 } else {
                     cur = Some((oid, o));
+                    props.clear();
+                    more_props = false;
                 }
             }
             b"component" => {
@@ -1281,7 +1464,35 @@ fn slicer_names(xml: &[u8]) -> std::result::Result<HashMap<u32, String>, String>
     Ok(names)
 }
 
-/// Append object `id` of model part `part` (and its components) placed by `xf` to `out`.
+/// The one colour all the triangles of `o` show, as bytes, where their attributes `props` give one.
+/// A triangle with a `p1` takes that entry of its `pid` group (the object's group without one), and
+/// each corner its own `p2` or `p3`; any other has the object's colour. [`Painted`] where they show
+/// more than one.
+fn triangles_colour(m: &Model, o: &Object, props: &BTreeSet<Props>) -> std::result::Result<Option<[u8; 4]>, Painted> {
+    let entry = |group: u32, index: usize| m.materials.get(&group).and_then(|g| g.get(index).copied().flatten());
+    let own = o.material.and_then(|(g, i)| entry(g, i));
+    let mut colours = BTreeSet::new();
+    for props in props {
+        let group = props.pid.or(o.material.map(|(g, _)| g));
+        for corner in props.p {
+            colours.insert(match (props.p[0], group) {
+                _ if props.malformed => None,
+                (Some(first), Some(group)) => entry(group, corner.unwrap_or(first)),
+                _ => own,
+            });
+        }
+        if colours.len() > 1 {
+            return Err(Painted);
+        }
+    }
+    Ok(colours.into_iter().next().flatten())
+}
+
+/// The triangles of an object show more than one colour.
+struct Painted;
+
+/// Append object `id` of model part `part` (and its components) placed by `xf` to `out`. `true`
+/// when one of them has triangles of more than one colour.
 fn flatten<'a>(
     pkg: &'a Package,
     part: &'a str,
@@ -1290,7 +1501,7 @@ fn flatten<'a>(
     out: &mut MeshObject,
     stack: &mut Vec<(&'a str, u32)>,
     total: &mut usize,
-) -> Result<()> {
+) -> Result<bool> {
     // Loops are keyed by (part, object): parts number their objects on their own, so object 1 of
     // the root placing object 1 of another part is no loop.
     if stack.contains(&(part, id)) {
@@ -1350,16 +1561,27 @@ fn flatten<'a>(
         }
         out.triangles.push(if flip { [q[0], q[2], q[1]] } else { q });
     }
-    if out.color.is_none() {
-        out.color = o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten()));
+    let look = o.shown.or_else(|| o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten())));
+    if out.color.is_none()
+        && let Some([r, g, b, _]) = look
+    {
+        out.color = Some([r, g, b].map(fraction));
+    }
+    // A body has one look, so it is see-through only as far as its least see-through mesh, and
+    // opaque with a mesh that names no colour.
+    if !used.is_empty() {
+        let through = look.map_or(0.0, |[.., a]| 1.0 - fraction(a));
+        // No vertices before this object's: it is the body's first mesh.
+        out.transparency = if base == 0 { through } else { out.transparency.min(through) };
     }
     stack.push((part, id));
+    let mut painted = o.painted;
     for c in &o.components {
         // Without `p:path` a component is in the part that names it, not in the root.
-        flatten(pkg, c.part.as_ref().map_or(part, |p| p.key.as_str()), c.id, &compose(&c.xf, xf), out, stack, total)?;
+        painted |= flatten(pkg, c.part.as_ref().map_or(part, |p| p.key.as_str()), c.id, &compose(&c.xf, xf), out, stack, total)?;
     }
     stack.pop();
-    Ok(())
+    Ok(painted)
 }
 
 /// Meshes of a 3MF package (one per build item, in millimetres) and warnings.
@@ -1448,14 +1670,29 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let Some(model) = pkg.parts.get(&pkg.root) else { return bad("no root model") };
     let mut out = Vec::new();
     let mut warnings = Vec::new();
+    let slice_stacks: usize = pkg.parts.values().map(|m| m.slice_stacks).sum();
+    if slice_stacks > 0 {
+        warnings.push(format!("{slice_stacks} slice stack(s) of the 3MF slice extension are not read: a body comes from the meshes of the objects"));
+    }
+    let texture_groups: usize = pkg.parts.values().map(|m| m.texture_groups).sum();
+    if texture_groups > 0 {
+        warnings.push(format!("{texture_groups} texture group(s) of the 3MF materials extension are not read: bodies keep their solid colour"));
+    }
+    let beam_lattices: usize = pkg.parts.values().map(|m| m.beam_lattices).sum();
+    if beam_lattices > 0 {
+        warnings.push(format!("{beam_lattices} beam lattice(s) of the 3MF beam lattice extension are not read: only triangle meshes are imported"));
+    }
+    let leading_notes = warnings.len();
     let mut total = 0usize;
     // Bodies of root model objects without a name of their own: (index in `out`, object id).
     let mut unnamed = Vec::new();
+    let mut painted_bodies = 0usize;
     for (k, item) in model.build.iter().enumerate() {
         let part = item.part.as_ref().map_or(pkg.root.as_str(), |p| p.key.as_str());
         let mut mo = MeshObject::default();
         match flatten(&pkg, part, item.id, &item.xf, &mut mo, &mut Vec::new(), &mut total) {
-            Ok(()) if !mo.triangles.is_empty() => {
+            Ok(painted) if !mo.triangles.is_empty() => {
+                painted_bodies += usize::from(painted);
                 let name = pkg.parts.get(part).and_then(|m| m.objects.get(&item.id)).map(|o| o.name.trim().to_string()).filter(|n| !n.is_empty());
                 if name.is_none() && part == pkg.root {
                     unnamed.push((out.len(), item.id));
@@ -1463,9 +1700,12 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
                 mo.name = name.unwrap_or_else(|| format!("Mesh{}", k + 1));
                 out.push(mo);
             }
-            Ok(()) => warnings.push(format!("build item {} has no triangles", k + 1)),
+            Ok(_) => warnings.push(format!("build item {} has no triangles", k + 1)),
             Err(e) => warnings.push(format!("build item {}: {e}", k + 1)),
         }
+    }
+    if painted_bodies > 0 {
+        warnings.push(format!("{painted_bodies} body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"));
     }
     // A slicer project names its objects in its settings (#3858). Those are read only when a body
     // needs a name, within what the model parts left of the budget, and settings that can't be
@@ -1490,7 +1730,16 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
         }
     }
     if out.is_empty() {
-        return bad(warnings.first().cloned().unwrap_or_else(|| "no meshes to build".into()));
+        // Extension notes lead `warnings` when present; the build-item failure itself comes after
+        // them, and both are said.
+        let notes = warnings[..leading_notes].join("; ");
+        let message = match (warnings.get(leading_notes), notes.is_empty()) {
+            (Some(failure), false) => format!("{failure} ({notes})"),
+            (Some(failure), true) => failure.clone(),
+            (None, false) => notes,
+            (None, true) => "no meshes to build".into(),
+        };
+        return bad(message);
     }
     Ok((out, warnings))
 }
@@ -1592,7 +1841,8 @@ pub(crate) mod tests {
         // Read back: Loose, then the part with every triangle of its members.
         let bytes = write_3mf_parts_as(&objects, &parts, &[], None, PartsAs::OneMesh).unwrap();
         let (read, warnings) = read_3mf(&bytes).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        // The part is one mesh of two colours, and reads back as one body with one of them.
+        assert_eq!(warnings, ["1 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
         assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
         assert_eq!(read[1].triangles.len(), 8);
         // Loose has no colour of its own and takes none from the file's base materials.
@@ -1612,6 +1862,44 @@ pub(crate) mod tests {
         assert_eq!(model_xml_parts_as(&tagged, &parts, &[], PartsAs::OneMesh), model_xml_parts(&tagged, &parts, &[]));
     }
 
+    /// #34441: a copy is an object of its own name whose component is the mesh it repeats, moved;
+    /// in a part it is a component of the part. Neither adds a mesh or a colour. The motion is a
+    /// quarter turn about Z and a move by (100, 0.1, -3): (x, y, z) goes to
+    /// (100 - y, x + 0.1, z - 3).
+    #[test]
+    fn a_copy_places_the_mesh_it_repeats() {
+        let turn = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.1, -3.0, 1.0]];
+        let mut red = tetra("Red");
+        red.color = Some([1.0, 0.0, 0.0]);
+        let named = |name: &str| MeshObject { name: name.into(), ..Default::default() };
+        // the copy comes before the mesh it repeats: the mesh is still written first
+        let objects = [named("Copy <1>"), red.clone(), tetra("Lid"), named("Red:2"), named("Lid:2")];
+        let copies: BTreeMap<usize, MeshCopy> = [(0, 1), (3, 1), (4, 2)].into_iter().map(|(k, of)| (k, MeshCopy::new(of, &turn).unwrap())).collect();
+        let parts = [("Box:2".to_string(), vec![3, 4])];
+        let x = model_xml_placed(&objects, &copies, &parts, &[], PartsAs::Components);
+        assert_eq!((x.matches("<mesh>").count(), x.matches("<base ").count()), (2, 2), "{x}");
+        assert!(x.contains("<component objectid=\"3\" transform=\"0 1 0 -1 0 0 0 0 1 100 0.1 -3\"/>"), "{x}");
+        let bytes = write_3mf_placed(&objects, &copies, &parts, &[], None, PartsAs::Components).unwrap();
+        let (read, warnings) = read_3mf(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Copy <1>", "Red", "Lid", "Box:2"]);
+        let moved: Vec<Vec3> = red.positions.iter().map(|p| Vec3::new(100.0 - p.y, p.x + 0.1, p.z - 3.0)).collect();
+        assert_eq!((&read[0].positions, &read[0].triangles, read[0].color), (&moved, &red.triangles, red.color));
+        assert_eq!((&read[1].positions, read[1].color, read[2].color), (&red.positions, red.color, None));
+        assert_eq!((read[3].positions.len(), read[3].triangles.len()), (8, 8));
+
+        // A mirroring, a scaling and a move no reader takes are no copy.
+        let mut mirror = turn;
+        mirror[2][2] = -1.0;
+        let mut twice = solidcraft_doc::IDENTITY;
+        twice[0][0] = 2.0;
+        let mut far = solidcraft_doc::IDENTITY;
+        far[3][0] = 1e12;
+        for m in [mirror, twice, far] {
+            assert_eq!(MeshCopy::new(0, &m), None, "{m:?}");
+        }
+    }
+
     /// A see-through object writes its alpha; triangles of faces with colours of their own
     /// point at their entries.
     #[test]
@@ -1627,6 +1915,44 @@ pub(crate) mod tests {
         assert_eq!(model.matches("p1=\"1\"").count(), 1, "{model}");
     }
 
+    /// The alpha a see-through object is written with reads back as its transparency.
+    #[test]
+    fn a_see_through_colour_reads_back_see_through() {
+        let mut t = tetra("T");
+        t.color = Some([1.0, 0.0, 0.0]);
+        t.transparency = 0.5;
+        let mut solid = tetra("S");
+        solid.color = Some([0.0, 1.0, 0.0]);
+        let (read, _) = read_3mf(&write_3mf(&[t, solid]).unwrap()).unwrap();
+        assert!((read[0].transparency - 0.5).abs() < 0.01, "{}", read[0].transparency);
+        assert_eq!((read[0].color, read[1].color, read[1].transparency), (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), 0.0));
+    }
+
+    /// A body placing meshes of different materials is see-through only when all of them are, in
+    /// whichever order the file lists them.
+    #[test]
+    fn a_body_with_an_opaque_member_reads_back_opaque() {
+        let mesh = "<mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/>\
+                    </vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh>";
+        let body = |id: u32, a: u32, b: u32| {
+            format!("<object id=\"{id}\"><components><component objectid=\"{a}\"/><component objectid=\"{b}\"/></components></object>")
+        };
+        let model = format!(
+            "<model unit=\"millimeter\" xmlns=\"{CORE_NS}\"><resources><basematerials id=\"1\">\
+             <base name=\"glass\" displaycolor=\"#FF000080\"/><base name=\"paint\" displaycolor=\"#00FF00\"/></basematerials>\
+             <object id=\"2\" pid=\"1\" pindex=\"0\">{mesh}</object><object id=\"3\" pid=\"1\" pindex=\"1\">{mesh}</object>\
+             <object id=\"4\">{mesh}</object>{}{}{}{}</resources>\
+             <build><item objectid=\"5\"/><item objectid=\"6\"/><item objectid=\"7\"/><item objectid=\"8\"/></build></model>",
+            body(5, 2, 3),
+            body(6, 3, 2),
+            body(7, 2, 4),
+            body(8, 2, 2),
+        );
+        let (read, _) = read_3mf(&package_bytes(&[("3D/3dmodel.model", model.as_bytes())])).unwrap();
+        let through: Vec<bool> = read.iter().map(|o| o.transparency > 0.0).collect();
+        assert_eq!(through, [false, false, false, true]);
+    }
+
     /// A display colour reads as `#RRGGBB` or `#RRGGBBAA` with spaces around it, and nothing
     /// else does: `from_str_radix` alone would read `+F` as 15.
     #[test]
@@ -1636,6 +1962,137 @@ pub(crate) mod tests {
         for bad in ["#+F0000", "#0000+F", "FF0000", "#FF00", "#FF0000F"] {
             assert_eq!(color(bad), None, "{bad}");
         }
+    }
+
+    /// A body takes its colour from a colour group (the Materials extension) as from base materials:
+    /// `pid` names the group and `pindex` the colour in it, the first when it is left out. A group
+    /// without an id, an index past its end and a colour that can't be read leave the body plain.
+    #[test]
+    fn a_body_takes_its_colour_from_a_colour_group() {
+        let object = |id: u32, look: &str| tet_object(id, "", 1.0).replacen(" type=", &format!(" {look} type="), 1);
+        let model = format!(
+            r##"<?xml version="1.0"?><model unit="millimeter" xmlns="{CORE_NS}" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"><resources><m:colorgroup><m:color color="#123456"/></m:colorgroup><m:colorgroup id="1"><m:color color="#FF0000FF"/><m:color color="#0000FF"/><m:color color="blue"/></m:colorgroup><basematerials id="2"><base name="g" displaycolor="#00FF00"/></basematerials>{}</resources><build>{}</build></model>"##,
+            [
+                (10, r#"pid="1""#),
+                (11, r#"pid="1" pindex="1""#),
+                (12, r#"pid="2" pindex="0""#),
+                (13, r#"pid="1" pindex="2""#),
+                (14, r#"pid="1" pindex="9""#),
+                (15, "")
+            ]
+            .map(|(id, look)| object(id, look))
+            .concat(),
+            [10, 11, 12, 13, 14, 15].map(|id| format!(r#"<item objectid="{id}"/>"#)).concat(),
+        );
+        let (objects, warnings) = read_3mf(&package(&model, None)).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let colors: Vec<_> = objects.iter().map(|o| o.color).collect();
+        assert_eq!(colors, [Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0]), Some([0.0, 1.0, 0.0]), None, None, None]);
+    }
+
+    /// A body has one colour, so an import says how many bodies lose the colours of their faces.
+    #[test]
+    fn a_body_with_faces_of_several_colours_is_named_in_a_warning() {
+        // A tetrahedron of its object's colour, one triangle of it painted with entry `p1`.
+        let object = |id: u32, p1: &str| {
+            tet_object(id, "", 1.0).replacen(" type=", r#" pid="1" pindex="0" type="#, 1).replacen(r#"v3="1""#, &format!(r#"v3="1" p1="{p1}""#), 1)
+        };
+        // Two painted bodies, one of them placing its painted mesh as a component; and one whose
+        // painted triangle has the colour of the rest.
+        let model = format!(
+            r##"<?xml version="1.0"?><model unit="millimeter" xmlns="{CORE_NS}"><resources><basematerials id="1"><base name="red" displaycolor="#FF0000"/><base name="blue" displaycolor="#0000FF"/><base name="red too" displaycolor="#FF0000"/></basematerials>{}{}<object id="5"><components><component objectid="2"/></components></object></resources><build><item objectid="2"/><item objectid="3"/><item objectid="5"/></build></model>"##,
+            object(2, "1"),
+            object(3, "2"),
+        );
+        let (objects, warnings) = read_3mf(&package(&model, None)).unwrap();
+        assert_eq!(objects.len(), 3);
+        assert_eq!(warnings, ["2 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
+    }
+
+    /// More different triangle properties than are kept are no colours lost by themselves: the
+    /// warning needs two colours among them.
+    #[test]
+    fn many_triangle_properties_of_one_colour_raise_no_warning() {
+        let count = MAX_PROPS + 4;
+        // Each triangle names an entry of its own; `second` is the colour of every other entry.
+        let read = |second: &str| {
+            let bases: String =
+                (0..count).map(|i| format!(r#"<base name="m{i}" displaycolor="{}"/>"#, if i % 2 == 0 { "#FF0000" } else { second })).collect();
+            let triangles: String = (0..count).map(|i| format!(r#"<triangle v1="0" v2="1" v3="2" p1="{i}"/>"#)).collect();
+            let model = format!(
+                r#"<?xml version="1.0"?><model unit="millimeter" xmlns="{CORE_NS}"><resources><basematerials id="1">{bases}</basematerials><object id="2" pid="1" pindex="0"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles>{triangles}</triangles></mesh></object></resources><build><item objectid="2"/></build></model>"#
+            );
+            read_3mf(&package(&model, None)).unwrap().1
+        };
+        assert_eq!(read("#FF0000"), Vec::<String>::new());
+        assert_eq!(read("#0000FF"), ["1 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
+    }
+
+    /// A triangle's own `pid` and `p1` colour it in place of its object's (Core specification,
+    /// triangle properties). A body takes one colour: the one all its triangles show, or else its
+    /// object's.
+    #[test]
+    fn a_body_takes_the_colour_all_its_triangles_show() {
+        // The four triangles of a tetrahedron, each with its own attributes.
+        let object = |id: u32, look: &str, tris: [&str; 4]| {
+            let mut x = tet_object(id, "", 1.0).replacen(" type=", &format!(" {look} type="), 1);
+            for (v, a) in [
+                (r#"v1="0" v2="2" v3="1""#, tris[0]),
+                (r#"v1="0" v2="1" v3="3""#, tris[1]),
+                (r#"v1="1" v2="2" v3="3""#, tris[2]),
+                (r#"v1="0" v2="3" v3="2""#, tris[3]),
+            ] {
+                x = x.replacen(v, &format!("{v} {a}"), 1);
+            }
+            x
+        };
+        let read = |objects: &[String], ids: &[u32]| {
+            let model = format!(
+                r##"<?xml version="1.0"?><model unit="millimeter" xmlns="{CORE_NS}"><resources><basematerials id="1"><base name="grey" displaycolor="#808080"/><base name="red" displaycolor="#FF0000"/><base name="blue" displaycolor="#0000FF"/><base name="red too" displaycolor="#FF0000"/><base name="clear red" displaycolor="#FF000080"/></basematerials>{}</resources><build>{}</build></model>"##,
+                objects.concat(),
+                ids.iter().map(|id| format!(r#"<item objectid="{id}"/>"#)).collect::<String>(),
+            );
+            read_3mf(&package(&model, None)).unwrap()
+        };
+        let grey = Some([128.0 / 255.0; 3].map(|v: f64| v as f32));
+        let (red, blue) = (Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0]));
+        let grey_object = r#"pid="1" pindex="0""#;
+        // All red: over a grey object, with no object colour, by the object's group alone (`p1`),
+        // through two entries of the same red, and with corners that all say so.
+        let (objects, warnings) = read(
+            &[
+                object(2, grey_object, [r#"pid="1" p1="1""#; 4]),
+                object(3, "", [r#"pid="1" p1="1""#; 4]),
+                object(4, grey_object, [r#"p1="1""#; 4]),
+                object(5, grey_object, [r#"p1="1""#, r#"p1="3""#, r#"p1="1""#, r#"p1="3""#]),
+                object(6, grey_object, [r#"p1="1" p2="3" p3="1""#; 4]),
+            ],
+            &[2, 3, 4, 5, 6],
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objects.iter().map(|o| o.color).collect::<Vec<_>>(), [red; 5]);
+        // A see-through red on every triangle makes the body see-through.
+        let (objects, _) = read(&[object(2, grey_object, [r#"p1="4""#; 4])], &[2]);
+        assert_eq!(objects[0].color, red);
+        assert!((objects[0].transparency - 127.0 / 255.0).abs() < 1e-6, "{}", objects[0].transparency);
+        // Several colours keep the object's: two on the triangles, one triangle left to a blue
+        // object, and corners that differ. A group that isn't there, or a property that is not a number,
+        // colours nothing.
+        let (objects, warnings) = read(
+            &[
+                object(2, grey_object, [r#"p1="1""#, r#"p1="2""#, r#"p1="1""#, r#"p1="1""#]),
+                object(3, r#"pid="1" pindex="2""#, [r#"p1="1""#, "", r#"p1="1""#, r#"p1="1""#]),
+                object(4, grey_object, [r#"p1="1" p2="2" p3="1""#; 4]),
+                object(5, grey_object, [r#"pid="9" p1="1""#; 4]),
+                object(6, grey_object, [r#"pid="x" p1="1""#; 4]),
+                object(7, grey_object, [r#"p1="1" p2="x""#; 4]),
+                object(8, grey_object, [r#"p1="1" p3="-1""#; 4]),
+            ],
+            &[2, 3, 4, 5, 6, 7, 8],
+        );
+        assert_eq!(objects.iter().map(|o| o.color).collect::<Vec<_>>(), [grey, blue, grey, grey, grey, grey, grey]);
+        // The first three show several colours; the others show none.
+        assert_eq!(warnings, ["3 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
     }
 
     /// A package of these parts (name, contents).
@@ -2189,6 +2646,63 @@ pub(crate) mod tests {
         assert!(o.positions.iter().all(|p| p.z >= 20.0 - 1e-9 && p.z <= 30.0 + 1e-9));
         let v6: f64 = o.triangles.iter().map(|t| o.positions[t[0] as usize].dot(o.positions[t[1] as usize].cross(o.positions[t[2] as usize]))).sum();
         assert!((v6 / 6.0 - 2.0 * 1000.0 / 6.0).abs() < 1e-6, "{}", v6 / 6.0);
+    }
+
+    /// The slice extension's stacks hold 2D `vertex` elements, one set a layer: they are not the
+    /// vertices of a mesh. A package with a stack beside a mesh gives the mesh and says the stack
+    /// was left out; it was refused as `vertex outside an object`.
+    #[test]
+    fn a_slice_stack_is_left_out_and_said() {
+        let stack = r#"<s:slicestack id="7" zbottom="0"><s:slice ztop="0.5"><s:vertices><s:vertex x="0" y="0"/><s:vertex x="1" y="0"/><s:vertex x="1" y="1"/></s:vertices><s:polygon startv="0"><s:segment v2="1"/><s:segment v2="2"/><s:segment v2="0"/></s:polygon></s:slice></s:slicestack>"#;
+        let model = |extensions: &str, resources: &str| {
+            format!(
+                r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:s="http://schemas.microsoft.com/3dmanufacturing/slice/2015/07"{extensions}><resources>{resources}</resources><build><item objectid="1"/></build></model>"#
+            )
+        };
+        let note = "1 slice stack(s) of the 3MF slice extension are not read";
+        for extensions in ["", r#" requiredextensions="s""#, r#" recommendedextensions="s""#] {
+            let (objs, warnings) = read_3mf(&package(&model(extensions, &format!("{stack}{}", tet_object(1, "Tet", 1.0))), None)).unwrap();
+            assert_eq!((objs.len(), objs[0].triangles.len()), (1, 4), "{extensions}");
+            assert!((volume(&objs[0]) - 1.0 / 6.0).abs() < 1e-12, "{extensions}");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].starts_with(note), "{warnings:?}");
+        }
+        // A stack after the object, and one with nothing in it, count too.
+        let (objs, warnings) =
+            read_3mf(&package(&model("", &format!("{}{stack}<s:slicestack id=\"8\"/>", tet_object(1, "Tet", 1.0))), None)).unwrap();
+        assert_eq!(objs.len(), 1);
+        assert!(warnings[0].starts_with("2 slice stack(s) of the 3MF slice extension"), "{warnings:?}");
+        // An object that is only a stack gives no mesh, and the error says what was left out.
+        let error = read_3mf(&package(&model(r#" requiredextensions="s""#, &format!("{stack}<object id=\"1\" slicestackid=\"7\"/>")), None))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(note), "{error}");
+        // A build item that names an object the package does not have keeps its own cause in the error.
+        let error =
+            read_3mf(&package(&model("", "<s:slicestack id=\"8\"/>").replace("objectid=\"1\"", "objectid=\"9\""), None)).unwrap_err().to_string();
+        assert!(error.contains("missing object 9") && error.contains(note), "{error}");
+        // A vertex that is no part of a stack is still one outside an object.
+        let error = read_3mf(&package(&model("", r#"<vertex x="0" y="0" z="0"/>"#), None)).unwrap_err().to_string();
+        assert!(error.contains("vertex outside an object"), "{error}");
+    }
+
+    #[test]
+    fn left_out_texture_and_beamlattice_warnings_and_multi_note_errors() {
+        let model = |resources: &str, item_id: u32| {
+            format!(
+                r#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02" xmlns:b="http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02"><resources>{resources}</resources><build><item objectid="{item_id}"/></build></model>"#
+            )
+        };
+        // Texture groups and beam lattices emit left-out warnings alongside a valid object.
+        let extras = r#"<m:texture2dgroup id="10" texid="1"/><b:beamlattice radius="1" minlength="0.1"/>"#;
+        let (objs, warnings) = read_3mf(&package(&model(&format!("{extras}{}", tet_object(1, "Tet", 1.0)), 1), None)).unwrap();
+        assert_eq!(objs.len(), 1);
+        assert!(warnings.iter().any(|w| w.contains("1 texture group(s)")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("1 beam lattice(s)")), "{warnings:?}");
+
+        // Multiple leading notes with a failing build item preserve the build-item cause and both notes.
+        let err = read_3mf(&package(&model(extras, 9), None)).unwrap_err().to_string();
+        assert!(err.contains("missing object 9") && err.contains("1 texture group(s)") && err.contains("1 beam lattice(s)"), "{err}");
     }
 
     #[test]

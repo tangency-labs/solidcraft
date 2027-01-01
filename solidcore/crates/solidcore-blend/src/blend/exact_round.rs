@@ -1034,6 +1034,10 @@ pub struct KeptRound {
     pub radius: f64,
     /// A point of its axis.
     pub centre: V3,
+    /// It runs along an arc about its supports' common axis (the circle class), not a line:
+    /// the class reads each support's quadric and the ball's offset from it where the ball
+    /// touches it (`centre` dropped onto the support), not at the middle of its box.
+    pub arc: bool,
 }
 
 /// A corner face of a body built from [`corner_face`], for [`keep_definitions`]: the face, its
@@ -1049,7 +1053,8 @@ pub struct KeptCorner {
 }
 
 /// Each round's and corner's face of `b` given the definition the fillet sessions give theirs:
-/// a round, the exact round of the line class on its two planes (#2485); a corner, the ball's
+/// a round, the exact round of the line class on its two planes, or of the circle class on
+/// its plane and its cylinder (#2485); a corner, the ball's
 /// corner on its sphere bounded by its loop's curves (#2357); each certified on its face's net,
 /// as the sessions certify theirs.
 ///
@@ -1077,7 +1082,22 @@ pub fn keep_definitions(
         for ((&f, uv), offset) in round.supports.iter().zip(&mut uv).zip(&mut offsets) {
             let face = b.face(f)?;
             let surface = face.surface.as_ref().ok_or_else(missing)?;
-            *uv = face.uv_domain.evaluate(0.5, 0.5);
+            *uv = if round.arc {
+                // where the ball touches it: a curved support's offset from the ball's centre
+                // is the radius there only
+                let drop = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+                    k,
+                    centre,
+                    &face.uv_domain,
+                    &crate::surface::surface::p5::DropPointOptions::default(),
+                )?;
+                if !drop.success {
+                    return Err(missing());
+                }
+                drop.result_uv
+            } else {
+                face.uv_domain.evaluate(0.5, 0.5)
+            };
             let at = surface.evaluate_point(k, *uv)?;
             let normal = surface.evaluate_normal(k, *uv, KnotSide::Left, KnotSide::Left)?;
             *offset = (centre - at).dot(normal);
@@ -1094,8 +1114,36 @@ pub fn keep_definitions(
             ball_on_collapsed: false,
             radii_can_change: false,
         };
-        let definition =
-            ExactRound::create(k, ExactClass::Line, [s0, s1], round.radius, None, inputs)?;
+        let class = if round.arc {
+            ExactClass::Circle
+        } else {
+            ExactClass::Line
+        };
+        let definition = ExactRound::create(k, class, [s0, s1], round.radius, None, inputs)?;
+        let surface = b
+            .face_mut(round.face)?
+            .surface
+            .as_mut()
+            .ok_or_else(missing)?;
+        // a round along an arc held as its torus is held as the fillet sessions hold the
+        // circle class's rounds: the surface of revolution its net is (the section turned about
+        // the axis, the same net and parameters), which its record keeps with its definition
+        if round.arc
+            && matches!(
+                surface.kind(),
+                crate::surface::surface::SurfaceKind::Torus(_)
+            )
+        {
+            let form = crate::blend::fillet_section::station::as_b_spline(k, surface)?
+                .ok_or_else(missing)?
+                .into_owned();
+            let mut revolution =
+                crate::surface::implicit::AnalyticSupport::derive_revolution(k, &form)?;
+            // the face owns it as it owned the torus, at the face's tolerance
+            revolution.set_owner(surface.set_owner(None));
+            *surface = revolution;
+            b.sync_face_surface_tolerance(round.face)?;
+        }
         let surface = b
             .face_mut(round.face)?
             .surface
@@ -1521,6 +1569,8 @@ pub fn surface_points(surface: &Surface, nurbs: Option<&Surface>) -> Option<Vec<
 pub fn is_plane(surface: &Surface) -> bool {
     Plane::of(surface).is_some()
 }
+
+pub mod chain;
 
 #[cfg(test)]
 mod tests;

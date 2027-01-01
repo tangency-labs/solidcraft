@@ -8,6 +8,7 @@
 //! `_p3`); each lives in its own submodule and adds methods to the types of
 //! [`p1`].
 
+mod face_definitions;
 pub mod p1;
 pub mod p2;
 pub mod p3;

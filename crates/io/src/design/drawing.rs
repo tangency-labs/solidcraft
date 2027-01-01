@@ -26,7 +26,7 @@ use solidcraft_doc::format::DRAWING;
 use solidcraft_doc::{Document, ids};
 
 use super::{PackageReader, PackageWriter, VERSION, invalid, is_design_container};
-use crate::{IoError, MAX_DESIGN_BYTES, Result};
+use crate::{IoError, MAX_DESIGN_BYTES, Result, without_byte_order_mark};
 
 /// The part a drawing container keeps its drawing in.
 const DRAWING_PART: &str = "drawing.json";
@@ -52,7 +52,7 @@ pub fn file_kind(bytes: &[u8]) -> Result<FileKind> {
     struct Format {
         format: Option<String>,
     }
-    let format = serde_json::from_slice::<Format>(bytes).ok().and_then(|f| f.format);
+    let format = serde_json::from_slice::<Format>(without_byte_order_mark(bytes)).ok().and_then(|f| f.format);
     Ok(if format.is_some_and(|f| DRAWING.version_of(&f).is_some()) { FileKind::Drawing } else { FileKind::Design })
 }
 
@@ -92,7 +92,7 @@ pub fn read_drawing(bytes: &[u8]) -> Result<Drawing> {
     if file_kind(bytes)? == FileKind::Design {
         return Err(IoError::Invalid("this file is a SolidCraft design, not a drawing: open it as a design".into()));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| IoError::Invalid("drawing file is not UTF-8 JSON".into()))?;
+    let text = std::str::from_utf8(without_byte_order_mark(bytes)).map_err(|_| IoError::Invalid("drawing file is not UTF-8 JSON".into()))?;
     Ok(Drawing::from_json(text)?)
 }
 

@@ -5,6 +5,7 @@
 
 /// Tools that are one command: the tool reads as that command's label.
 pub const TOOL_COMMANDS: &[(&str, &str)] = &[
+    ("checkpoint", "edit.checkpoint"),
     ("crash_reports", "diagnostics.crash_reports"),
     ("export", "file.export"),
     ("inspect_design", "document.inspect"),
@@ -12,6 +13,7 @@ pub const TOOL_COMMANDS: &[(&str, &str)] = &[
     ("new_design", "file.new"),
     ("open", "doc.open"),
     ("redo", "edit.redo"),
+    ("restore_checkpoint", "edit.restore_checkpoint"),
     ("save", "file.save"),
     ("set_parameter", "parameters.change"),
     ("undo", "edit.undo"),
@@ -30,11 +32,15 @@ pub const MESSAGE_TOOLS: &[&str] = &[
     "body_topology",
     "call_command",
     "cancel",
+    "capture_views",
     "check_parameters",
     "compare_picture",
+    "conjure_mode",
+    "cross_section",
     "describe_command",
     "documents",
     "execute",
+    "finalize_part",
     "find_commands",
     "list_commands",
     "pending",
@@ -46,6 +52,20 @@ pub const MESSAGE_TOOLS: &[&str] = &[
     "skill_reference",
     "version",
 ];
+
+/// What a script uses in place of a tool of [`MESSAGE_TOOLS`], where commands do the same: an
+/// agent that sends the tool's name as a command is told them (#38024).
+pub fn commands_instead(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "body_topology" => "`model.edges` {body} and `model.faces` {body}",
+        "check_parameters" => "`inspect.parameter_variants` {variants: [{name, set}]}",
+        "compare_picture" => "`inspect.compare_picture` {reference}",
+        "describe_command" => "`engine.describe` {command}",
+        "documents" => "`document.list`",
+        "find_commands" | "list_commands" => "`engine.commands`",
+        _ => return None,
+    })
+}
 
 /// The command a tool stands for, when it is one.
 pub fn tool_command(tool: &str) -> Option<&'static str> {

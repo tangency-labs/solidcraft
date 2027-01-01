@@ -364,12 +364,12 @@ mod tests {
                             let image = egui::ColorImage::from_rgba_premultiplied([64, 64], tinted.data());
                             for role in ["ink", "active-2", "active-3"] {
                                 assert!(
-                                    image.pixels.contains(&role_colour(role, look)),
+                                    image.pixels().contains(&role_colour(role, look)),
                                     "{role}, dark={dark}/{vision:?}: retain separate face and outline colours"
                                 );
                             }
                             for role in ["passive-2", "passive-3"] {
-                                assert!(!image.pixels.contains(&role_colour(role, look)), "{role}: bin faces must take the red ramp");
+                                assert!(!image.pixels().contains(&role_colour(role, look)), "{role}: bin faces must take the red ramp");
                             }
                         }
                     }

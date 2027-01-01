@@ -76,6 +76,31 @@ fn revolve_with_world_x_off_the_profile_plane_suggests_sketch_x() {
     check_sketch_axis_suggestion("YZ", "X", "x");
 }
 
+/// An axis a hair off the sketch plane still lies in it for every practical purpose: a
+/// construction axis from a converted mesh carried about 1.6e-6 rad of tilt, and the revolve
+/// refused it where an exact in-plane axis would have turned (#37140). Tilted and exact agree,
+/// and a tilt a user could mean is still refused.
+#[test]
+fn revolve_accepts_an_axis_a_hair_off_the_sketch_plane() {
+    // p0..p1 on XY from x 10 to 20: about the Y line through the origin, 2 pi x 15 x 100.
+    let ring = 2.0 * PI * 15.0 * 100.0;
+    let axis = |z: f64| json!({"origin": [0, 0, 0], "dir": [0, 1, z]});
+
+    let mut s = rectangular_profile("XY");
+    run(&mut s, "solid.revolve", json!({"sketch": "ProfileSketch", "angle": "360 deg", "operation": "new", "axis": axis(0.0)}));
+    assert!(rel(volume(&mut s), ring) < 1e-9, "exact: {}", volume(&mut s));
+
+    let mut s = rectangular_profile("XY");
+    run(&mut s, "solid.revolve", json!({"sketch": "ProfileSketch", "angle": "360 deg", "operation": "new", "axis": axis(1.6e-6)}));
+    assert!(rel(volume(&mut s), ring) < 1e-9, "tilted: {}", volume(&mut s));
+
+    let mut s = rectangular_profile("XY");
+    let err = s
+        .execute("solid.revolve", &json!({"sketch": "ProfileSketch", "angle": "360 deg", "operation": "new", "axis": axis(0.001)}))
+        .expect_err("a tilt a user could mean is refused");
+    assert!(err.to_string().ends_with("the revolve axis does not lie in the sketch plane"), "{err}");
+}
+
 #[test]
 fn revolve_with_world_z_off_the_profile_plane_has_no_sketch_axis_suggestion() {
     let mut s = rectangular_profile("XY");
@@ -104,6 +129,50 @@ fn revolve_world_axis_hint_is_omitted_for_crossing_profiles() {
         let err = s.execute("solid.revolve", &json!({"sketch": "ProfileSketch", "axis": world})).unwrap_err();
         assert!(err.to_string().ends_with(&format!("the {world} axis does not lie in the sketch plane")), "{plane}, {world}: {err}");
     }
+}
+
+/// What Revolve says of a 20 mm high rectangle on XZ from x = `left` to 10 mm, turned about Z in a
+/// design of `units`: a whole turn, or a turn `to` a plane. The design's unit is set after the
+/// sketch is drawn in millimetres.
+fn turned_about_z(left: f64, units: &str, to: Option<Value>) -> Result<Session, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "ProfileSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [left, 0.0], "p1": [10.0, 20.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    std::sync::Arc::make_mut(&mut s.doc).units = units.into();
+    let mut params = json!({"sketch": "ProfileSketch", "axis": "Z"});
+    if let Some(to) = to {
+        params["to"] = to;
+    }
+    match s.execute("solid.revolve", &params) {
+        Ok(_) => Ok(s),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// A profile past the revolve axis is refused with how far past it reaches and near which point of
+/// the sketch, in the design's unit (#36199). Every point of the rectangle's left edge is as far
+/// past, so either corner may be named.
+#[test]
+fn a_profile_past_the_axis_is_refused_with_how_far_and_where_in_the_designs_unit() {
+    // A plane the turn ends at, which does not hold the axis.
+    let plane = || Some(json!({"plane": {"origin": [0, 2, 0], "normal": [0, 1, 0]}}));
+    let mm = ["(-3, 0)", "(-3, 20)"];
+    // 3 / 25.4 = 0.118110236..., 20 / 25.4 = 0.787401574...
+    let inch = ["(-0.11811024, 0)", "(-0.11811024, 0.78740157)"];
+    for (left, units, to, reach, corners) in [
+        (-3.0, "mm", None, "3 mm", mm),
+        (-3.0, "mm", plane(), "3 mm", mm),
+        (-0.0002, "mm", None, "0.0002 mm", ["(-0.0002, 0)", "(-0.0002, 20)"]),
+        (-3.0, "in", None, "0.11811024 in", inch),
+        (-3.0, "in", plane(), "0.11811024 in", inch),
+    ] {
+        let said = turned_about_z(left, units, to).err().unwrap_or_default();
+        let wanted = corners.map(|at| format!("the profile crosses the revolve axis: it reaches {reach} past it, near {at}"));
+        assert!(wanted.iter().any(|w| said.ends_with(w.as_str())), "{left} mm in {units}: {said:?}");
+    }
+    let mut s = turned_about_z(-0.00005, "mm", None).expect("within the snap reach of the axis");
+    assert!(rel(volume(&mut s), PI * 100.0 * 20.0) < 1e-6, "{}", volume(&mut s));
 }
 
 #[test]

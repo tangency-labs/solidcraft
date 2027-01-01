@@ -228,6 +228,8 @@ fn touch(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::settings_section(ui, "pen_touch", tr!(app, "prefs.pen.touch"), |ui| {
         let touch = setting::touchscreen_navigation(app, ui).backing_on_hover_text(tr!("nav.touchscreen.help"));
         crate::scenario::publish_target("prefs:touchscreen_navigation", touch.rect);
+        let pad = setting::number_pad(app, ui);
+        crate::scenario::publish_target("prefs:number_pad", pad.rect);
         let twist = setting::touch_twist_turns(app, ui);
         crate::scenario::publish_target("prefs:touch_twist_turns", twist.rect);
         if app.preferences.touch_twist_turns {
@@ -276,6 +278,7 @@ fn buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
         PenButton::Barrel => caps.barrel,
         PenButton::Side => caps.side,
         PenButton::Eraser => caps.eraser,
+        PenButton::Hold => caps.pen,
     };
     let shown: Vec<PenButton> = PenButton::ALL.into_iter().filter(|&b| has(b) || app.preferences.pen_buttons.contains_key(&b)).collect();
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {

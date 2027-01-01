@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/offset-round-just-into-hole-refused-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated block with a hole, a round and an Offset Face, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

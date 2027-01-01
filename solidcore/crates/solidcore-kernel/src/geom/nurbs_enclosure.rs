@@ -615,8 +615,11 @@ pub fn knot_cuts(
     }
     let mut at = vec![lo];
     let mut prev = f64::NAN;
-    for &x in knots {
-        if x > lo && x < hi && x != prev {
+    let inside = knots
+        .get(knots.partition_point(|&x| x <= lo)..knots.partition_point(|&x| x < hi))
+        .unwrap_or(&[]);
+    for &x in inside {
+        if x != prev {
             if below_continuity(knots, p, x, continuity) {
                 return Err(refused(
                     "a box crosses a knot line where the face or curve is not continuous enough",
@@ -725,7 +728,9 @@ pub fn partials_hull(mut h: Partials<Ivl>, p: &Partials<Ivl>, lk: usize) -> Part
 /// its multiplicity. [`knot_cuts`] refuses a crossed line by it, and the cell path's
 /// trigger reads it, so the two cannot drift apart.
 pub fn below_continuity(knots: &[f64], p: usize, x: f64, continuity: usize) -> bool {
-    let m = knots.iter().filter(|&&y| y == x).count();
+    let m = knots
+        .partition_point(|&y| y <= x)
+        .saturating_sub(knots.partition_point(|&y| y < x));
     p.checked_sub(m).is_none_or(|c| c < continuity)
 }
 

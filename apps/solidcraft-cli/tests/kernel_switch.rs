@@ -47,7 +47,7 @@ fn a_design_rebuilds_on_the_kernel_switched_to_and_back_on_solidcore() {
     let _back = OnSolidcore::hold();
     asked::offer(vec![Arc::new(Elsewhere)]);
     assert!(held_kernel::offered().contains(&"elsewhere"));
-    let mut s = solidcraft_engine_app::session();
+    let mut s = crate::cli_support::session();
     s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     let faces = |s: &solidcraft_engine::Session| s.model.state().body("Plate").map(|b| b.body.face_count());
     assert_eq!(faces(&s), Some(6));
@@ -81,7 +81,7 @@ fn a_design_rebuilds_on_the_kernel_switched_to_and_back_on_solidcore() {
 fn a_design_rebuilt_on_the_loopback_is_its_and_back_on_solidcore_is_solidcores() {
     let _back = OnSolidcore::hold();
     asked::offer(vec![Arc::new(solidcraft_engine::kernel::loopback::LoopbackKernel)]);
-    let mut s = solidcraft_engine_app::session();
+    let mut s = crate::cli_support::session();
     s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     let held_by = |s: &solidcraft_engine::Session| s.model.state().body("Plate").and_then(|b| b.body.held_body().map(|h| h.backend().0));
     assert_eq!(held_by(&s), None);
@@ -101,11 +101,11 @@ fn a_design_saved_on_solidcore_is_built_again_when_opened_on_another_kernel() {
     let _back = OnSolidcore::hold();
     asked::offer(vec![Arc::new(Elsewhere)]);
     let path = std::env::temp_dir().join(format!("solidcraft-kernel-switch-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT));
-    let mut s = solidcraft_engine_app::session();
+    let mut s = crate::cli_support::session();
     s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     s.execute("file.save", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
     let open = || {
-        let mut t = solidcraft_engine_app::session();
+        let mut t = crate::cli_support::session();
         t.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(t.model.state().body("Plate").map(|b| b.body.face_count()), Some(6));
     };
@@ -120,4 +120,39 @@ fn a_design_saved_on_solidcore_is_built_again_when_opened_on_another_kernel() {
     open();
     assert_eq!(declined("elsewhere"), before, "back on solidcore, no kernel is asked");
     let _ = std::fs::remove_file(&path);
+}
+
+/// A design with a kernel of its own runs its commands there, whatever the program is set to: what
+/// that kernel does not make is refused and never solidcore's. A design beside it runs on the
+/// program's, and one kept on solidcore stays there while the program is on another.
+#[test]
+fn an_open_design_with_its_own_kernel_runs_there_whatever_the_program_is_set_to() {
+    use solidcraft_engine::doc::kernel_stamp::RunsOn;
+    let _back = OnSolidcore::hold();
+    let own = |kernel: held_kernel::WorkKernel| {
+        let mut s = crate::cli_support::session();
+        Arc::make_mut(&mut s.doc).runs_on = RunsOn::only(kernel);
+        s
+    };
+    let make = |s: &mut solidcraft_engine::Session| s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+    let faces = |s: &solidcraft_engine::Session| s.model.state().body("Plate").map(|b| b.body.face_count());
+
+    let mut elsewhere = own(held_kernel::WorkKernel::only(Arc::new(Elsewhere)));
+    let before = declined("elsewhere");
+    let refused = make(&mut elsewhere).map_err(|e| e.to_string());
+    assert!(refused.as_ref().is_err_and(|e| e.contains("elsewhere")), "{refused:?}");
+    assert!(declined("elsewhere") > before, "it was asked");
+    assert_eq!(faces(&elsewhere), None, "solidcore did not make it instead");
+
+    let before = declined("elsewhere");
+    let mut beside = crate::cli_support::session();
+    make(&mut beside).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((faces(&beside), declined("elsewhere")), (Some(6), before), "the design beside it is solidcore's");
+
+    asked::offer(vec![Arc::new(Elsewhere)]);
+    held_kernel::switch(Some("elsewhere")).unwrap();
+    let mut kept = own(held_kernel::WorkKernel::solidcore());
+    make(&mut kept).unwrap_or_else(|e| panic!("{e}"));
+    kept.rebuild_on_kernel();
+    assert_eq!((faces(&kept), declined("elsewhere")), (Some(6), before), "kept on solidcore while the program is on another");
 }

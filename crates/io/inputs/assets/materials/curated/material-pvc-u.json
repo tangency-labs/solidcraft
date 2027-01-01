@@ -1,0 +1,140 @@
+{
+  "id": "material-pvc-u",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PVC-U",
+    "family": "polymer",
+    "description": "Röchling's grade Trovidur® EC N grey. The sheet's heat deflection temperature prints no load, and its ball indentation hardness (110 MPa) has no card scale; neither is on the card.\nRöchling technical data sheet. Column heading \"Guideline value\"; foot: the values are averages from regular statistical testing, to DIN EN 15860. No dry or conditioned state stated.",
+    "designations": [
+      "Trovidur® EC N grey"
+    ],
+    "sources": [
+      {
+        "id": "NEW-13",
+        "title": "Röchling, \"Technical Data Sheet Trovidur® EC N grey\", Release 20/01/2026, Version 6.0, PIM-ID 590994",
+        "kind": "public_reference",
+        "license": "Facts cited from Röchling's public page; the page is not copied or redistributed.",
+        "reference": "https://www.roechling.com/fileadmin/assets/Technical%20Data%20Sheet%20Trovidur%C2%AE%20EC%20N%20grey%20590994%20EN.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1440
+        },
+        "source_id": "NEW-13",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Guideline value\", average; DIN EN ISO 1183-1",
+          "method": "DIN EN ISO 1183-1"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 3000000000
+        },
+        "source_id": "NEW-13",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; DIN EN ISO 527",
+          "method": "DIN EN ISO 527"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 55000000
+        },
+        "source_id": "NEW-13",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; \"yield stress\"; DIN EN ISO 527",
+          "method": "DIN EN ISO 527"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.2
+        },
+        "source_id": "NEW-13",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; DIN EN ISO 527",
+          "method": "DIN EN ISO 527"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 82
+        },
+        "source_id": "NEW-13",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; DIN EN ISO 868",
+          "method": "DIN EN ISO 868"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            0.16,
+            0.16,
+            0.16
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-13",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; DIN EN ISO 8302",
+          "method": "DIN EN ISO 8302"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000075,
+            0.000075,
+            0.000075
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-13",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "guideline value, average; approximate (\"∼\"); DIN EN ISO 11359-2; printed \"∼ 0,075\" mm/m K",
+          "method": "DIN EN ISO 11359-2"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

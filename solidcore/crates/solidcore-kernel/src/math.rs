@@ -519,6 +519,28 @@ impl Transform {
         }
     }
 
+    /// Whether the linear part is a similarity: the images of the axes are of one length and
+    /// at right angles, so the map is a rotation or a reflection times one scale, and a
+    /// translation. Both are held to [`EFF_ZERO`] relative to the scale squared. A map with an
+    /// axis image that is not finite, or of no length, is none.
+    #[must_use]
+    pub fn is_similarity(&self) -> bool {
+        let (x, y, z) = (self.x_axis(), self.y_axis(), self.z_axis());
+        let scale = x.dot(x);
+        let zero = EFF_ZERO * scale;
+        scale > 0.0
+            && zero.is_finite()
+            && [
+                y.dot(y) - scale,
+                z.dot(z) - scale,
+                x.dot(y),
+                y.dot(z),
+                z.dot(x),
+            ]
+            .iter()
+            .all(|d| d.abs() <= zero)
+    }
+
     /// Whether this finite affine map is a rotation or reflection and a translation.
     /// Axis lengths and mutual dot products use `axis_tol`; the homogeneous entries use
     /// `affine_tol`. Both tolerances must be finite and positive.
@@ -2276,6 +2298,43 @@ mod tests {
         for noise in [-1.0, f64::INFINITY, f64::NAN] {
             assert_eq!(Transform::axis_squared_frame(Vec3::X, Vec3::Y, noise), None);
         }
+    }
+
+    /// A turn or a mirror times one scale is a similarity at any size; a stretch or a shear of
+    /// `1e-9` is none, nor is a map that is not finite or flattens everything.
+    #[test]
+    fn a_similarity_is_a_rotation_or_reflection_times_one_scale() {
+        let similar = |x: [f64; 3], y: [f64; 3], z: [f64; 3]| {
+            let row = |[a, b, c]: [f64; 3]| [a, b, c, 0.0];
+            let m = [row(x), row(y), row(z), [1.0e5, -2.0e5, 3.0e5, 1.0]];
+            Transform { m }.is_similarity()
+        };
+        for k in [1.0e-6, 1.0, 25.4, 1.0e6] {
+            let (c, s) = (0.8 * k, 0.6 * k);
+            assert!(
+                similar([c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, k]),
+                "turn {k}"
+            );
+            assert!(
+                similar([c, s, 0.0], [s, -c, 0.0], [0.0, 0.0, k]),
+                "mirror {k}"
+            );
+            let off = 1.0e-9 * k;
+            assert!(
+                !similar([k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k + off]),
+                "stretch {k}"
+            );
+            assert!(
+                !similar([k, 0.0, 0.0], [off, k, 0.0], [0.0, 0.0, k]),
+                "shear {k}"
+            );
+        }
+        assert!(!similar(
+            [f64::NAN, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0]
+        ));
+        assert!(!similar([0.0; 3], [0.0; 3], [0.0; 3]));
     }
 
     #[test]

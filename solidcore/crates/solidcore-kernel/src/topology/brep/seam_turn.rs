@@ -9,29 +9,35 @@
 //!
 //! | Rust          | What                                                              |
 //! |---------------|-------------------------------------------------------------------|
+//! | [`store_exact_iso_edges`] | edges that are iso curves of a surface stored as those curves |
 //! | [`turn_seam`] | the face's seam edges out, the turned surface in, its seam made   |
 //! | [`join_split_ends`] | a face's vertices a seam split taken out, its edges joined   |
 //! | [`join_across_seam`] | two faces a seam splits apart turned and joined into one    |
 //! | [`seam_split`], [`SeamSplit`] | an edge between two such faces, and the turned surface |
 //! | [`ruling_split`] | such an edge where neither face's own surface closes round the axis |
+//! | [`turn_seam_away`] | a cylinder's seam turned opposite a point          |
+//! | [`swept_ruling_split`] | such an edge at an end of both faces' own turns |
 //! | [`turned_by`] | a surface turned about its placement's axis                         |
+//! | [`sphere_placed`] | a sphere placed about another axis through its centre        |
 //! | [`edges_arc`], [`covering_arc`] | the arc of angles edges cover round an axis   |
 //! | [`edge_arcs`] | an edge's arcs, each under half a turn: its own, or its knot spans' |
 //! | [`widest_gap`] | the widest gap arcs leave round the turn                         |
 //!
 //! Deviations: none (not a port). No recursion.
 
-use crate::curve::curve::CurveKind;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::{det, Point3, PI};
+use crate::math::{det, Point3, Vec3, PI};
 use crate::query::face::p1::surface_comparison_extent;
+use crate::surface::sphere::Sphere;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::{p2, p3, p4, p5};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::face::{p1 as face1, p3 as face3, p4 as face4};
+use crate::topology::trimming_tools::fix_trim_loop_order;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "topology::brep::seam_turn::turn_seam";
@@ -49,10 +55,7 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
     let mut seams = Vec::new();
     for e in b.edge_list().to_vec() {
         if matches!(
-            b.edge(e)?
-                .curve
-                .as_ref()
-                .map(crate::curve::curve::Curve::kind),
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
             Some(CurveKind::CrvOnSurf(_))
         ) && edge::faces(b, e, None)?.len() == 1
             && edge::is_seam(k, b, e)?
@@ -71,6 +74,130 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
     })
 }
 
+/// Stores every edge left as a curve on a surface along a constant-u or constant-v line as that
+/// iso curve, one the B-rep record can carry: an arc stays an arc, any other is a B-spline. Seam
+/// insertion makes such edges: a seam with one face on both sides, and, where the seam runs right
+/// across a face and divides it, an edge between two faces of one surface
+/// ([`face1::split_at_seam`]). The points of the edge, its interval, its trims and its attributes
+/// stay as they are.
+///
+/// An edge with no such form (its net's bound past the edge's tolerance), whose form cannot be
+/// made, or whose trims do not come back from it ([`trims_come_back`]), keeps its curve. That is
+/// tried and then put back ([`Brep::with_rollback`]): finding the form makes the trims an edge
+/// lacks, and the repairs that follow a merge read whether a trim is there, so `b` is left edited
+/// only for an edge that is stored. The edits
+/// notify through `env`, or through a store of their own without one.
+///
+/// # Errors
+/// A cancellation ([`SolidError::is_cancelled`]), those of the body's queries and those of the
+/// replacement itself. No other failure to find a form refuses the body, which is as good
+/// without one.
+pub(crate) fn store_exact_iso_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: Option<&mut NotifyEnv<'_>>,
+) -> Result<()> {
+    let mut on_surface = Vec::new();
+    for e in b.edge_list().to_vec() {
+        let curve = b.edge(e)?.curve.as_ref();
+        if matches!(curve.map(Curve::kind), Some(CurveKind::CrvOnSurf(_))) {
+            on_surface.push(e);
+        }
+    }
+    if on_surface.is_empty() {
+        return Ok(());
+    }
+    let tried = b.with_rollback(
+        |trial| {
+            let mut forms = Vec::new();
+            for e in on_surface {
+                match iso_form_that_holds(k, trial, e) {
+                    Ok(Some(form)) => forms.push((e, form)),
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            Ok(forms)
+        },
+        |_| false,
+    );
+    let forms = match tried {
+        Ok(forms) => forms,
+        Err(err) if err.is_cancelled() => return Err(err),
+        // a body that cannot be put back is not tried on
+        Err(_) => return Ok(()),
+    };
+    if forms.is_empty() {
+        return Ok(());
+    }
+    let store = |b: &mut Brep, env: &mut NotifyEnv<'_>| {
+        forms
+            .into_iter()
+            .try_for_each(|(e, form)| face1::store_iso_form(b, e, form, env))
+    };
+    match env {
+        Some(env) => store(b, env),
+        None => p3::edit_brep(k, b, |_, b, scope| store(b, scope.env)),
+    }
+}
+
+/// The form [`store_exact_iso_edges`] gives edge `e` of `trial`, tried on it: `None` for an edge
+/// that has none or whose trims do not come back. `trial` is left edited, for the caller to put back.
+///
+/// # Errors
+/// Those of the form ([`face1::exact_iso_form`]), of storing it and of the trims.
+fn iso_form_that_holds(k: &Kernel, trial: &mut Brep, e: EdgeId) -> Result<Option<face1::IsoForm>> {
+    let tolerance = edge::tolerance(trial, e)?;
+    let Some(form) = face1::exact_iso_form(k, trial, e, tolerance, true)? else {
+        return Ok(None);
+    };
+    let mut state = p2::ArenaNotifyState::default();
+    face1::store_iso_form(trial, e, form.clone(), &mut state.env(None))?;
+    Ok(trims_come_back(k, trial, e, &form.trims)?.then_some(form))
+}
+
+/// Whether the UV trims of `e`, made afresh from its curve, run where `trims` do: on the same
+/// side of the seam and over the same stretch, to a thousandth of the face's domain. The body's
+/// trims are made again whenever a face is rebuilt, and a seam whose trims then change sides
+/// leaves the face's outline open. Nothing is edited.
+///
+/// # Errors
+/// A cancellation, and those of the body's queries and of the trims' evaluation.
+fn trims_come_back(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    trims: &[(crate::topology::EdgeuseId, Curve)],
+) -> Result<bool> {
+    let interval = b.edge(e)?.interval;
+    for (eu, trim) in trims {
+        let Some(f) = crate::topology::edgeuse::p1::face(b, *eu)? else {
+            continue;
+        };
+        let domain = b.face(f)?.uv_domain;
+        let made = match crate::topology::edgeuse::p3::create_uv_trim_curve(k, b, *eu, false, None)
+        {
+            Ok(made) => made.curve,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(_) => return Ok(false),
+        };
+        // (inside the edge: at a pole, its end, any u is the pole's)
+        for at in [0.25, 0.5, 0.75] {
+            let t = interval.evaluate(at);
+            let off = made.evaluate_point(k, t)? - trim.evaluate_point(k, t)?;
+            let near = |off: f64, length: f64| {
+                (off.abs()).partial_cmp(&(1e-3 * length)) == Some(core::cmp::Ordering::Less)
+            };
+            if !near(off.x, domain.u_interval().length())
+                || !near(off.y, domain.v_interval().length())
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Gives face `f` the surface `turned`, which is `f`'s own surface placed again about its axis
 /// (the same point set, its seam on another ruling), in one edit ([`p3::edit_brep`], so the
 /// body's attributes follow the splits and joins):
@@ -86,9 +213,11 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
 ///    ([`p5::delete_topological_vertex_joining`]): they are pieces of the two faces' one
 ///    intersection curve, which only the seam split. `IsTopologicalVertex` is not asked: it
 ///    wants the two curves' parameters equal at the vertex, and two arcs a seam split are two
-///    curve objects with their own parameters;
+///    curve objects with their own parameters. One that no edge ends at any more (a pole of a
+///    sphere placed about another axis) is deleted;
 /// 5. the face's UV trim curves are made again on the turned parameterisation
-///    ([`face3::create_uv_trim_curves_notified`]).
+///    ([`face3::create_uv_trim_curves_notified`]), and where a vertex was deleted, the face's
+///    loops put in order again ([`fix_trim_loop_order`]): the old seam was the outer one.
 ///
 /// The face keeps its id and its attributes. The caller answers for `turned` being `f`'s
 /// surface turned, or, for a sphere, the same sphere placed about another axis through its
@@ -143,19 +272,30 @@ pub fn turn_seam(k: &mut Kernel, b: &mut Brep, f: FaceId, turned: Surface) -> Re
         // extrusion's seam; an analytic surface's seam is a line or a conic already)
         for e in face4::edges(b, f, None, false, None)? {
             let on_surface = matches!(
-                b.edge(e)?
-                    .curve
-                    .as_ref()
-                    .map(crate::curve::curve::Curve::kind),
+                b.edge(e)?.curve.as_ref().map(Curve::kind),
                 Some(CurveKind::CrvOnSurf(_))
             );
             if on_surface && edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)? {
                 face1::store_imported_seam_curve(k, b, e, scope.env)?;
             }
         }
+        // a sphere placed about another axis leaves the old seam's ends, its poles, in the middle
+        // of the face where that seam met no other edge: they mark nothing now
+        let mut left_alone = false;
+        for &v in &ends {
+            if b.vertex_list().contains(&v) && vertex::edges(b, v, None)?.is_empty() {
+                p4::delete_vertex(k, b, &mut p4::DeleteEnv::from_notify(scope.env), v)?;
+                left_alone = true;
+            }
+        }
         join_at(k, b, scope.env, &ends)?;
         face1::remove_uv_trim_curves_with_notifications(b, f, scope.env)?;
         face3::create_uv_trim_curves_notified(k, b, f, true, None, Some(&mut *scope.env))?;
+        if left_alone {
+            // that seam was the face's outer loop, every other loop a hole in it: the loop the
+            // new seam runs into is the outer one now
+            fix_trim_loop_order(k, b, f)?;
+        }
         Ok(())
     })
 }
@@ -511,7 +651,7 @@ pub fn ruling_split(
     if f == g || open.contains(&f) || open.contains(&g) {
         return Ok(None);
     }
-    let straight = edge::curve(b, e)?.map(crate::curve::curve::Curve::kind);
+    let straight = edge::curve(b, e)?.map(Curve::kind);
     if !matches!(straight, Some(CurveKind::Line(_))) {
         return Ok(None);
     }
@@ -585,6 +725,47 @@ pub fn ruling_split(
         turned: turned_by(k, &was, &placed, by)?,
         was,
     }))
+}
+
+/// [`ruling_split`] of two faces as a reader of a file leaves a wall it was split in (#32012): at
+/// least one has less than the whole turn for a surface, and the edge lies at an end of both
+/// turns. `None` for any other edge, so for a split of two faces that each have the whole turn:
+/// a body built here has those, and [`seam_split`] says which of them are to be joined.
+///
+/// # Errors
+///
+/// As [`ruling_split`].
+pub fn swept_ruling_split(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<SeamSplit>> {
+    let faces = edge::faces(b, e, None)?;
+    let (&[f, g], (Some(s), Some(z))) = (faces.as_slice(), edge::start_end_vertices(b, e)?) else {
+        return Ok(None);
+    };
+    let mut part = false;
+    for face in [f, g] {
+        let Some(SurfaceKind::Cone(cone)) = b.face(face)?.surface.as_ref().map(Surface::kind)
+        else {
+            return Ok(None);
+        };
+        let turn = cone.rev().anal_uv_domain.u_interval();
+        part |= turn.length() < 360.0;
+        let position = cone.rev().position();
+        for v in [s, z] {
+            let d = vertex::point(b, v)? - position.origin();
+            let within = vertex::tolerance(b, v)?.max(k.tolerances.zone_tol_3d);
+            let at_an_end = [turn.min(), turn.max()].into_iter().any(|end| {
+                let (sin, cos) = det::sin_cos(end.to_radians());
+                let ruling = position.x_axis() * cos + position.y_axis() * sin;
+                d.dot(ruling) > within && d.dot(position.z_axis().cross(ruling)).abs() <= within
+            });
+            if !at_an_end {
+                return Ok(None);
+            }
+        }
+    }
+    if !part {
+        return Ok(None);
+    }
+    ruling_split(k, b, e, &[])
 }
 
 /// Closed 360-degree cone or cylinder `surface` turned about its axis so its seam lies in the
@@ -875,6 +1056,48 @@ pub fn turned_by(
     let mut placed = surface.clone();
     placed.transform(k, &Axis2Placement::from_to(position, &turned), None)?;
     Ok(placed)
+}
+
+/// `sphere` with its x and y axes along `x` and `y` (unit, square to each other), about the
+/// same centre and facing the same way: the same point set, its poles and its seam elsewhere.
+///
+/// # Errors
+///
+/// Those of making the sphere.
+pub fn sphere_placed(k: &Kernel, sphere: &Sphere, x: Vec3, y: Vec3) -> Result<Surface> {
+    // its normal points out exactly when the flags agree (`Sphere::evaluate_normal`), and the
+    // canonical sphere does not swap
+    let inside_out = sphere.base.swap_uv() != sphere.inside_out();
+    let radius = sphere.radius();
+    let signed = if inside_out { -radius } else { radius };
+    let at = Axis2Placement::new(sphere.base.position().origin(), x, y);
+    Ok(Surface::from(Sphere::create_canonical(k, &at, signed)?))
+}
+
+/// Face `f` of `b`, on a cylinder, with its seam turned to the ruling opposite `from`
+/// ([`turn_seam`]), so that what is drawn round `from` does not cross it. Whether it was turned:
+/// not where the face lies on no cylinder or `from` is on the axis.
+///
+/// # Errors
+///
+/// Those of placing the surface and of [`turn_seam`].
+pub fn turn_seam_away(k: &mut Kernel, b: &mut Brep, f: FaceId, from: Point3) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(false);
+    };
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(false);
+    };
+    if !cone.is_cylinder() {
+        return Ok(false);
+    }
+    let position = *cone.rev().position();
+    let Some(at) = angle_about(&position, from) else {
+        return Ok(false);
+    };
+    let turned = turned_by(k, &surface, &position, at + PI)?;
+    turn_seam(k, b, f, turned)?;
+    Ok(true)
 }
 
 /// The shortest arc (start, width) round `position`'s axis that holds the angles of the edges

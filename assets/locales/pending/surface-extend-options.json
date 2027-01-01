@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.extend_bounds": "Back to Bounds",
+    "ui.extend_extent_tip": "How far the edges go.\nTo Object: up to a plane, a face or a body.\nEach Other: the end edges of two faces, until the faces meet.\nBack to Bounds: the whole face back to its surface's own outline, undoing a trim. Its holes stay.",
+    "ui.extend_target_too": "Extend the target too",
+    "ui.extend_target_too_tip": "The faces the extension stops on grow too, so the two surfaces meet along its whole end. Only the faces of a surface body can grow, not a solid's."
+  },
+  "ar": {
+    "ui.extend_bounds": "العودة إلى الحدود",
+    "ui.extend_extent_tip": "إلى أي مدى تمتد الحواف.\nإلى كائن: حتى مستوى أو وجه أو جسم.\nإلى بعضهما: الحافتان الطرفيتان لوجهين، حتى يلتقي الوجهان.\nالعودة إلى الحدود: يعود الوجه كله إلى الحدود الأصلية لسطحه، فيُلغى القص. تبقى ثقوبه.",
+    "ui.extend_target_too": "تمديد الهدف أيضًا",
+    "ui.extend_target_too_tip": "تكبر أيضًا الأوجه التي يتوقف عندها التمديد، فيلتقي السطحان على امتداد طرفه كله. يمكن أن تكبر أوجه الجسم السطحي فقط، لا أوجه الجسم المصمت."
+  },
+  "de": {
+    "ui.extend_bounds": "Zurück zu den Grenzen",
+    "ui.extend_extent_tip": "Wie weit die Kanten reichen.\nBis Objekt: bis zu einer Ebene, einer Fläche oder einem Körper.\nZueinander: die Endkanten zweier Flächen, bis sich die Flächen treffen.\nZurück zu den Grenzen: die ganze Fläche zurück auf ihren ursprünglichen Umriss, das Trimmen wird aufgehoben. Ihre Löcher bleiben.",
+    "ui.extend_target_too": "Ziel mitverlängern",
+    "ui.extend_target_too_tip": "Die Flächen, an denen die Verlängerung endet, wachsen mit, sodass sich beide Flächen am ganzen Ende treffen. Nur die Flächen eines Flächenkörpers können wachsen, nicht die eines Volumenkörpers."
+  },
+  "he": {
+    "ui.extend_bounds": "חזרה לגבולות",
+    "ui.extend_extent_tip": "עד כמה הקצוות מתקדמים.\nעד אובייקט: עד מישור, פאה או גוף.\nזה אל זה: קצוות הסיום של שתי פאות, עד שהפאות נפגשות.\nחזרה לגבולות: הפאה כולה חוזרת לקו המתאר המקורי של המשטח שלה, וכך הגיזום מתבטל. החורים שלה נשארים.",
+    "ui.extend_target_too": "הארכת גם היעד",
+    "ui.extend_target_too_tip": "גם הפאות שההארכה נעצרת עליהן גדלות, כך ששני המשטחים נפגשים לכל אורך הקצה שלה. רק פאות של גוף משטח יכולות לגדול, לא של גוף מוצק."
+  },
+  "ja": {
+    "ui.extend_bounds": "境界まで戻す",
+    "ui.extend_extent_tip": "エッジをどこまで延長するか。\nオブジェクトまで: 平面、面、またはボディまで。\n互いに: 2 つの面の端のエッジを、面どうしが出会うまで。\n境界まで戻す: 面全体をサーフェス本来の輪郭まで戻し、トリムを取り消します。穴は残ります。",
+    "ui.extend_target_too": "ターゲットも延長",
+    "ui.extend_target_too_tip": "延長が止まる面も広がり、2 つのサーフェスが延長の端全体で出会います。広がるのはサーフェスボディの面だけで、ソリッドの面は広がりません。"
+  },
+  "ko": {
+    "ui.extend_bounds": "경계로 되돌리기",
+    "ui.extend_extent_tip": "모서리를 어디까지 늘릴지 정합니다.\n객체까지: 평면, 면 또는 바디까지.\n서로: 두 면의 끝 모서리를 두 면이 만날 때까지.\n경계로 되돌리기: 면 전체를 서피스 본래의 윤곽으로 되돌려 트림을 취소합니다. 구멍은 그대로 남습니다.",
+    "ui.extend_target_too": "대상도 늘리기",
+    "ui.extend_target_too_tip": "연장이 멈추는 면도 함께 커져 두 서피스가 연장의 끝 전체에서 만납니다. 서피스 바디의 면만 커질 수 있고 솔리드의 면은 커지지 않습니다."
+  },
+  "vi": {
+    "ui.extend_bounds": "Trở về giới hạn",
+    "ui.extend_extent_tip": "Các cạnh kéo dài đến đâu.\nTới đối tượng: đến một mặt phẳng, một mặt hoặc một khối.\nVào nhau: cạnh cuối của hai mặt, cho đến khi hai mặt gặp nhau.\nTrở về giới hạn: cả mặt trở về đường biên gốc của mặt cong, hoàn tác việc cắt tỉa. Các lỗ được giữ lại.",
+    "ui.extend_target_too": "Kéo dài cả đích",
+    "ui.extend_target_too_tip": "Các mặt mà phần kéo dài dừng lại cũng lớn thêm, để hai mặt cong gặp nhau dọc theo toàn bộ đầu của nó. Chỉ mặt của thân mặt cong mới lớn thêm được, mặt của khối đặc thì không."
+  },
+  "zh": {
+    "ui.extend_bounds": "恢复到边界",
+    "ui.extend_extent_tip": "边缘延伸到哪里。\n到对象：直至平面、面或实体。\n相互：两个面的端部边缘，直至两个面相交。\n恢复到边界：整个面恢复到其曲面自身的轮廓，撤消修剪。孔会保留。",
+    "ui.extend_target_too": "同时延伸目标",
+    "ui.extend_target_too_tip": "延伸所止于的面也会增大，使两个曲面沿延伸的整个末端相接。只有曲面实体的面可以增大，普通实体的面不行。"
+  }
+}

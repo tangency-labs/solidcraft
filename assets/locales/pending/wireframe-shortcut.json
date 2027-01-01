@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "cmd.view_wireframe": "تبديل عرض الإطار السلكي"
+  },
+  "de": {
+    "cmd.view_wireframe": "Drahtmodell umschalten"
+  },
+  "en": {
+    "cmd.view_wireframe": "Toggle Wireframe"
+  },
+  "fr": {
+    "cmd.view_wireframe": "Basculer en mode filaire"
+  },
+  "he": {
+    "cmd.view_wireframe": "החלפת תצוגת מסגרת תיל"
+  },
+  "ja": {
+    "cmd.view_wireframe": "ワイヤーフレーム表示の切り替え"
+  },
+  "ko": {
+    "cmd.view_wireframe": "와이어프레임 전환"
+  },
+  "vi": {
+    "cmd.view_wireframe": "Bật/tắt khung dây"
+  },
+  "zh": {
+    "cmd.view_wireframe": "切换线框显示"
+  }
+}

@@ -1,1 +1,0 @@
-exchange: STEP import proves a short edge or seam piece with the faster certified length bound (Simpson's rule with an interval remainder) on cubic and rational spline edges

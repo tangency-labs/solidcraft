@@ -233,7 +233,7 @@ fn the_kind_list_narrows_a_search_to_the_kinds_ticked() {
     assert!(handle_at("browser:search:kinds:badge").is_some(), "the filter shows kinds are ticked");
     // Every kind is counted, ticked or not: the list's numbers.
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0, 10, 0]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 0, 10, 0, 0, 0]));
     click(&mut h, "browser:search:kind:body");
     assert_eq!(kinds(&h), [Kind::Sketch]);
     search(&mut h, "bolt");
@@ -556,6 +556,28 @@ fn render_has_its_own_search() {
     assert!(handle_at("browser:search").is_none() && handle_at("browser:magnifier").is_none());
 }
 
+/// A search that lists nothing any more draws no rows, so the Browser gives the arrows back to the
+/// view instead of holding them for rows that are gone.
+#[test]
+fn a_search_with_no_rows_left_gives_the_arrows_to_the_view() {
+    let mut h = assembly();
+    h.app.preferences.navigation.look_at_anim = false;
+    search(&mut h, "washer");
+    let (_, rect, ..) = crate::browser::drawn_rows().into_iter().last().expect("the search lists rows");
+    h.step(&json!({"click": [rect.center().x, rect.center().y]})).unwrap();
+    h.frames(2);
+    assert!(crate::browser::has_keyboard(&h.app, &h.ctx), "the click gives the Browser the keyboard");
+    // The list empties under it, with no click and no typing that would take the focus.
+    h.app.tree.search.text = "no such row".into();
+    h.frames(2);
+    assert!(h.ctx.memory(|m| m.focused().is_none()));
+    assert!(!crate::browser::has_keyboard(&h.app, &h.ctx));
+    let before = h.app.cam;
+    h.step(&json!({"key": "ArrowLeft"})).unwrap();
+    h.frames(2);
+    assert_ne!(h.app.cam, before, "Left turns the view");
+}
+
 /// The vertical history's Bodies folder and Origin are the browser's rows, unfiltered.
 #[test]
 fn the_history_rows_stay_out_of_the_search() {
@@ -686,6 +708,31 @@ fn ctrl_f_opens_a_bar_that_waits() {
     h.call("ui.text", json!({"text": "web"}));
     h.frames(2);
     assert_eq!(h.app.tree.search.text, "web");
+}
+
+/// On a Mac the field's hover text names Cmd+F, the key that opens the search there.
+#[test]
+fn the_search_tip_names_cmd_f_on_a_mac() {
+    let mut h = assembly();
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let row = handle_at("row:Document Settings").unwrap();
+    h.call("ui.move", json!({"x": row.x, "y": row.y}));
+    h.frames(1);
+    h.call("ui.key", json!({"key": "F", "cmd": true}));
+    h.frames(2);
+    let field = handle_at("browser:search").unwrap();
+    h.call("ui.move", json!({"x": field.x, "y": field.y}));
+    h.frames(60);
+    let mut texts = Vec::new();
+    for clipped in &h.shapes {
+        crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                texts.push(text.galley.text().to_string());
+            }
+        });
+    }
+    let tip = texts.iter().find(|t| t.contains("by name")).unwrap_or_else(|| panic!("the search's hover text: {texts:?}"));
+    assert!(tip.ends_with("Cmd+F"), "{tip}");
 }
 
 /// Ctrl+F isn't the app's own key: a command given it before the search keeps it, saved or
@@ -1189,7 +1236,7 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
         assert_eq!(count(gone), 0, "{gone} should be hidden when filtering by Canvases");
     }
     let counts = h.app.tree.search.hits().map(|hits| Kind::ALL.map(|k| hits.search.count(k)));
-    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2, 10, 0]));
+    assert_eq!(counts, Some([9, 10, 7, 1, 1, 2, 10, 0, 0, 0]));
     click(&mut h, "browser:search:kinds");
 
     // Combining text with the Canvases filter narrows further.
@@ -1203,6 +1250,38 @@ fn canvases_appear_in_the_kind_list_filter_the_tree_and_select_all() {
     assert!(h.app.session.selection.is_empty());
     assert!(h.app.tree.picked_joints.is_empty());
     assert_eq!(h.app.tree.picked_canvases, [front, logo]);
+}
+
+/// Welds are found by number and by type, their rows in the Welds folder and their symbols' in Weld
+/// Symbols, with only the groups that hold one; Select all selects the welds, and the filter lists
+/// the two kinds apart.
+#[test]
+fn welds_and_their_symbols_are_found_by_number_and_type() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1300}));
+    let ids = [0, 1].map(|n| crate::dialogs_weld::tests::tee_weld(&mut h.app, n));
+    h.app.run("browser.group", json!({"folder": "welds", "name": "Frame", "items": [ids[0].to_string()]})).unwrap();
+    h.frames(3);
+    // A symbol's row goes by its weld's name alone, whatever its sizes and sign say.
+    let symbol = |weld: &str| handle_at(&format!("row:{weld}")).is_some();
+    search(&mut h, "w2");
+    assert_eq!((total(&h), handle_at("row:W2 Fillet").is_some(), symbol("W2"), symbol("W1")), (2, true, true, false));
+    assert_eq!((count("Welds"), count("Annotations"), count("Weld Symbols")), (1, 1, 1), "the rows they are in");
+    for gone in ["W1 Fillet", "Frame", "Bodies", "Base1", "Origin"] {
+        assert_eq!(count(gone), 0, "{gone} doesn't match `w2`");
+    }
+    let selectable = |h: &Harness| h.app.tree.search.hits().map(|hits| hits.selectable());
+    assert_eq!(selectable(&h), Some(1), "the weld and its symbol are one weld to select");
+    click(&mut h, "browser:search:select-all");
+    assert_eq!(crate::browser::selected_welds(&h.app), [ids[1]]);
+    search(&mut h, "w1");
+    assert_eq!((count("Frame"), handle_at("row:W1 Fillet").is_some(), count("W2 Fillet")), (1, true, 0), "in its group");
+    search(&mut h, "fillet");
+    assert_eq!((total(&h), handle_at("row:W1 Fillet").is_some(), handle_at("row:W2 Fillet").is_some()), (4, true, true));
+    assert_eq!(selectable(&h), Some(2));
+    pick_kind(&mut h, "weld_symbol");
+    assert_eq!((total(&h), count("Welds"), symbol("W1"), symbol("W2")), (2, 0, true, true));
 }
 
 #[test]
@@ -1240,11 +1319,11 @@ fn feature_search_keeps_repeated_placement_rows_and_search_folds() {
     assert_eq!((total(&h), count("Shape C")), (6, 6));
 }
 
-/// #26338: ticking another kind keeps the rows closed in the filtered tree; new text opens them.
+/// #26338: ticking another kind keeps the rows closed in a text search; new text opens them.
 #[test]
-fn another_kind_keeps_the_rows_closed_in_the_filtered_tree() {
+fn another_kind_keeps_the_rows_closed_in_a_text_search() {
     let mut h = assembly();
-    h.app.tree.search.show();
+    search(&mut h, "m2");
     h.app.tree.search.kinds = [Kind::Body].into();
     h.frames(2);
     h.app.tree.search.toggle_closed("row");
@@ -1254,6 +1333,38 @@ fn another_kind_keeps_the_rows_closed_in_the_filtered_tree() {
     h.app.tree.search.text = "bolt".into();
     h.frames(2);
     assert!(!h.app.tree.search.closed("row"), "another text opens it again");
+}
+
+/// #26338: with kinds ticked and nothing typed, folded rows stay folded while the filter goes on,
+/// changes and goes off, and a fold made under the filter stays too. Text still opens its hits.
+#[test]
+fn the_kind_filter_keeps_the_trees_folds() {
+    let mut h = assembly();
+    h.app.preferences.browser_components_open = true;
+    h.frames(2);
+    let (c1, c2) = (occurrence(&h, 0, "Column:1"), occurrence(&h, 0, "Column:2"));
+    // What is in a column's placement: the two bolts.
+    let inside = |c: u64| placements().iter().filter(|p| p.len() == 2 && p[0] == c).count();
+    assert_eq!((inside(c1), inside(c2), count("Base plate")), (2, 2, 1));
+    open(&mut h);
+    click(&mut h, &format!("fold:occurrence:{c1}"));
+    crate::browser::toggle(&mut h.app, "c0/bodies", true);
+    h.frames(2);
+    assert_eq!((inside(c1), inside(c2), count("Base plate")), (0, 2, 0));
+    pick_kind(&mut h, "body");
+    assert_eq!((inside(c1), inside(c2), count("Base plate")), (0, 2, 0), "the filter on");
+    click(&mut h, &format!("fold:occurrence:{c2}"));
+    assert_eq!((inside(c1), inside(c2)), (0, 0));
+    pick_kind(&mut h, "sketch");
+    assert_eq!((inside(c1), inside(c2), count("Base plate"), count("Bolt holes")), (0, 0, 0, 1), "the filter changed");
+    pick_kind(&mut h, "all");
+    assert!(!h.app.tree.search.on());
+    assert_eq!((inside(c1), inside(c2), count("Base plate")), (0, 0, 0), "the filter off");
+    // Text opens the folded Bodies folder to show its hit, and the fold comes back without it.
+    search(&mut h, "base plate");
+    assert_eq!(count("Base plate"), 1);
+    search(&mut h, "");
+    assert_eq!(count("Base plate"), 0);
 }
 
 /// #26235: Search the Browser matches group names, exposes Groups in the kind filter, and lets

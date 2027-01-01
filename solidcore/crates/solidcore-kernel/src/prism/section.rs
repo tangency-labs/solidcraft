@@ -5,19 +5,30 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::profile::{axes, height, on_seg, to_world, Loop2, Region2, Seg2};
+use super::profile::{axes, on_seg, to_world, Loop2, Region2, Seg2};
 use super::read::{planar_pieces, Run};
-use super::sheet::{canonical, planar_face_regions, READ_WORK};
+use super::section_sides::{bounding_curves, edges_in_plane, Candidate};
+use super::sheet::{boundary_in_plane, canonical, planar_face_regions, READ_WORK};
+use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Reason, Result, Site, SolidError, OPEN_SECTION};
 use crate::eval::Frame;
-use crate::intersect::api_intersectors::intersect_brep_with_plane;
 use crate::kernel::Kernel;
-use crate::math::{det, Point2};
-use crate::query::api_queries::face_get_boundary_loops;
-use crate::topology::{edge, Brep};
+use crate::math::{det, Point2, Vec3, EFF_ZERO};
+use crate::query::pull_side::normal_at;
+use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::p1::regions;
+use crate::topology::brep::planar_section::{
+    create_planar_section_curves, PlanarSectionOptions, SectionOutputs,
+};
+use crate::topology::face::p2 as fp2;
+use crate::topology::{Brep, FaceId};
 
 const OP: &str = "prism::section::plane_section_regions";
+
+/// The cosine of the angle between a curved face's normal and the plane's from which the face may
+/// only touch the plane there. It only says where the two sides of the curve are looked at.
+const MAY_TOUCH: f64 = 0.999;
 
 fn refused(reason: &'static str) -> SolidError {
     SolidError::Unsupported {
@@ -35,22 +46,40 @@ fn open_section(frame: &Frame, at: Point2) -> SolidError {
         .into_error()
 }
 
-/// `b`'s section by the plane of `frame`, as regions of the frame. The section is the kernel's
-/// own ([`intersect_brep_with_plane`], each face's section trimmed to the face) on a scratch copy
+/// Whether the curved face `face` of `b` may only touch the plane of normal `n` at `curve`: its
+/// own normal at the curve's middle runs nearly along `n`.
+fn may_touch(k: &Kernel, b: &mut Brep, face: FaceId, curve: &Curve, n: Vec3) -> Result<bool> {
+    let flat = fp2::surface(b, face)?.is_none_or(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+    if flat {
+        return Ok(false);
+    }
+    let iv = curve.natural_interval();
+    let middle = curve.evaluate_point(k, iv.min() + (iv.max() - iv.min()) * 0.5)?;
+    let normal = normal_at(k, b, face, middle)?;
+    Ok(normal.is_some_and(|m| m.dot(n).abs() >= MAY_TOUCH * n.length()))
+}
+
+/// `b`'s section by the plane of `frame`, as regions of the frame: the closed set of the plane's
+/// points in `b`, less what of it has no area. The section is the kernel's
+/// own ([`create_planar_section_curves`], each face's section trimmed to the face) on a scratch copy
 /// of `b` (the section takes the B-rep mutably; `b` is not changed and no boolean runs). Each
 /// section curve is read exactly ([`planar_pieces`]), the curves are joined end to end (within
 /// `tol`) into closed loops, and a loop inside an odd number of others is a hole of the smallest
 /// loop holding it.
 ///
-/// A planar face of `b` lying in the plane (every vertex within `tol` of it) is its own section
-/// there and is taken whole: the section curves along its edges are left out (they are only some
-/// of its edges, an open run). A section curve given twice (the plane through a blend's tangent
-/// seam gives the seam from both faces) is taken once.
+/// A planar face of `b` lying in the plane ([`boundary_in_plane`]) is a part of the section, and
+/// so is the material the plane crosses beside it: an edge of the face bounds the section only
+/// where there is no material beyond it ([`bounding_curves`]). In the same way an edge of `b` in
+/// the plane, or a curve along which a curved face touches the plane, bounds the section only
+/// where one of its sides is material, and a single point the plane touches bounds nothing. A
+/// section curve given twice (the plane through a blend's tangent seam gives the seam from both
+/// faces) is taken once.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for `tol` not positive and finite; `Unsupported` for a section
-/// curve not read exactly in the frame, or a loop whose turning or place is not decided;
+/// curve not read exactly in the frame, an edge of a face in the plane whose far side is not
+/// decided, or a loop whose turning or place is not decided;
 /// [`SolidError::Failed`] ([`IntersectFailure::SectionNotClosed`]) for a section that does not close, sited at the
 /// point in model space where its loop stays open and caused by the `Unsupported` it is; those of
 /// the section and of the read of the faces in the plane.
@@ -67,11 +96,39 @@ pub fn plane_section_regions(
         });
     }
     let (origin, _, _, n) = axes(frame);
+    let unit = n
+        .unitize()
+        .map_err(|_| refused("a plane without a normal"))?;
     let mut scratch = b.clone_standing_for_self()?;
-    let curves = intersect_brep_with_plane(k, &mut scratch, origin, n)?;
+    let section = create_planar_section_curves(
+        k,
+        &mut scratch,
+        origin,
+        unit,
+        &PlanarSectionOptions {
+            outputs: SectionOutputs {
+                curves_3d: true,
+                faces: true,
+                ..SectionOutputs::default()
+            },
+            ..PlanarSectionOptions::default()
+        },
+    )?;
+    let curves = section.curves_3d.unwrap_or_default();
+    let curve_faces = section.faces.unwrap_or_default();
+    // a body without material (a sheet) has no side of a curve to tell from the other
+    let mut solid = false;
+    for r in regions(b, None)? {
+        solid |= b.region(r)?.is_void() == 0;
+    }
+    let mut touching: Vec<bool> = Vec::new();
     let mut work = READ_WORK;
     let mut runs: Vec<Vec<Seg2>> = Vec::new();
-    for curve in &curves {
+    for (i, curve) in curves.iter().enumerate() {
+        // a point the plane touches has no area
+        if curve.is_degenerate(k, EFF_ZERO, None)? {
+            continue;
+        }
         let iv = curve.natural_interval();
         let ends = [
             curve.evaluate_point(k, iv.min())?,
@@ -87,36 +144,34 @@ pub fn plane_section_regions(
             .ok_or_else(|| refused("a section curve not read exactly in the plane"))?;
         if !pieces.is_empty() {
             runs.push(pieces);
+            touching.push(match curve_faces.get(i) {
+                Some(&face) if solid => may_touch(k, &mut scratch, face, curve, unit)?,
+                _ => false,
+            });
         }
     }
-    // b's faces lying in the plane (a plate flush with it): the section there is the face
-    // itself. The section gives only some of such a face's edges, an open run; the runs along
-    // those faces' edges are left out and the faces taken whole.
+    // Where the plane crosses every face at an angle, each curve bounds the section. Where it
+    // holds a face or an edge of b, or touches a curved face, the sides of those curves tell.
     let in_plane = planar_face_regions(k, b, frame, tol, |face, normal| {
-        if normal.is_none() {
-            return Ok(false);
-        }
-        let loops = face_get_boundary_loops(b, face)?;
-        for &e in &loops.edges {
-            let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
-            for v in ends.into_iter().flatten() {
-                let level = height(frame, b.vertex(v)?.point);
-                if level.is_nan() || level.abs() > tol {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
+        Ok(normal.is_some() && boundary_in_plane(k, b, face, frame, tol)?)
     })?
     .regions;
-    let on_face_edge = |seg: &Seg2| {
-        let q = seg.point_at(0.5);
-        in_plane.iter().any(|r| {
-            r.loops()
-                .any(|lp| lp.segs.iter().any(|s| on_seg(s, q, tol)))
-        })
+    let edges = if solid {
+        edges_in_plane(k, b, frame, tol)?
+    } else {
+        Vec::new()
     };
-    runs.retain(|r| !r.iter().all(on_face_edge));
+    let mut whole: Vec<Region2> = Vec::new();
+    if !in_plane.is_empty() || !edges.is_empty() || touching.contains(&true) {
+        let candidates: Vec<Candidate> = runs
+            .iter()
+            .zip(&touching)
+            .flat_map(|(run, &in_doubt)| run.iter().map(move |&seg| Candidate { seg, in_doubt }))
+            .collect();
+        let (bounding, kept) = bounding_curves(k, b, frame, tol, &candidates, in_plane, &edges)?;
+        runs = bounding.into_iter().map(|seg| vec![seg]).collect();
+        whole = kept;
+    }
     let near = |a: Point2, b: Point2| det::hypot(a.x - b.x, a.y - b.y) <= tol;
     let start = |r: &[Seg2]| r.first().map(|s| s.point_at(0.0));
     let end = |r: &[Seg2]| r.last().map(|s| s.point_at(1.0));
@@ -230,7 +285,7 @@ pub fn plane_section_regions(
         hole.holes.push(lp.reversed());
     }
     let mut out: Vec<Region2> = regions.into_iter().flatten().collect();
-    out.extend(in_plane);
+    out.extend(whole);
     canonical(&mut out, tol)?;
     Ok(out)
 }

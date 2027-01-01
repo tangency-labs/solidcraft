@@ -1,0 +1,24 @@
+{
+  "eu": {
+    "cmd.view.quick_measure": "Neurketa azkarra",
+    "constrain.center_faces": "Zentratu aurpegiak",
+    "file_menu.visible_bodies_only": "Gorputz ikusgaiak soilik",
+    "help.view.quick_measure": "Hautapenaren neurriak erakusten ditu ikuspegiaren beheko eskuineko izkinan, Neurtu itxita dagoenean.",
+    "import_report.unit_assumed": "Ez da fitxategiaren luzera-unitatea ezagutu, beraz bere neurriak milimetro gisa hartu dira. Hazbetetan marraztu bazen, eskalatu 25,4rekin.",
+    "import_report.unit_assumed_parts": "Ez da luzera-unitatea ezagutu hemen: {files}. Haren neurriak milimetro gisa hartu dira. Pieza bat hazbetetan marraztu bazen, eskalatu pieza hori soilik 25,4rekin.",
+    "import_report.unit_assumed_positions": "Ez da luzera-unitatea ezagutu hemen: {files}. Jartzen dituen piezen posizioak milimetro gisa hartu dira.",
+    "measure.quick_on_selection": "Hautapenaren neurketa azkarra",
+    "move.constrained_by_joint": "Junturak mugatua",
+    "move.joint_handles": "Junturaren heldulekuak",
+    "move.joint_handles_hint": "Mugitu pieza bere junturan zehar ikuspegiko heldulekuekin, mugimendu honetarako soilik.",
+    "ui.drawing_dimension_tool.prefer_hidden": "Hobetsi ezkutuko lerroak",
+    "ui.end_cap.offset": "Ertzaren desplazamendua",
+    "ui.exported_visible_only": " (gorputz ikusgaiak soilik)",
+    "ui.mirror_ok_joins": "Kopiak bere gorputza ukitzen du, beraz eragiketa Batu da orain. Sakatu Ados berriro aplikatzeko, edo aukeratu Gorputz berria.",
+    "ui.mirror_ok_new_body": "Kopia bere gorputzetik bereizita dago, beraz eragiketa Gorputz berria da orain. Sakatu Ados berriro aplikatzeko.",
+    "ui.offset_free_ends": "Muturreko puntu askeak",
+    "ui.offset_free_ends_tip": "Utzi lerro eta arkuen kate irekiaren bi muturrak irristatzen, desplazamendu-distantzia aldatu gabe.",
+    "update.not_installed": "Eguneraketa ez da instalatu (Windows Installer-en {code} errorea), beraz aurreko bertsioa da oraindik. Itxi SolidCraft-en leiho guztiak eta instalatu eguneraketa berriro, edo lortu instalatzailea Deskargatu web-nabigatzailean aukerarekin.",
+    "update.not_installed_busy": "Eguneraketa ez da instalatu: Windows Installer beste instalazio batekin lanpetuta zegoen oraindik. Itxaron amaitu arte, edo berrabiarazi Windows, eta gero instalatu eguneraketa berriro."
+  }
+}

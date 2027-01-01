@@ -1,0 +1,56 @@
+{
+  "en": {
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "a horizontal dimension here would read 0: the points are one above the other in this view. Use a vertical or aligned dimension instead",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "a vertical dimension here would read 0: the points are side by side in this view. Use a horizontal or aligned dimension instead",
+    "diagnostic.drawing_dimension_reads_zero_along": "a dimension along this direction would read 0: the points line up square to it in this view. Use an aligned dimension instead",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "the dimension would read 0: one point is behind the other in this view. Pick points that are apart in this view, or measure in another view"
+  },
+  "ar": {
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "البُعد الأفقي هنا سيقرأ 0: النقطتان إحداهما فوق الأخرى في هذا المنظر. استخدم بُعدًا رأسيًا أو محاذيًا بدلًا منه",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "البُعد الرأسي هنا سيقرأ 0: النقطتان متجاورتان جنبًا إلى جنب في هذا المنظر. استخدم بُعدًا أفقيًا أو محاذيًا بدلًا منه",
+    "diagnostic.drawing_dimension_reads_zero_along": "البُعد على امتداد هذا الاتجاه سيقرأ 0: النقطتان على خط عمودي عليه في هذا المنظر. استخدم بُعدًا محاذيًا بدلًا منه",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "البُعد سيقرأ 0: إحدى النقطتين خلف الأخرى في هذا المنظر. اختر نقطتين متباعدتين في هذا المنظر، أو قِس في منظر آخر"
+  },
+  "de": {
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "Eine horizontale Bemaßung würde hier 0 anzeigen: Die Punkte liegen in dieser Ansicht übereinander. Verwenden Sie stattdessen eine vertikale oder ausgerichtete Bemaßung",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "Eine vertikale Bemaßung würde hier 0 anzeigen: Die Punkte liegen in dieser Ansicht nebeneinander. Verwenden Sie stattdessen eine horizontale oder ausgerichtete Bemaßung",
+    "diagnostic.drawing_dimension_reads_zero_along": "Eine Bemaßung entlang dieser Richtung würde 0 anzeigen: Die Punkte liegen in dieser Ansicht auf einer Linie senkrecht dazu. Verwenden Sie stattdessen eine ausgerichtete Bemaßung",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "Die Bemaßung würde 0 anzeigen: Ein Punkt liegt in dieser Ansicht hinter dem anderen. Wählen Sie Punkte, die in dieser Ansicht auseinanderliegen, oder bemaßen Sie in einer anderen Ansicht"
+  },
+  "es": {
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "una cota horizontal aquí mediría 0: los puntos están uno encima del otro en esta vista. Usa una cota vertical o alineada en su lugar",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "una cota vertical aquí mediría 0: los puntos están uno al lado del otro en esta vista. Usa una cota horizontal o alineada en su lugar",
+    "diagnostic.drawing_dimension_reads_zero_along": "una cota en esta dirección mediría 0: los puntos están alineados en perpendicular a ella en esta vista. Usa una cota alineada en su lugar",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "la cota mediría 0: un punto está detrás del otro en esta vista. Elige puntos separados en esta vista o acota en otra vista"
+  },
+  "he": {
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "מידה אופקית כאן תציג 0: הנקודות נמצאות זו מעל זו במבט הזה. השתמשו במידה אנכית או מיושרת במקום",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "מידה אנכית כאן תציג 0: הנקודות נמצאות זו לצד זו במבט הזה. השתמשו במידה אופקית או מיושרת במקום",
+    "diagnostic.drawing_dimension_reads_zero_along": "מידה לאורך הכיוון הזה תציג 0: הנקודות נמצאות על קו הניצב לו במבט הזה. השתמשו במידה מיושרת במקום",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "המידה תציג 0: נקודה אחת נמצאת מאחורי השנייה במבט הזה. בחרו נקודות שמרוחקות זו מזו במבט הזה, או מדדו במבט אחר"
+  },
+  "ja": {
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "ここでは水平寸法は 0 になります。このビューでは 2 点が上下に並んでいます。代わりに垂直寸法か平行寸法を使用してください",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "ここでは垂直寸法は 0 になります。このビューでは 2 点が左右に並んでいます。代わりに水平寸法か平行寸法を使用してください",
+    "diagnostic.drawing_dimension_reads_zero_along": "この方向に沿った寸法は 0 になります。このビューでは 2 点がこの方向と直角な線上に並んでいます。代わりに平行寸法を使用してください",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "寸法は 0 になります。このビューでは一方の点がもう一方の点の奥にあります。このビューで離れている点を選ぶか、別のビューで寸法を記入してください"
+  },
+  "ko": {
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "여기서 수평 치수는 0이 됩니다. 이 뷰에서 두 점이 위아래로 놓여 있습니다. 대신 수직 또는 정렬 치수를 사용하세요",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "여기서 수직 치수는 0이 됩니다. 이 뷰에서 두 점이 나란히 옆에 놓여 있습니다. 대신 수평 또는 정렬 치수를 사용하세요",
+    "diagnostic.drawing_dimension_reads_zero_along": "이 방향을 따른 치수는 0이 됩니다. 이 뷰에서 두 점이 이 방향에 수직인 선 위에 있습니다. 대신 정렬 치수를 사용하세요",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "치수는 0이 됩니다. 이 뷰에서 한 점이 다른 점 뒤에 있습니다. 이 뷰에서 떨어져 있는 점을 고르거나 다른 뷰에서 치수를 측정하세요"
+  },
+  "vi": {
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "kích thước ngang ở đây sẽ bằng 0: trong hình chiếu này, các điểm nằm điểm này trên điểm kia. Hãy dùng kích thước dọc hoặc kích thước thẳng hàng thay thế",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "kích thước dọc ở đây sẽ bằng 0: trong hình chiếu này, các điểm nằm cạnh nhau. Hãy dùng kích thước ngang hoặc kích thước thẳng hàng thay thế",
+    "diagnostic.drawing_dimension_reads_zero_along": "kích thước theo hướng này sẽ bằng 0: trong hình chiếu này, các điểm nằm trên một đường vuông góc với hướng đó. Hãy dùng kích thước thẳng hàng thay thế",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "kích thước sẽ bằng 0: trong hình chiếu này, một điểm nằm sau điểm kia. Hãy chọn các điểm cách xa nhau trong hình chiếu này, hoặc đo ở một hình chiếu khác"
+  },
+  "zh": {
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "此处的水平尺寸将为 0：在此视图中这两点上下对齐。请改用竖直尺寸或对齐尺寸",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "此处的竖直尺寸将为 0：在此视图中这两点左右并排。请改用水平尺寸或对齐尺寸",
+    "diagnostic.drawing_dimension_reads_zero_along": "沿此方向的尺寸将为 0：在此视图中这两点位于与该方向垂直的一条线上。请改用对齐尺寸",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "尺寸将为 0：在此视图中一个点在另一个点的正后方。请选择在此视图中分开的点，或在其他视图中标注"
+  }
+}

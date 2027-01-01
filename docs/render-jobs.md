@@ -28,7 +28,8 @@ slot or the host memory pool. Start checks those resources again.
 Start returns a typed `job: {session, serial, generation}`. Keep all three fields when
 calling `render.status`, `render.cancel` or `render.export`. IDs are never accepted by
 another document session, scratch copy, or a newly opened/recovered document. Status
-does no rendering and never waits for completion. It reports queued, preparing,
+does no rendering and never waits for completion (an MCP client can have the server wait for it
+with `call_command {id: "render.status", wait_s}`, see [MCP](mcp.md)). It reports queued, preparing,
 running, encoding, cancelling, cancelled, completed or failed, with phase-local
 `done/total`, structured job errors and completed frame metadata. Progress restarts
 when a phase changes; it is not a time estimate.

@@ -302,7 +302,7 @@ impl super::MenuItem<'_> {
             let ink = match badge {
                 SearchBadge::Kind => t.form_dim,
                 SearchBadge::Valid => t.form_success,
-                SearchBadge::Invalid => t.form_error,
+                SearchBadge::Invalid => t.error_ink(),
             };
             let galley = painter.layout_no_wrap(self.shortcut.to_owned(), crate::type_face::semibold(t.font_small), ink);
             let size = galley.size() + vec2(t.space_16, t.space_4);

@@ -12,8 +12,9 @@ from an `App` value the app defines. No app types and no engine.
 |---|---|
 | `auth::App` | An app's identity: `name`, `data_dir`, `env` (its prefixed variables), `utc`, `default_port` |
 | `App::token_path(port)`, `App::current_port_path()` | `<data folder>/control/<port>.token` and the discovery file (`CONTROL_DIR` replaces the folder) |
-| `App::write_token_file(path, token)` | Write a token readable only by the user, with its `<port>.pid` file beside it |
-| `App::write_current_port`, `App::read_current_port`, `App::remove_current_port` | The discovery file of the most recently started app |
+| `App::write_token_file(path, token, channel)` | Write a token readable only by the user, with its `<port>.pid` file beside it; the app's control channel marks that file `control` (`auth::CHANNEL_MARK`) |
+| `App::find_app()` | The port a client with no port connects to: the running, listening control channel whose token file is newest; else the discovery file's port |
+| `App::write_current_port`, `App::read_current_port`, `App::remove_current_port` | The discovery file of the most recently started app, for programs that read it |
 | `App::env_token()`, `App::client_token(port, explicit)` | The token a client sends: explicit, `CONTROL_TOKEN`, else the token file |
 | `auth::ClientToken::explain_error(error)` | A refusal with the token file named and whether it is stale; never the token |
 | `auth::plan`, `auth::Listen`, `auth::bind_with_fallback`, `auth::PORT_TRIES` | Where a launch listens; a loopback listener on the first free port |

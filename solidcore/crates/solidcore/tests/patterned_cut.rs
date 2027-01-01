@@ -77,3 +77,104 @@ fn patterned_sphere_cut_matches_two_separate_cuts() {
     let b = volume(&k, &mut separate).unwrap();
     assert!((a - b).abs() <= 1e-9 * a.abs().max(b.abs()), "{a} vs {b}");
 }
+
+/// A small honeycomb from #2495. All hexagons
+/// are disjoint and inside the plate: 24 prisms remove area 3 sqrt(3) R^2 / 2
+/// each through the 3 mm thickness. Moving the entire construction changes no volume.
+#[test]
+fn honeycomb_6_by_4_plate_cuts_at_and_away_from_origin() {
+    use solidcore::boolean::api_brep::union_all_breps;
+    use solidcore::curve::curve::Curve;
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+
+    for (ox, oy) in [(0.0, 0.0), (-150.0, -75.0)] {
+        let mut k = Kernel::default();
+        let mut plate = create_box(&mut k, Point3::new(ox, oy, 0.0), 300.0, 150.0, 3.0).unwrap();
+        let radius = 4.041451884327381;
+        let (cx, cy, rows) = (7.625, 8.749056610490435, 4);
+        let mut tools = Vec::new();
+        for row in 0..rows {
+            for column in 0..6 {
+                let points: Vec<_> = (0..6)
+                    .map(|i| {
+                        let angle = (30.0 + 60.0 * f64::from(i)).to_radians();
+                        Point3::new(
+                            ox + cx
+                                + 8.5 * f64::from(column)
+                                + radius * solidcore::math::det::cos(angle),
+                            oy + cy
+                                + 14.722431864335457 * f64::from(row)
+                                + radius * solidcore::math::det::sin(angle),
+                            -1.0,
+                        )
+                    })
+                    .collect();
+                let curves: Vec<Curve> = points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .take(6)
+                    .map(|(&a, &b)| create_line_segment(a, b).unwrap().into())
+                    .collect();
+                let refs: Vec<_> = curves.iter().map(Some).collect();
+                tools.push(
+                    create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 5.0, true)
+                        .unwrap(),
+                );
+            }
+        }
+        let tool = union_all_breps(&mut k, tools).unwrap().unwrap();
+        plate = boolean_difference(&mut k, plate, tool).unwrap();
+        solidcore::topology::integrity::check(&plate).unwrap();
+        assert!(p2::is_manifold_solid(&plate).unwrap());
+        let want =
+            300.0 * 150.0 * 3.0 - 24.0 * (3.0 * 3.0_f64.sqrt() / 2.0) * radius * radius * 3.0;
+        let got = volume(&k, &mut plate).unwrap();
+        assert!(
+            (got - want).abs() < 1e-4,
+            "origin ({ox}, {oy}): {got} vs {want}"
+        );
+    }
+}
+
+/// Square pockets cut in one operation into a plate: each splits a small face off the plate's, and
+/// the corners and edges of it are told to be on neither side by the small face and the one loop
+/// of the plate's they are on, however many pockets the plate's face has by then. A kernel that
+/// works alone cuts the same body with the same work counted.
+#[test]
+fn pockets_of_a_pattern_are_not_looked_up_among_all_the_others() {
+    use solidcore::boolean::api_brep::union_all_breps;
+
+    let run = |alone: bool| {
+        let mut k = Kernel::default();
+        if alone {
+            k.set_cancel_token(solidcore::CancelToken::after_polls(u64::MAX));
+        }
+        let plate = create_box(&mut k, Point3::ZERO, 80.0, 80.0, 6.0).unwrap();
+        let mut tools = Vec::new();
+        for i in 0..49 {
+            let at = Point3::new(
+                4.0 + 10.0 * f64::from(i % 7),
+                4.0 + 10.0 * f64::from(i / 7),
+                2.0,
+            );
+            tools.push(create_box(&mut k, at, 5.0, 5.0, 4.0).unwrap());
+        }
+        let tool = union_all_breps(&mut k, tools).unwrap().unwrap();
+        k.work_counters.reset();
+        let mut cut = boolean_difference(&mut k, plate, tool).unwrap();
+        let asked = k.work_counters.split_face_classifications();
+        let of_every_loop = k.work_counters.split_child_classifications();
+        assert!(asked >= 49, "each pocket asks: {asked}");
+        assert!(of_every_loop <= asked + 64, "{of_every_loop} for {asked}");
+        solidcore::topology::integrity::check(&cut).unwrap();
+        let want = 80.0 * 80.0 * 6.0 - 49.0 * 5.0 * 5.0 * 4.0;
+        let counts = format!("{:?}", k.work_counters);
+        let body = format!("{cut:?}");
+        assert!((volume(&k, &mut cut).unwrap() - want).abs() < 1e-6);
+        (counts, body)
+    };
+    let (alone, beside) = (run(true), run(false));
+    assert_eq!(alone.0, beside.0);
+    assert!(alone.1 == beside.1, "the bodies differ");
+}

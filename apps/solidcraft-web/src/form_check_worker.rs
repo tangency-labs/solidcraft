@@ -8,6 +8,7 @@ use solidcraft_engine::forms_prototype::validation::BrowserCheck;
 use solidcraft_ui_egui::forms_prototype::{
     BrowserCheckHost, BrowserCheckOutcome, BrowserPreview, BrowserPreviewHost, BrowserPreviewOutcome, BrowserTransformHost, BrowserTransformOutcome,
 };
+use solidcraft_ui_egui::preview::{BrowserGearOutcome, BrowserGearPreview};
 use solidcraft_web::{Kind, frame, frame_bytes, read};
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{Event, MessageEvent, Worker, WorkerOptions, WorkerType};
@@ -46,10 +47,10 @@ impl Port {
     /// compiled wasm (`compute_worker.rs`), so the app is downloaded and compiled once.
     pub(crate) fn open(ctx: &egui::Context) -> Result<Self, String> {
         let document = web_sys::window().and_then(|w| w.document()).ok_or("Form CAD worker: no page")?;
-        // Trunk's preload links name the files this page runs.
+        // The links `pattern_preload` (Trunk.toml) puts in the page name the files it runs.
         let link = |selector: &str| document.query_selector(selector).ok().flatten().and_then(|element| element.get_attribute("href"));
         let glue = link("link[rel='modulepreload'][href*='solidcraft-web']").filter(|href| app_file(href, ".js"));
-        let wasm = link("link[rel='preload'][href$='_bg.wasm']").filter(|href| app_file(href, "_bg.wasm"));
+        let wasm = link("link[rel='solidcraft-wasm'][href$='_bg.wasm']").filter(|href| app_file(href, "_bg.wasm"));
         let (Some(glue), Some(wasm)) = (glue, wasm) else { return Err("Form CAD worker: the app's files aren't named on this page".into()) };
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
@@ -111,6 +112,7 @@ enum Finished {
     Check(Sender<BrowserCheckOutcome>),
     Preview(Sender<BrowserPreviewOutcome>),
     Transform(Sender<BrowserTransformOutcome>),
+    Gear(Sender<BrowserGearOutcome>),
 }
 
 impl Finished {
@@ -119,6 +121,7 @@ impl Finished {
             Self::Check(_) => Kind::Checked,
             Self::Preview(_) => Kind::Previewed,
             Self::Transform(_) => Kind::Transformed,
+            Self::Gear(_) => Kind::GearPreviewed,
         }
     }
 
@@ -132,6 +135,9 @@ impl Finished {
             }
             Self::Transform(done) => {
                 let _ = done.send(result.map(<[u8]>::to_vec));
+            }
+            Self::Gear(done) => {
+                let _ = done.send(result.and_then(BrowserGearPreview::decode_reply));
             }
         }
     }
@@ -172,6 +178,16 @@ impl BrowserPreviewHost for FormCheckWorker {
         ctx: &egui::Context,
     ) -> Result<(), String> {
         self.submit_job(Kind::Preview, request, cancelled, Finished::Preview(done), ctx)
+    }
+
+    fn submit_gear_preview(
+        &self,
+        request: Vec<u8>,
+        cancelled: Rc<Cell<bool>>,
+        finished: Sender<BrowserGearOutcome>,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        self.submit_job(Kind::Gear, request, cancelled, Finished::Gear(finished), ctx)
     }
 }
 
@@ -241,7 +257,7 @@ impl State {
             let message = message?;
             match read(&message)? {
                 (Kind::Ready, _, _) if !self.ready => self.ready = true,
-                (kind @ (Kind::Checked | Kind::Previewed | Kind::Transformed), id, payload) if self.ready => {
+                (kind @ (Kind::Checked | Kind::Previewed | Kind::Transformed | Kind::GearPreviewed), id, payload) if self.ready => {
                     if !self.job.as_ref().is_some_and(|job| job.id == id && job.request.is_none() && job.done.response() == kind) {
                         return Err("unexpected Form CAD worker job reply".into());
                     }

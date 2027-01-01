@@ -174,6 +174,13 @@ impl Interpolant {
             .map_err(error)
     }
 
+    /// [`moved::Interpolant::periodic`].
+    pub fn periodic(space: Space, nodes: Vec<f64>) -> Result<Interpolant> {
+        moved::Interpolant::periodic(space.0, nodes)
+            .map(Interpolant::held)
+            .map_err(error)
+    }
+
     /// [`moved::Interpolant::complete`].
     pub fn complete(space: Space, breaks: &[f64]) -> Result<Interpolant> {
         moved::Interpolant::complete(space.0, breaks)

@@ -19,6 +19,10 @@ use crate::tool_form::{Content, Field};
 pub struct Gen {
     /// The installed packages, read once when the dialog first draws.
     pub packages: Option<Vec<installed::Installed>>,
+    fingerprint: Option<Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>>,
+    /// When the installed folders were last walked for changes: at most once a second, so the
+    /// walk stays off most frames even with a large library installed.
+    checked: Option<web_time::Instant>,
     /// Which of them is chosen.
     pub package: usize,
     /// The ordering code as typed.
@@ -26,6 +30,10 @@ pub struct Gen {
     /// The last code prefix-matched against installed packages, so typing a new code switches to
     /// the matching generator without overriding a manual selection made for the same code.
     matched_code: String,
+    /// The packages `matched_code` can mean, and how many were installed when it was read:
+    /// finding them can run the packages' scripts, so not on every frame.
+    matches: Vec<usize>,
+    matched_among: usize,
     /// What the code meant, for the (package, code) it was read for.
     reading: Option<(usize, String, Result<Resolved, Refusal>)>,
 }
@@ -71,25 +79,43 @@ fn options(kind: &FieldKind) -> Option<Vec<String>> {
     }
 }
 
+/// How often an open dialog looks for libraries installed, updated or removed meanwhile.
+const FINGERPRINT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
+    let now = web_time::Instant::now();
+    if k.checked.is_none_or(|at| now.duration_since(at) >= FINGERPRINT_EVERY) {
+        k.checked = Some(now);
+        let fingerprint = installed::fingerprint();
+        if k.fingerprint.as_ref().is_some_and(|old| old != &fingerprint) {
+            k.packages = None;
+            k.reading = None;
+            k.package = 0;
+            k.matched_code.clear();
+        }
+        k.fingerprint = Some(fingerprint);
+    }
     let packages = k.packages.get_or_insert_with(|| installed::list().0);
     if packages.is_empty() {
         let folder = installed::dir().map(|d| d.display().to_string()).unwrap_or_default();
-        host.show([Field::hint("generator_none", &tr!(app, "ui.generator.none", folder = &folder))]);
+        host.show([Field::hint("generator_none", &tr!(app, "ui.generator.parts_library", folder = &folder))]);
         return false;
     }
     let trimmed = k.code.trim().to_string();
-    let matches = if trimmed.is_empty() { Vec::new() } else { installed::matching_indices(packages, &trimmed) };
     if trimmed.is_empty() {
         k.matched_code.clear();
-    } else if k.code != k.matched_code {
+        k.matches.clear();
+    } else if k.code != k.matched_code || k.matched_among != packages.len() {
         k.matched_code = k.code.clone();
-        match matches.as_slice() {
+        k.matched_among = packages.len();
+        k.matches = installed::matching_indices(packages, &trimmed);
+        match k.matches.as_slice() {
             [only] => k.package = *only,
-            [first, ..] if !matches.contains(&k.package) => k.package = *first,
+            [first, ..] if !k.matches.contains(&k.package) => k.package = *first,
             _ => {}
         }
     }
+    let matches = k.matches.clone();
     if matches.len() > 1 {
         let names: Vec<&str> = matches.iter().map(|&i| packages[i].package.name.as_str()).collect();
         let mut local = matches.iter().position(|&i| i == k.package).unwrap_or(0);
@@ -193,7 +219,8 @@ pub fn commands(app: &SolveApp, k: &Gen) -> Result<Vec<(String, Json)>, String> 
     if code.is_empty() {
         return Err(tr!(app, "ui.generator.type_a_code").into());
     }
-    let matches = installed::matching_indices(packages, code);
+    let matches =
+        if k.matched_code == k.code && k.matched_among == packages.len() { k.matches.clone() } else { installed::matching_indices(packages, code) };
     if matches.is_empty() {
         return Err(tr!(app, "ui.generator.no_match", code = code));
     }

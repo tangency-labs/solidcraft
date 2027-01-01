@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.weld.group_by_kind": "Group by Type and Size"
+  },
+  "ar": {
+    "ui.weld.group_by_kind": "التجميع حسب النوع والمقاس"
+  },
+  "he": {
+    "ui.weld.group_by_kind": "קיבוץ לפי סוג וגודל"
+  },
+  "ja": {
+    "ui.weld.group_by_kind": "種類とサイズでグループ化"
+  },
+  "vi": {
+    "ui.weld.group_by_kind": "Nhóm theo loại và cỡ"
+  },
+  "zh": {
+    "ui.weld.group_by_kind": "按类型和尺寸分组"
+  },
+  "de": {
+    "ui.weld.group_by_kind": "Nach Typ und Größe gruppieren"
+  }
+}

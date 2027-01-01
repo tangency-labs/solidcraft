@@ -114,7 +114,9 @@ mod tests {
         });
         let font = out.textures_delta.set.get(&TextureId::default());
         assert!(
-            font.is_some_and(|deltas| deltas.iter().any(|d| d.pos.is_none() && matches!(&d.image, ImageData::Color(img) if !img.pixels.is_empty()))),
+            font.is_some_and(|deltas| deltas
+                .iter()
+                .any(|d| d.pos.is_none() && matches!(&d.image, ImageData::Color(img) if !img.pixels().is_empty()))),
             "full font atlas delta with pixels"
         );
         out.textures_delta.clear();

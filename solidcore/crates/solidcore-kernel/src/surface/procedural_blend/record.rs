@@ -898,21 +898,24 @@ pub enum CornerRecord {
 
 /// A tight-corner bridge patch (#17346 / solidcore#2546): a round of radius `round_radius` (`R >= r`)
 /// crossing a same-convexity vertical cylinder of radius `corner_radius` (`r`) between two
-/// planar walls square to the base plane, its net the exact `3 x 3` rational biquadratic patch
-/// derived from the four actual support faces (`base`, `cylinder`, `walls`).
+/// walls square to the base plane. The walls are two planes, or a plane and a
+/// circular cylinder; their existing support records identify the construction.
+/// Two planes retain the exact `3 x 3` rational biquadratic patch. A cylindrical
+/// wall uses its exact offsets to define a rational patch with the same record
+/// fields. Both are derived from the four actual support faces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TightCornerRecord {
     /// The base plane face (floor / top plane `F`).
     pub base: SupportRecord,
     /// The vertical corner cylinder face `Cr` of radius `r`.
     pub cylinder: SupportRecord,
-    /// The two flanking planar wall faces `[W1, W2]` in `u = 0, u = 1` order.
+    /// The two flanking wall faces `[W1, W2]` in `u = 0, u = 1` order.
     pub walls: [SupportRecord; 2],
     /// Point `O_r` on the cylinder's axis, lying in the base plane.
     pub axis_origin: [f64; 3],
     /// Unit ball-side normal of the base plane.
     pub base_normal: [f64; 3],
-    /// Unit ball-side normals `[n_1, n_2]` of the two flanking walls.
+    /// Unit ball-side normals `[n_1, n_2]` at the original wall tangencies.
     pub wall_normals: [[f64; 3]; 2],
     /// Radius `r > 0` of the vertical corner cylinder.
     pub corner_radius: f64,
@@ -920,7 +923,7 @@ pub struct TightCornerRecord {
     pub round_radius: f64,
     /// The construction tolerance.
     pub tol: f64,
-    /// The net, the exact `3 x 3` rational biquadratic patch.
+    /// The net, the exact rational patch derived from the support surfaces.
     pub net: NurbsSurfaceRecord,
 }
 
@@ -1015,6 +1018,7 @@ pub struct SetbackRoundRecord {
 /// their end sections, the rule's order and tolerance, the corner's convexity and its
 /// certified containment), the patch's index in the fill, and its net.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SetbackCornerRecord {
     /// The faces' planes.
     pub faces: Vec<PlaneRecord>,
@@ -1032,6 +1036,9 @@ pub struct SetbackCornerRecord {
     /// records saved before the field: their fills were not certified.
     #[serde(default)]
     pub certified: bool,
+    /// The axial changes to the cylinder springs, one per face. Older records have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) spring_lifts: Vec<f64>,
     /// The patch's index: setback patches first, then the interior parts.
     pub patch: u32,
     /// The net, the patch.
@@ -1247,6 +1254,21 @@ impl CornerRecord {
                     return Err(refuse(
                         "rounds",
                         "a setback's fill has a round per face, three or more",
+                    ));
+                }
+                if !r.spring_lifts.is_empty()
+                    && (r.spring_lifts.len() != n
+                        || r.spring_lifts.iter().zip(&r.faces).any(|(&lift, face)| {
+                            !lift.is_finite()
+                                || (lift != 0.0
+                                    && face
+                                        .quadric
+                                        .is_none_or(|q| q.kind != QuadricKindRecord::Cylinder))
+                        }))
+                {
+                    return Err(refuse(
+                        "spring_lifts",
+                        "a setback needs one finite spring lift per face, zero off cylinders",
                     ));
                 }
                 for round in &r.rounds {
@@ -1523,6 +1545,10 @@ pub struct SectionBlendRecord {
     pub crown: [f64; 2],
     /// The motions, in order.
     pub motions: Vec<MotionRecord>,
+    /// Whether the cross-sections close smoothly on themselves, the net running over that seam
+    /// (`closed_section_blend`). Left out when they do not, as records made before it read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
     /// The net.
     pub net: NurbsSurfaceRecord,
 }

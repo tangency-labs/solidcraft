@@ -1,1 +1,0 @@
-boolean: bound boundary fix-up moves on analytic NURBS-evaluated surfaces during UV curve drops (#32903)

@@ -1,0 +1,1 @@
+sketch: a projected outline with equal holes saved as halves follows when the part changes size and the holes move, where the old outline was kept (#45331)

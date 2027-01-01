@@ -25,6 +25,7 @@ fn step_text(time_stamp: &str, pad: usize) -> String {
         author: "a".into(),
         organization: "o".into(),
         description: "d".into(),
+        ..Default::default()
     };
     let exported = step_export_bodies(&[ExportBody { name: "Box".into(), body: &bx, color: None }], &header).unwrap();
     let end = exported.rfind("ENDSEC;").unwrap();

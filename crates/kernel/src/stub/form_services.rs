@@ -35,12 +35,15 @@ fn nan() -> cad_values::Vec3 {
 /// Control cages: primitives, extrusion, projection, offsets and cubic tensor fits.
 pub mod form_cage {
     use super::{Result, refused};
+    use crate::stub::unanswered;
     use cad_values::Vec3;
 
     /// The most controls an editable cage may have (solidcore's bound).
     pub const MAX_POINTS: usize = 200_000;
     /// The most faces an editable cage may have (solidcore's bound).
     pub const MAX_FACES: usize = 200_000;
+    /// The most rows of faces a bridge may have (solidcore's bound).
+    pub const MAX_BRIDGE_SEGMENTS: usize = 64;
 
     /// A cage primitive's family.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,6 +159,114 @@ pub mod form_cage {
         refused("Form smoothing")
     }
 
+    /// Where an inner point of an inset goes from the point on the outline it starts at.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum InsetWay {
+        /// Along the cage edge to this point.
+        Along(usize),
+        /// Into the four-sided face whose corner the point is: the corners after, opposite and before it.
+        Into([usize; 3]),
+    }
+
+    /// One inner point of an inset.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct InsetCut {
+        /// The point of the cage it starts at.
+        pub point: usize,
+        /// Where it goes from there.
+        pub way: InsetWay,
+    }
+
+    /// How far each inner point of an inset goes in.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum InsetWidth {
+        /// This share of every edge it moves along.
+        Share(f64),
+        /// This far along every edge it moves along, in mm.
+        Length(f64),
+    }
+
+    /// A width that leaves no room.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct NoRoom {
+        /// The width that would close the narrowest place.
+        pub limit: f64,
+    }
+
+    /// Refused: no kernel insets the faces of a cage.
+    pub fn inset_points(points: &[Vec3], cuts: &[InsetCut], width: InsetWidth) -> Result<std::result::Result<Vec<Vec3>, NoRoom>> {
+        refused("Form inset")
+    }
+
+    /// Where interpolated points end.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Interpolated {
+        /// Each target's point and where it ends.
+        pub points: Vec<(usize, Vec3)>,
+        /// The largest distance left between a target and its place on the surface, in mm.
+        pub deviation: f64,
+    }
+
+    /// Refused: no kernel interpolates controls.
+    pub fn interpolate<F>(points: &[Vec3], targets: &[(usize, Vec3)], tolerance: f64, limits: F) -> Result<Interpolated>
+    where
+        F: FnMut(&[Vec3]) -> Option<Vec<Vec3>>,
+    {
+        refused("Form interpolation")
+    }
+
+    /// The most handles a curve through a chain takes.
+    pub const MAX_CURVE_HANDLES: usize = 16;
+
+    /// A chain of points on the curve that carries it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ChainCurve {
+        /// The handles.
+        pub handles: Vec<Vec3>,
+        /// The chain point each handle sits at.
+        pub stations: Vec<usize>,
+        /// Where the chain's points go.
+        pub points: Vec<Vec3>,
+        /// The curve as a polyline.
+        pub curve: Vec<Vec3>,
+        /// How far each point of the chain is from where it was given.
+        pub moves: Vec<f64>,
+    }
+
+    /// Refused: no kernel places the handles of a chain's curve.
+    pub fn chain_curve_stations(points: usize, closed: bool, handles: usize, image: Option<&[usize]>) -> Result<Vec<usize>> {
+        refused("Form chain curve")
+    }
+
+    /// Refused: no kernel fits a curve to a chain.
+    pub fn fitted_chain_curve(chain: &[Vec3], closed: bool, handles: usize, image: Option<&[usize]>) -> Result<ChainCurve> {
+        refused("Form chain curve")
+    }
+
+    /// Refused: no kernel carries a chain on a curve.
+    pub fn chain_curve_through(
+        chain: &[Vec3],
+        closed: bool,
+        image: Option<&[usize]>,
+        rest: &[Vec3],
+        handles: &[Vec3],
+        on_curve: bool,
+    ) -> Result<ChainCurve> {
+        refused("Form chain curve")
+    }
+
+    /// Refused: no kernel places the rings of a bridge.
+    pub fn bridge_rings(
+        points: &[Vec3],
+        faces: &[Vec<usize>],
+        strands: &[[usize; 2]],
+        joined: &[[usize; 2]],
+        segments: usize,
+        blend: f64,
+    ) -> Result<Vec<Vec3>> {
+        refused("Form bridge")
+    }
+
     /// Refused: no kernel checks a primitive.
     pub fn validate(dimensions: [f64; 3], segments: [usize; 3], radii: [f64; 2], path: &[Vec3]) -> Result<()> {
         refused("Form primitive")
@@ -171,9 +282,29 @@ pub mod form_cage {
         refused("Form radial box")
     }
 
-    /// Refused: no kernel offsets controls.
-    pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
-        refused("Form control offset")
+    /// Refused: no kernel aims a limit offset.
+    pub fn offset_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], count: usize, distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset aims")
+    }
+
+    /// Refused: no kernel bounds the aims of a limit offset.
+    pub fn bound_aims(points: &[Vec3], faces: &[Vec<usize>], sharp: &[[usize; 2]], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset aims")
+    }
+
+    /// Refused: no kernel offsets a limit surface.
+    pub fn offset_limit(points: &[Vec3], rows: &[Vec<(usize, f64)>], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
+        refused("Form limit offset")
+    }
+
+    /// Unanswered: false.
+    pub fn face_opposite_ways(first: [Vec3; 2], second: [Vec3; 2]) -> bool {
+        unanswered("form_services::face_opposite_ways", false)
+    }
+
+    /// Refused: no kernel measures whether a face's corners lie on one line.
+    pub fn on_one_line(corners: &[Vec3]) -> Result<bool> {
+        refused("Form face area check")
     }
 
     /// Refused: no kernel fits a cubic tensor.

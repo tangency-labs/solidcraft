@@ -6,7 +6,9 @@
 //! ([`solidcore::blend::bore_cone`]); this turns the section about the axis, checks that the
 //! part's material within it is the chamfer's alone, and cuts it.
 
-use solidcore::blend::bore_cone::{between_a_bore_and_a_ball, plan, BoreCone, BoreSizes};
+use solidcore::blend::bore_cone::{
+    between_a_bore_and_a_ball, plan, rim_chamfer_estimate_of, BoreCone, BoreSizes,
+};
 use solidcore::topology::{Brep, EdgeId};
 
 use super::{blend_expect, done, first_faces, Along};
@@ -16,10 +18,22 @@ use crate::session::{read_body, with_body};
 use crate::sweep::{revolve, Curve};
 use crate::{BooleanOp, ChamferSecond, Error, FitKind, Result, RoomReason};
 
-/// The chamfer of `body`'s edges `edges` (through `order`, or the body's own edge order), its
-/// first distance along the face `along` names and its second size `second`, as the cut by its
-/// cone ([`BoreCone`]) where the geometry is that construction's ([`plan`]). `None`, `body`
-/// untouched, where it does not apply.
+/// The sizes a chamfer was asked by.
+#[derive(Clone, Copy)]
+pub(super) enum Sizes<'a> {
+    /// One distance along both faces of every edge.
+    Equal(f64),
+    /// The first distance along the face `along` names, the second size as given.
+    Sides {
+        along: Along<'a>,
+        distance: f64,
+        second: ChamferSecond,
+    },
+}
+
+/// The chamfer of `body`'s edges `edges` (through `order`, or the body's own edge order) of
+/// `sizes`, as the cut by its cone ([`BoreCone`]) where the geometry is that construction's
+/// ([`plan`]). `None`, `body` untouched, where it does not apply.
 ///
 /// # Errors
 /// Once the plan applies, `body` untouched: [`Error::TooLarge`] (no size named, why
@@ -32,14 +46,14 @@ pub(super) fn chamfer_through_bore(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
-    along: Along<'_>,
-    distance: f64,
-    second: ChamferSecond,
+    sizes: Sizes<'_>,
     contract: Contract,
 ) -> Result<Option<Vec<usize>>> {
-    let ChamferSecond::Distance(second) = second else {
-        return Ok(None);
-    };
+    if let Sizes::Sides { second, .. } = sizes {
+        if !matches!(second, ChamferSecond::Distance(_)) {
+            return Ok(None);
+        }
+    }
     // a cheap read first: the first pick between a cylinder and a sphere, so a chamfer of any
     // other edges costs no copy
     let candidate = read_body("chamfer_through_bore", body, |_, b| {
@@ -66,22 +80,32 @@ pub(super) fn chamfer_through_bore(
         let Some(picked) = picked(b, &edge_order, edges) else {
             return Ok(Ok(None));
         };
-        let Some(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
-            return Ok(Ok(None));
+        let bore_sizes = match sizes {
+            Sizes::Equal(d) => BoreSizes::Equal(d),
+            Sizes::Sides {
+                along,
+                distance,
+                second: ChamferSecond::Distance(second),
+            } => {
+                let Some(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
+                    return Ok(Ok(None));
+                };
+                // one face for every edge's first distance (a mix is not this construction's)
+                let Some((&first, rest)) = faces.split_first() else {
+                    return Ok(Ok(None));
+                };
+                if faces.len() != picked.len() || rest.iter().any(|&f| f != first) {
+                    return Ok(Ok(None));
+                }
+                BoreSizes::Sides {
+                    first,
+                    distance,
+                    second,
+                }
+            }
+            Sizes::Sides { .. } => return Ok(Ok(None)),
         };
-        // one face for every edge's first distance (a mix is not this construction's)
-        let Some((&first, rest)) = faces.split_first() else {
-            return Ok(Ok(None));
-        };
-        if faces.len() != picked.len() || rest.iter().any(|&f| f != first) {
-            return Ok(Ok(None));
-        }
-        let sizes = BoreSizes::Sides {
-            first,
-            distance,
-            second,
-        };
-        let Some(cone) = plan(k, b, &picked, sizes)? else {
+        let Some(cone) = plan(k, b, &picked, bore_sizes)? else {
             return Ok(Ok(None));
         };
         // a valid input is held to a valid result, as every other chamfer is
@@ -92,6 +116,25 @@ pub(super) fn chamfer_through_bore(
         return Ok(None);
     };
     cut_by_cone(body, snapshot, seen, &cone, expect, contract).map(Some)
+}
+
+/// About where the largest equal chamfer lies of `body`'s edges `edges` (through `order`), where every
+/// one is the rim of a bore through a ball ([`rim_chamfer_estimate_of`]): where a search for the
+/// largest size starts ([`crate::largest_that_fits_near`]). `None` for any other edges.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+pub fn chamfer_size_estimate(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+) -> Result<Option<f64>> {
+    read_body("chamfer_size_estimate", body, |_, b| {
+        let Some(picked) = picked(b, &order.edges, edges) else {
+            return Ok(Ok(None));
+        };
+        Ok(Ok::<_, Error>(rim_chamfer_estimate_of(b, &picked)?))
+    })?
 }
 
 /// The cut of `snapshot` (a copy of `body`, `seen` its count when copied) by `cone`'s section

@@ -686,19 +686,14 @@ impl<'a> MenuItem<'a> {
         let t = Tokens::get();
         let enabled = self.enabled && ui.is_enabled();
         let hot = enabled && (self.highlighted || (!self.suppress_pointer_hot && (response.hovered() || response.has_focus())));
-        let ink = if self.danger {
-            t.form_error
+        let (ink, dim) = if self.danger {
+            (t.form_error, t.form_error)
         } else if hot {
-            t.form_primary
+            let fill = solidcraft_theme::composite(t.accent_soft, t.dialog_body);
+            let ink = crate::ink_on(&t, fill, t.selected_ink, 4.5);
+            (ink, ink)
         } else {
-            t.form_ink
-        };
-        let dim = if self.danger {
-            t.form_error
-        } else if hot {
-            t.form_primary
-        } else {
-            t.form_dim
+            (t.form_ink, t.form_dim)
         };
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
         let mut painter = painter;
@@ -726,7 +721,6 @@ impl<'a> MenuItem<'a> {
                 Icon::Kit(name @ ("window_here" | "window_other")) => icons::paint_ink(&painter, icon, name, t.text_dim),
                 Icon::Kit(name) if self.danger => icons::paint_danger(&painter, icon, name, 1.0),
                 Icon::Kit(name) if self.accent.is_some() => icons::paint_accented(&painter, icon, name, self.accent, 1.0),
-                Icon::Kit(name) if hot => icons::paint_ink(&painter, icon, name, dim),
                 plain => plain.paint_plain(&painter, icon, 1.0),
             }
         }
@@ -777,6 +771,15 @@ impl<'a> MenuItem<'a> {
         job.wrap.max_rows = 1;
         let galley = painter.layout_job(job);
         if self.show_label {
+            // A label cut short says the rest on hover, as the note on the right does, also on a row
+            // that is off. Only shown: it is the row's name already, and a hover text would take the
+            // place of the description the row's own tip gives a screen reader.
+            if galley.elided {
+                response.clone().backing_on_hover_ui(|ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    ui.label(label);
+                });
+            }
             painter.galley(pos2(left, r.center().y - galley.size().y / 2.0), galley, ink);
         }
         response.widget_info(|| match self.checked {
@@ -1105,6 +1108,48 @@ mod tests {
         }
     }
 
+    /// A label wider than its row is cut short, and says the whole of it on hover; one that fits
+    /// adds no hover.
+    #[test]
+    fn a_cut_short_label_says_the_whole_of_it_on_hover() {
+        let long = "d7 (Left mounting bracket contour flange, Distance)";
+        for (label, on, hovered) in [(long, true, true), (long, false, true), ("d7 (Flange, Distance)", true, false)] {
+            let ctx = crate::test_support::context();
+            ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+            let row = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 24.0));
+            let at = row.center();
+            let mut texts = Vec::new();
+            for frame in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 40.0))),
+                    events: if frame == 0 { vec![egui::Event::PointerMoved(at)] } else { Vec::new() },
+                    time: Some(f64::from(frame)),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+                        MenuItem { enabled: on, ..MenuItem::new("id", label, "") }.show(ui);
+                    });
+                });
+                output.textures_delta.clear();
+                let tips: Vec<Rect> = ctx.memory(|m| {
+                    m.areas()
+                        .visible_layer_ids()
+                        .into_iter()
+                        .filter(|layer| layer.order == egui::Order::Tooltip)
+                        .filter_map(|layer| m.area_rect(layer.id))
+                        .collect()
+                });
+                texts = crate::test_support::text_shapes(&output)
+                    .filter(|text| tips.iter().any(|tip| tip.contains(text.pos)))
+                    .map(|text| text.galley.job.text.to_owned())
+                    .collect();
+            }
+            let want: Vec<String> = if hovered { vec![label.to_owned()] } else { Vec::new() };
+            assert_eq!(texts, want, "the hover of a row labelled {label}, on: {on}");
+        }
+    }
+
     #[test]
     fn menu_navigation_skips_disabled_rows_and_wraps() {
         let ctx = crate::test_support::context();
@@ -1220,18 +1265,21 @@ mod tests {
         let ctx = crate::test_support::context();
         let id = egui::Id::unique("inline-menu-opening-enter");
         let items = [Item::action("delete", "Delete", "delete")];
-        let frame = |fresh| {
+        let frame = |events, fresh| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events: key(egui::Key::Enter), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 result = Menu::items(ui, id, &items, fresh);
             });
             output.textures_delta.clear();
             result
         };
-        let opened = frame(true);
+        let opened = frame(key(egui::Key::Enter), true);
         assert!(opened.open && !opened.close && opened.picked.is_none());
-        assert_eq!(frame(false).picked.map(|item| item.id), Some("delete".into()));
-        let reopened = frame(true);
+        let unchosen = frame(key(egui::Key::Enter), false);
+        assert!(unchosen.open && !unchosen.close && unchosen.picked.is_none(), "Enter without a chosen row does not pick Delete");
+        frame(key(egui::Key::ArrowDown), false);
+        assert_eq!(frame(key(egui::Key::Enter), false).picked.map(|item| item.id), Some("delete".into()));
+        let reopened = frame(key(egui::Key::Enter), true);
         assert!(reopened.open && !reopened.close && reopened.picked.is_none(), "immediate reopening also protects the opener key");
     }
 
@@ -1344,6 +1392,42 @@ mod tests {
                 output.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn holding_then_releasing_picks_the_highlighted_radial_command() {
+        let release = |at: egui::Pos2, distance: f32, enabled| {
+            let ctx = crate::test_support::context();
+            let id = egui::Id::unique("held-radial-menu");
+            let mut slot = Item::action("undo", "Undo", "");
+            slot.enabled = enabled;
+            let slots = [slot];
+            let mut open = None;
+            let mut frame = |time, events| {
+                let mut result = MenuOutput::default();
+                crate::test_support::raw_frame(&ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |_| {
+                    let trigger = Menu::marking_trigger(&ctx, id, true, open.is_none());
+                    open = trigger.or(open);
+                    if let Some(origin) = open {
+                        result = Menu::marking_popup(&ctx, id, origin, &[], &slots, trigger.is_some());
+                    }
+                });
+                result
+            };
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+            let end = at - vec2(0.0, distance);
+            assert!(!frame(0.0, vec![egui::Event::PointerMoved(at), button(at, true)]).open);
+            assert!(frame(0.5, vec![]).open);
+            assert!(frame(0.6, vec![egui::Event::PointerMoved(end)]).picked.is_none());
+            frame(0.7, vec![button(end, false)]).picked.map(|item| item.id)
+        };
+        let at = pos2(400.0, 300.0);
+        assert_eq!(release(at, 0.0, true), None);
+        assert_eq!(release(pos2(400.0, 10.0), 0.0, true), None, "the ring shifts away from the top edge");
+        assert_eq!(release(at, 30.0, false), None);
+        assert_eq!(release(at, 104.0, true).as_deref(), Some("undo"));
+        assert_eq!(release(at, 30.0, true).as_deref(), Some("undo"));
     }
 
     #[test]
@@ -1783,6 +1867,29 @@ mod tests {
     }
 
     #[test]
+    fn a_submenu_that_fits_the_window_shows_every_row_at_its_bottom_edge() {
+        let ctx = crate::test_support::context();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 300.0));
+        let id = egui::Id::unique("submenu-at-the-bottom");
+        let children: Vec<_> = ["a", "b", "c", "d"].map(|name| Item::action(name, name, "")).into();
+        let items = [Item::submenu("more", "More", "", children.clone())];
+        let frame = |events| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                Menu::popup(ui.ctx(), id, MenuAnchor::Point(screen.right_bottom()), &items, false);
+            });
+            output.textures_delta.clear();
+        };
+        frame(vec![]);
+        Menu::set_cursor(&ctx, id, 0, Some(0));
+        frame(key(egui::Key::ArrowRight));
+        frame(vec![]);
+        frame(vec![]);
+        let shown = Menu::level_rect(&ctx, id, 1).unwrap();
+        assert!(screen.contains_rect(shown), "{shown:?}");
+        assert!(shown.height() >= Menu::height(&children) - 0.5, "{} of {} points", shown.height(), Menu::height(&children));
+    }
+
+    #[test]
     fn flyouts_open_right_of_their_row_and_flip_left_only_without_room() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
         let size = vec2(200.0, 100.0);
@@ -1873,5 +1980,63 @@ mod tests {
             translucent.borders.tertiary = Some(Stroke::new(1.0, Color32::from_white_alpha(8)));
             assert_eq!(Menu::separator_stroke(&translucent), Stroke::new(1.0, base.dialog_rule));
         }
+    }
+
+    #[test]
+    fn enter_without_keyboard_cursor_consumes_key_without_picking_a_row() {
+        let ctx = crate::test_support::context();
+        let id = egui::Id::unique("menu-enter-without-cursor");
+        let items = vec![
+            Item::action("trim", "Trim", ""),
+            Item::action("extend", "Extend", ""),
+            Item::submenu("more", "More", "", vec![Item::action("sub.first", "First child", "")]),
+        ];
+        let frame = |events| {
+            let mut result = MenuOutput::default();
+            let mut enter_left = false;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
+                enter_left = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+            output.textures_delta.clear();
+            (result, enter_left)
+        };
+        // Settle initial sizing and paint frames with no row chosen.
+        frame(vec![]);
+        let (painted, _) = frame(vec![]);
+        assert_eq!(Menu::cursor(&ctx, id, 0), None);
+
+        // Enter with no keyboard cursor chosen does nothing and consumes the key.
+        let (idle, enter_left) = frame(key(egui::Key::Enter));
+        assert!(idle.open && !idle.close && idle.picked.is_none(), "Enter must not pick the first row when no row is highlighted");
+        assert_eq!(Menu::cursor(&ctx, id, 0), None);
+        assert!(!enter_left, "the open menu must consume Enter so it cannot reach a sketch or dialog behind");
+
+        // Hovering a row with the pointer does not turn Enter into an activation either.
+        let second = painted.rows[1].1.rect.center();
+        frame(vec![egui::Event::PointerMoved(second)]);
+        let (hovered, enter_left) = frame(key(egui::Key::Enter));
+        assert!(hovered.open && !hovered.close && hovered.picked.is_none(), "Enter must not pick a row on pointer hover alone");
+        assert_eq!(Menu::cursor(&ctx, id, 0), None);
+        assert!(!enter_left);
+
+        // Hovering a submenu opens its flyout with no cursor chosen; Enter must not pick its first child.
+        let submenu = painted.rows[2].1.rect.center();
+        frame(vec![egui::Event::PointerMoved(submenu)]);
+        let (opened_sub, _) = frame(vec![egui::Event::PointerMoved(submenu)]);
+        assert_eq!(opened_sub.depth, 1);
+        assert_eq!(Menu::cursor(&ctx, id, 1), None);
+        let (sub_idle, enter_left) = frame(key(egui::Key::Enter));
+        assert!(sub_idle.open && !sub_idle.close && sub_idle.picked.is_none(), "Enter must not pick the first flyout row without a cursor");
+        assert_eq!(Menu::cursor(&ctx, id, 1), None);
+        assert!(!enter_left);
+
+        // Choosing a row with the arrow keys lets Enter run that row.
+        frame(key(egui::Key::ArrowDown));
+        assert_eq!(Menu::cursor(&ctx, id, 1), Some(0));
+        let (picked, enter_left) = frame(key(egui::Key::Enter));
+        assert_eq!(picked.picked.as_ref().map(|item| item.id.as_str()), Some("sub.first"));
+        assert!(picked.close && !picked.open);
+        assert!(!enter_left);
     }
 }

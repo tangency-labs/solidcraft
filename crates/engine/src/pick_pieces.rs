@@ -60,34 +60,47 @@ pub fn grouped_selection_in(st: &crate::doc::ModelState, sel: &Sel) -> Vec<Sel> 
 /// selection: each body's whole-edge table ([`crate::doc::ModelBody::running_on`]) is read once
 /// for the pass. A table a held body could not finish is not kept on the body, so grouping a
 /// selection of many edges would work it out again for each edge (#30729 review); the pass keeps
-/// it until it ends, and a later pass still reads the missing answers again.
+/// it until it ends, and a later pass still reads the missing answers again. So are each body's
+/// seam links ([`MeshGeom::surface_patches`]): read for each face of a selection of every face
+/// of a faceted mesh, they made the highlight take seconds (#34268).
 #[derive(Default)]
 pub struct Grouping {
     running_on: std::collections::HashMap<String, std::sync::Arc<solidcraft_kernel::RunningOn>>,
+    patches: std::collections::HashMap<String, crate::geom::SurfacePatches>,
+    /// The edge pieces given so far, by body ([`Grouping::gave`]).
+    given: std::collections::HashMap<String, std::collections::HashSet<usize>>,
 }
 
 impl Grouping {
     /// [`grouped_selection_in`], with this pass's tables.
     pub fn group(&mut self, st: &crate::doc::ModelState, sel: &Sel) -> Vec<Sel> {
-        grouped_with(st, sel, &mut self.running_on)
+        grouped_with(st, sel, self)
+    }
+
+    /// Whether this pass gave every piece of the edge `sel` before, so that a caller which keeps
+    /// each piece once can go past it. A selected thread edge in 295 pieces is 295 picks, and each
+    /// was grouped into the same 295 pieces (#7961). Never true of anything but an edge.
+    pub fn gave(&mut self, st: &crate::doc::ModelState, sel: &Sel) -> bool {
+        let Sel::Edge { body, index, .. } = sel else { return false };
+        let Some(given) = self.given.get(body).filter(|given| given.contains(index)) else { return false };
+        let Some(b) = st.body(body) else { return false };
+        let table = self.running_on.entry(body.clone()).or_insert_with(|| b.running_on());
+        edge_pieces_from(table, &b.mesh(), *index).iter().all(|i| given.contains(i))
     }
 }
 
-/// [`Grouping::group`]: `tables` holds the bodies' whole-edge tables read so far.
-fn grouped_with(
-    st: &crate::doc::ModelState,
-    sel: &Sel,
-    tables: &mut std::collections::HashMap<String, std::sync::Arc<solidcraft_kernel::RunningOn>>,
-) -> Vec<Sel> {
+/// [`Grouping::group`]: `pass` holds the bodies' tables read so far.
+fn grouped_with(st: &crate::doc::ModelState, sel: &Sel, pass: &mut Grouping) -> Vec<Sel> {
     match sel {
         Sel::Edge { body, index, .. } => {
             if let Some(b) = st.body(body) {
                 let m = b.mesh();
-                let table = tables.entry(body.clone()).or_insert_with(|| b.running_on());
+                let table = pass.running_on.entry(body.clone()).or_insert_with(|| b.running_on());
                 // The picked piece first, then the others in order, as a face pick keeps its
                 // own: Measure takes the first piece of an edge a click selected.
                 let mut pieces = edge_pieces_from(table, &m, *index);
                 pieces.sort_by_key(|i| usize::from(i != index));
+                pass.given.entry(body.clone()).or_default().extend(&pieces);
                 return pieces
                     .into_iter()
                     .filter_map(|i| m.edges.get(i).map(|e| Sel::Edge { body: body.clone(), index: i, point: polyline_mid(e) }))
@@ -97,7 +110,7 @@ fn grouped_with(
         Sel::Face { body, index, .. } => {
             if let Some(b) = st.body(body) {
                 let m = b.mesh();
-                let mut patch = m.surface_patch(*index);
+                let mut patch = pass.patches.entry(body.clone()).or_insert_with(|| m.surface_patches()).patch(*index);
                 patch.sort_by_key(|i| usize::from(i != index));
                 return patch
                     .into_iter()

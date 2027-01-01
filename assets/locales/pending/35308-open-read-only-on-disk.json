@@ -1,0 +1,26 @@
+{
+  "en": {
+    "document.opened_read_only_on_disk": "Opened read-only because the file is read-only on disk: Save asks for a new file"
+  },
+  "ar": {
+    "document.opened_read_only_on_disk": "فُتح للقراءة فقط لأن الملف للقراءة فقط على القرص: الحفظ يطلب ملفًا جديدًا"
+  },
+  "de": {
+    "document.opened_read_only_on_disk": "Schreibgeschützt geöffnet, weil die Datei auf dem Datenträger schreibgeschützt ist: Speichern fragt nach einer neuen Datei"
+  },
+  "he": {
+    "document.opened_read_only_on_disk": "נפתח לקריאה בלבד כי הקובץ מוגדר לקריאה בלבד בדיסק: השמירה תבקש קובץ חדש"
+  },
+  "ja": {
+    "document.opened_read_only_on_disk": "ディスク上のファイルが読み取り専用のため、読み取り専用で開きました：保存すると新しいファイル名を尋ねます"
+  },
+  "ko": {
+    "document.opened_read_only_on_disk": "디스크의 파일이 읽기 전용이라 읽기 전용으로 열었습니다: 저장하면 새 파일을 묻습니다"
+  },
+  "vi": {
+    "document.opened_read_only_on_disk": "Đã mở chỉ đọc vì tệp trên đĩa là chỉ đọc: Lưu sẽ yêu cầu tệp mới"
+  },
+  "zh": {
+    "document.opened_read_only_on_disk": "磁盘上的文件为只读，已以只读方式打开：保存时会要求新文件名"
+  }
+}

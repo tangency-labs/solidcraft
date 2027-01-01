@@ -4,7 +4,7 @@
 use solidcore_ops::probe::{Classifier, Probe, SurfaceEvaluator, zone_tolerance_for_size};
 use solidcore_ops::wall_scan as ops_wall;
 use solidcore_record::brep::Surface;
-use solidcraft_kernel_api::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
+use solidcraft_kernel_api::{BackendError, BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
 
 use super::Solidcore;
 use crate::body::Body;
@@ -85,6 +85,26 @@ impl PointMaterial for Material<'_> {
     }
 }
 
+/// A probe of a body another kernel holds, by that kernel ([`solidcraft_kernel_api::HeldBody::probe`]):
+/// its session on its own form, or the refusal "not supported" naming the kernel when it gives
+/// none. The body is never read back as a solidcore record to be probed here: that would answer
+/// for solidcore, not for the kernel holding it.
+fn held_probe<T>(held: &dyn solidcraft_kernel_api::HeldBody, call: &'static str, f: impl FnOnce(&mut dyn BodyProbe) -> T) -> Result<T> {
+    let mut f = Some(f);
+    let mut out = None;
+    let answered = held.probe(call, &mut |p: &mut dyn BodyProbe| {
+        if let Some(f) = f.take() {
+            out = Some(f(p));
+        }
+    });
+    let kernel = held.backend();
+    match answered {
+        None => Err(BackendError::Unsupported(format!("{call} on a body {kernel} holds: {kernel} gives no probe session")).into()),
+        Some(Err(e)) => Err(KernelError::from(e)),
+        Some(Ok(())) => out.ok_or_else(|| KernelError::Failed(format!("{call}: {kernel} answered without opening a probe session"))),
+    }
+}
+
 impl Probes for Solidcore {
     type SurfaceEval = SurfaceEvaluator;
 
@@ -93,6 +113,9 @@ impl Probes for Solidcore {
     }
 
     fn probe<T>(&self, body: &Body, call: &'static str, f: impl FnOnce(&mut dyn BodyProbe) -> T) -> Result<T> {
+        if let Some(held) = body.held_body() {
+            return held_probe(held, call, f);
+        }
         let form = body.ops_body().ok_or_else(|| KernelError::Invalid(format!("{call}: the body has no exact form to probe")))?;
         let (ops, order) = &*form;
         ops.probe(order, call, |p| f(&mut Session(p))).map_err(|e| crate::body::ops_failure(call, e))

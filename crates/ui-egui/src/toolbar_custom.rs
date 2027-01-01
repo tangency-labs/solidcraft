@@ -39,8 +39,8 @@ pub struct ToolbarCustom {
     pub menus: BTreeMap<String, Vec<String>>,
     /// Pinned commands in enrolment order (#10223); `app_bar` owns their drawing order.
     pub quick_access: Vec<String>,
-    /// Plugin commands the user removed from the Model ribbon (all start pinned).
-    /// Stable plugin/entry IDs survive disabling or updating a plugin.
+    /// Plugin commands and command groups the user removed from the Model ribbon (all start
+    /// pinned), as `RibbonButton::pin` names them. These names survive disabling or updating a plugin.
     pub plugin_unpinned: BTreeSet<String>,
     /// One saved list for every movable application-bar control.
     pub app_bar: ui_kit::app_bar_items::Layout,
@@ -150,7 +150,7 @@ impl ToolbarCustom {
     }
 
     pub fn toggle_plugin_pin(&mut self, id: &str) {
-        if !id.starts_with(crate::plugin_menu::RIBBON_PREFIX) || id.len() > 256 {
+        if !is_plugin_pin(id) {
             return;
         }
         if !self.plugin_unpinned.insert(id.to_owned()) {
@@ -212,7 +212,7 @@ impl ToolbarCustom {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|id| id.starts_with(crate::plugin_menu::RIBBON_PREFIX) && id.len() <= 256)
+            .filter(|id| is_plugin_pin(id))
             .map(str::to_string)
             .collect();
         self.tab_names = tab_names(v.get("tab_names").unwrap_or(&Value::Null));
@@ -686,7 +686,8 @@ pub fn reset_all(app: &mut SolveApp) {
 pub fn command_items(app: &SolveApp, id: &str) -> Vec<Item> {
     let tab = app.ui.tab.clone();
     let on = pinned_on(app, &tab, id).is_some();
-    let fav = app.sbox.pinned.iter().any(|p| p == id);
+    let listed = crate::drawing_workspace::listed_id(id);
+    let fav = app.sbox.pinned.iter().any(|p| p == listed);
     let mut v = Vec::new();
     v.push(if on {
         Item::action("ui.toolbarRemove", "Remove from Toolbar", "close").with(json!({ "command": id }))
@@ -817,7 +818,7 @@ pub fn import(app: &mut SolveApp, v: &Value) -> Result<(), String> {
         app.keymap.load(s);
     }
     if let Some(f) = v.get("favourites").and_then(Value::as_array) {
-        app.sbox.pinned = f.iter().take(64).filter_map(|x| x.as_str().map(str::to_string)).collect();
+        app.sbox.pinned = crate::shortcut_box::entries(f.iter().take(64).filter_map(|x| x.as_str().map(str::to_string)).collect());
     }
     if let Some(t) = v.get("toolbar") {
         app.toolbar_custom.load(t);
@@ -830,13 +831,33 @@ fn row_icon(app: &SolveApp, command: &CommandSpec) -> &'static str {
     crate::render_workspace::interactive_command_info(app, command).icon
 }
 
+/// A plugin's own ribbon buttons, as Customize Toolbar lists them on the Model tab: each command
+/// and group button the Plugins menu can pin or remove (#34988, #44261). A live screen's button has
+/// no pin and stays on the ribbon, so it has no row.
+fn plugin_rows(app: &SolveApp, tab: &str) -> Vec<crate::plugin_menu::RibbonButton> {
+    if tab != "MODEL" {
+        return Vec::new();
+    }
+    crate::plugin_menu::ribbon_buttons(app).into_iter().filter(|b| b.pin.is_some()).collect()
+}
+
+/// Whether `id` can name a plugin's button in the toolbar settings (`RibbonButton::pin`). A group is
+/// named by its label, of up to 80 characters in any script.
+fn is_plugin_pin(id: &str) -> bool {
+    use crate::plugin_menu::{RIBBON_GROUP_PREFIX, RIBBON_PREFIX};
+    (id.starts_with(RIBBON_PREFIX) && id.len() <= 256) || (id.starts_with(RIBBON_GROUP_PREFIX) && id.len() <= 512)
+}
+
 /// Customize Toolbar: every command of the tab's panels with a check box (on the toolbar or
-/// not) and its ribbon icon, how to drag them, and Reset Toolbar.
+/// not) and its ribbon icon, then on the Model tab each plugin command's button
+/// ([`plugin_rows`]), how to drag them, and Reset Toolbar.
 pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.toolbar_custom.customizing {
         return;
     }
     let tab = app.ui.tab.clone();
+    let plugins = plugin_rows(app, &tab);
+    let mut plugin_pins: Vec<(String, bool)> = Vec::new();
     let mut changes: Vec<(&'static str, bool)> = Vec::new();
     let mut sizes: Vec<(&'static str, bool)> = Vec::new();
     let mut reset_tab = false;
@@ -891,6 +912,21 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                                     }
                                 });
                             }
+                            // The same pin as the Plugins menu's Remove from Toolbar.
+                            if !plugins.is_empty() {
+                                ui_kit::section(ui, "customize_plugins", tr!(app, "ui.plugins"), true, |ui| {
+                                    for b in &plugins {
+                                        let Some(pin) = &b.pin else { continue };
+                                        let mut on = app.toolbar_custom.plugin_pinned(pin);
+                                        // Named as its ribbon button is, so the two can be matched.
+                                        let r = ui_kit::checkbox_icon(ui, &b.label, &b.icon, &mut on);
+                                        crate::scenario::publish_handle(&format!("customize:{}", b.id), r.rect.center());
+                                        if r.changed() {
+                                            plugin_pins.push((pin.clone(), on));
+                                        }
+                                    }
+                                });
+                            }
                         });
                 },
                 |ui| {
@@ -913,6 +949,11 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
     }
     for (id, small) in sizes {
         set_small(app, &tab, id, small);
+    }
+    for (id, on) in plugin_pins {
+        if app.toolbar_custom.plugin_pinned(&id) != on {
+            app.toolbar_custom.toggle_plugin_pin(&id);
+        }
     }
     if reset_tab {
         reset(app, &tab);
@@ -1201,6 +1242,61 @@ mod plugin_pin_tests {
         assert_eq!(settings.plugin_unpinned.len(), 1);
         assert!(!settings.plugin_pinned("plugin_entry:workshop:run"));
         assert!(settings.plugin_pinned("solid.box"));
+    }
+
+    /// Customize Toolbar lists a plugin's command buttons on the Model tab (#34988): clearing a
+    /// row's check box takes that button off the ribbon, as the Plugins menu's pin does, and
+    /// ticking it puts the button back. Other tabs have no plugin buttons, so no rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn customize_toolbar_lists_plugin_buttons_and_removes_them_from_the_ribbon() {
+        use crate::scenario::{Harness, handle_at, rect_of};
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1800, "height": 1000}));
+        let root = h.dir.join("customize-plugin-buttons");
+        let package = root.join("toolbox");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("entry.wasm"), []).unwrap();
+        let manifest = json!({
+            "id":"toolbox", "name":"Toolbox", "version":"1.0", "capabilities":["commands@0.1"],
+            "runtime":{
+                "module":"entry.wasm","commands":[],"ribbon_groups":[{"label":"More","entries":["three"]}],
+                "entries":[{"name":"one","effect":"read"},{"name":"two","effect":"read"},{"name":"three","effect":"read"}]
+            }
+        });
+        std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(root);
+        crate::plugin_menu::refresh(&mut h.app);
+        let one = "plugin_entry:toolbox:one";
+        let two = "plugin_entry:toolbox:two";
+        let group = "plugin_group:toolbox:More";
+        assert_eq!(plugin_rows(&h.app, "MODEL").iter().filter_map(|b| b.pin.as_deref()).collect::<Vec<_>>(), [group, one, two]);
+        assert!(plugin_rows(&h.app, "INSPECT").is_empty());
+
+        h.app.ui.tab = "MODEL".into();
+        h.app.toolbar_custom.customizing = true;
+        h.frames(3);
+        // The plugin rows come last: scroll the list to its end (scrolling past it does nothing).
+        let footer = rect_of("dialog:footer").unwrap();
+        let body = footer.center_top() - egui::vec2(0.0, 120.0);
+        for _ in 0..20 {
+            h.call("ui.scroll", json!({"x": body.x, "y": body.y, "delta": -1000}));
+            h.frames(3);
+        }
+        let row = handle_at(&format!("customize:{one}")).expect("the plugin's button has a row");
+        assert!(row.y < footer.top(), "the row is in view above the footer: {row:?} {footer:?}");
+        assert!(handle_at(&format!("customize:{two}")).is_some());
+
+        h.call("ui.click", json!({"x": row.x, "y": row.y}));
+        h.frames(2);
+        assert!(!h.app.toolbar_custom.plugin_pinned(one), "clearing the row takes the button off the ribbon");
+        assert!(h.app.toolbar_custom.plugin_pinned(two), "the other button stays");
+        assert!(h.app.toolbar_custom.customizing, "the window stays open");
+
+        let row = handle_at(&format!("customize:{one}")).unwrap();
+        h.call("ui.click", json!({"x": row.x, "y": row.y}));
+        h.frames(2);
+        assert!(h.app.toolbar_custom.plugin_pinned(one), "ticking the row puts the button back");
     }
 
     #[test]

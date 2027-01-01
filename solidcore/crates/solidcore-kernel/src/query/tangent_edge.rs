@@ -111,6 +111,10 @@
 //! evaluator continues its net. Over a whole piece, where the pcurve's weight is not proved
 //! positive (its enclosure loose, not its value), the box is its control points' hull.
 //!
+//! **One angle all round.** Where the edge is an arc of a circle about the axis both faces are
+//! turned about, the angle is one value along it, and one point decides it (`circle_tangency`),
+//! with a margin for how far the edge, the pcurves and the axes are from exact.
+//!
 //! **The cost.** Each piece between the pcurves' knots is decided on a budget of `MAX_POINTS`
 //! evaluations; a piece past it is [`Tangency::Undecided`], not an error.
 //!
@@ -2235,6 +2239,98 @@ fn sampled_tangency(
     Ok(within.then_some(Tangency::Tangent))
 }
 
+/// [`decide`] on an arc of a circle between two surfaces turned about the circle's axis (a
+/// cylinder or cone, a sphere, a torus; one may be a plane square to it): turned about the axis,
+/// the edge and both faces go into themselves and the normals with them, so their angle is one
+/// value all along, and one point decides it. The pieces' bounds cannot do this where the circle
+/// lies along a knot line of a net (a half ball's equator): no piece of it is one cell, however
+/// short, and the enclosures' width takes a number of pieces that grows as `1 / max_angle`
+/// (solidcraft#40889). `None` for any other edge, and where the bound below leaves it open.
+///
+/// **The bound.** Let `o` be the arc's centre, `rho` its radius, `a` the first face's axis. The
+/// arc is exact within `eps` ([`exact_circle_about`]), and a face's point at `t` (its pcurve's) is
+/// within the edge's tolerance of the edge's, so within `d0 = tolerance + eps` of the arc's. Face
+/// `f`'s axis passes `o` at a distance `off` and leans from `a` by an angle of sine `s`. Turning
+/// about the one axis or the other takes a point of the arc to places at most
+/// `2 (off + s (rho + off))` apart and a direction at most `2 s`. So `f`'s normal at `t` is within
+/// `kappa (pi / 2) (2 d0 + 2 (off + s (rho + off)))` and those `2 s` (`pi / 2` of them, an angle
+/// under its chord) of its normal at the point read, turned: `kappa` the surface's largest
+/// curvature about the arc, `pi / 2` the most an arc is over its chord. The sum over the two faces
+/// is the margin.
+///
+/// # Errors
+///
+/// Those of the evaluations and of reading the edge.
+fn circle_tangency(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    pair: &mut Pair,
+    max_angle: f64,
+) -> Result<Option<Tangency>> {
+    let (Some(fa), Some(fc)) = (eu1::face(b, pair.a.eu)?, eu1::face(b, pair.c.eu)?) else {
+        return Ok(None);
+    };
+    let (Some(sa), Some(sc)) = (revolution_axis(b, fa)?, revolution_axis(b, fc)?) else {
+        return Ok(None);
+    };
+    // the axis: of a surface that is not a plane (two planes make a line, not a circle)
+    let (origin, axis) = match (sa.2, sc.2) {
+        (true, true) => return Ok(None),
+        (true, false) => (sc.0, sc.1),
+        _ => (sa.0, sa.1),
+    };
+    let Some(cn) = edge_nurbs(b, e)? else {
+        return Ok(None);
+    };
+    if !exact_circle_about(&cn, origin, axis) {
+        return Ok(None);
+    }
+    let ivl = edge::interval(b, e)?;
+    let mid = 0.5 * (ivl.min() + ivl.max());
+    let at = edge::curve(b, e)?
+        .ok_or_else(|| invalid("an edge without curve"))?
+        .evaluate_point(k, mid)?;
+    let centre = origin + axis * (at - origin).dot(axis);
+    let rho = (at - centre).length();
+    let eps = 1e-10 * rho + 8.0 * f64::EPSILON * (at.length() + origin.length());
+    let mut margin = 0.0;
+    for (f, (o, a, plane), tolerance) in [(fa, sa, pair.a.tolerance), (fc, sc, pair.c.tolerance)] {
+        let lean = axis.cross(a).length();
+        let d0 = tolerance + eps;
+        let (off, kappa) = if plane {
+            (0.0, 0.0)
+        } else {
+            let to = centre - o;
+            let off = (to - a * to.dot(a)).length();
+            // a cone's and a torus's curvature about the axis is at most one over the distance
+            // from it, at least half of `rho` this near the arc
+            let kappa = match crate::topology::face::p2::surface(b, f)?.map(Surface::kind) {
+                Some(SurfaceKind::Cone(_)) => 2.0 / rho,
+                Some(SurfaceKind::Sphere(s)) => 1.0 / s.radius().abs(),
+                Some(SurfaceKind::Torus(t)) => (2.0 / rho).max(1.0 / t.minor_radius().abs()),
+                _ => return Ok(None),
+            };
+            (off, kappa)
+        };
+        let moved = 2.0 * (d0 + off + lean * (rho + off));
+        let near = moved <= 0.25 * rho;
+        if !near {
+            return Ok(None);
+        }
+        margin += std::f64::consts::FRAC_PI_2 * (kappa * moved + 2.0 * lean);
+    }
+    // (the sum's own rounding, a few dozen operations)
+    margin *= 1.0 + gamma(64);
+    let node = pair.node(mid)?;
+    if node.angle_lo.is_some_and(|lo| lo > max_angle) {
+        return Ok(Some(Tangency::NotTangent));
+    }
+    Ok(box_bound(node.p, node.q)
+        .is_some_and(|angle| angle + margin <= max_angle)
+        .then_some(Tangency::Tangent))
+}
+
 /// What [`decide`] counts as it goes (for tests that pin where an edge stays undecided).
 #[derive(Debug, Default)]
 pub struct Counts {
@@ -2323,6 +2419,16 @@ pub fn decide(
         });
         if let Some(t) = sampled_tangency(k, &mut pair, max_angle, analytic)? {
             return Ok(Some(t));
+        }
+    }
+    // one angle all the way round, read at one point ([`circle_tangency`])
+    if matches!((&def_a, &def_c), (CachedDef::None, CachedDef::None)) {
+        k.check_cancelled(OP)?;
+        pair.points = 0;
+        let at_one_point = circle_tangency(k, b, e, &mut pair, max_angle)?;
+        counts.points = counts.points.saturating_add(pair.points);
+        if at_one_point.is_some() {
+            return Ok(at_one_point);
         }
     }
     let mut undecided: Option<Tangency> = None;
@@ -4333,6 +4439,32 @@ pub fn crease_turns(
     e: EdgeId,
     smooth: f64,
 ) -> Result<Vec<(f64, crate::math::Point3)>> {
+    crease_turns_with(k, b, e, smooth, true)
+}
+
+/// [`crease_turns`] by the interval sampler alone, the f64 pre-scan
+/// ([`crease_keeps_its_side`]) skipped: what the pre-scan must agree with (tests).
+///
+/// # Errors
+///
+/// As [`crease_turns`].
+#[doc(hidden)]
+pub fn crease_turns_sampled(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
+    crease_turns_with(k, b, e, smooth, false)
+}
+
+fn crease_turns_with(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+    prescan: bool,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
     if !(smooth > 0.0 && smooth < std::f64::consts::FRAC_PI_2) {
         return Err(invalid("a smooth angle in (0, pi / 2)"));
     }
@@ -4365,7 +4497,7 @@ pub fn crease_turns(
         ));
     }
     let open = det::sin(smooth);
-    if crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
+    if prescan && crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
         return Ok(Vec::new());
     }
     let mut since_poll = POLL_POINTS;
@@ -4470,6 +4602,83 @@ fn surface_normal_at(k: &Kernel, b: &Brep, eu: EdgeuseId, t: f64) -> Result<Opti
     )
 }
 
+/// The normal `S_u x S_v` of use `u`'s net (the surface the interval sampler reads) at the
+/// point of its pcurve at `t`, in f64, times the net's weight to the fourth (a positive
+/// factor): `(A_u w - A w_u) x (A_v w - A w_v)`. The pcurve's point is clamped to the net's
+/// domain where the face's evaluator clamps (`Use::uv_box`). `None` where the use has no
+/// pcurve or the net's knots do not reach the point.
+///
+/// # Errors
+///
+/// The pcurve's evaluator's.
+fn net_normal_at(k: &Kernel, b: &Brep, u: &Use, t: f64) -> Result<Option<Vec3>> {
+    let Some(pcurve) = eu1::uv_trim_curve(b, u.eu)?.0 else {
+        return Ok(None);
+    };
+    let Some(at) = pcurve.evaluate(k, t, 0, true, false)?.first().copied() else {
+        return Ok(None);
+    };
+    let n = &u.net;
+    let (mut x, mut y) = (at.x, at.y);
+    if u.clamps && !u.plane {
+        let (Some((u0, u1)), Some((v0, v1))) = (domain(&n.u, n.p), domain(&n.v, n.q)) else {
+            return Ok(None);
+        };
+        // (a domain that is not an ordered pair of numbers is no net to read: the sampler
+        // decides; `max`/`min`, not `clamp`, which panics on one)
+        if !(u0 <= u1 && v0 <= v1) {
+            return Ok(None);
+        }
+        x = x.max(u0).min(u1);
+        y = y.max(v0).min(v1);
+    }
+    let (su, sv) = (
+        crate::eval::plan::span_of(&n.u, n.p, n.nu, x),
+        crate::eval::plan::span_of(&n.v, n.q, n.nv, y),
+    );
+    let (Some([bu, dbu]), Some([bv, dbv])) = (
+        crate::eval::plan::basis_ders(&n.u, su, n.p, x),
+        crate::eval::plan::basis_ders(&n.v, sv, n.q, y),
+    ) else {
+        return Ok(None);
+    };
+    // the homogeneous point and its two partials
+    let (mut a, mut au, mut av) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+    for i in 0..=n.p {
+        let Some(ri) = (su + i).checked_sub(n.p) else {
+            return Ok(None);
+        };
+        let (Some(&nb), Some(&nd)) = (bu.get(i), dbu.get(i)) else {
+            return Ok(None);
+        };
+        for j in 0..=n.q {
+            let Some(cj) = (sv + j).checked_sub(n.q) else {
+                return Ok(None);
+            };
+            let (Some(&mb), Some(&md)) = (bv.get(j), dbv.get(j)) else {
+                return Ok(None);
+            };
+            let Some(c) = n.pw.get(4 * (ri * n.nv + cj)..4 * (ri * n.nv + cj) + 4) else {
+                return Ok(None);
+            };
+            for (l, &cl) in c.iter().enumerate() {
+                if let (Some(a), Some(au), Some(av)) = (a.get_mut(l), au.get_mut(l), av.get_mut(l))
+                {
+                    *a += nb * mb * cl;
+                    *au += nd * mb * cl;
+                    *av += nb * md * cl;
+                }
+            }
+        }
+    }
+    let [ax, ay, az, w] = a;
+    let [ux, uy, uz, wu] = au;
+    let [vx, vy, vz, wv] = av;
+    let su_w = Vec3::new(ux * w - ax * wu, uy * w - ay * wu, uz * w - az * wu);
+    let sv_w = Vec3::new(vx * w - ax * wv, vy * w - ay * wv, vz * w - az * wv);
+    Ok(Some(su_w.cross(sv_w)))
+}
+
 /// How far past its rounding an f64 reading of a sample must lie before
 /// [`crease_keeps_its_side`] trusts it, relative to the vectors' lengths. The interval
 /// sampler's values are the middles of enclosures a few units in the last place wide, and the
@@ -4509,28 +4718,32 @@ fn crease_keeps_its_side(
     breaks: &[f64],
     open: f64,
 ) -> Result<bool> {
-    // A blend's or a ball patch's net approximates its surface, which the evaluator reads
-    // instead; every other kind with a net is the B-spline surface the net is made of
-    // ([`as_b_spline`]), so the evaluator reads the same surface as the sampler.
-    if pair.a.definition.is_some() || pair.c.definition.is_some() {
-        return Ok(false);
+    // A blend's or a ball patch's net approximates its surface, which the face's evaluator
+    // reads instead: there the net itself is read in f64 ([`net_normal_at`]), the surface the
+    // sampler reads. Every other kind with a net is the B-spline surface the net is made of
+    // ([`as_b_spline`]), so its evaluator reads the same surface as the sampler.
+    let mut on_net = [false; 2];
+    for (net, u) in on_net.iter_mut().zip([&pair.a, &pair.c]) {
+        *net = u.definition.is_some()
+            || eu1::face(b, u.eu)
+                .ok()
+                .flatten()
+                .and_then(|f| b.face(f).ok())
+                .and_then(|f| f.surface.as_ref())
+                .is_none_or(|s| {
+                    matches!(
+                        s.kind(),
+                        SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
+                    )
+                });
     }
-    for eu in [pair.a.eu, pair.c.eu] {
-        let approximate = eu1::face(b, eu)
-            .ok()
-            .flatten()
-            .and_then(|f| b.face(f).ok())
-            .and_then(|f| f.surface.as_ref())
-            .is_none_or(|s| {
-                matches!(
-                    s.kind(),
-                    SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
-                )
-            });
-        if approximate {
-            return Ok(false);
+    let normal_at = |b: &Brep, u: &Use, net: bool, t: f64| -> Result<Option<Vec3>> {
+        if net {
+            net_normal_at(k, b, u, t)
+        } else {
+            surface_normal_at(k, b, u.eu, t)
         }
-    }
+    };
     let options = BinormalOptions::default();
     let mut since_poll = POLL_POINTS;
     let mut seen: Option<bool> = None;
@@ -4542,13 +4755,13 @@ fn crease_keeps_its_side(
     };
     let mid = 0.5 * (ivl.min() + ivl.max());
     let mut ways = [0.0_f64; 2];
-    for (way, eu) in ways.iter_mut().zip([pair.a.eu, pair.c.eu]) {
-        let given = match evaluate_binormal(k, b, eu, mid, false, &options) {
+    for ((way, u), net) in ways.iter_mut().zip([&pair.a, &pair.c]).zip(on_net) {
+        let given = match evaluate_binormal(k, b, u.eu, mid, false, &options) {
             Ok(at) => at.face_normal,
             Err(err) if err.is_cancelled() => return Err(err),
             Err(_) => return Ok(false),
         };
-        let own = match surface_normal_at(k, b, eu, mid) {
+        let own = match normal_at(b, u, net, mid) {
             Ok(Some(n)) => n,
             Err(err) if err.is_cancelled() => return Err(err),
             Ok(None) | Err(_) => return Ok(false),
@@ -4580,8 +4793,8 @@ fn crease_keeps_its_side(
             )]
             let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
             let (Some(fa), Some(fc)) = (
-                read!(surface_normal_at(k, b, pair.a.eu, t)),
-                read!(surface_normal_at(k, b, pair.c.eu, t)),
+                read!(normal_at(b, &pair.a, on_net[0], t)),
+                read!(normal_at(b, &pair.c, on_net[1], t)),
             ) else {
                 return Ok(false);
             };
@@ -6036,6 +6249,97 @@ mod g2_tests {
             g2_all_along(&k, &mut b, e, 0.5_f64.to_radians(), 2.0).unwrap(),
             Some(G2::Continuous)
         );
+    }
+
+    /// The edge of `b` through `q`.
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn edge_through(k: &Kernel, b: &Brep, q: crate::math::Point3) -> EdgeId {
+        use crate::query::api_queries::{edge_closest_point, get_edges};
+        get_edges(b)
+            .unwrap()
+            .into_iter()
+            .find(|&e| edge_closest_point(k, b, e, q).is_ok_and(|c| c.closest.distance <= 1e-6))
+            .expect("an edge through the point")
+    }
+
+    /// solidcraft#40889: a tank, a cylinder r 20 and a ball r 20 about its top's centre. The
+    /// circle they share lies on the ball's equator, a knot line of its net, where the pieces'
+    /// bounds took 16 thousand points at 0.01 radians and gave up at a million at 1e-4. The faces
+    /// have one normal there, and one point proves it at any angle over the edge's tolerance.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_domes_circle_is_proved_smooth_at_one_point() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cylinder, create_sphere};
+        let mut k = Kernel::default();
+        let wall = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 30.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 30.0), 20.0).unwrap();
+        let mut b = boolean_union(&mut k, wall, ball).unwrap();
+        let (sin, cos) = det::sin_cos(1.0);
+        let q = Point3::new(20.0 * cos, 20.0 * sin, 30.0);
+        let e = edge_through(&k, &b, q);
+        for angle in [0.01, 1e-4, 1e-5] {
+            let mut counts = Counts::default();
+            assert_eq!(
+                decide(&k, &mut b, e, angle, &mut counts).unwrap(),
+                Some(Tangency::Tangent),
+                "{angle}"
+            );
+            assert_eq!(counts.points(), 1, "{angle}");
+        }
+        // stopped, it decides nothing, though one point would do
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let mut counts = Counts::default();
+        assert!(matches!(
+            decide(&k, &mut b, e, 0.01, &mut counts),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert_eq!(counts.points(), 0);
+    }
+
+    /// A pin r 3 standing out of a ball r 5 about a point of its axis: they meet round the circle
+    /// 4 up, where the ball's normal is (3, 0, 4) / 5 and the pin's (1, 0, 0), so at
+    /// `acos(3 / 5)` all the way round. One point decides either side of it; within the margin
+    /// of it the pieces are asked as before.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_pin_in_a_ball_meets_it_at_one_angle_all_round() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cylinder, create_sphere};
+        let mut k = Kernel::default();
+        let ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0).unwrap();
+        let pin = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 3.0, 10.0).unwrap();
+        let mut b = boolean_union(&mut k, ball, pin).unwrap();
+        let (sin, cos) = det::sin_cos(1.0);
+        let e = edge_through(&k, &b, Point3::new(3.0 * cos, 3.0 * sin, 4.0));
+        let angle = det::acos(0.6);
+        for (asked, want) in [
+            (angle - 1e-4, Tangency::NotTangent),
+            (angle + 1e-4, Tangency::Tangent),
+        ] {
+            let mut counts = Counts::default();
+            assert_eq!(
+                decide(&k, &mut b, e, asked, &mut counts).unwrap(),
+                Some(want),
+                "{asked}"
+            );
+            assert_eq!(counts.points(), 1, "{asked}");
+        }
+    }
+
+    /// The one-point answer is only for a circle about both faces' axis: a wall's straight
+    /// tangent line is left to the pieces.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_edge_that_is_no_shared_circle_is_left_to_the_pieces() {
+        let (k, mut b, e) = wall_into_cylinder();
+        let mut pair = Pair::of(&k, &mut b, e).unwrap().unwrap();
+        assert_eq!(circle_tangency(&k, &b, e, &mut pair, 0.01).unwrap(), None);
+        assert_eq!(pair.points, 0);
     }
 
     /// The search keeps to its budget: none spent at a budget of 0 (each point is checked

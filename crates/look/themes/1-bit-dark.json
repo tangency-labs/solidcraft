@@ -223,7 +223,8 @@
     "toolbar": "#000000",
     "viewport_bottom": "#000000",
     "viewport_top": "#000000",
-    "warning": "#ffffff"
+    "warning": "#ffffff",
+    "weld_lit": "#ffffff"
   },
   "format": "solidcraft-theme/1",
   "name": "1-bit Dark",

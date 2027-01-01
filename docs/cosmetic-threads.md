@@ -8,9 +8,18 @@ reply's `ignored`) and the rest of the request applied. The markings are not a d
 property or a geometry feature.
 
 Tapped Hole and non-modeled Thread features now mark the threaded cylindrical wall with
-original, slightly tilted bands. Plain holes remain smooth. Both internal and external
-threads use the evaluated thread metadata, including partial length and occurrence placement.
-This is schematic hatching, not a manufactured thread profile or helical solid.
+original helical strokes that turn the way the thread does: a right-hand thread's strokes rise
+as they turn anticlockwise seen from the end its axis points to, as a modelled right-hand thread
+is cut, and a left-hand thread's turn the other way. A thread of both hands shows both, crossing.
+So a thread reads as its own hand from every side, on a shaft and in a bore alike, and a body
+mirrored with its thread (whose hand the mirror turns) shows the other hand. Plain holes remain
+smooth. Both internal and external threads use the evaluated thread metadata, including partial
+length and occurrence placement. This is schematic hatching, not a manufactured thread profile
+or helical solid. There is one interleaved stroke per start of the thread, a pitch apart along
+the axis, and each rises the starts times the pitch in a turn: the thread's own lead and slope,
+however long the thread is. In a scene with too many turns for that (below) the strokes are
+further apart, and the lead and the slope grow with the distance. A thread of both hands draws
+two families of strokes, so twice as many.
 
 The strokes lie on the same triangles as the displayed surface, follow display refinement,
 use the existing edge color and depth-tested line renderer, and are clipped by section planes.
@@ -19,29 +28,60 @@ geometry, volume, physical material, design format, or mesh-export data changes.
 
 The shaded desktop/web viewport and its GPU/CPU model snapshots (`ui.render`)
 draw the markings with the same generator. Ordinary headless engine scene helpers leave markings
-off; callers can explicitly request them through `scene_with_thread_markings`. The marking needs no texture
+off; callers can explicitly request them through `scene_with_thread_markings`, as
+`solidcraft-cli snapshot --threads` and `threads: true` in a headless MCP `screenshot` do. In the app,
+`threads: false` leaves them out of one `ui.render`. The marking needs no texture
 file, compute shader or new graphics capability.
 The wireframe viewport omits the marking. Transparent or faded bodies omit it because the
 ordinary depth-tested line pass cannot represent their visibility correctly.
 
-Pitch determines spacing until a bounded schematic density is reached (up to 32 bands).
-Large threaded assemblies reduce the density target, down to four bands, before the hard
-scene limits apply so repeated parts share the marking budget. Short regions may show fewer
-bands. The count includes hidden thread metadata, so hiding parts does not increase density.
-Strokes have a fixed subpixel output width, like the existing edge renderer; very small holes
-may still require zooming in. A face must remain an analytic cylinder, coaxial with the stored
-thread and within its diameter range. Removed/replaced or unsupported surfaces are not marked.
-One shared scene budget bounds successful and unsuccessful work (500,000 inspection units,
-65,536 strokes; 32,768 per body). Lazy face classification also charges face traversal. The
-viewport caches the scene across ordinary camera moves; LOD refinement rebuilds it with a fresh
-bounded budget. Very large models can therefore omit later markings. This is not a thread inspection or dimension
+**Every thread is marked, however many a design has.** The strokes are a pitch apart up to
+16,384 turns of thread in the design (a turn of a "both hands" thread counts twice). With more,
+every second turn is drawn on all threads alike, then every third, and so on. One thread draws
+at most 4,096 turns (two metres at a pitch of half a millimetre). The count includes hidden
+thread metadata and nothing of the view, so hiding a part, moving the camera or dragging a part
+moves no stroke. A last limit of 2,097,152 segments a scene guards the memory; at the turns
+above no ordinary mesh comes near it.
+
+The limits come from measurements (2026-12-21, #36120). At Normal display quality a turn is
+about 32 segments, one a facet. 512,000 segments add 1.6 ms to a frame on a GTX 1650, about
+3 µs a thousand, and 16 MB to the scene. Before, the limits were 32 strokes a thread and
+500,000 inspection steps a scene, and each thread went through all the triangles of its body: on
+a plate with 100 tapped holes the steps ran out after 14.
+
+A body's strokes take one pass over its triangles (`cad_geom::helix_hatch::hatch_mesh`). Each
+face's surface is asked for once, its threads are found in an index by where their axes lie, and
+each of its triangles is hatched for those threads only. The two triangles of a flat facet share
+one segment a stroke.
+
+Strokes are 0.85 pixels wide at every zoom, like the existing edge renderer's lines; very small
+holes may still require zooming in. **They fade as they get small on the screen**, so a thread seen
+from far away neither turns its shaft black nor switches off all at once (#40707). The line shader
+(`hatch_fade` in `viewport.wgsl`) does this each frame, so zooming builds no scene again:
+
+- By the distance between the strokes: in full from 4 pixels, then in proportion down to nothing
+  at 0. Together they then cover about a fifth of the wall at any distance. A thread of both hands
+  counts as half as far apart, and a scene drawn at every second turn as twice as far.
+- By the diameter of the thread: in full from 10 pixels, down to nothing at 2. A body under two
+  pixels on screen, whose edges aren't drawn, has no strokes either, and by then none shows.
+
+The values were chosen by eye (2026-12-25), on shafts of M3 to M30, 64 studs of M3 x 100 and a plate
+with 100 tapped holes. Full strength from 3 pixels left too much black. From 6 or 8 a shaft looks
+brighter, but one has to zoom in to see that it has a thread. With the strokes gone at 0.5 pixels
+apart instead of 0, a far thread looks like a plain shaft; the faint moiré left without that helps to
+recognise it.
+
+Only the 3D view fades the strokes. A `ui.render` picture draws them in full at every size.
+
+A face must remain an analytic cylinder, coaxial with the stored thread and of its radius. Removed/replaced or unsupported surfaces are not marked. The viewport
+caches the scene across ordinary camera moves. This is not a thread inspection or dimension
 tool. There is no separate major-diameter entry circle. Physically modeled threads continue
 to display their actual geometry and do not receive this cosmetic hatch.
 
 The evaluated metadata records the target cylinder's actual radius and placed body name.
 This prevents marking a later enlarged bore and keeps copied/rotated occurrences associated
-with their own walls. It adds no saved feature field. The schematic band's orientation can
-change after arbitrary rotations because its tilt seed uses world axes.
+with their own walls. It adds no saved feature field. Where round the wall a stroke starts can
+change after arbitrary rotations because its seed direction uses world axes; the hand does not.
 
 The marking is an original Rust construction using SolidCraft's existing line and material
 conventions. It introduces no artwork, texture assets or dependencies.

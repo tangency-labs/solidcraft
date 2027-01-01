@@ -1,0 +1,8 @@
+{
+  "en-GB": {
+    "dxf.tolerance_help": "Visible bodies and shown sketches only. Recognised circles and arcs are written as CIRCLE and ARC; other curves use straight segments. Smaller tolerance gives finer curves and uses more time and memory.",
+    "prefs.feature_menus_act_on_selection_note": "With several features selected, an entry in a feature's menu (History and Browser) acts on all of them, or is greyed out when it takes only one feature. Off: Edit, Rename, Suppress, Roll back and Find act on the right-clicked feature alone, as before.",
+    "update.approved_up_to": "Your organisation has approved updates up to {version}.",
+    "update.exceeds_approval": "This release is newer than your organisation’s approved version. Nothing was installed."
+  }
+}

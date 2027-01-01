@@ -1,10 +1,10 @@
 //! The registry remains valid JSON and a closed pipeline reader must not cause a panic.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[test]
 fn registry_output_is_complete_json() {
-    let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).arg("commands").output().unwrap();
+    let output = crate::cli_support::command().arg("commands").output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let registry: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let commands = registry.as_array().unwrap();
@@ -16,7 +16,7 @@ fn registry_output_is_complete_json() {
 
 #[test]
 fn closed_registry_pipe_exits_without_panicking() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).arg("commands").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = crate::cli_support::command().arg("commands").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     // Close our read end before waiting. No sleeps or timing threshold are needed:
     // the registry is larger than the pipe buffer, so it cannot all be written first.
     drop(child.stdout.take());
@@ -32,11 +32,45 @@ fn closed_registry_pipe_exits_without_panicking() {
 fn closed_pipe_after_a_design_command_exits_without_panicking() {
     let design = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bracket.json");
     for args in [["eval", design], ["run", design], ["script", design]] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = crate::cli_support::command().args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         drop(child.stdout.take());
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "{args:?}: status {}; stderr: {}", output.status, String::from_utf8_lossy(&output.stderr));
         assert!(output.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+/// `--version`, `crashes` and the `bench-*` commands meet a closed pipe as the others do. The
+/// reading end is closed before the program starts, so the first line already meets it.
+#[test]
+fn a_closed_pipe_does_not_panic_version_crashes_or_benches() {
+    let crashes = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("closed-pipe-crashes");
+    let id = "20261101-120000-0000000000000000";
+    let report = crashes.join(id);
+    std::fs::create_dir_all(&report).unwrap();
+    std::fs::write(report.join("report.json"), format!(r#"{{"id": "{id}", "kind": "unclean_exit"}}"#)).unwrap();
+    std::fs::write(report.join("replay.json"), r#"{"commands": [{"command": "solid.box"}]}"#).unwrap();
+    let design = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bracket.json");
+    // `clear` is last: it deletes the report the others read.
+    let cases: [&[&str]; 9] = [
+        &["--version"],
+        &["crashes", "list"],
+        &["crashes", "list", "--json"],
+        &["crashes", "show", id],
+        &["crashes", "replay", id],
+        &["crashes", "dir"],
+        &["crashes", "clear"],
+        &["bench-edit", design, "width", "70 mm"],
+        &["bench-agent", "--scale", "0.02"],
+    ];
+    for args in cases {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output =
+            crate::cli_support::command().args(args).env("SOLIDCRAFT_CRASH_DIR", &crashes).stdout(writer).stderr(Stdio::piped()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: status {}; stderr: {stderr}", output.status);
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
     }
 }
 
@@ -46,7 +80,7 @@ fn closed_pipe_after_a_design_command_exits_without_panicking() {
 fn a_full_disk_on_stdout_is_an_error_not_a_panic() {
     let design = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bracket.json");
     let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(["script", design]).stdout(full).stderr(Stdio::piped()).output().unwrap();
+    let output = crate::cli_support::command().args(["script", design]).stdout(full).stderr(Stdio::piped()).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("error: stdout: "), "{stderr}");
@@ -54,7 +88,7 @@ fn a_full_disk_on_stdout_is_an_error_not_a_panic() {
 }
 
 fn cli_output(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(args).output().unwrap()
+    crate::cli_support::command().args(args).output().unwrap()
 }
 
 /// #20923: a word narrows the list to the commands whose id contains it; `--id` describes one.

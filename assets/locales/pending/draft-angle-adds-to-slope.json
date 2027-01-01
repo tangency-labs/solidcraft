@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.draft.angle_tip": "Added to the wall's own slope."
+  },
+  "ar": {
+    "ui.draft.angle_tip": "تُضاف إلى ميل الجدار نفسه."
+  },
+  "de": {
+    "ui.draft.angle_tip": "Wird zur eigenen Neigung der Wand addiert."
+  },
+  "he": {
+    "ui.draft.angle_tip": "מתווספת לשיפוע של הדופן עצמה."
+  },
+  "ja": {
+    "ui.draft.angle_tip": "壁自体の傾きに加算されます。"
+  },
+  "ko": {
+    "ui.draft.angle_tip": "벽 자체의 기울기에 더해집니다."
+  },
+  "vi": {
+    "ui.draft.angle_tip": "Được cộng thêm vào độ nghiêng sẵn có của thành."
+  },
+  "zh": {
+    "ui.draft.angle_tip": "叠加到壁自身的倾斜角度上。"
+  }
+}

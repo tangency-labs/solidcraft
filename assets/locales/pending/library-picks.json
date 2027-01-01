@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.library_entry_favorite": "Star Library Entry",
+    "cmd.library_entry_picks": "List Starred and Recent Library Entries"
+  },
+  "ar": {
+    "cmd.library_entry_favorite": "تمييز عنصر مكتبة بنجمة",
+    "cmd.library_entry_picks": "سرد عناصر المكتبة المميزة والأخيرة"
+  },
+  "de": {
+    "cmd.library_entry_favorite": "Bibliothekseintrag markieren",
+    "cmd.library_entry_picks": "Markierte und zuletzt verwendete Bibliothekseinträge auflisten"
+  },
+  "he": {
+    "cmd.library_entry_favorite": "סימון פריט ספרייה בכוכב",
+    "cmd.library_entry_picks": "רשימת פריטי ספרייה מסומנים ואחרונים"
+  },
+  "ja": {
+    "cmd.library_entry_favorite": "ライブラリ項目にスターを付ける",
+    "cmd.library_entry_picks": "スター付きと最近のライブラリ項目を一覧表示"
+  },
+  "ko": {
+    "cmd.library_entry_favorite": "라이브러리 항목에 별표 표시",
+    "cmd.library_entry_picks": "별표 및 최근 라이브러리 항목 나열"
+  },
+  "vi": {
+    "cmd.library_entry_favorite": "Gắn sao mục thư viện",
+    "cmd.library_entry_picks": "Liệt kê mục thư viện đã gắn sao và gần đây"
+  },
+  "zh": {
+    "cmd.library_entry_favorite": "为库条目加星标",
+    "cmd.library_entry_picks": "列出已加星标和最近的库条目"
+  }
+}

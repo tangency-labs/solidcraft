@@ -19,9 +19,13 @@ pub(crate) struct State {
     /// A late folder picker answer belongs only to the review that opened it.
     generation: u64,
     pub(crate) url: Option<String>,
+    /// The URL form's field asks for the keyboard until it has it, once per opening: asked on
+    /// every frame, it would take the keyboard back from Tab (#35802).
+    pub(crate) url_focus: bool,
 }
 
 pub(crate) struct Ask {
+    details: bool,
     pub(crate) path: String,
     /// `plugin.install`'s dry-run reply.
     pub(crate) plugin: Value,
@@ -64,14 +68,34 @@ fn show_url(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let valid = !url.trim().is_empty() && !crate::plugins::busy(app);
+    let mut focus = app.plugin_install.url_focus;
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_plugin_install_url"), "import", tr!("plugin_install.url_title"))
         .actions(tr!("plugin_install.url_fetch"), tr!("plugin_install.cancel"), None)
         .show(ctx, valid, |ui| {
             ui_kit::text(ui, tr!("plugin_install.url_label"), ui_kit::Text::Report("plugin_url_label", false));
-            let response = ui.scope(|ui| ui_kit::text_field(ui, &mut url, tr!("plugin_install.url_hint")));
-            crate::scenario::publish_target("prefs:plugins:url", response.response.rect);
+            let (_, field) = ui_kit::text_field_reserving(ui, &mut url, tr!("plugin_install.url_hint"), 0.0);
+            // The field takes the keyboard when the form opens, asked until it has it (over a modal
+            // egui drops the first frame's request), then never again, so Tab reaches the buttons
+            // (#35802). egui's own focus, not the response's, which also wants the window focused.
+            if focus {
+                if ui.memory(|m| m.has_focus(field.id)) {
+                    focus = false;
+                } else {
+                    field.request_focus();
+                    ui.ctx().request_repaint();
+                }
+            }
+            crate::scenario::publish_target("prefs:plugins:url", field.rect);
             ui_kit::text(ui, tr!("plugin_install.url_hint"), ui_kit::Text::Hint("plugin_url_hint"));
         });
+    app.plugin_install.url_focus = focus;
+    if !closed && action == ui_kit::Action::None {
+        // The open form owns the keys, as Preferences' profile rename does: Preferences types into
+        // its own search only while nothing else takes them, and a field's own check misses an
+        // unfocused window (#35802). Not on the frame it closes, or the next frame's typing,
+        // drawn after Preferences on Home, would go nowhere.
+        crate::ui_kit::settings_search::note_key_sink(ctx);
+    }
     match action {
         ui_kit::Action::Ok => {
             let source = url.trim().to_string();
@@ -87,6 +111,9 @@ fn show_url(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Action::Cancel => {}
         _ if closed => {}
         _ => app.plugin_install.url = Some(url),
+    }
+    if app.plugin_install.url.is_none() {
+        app.plugin_install.url_focus = false;
     }
 }
 
@@ -113,6 +140,7 @@ pub(crate) fn described(app: &mut SolveApp, path: String, plugin: Value) {
         .and_then(|id| app.session.plugin_state.grants.get(id));
     let grants = solidcraft_engine::plugin::Grants {
         package_hash: None,
+        commands: (!command_pattern_rows(&plugin).is_empty()).then(|| list(plugin.get("commands")).into_iter().collect()),
         command_groups: list(permissions.and_then(|p| p.get("command_groups"))).into_iter().collect(),
         folders: permissions
             .and_then(|p| p.get("files"))
@@ -152,7 +180,7 @@ pub(crate) fn described(app: &mut SolveApp, path: String, plugin: Value) {
     // every folder on its worker, including a stored folder that has since disappeared.
     app.plugin_install.generation = app.plugin_install.generation.wrapping_add(1);
     let source = plugin.get("source").and_then(Value::as_str).map(str::to_owned);
-    app.plugin_install.ask = Some(Ask { path, plugin, grants, update, source });
+    app.plugin_install.ask = Some(Ask { details: false, path, plugin, grants, update, source });
 }
 
 fn browse_folder(app: &mut SolveApp, name: String) {
@@ -188,6 +216,54 @@ fn list(value: Option<&Value>) -> Vec<String> {
     value.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
+/// Pattern rows keep their reviewed command list, including overlapping namespaces.
+fn command_pattern_rows(plugin: &Value) -> Vec<(String, Vec<String>)> {
+    plugin
+        .get("command_patterns")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(pattern, commands)| (pattern.clone(), list(Some(commands))))
+        .collect()
+}
+
+fn command_pattern_label(pattern: &str, commands: &[String]) -> String {
+    tr!("plugin_install.command_pattern", pattern = pattern, count = &commands.len().to_string())
+}
+
+fn show_command_patterns(ui: &mut egui::Ui, plugin: &Value) {
+    for (pattern, commands) in command_pattern_rows(plugin) {
+        ui.push_id(("command_pattern", text(plugin, "approval"), &pattern), |ui| {
+            let id = ui.make_persistent_id("expanded");
+            let mut open = ui.ctx().data_mut(|data| data.get_temp::<bool>(id).unwrap_or(false));
+            let label = command_pattern_label(&pattern, &commands);
+            ui.horizontal(|ui| {
+                let t = solidcraft_theme::Tokens::get();
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
+                if ui_kit::disclosure_button_at(ui, rect, open, &label).clicked() {
+                    open = !open;
+                }
+                ui_kit::text(ui, &label, ui_kit::Text::Hint("plugin_command_pattern"));
+            });
+            ui.ctx().data_mut(|data| data.insert_temp(id, open));
+            if open {
+                for command in commands {
+                    ui_kit::text(ui, &command, ui_kit::Text::Hint("plugin_pattern_command"));
+                }
+            }
+        });
+    }
+    if let Some(line) = commands_left_out_line(plugin) {
+        ui_kit::text(ui, &line, ui_kit::Text::Hint("plugin_commands_left_out"));
+    }
+}
+
+/// The commands the patterns match but don't cover, for want of their permission.
+fn commands_left_out_line(plugin: &Value) -> Option<String> {
+    let names = list(plugin.get("commands_left_out"));
+    (!names.is_empty()).then(|| tr!("plugin_install.commands_left_out", names = &names.join(", ")))
+}
+
 /// What the plugin asks for, one line each, in plain words.
 pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
     let permissions = plugin.get("permissions");
@@ -198,6 +274,10 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
             other => other.to_string(),
         })
         .collect();
+    // Any spelling of the version the loader accepts, such as `@0.1.0`.
+    if list(plugin.get("capabilities")).iter().any(|capability| capability.split('@').next() == Some("panel-on-show")) {
+        lines.push(tr!("plugin_install.panel_on_show").to_owned());
+    }
     for workspace in plugin.get("workspaces").and_then(Value::as_array).into_iter().flatten() {
         let name = workspace.get("name").and_then(Value::as_str).unwrap_or_default();
         lines.push(tr!("ui.plugin_workspace.install", name = name));
@@ -242,7 +322,8 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
             lines.push(tr!("prefs.plugin_design_listener", entry = entry));
         }
     }
-    let commands = list(plugin.get("commands")).len();
+    let covered: std::collections::BTreeSet<String> = command_pattern_rows(plugin).into_iter().flat_map(|(_, ids)| ids).collect();
+    let commands = list(plugin.get("commands")).into_iter().filter(|id| !covered.contains(id)).count();
     match commands {
         0 => {}
         1 => lines.push(tr!("plugin_install.command_one").to_string()),
@@ -299,6 +380,26 @@ fn replacement_comparison(plugin: &Value) -> Option<String> {
     Some(tr!("plugin_install.version_comparison", installed = previous, new = &next))
 }
 
+/// The two approvals an update review compares, with what the plugin could call before and can call
+/// after it when either side uses namespace patterns. An approval of exact names holds no list of
+/// them: the plugin's own names are read instead, and while those are unknown nothing is compared.
+fn compared_grants(
+    old: &solidcraft_engine::plugin::Grants,
+    new: &solidcraft_engine::plugin::Grants,
+    plugin: &Value,
+) -> (solidcraft_engine::plugin::Grants, solidcraft_engine::plugin::Grants) {
+    let (mut old, mut new) = (old.clone(), new.clone());
+    if old.commands.is_some() || new.commands.is_some() {
+        let named = |key: &str| plugin.get(key).map(|commands| list(Some(commands)).into_iter().collect());
+        let before: Option<std::collections::BTreeSet<String>> = old.commands.take().or_else(|| named("replaced_commands"));
+        let after = new.commands.take().or_else(|| named("commands"));
+        if before.is_some() && after.is_some() {
+            (old.commands, new.commands) = (before, after);
+        }
+    }
+    (old, new)
+}
+
 /// Compare named requests with the stored approval, not the selected host paths.
 fn permission_changes(old: &solidcraft_engine::plugin::Grants, new: &solidcraft_engine::plugin::Grants) -> (Vec<String>, Vec<String>) {
     use std::collections::BTreeMap;
@@ -331,6 +432,9 @@ fn permission_changes(old: &solidcraft_engine::plugin::Grants, new: &solidcraft_
         if let Some(memory) = grants.memory_mib {
             entries.insert((5, memory.to_string()), tr!("plugin_install.comparison_memory", value = &memory.to_string()));
         }
+        for command in grants.commands.iter().flatten() {
+            entries.insert((6, command.clone()), command.clone());
+        }
         entries
     }
     let old = entries(old);
@@ -353,7 +457,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .as_ref()
         .and_then(|_| plugin.get("id").and_then(Value::as_str))
         .and_then(|id| app.session.plugin_state.grants.get(id))
-        .map(|old| permission_changes(old, &ask.grants));
+        .map(|old| compared_grants(old, &ask.grants, plugin))
+        .map(|(old, new)| permission_changes(&old, &new));
     let title = (if ask.update { tr!("plugin_update.title") } else { tr!("plugin_install.title") }).to_string();
     let install = if ask.update { tr!("plugin_update.update") } else { solidcraft_ui_text::tr_by_id(install_action(plugin)) }.to_string();
     let cancel = tr!("plugin_install.cancel").to_string();
@@ -398,12 +503,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, &summary, ui_kit::Text::Report("plugin_install_summary", false));
                 }
                 ui_kit::text(ui, tr!("plugin_install.asks"), ui_kit::Text::Report("plugin_install_asks", false));
-                if lines.is_empty() && ask.grants.memory_mib.is_none() && ask.grants.fuel.is_none() {
+                if lines.is_empty() && command_pattern_rows(plugin).is_empty() && ask.grants.memory_mib.is_none() && ask.grants.fuel.is_none() {
                     ui_kit::text(ui, tr!("plugin_install.asks_nothing"), ui_kit::Text::Hint("plugin_install_nothing"));
                 }
                 for (i, line) in lines.iter().enumerate() {
                     ui.push_id(i, |ui| ui_kit::text(ui, &std::format!("• {line}"), ui_kit::Text::Hint("plugin_install_permission")));
                 }
+                show_command_patterns(ui, plugin);
                 if let Some(fuel) = ask.grants.fuel {
                     let line = tr!("plugin_install.fuel", fuel = &fuel.to_string(), limit = &app.preferences.plugin_max_fuel.to_string());
                     ui_kit::text(ui, &std::format!("• {line}"), ui_kit::Text::Hint("plugin_install_fuel"));
@@ -442,9 +548,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     plugin.get("entry_points").cloned().and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default();
                 if !entries.is_empty() {
                     ui_kit::text(ui, tr!("prefs.plugin_entries"), ui_kit::Text::Report("plugin_entries", false));
+                    ui_kit::checkbox(ui, tr!("plugin_install.entry_details"), &mut ask.details);
                 }
                 for entry in &entries {
-                    ui_kit::text(ui, &entry.name, ui_kit::Text::Hint("plugin_entry"));
+                    ui_kit::text(ui, entry.title.as_deref().unwrap_or(&entry.name), ui_kit::Text::Hint("plugin_entry"));
+                    if let Some(description) = &entry.description {
+                        ui_kit::text(ui, description, ui_kit::Text::Hint("plugin_entry_description"));
+                    }
+                    if ask.details {
+                        ui_kit::text(ui, &entry.name, ui_kit::Text::Hint("plugin_entry_id"));
+                    }
                     for slot in &entry.slots {
                         let (key, name) = match slot {
                             solidcraft_engine::plugin::UiSlot::Menu { name, .. } => {
@@ -566,6 +679,43 @@ mod tests {
     }
 
     #[test]
+    fn install_review_uses_entry_titles_and_reveals_ids_in_details() {
+        let mut h = crate::scenario::Harness::new();
+        described(
+            &mut h.app,
+            "test.zip".into(),
+            json!({
+                "name":"Tools", "version":"1", "entry_points":[
+                    {"name":"internal-start", "title":"Start a guided part", "description":"Choose the first face"},
+                    "legacy-command"
+                ]
+            }),
+        );
+        let ctx = crate::fonts::test_context();
+        for details in [false, true] {
+            h.app.plugin_install.ask.as_mut().unwrap().details = details;
+            for frame in 0..6 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                        time: Some((frame + if details { 6 } else { 0 }) as f64 / 60.0),
+                        ..Default::default()
+                    },
+                    |ui| ui_kit::scope(ui, |ui| show(&mut h.app, ui.ctx())),
+                );
+                output.textures_delta.clear();
+                if frame == 5 {
+                    let text = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>().join("\n");
+                    assert!(text.contains("Start a guided part"), "{text}");
+                    assert!(text.contains("Choose the first face"), "{text}");
+                    assert!(text.contains("legacy-command"), "{text}");
+                    assert_eq!(text.contains("internal-start"), details, "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn install_review_shows_swatch_warnings_and_keeps_install_available() {
         let mut h = crate::scenario::Harness::new();
         let warning = "x-solidcraft-swatch bad.png: invalid image; swatch omitted";
@@ -629,6 +779,55 @@ mod tests {
     }
 
     #[test]
+    fn plugin_install_update_shows_command_expansion_changes() {
+        use solidcraft_engine::plugin::Grants;
+        let old = Grants { commands: Some(["drawing.create".into(), "drawing.old".into()].into()), ..Default::default() };
+        let new = Grants { commands: Some(["drawing.create".into(), "drawing.new".into()].into()), ..Default::default() };
+        assert_eq!(permission_changes(&old, &new), (vec!["drawing.new".into()], vec!["drawing.old".into()]));
+    }
+
+    /// Going from exact names to a pattern, or back, shows only what the plugin gains or loses. An
+    /// approval of exact names holds no list, so the plugin's own names stand for it.
+    #[test]
+    fn an_update_between_exact_names_and_a_pattern_shows_only_the_difference() {
+        use solidcraft_engine::plugin::Grants;
+        let pattern = Grants { commands: Some(["drawing.create".into(), "drawing.new".into()].into()), ..Default::default() };
+        let exact = Grants::default();
+        let changes = |old: &Grants, new: &Grants, plugin: &Value| {
+            let (old, new) = compared_grants(old, new, plugin);
+            permission_changes(&old, &new)
+        };
+        let to_pattern = json!({"commands":["drawing.create","drawing.new"], "replaced_commands":["drawing.create","solid.box"]});
+        assert_eq!(changes(&exact, &pattern, &to_pattern), (vec!["drawing.new".into()], vec!["solid.box".into()]));
+        let back = json!({"commands":["drawing.create"], "replaced_commands":["drawing.create","drawing.new"]});
+        assert_eq!(changes(&pattern, &exact, &back), (vec![], vec!["drawing.new".into()]));
+        // Exact names on both sides are compared as before, by their permissions alone.
+        assert_eq!(changes(&exact, &exact, &back), (vec![], vec![]));
+        // An installed manifest that can't be read lists nothing as new.
+        assert_eq!(changes(&exact, &pattern, &json!({"commands":["drawing.create","drawing.new"]})), (vec![], vec![]));
+    }
+
+    #[test]
+    fn plugin_install_review_lists_each_pattern_and_covered_commands() {
+        crate::i18n::install();
+        let plugin = json!({"commands":["drawing.create", "drawing.view.add", "solid.box"],
+            "command_patterns":{"drawing.*":["drawing.create", "drawing.view.add"], "drawing.view.*":["drawing.view.add"]}});
+        let rows = command_pattern_rows(&plugin);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ("drawing.*".into(), vec!["drawing.create".into(), "drawing.view.add".into()]));
+        assert_eq!(rows[1], ("drawing.view.*".into(), vec!["drawing.view.add".into()]));
+        assert_eq!(command_pattern_label(&rows[0].0, &rows[0].1), "drawing.* - 2 commands");
+        assert_eq!(permission_lines(&plugin), permission_lines(&json!({"commands":["solid.box"]})));
+        let only_patterns = json!({"capabilities":["commands@0.2","command-namespaces@0.1"],
+            "commands":["drawing.create"], "command_patterns":{"drawing.*":["drawing.create"]}});
+        assert!(permission_lines(&only_patterns).is_empty(), "the pattern's own row says it");
+        assert_eq!(commands_left_out_line(&only_patterns), None);
+        let left_out = json!({"commands_left_out":["sketch.export_dxf","sketch.export_svg"]});
+        let line = commands_left_out_line(&left_out).unwrap();
+        assert!(line.ends_with(": sketch.export_dxf, sketch.export_svg"), "{line}");
+    }
+
+    #[test]
     fn plugin_install_permissions_use_plain_words_and_exact_folder_access() {
         // Each test runs in its own process under nextest: load the catalogs, or `tr` returns ids.
         crate::i18n::install();
@@ -651,6 +850,16 @@ mod tests {
                 "Refresh after design changes (refresh); cannot edit, write files or start jobs"
             ]
         );
+    }
+
+    #[test]
+    fn plugin_install_review_names_panel_on_show() {
+        // Each test runs in its own process under nextest: load the catalogs, or `tr` returns ids.
+        crate::i18n::install();
+        for capability in ["panel-on-show@0.1", "panel-on-show@0.1.0"] {
+            let lines = permission_lines(&json!({"capabilities":["commands@0.2", "ui@0.1", capability]}));
+            assert!(lines.iter().any(|line| line.contains("panel-on-show@0.1")), "{capability}: {lines:?}");
+        }
     }
 
     #[test]
@@ -699,7 +908,8 @@ mod tests {
 
         // The actual confirmation draws the replacement text above the permissions.
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.plugin_install.ask = Some(Ask { path: "unused.zip".into(), plugin: newer, grants: Default::default(), update: false, source: None });
+        app.plugin_install.ask =
+            Some(Ask { details: false, path: "unused.zip".into(), plugin: newer, grants: Default::default(), update: false, source: None });
         let ctx = crate::fonts::test_context();
         for frame in 0..3 {
             let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));

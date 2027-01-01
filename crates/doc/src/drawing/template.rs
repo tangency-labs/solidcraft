@@ -12,9 +12,10 @@
 //!
 //! The built-ins ([`BUILT_INS`]) are made in code when asked for, never stored: ISO A4 to A0, each
 //! for a part and for an assembly, one sheet with the ISO border and the built-in title block
-//! ([`default_block`](title_block::default_block)), the kind's general tolerances typed over its
-//! cell ([`PART_NOTE`], [`ASSEMBLY_NOTE`]) and its document type over its type cell ([`PART_TYPE`],
-//! [`ASSEMBLY_TYPE`]). A part's drawing starts from ISO A3 and an assembly's from
+//! ([`default_block`](title_block::default_block)), the kind's general tolerances over its cell
+//! ([`PART_NOTE`], [`ASSEMBLY_NOTE`]) and its document type over its type cell ([`PART_TYPE`],
+//! [`ASSEMBLY_TYPE`]), each a built-in message that prints in the drawing's language (#19884) until
+//! someone types over it. A part's drawing starts from ISO A3 and an assembly's from
 //! ISO A2 ([`default_for`]). A drawing saved as a template replaces or changes them: a copy of a
 //! built-in with a company's changes, its own note among them, is a template like any other. A later
 //! built-in never changes a drawing made from an earlier one: a drawing keeps copies, never names.
@@ -24,7 +25,8 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use solidcraft_geom::cell::{Part, Source};
+use solidcraft_geom::cell::{PaperText, Part, Source};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Orientation, PaperSize};
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{self, CellKind, TitleBlock};
@@ -57,15 +59,17 @@ const BUILT_IN_SEED: u64 = 3875;
 const SIZES: [(PaperSize, &str); 5] =
     [(PaperSize::A4, "A4"), (PaperSize::A3, "A3"), (PaperSize::A2, "A2"), (PaperSize::A1, "A1"), (PaperSize::A0, "A0")];
 
-/// The general tolerances a part's built-ins carry.
-pub const PART_NOTE: &str = "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm.";
-/// The general tolerances an assembly's built-ins carry.
-pub const ASSEMBLY_NOTE: &str = "Unless stated: positions ±0.5 mm, angles ±1°. Part tolerances: part drawings.";
-/// The title block cell the notes are typed over.
+/// The built-in message of the general tolerances a part's built-ins carry ("Unless stated: linear
+/// ±0.2 mm, …" in English).
+pub const PART_NOTE: &str = "drawing.paper.template.part_note";
+/// The built-in message of the general tolerances an assembly's built-ins carry.
+pub const ASSEMBLY_NOTE: &str = "drawing.paper.template.assembly_note";
+/// The title block cell the notes are given over.
 const TOLERANCES_CELL: &str = "general_tolerances";
-/// What a part's built-ins and an assembly's call their document, typed over the block's type cell.
-pub const PART_TYPE: &str = "Part drawing";
-pub const ASSEMBLY_TYPE: &str = "Assembly";
+/// The built-in messages a part's built-ins and an assembly's call their document by ("Part drawing",
+/// "Assembly" in English), over the block's type cell.
+pub const PART_TYPE: &str = "drawing.paper.template.part_type";
+pub const ASSEMBLY_TYPE: &str = "drawing.paper.template.assembly_type";
 const TYPE_CELL: &str = "document_type";
 
 /// The built-in a new drawing starts from when nothing else is chosen: ISO A3 for a part, ISO A2 for
@@ -98,6 +102,7 @@ pub fn check(template: &Drawing) -> Result<()> {
         (!template.centre_circles.is_empty(), "centre circles"),
         (!template.feature_frames.is_empty(), "feature control frames"),
         (!template.datum_features.is_empty(), "datum features"),
+        (!template.weld_annotations.is_empty(), "weld annotations"),
         (template.revisions.ids().next().is_some(), "revision rows"),
         (template.sheets.iter().any(|sheet| sheet.documents.is_some()), "a sheet that documents a component"),
         (!template.sheet_images.is_empty(), "images placed on its sheets"),
@@ -124,9 +129,17 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
         drawing.format = DRAWING.format_string(DRAWING.current());
         drawing.format_pending = DRAWING.pending_names();
     }
+    // A new drawing has no dates yet, so it takes the format new drawings have rather than what a
+    // template from before there was a choice has for its own. The computer's order someone chose stays.
+    if drawing.prints_as_saved && drawing.dates == DateFormat::Computer {
+        drawing.dates = DateFormat::default();
+    }
+    drawing.prints_as_saved = false;
     for sheet in &mut drawing.sheets {
         let sheet = Arc::make_mut(sheet);
         sheet.id = fresh(sheet.id)?;
+        // A new drawing has nothing placed against the border an older template was saved with.
+        sheet.saved_zones = false;
         if let Some(block) = &mut sheet.title_block {
             for cell in &mut block.cells {
                 if let CellKind::Text(text) = &mut cell.kind {
@@ -494,16 +507,16 @@ pub fn built_in(name: &str) -> Option<Result<Drawing>> {
     Some(made(&title, drawing_sheet::Sheet::standard(size, Orientation::Landscape), note, kind))
 }
 
-/// One sheet of `paper` with the ISO border and the built-in title block, `note` typed over its
-/// general tolerances and `kind` over its document type.
+/// One sheet of `paper` with the ISO border and the built-in title block, the built-in messages
+/// `note` over its general tolerances and `kind` over its document type.
 fn made(title: &str, paper: drawing_sheet::Sheet, note: &str, kind: &str) -> Result<Drawing> {
     let mut id_source = IdSource::seeded(BUILT_IN_SEED);
     let mut d = Drawing::new(title, "en", "Sheet 1", paper, Some(DrawingBorderProfile::iso()), &BTreeSet::new(), &mut id_source)?;
     if let Some(first) = d.sheets.first_mut() {
         let first = Arc::make_mut(first);
         first.title_block = Some(title_block::default_block());
-        first.title_block_overrides.insert(TOLERANCES_CELL.into(), note.into());
-        first.title_block_overrides.insert(TYPE_CELL.into(), kind.into());
+        first.title_block_overrides.insert(TOLERANCES_CELL.into(), PaperText::built_in(note));
+        first.title_block_overrides.insert(TYPE_CELL.into(), PaperText::built_in(kind));
     }
     check(&d)?;
     Ok(d)

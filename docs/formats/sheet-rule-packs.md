@@ -63,7 +63,9 @@ this format.
   default rule's value.
 - Values are expressions, as in the manager. Lengths carry their unit (`1.5 mm`, `0.0598 in`),
   since a pack goes into designs of any unit, and may use the rule's own `Thickness`
-  (`0.8 * Thickness`). They may not use a design's parameters.
+  (`0.8 * Thickness`). They may not use a design's parameters. A number added to a length needs its
+  unit too (`Thickness + 0.02 in`): without one the import takes the rule but names the value, as
+  it would be read in the unit of each design.
 - Rule names are unique, ignoring case.
 
 ## CSV

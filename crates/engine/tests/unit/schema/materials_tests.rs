@@ -118,6 +118,14 @@ fn material_commands_reply_with_their_schemas() {
     assert!(run(&mut s, &inspected, "material.inspect", json!({"material": "resin"}))["physical_card"].is_object());
     let r = run(&mut s, &inspected, "material.inspect", json!({"material": "Steel"}));
     assert!(r["user"] == false && r["physical_card"].is_null(), "a built-in material: {r}");
+    assert_eq!(r.get("contact"), Some(&Value::Null), "{r}");
+    // What `material.contact` set reads back, for a built-in material and one of the design's.
+    for name in ["Steel", "Resin"] {
+        let p = json!({"material": name, "static_friction": 0.8, "dynamic_friction": 0.6, "restitution": 0.1});
+        s.execute("material.contact", &p).unwrap_or_else(|e| panic!("{e}"));
+        let r = run(&mut s, &inspected, "material.inspect", json!({"material": name}));
+        assert_eq!(r["contact"], json!({"static_friction": 0.8, "dynamic_friction": 0.6, "restitution": 0.1}), "{r}");
+    }
     let p = json!({"material": "Timber", "name": "Larch", "density_g_cm3": 0.75, "color": null, "physical_card": null});
     let r = run(&mut s, &material, "material.edit", p);
     assert!(r["appearance"].is_null() && r["bodies"] == json!(["Specimen"]), "{r}");

@@ -22,6 +22,11 @@ pub use guide::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
 pub use plan::{DisplayPlan, FacePlan, PlanCurve, PlanSurface, PoleNode, PoleRule, TessPlan};
 pub use tolerance::{DISPLAY_ANGLE, MeshTolerance};
 
+/// The bytes a list of `T` holds on the heap, by its capacity.
+pub(crate) fn list<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(size_of::<T>())
+}
+
 /// Counts accepted by a consumer of display buffers and their face labels.
 #[derive(Clone, Copy, Debug)]
 pub struct MeshBufferLimits {
@@ -61,9 +66,13 @@ pub struct Mesh {
     /// Per edge: a seam between two pieces of the same smooth surface (not drawn).
     #[serde(default)]
     pub seams: Vec<bool>,
-    /// Display-only tangent joins. Edge identities, picking and face groups stay intact.
+    /// Joins inside one smooth surface, omitted in the standard shaded view.
     #[serde(skip)]
     pub smooth_edges: Vec<bool>,
+    /// Joins with a common tangent plane, including fillet boundaries. Empty or missing
+    /// entries keep the standard presentation. Authored splits are never tangent here.
+    #[serde(skip)]
+    pub tangent_edges: Vec<bool>,
     /// Display-protected boundaries: certified current creases or authored splits.
     /// Overrides coarse seam fits; not a geometric/topological authority.
     #[serde(skip)]
@@ -106,6 +115,7 @@ impl Mesh {
             && [
                 self.seams.len(),
                 self.smooth_edges.len(),
+                self.tangent_edges.len(),
                 self.sharp_edges.len(),
                 self.edge_faces.len(),
             ]
@@ -176,6 +186,13 @@ impl Mesh {
         self.edge_visible(index) && !self.smooth_edges.get(index).copied().unwrap_or(false)
     }
 
+    /// Shaded edges with tangent joins hidden. Selection and wireframe keep every edge
+    /// they had before, including the hidden joins.
+    #[must_use]
+    pub fn sharp_edge_visible(&self, index: usize) -> bool {
+        self.shaded_edge_visible(index) && !self.tangent_edges.get(index).copied().unwrap_or(false)
+    }
+
     /// Visibility in wireframe, including triangle-mesh outlines without B-rep identities.
     #[must_use]
     pub fn edge_visible(&self, index: usize) -> bool {
@@ -210,6 +227,21 @@ impl Mesh {
         ])
     }
 
+    /// Corners for painting one face, in mesh order and in the caller's display frame.
+    /// Reject mismatched face tags or a bad corner rather than returning a partial fill.
+    pub fn face_facets(&self, face: u32, place: impl Fn(Vec3) -> Vec3) -> Option<Vec<[Vec3; 3]>> {
+        if self.triangles.len() != self.tri_face.len() {
+            return None;
+        }
+        let mut facets = Vec::new();
+        for (indices, &owner) in self.triangles.iter().zip(&self.tri_face) {
+            if owner == face {
+                facets.push(self.tri(indices)?.map(&place));
+            }
+        }
+        Some(facets)
+    }
+
     /// Each side of the triangles once, by its two corners: a side two triangles share is one
     /// entry, though a display mesh may give every triangle corners of its own, and a side of no
     /// length is left out. Triangles with an index out of range are skipped.
@@ -230,6 +262,31 @@ impl Mesh {
             }
         }
         out
+    }
+
+    /// The bytes this mesh holds on the heap: every list by its capacity, each edge's polyline
+    /// and face list too. The mesh itself (`size_of::<Mesh>()`) is not included: it sits where
+    /// its owner keeps it. For a cache with a byte budget, as `Brep::heap_bytes` is for a record.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        let edges = self
+            .edges
+            .iter()
+            .fold(list(&self.edges), |n, e| n.saturating_add(list(e)));
+        let edge_faces = self
+            .edge_faces
+            .iter()
+            .fold(list(&self.edge_faces), |n, f| n.saturating_add(list(f)));
+        list(&self.positions)
+            .saturating_add(list(&self.normals))
+            .saturating_add(list(&self.triangles))
+            .saturating_add(list(&self.tri_face))
+            .saturating_add(edges)
+            .saturating_add(list(&self.seams))
+            .saturating_add(list(&self.smooth_edges))
+            .saturating_add(list(&self.tangent_edges))
+            .saturating_add(list(&self.sharp_edges))
+            .saturating_add(edge_faces)
     }
 
     /// How many B-rep faces have triangles: fewer than the body's faces when one could not
@@ -271,6 +328,43 @@ mod tests {
         }
     }
 
+    /// The heap a mesh holds is every list's capacity times its item's size, and each edge's
+    /// polyline and face list on top: the fixture's 3 positions and 3 normals (24 bytes each),
+    /// one triangle (12) and its face (4), two edge polylines (3 points) and their two face lists
+    /// (3 labels), and 4 edge flags.
+    #[test]
+    fn heap_bytes_counts_every_list_by_its_capacity() {
+        let mesh = fixture();
+        let polyline = size_of::<Vec<Vec3>>();
+        let labels = size_of::<Vec<u32>>();
+        let expected = 6 * 24 + 12 + 4 + (2 * polyline + 3 * 24) + (2 * labels + 3 * 4) + 4;
+        assert_eq!(mesh.heap_bytes(), expected);
+        let mut roomy = mesh.clone();
+        roomy.positions.reserve_exact(100);
+        roomy.tangent_edges.reserve_exact(2);
+        assert_eq!(
+            roomy.heap_bytes(),
+            expected + (roomy.positions.capacity() - 3) * 24 + roomy.tangent_edges.capacity(),
+            "spare capacity is held too"
+        );
+        assert_eq!(Mesh::default().heap_bytes(), 0);
+    }
+
+    #[test]
+    fn face_facets_select_and_place_only_the_requested_face() {
+        let mut mesh = fixture();
+        mesh.push_triangle([2, 1, 0], 6);
+        assert_eq!(
+            mesh.face_facets(6, |p| p + Vec3::Z),
+            Some(vec![[Vec3::Y + Vec3::Z, Vec3::X + Vec3::Z, Vec3::Z]])
+        );
+        assert_eq!(mesh.face_facets(5, |p| p), Some(vec![]));
+        mesh.push_triangle([0, 1, 3], 6);
+        assert!(mesh.face_facets(6, |p| p).is_none());
+        assert_eq!(mesh.tri_face.pop(), Some(6));
+        assert!(mesh.face_facets(7, |p| p).is_none());
+    }
+
     /// A side two triangles share is listed once, though each triangle has corners of its own
     /// (as a mesh body's display mesh does), and a side of no length is left out.
     #[test]
@@ -291,6 +385,19 @@ mod tests {
             sides.iter().any(|s| *s == [c, a] || *s == [a, c]),
             "the shared diagonal"
         );
+    }
+
+    #[test]
+    fn sharp_edge_style_hides_only_known_tangent_joins_and_keeps_them_pickable() {
+        let mut mesh = fixture();
+        assert!(mesh.sharp_edge_visible(0), "unclassified boundary");
+        assert!(!mesh.sharp_edge_visible(1), "already hidden by smoothness");
+        mesh.tangent_edges = vec![true];
+        assert!(!mesh.sharp_edge_visible(0));
+        assert!(mesh.shaded_edge_visible(0) && mesh.edge_pickable(0));
+        assert!(mesh.buffers_within(LIMITS));
+        mesh.tangent_edges.extend([false, false]);
+        assert!(!mesh.buffers_within(LIMITS));
     }
 
     #[test]

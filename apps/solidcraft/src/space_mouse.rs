@@ -411,7 +411,10 @@ impl Reading {
         self.axes = values.into();
     }
 
-    /// A new value of all six axes, arrived at `now` ([`Reading::record`]).
+    /// A new value of all six axes, arrived at `now` ([`Reading::record`]). Only the spacenavd, smed
+    /// and 3Dconnexion driver paths send all six together; Windows reads per axis, so there it
+    /// would be dead code (#34814).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn record_all(&mut self, axes: Axes, now: Instant) {
         let values: [i16; 6] = axes.into();
         for (axis, value) in values.into_iter().enumerate() {
@@ -2561,7 +2564,7 @@ mod tests {
     fn each_frame_hands_the_view_its_motion_through_the_drivers_mapping() {
         // The reader's latest tilt, and a profile that makes tilt roll: the frame's motion rolls.
         // The frame runs at the reading's own time, so a slow runner can't let the reading go stale.
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let now = Instant::now();
         let mut reading = Reading::new(now);
@@ -2659,7 +2662,7 @@ mod tests {
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         for calibrating in [false, true] {
-            let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+            let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
             app.home.open = false;
             let t0 = Instant::now();
             let mut reading = Reading { device: Some(DEVICE), ..Reading::new(t0) };
@@ -2746,7 +2749,7 @@ mod tests {
     fn a_lean_navigation_has_settled_leaves_the_wheel_alone() {
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         // Raw 14 past a measured dead zone of 12: calibrated to 1, under every dead zone but none.
         let calibration = Calibration {
@@ -2800,7 +2803,7 @@ mod tests {
 
     #[test]
     fn a_calibrated_device_resting_off_zero_doesnt_drift_when_nothing_fresh_arrives() {
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         app.preferences.space_mouse_calibrations.insert(DEVICE.key(), resting_at_100());
         // A window that has run a frame with focus, as the app's always has by now.
@@ -3144,7 +3147,7 @@ mod tests {
             assert!(Instant::now() < until, "the lock never changed");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let ctx = Context::default();
         ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
@@ -3365,7 +3368,7 @@ mod tests {
     #[test]
     fn a_device_first_read_through_smed_keeps_what_was_saved_for_it_read_directly() {
         use solidcraft_ui_egui::space_mouse::{ButtonJob, ButtonKey};
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let (direct, smed) = ("hid 256f:c633", "smed 256f:c633");
         let calibration = solidcraft_space_mouse::Calibration {
@@ -3414,7 +3417,7 @@ mod tests {
     #[test]
     fn the_display_follows_the_jobs_and_the_focus() {
         use smed_client::ClientMessage;
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let (mut mouse, shared, drivers) = display_mouse(Source::Hid(Some((0x256f, 0xc633))));
         let ctx = Context::default();
@@ -3464,7 +3467,7 @@ mod tests {
     #[test]
     fn the_display_says_paused_while_the_keys_do_nothing() {
         use smed_client::ClientMessage;
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let (mut mouse, _shared, drivers) = display_mouse(Source::Smed(Some((0x256f, 0xc633))));
         let ctx = Context::default();
@@ -3514,7 +3517,7 @@ mod tests {
     fn the_display_greys_what_the_keys_would_not_run_and_marks_long_jobs() {
         use smed_client::ClientMessage;
         use solidcraft_ui_egui::space_mouse::ButtonJob;
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let device = "smed 256f:c633";
         let key = |printed: &str| smed_client::key_id(printed).expect("a printed key");
@@ -3535,7 +3538,10 @@ mod tests {
         frame(&mut mouse, &mut app);
         // The first page goes out on the connection that is already there, and fresh again on a new one.
         for first in [drivers.take_display(false), drivers.take_display(true)] {
-            assert!(line(&first, "set_commands").contains(r#"{"id":"view.top","label":"Top"}"#), "the long job is in the catalogue: {first:?}");
+            assert!(
+                line(&first, "set_commands").contains(r#"{"id":"view.top","label":"Top","icon":"view_top"}"#),
+                "the long job is in the catalogue: {first:?}"
+            );
             assert!(line(&first, "set_environments").contains(r#""keys":{"1":"sketch.line"},"long_keys":{"2":"view.top"}"#), "{first:?}");
             assert_eq!(line(&first, "set_unavailable").trim_end(), r#"{"type":"set_unavailable","commands":["sketch.line"]}"#);
         }
@@ -3591,7 +3597,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_first_smed_page_shows_the_jobs_carried_over_from_a_direct_read() {
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let mut jobs = solidcraft_ui_egui::space_mouse::button_jobs(&app, "hid 256f:c633");
         jobs.insert(smed_client::key_id("1").unwrap(), solidcraft_ui_egui::space_mouse::ButtonJob::View("front".into()));
@@ -3611,7 +3617,7 @@ mod tests {
     #[test]
     fn the_display_loses_the_focus_to_a_file_picker() {
         use smed_client::ClientMessage;
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let (mut mouse, _shared, drivers) = display_mouse(Source::Smed(Some((0x256f, 0xc633))));
         let ctx = Context::default();
@@ -3628,7 +3634,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_lock_switched_in_preferences_reaches_the_reader() {
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         let now = Instant::now();
         let drivers: Arc<Drivers> = Arc::default();
@@ -3870,7 +3876,7 @@ mod tests {
             *fake.world() = machine::World { device: false, daemon: true, openable: true, ..Default::default() };
             let reader = Running::start(SpaceMouseDriver::Automatic, fake.clone());
             reader.reads("spacenavd");
-            let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+            let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
             app.home.open = false;
             let start = Instant::now();
             let mut mouse = SpaceMouse {
@@ -3950,7 +3956,7 @@ mod tests {
         let device = Source::Hid(ids).key();
         let mut layout = Layout::default();
         layout.buttons[0] = Some(Field { report_id: 3, bit_offset: 0, bits: 1, logical_min: 0, logical_max: 1, relative: false });
-        let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
         app.home.open = false;
         app.space_mouse.device = Some(device.clone());
         app.preferences
@@ -4102,7 +4108,7 @@ mod tests {
             let fake = Fake::default();
             *fake.world() = machine::World { device: true, daemon: true, openable, ..Default::default() };
             let reader = Running::start(before, fake.clone());
-            let mut app = SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default());
+            let mut app = SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default());
             app.home.open = false;
             app.preferences.space_mouse_driver = before;
             if calibrated {

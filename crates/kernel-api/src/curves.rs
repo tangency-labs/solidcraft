@@ -30,6 +30,23 @@ pub struct BezierChain {
     pub curve: Result<Curve, CurveRefused>,
 }
 
+/// A spline to rebuild ([`Curves::rebuild_spline`]): a record spline as it is, or polynomial
+/// Bézier pieces of one degree end to end (each its control points), which are joined exactly
+/// first, each next piece on the knot width that keeps the speed through its joint.
+#[derive(Clone, Copy, Debug)]
+pub enum SplineSource<'a> {
+    Curve(&'a Curve),
+    Pieces(&'a [Vec<[f64; 3]>]),
+}
+
+/// What [`Curves::rebuild_spline`] gives: the rebuilt spline and its certified bound, or the
+/// bound the most control points allowed reach when it is past the tolerance asked.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RebuiltSpline {
+    Built { curve: Curve, bound: f64 },
+    PastTolerance { bound: f64 },
+}
+
 /// A rational B-spline borrowed for a continuous gap query.
 #[derive(Clone, Copy, Debug)]
 pub struct RationalCurveRef<'a> {
@@ -88,8 +105,12 @@ pub enum CurveOrder {
     Point,
     /// The point and the first derivative along the curve's own parameter.
     Velocity,
-    /// The point, unit tangent and curvature vector ([`CurveAt::Jet`]).
+    /// The point, unit tangent and curvature vector ([`CurveAt::Jet`]); at a spline's knot, of
+    /// the knot span that starts there.
     Jet,
+    /// As [`CurveOrder::Jet`], but at a spline's knot of the knot span that ends there: the curve
+    /// arriving at the parameter, for a piece of it that ends there.
+    JetBelow,
 }
 
 /// A curve at one parameter ([`Curves::curve_at`]), as far as the [`CurveOrder`] asked.
@@ -196,9 +217,17 @@ pub trait Curves: Backend {
     /// `curve` at the parameter `t`, differentiated as far as `order` asks, exactly: closed form
     /// on a line or conic, the basis functions' own on a spline (weights divided out), the
     /// segment's on a polyline. `None` where it has no such value there: `t` not finite, a
-    /// vanishing tangent ([`CurveOrder::Jet`]), a traced intersection's derivative
+    /// vanishing tangent ([`CurveOrder::Jet`], [`CurveOrder::JetBelow`]), a traced intersection's derivative
     /// ([`CurveOrder::Velocity`]). Refused where the kernel cannot evaluate the record.
     fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused>;
+    /// `curve`'s point and its derivatives up to `order` (at most the fourth) at the parameter `t`,
+    /// in its own parameter (element `k` the `k`-th), exactly: closed form on a line or conic, the
+    /// basis functions' own on a spline (weights divided out), straight on a polyline's segment.
+    /// `None` where it has no such value: `t` not finite, an order above the fourth, a traced
+    /// intersection past its first derivative. Where `t` is a spline's knot, `below` takes the
+    /// knot span that ends there (the curve arriving at `t`: for a piece of it that ends at `t`),
+    /// else the one that starts there. Refused where the kernel cannot evaluate the record.
+    fn curve_derivatives(&self, curve: &Curve, t: f64, order: usize, below: bool) -> Result<Option<Vec<Vec3>>, CurveRefused>;
     /// What a fit spline of cubic `pieces` certifies against the points `near` its fit points.
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused>;
     /// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their
@@ -246,6 +275,13 @@ pub trait Curves: Backend {
         start: Option<[f64; 3]>,
         end: Option<[f64; 3]>,
     ) -> Result<(Curve, f64), CurveRefused>;
+    /// `source` rebuilt as a clamped spline of `degree` on `[0, 1]` through its ends, from degree 2
+    /// leaving and reaching them along its own tangents: with the fewest control points the
+    /// kernel's halving search needs to keep it within `tolerance` at every parameter, at most
+    /// `most`, or with no tolerance with `most` of them; and the certified bound of how far it is
+    /// from `source`. Refused for a rational source, whose refit has no certified bound yet, and
+    /// for a closed source curvature-continuous at its seam, which would come back only tangent.
+    fn rebuild_spline(&self, source: SplineSource<'_>, degree: usize, tolerance: Option<f64>, most: usize) -> Result<RebuiltSpline, CurveRefused>;
     /// Splines through `p` (closed when `periodic`), each at most `limit` points.
     fn fit_splines(&self, p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>, CurveRefused>;
     /// Whether `n` control points of `degree` with explicit clamped `knots` and positive `weights`

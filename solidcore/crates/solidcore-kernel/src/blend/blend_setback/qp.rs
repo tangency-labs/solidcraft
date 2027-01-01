@@ -63,50 +63,149 @@ pub(super) struct DualState {
     rm: Vec<f64>,
 }
 
+/// `out = J' v` for the row-major `n x n` `J`: `out[c]` sums `J[k][c] v[k]` over `k` in order,
+/// a row of `J` at a time, so memory is read along its rows and the columns' sums run abreast.
+fn transposed_product(jm: &[f64], v: &[f64], n: usize, out: &mut [f64]) -> Result<()> {
+    out.fill(0.0);
+    let v = v.get(..n).ok_or_else(past_table)?;
+    for (row, &vk) in jm.chunks_exact(n.max(1)).zip(v) {
+        for (s, &x) in out.iter_mut().zip(row) {
+            *s += x * vk;
+        }
+    }
+    Ok(())
+}
+
+/// `out[k]`, the sum of `J[k][c] v[c]` over `c` from `q` in order, for the row-major `n x n` `J`:
+/// [`LANES`] rows abreast, as [`scan_rows`] sums them.
+fn product_from(jm: &[f64], v: &[f64], n: usize, q: usize, out: &mut [f64]) -> Result<()> {
+    let v = v.get(q..n).ok_or_else(past_table)?;
+    let mut rows = jm.chunks_exact(n.max(1)).map(|row| row.get(q..n));
+    let mut next = || rows.next().flatten().ok_or_else(past_table);
+    for four in out.chunks_mut(LANES) {
+        if let [z0, z1, z2, z3] = four {
+            let (r0, r1, r2, r3) = (next()?, next()?, next()?, next()?);
+            let mut s = [0.0; LANES];
+            for ((((&a, &b), &c), &d), &x) in r0.iter().zip(r1).zip(r2).zip(r3).zip(v) {
+                s[0] += a * x;
+                s[1] += b * x;
+                s[2] += c * x;
+                s[3] += d * x;
+            }
+            [*z0, *z1, *z2, *z3] = s;
+            continue;
+        }
+        for z in four {
+            let mut s = 0.0;
+            for (&a, &x) in next()?.iter().zip(v) {
+                s += a * x;
+            }
+            *z = s;
+        }
+    }
+    Ok(())
+}
+
+/// The rotations `(j, cs, sn)` of columns `j - 1` and `j`, in order, on every row of the row-major
+/// `n x n` `J`, [`TURNED`] rows abreast: each row is turned by the same operations in the same
+/// order as one rotation at a time over all of them, and is in memory once instead of once for
+/// each rotation.
+fn turn_columns(jm: &mut [f64], n: usize, turns: &[(usize, f64, f64)]) -> Result<()> {
+    let Some(&(last, _, _)) = turns.first() else {
+        return Ok(());
+    };
+    let mut left_over = n;
+    for rows in jm.chunks_mut(TURNED * n.max(1)) {
+        let lanes = left_over.min(TURNED);
+        left_over -= lanes;
+        // column j as turned so far, one value a row
+        let mut carried = [0.0; TURNED];
+        for (r, c) in carried.iter_mut().enumerate().take(lanes) {
+            *c = at(rows, r * n + last)?;
+        }
+        for &(j, cs, sn) in turns {
+            let left = j.checked_sub(1).ok_or_else(past_table)?;
+            for (r, c) in carried.iter_mut().enumerate().take(lanes) {
+                let pair = rows
+                    .get_mut(r * n + left..=r * n + j)
+                    .ok_or_else(past_table)?;
+                let [a, right] = pair else {
+                    return Err(past_table());
+                };
+                let (x, b) = (*a, *c);
+                *right = -sn * x + cs * b;
+                *c = cs * x + sn * b;
+            }
+        }
+        let first = turns.last().map_or(last, |t| t.0);
+        let left = first.checked_sub(1).ok_or_else(past_table)?;
+        for (r, &c) in carried.iter().enumerate().take(lanes) {
+            *el_mut(rows, r * n + left)? = c;
+        }
+    }
+    Ok(())
+}
+
+/// The rows [`turn_columns`] turns side by side.
+const TURNED: usize = 8;
+
 /// `sm_SbDualQP`'s start: `G = L L'`, `J = L^-T` and the unconstrained minimum; `None` where
 /// `G` is not positive definite.
 fn dual_start(gm: &[f64], g: &[f64], n: usize) -> Result<Option<DualState>> {
-    // G = L L', J = L^-T (J' G J = I), J[r n + c] its column c
-    let mut l = vec![0.0; n * n];
-    for j in 0..n {
-        let mut s = at(gm, j * n + j)?;
-        for k in 0..j {
-            s -= at(&l, j * n + k)? * at(&l, j * n + k)?;
-        }
+    // G = L L', J = L^-T (J' G J = I), J[r n + c] its column c. Every sum below is taken over
+    // whole rows at a time, its terms in the order of the sum itself, so it comes to the same bits.
+    let mut l = gm.get(..n * n).ok_or_else(past_table)?.to_vec();
+    let mut column = vec![0.0; n];
+    for k in 0..n {
+        let s = at(&l, k * n + k)?;
         if !(s > 0.0) {
             return Ok(None);
         }
-        *el_mut(&mut l, j * n + j)? = sqrt(s);
-        for i in j + 1..n {
-            let mut t = at(gm, i * n + j)?;
-            for k in 0..j {
-                t -= at(&l, i * n + k)? * at(&l, j * n + k)?;
+        let pivot = sqrt(s);
+        *el_mut(&mut l, k * n + k)? = pivot;
+        for i in k + 1..n {
+            let x = el_mut(&mut l, i * n + k)?;
+            *x /= pivot;
+            *el_mut(&mut column, i)? = *x;
+        }
+        // column k's share of every element right of it, on and below the diagonal
+        for i in k + 1..n {
+            let lik = at(&column, i)?;
+            let ljk = column.get(k + 1..=i).ok_or_else(past_table)?;
+            let row = l
+                .get_mut(i * n + k + 1..=i * n + i)
+                .ok_or_else(past_table)?;
+            for (x, &ljk) in row.iter_mut().zip(ljk) {
+                *x -= lik * ljk;
             }
-            *el_mut(&mut l, i * n + j)? = t / at(&l, j * n + j)?;
         }
     }
     let mut jm = vec![0.0; n * n];
-    for c in 0..n {
-        for i in (0..n).rev() {
-            let mut s = if i == c { 1.0 } else { 0.0 };
-            for k in i + 1..n {
-                s -= at(&l, k * n + i)? * at(&jm, k * n + c)?;
+    for i in (0..n).rev() {
+        let (above, below) = jm
+            .split_at_mut_checked((i + 1) * n)
+            .ok_or_else(past_table)?;
+        let row = above.get_mut(i * n..).ok_or_else(past_table)?;
+        *el_mut(row, i)? = 1.0;
+        for (k, solved) in (i + 1..n).zip(below.chunks_exact(n)) {
+            let lki = at(&l, k * n + i)?;
+            for (s, &x) in row.iter_mut().zip(solved) {
+                *s -= lki * x;
             }
-            *el_mut(&mut jm, i * n + c)? = s / at(&l, i * n + i)?;
+        }
+        let lii = at(&l, i * n + i)?;
+        for s in row.iter_mut() {
+            *s /= lii;
         }
     }
     // the unconstrained minimum, y = -J J' g
     let mut y = vec![0.0; n];
     {
         let mut t = vec![0.0; n];
-        for (c, tc) in t.iter_mut().enumerate() {
-            for r in 0..n {
-                *tc += at(&jm, r * n + c)? * at(g, r)?;
-            }
-        }
-        for (r, yr) in y.iter_mut().enumerate() {
-            for (c, &tc) in t.iter().enumerate() {
-                *yr -= at(&jm, r * n + c)? * tc;
+        transposed_product(&jm, g, n, &mut t)?;
+        for (yr, row) in y.iter_mut().zip(jm.chunks_exact(n.max(1))) {
+            for (&x, &tc) in row.iter().zip(&t) {
+                *yr -= x * tc;
             }
         }
     }
@@ -142,6 +241,7 @@ fn dual_run(
     let mut d = vec![0.0; n];
     let mut z = vec![0.0; n];
     let mut r = vec![0.0; n];
+    let mut turns = Vec::new();
     let slack = |y: &[f64], i: usize| -> Result<f64> {
         let ci = row_of(cm, i, n)?;
         let mut s = -at(b, i)?;
@@ -160,6 +260,10 @@ fn dual_run(
         *b = 0.0;
         (cs, sn)
     };
+    let all: Vec<usize> = (0..m).collect();
+    // the most violated rows of the last scan of all, and its least value
+    let (mut near, mut last) = (Vec::new(), 0.0);
+    let short = rounding && m > 2 * SHORTLIST;
     let max_steps = 50 * (m + n) + 1000;
     for _ in 0..max_steps {
         if super::attempt_stopped() {
@@ -167,18 +271,25 @@ fn dual_run(
         }
         *steps = steps.saturating_add(1);
         let mut p = m;
-        let mut worst = -tol;
-        let mut i = 0;
-        while i < m {
-            let lanes = LANES.min(m - i);
-            let values = scan_rows(cm, b, y, i, lanes, n, rounding)?;
-            for (j, &s) in values.iter().take(lanes).enumerate() {
-                if s < worst {
-                    worst = s;
-                    p = i + j;
-                }
+        if short {
+            // the shortlist's worst, while it is not far less violated than the worst of all was
+            let mut worst = -tol;
+            pick(cm, b, y, n, rounding, &near, &mut worst, &mut p, |_, _| {})?;
+            if !(worst < FAR_LESS * last) {
+                p = m;
             }
-            i += lanes;
+        }
+        if p == m {
+            let mut violated = Vec::new();
+            let mut worst = -tol;
+            pick(cm, b, y, n, rounding, &all, &mut worst, &mut p, |s, i| {
+                if short && s < -tol {
+                    violated.push((s, i));
+                }
+            })?;
+            last = worst;
+            near.clear();
+            near.extend(first_violated(violated, SHORTLIST).iter().map(|v| v.1));
         }
         if p == m {
             return Ok(QpOutcome::Solved(y.clone()));
@@ -186,27 +297,19 @@ fn dual_run(
         let mut up = 0.0;
         loop {
             let q = active.len();
-            for (c, dc) in d.iter_mut().enumerate() {
-                let mut s = 0.0;
-                for k in 0..n {
-                    s += at(jm, k * n + c)? * at(cm, p * n + k)?;
-                }
-                *dc = s;
-            }
+            transposed_product(jm, row_of(cm, p, n)?, n, &mut d)?;
             // the step in y, z = J2 d2, and in the multipliers, r = R^-1 d1
             let mut dz = 0.0;
-            for (k, zk) in z.iter_mut().enumerate() {
-                let mut s = 0.0;
-                for c in q..n {
-                    s += at(jm, k * n + c)? * at(&d, c)?;
-                }
-                *zk = s;
-                dz = smax(dz, s.abs());
+            product_from(jm, &d, n, q, &mut z)?;
+            for zk in &z {
+                dz = smax(dz, zk.abs());
             }
             for i in (0..q).rev() {
                 let mut s = at(&d, i)?;
-                for j in i + 1..q {
-                    s -= at(rm, i * n + j)? * at(&r, j)?;
+                let row = rm.get(i * n + i + 1..i * n + q).ok_or_else(past_table)?;
+                let solved = r.get(i + 1..q).ok_or_else(past_table)?;
+                for (&x, &rj) in row.iter().zip(solved) {
+                    s -= x * rj;
                 }
                 *el_mut(&mut r, i)? = s / at(rm, i * n + i)?;
             }
@@ -265,18 +368,16 @@ fn dual_run(
             if t2 != f64::INFINITY && t == t2 {
                 // p joins: d[q + 1 ..] rotated into d[q], J's columns alike
                 let mut j = n.checked_sub(1).ok_or_else(past_table)?;
+                turns.clear();
                 while j > q {
                     let (mut dj1, mut dj) = (at(&d, j - 1)?, at(&d, j)?);
                     let (cs, sn) = givens(&mut dj1, &mut dj);
                     *el_mut(&mut d, j - 1)? = dj1;
                     *el_mut(&mut d, j)? = dj;
-                    for k in 0..n {
-                        let (a, bb) = (at(jm, k * n + j - 1)?, at(jm, k * n + j)?);
-                        *el_mut(jm, k * n + j - 1)? = cs * a + sn * bb;
-                        *el_mut(jm, k * n + j)? = -sn * a + cs * bb;
-                    }
+                    turns.push((j, cs, sn));
                     j -= 1;
                 }
+                turn_columns(jm, n, &turns)?;
                 if !(at(&d, q)?.abs() > 1.0e-14) {
                     return Ok(QpOutcome::Infeasible { proven: false });
                 }
@@ -342,10 +443,51 @@ pub(super) fn dual_qp(
     dual_run(&mut st, cm, b, n, m, tol, rounding, &mut 0)
 }
 
+/// How many of the most violated rows a scan of all of them leaves for the next steps to pick
+/// from, beside a curved face, where there are more than twice as many.
+///
+/// A corner there can hold tens of thousands of rows, and a step moves `y` by one of them: a scan
+/// of all before every step was nearly all of the time. Any violated row is a right one to add
+/// (the method ends at the programme's one solution, or proves there is none, whichever it
+/// takes), and `y` is only given back after a scan of all rows finds none violated. The order
+/// the rows join in is not a full scan's, so the solution's last digits are not either.
+const SHORTLIST: usize = 1024;
+
+/// The share of the last full scan's worst violation below which the shortlist's worst is not
+/// picked and all rows are scanned again: a step for a row hardly violated is nearly wasted.
+const FAR_LESS: f64 = 0.1;
+
+/// The first row of `of` with the least value under `worst` into `p`, and its value into `worst`;
+/// each row's value is told to `seen`.
+#[allow(clippy::too_many_arguments)] // the programme, the rows and the pick so far
+fn pick(
+    cm: &[f64],
+    b: &[f64],
+    y: &[f64],
+    n: usize,
+    rounding: bool,
+    of: &[usize],
+    worst: &mut f64,
+    p: &mut usize,
+    mut seen: impl FnMut(f64, usize),
+) -> Result<()> {
+    for four in of.chunks(LANES) {
+        let values = scan_rows(cm, b, y, four, n, rounding)?;
+        for (&i, &s) in four.iter().zip(&values) {
+            seen(s, i);
+            if s < *worst {
+                *worst = s;
+                *p = i;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The rows a scan sums side by side ([`scan_rows`]).
 const LANES: usize = 4;
 
-/// The values a scan compares for rows `i .. i + lanes` (`lanes <= LANES`): [`violation`] when
+/// The values a scan compares for the rows `of` (at most [`LANES`]): [`violation`] when
 /// `rounding`, else the slack `C_i y - b_i`, each row summed in the same order with the same
 /// operations as those compute it. Only the rows' sums are interleaved, so the processor
 /// overlaps four dependent chains of additions instead of waiting on one.
@@ -353,19 +495,18 @@ fn scan_rows(
     cm: &[f64],
     b: &[f64],
     y: &[f64],
-    i: usize,
-    lanes: usize,
+    of: &[usize],
     n: usize,
     rounding: bool,
 ) -> Result<[f64; LANES]> {
     let mut out = [0.0; LANES];
-    if lanes != LANES {
-        for (j, o) in out.iter_mut().enumerate().take(lanes) {
+    let &[i0, i1, i2, i3] = of else {
+        for (o, &i) in out.iter_mut().zip(of) {
             *o = if rounding {
-                violation(cm, b, y, i + j, n)?
+                violation(cm, b, y, i, n)?
             } else {
-                let ci = row_of(cm, i + j, n)?;
-                let mut s = -at(b, i + j)?;
+                let ci = row_of(cm, i, n)?;
+                let mut s = -at(b, i)?;
                 for (&c, &yk) in ci.iter().zip(y) {
                     s += c * yk;
                 }
@@ -373,14 +514,14 @@ fn scan_rows(
             };
         }
         return Ok(out);
-    }
+    };
     let (r0, r1, r2, r3) = (
-        row_of(cm, i, n)?,
-        row_of(cm, i + 1, n)?,
-        row_of(cm, i + 2, n)?,
-        row_of(cm, i + 3, n)?,
+        row_of(cm, i0, n)?,
+        row_of(cm, i1, n)?,
+        row_of(cm, i2, n)?,
+        row_of(cm, i3, n)?,
     );
-    let bs = [at(b, i)?, at(b, i + 1)?, at(b, i + 2)?, at(b, i + 3)?];
+    let bs = [at(b, i0)?, at(b, i1)?, at(b, i2)?, at(b, i3)?];
     let mut s = bs.map(|v| -v);
     let rows = r0.iter().zip(r1).zip(r2).zip(r3).zip(y);
     if rounding {
@@ -442,6 +583,18 @@ pub(super) trait QpRows {
     /// row has exactly as many coefficients as the programme has unknowns.
     fn row(&self, slot: usize, scratch: &mut Vec<f64>) -> Result<Option<f64>>;
 
+    /// The first `most` of [`QpRows::violated`] in the order of slack, then slot.
+    fn most_violated(
+        &self,
+        y: &[f64],
+        tol: f64,
+        taken: &[bool],
+        native: bool,
+        most: usize,
+    ) -> Result<Vec<(f64, usize)>> {
+        Ok(first_violated(self.violated(y, tol, taken, native)?, most))
+    }
+
     /// Find unselected violated rows, retaining their stable slot identities.
     /// Providers may omit exact construction only when a bound proves a row satisfied.
     /// `native` adds the curved fill's dot-product rounding bound to the slack.
@@ -482,6 +635,18 @@ pub(super) trait QpRows {
         }
         Ok(out)
     }
+}
+
+/// The first `most` of the violated rows, by slack and then slot: a total order on distinct rows,
+/// so they are the same rows in the same order whether or not the rest is sorted behind them.
+pub(super) fn first_violated(mut violated: Vec<(f64, usize)>, most: usize) -> Vec<(f64, usize)> {
+    let order = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    if most < violated.len() {
+        violated.select_nth_unstable_by(most, order);
+        violated.truncate(most);
+    }
+    violated.sort_unstable_by(order);
+    violated
 }
 
 /// Dense constraints for margin probes and stored-versus-generated comparisons.
@@ -621,14 +786,14 @@ fn dual_qp_source_inner(
     // taken (no rows, or the first block's run from the start, or a fresh answer).
     let mut fresh = true;
     for _ in 0..200 {
-        let mut violated = rows.violated(&y, tol, &taken, native)?;
+        let mut violated = rows.most_violated(&y, tol, &taken, native, BLOCK)?;
         if violated.is_empty() && !native && !fresh {
             match fresh_run(gm, g, &sc, &sb, n, set.len(), tol, &mut state, stats)? {
                 // the same bits: the scan just made is the one the fresh answer's would be
                 QpOutcome::Solved(next) if same_bits(&next, &y) => {}
                 QpOutcome::Solved(next) => {
                     y = next;
-                    violated = rows.violated(&y, tol, &taken, native)?;
+                    violated = rows.most_violated(&y, tol, &taken, native, BLOCK)?;
                 }
                 other => return Ok(other),
             }
@@ -636,10 +801,8 @@ fn dual_qp_source_inner(
         if violated.is_empty() {
             return Ok(QpOutcome::Solved(y));
         }
-        let take = BLOCK.min(violated.len());
-        // the pairs' order (slack, then row) is total on distinct rows
-        violated.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        for &(_, i) in violated.iter().take(take) {
+        let take = violated.len();
+        for &(_, i) in &violated {
             *el_mut(&mut taken, i)? = true;
             set.push(i);
             let b = rows.row(i, &mut row)?.ok_or_else(past_table)?;
@@ -709,6 +872,99 @@ fn fresh_run(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// The row-at-a-time sums and turns come to the last bit of the sums they are written for,
+    /// one element at a time, whatever the size (whole groups of rows or not).
+    #[test]
+    fn sums_by_rows_are_the_same_bits_as_element_by_element() {
+        let mut state = 7_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5
+        };
+        let same = |a: &[f64], b: &[f64]| assert!(same_bits(a, b), "{a:?} {b:?}");
+        for n in 1..=21_usize {
+            let a: Vec<f64> = (0..n * n).map(|_| next()).collect();
+            let g: Vec<f64> = (0..n).map(|_| next()).collect();
+            // A A' and a little on the diagonal: positive definite
+            let mut gm = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    gm[i * n + j] = (0..n).map(|k| a[i * n + k] * a[j * n + k]).sum();
+                }
+                gm[i * n + i] += 1.0e-3;
+            }
+            let mut l = vec![0.0; n * n];
+            for j in 0..n {
+                for i in j..n {
+                    let mut t = gm[i * n + j];
+                    for k in 0..j {
+                        t -= l[i * n + k] * l[j * n + k];
+                    }
+                    l[i * n + j] = if i == j { sqrt(t) } else { t / l[j * n + j] };
+                }
+            }
+            let mut jm = vec![0.0; n * n];
+            for c in 0..n {
+                for i in (0..n).rev() {
+                    let mut s = if i == c { 1.0 } else { 0.0 };
+                    for k in i + 1..n {
+                        s -= l[k * n + i] * jm[k * n + c];
+                    }
+                    jm[i * n + c] = s / l[i * n + i];
+                }
+            }
+            let mut t = vec![0.0; n];
+            for (c, tc) in t.iter_mut().enumerate() {
+                for r in 0..n {
+                    *tc += jm[r * n + c] * g[r];
+                }
+            }
+            let mut y = vec![0.0; n];
+            for (r, yr) in y.iter_mut().enumerate() {
+                for (c, tc) in t.iter().enumerate() {
+                    *yr -= jm[r * n + c] * tc;
+                }
+            }
+            let start = dual_start(&gm, &g, n).unwrap().expect("positive definite");
+            same(&start.jm, &jm);
+            same(&start.y, &y);
+
+            for q in 0..=n {
+                let mut z = vec![0.0; n];
+                product_from(&jm, &t, n, q, &mut z).unwrap();
+                for (k, zk) in z.iter().enumerate() {
+                    let mut s = 0.0;
+                    for c in q..n {
+                        s += jm[k * n + c] * t[c];
+                    }
+                    assert_eq!(s.to_bits(), zk.to_bits());
+                }
+            }
+
+            let turns: Vec<(usize, f64, f64)> = (1..n)
+                .rev()
+                .map(|j| {
+                    let turn = 3.0 * next();
+                    (j, det::cos(turn), det::sin(turn))
+                })
+                .collect();
+            for count in 0..=turns.len() {
+                let (mut each, mut rows) = (a.clone(), a.clone());
+                for &(j, cs, sn) in &turns[..count] {
+                    for k in 0..n {
+                        let (x, b) = (each[k * n + j - 1], each[k * n + j]);
+                        each[k * n + j - 1] = cs * x + sn * b;
+                        each[k * n + j] = -sn * x + cs * b;
+                    }
+                }
+                turn_columns(&mut rows, n, &turns[..count]).unwrap();
+                same(&rows, &each);
+            }
+        }
+    }
 
     /// Every other slot is absent, so source indices differ from dense indices.
     struct SparseRows {

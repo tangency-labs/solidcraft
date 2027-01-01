@@ -167,6 +167,10 @@ impl Projections for Solidcore {
         outline::meet_at_shared_ends(geom, gap)
     }
 
+    fn round_conics(&self, geom: Vec<OutlinePiece>) -> Vec<OutlinePiece> {
+        outline::round_conics(geom)
+    }
+
     fn drop_coincident(&self, geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
         outline::drop_coincident(geom, tol)
     }

@@ -1,4 +1,4 @@
-//! Bounded HTTPS or same-origin downloads, handed to the normal design-open command as clean copies.
+//! Bounded HTTPS or same-origin downloads, handed to the normal file-open command as clean copies.
 use std::{cell::RefCell, rc::Rc};
 
 use js_sys::{Reflect, Uint8Array};
@@ -9,12 +9,12 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::{check_download_size, design_url};
 
-type Reply = Result<(String, Vec<u8>), String>;
+type Reply = Result<(String, String, Vec<u8>), String>;
 
 #[derive(Default)]
 pub struct Download {
     reply: Rc<RefCell<Option<Reply>>>,
-    pending: Option<(String, Vec<u8>)>,
+    pending: Option<(String, String, Vec<u8>)>,
     progress: Rc<RefCell<Option<(String, usize)>>>,
     /// The downloaded design being opened (a few features a frame, #10198): the answer to come,
     /// and the temporary file to release when it arrives.
@@ -95,11 +95,10 @@ impl Download {
                 None => return,
             }
         }
-        let Some((name, bytes)) = self.pending.take() else { return };
-        // The extension selects the design loader even when the URL has no extension. Named
-        // after the link, as the progress card shows the file's name.
+        let Some((name, extension, bytes)) = self.pending.take() else { return };
+        // Preserve recognised extensions so the shared Open loader selects the importer.
         let file: String = name.chars().map(|c| if matches!(c, '/' | '\\') { '_' } else { c }).collect();
-        let path = format!("/linked/{}.{}", if file.is_empty() { "design" } else { &file }, solidcraft_engine::io::DESIGN_EXT);
+        let path = format!("/linked/{}.{}", if file.is_empty() { "design" } else { &file }, extension);
         vfs::insert(&path, bytes);
         // Opened as any design is, with its progress and Cancel; finished in `opened`.
         self.opening = Some((app.open_linked_design(&path, name), path));
@@ -109,14 +108,14 @@ impl Download {
     /// Release the downloaded file once the loader has finished with it.
     fn opened(&mut self, app: &mut SolveApp) {
         let Some((rx, _)) = &self.opening else { return };
-        let (ok, cancelled) = match rx.try_recv() {
-            Ok(reply) => (reply["ok"].as_bool() == Some(true), reply["error"].as_str().is_some_and(|e| e.contains("cancelled"))),
+        let reply = match rx.try_recv() {
+            Ok(reply) => reply,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => (false, false),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => serde_json::Value::Null,
         };
         let Some((_, path)) = self.opening.take() else { return };
-        if !ok && !cancelled {
-            app.set_status("Could not open design link: the downloaded file is not a valid SolidCraft design", true);
+        if let Some(message) = crate::linked_open_error(&reply, &path) {
+            app.set_status(message, true);
         }
         let _ = vfs::remove(&path);
     }
@@ -126,14 +125,7 @@ async fn fetch(value: &str, progress: &RefCell<Option<(String, usize)>>, ctx: &e
     let window = web_sys::window().ok_or("No browser window")?;
     let page_origin = window.location().origin().map_err(|_| "Cannot read page origin")?;
     let url = design_url(value, &page_origin)?;
-    let name = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
-    let decoded = js_sys::decode_uri_component(name).ok().and_then(|name| name.as_string()).unwrap_or_else(|| name.to_owned());
-    // `arm.sc` (or a legacy `arm.solidcraft`) is named `arm`.
-    let stem = match decoded.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && solidcraft_engine::io::is_design_ext(ext) => stem,
-        _ => decoded.as_str(),
-    };
-    let name: String = stem.chars().take(255).collect();
+    let (name, extension) = crate::linked_file(&url);
     *progress.borrow_mut() = Some((name.clone(), 0));
     ctx.request_repaint();
     let response = JsFuture::from(window.fetch_with_str(url.as_str())).await.map_err(|_| "Network request failed or the host refused CORS access")?;
@@ -166,7 +158,7 @@ async fn fetch(value: &str, progress: &RefCell<Option<(String, usize)>>, ctx: &e
     // Fetch rejects interrupted HTTP bodies and decodes Content-Encoding. Content-Length
     // can describe compressed bytes, so the streamed limit also checks the decoded size.
     let bytes = result?;
-    Ok((name, bytes))
+    Ok((name, extension, bytes))
 }
 
 async fn read(reader: &web_sys::ReadableStreamDefaultReader, report: impl Fn(usize)) -> Result<Vec<u8>, String> {

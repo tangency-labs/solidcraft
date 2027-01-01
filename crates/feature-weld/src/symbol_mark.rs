@@ -3,7 +3,7 @@
 //! The geometry is [`crate::weld_symbol`]'s, on plain plane values; this module names it for
 //! the drawing.
 
-pub use crate::weld_symbol::{Refused, Result, WeldContour, v_groove_height, weld_contour_mark};
+pub use crate::weld_symbol::{Refused, Result, WeldContour, toes_blended_mark, v_groove_height, weld_contour_mark};
 
 #[cfg(test)]
 mod tests {

@@ -61,6 +61,9 @@
 //!   their faces.
 //! - No recursion: the weight-positivity halving is the fork's work list (left half
 //!   first), at most 6 levels deep, as the fork bounds it.
+//! - **Halved where the net zigzags (not the fork, #40911).** The fork halves a segment only
+//!   for a weight that is not positive; a round whose net then doubles back on itself is
+//!   built again with the segments that do so halved as well.
 //! - **Nodal arithmetic.** The nodal quartic is constructed directly in Bernstein form
 //!   on each segment, from the cone direction's symmetric bilinear polar form. Its
 //!   homogeneous quartic is never expanded in powers and converted back: that lost
@@ -89,6 +92,7 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
 };
+use crate::surface::surface::assert_valid::{control_line_turns_back, fails_net_fold_test};
 use crate::surface::surface::Surface;
 
 /// The operation this module's failures name.
@@ -96,6 +100,9 @@ pub const OP: &str = "blend::fillet_exact::rational";
 
 /// The most spine segments a conic is cut into before the weights are made positive.
 pub const MAX_SPINE_SEGMENTS: f64 = 1.0e5;
+
+/// The most times a spine segment is halved to make its weights positive (the fork's bound).
+const MAX_HALVINGS: u32 = 6;
 
 /// `sm_Poly`: a polynomial by its Bernstein coefficients on `[0, 1]`.
 type Poly = Vec<f64>;
@@ -1245,17 +1252,84 @@ pub fn nodal_quartic(
 /// endpoint-weight normalization, bounded positive-weight subdivision and knot placement.
 /// All arithmetic and traversal orders are preserved from the original builder.
 ///
+/// Not upstream (#40911): a segment is cut only until its weights are positive, and a weight just
+/// above zero throws its control points, divided by it, far past their neighbours. The net then
+/// zigzags along the spine or across it and fails the surface check ([`fails_net_fold_test`]),
+/// though the surface it describes does not fold. The rows' weights carry the factor
+/// `1 + n0.n1` of the ball's arc, which all but vanishes where the arc nears half a turn. Such a
+/// round is built again with the segments whose nets turn back halved too
+/// ([`segment_net_turns_back`]), which brings the control points to the same surface. A round
+/// whose net passes is built once, as is one with no such segment, and one still refused after
+/// the halving stays as it was first built.
+///
 /// # Errors
 ///
 /// Those of the original construction: nonpositive or excessive weight ranges, invalid
-/// canonical data, a surface off its ball or supports, and curve/surface evaluations.
+/// canonical data, a surface off its ball or supports, and curve/surface evaluations. Those of
+/// the net's test.
 pub fn rational_spine_parts(
+    k: &Kernel,
+    blend: &ExactBlend,
+    segs: Vec<Segment>,
+    arc: bool,
+    tol: f64,
+) -> Result<FilletGeomParts> {
+    let (parts, turns_back) = spine_parts_cut(k, blend, segs.clone(), arc, tol, false)?;
+    // with no segment left to halve the second build would repeat the first
+    if !turns_back || !fails_net_fold_test(k, &parts.surface)? {
+        return Ok(parts);
+    }
+    match spine_parts_cut(k, blend, segs, arc, tol, true) {
+        Ok((cut, _)) if !fails_net_fold_test(k, &cut.surface)? => Ok(cut),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        _ => Ok(parts),
+    }
+}
+
+/// Whether the net of a segment's `rows` (homogeneous, of positive weights) turns back on
+/// itself, along the spine or across it, as the surface check reads a net.
+fn segment_net_turns_back(rows: &[VPoly], weights: &[Poly]) -> bool {
+    let deg = rows
+        .iter()
+        .flat_map(|x| &x.a)
+        .chain(weights)
+        .fold(0, |d, p| d.max(degree(p)));
+    let along: Vec<Vec<Point3>> = rows
+        .iter()
+        .zip(weights)
+        .map(|(x, w)| {
+            let [x0, x1, x2] = &x.a;
+            let [x0, x1, x2, w] = [x0, x1, x2, w].map(|p| elevate(p, deg));
+            (0..=deg)
+                .map(|i| {
+                    let wi = at(&w, i);
+                    Point3::new(at(&x0, i) / wi, at(&x1, i) / wi, at(&x2, i) / wi)
+                })
+                .collect()
+        })
+        .collect();
+    along.iter().any(|line| control_line_turns_back(line))
+        || (0..=deg).any(|i| {
+            let across: Vec<Point3> = along.iter().filter_map(|l| l.get(i).copied()).collect();
+            control_line_turns_back(&across)
+        })
+}
+
+/// [`rational_spine_parts`] with the segments halved until every weight is positive and, where
+/// `unfold`, also while a segment's net turns back on itself, at most [`MAX_HALVINGS`] times.
+/// Also whether a segment that could be halved once more turned back.
+///
+/// # Errors
+///
+/// Those of [`rational_spine_parts`].
+fn spine_parts_cut(
     k: &Kernel,
     blend: &ExactBlend,
     mut segs: Vec<Segment>,
     arc: bool,
     tol: f64,
-) -> Result<FilletGeomParts> {
+    unfold: bool,
+) -> Result<(FilletGeomParts, bool)> {
     let r = blend.radius;
     let [o0, o1] = blend.offsets;
     // each segment reparametrised (its weights times c^i) so that its end weights agree,
@@ -1312,10 +1386,19 @@ pub fn rational_spine_parts(
     let mut rows_x: Vec<Vec<VPoly>> = Vec::new();
     let mut rows_w: Vec<Vec<Poly>> = Vec::new();
     let mut done: Vec<Segment> = Vec::new();
+    let mut done_spans: Vec<f64> = Vec::new();
+    let mut turned_back = false;
     for sg in &segs {
-        let mut todo: VecDeque<(Segment, u32)> = VecDeque::new();
-        todo.push_back((sg.clone(), 0));
-        while let Some((ss, depth)) = todo.pop_front() {
+        // Every De Casteljau split halves the parent segment's knot span so subdividing a
+        // segment for positive weights or net unfolding preserves the exact surface
+        // parameterisation (C-infinity across the split knot instead of introducing a
+        // chord-ratio speed jump at the split).
+        let w0 = eval(&sg.w, 0.0);
+        let w1 = eval(&sg.w, 1.0);
+        let chord = (v_eval(&sg.m, 1.0) * (1.0 / w1)).distance(v_eval(&sg.m, 0.0) * (1.0 / w0));
+        let mut todo: VecDeque<(Segment, u32, f64)> = VecDeque::new();
+        todo.push_back((sg.clone(), 0, max2(chord, tol)));
+        while let Some((ss, depth, seg_span)) = todo.pop_front() {
             let (mut sx, mut swr) = round_rows(
                 &contact_of(&oa, ca, &ss),
                 &contact_of(&ob, cb, &ss),
@@ -1336,8 +1419,11 @@ pub fn rational_spine_parts(
                     all_positive = false;
                 }
             }
-            if !all_positive {
-                if depth >= 6 {
+            let turns_back =
+                all_positive && depth < MAX_HALVINGS && segment_net_turns_back(&sx, &swr);
+            turned_back |= turns_back;
+            if !all_positive || (unfold && turns_back) {
+                if depth >= MAX_HALVINGS {
                     let least = swr.iter().flatten().chain(ss.w.iter()).fold(
                         f64::INFINITY,
                         |least, &coefficient| {
@@ -1367,9 +1453,10 @@ pub fn rational_spine_parts(
                 let (lw, rw) = split(&ss.w);
                 l.w = lw;
                 rr.w = rw;
+                let half = 0.5 * seg_span;
                 // in order: the left half first
-                todo.push_front((rr, depth + 1));
-                todo.push_front((l, depth + 1));
+                todo.push_front((rr, depth + 1, half));
+                todo.push_front((l, depth + 1, half));
                 continue;
             }
             if ia == 1 {
@@ -1379,6 +1466,7 @@ pub fn rational_spine_parts(
             rows_x.push(sx);
             rows_w.push(swr);
             done.push(ss);
+            done_spans.push(seg_span);
         }
     }
 
@@ -1405,10 +1493,10 @@ pub fn rational_spine_parts(
     let mut du = 0.0;
     u_knots.push(du);
     u_mult.push(deg + 1);
-    for (kk, ((rx, rw), sd)) in rows_x
+    for (kk, ((rx, rw), &seg_span)) in rows_x
         .iter()
         .zip(rows_w.iter())
-        .zip(done.iter())
+        .zip(done_spans.iter())
         .enumerate()
     {
         for (j, (x, w)) in rx.iter().zip(rw.iter()).enumerate() {
@@ -1424,10 +1512,7 @@ pub fn rational_spine_parts(
                 }
             }
         }
-        let w0 = eval(&sd.w, 0.0);
-        let w1 = eval(&sd.w, 1.0);
-        let chord = (v_eval(&sd.m, 1.0) * (1.0 / w1)).distance(v_eval(&sd.m, 0.0) * (1.0 / w0));
-        du += max2(chord, tol);
+        du += max2(seg_span, tol);
         u_knots.push(du);
         u_mult.push(if kk + 1 < nseg { deg } else { deg + 1 });
     }
@@ -1565,12 +1650,13 @@ pub fn rational_spine_parts(
             trim: None,
         })?
     };
-    Ok(FilletGeomParts {
+    let parts = FilletGeomParts {
         surface: round,
         rails,
         rail_intervals: rail_ivls,
         center_line: Some(Curve::from(spine)),
-    })
+    };
+    Ok((parts, turned_back))
 }
 
 /// Balances the weights of a round's `nseg` Bézier segments of degree `deg` in u (`nv`
@@ -1811,6 +1897,7 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let kc =
                 plane_section(Point3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0), &q).unwrap();
@@ -2026,6 +2113,7 @@ mod tests {
             angle: PI / 4.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let normal = Vec3::new(1.0, 0.0, 1.0).unitize().unwrap();
         let near = det::powi(2.0_f64, -26);
@@ -2054,6 +2142,7 @@ mod tests {
                 angle: cone_angle,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let plane_normal = Vec3::new(det::cos(alpha), det::sin(alpha), 0.0)
                 .unitize()
@@ -2067,6 +2156,7 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let conic = plane_section(plane_point, plane_normal, &cone).unwrap();
             assert_eq!(conic.kind, ConicKind::Parabola, "deg={deg}");
@@ -2169,6 +2259,7 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let cone = BlendQuadric {
                 kind: QuadricKind::Cone,
@@ -2178,6 +2269,7 @@ mod tests {
                 angle: 0.3,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             for (q, radius) in [(cylinder, 4.0), (cone, 5.0 * det::tan(0.3_f64))] {
                 let kc = plane_section(plane_point, normal, &q).unwrap();
@@ -2216,6 +2308,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let normal = Vec3::new(0.0, 1.0, 0.0);
         for ball in [0.3, 0.966, 1.4] {
@@ -2257,6 +2350,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let q = face.offset(-0.3, 1e-12);
         let (at, normal) = (Point3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 1.0, 0.0));
@@ -2321,6 +2415,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let missed = plane_section(
             Point3::new(0.0, 0.0, 10.0),
@@ -2518,6 +2613,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let a = cyl(Point3::ZERO, Vec3::new(0.0, 0.0, 1.0), 3.5);
         let b = cyl(Point3::new(0.0, 2.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 1.5);
@@ -2589,6 +2685,7 @@ mod tests {
                     angle: 0.0,
                     side: 1.0,
                     tube: 0.0,
+                    level: None,
                 };
                 for (r, rho) in [(3.5, 1.5), (7.0, 1.0)] {
                     let a = cylinder(origin, Vec3::new(0.0, 0.0, 1.0), r * size);
@@ -2969,6 +3066,7 @@ mod tests {
             angle: PI / 6.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let plane = BlendQuadric {
             kind: QuadricKind::Plane,
@@ -2978,6 +3076,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let at = |z: f64| {
             let x = -1.0 + z * sb / cb;
@@ -3148,6 +3247,106 @@ mod tests {
                     kc.kind
                 );
                 assert!(ok, "e = {e:e}: {used}");
+            }
+        }
+    }
+
+    /// SolidCraft #44305: subdividing a rational spine segment (`unfold = true` in
+    /// `spine_parts_cut`) halves the parent segment's knot span so it is exact De Casteljau knot
+    /// insertion — preserving the UV domain, surface positions and `∂S/∂u` derivatives across the
+    /// split knot instead of introducing a chord-ratio speed jump.
+    #[test]
+    fn subdividing_a_rational_spine_segment_preserves_its_parameterisation() {
+        use crate::blend::fillet_exact::class::{classify_supports, ClassInputs};
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::SurfaceKind;
+
+        let k = Kernel::default();
+        let radius = 0.900;
+        let cyl = Surface::from(
+            Cone::create_canonical_cylinder(
+                &k,
+                &Axis2Placement::new(
+                    Point3::new(0.0, 8.0, 0.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                ),
+                5.0,
+            )
+            .unwrap(),
+        );
+        let plane = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                Point3::new(0.0, 2.0, -1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.948_683_298_050_513_8, -0.316_227_766_016_837_94),
+            ))
+            .unwrap(),
+        );
+        let inputs = ClassInputs {
+            uv: [
+                plane.natural_uv_domain_with_nurb(&k).unwrap().mid(),
+                cyl.natural_uv_domain_with_nurb(&k).unwrap().mid(),
+            ],
+            offsets: [-radius, -radius],
+            centre: Point3::new(3.0, 5.0, -2.9),
+            tol: 1e-6,
+            ball_on_collapsed: false,
+            radii_can_change: false,
+        };
+        let blend = classify_supports(&k, [&plane, &cyl], &inputs).unwrap();
+        assert_eq!(blend.spine, BlendSpine::Conic);
+        let conic = plane_section(blend.point, blend.dir, &blend.offsets[1]).unwrap();
+        assert_eq!(conic.kind, ConicKind::Ellipse);
+        let t_mid = conic_param(&conic, inputs.centre);
+        // Span covering the near-half-turn end where `segment_net_turns_back` triggers unfolding.
+        let segs = vec![
+            conic_segment(&conic, t_mid - 1.1, t_mid),
+            conic_segment(&conic, t_mid, t_mid + 1.1),
+        ];
+        let (plain, turned) =
+            spine_parts_cut(&k, &blend, segs.clone(), true, inputs.tol, false).unwrap();
+        let (cut, _) = spine_parts_cut(&k, &blend, segs, true, inputs.tol, true).unwrap();
+        assert!(turned, "expected at least one segment to trigger unfolding");
+
+        let span_count = |s: &Surface| match s.kind() {
+            SurfaceKind::BSpline(bs) => bs.knots(SurfParamType::U, None).unwrap().0.len(),
+            _ => 0,
+        };
+        assert!(
+            span_count(&cut.surface) > span_count(&plain.surface),
+            "expected unfolded surface to have more u knots"
+        );
+
+        let d_plain = plain.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let d_cut = cut.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        assert!((d_plain.min().x - d_cut.min().x).abs() < 1e-12);
+        assert!((d_plain.max().x - d_cut.max().x).abs() < 1e-12);
+        assert!((d_plain.min().y - d_cut.min().y).abs() < 1e-12);
+        assert!((d_plain.max().y - d_cut.max().y).abs() < 1e-12);
+
+        let flags = EvaluateFlags::default();
+        for iu in 0..=16 {
+            let u = d_plain.min().x + (d_plain.max().x - d_plain.min().x) * f64::from(iu) / 16.0;
+            for iv in 0..=4 {
+                let v = d_plain.min().y + (d_plain.max().y - d_plain.min().y) * f64::from(iv) / 4.0;
+                let a = plain
+                    .surface
+                    .evaluate(&k, Point2::new(u, v), 1, 1, flags)
+                    .unwrap();
+                let b = cut
+                    .surface
+                    .evaluate(&k, Point2::new(u, v), 1, 1, flags)
+                    .unwrap();
+                let pos_err = (a[0][0] - b[0][0]).length();
+                let du_err = (a[1][0] - b[1][0]).length();
+                let dv_err = (a[0][1] - b[0][1]).length();
+                assert!(pos_err < 1e-10, "u={u} v={v}: pos_err={pos_err}");
+                assert!(du_err < 1e-8, "u={u} v={v}: du_err={du_err}");
+                assert!(dv_err < 1e-8, "u={u} v={v}: dv_err={dv_err}");
             }
         }
     }

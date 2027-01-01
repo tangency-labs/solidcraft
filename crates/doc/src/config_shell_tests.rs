@@ -185,6 +185,10 @@ fn shell_planar_format13_keeps_v12_documents_and_refuses_future() {
         f["kernel_piece_order"] = json!(true);
         f["least_face_piece_order"] = json!(true);
     }
+    // Saved again without an open that settles the names of its joins' pieces (#37253) and of the
+    // faces of its rounds (#36528), it says so.
+    legacy["pieces_named_before"] = json!(true);
+    legacy["rounds_named_before"] = json!(true);
     assert_eq!(legacy, current, "the migration preserves every prior field");
     legacy["format"] = json!(crate::format::format_string(crate::format::FORMAT + 1));
     assert!(crate::format::read(&legacy.to_string()).unwrap().newer_file.is_some());

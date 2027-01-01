@@ -14,7 +14,9 @@ use solidcraft_feature_cell_grid::living_hinge::data::HingeClip;
 const CMD: &str = "solid.living_hinge";
 /// The clip choices, in the order of the Clip row.
 const CLIPS: [&str; 3] = ["run_out", "shorten", "whole"];
-/// What the Anchor takes (design 13.2 row 3): a vertex, the origin, a snap point.
+/// What the Anchor takes (design 13.2 row 3): a vertex, the origin, a snap point. Not all of
+/// [`crate::selection::POINT_PICKS`]: the command keeps the place alone, so a sketch point or a
+/// construction point picked here would not be followed.
 const ANCHOR_PICKS: crate::selection::Accept = VERTICES | ORIGIN | SNAP_POINTS;
 
 #[derive(Clone, Debug)]
@@ -86,7 +88,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             vec![
                 SelInput::new("ui.profiles", PROFILES, true),
                 SelInput::new("ui.living_hinge.plate", BODY_OR_FEATURE, true).tip("ui.living_hinge.plate_tip"),
-                SelInput::new("Anchor", ANCHOR_PICKS, false).tip("ui.living_hinge.anchor_tip"),
+                SelInput { accept: ANCHOR_PICKS, ..SelInput::point("Anchor") }.tip("ui.living_hinge.anchor_tip"),
             ],
         )
     })

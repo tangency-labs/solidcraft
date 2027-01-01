@@ -1,0 +1,216 @@
+{
+ "area": "shell",
+ "bodies": {
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b8": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "revolve",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "angle": 4.71238898038469,
+    "cap": true,
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "profile": [
+     {
+      "line": {
+       "end": [
+        30.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        30.0,
+        0.0,
+        -12.5
+       ],
+       "start": [
+        30.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        -12.5
+       ],
+       "start": [
+        30.0,
+        0.0,
+        -12.5
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        -12.5
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b2"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b4"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b4"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b7"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 7
+      }
+     ]
+    },
+    "kind": "chamfer",
+    "sizes": [
+     1.0
+    ],
+    "turn": "mitre"
+   }
+  },
+  {
+   "inputs": [
+    "b8"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b10"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b10"
+   ],
+   "op": "shell",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "open_faces": {
+     "kind": "face",
+     "picked": []
+    },
+    "thickness": -1.0
+   }
+  }
+ ],
+ "case": "shell-three-quarter-disc-chamfered-rim",
+ "expected": {
+  "body_count": 1,
+  "faces": 12,
+  "method": "at the radius r the solid's section is 3/4 pi r^2 and the cavity's S(r) = 3/4 pi r^2 - (t sqrt(r^2 - t^2) + r^2 asin(t/r)) - t^2, the disc less the quadrant with its corner at (-t, -t), t = 1. The cavity runs from t to 11.5 up; its radius is 29 to where the chamfer's line r + z = 41.5, moved in t, meets it, at z = 41.5 - sqrt 2 - 29, and follows the line r = 41.5 - sqrt 2 - z from there. V = 3/4 pi (30^2 11.5 + (30^2 + 30 29 + 29^2)/3) less the integral of S over z",
+  "shells": 2,
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#37667"
+  ],
+  "volume_mm3": 6261.787510372669,
+  "what": "three quarters of a disc (r 30, 12.5 high), one rim chamfered 1, hollowed closed with a wall of 1: the chamfer's cone, read off its net, is off its label by more than one iso's rounding, and was refused the extension the shell needs, so the shell was refused at face 2"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 24,
+   "faces": 12,
+   "vertices": 16
+  }
+ },
+ "result": [
+  {
+   "body": "Body1",
+   "made": "b11"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 12529.190448739073,
+   "body_count": 1,
+   "edges": 24,
+   "faces": 12,
+   "vertices": 16,
+   "volume_mm3": 6261.787510372671
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#37667"
+ ],
+ "traced_ops": [
+  "revolve",
+  "tagged",
+  "blend_dropping",
+  "tagged",
+  "shell"
+ ],
+ "ungraded": [],
+ "what": "three quarters of a disc (r 30, 12.5 high), one rim chamfered 1, hollowed closed with a wall of 1: the chamfer's cone, read off its net, is off its label by more than one iso's rounding, and was refused the extension the shell needs, so the shell was refused at face 2",
+ "why_not": [],
+ "records": "shell-three-quarter-disc-chamfered-rim.bodies.json.gz"
+}

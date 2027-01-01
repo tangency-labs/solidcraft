@@ -9,8 +9,7 @@
 use crate::Result;
 use crate::machinability as k;
 use cad_values::Vec3;
-use solidcraft_kernel::api::record::brep::Brep;
-use solidcraft_kernel::query::Query;
+use solidcraft_kernel::Body;
 
 pub use k::MAX_SETUPS;
 
@@ -53,6 +52,17 @@ pub struct Undercut {
     pub face: usize,
     /// A point on the face's boundary, near its middle.
     pub at: [f64; 3],
+}
+
+/// A face the reach test did not judge: it is neither reached nor an undercut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Unjudged {
+    /// The record face.
+    pub face: usize,
+    /// The kind of its surface (`cone`, `sphere`, `torus`, `spline` and so on).
+    pub surface: &'static str,
+    /// A point on the face's boundary, near its middle, when it has a boundary.
+    pub at: Option<[f64; 3]>,
 }
 
 /// Two opposite parallel planar faces with material between them, closer than the limit.
@@ -98,13 +108,15 @@ pub struct Report {
     pub corners: Vec<Corner>,
     /// The faces no setup reaches.
     pub undercuts: Vec<Undercut>,
+    /// The faces that were not judged for reach.
+    pub unjudged: Vec<Unjudged>,
     /// The walls thinner than the limit.
     pub thin_walls: Vec<ThinWall>,
     /// The planar wall-to-wall air gaps up to the gap limit along a reachable setup.
     pub gaps: Vec<Gap>,
 }
 
-/// The rounds, sharp corners, undercuts, thin walls and gaps of `record` against `setups`
+/// The rounds, sharp corners, undercuts, thin walls and gaps of `body` against `setups`
 /// (directions the cutter comes from, each made a unit vector), with walls thinner than `min_wall`
 /// (mm) and gaps up to `max_gap` (mm) reported. Each face is read as its label says: where a
 /// face's NURBS form turns its normal against its label's, the side its shell uses is turned with
@@ -112,12 +124,12 @@ pub struct Report {
 /// form and may run against the label) and is left out.
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::machinability::analyse`]): no setups or more than
+/// The kernel's refusal ([`crate::machinability::analyse_body`]): no setups or more than
 /// [`MAX_SETUPS`], a setup with no direction, a wall or gap limit outside 0…10⁶ mm, or a body of
 /// more than 20000 faces.
-pub fn analyse(record: &Brep, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) -> Result<Report> {
+pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) -> Result<Report> {
     let directions: Vec<Vec3> = setups.iter().map(|s| Vec3::from(*s)).collect();
-    let found = k::analyse(&Query::new(record), &directions, min_wall, max_gap)?;
+    let found = k::analyse_body(body, &directions, min_wall, max_gap)?;
     Ok(Report {
         setups: found.setups.iter().map(|d| <[f64; 3]>::from(*d)).collect(),
         shadows: found.shadows,
@@ -130,6 +142,7 @@ pub fn analyse(record: &Brep, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) 
             .collect(),
         corners: found.corners.iter().map(|c| Corner { edge: c.edge, faces: c.faces, setup: c.setup, length: c.length, at: c.at.into() }).collect(),
         undercuts: found.undercuts.iter().map(|u| Undercut { face: u.face, at: u.at.into() }).collect(),
+        unjudged: found.unjudged.iter().map(|u| Unjudged { face: u.face, surface: u.surface, at: u.at.map(<[f64; 3]>::from) }).collect(),
         thin_walls: found.thin_walls.iter().map(|w| ThinWall { faces: w.faces, thickness: w.thickness, at: w.at.into() }).collect(),
         gaps: found.gaps.iter().map(|g| Gap { faces: g.faces, setup: g.setup, width: g.width, at: g.at.into() }).collect(),
     })

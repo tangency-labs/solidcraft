@@ -1,7 +1,7 @@
 # UI localization
 
-SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
-Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
+SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, Greek, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
+Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Slovak, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
 embedded catalog and one registration there; the preferences selector and validation use the same
 registry.
 
@@ -79,11 +79,117 @@ mass" row in Design properties. So the same words can appear in both cases, as a
 link or row beside it (New Design in the File menu, New design on the home screen). Two buttons
 on one page never differ only by case; give them different words.
 
-## English (UK)
+## English UI text by role
+
+Choose the wording for the place where the text appears. The examples below illustrate
+the rule for new text. A command and a field can refer to the same thing.
+
+| Role | Guidance | Example |
+| --- | --- | --- |
+| Command | Use title case and keep CAD acronyms intact. | Export STEP |
+| Field, heading or option | Use sentence case. | In Extrude, label the field “Extent type”. |
+| Action button | Name the outcome in sentence case. | “Apply” keeps the tool open. “Finish” ends placement. |
+| Tooltip | Describe the effect in the present tense. | Line — “Draws a straight segment between two points.” |
+| Tool hint | Give the next step as an imperative. Use “you” only to clarify who makes a choice. | Line — “Pick the start point.” |
+| Menu action | Use an ellipsis (…) when more input is required to complete the action. | Save As… needs a file name. File → Settings opens a submenu. |
+| Progress and result | Distinguish work in progress from a completed action. | “Saving {path}…” then “Saved {path}.” |
+| Error | Name the item, cause and next step. | “Could not save {path}. The folder is read-only. Choose another folder.” |
+| Clipped text | Let the control shorten the label. Keep the full text in the catalog. | “Extent ty…” indicates hidden text. |
+
+Opening a destination such as Preferences is a separate case. Keep the existing
+“Preferences…” label until the project settles a convention for these windows.
+
+### Hover help
+
+Explain what the control means or changes in one short sentence in the present tense.
+Include the unit when unclear. For a disabled action, name the prerequisite when known.
+Keep essential instructions and errors visible without hover.
+
+| Control | Adds no explanation | Explains the effect |
+| --- | --- | --- |
+| Field | Extent type | Determines where the extrusion ends. |
+| Checkbox | Reverse direction | Extends the profile on the opposite side of the sketch plane. |
+| Value | 5° | Sets the angle of the side walls in degrees. |
+| Icon | Eye | Hides this body in the viewport. |
+| Disabled button | OK | Select a cylindrical face to create a thread. |
+
+A clipped name still needs its full text. Show that first, with any explanation on a
+separate line. Keep the accessible name and keyboard shortcut available.
+
+**Review new and changed messages**
+
+- Check each use in context, including entries in `assets/locales/pending/*.json`.
+  Check shared labels by role and report exceptions with examples.
+- Match the [glossary](book/src/reference/glossary.md) across commands, fields and hints.
+  Follow each language’s conventions for capitalization and forms of address.
+- Keep command IDs, search aliases, placeholders and stored expressions intact.
+
+## English spelling
+
+Use US English for the source text in `en.json` and the `en` section of pending files.
+For example, write “color”, “center” and “recognize”. Review the **displayed value**,
+including messages with placeholders. A key such as `Colour` can display “Color”.
+Keep stable keys, command IDs, input syntax and proper names unchanged.
+
+## English (US) and English (UK)
+
+The language lists show `en` as English (US), so nobody takes it for the UK one. Its id stays `en`.
 
 `en-GB.json` holds only the English messages whose spelling differs in UK English (Centre,
 Customise, Organisation, Licence, colours, …); every other message falls back to English. When an
 English message with a US spelling is added, add its UK spelling there too.
+
+## Signs
+
+Text that a person reads shows the sign itself, not what is typed for it. This holds for new text
+in every language. It also holds for text written in the Rust code, such as readouts and messages
+from the engine, which no check looks at.
+
+| Sign | Code point | Instead of | Example |
+|---|---|---|---|
+| `−` | U+2212 | a hyphen as a minus | from −256 to 256, −X |
+| `×` | U+00D7 | `x` or `*` | 40 × 20 mm |
+| `±` | U+00B1 | `+/-` | ±0.1 mm |
+| `°` | U+00B0 | `deg` | 45° |
+| `⌀` | U+2300 | the letter `Ø` (U+00D8) or the empty set `∅` (U+2205) | ⌀12 mm |
+| `…` | U+2026 | three full stops (`...`) | Reading the file… |
+| `·` | U+00B7 | a space, a hyphen or `*` between units | N·m |
+| `≤` `≥` `≠` | U+2264, U+2265, U+2260 | `<=`, `>=`, `!=` | ≤ 1000 g/cm³ |
+| `²` `³` | U+00B2, U+00B3 | `mm2`, `cm3`, `mm^2` | mm², g/cm³ |
+| powers of ten | superscript digits, with `⁻` (U+207B) | `1.17e-5` | 1.17 × 10⁻⁵ |
+
+This section is about the words and signs you write. It does not say how the app formats a negative
+number, a formula or the text of a drawing.
+
+Some text keeps the typed form, because a program reads it or because it is a name:
+
+- stored designs, the JSON of the CLI, MCP and the control channel, STEP, IGES, SVG paths, G-code,
+  CSV and scripts;
+- names of faces, file names and code in backticks;
+- threads (`M5x0.5`, `1/4-20`), profiles (`SHS 100x100x5`) and standards (`ISO 7380-1`);
+- a hyphen that is not a minus: in a word, in a range (`0-255`), in section letters (`B-B`) and
+  between the length and pitch of a weld (`50-100`).
+
+Message IDs and catalog keys never change because of a sign. The ID `Counterbore Ø` keeps its
+letter, and its English text shows `⌀`. The English-label adapter finds the translations of some
+labels in the code by their English text. Change such a label in the code and in the English catalog
+together, or the app no longer finds its translations. `KEPT_STAND_INS` in `xtask/src/lists.rs` names
+the labels that still have a stand-in. Remove the entry when you change the label.
+
+What people type stays free. An expression (`crates/doc/src/expr.rs`) reads the typed form and the
+sign alike: `-` and `−`, `*` and `×` or `·`, `/` and `÷`, `deg` and `°`, `mm^2` and `mm²`. In an
+expression `x` and `mm2` are names, not a sign and a unit. An expression has no comparison signs,
+neither `<=` nor `≤`: `le(a, b)` compares.
+
+`cargo xtask lists` checks the catalogs and the pending files. It refuses `...`, `+/-`, `mm2`, `mm3`,
+`cm2`, `cm3`, a hyphen as a minus before a digit (`-5 mm`) and a hyphen in an exponent (`1e-6`).
+Text in backticks passes. The check does not find `x` for `×`, `deg`, `Ø`, `<=` or an axis name
+such as `-X`, and it does not read text in the code. Look for those yourself.
+
+Every character of an English message must be in a font that is always loaded. Otherwise some
+computers show an empty box. The test `the_bundled_faces_have_every_character_of_the_english_catalog`
+in `crates/ui-egui/src/fonts.rs` checks this. The signs in the table are all in those fonts. `ⓘ` is
+not: use the UI kit's info icon (`help_icon`).
 
 ## Coverage
 
@@ -92,7 +198,7 @@ that looks untranslated. Two guards catch that in the build:
 
 - `every_complete_catalog_carries_every_english_message` — adding a key to `en.json`
   without giving it to a complete catalog fails the tests. English is the source catalog,
-  Arabic, Hebrew, Japanese and Chinese are delivered complete; Bosnian, Croatian, Serbian, Georgian and Latvian carry
+  Arabic, Hebrew, Japanese and Chinese are delivered complete; Bosnian, Croatian, Serbian, Georgian, Greek, Latvian and Slovak carry
   every English message today but are not held to it, so a new label may follow later in them; Danish, German, Spanish, Basque, Finnish, Galician, Italian, Korean, Malay, Norwegian Bokmål, Polish, Brazilian Portuguese, European Portuguese, Russian, French, Ukrainian and
   Turkish are partial — their gaps fall back to English and are reported by `cargo xtask i18n` without
   failing the build. A new label needs en, ar, he, ja, zh, de and ko; Russian, French, Ukrainian and Malay may
@@ -111,6 +217,8 @@ each conditional label branches on (origin shown, bodies locked, bodies hidden) 
 are seen, and fails on any label the catalog has never seen. Unit symbols are left out of the
 sweep: `mm` is `mm` in every language, so they are not prose to translate. The sweep also asserts
 it keeps reaching a broad set of labels, so it cannot pass by finding nothing.
+`every_menu_label_in_the_code_is_in_the_english_catalog` reads the labels in the code too, for the rows
+of states the sweep does not open, such as a lost projection or a sketch pattern.
 
 `cargo xtask i18n` prints the same picture across every locale — which messages each one is
 missing and which command labels English cannot translate. `--check` turns it into a non-zero exit
@@ -147,6 +255,15 @@ every Serbian system language, `sr-Latn-RS` included, keeps Cyrillic. Command ID
 formats, units and user-provided names are not translated.
 
 The Georgian catalog (`ka`, shown as ქართული) uses ესკიზი (Sketch), სხეული (Body), ოპერაცია (timeline Feature), შეზღუდვა (Constraint), ზომა (Dimension), ამოწევა (Extrude), ბრუნვით აგება (Revolve), მომრგვალება (Fillet), ფასკა (Chamfer), მასივი (Pattern), შეერთება (Joint), წახნაგი (Face), წიბო (Edge) and წვერო (Vertex); a design is a პროექტი. The Browser panel is მოდელის ხე (model tree) and the timeline ქრონოლოგია, apart from the undo history (ისტორია). Georgian has no letter case, so capitalised English labels are written in ordinary Mkhedruli, never in Mtavruli; a count stays singular after its number, so counted labels are written as `კომპონენტი: {count}`. The catalog is written in Mkhedruli; where no Georgian system font is found, egui's built-in Hack draws it in its monospace design. Command IDs, shortcuts, file formats, units and user-provided names stay unchanged. Written with Claude Code from the meaning of each English string; terminology and doubtful strings decided by a native Georgian speaker (@devius).
+
+The Greek catalog (`el`, shown as Ελληνικά) uses Σκίτσο (Sketch), Σώμα (Body), Έδρα (Face), Ακμή (Edge),
+Κορυφή (Vertex), Χαρακτηριστικό (timeline Feature), Περιορισμός (Constraint), Διάσταση (Dimension), Εξώθηση
+(Extrude), Περιστροφή προφίλ (Revolve), Στρογγύλεμα (Fillet), Λοξότμηση (Chamfer) and Συναρμολόγηση (Assembly); a design
+is a Μοντέλο and a drawing a Σχέδιο. Loft is Μετάβαση διατομών, Draft is Κλίση αποκαλούπωσης, Web is Δίκτυο
+νευρώσεων, a screw Boss is Υποδοχή βίδας while a raised shape in general is an έξαρμα. Commands and buttons are nouns
+(Αποθήκευση, Διαγραφή); instructions address the user in the polite plural. Greek nouns change with the number and
+messages have no plural selection, so a count follows a label (`Σώματα: {count}`). Quotes are «…». Headings in
+capitals carry no accents, except ribbon tab and group names: the app cases those itself, so they are written normally. Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
 The Finnish catalog (`fi`, shown as Suomi) uses Luonnos (Sketch), Kappale (Body), Piirre (timeline Feature), Rajoite (Constraint), Mitta (Dimension), Pyöristys (Fillet), Viiste (Chamfer), Pursotus (Extrude) and Pyöräytys (Revolve); a design is a malli and an AI model a tekoälymalli. Draft is Päästö, Flat Pattern is Levityskuva, Hem is Huulos, and Counterbore/Countersink are Upotus/Kartioupotus. Camera and view angles are Nyökkäys (pitch), Kääntö (yaw) and Kallistus (roll); a saved render shot is a Kuvakulma. Finnish puts a space before % (50 %). Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
@@ -217,6 +334,14 @@ kept, so the next visit tries again. The Korean subset covers the whole Hangul s
 Hangul jamo, so Korean text typed into a design renders as well. It carries no Hanja (CJK ideographs):
 a Korean interface fetches the Korean face alone, so Hanja in a design name is not drawn unless the
 Japanese face is fetched too, and the desktop falls back to the system Hangul font, which covers Hanja.
+
+Persian (`fa`, فارسی) uses طرح اولیه (Sketch), بدنه (Body), مؤلفه (Component),
+عملیات (timeline Feature), قید (Constraint), اندازه (Dimension), اکسترود (Extrude),
+گردکردن (Fillet) and پخ (Chamfer). The Browser panel is درخت مدل (model tree), not a web
+browser. Write logical Unicode Persian with Persian ی and ک; join the plural suffix ها
+with ZWNJ, and keep counted nouns singular after a number. Command IDs, file formats,
+units, shortcuts, placeholders and user-provided names stay unchanged. The interface uses
+the existing Arabic-script font and bidirectional-text path. Native-speaker review remains pending.
 
 ## Right-to-left text
 

@@ -21,18 +21,87 @@ pub struct Gusset {
     pub offset: String,
     pub placement: usize,
     pub profile: usize,
+    /// The window's own first leg, second leg and thickness.
+    own: Own,
+}
+/// The legs and thickness the window opens with; smaller ones are suggested where these don't fit.
+const SIZES: [&str; 3] = ["75 mm", "75 mm", "6 mm"];
+/// The sizes the window wrote itself, which follow the picked faces until the user types their own
+/// (#36486).
+#[derive(Clone, Debug)]
+struct Own {
+    /// What it wrote into the first leg, the second leg and the thickness; `None` once typed over.
+    wrote: [Option<String>; 3],
+    /// The picks, other sizes and design the suggestion was worked out for.
+    key: Option<u64>,
+}
+impl Gusset {
+    fn sizes(&mut self) -> [&mut String; 3] {
+        [&mut self.leg1, &mut self.leg2, &mut self.thickness]
+    }
+    /// Give up the sizes that no longer read as the window wrote them.
+    fn see_typed(&mut self) {
+        let mut own = self.own.wrote.clone();
+        for (size, wrote) in self.sizes().into_iter().zip(&mut own) {
+            if wrote.as_ref().is_some_and(|w| w != size) {
+                *wrote = None;
+            }
+        }
+        self.own.wrote = own;
+    }
+    /// Write `sizes` where the user hasn't typed a size.
+    fn write(&mut self, sizes: [String; 3]) {
+        let mut own = self.own.wrote.clone();
+        for ((size, wrote), new) in self.sizes().into_iter().zip(&mut own).zip(sizes) {
+            if wrote.is_some() {
+                size.clone_from(&new);
+                *wrote = Some(new);
+            }
+        }
+        self.own.wrote = own;
+    }
+    /// A remembered window for other faces: its own sizes start over, typed ones stay.
+    pub(crate) fn start_over(&mut self) {
+        self.see_typed();
+        self.write(SIZES.map(String::from));
+        self.own.key = None;
+    }
+}
+/// Suggest legs and a thickness that fit the picked faces, no larger than those the window opens
+/// with, where the user hasn't typed their own (once per frame, before the window is drawn).
+pub(crate) fn suggest(app: &SolveApp, d: &mut crate::dialogs::Dialog) {
+    let Kind::Gusset(g) = &mut d.kind else { return };
+    g.see_typed();
+    if g.own.wrote.iter().all(Option::is_none) {
+        return;
+    }
+    let mut wanted = g.clone();
+    wanted.write(SIZES.map(String::from));
+    let Ok(commands) = commands(app, &wanted, &d.inputs, &d.extra) else { return };
+    let Some((_, params)) = commands.first() else { return };
+    // It measures the faces: asked again only when something changed.
+    let key = crate::dialogs::auto_operation_key(app, params);
+    if g.own.key == Some(key) {
+        return;
+    }
+    g.own.key = Some(key);
+    // An expression half typed says nothing about the faces: the sizes stay as they are.
+    let Ok(fits) = solidcraft_engine::gusset_largest_sizes(&app.session, params) else { return };
+    g.write(fits.map_or_else(|| SIZES.map(String::from), |sizes| sizes.map(|size| format!("{size} mm"))));
 }
 impl Default for Gusset {
     fn default() -> Self {
+        let [leg1, leg2, thickness] = SIZES;
         Self {
-            leg1: "75 mm".into(),
-            leg2: "75 mm".into(),
-            thickness: "6 mm".into(),
+            leg1: leg1.into(),
+            leg2: leg2.into(),
+            thickness: thickness.into(),
             relief: "0 mm".into(),
             clip: "10 mm".into(),
             offset: "0 mm".into(),
             placement: 0,
             profile: 0,
+            own: Own { wrote: SIZES.map(|size| Some(size.into())), key: None },
         }
     }
 }
@@ -77,6 +146,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, g: &mut Gusset) -> bool {
             selected: &mut selected,
             labels: &[tr!(app, "ui.gusset.negative"), tr!(app, "ui.gusset.center"), tr!(app, "ui.gusset.positive")],
             icons: &["gusset_side_negative", "gusset_side_center", "gusset_side_positive"],
+            off: None,
         },
     )]);
     g.placement = match selected {
@@ -133,6 +203,8 @@ pub fn for_feature(
             Placement::Negative => 2,
         },
         profile: usize::from(!app.session.doc.eval(clip, ValueKind::Length).is_ok_and(|value| value == 0.)),
+        // An edited gusset keeps the sizes it has.
+        own: Own { wrote: [None, None, None], key: None },
     };
     // The point picked on each face, moved onto the face's exact plane as it is now: it stays on
     // the material when an edit moves the face along its normal. (The anchor plane's origin is

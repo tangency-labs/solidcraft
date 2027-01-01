@@ -21,6 +21,7 @@
 //! | [`is_arc_base`], [`Curve::is_arc`]           | `SmCurve::IsArc` (virtual: base, circle, line, parabola, hyperbola) |
 //! | [`is_line_base`], [`Curve::is_line`]         | `SmCurve::IsLine` (virtual: base, B-spline, line) |
 //! | [`Curve::is_linear`], [`Linearity`]          | `SmCurve::IsLinear`                            |
+//! | [`Curve::may_be_linear`]                   | `SmCurve::IsLinear`'s samples alone            |
 //! | `Curve::is_linear_after_ends` (crate helper) | general `IsLinear` branch after virtual `GetEnds` |
 //! | [`Curve::is_domain_boundary`]                | `SmCurve::IsDomainBoundary` (virtual: base, ellipse, line) |
 //! | [`is_periodic`], [`Curve::is_periodic`]      | `SmCurve::IsPeriodic`                          |
@@ -138,7 +139,7 @@ use crate::geom::vector3d::{acos, sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
-use crate::nurbs::b_spline_curve::p2::ArcData;
+use crate::nurbs::b_spline_curve::p2::{stays_on_line, ArcData};
 use crate::nurbs::b_spline_curve::speed::SpanSpeed;
 use crate::nurbs::b_spline_curve::{BSplineCurve, GapFix};
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -457,60 +458,48 @@ impl CurveMemoKey {
         })
     }
 
-    /// Not upstream: writes this key's derived (`Debug`) form into `d`, as the memo digests
-    /// take the kernel's inputs. `k` keeps the text of the last key
-    /// ([`crate::kernel::Kernel::memo_key_text`]) and writes it again for a key equal to it
-    /// bit for bit: the model check formats the same key for every edge it digests.
-    pub(crate) fn write_debug(&self, k: &Kernel, d: &mut crate::geom::content::Digest) {
-        use std::fmt::Write;
-        let mut last = k.memo_key_text.0.borrow_mut();
-        let same = last.as_ref().is_some_and(|(key, _)| {
-            key.downcast_ref::<Self>()
-                .is_some_and(|key| key.same_bits(self))
-        });
-        if !same {
-            *last = Some((Box::new(*self), format!("{self:?}")));
-        }
-        if let Some((_, text)) = last.as_ref() {
-            let _ = d.write_str(text);
-        }
-    }
-
-    /// Whether every field of the two keys is the same bit for bit (so their derived text is
-    /// the same: `==` holds for `0.0` and `-0.0`, which print apart).
-    fn same_bits(&self, other: &Self) -> bool {
+    /// Not upstream: writes every field of this key into `d` bit for bit as structured
+    /// binary words (destructured exhaustively so adding a field cannot silently drop it
+    /// from memo digests). Replaces formatting a multi-kilobyte `Debug` string on every
+    /// memo lookup.
+    pub(crate) fn write_debug(&self, _k: &Kernel, d: &mut crate::geom::content::Digest) {
         let Self {
-            tolerances,
+            tolerances:
+                crate::kernel::Tolerances {
+                    zone_tol_3d,
+                    xsect_tol_3d,
+                    approx_tol_3d,
+                    ang_tol_deg,
+                    tol_gap_gain,
+                    model_size_estimate,
+                    large_small_size_ratio,
+                },
             context_bits,
             context_flags,
             fixes,
             owner_zone_tol_bits,
-        } = self;
-        let crate::kernel::Tolerances {
-            zone_tol_3d,
-            xsect_tol_3d,
-            approx_tol_3d,
-            ang_tol_deg,
-            tol_gap_gain,
-            model_size_estimate,
-            large_small_size_ratio,
-        } = tolerances;
-        let o = &other.tolerances;
-        [
-            (zone_tol_3d, o.zone_tol_3d),
-            (xsect_tol_3d, o.xsect_tol_3d),
-            (approx_tol_3d, o.approx_tol_3d),
-            (ang_tol_deg, o.ang_tol_deg),
-            (tol_gap_gain, o.tol_gap_gain),
-            (model_size_estimate, o.model_size_estimate),
-            (large_small_size_ratio, o.large_small_size_ratio),
-        ]
-        .iter()
-        .all(|(a, b)| a.to_bits() == b.to_bits())
-            && *context_bits == other.context_bits
-            && *context_flags == other.context_flags
-            && *fixes == other.fixes
-            && *owner_zone_tol_bits == other.owner_zone_tol_bits
+        } = *self;
+        d.tag(0x434D_4B31);
+        d.f64(zone_tol_3d);
+        d.f64(xsect_tol_3d);
+        d.f64(approx_tol_3d);
+        d.f64(ang_tol_deg);
+        d.f64(tol_gap_gain);
+        d.f64(model_size_estimate);
+        d.f64(large_small_size_ratio);
+        for bits in context_bits {
+            d.u64(bits);
+        }
+        for flag in context_flags {
+            d.bool(flag);
+        }
+        d.usize(crate::kernel::UpstreamFixes::NAMES.len());
+        let flag_count = fixes.for_each_flag_word(|word| d.u64(word));
+        d.usize(flag_count);
+        d.bool(owner_zone_tol_bits.is_some());
+        if let Some(bits) = owner_zone_tol_bits {
+            d.u64(bits);
+        }
     }
 }
 
@@ -826,6 +815,22 @@ impl Curve {
     /// Those of the control point count; [`SolidError::Unported`] from the
     /// evaluations (their other failures are ignored, as upstream).
     pub fn is_linear(&self, k: &Kernel, tol: f64, want_deviation: bool) -> Result<Linearity> {
+        self.linear(k, tol, want_deviation, true)
+    }
+
+    /// Whether the curve may be a line within `tol`: [`Curve::is_linear`]'s samples alone, which a
+    /// narrow bend between them passes. For a caller that must reckon with an edge unless it is
+    /// certain to be curved; one that takes the curve for a line asks [`Curve::is_linear`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Curve::is_linear`].
+    pub fn may_be_linear(&self, k: &Kernel, tol: f64) -> Result<bool> {
+        Ok(self.linear(k, tol, false, false)?.linear)
+    }
+
+    /// [`Curve::is_linear`], or with `whole` not set its samples alone.
+    fn linear(&self, k: &Kernel, tol: f64, want_deviation: bool, whole: bool) -> Result<Linearity> {
         let mut out = Linearity {
             linear: false,
             line_point: Vec3::UNDEF,
@@ -877,7 +882,8 @@ impl Curve {
             Some(e) => (e.start, e.end),
             None => (Vec3::UNDEF, Vec3::UNDEF),
         };
-        self.is_linear_after_ends(k, tol, want_deviation, domain, start_pt, end_pt)
+        let ends = [start_pt, end_pt];
+        self.linear_after_ends(k, tol, want_deviation, domain, ends, whole)
     }
 
     /// General `IsLinear` branch after `GetEnds`, retaining the interval captured
@@ -890,6 +896,19 @@ impl Curve {
         domain: Extent1d,
         start_pt: Vec3,
         end_pt: Vec3,
+    ) -> Result<Linearity> {
+        self.linear_after_ends(k, tol, want_deviation, domain, [start_pt, end_pt], true)
+    }
+
+    /// [`Curve::is_linear_after_ends`], or with `whole` not set its samples alone.
+    fn linear_after_ends(
+        &self,
+        k: &Kernel,
+        tol: f64,
+        want_deviation: bool,
+        domain: Extent1d,
+        [start_pt, end_pt]: [Vec3; 2],
+        whole: bool,
     ) -> Result<Linearity> {
         let mut out = Linearity {
             linear: false,
@@ -965,7 +984,12 @@ impl Curve {
         } // end for each sample point.
 
         // Either it's all within tol, or we're calculating pOptActualDeviation.
-        let ret = !want_deviation || out.deviation < tol;
+        let mut ret = !want_deviation || out.deviation < tol;
+        // the points looked at say it may be linear; a B-spline's whole length says whether it
+        // is (not upstream: tangency-labs/solidcraft#36318)
+        if let (true, CurveKind::BSpline(c)) = (ret && whole, self.kind()) {
+            ret = stays_on_line(c, start_pt, base_vec, tol)?;
+        }
         if ret {
             out.linear = true;
             out.line_point = start_pt;
@@ -3774,5 +3798,54 @@ mod tests {
         let error = is_arc_base(&query, &unevaluable(), |_, _| Ok(false), 10, 1e-6).unwrap_err();
         assert!(matches!(error, SolidError::OutOfFuel { operation, .. }
             if operation == "curve::curve::p5::is_arc_base"));
+    }
+
+    #[test]
+    fn curve_memo_key_binary_digest_distinguishes_every_field_and_fix_flag() {
+        let digest_of = |k: &Kernel, key: CurveMemoKey| {
+            let mut d = crate::geom::content::Digest::new();
+            key.write_debug(k, &mut d);
+            d.finish()
+        };
+
+        let k = Kernel::default();
+        let base_key = CurveMemoKey::of_kernel(&k).unwrap();
+        let base = digest_of(&k, base_key);
+
+        // Determinism across repeated calls.
+        assert_eq!(base, digest_of(&k, base_key));
+
+        // Signed zero distinction on tolerances and owner zone tolerance.
+        let mut neg_zero = base_key;
+        neg_zero.tolerances.zone_tol_3d = 0.0;
+        let d_pos = digest_of(&k, neg_zero);
+        neg_zero.tolerances.zone_tol_3d = -0.0;
+        let d_neg = digest_of(&k, neg_zero);
+        assert_ne!(d_pos, d_neg);
+
+        // None vs Some(0.0) on owner_zone_tol_bits.
+        assert_ne!(base, digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))));
+        assert_ne!(
+            digest_of(&k, base_key.with_owner_zone_tol(Some(0.0))),
+            digest_of(&k, base_key.with_owner_zone_tol(Some(-0.0)))
+        );
+
+        // Each context bit and doing_boolean flag changes the digest.
+        for i in 0..base_key.context_bits.len() {
+            let mut changed = base_key;
+            changed.context_bits[i] ^= 1;
+            assert_ne!(base, digest_of(&k, changed), "context_bits[{i}]");
+        }
+        let mut flipped_bool = base_key;
+        flipped_bool.context_flags[0] = !flipped_bool.context_flags[0];
+        assert_ne!(base, digest_of(&k, flipped_bool));
+
+        // Flipping every single UpstreamFixes flag produces a distinct digest from base.
+        for &name in crate::kernel::UpstreamFixes::NAMES {
+            let mut changed = base_key;
+            let flag = changed.fixes.flag_mut(name).unwrap();
+            *flag = !*flag;
+            assert_ne!(base, digest_of(&k, changed), "UpstreamFixes::{name}");
+        }
     }
 }

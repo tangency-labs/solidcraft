@@ -133,6 +133,108 @@ fn a_double_curvature_panel_corner_keeps_its_g3_frame() {
     assert!((corner.bend_change.z - expected_change).abs() < 1e-11, "{corner:?}");
 }
 
+/// The sheet of #36839: the degree 2 spline with the control points (0, 0), (4, 3), (9, -2),
+/// (14, 4), (19, 0), (25, 3), (30, 0) on even knots, raised 20 along z.
+///
+/// Its spans are parabolas, each with the Bezier points (middle of two neighbours, control point,
+/// middle of the next two). At the knot 0.4, the point (11.5, 1), these two meet:
+///   below: (6.5, 0.5), (9, -2), (11.5, 1):  r' = (5, 6), r'' = (0, 11)
+///   above: (11.5, 1), (14, 4), (16.5, 2):   r' = (5, 6), r'' = (0, -10)
+/// (over a unit parameter: r' twice the end leg, r'' twice the second difference). The curvature
+/// (r' x r'') / |r'|^3 is 55 / 61^1.5 = 0.11544 below the knot and -50 / 61^1.5 = -0.10495 above.
+fn knotted_sheet() -> Body {
+    let control = [(0.0, 0.0), (4.0, 3.0), (9.0, -2.0), (14.0, 4.0), (19.0, 0.0), (25.0, 3.0), (30.0, 0.0)];
+    let points: Vec<Vec3> = [0.0, 20.0].iter().flat_map(|z| control.iter().map(|(x, y)| Vec3::new(*x, *y, *z))).collect();
+    let knots = [vec![0.0, 0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+    crate::surfaces::tensor_sheet(&NurbsSurface::new([2, 1], knots, &points, &[1.0; 14]).unwrap()).unwrap()
+}
+
+/// [`knotted_sheet`] trimmed by the plane x = `x`, keeping the side `keep` is on.
+fn knotted_sheet_cut(x: f64, keep: Vec3) -> Body {
+    let plane = solidcore_record::Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    crate::trim(&knotted_sheet(), &crate::SplitTool::Plane(plane), keep).unwrap()
+}
+
+/// The way a plane curve with the derivatives `r1` and `r2` (its third is zero) runs on, its
+/// curvature vector and the arclength derivative of that vector, walked forwards (`way` 1) or
+/// backwards (-1). With the unit tangent T, the normal N to its left and s the arclength:
+/// k = (r1 x r2) / |r1|^3, dk/ds = -3 (r1 x r2)(r1 . r2) / |r1|^6, and the vector k N changes by
+/// (dk/ds) N - k^2 T, turned round when the curve is walked backwards.
+fn plane_curve_shape(r1: [f64; 2], r2: [f64; 2], way: f64) -> [Vec3; 3] {
+    let square = r1[0] * r1[0] + r1[1] * r1[1];
+    let speed = square.sqrt();
+    let turn = r1[0] * r2[1] - r1[1] * r2[0];
+    let k = turn / (square * speed);
+    let change = -3.0 * turn * (r1[0] * r2[0] + r1[1] * r2[1]) / (square * square * square);
+    let t = Vec3::new(r1[0] / speed, r1[1] / speed, 0.0);
+    let n = Vec3::new(-t.y, t.x, 0.0);
+    [t * way, n * k, (n * change - t * (k * k)) * way]
+}
+
+/// A G2 or G3 blend from a sheet cut along a spline knot starts with the curvature of the side
+/// that was kept (#36839), whichever side that is; the shape past the cut takes no part. Between
+/// two knots there is only one span, and nothing changes there.
+#[test]
+fn a_blend_from_a_sheet_cut_at_a_spline_knot_holds_the_kept_sides_curvature() {
+    let below = plane_curve_shape([5.0, 6.0], [0.0, 11.0], 1.0);
+    let above = plane_curve_shape([5.0, 6.0], [0.0, -10.0], -1.0);
+    assert!((below[1].len() - 0.11544).abs() < 1e-5 && (above[1].len() - 0.10495).abs() < 1e-5, "{below:?} {above:?}");
+    // Halfway along the span above the knot, r = (14, 2.75), r' = (16.5, 2) - (11.5, 1) and r''
+    // is the span's own.
+    let between = plane_curve_shape([5.0, 1.0], [0.0, -10.0], 1.0);
+    // The low part leaves its cut towards +x, the high part towards -x.
+    let cases = [
+        ("below", Vec3::new(11.5, 1.0, 10.0), Vec3::new(6.5, 0.5, 10.0), [25.0, 45.0], below),
+        ("above", Vec3::new(11.5, 1.0, 10.0), Vec3::new(16.5, 2.0, 10.0), [-2.0, -20.0], above),
+        ("between", Vec3::new(14.0, 2.75, 10.0), Vec3::new(6.5, 0.5, 10.0), [28.0, 48.0], between),
+    ];
+    for (name, cut, keep, [near, far], [leave, bend, bend_change]) in cases {
+        let sheet = knotted_sheet_cut(cut.x, keep);
+        // A flat strip to blend to, y = 5 from x = `near` to `far`.
+        let corners = [(near, 0.0), (far, 0.0), (near, 20.0), (far, 20.0)].map(|(x, z)| Vec3::new(x, 5.0, z));
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let strip = crate::surfaces::tensor_sheet(&NurbsSurface::new([1, 1], knots, &corners, &[1.0; 4]).unwrap()).unwrap();
+        for order in [Continuity::G2, Continuity::G3] {
+            let to = [Vec3::new(near, 5.0, 10.0)];
+            let (made, _) = blend_between(&sheet, &[cut], &strip, &to, [order; 2], [0.0, 0.0], None, None, 9, false).unwrap();
+            let (surf, [[u0, u1], [v0, _]]) = the_face(&made).unwrap();
+            for u in [u0, 0.5 * (u0 + u1), u1] {
+                let d = surf.partials(u, v0).unwrap();
+                assert!((d[0][0] - Vec3::new(cut.x, cut.y, d[0][0].z)).len() < 1e-8, "{name} {order:?} {u}: {:?}", d[0][0]);
+                let (t, k, change) = shape(d[0][1], d[0][2], d[0][3]).unwrap();
+                assert!(t.dist(leave) < 1e-8, "{name} {order:?} {u}: {t:?}, {leave:?} expected");
+                assert!(k.dist(bend) < 1e-8, "{name} {order:?} {u}: curvature {k:?}, {bend:?} expected");
+                if order == Continuity::G3 {
+                    assert!(change.dist(bend_change) < 1e-8, "{name} {u}: change of curvature {change:?}, {bend_change:?} expected");
+                }
+            }
+        }
+    }
+}
+
+/// The side of a knot is the face's: on its left as its boundary runs. Where the boundary crosses
+/// the knot the face has both sides, and the shape is read as with no boundary given.
+#[test]
+fn a_boundary_along_a_knot_tells_the_side_its_shape_is_read_on() {
+    let sheet = knotted_sheet();
+    let support = Support::of(sheet.record(), 0, 20.0).unwrap();
+    let below = plane_curve_shape([5.0, 6.0], [0.0, 11.0], 1.0);
+    let above = plane_curve_shape([5.0, 6.0], [0.0, -10.0], 1.0);
+    let along = below[0];
+    let leave = |_: Vec3| Ok(along);
+    let read = |run: Option<Vec3>| support.station(Vec3::new(11.5, 1.0, 10.0), &leave, run, &mut Walk::new(20.0), true).unwrap().0;
+    // The normal is T x z, so left of a boundary running up is -T: the part below the knot.
+    for (run, [_, bend, bend_change]) in [(Vec3::Z, below), (Vec3::Z * -1.0, above)] {
+        let f = read(Some(run));
+        assert!(f.bend.dist(bend) < 1e-9 && f.bend_change.dist(bend_change) < 1e-9, "{run:?}: {f:?}, {bend:?} {bend_change:?} expected");
+    }
+    let free = read(None);
+    for run in [along, along * -1.0, along + Vec3::Z] {
+        let f = read(Some(run));
+        assert_eq!((f.leave, f.bend, f.bend_change), (free.leave, free.bend, free.bend_change), "{run:?}");
+    }
+}
+
 #[test]
 fn frames_read_a_plane_and_a_cylinder_wall() {
     // A 40 x 30 x 20 box: the top face's rim leaves along +x, a plane with no curvature.
@@ -520,4 +622,207 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     }
     let grown = crate::offset_solid(&solid, 3.0, false).unwrap_or_else(|e| panic!("outward: {e}"));
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
+}
+
+/// #38505's cylinders, both 10 high: radius 4 from z = 0, and radius 18 from `gap` above it,
+/// turned by `turn` about the axis (its rims' vertices with it).
+fn coaxial_cylinders(gap: f64, turn: f64) -> (Body, Body) {
+    let low = cylinder(Vec3::ZERO, Vec3::Z, 4.0, 10.0).unwrap();
+    let high = cylinder(Vec3::new(0.0, 0.0, 10.0 + gap), Vec3::Z, 18.0, 10.0).unwrap();
+    (low, crate::transform(&high, Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn).unwrap())
+}
+
+/// The two rims of [`coaxial_cylinders`] blended at 41 stations (Blend Surface's own count) and
+/// stitched: its faces and its volume, checked closed.
+fn coaxial_blend(gap: f64, turn: f64, orders: [Continuity; 2]) -> (usize, f64) {
+    let (low, high) = coaxial_cylinders(gap, turn);
+    let (rim_low, rim_high) = ([Vec3::new(4.0, 0.0, 10.0)], [Vec3::new(18.0, 0.0, 10.0 + gap)]);
+    let (made, _) = blend_between(&low, &rim_low, &high, &rim_high, orders, [0.0, 0.0], None, None, 41, true)
+        .unwrap_or_else(|e| panic!("gap {gap}, turned {turn}, {orders:?}: {e}"));
+    assert!(!made.is_surface(), "gap {gap}, turned {turn}, {orders:?}: not closed");
+    (made.face_count(), made.volume_at(1e-6).unwrap())
+}
+
+/// Rims whose vertices stand at one angle pair vertex to vertex at any size: the second rim's
+/// stations start on its vertex itself, not a rounding error to one side of it (#38505).
+#[test]
+fn a_closed_rim_in_line_with_the_first_starts_on_its_own_vertex() {
+    for gap in [2.0, 5.0, 10.0, 20.0, 30.0] {
+        let (low, high) = coaxial_cylinders(gap, 0.0);
+        let line = |body: &Body, pick: Vec3| ChainLine::of(body, &chain(body, &[pick]).unwrap()).unwrap();
+        let low = line(&low, Vec3::new(4.0, 0.0, 10.0));
+        let high = line(&high, Vec3::new(18.0, 0.0, 10.0 + gap));
+        let paired = pair_with(&low.stations(41, 0.0, false).unwrap(), &high, None).unwrap();
+        assert_eq!(paired[0].p, high.samples[0].p, "gap {gap}: the blend's seam is off the rim's vertex");
+    }
+}
+
+/// #38505: a G0 blend between coaxial round rims is the cone between them, at every distance
+/// (5 was refused; 2, 10 and 20 were not), and whatever the angle between the rims' vertices.
+///
+/// Volume: pi 4^2 10 + pi 18^2 10 + pi gap / 3 (4^2 + 4 18 + 18^2) = 3400 pi + 412 pi gap / 3.
+/// The rims are cubics through 40 even steps of 2 pi / 40 round the circle, off it by at most
+/// R h^4 / 384 = 18 (0.15708)^4 / 384 = 2.9e-5 mm, so the blend holds within
+/// 2 pi 18 (2.9e-5) 20 = 0.066 mm3 of the cone's volume at the widest gap. The sliver between a
+/// cubic and its circle, at most 2 pi 18 (2.9e-5) = 0.0033 mm2, is in neither face: summed over
+/// the faces as flux of p / 3, with p at most 44 mm, it can leave out 0.049 mm3 more.
+#[test]
+fn a_blend_between_coaxial_round_rims_is_the_cone_between_them() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    for (gap, turn) in [(2.0, 0.0), (5.0, 0.0), (10.0, 0.0), (20.0, 0.0), (5.0, FRAC_PI_2), (5.0, 1.0)] {
+        let (faces, volume) = coaxial_blend(gap, turn, [Continuity::G0; 2]);
+        let want = 3400.0 * PI + 412.0 * PI * gap / 3.0;
+        assert_eq!(faces, 5, "gap {gap}, turned {turn}: two walls, two caps and the blend");
+        assert!((volume - want).abs() < 0.12, "gap {gap}, turned {turn}: volume {volume}, {want} by the frustum");
+    }
+}
+
+/// The same rims 5 apart joined G1: each cross-section leaves both walls straight along the axis.
+///
+/// Its Bezier has the control points (r, z) = (4, 10), (4, 10 + a), (18, 15 - a), (18, 15) with
+/// a = chord / 9, chord = sqrt(14^2 + 5^2). So r = 4 + 14 s with s = 3 v^2 - 2 v^3, and
+/// dz/dv = 3 a (1 - v)^2 + 6 (5 - 2 a) v (1 - v) + 3 a v^2. The integrals over v of dz, s dz and
+/// s^2 dz are 5, 5/2 and 5/3 + 4 a / 35, so the volume under the blend is
+/// pi (16 5 + 112 5/2 + 196 (5/3 + 4 a / 35)) = pi (360 + 980/3 + 22.4 a), and the two cylinders
+/// add 3400 pi. The cubic round the rims keeps within 2 pi 18 (2.9e-5) 5 = 0.017 mm3 of it, and
+/// the sliver beside it (as for the cone, p at most 31 mm) within 0.034 mm3 more.
+#[test]
+fn a_tangent_blend_between_coaxial_round_rims_holds_its_sections_volume() {
+    use std::f64::consts::PI;
+    let a = 221f64.sqrt() / 9.0;
+    let want = PI * (3400.0 + 360.0 + 980.0 / 3.0 + 22.4 * a);
+    let (faces, volume) = coaxial_blend(5.0, 0.0, [Continuity::G1; 2]);
+    assert_eq!(faces, 5);
+    assert!((volume - want).abs() < 0.06, "volume {volume}, {want} by its cross-section");
+}
+
+/// A block whose top outline has a 0.019 mm edge between two long ones (#35276): picking the two
+/// long edges only is refused with the two picks named, the gap measured and the edge between
+/// them pointed out; picking that edge too chains all three.
+#[test]
+fn picked_edges_that_stop_short_name_the_gap_and_the_edge_between() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (20.019, 12.0), (20.0, 12.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let block = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 5.0).unwrap().remove(0);
+    let (left, right, tiny) = (Vec3::new(10.0, 11.0, 5.0), Vec3::new(30.0095, 11.0, 5.0), Vec3::new(20.0095, 12.0, 5.0));
+    let Err(e) = chain(&block, &[left, right]) else { panic!("two edges 0.019 mm apart were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edges 1 and 2 (numbered from 1 in the order picked) end 0.019 mm apart; the body's edge between them is not picked: pick it too to join them"
+    );
+    // The pick numbers follow the order picked, the first pick of an edge given twice included.
+    let Err(e) = chain(&block, &[right, right, left]) else { panic!("picks that do not run on were chained") };
+    assert!(e.to_string().contains("picked edges 1 and 3 (numbered from 1 in the order picked) end 0.019 mm apart"), "{e}");
+    assert_eq!(chain(&block, &[left, tiny, right]).unwrap().len(), 3);
+}
+
+/// Three picked edges that meet at one corner of a cube fork there: two run on through the corner
+/// and the third starts at it. That is not a gap: no two of them end apart, and the refusal names
+/// the third pick, not a distance.
+#[test]
+fn a_picked_edge_starting_at_a_corner_the_others_pass_through_is_named_as_a_fork() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let cube = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+    let (along_x, along_y, upright) = (Vec3::new(5.0, 0.0, 10.0), Vec3::new(0.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 5.0));
+    let Err(e) = chain(&cube, &[along_x, along_y, upright]) else { panic!("three edges at one corner were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edge 3 (numbered from 1 in the order picked) forks off at a corner where two of the others already meet"
+    );
+}
+
+#[test]
+fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
+    // 1. ChainLine::of stores the last edge's own end parameter on the closing sample.
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let top = face_at(&cyl, Vec3::new(0.0, 0.0, 20.0));
+    let loop_chain = loop_of(&cyl, top);
+    let built = ChainLine::of(&cyl, &loop_chain).unwrap();
+    assert!(built.closed);
+    let prev = built.samples[built.samples.len() - 2];
+    let closing = built.samples[built.samples.len() - 1];
+    assert_eq!(closing.edge, prev.edge);
+    assert_eq!(closing.t, prev.t);
+
+    // 2. Two half-circle edges with distinct intervals [0, pi] and [pi, 2*pi] and a small
+    // closing gap (> 1e-12): evaluating at the seam must never interpolate t backwards from
+    // 2*pi toward 0 on the last edge.
+    let circle = solidcore_record::brep::Curve::Circle {
+        frame: solidcore_record::brep::Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        radius: 1.0,
+    };
+    let pi = std::f64::consts::PI;
+    let tau = std::f64::consts::TAU;
+    let c0 = ExactCurve::read(&circle).unwrap();
+    let c1 = ExactCurve::read(&circle).unwrap();
+    let gap = 1e-5;
+    let p_start = Vec3::new(1.0, 0.0, 0.0);
+    let p_mid = Vec3::new(-1.0, 0.0, 0.0);
+    let p_end = Vec3::new(1.0, -gap, 0.0);
+    let line = ChainLine {
+        curves: vec![(c0, [0.0, pi]), (c1, [pi, tau])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: p_mid, s: pi, edge: 1, t: pi },
+            Sample { p: p_end, s: tau - gap, edge: 1, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 1, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let st = line.at(tau - 0.5 * gap).unwrap();
+    assert_eq!(st.edge, 1);
+    assert!(st.p.dist(p_start) < 1e-4, "seam teleported to {:?}", st.p);
+    let (_, dist) = line.nearest_with_distance(Vec3::new(1.0, -0.5 * gap, 0.0));
+    assert!(dist.unwrap() < 1e-4, "unexpected seam distance: {dist:?}");
+
+    // 3. Single closed circular edge with interval [0, 2*pi - gap] and a closing sample at
+    // p_start: nearest-point refinement on the closing window must measure against both the
+    // end parameter and the start seam endpoint.
+    let single_curve = ExactCurve::read(&circle).unwrap();
+    let single_end = single_curve.point(tau - gap).unwrap();
+    let single = ChainLine {
+        curves: vec![(single_curve, [0.0, tau - gap])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: single_end, s: tau - gap, edge: 0, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 0, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let seam_gap = p_start.dist(single_end);
+    let q_start = p_start + (single_end - p_start) * 0.25;
+    let (_, d_start) = single.nearest_with_distance(q_start);
+    assert!(d_start.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_start:?}");
+    let q_end = p_start + (single_end - p_start) * 0.75;
+    let (_, d_end) = single.nearest_with_distance(q_end);
+    assert!(d_end.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_end:?}");
+}
+
+#[test]
+fn support_station_does_not_permanently_shrink_walk_step() {
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let f = face_at(&cyl, Vec3::new(10.0, 0.0, 10.0));
+    let mut support = Support::of(cyl.record(), f, 100.0).unwrap();
+    let orig_range = support.range;
+    let mut walk = Walk::new(100.0);
+    let initial_step = walk.step;
+    assert!((initial_step - 0.1).abs() < 1e-12, "{initial_step}");
+
+    // Narrow v-range forces pick(h) to shrink `h` several times for this station.
+    support.range[1] = (0.0, 0.01);
+    let down = |_n: Vec3| Ok(Vec3::new(0.0, 0.0, -1.0));
+    let (near_corner, _) = support.station(Vec3::new(10.0, 0.0, 0.005), &down, None, &mut walk, true).unwrap();
+    assert!(near_corner.bend.is_finite() && near_corner.bend_change.is_finite());
+    assert_eq!(walk.step, initial_step, "walk.step must remain local per station");
+
+    // Subsequent interior station still uses the initial step and reads exact cylinder curvature.
+    support.range = orig_range;
+    let around = |_n: Vec3| Ok(Vec3::new(0.0, 1.0, 0.0));
+    let (interior, _) = support.station(Vec3::new(10.0, 0.0, 10.0), &around, None, &mut walk, true).unwrap();
+    assert!((interior.bend - Vec3::new(-0.1, 0.0, 0.0)).len() < 1e-5, "{:?}", interior.bend);
+    assert!(interior.bend_change.is_finite() && (interior.bend_change - Vec3::new(0.0, -0.01, 0.0)).len() < 1e-4, "{:?}", interior.bend_change);
+    assert_eq!(walk.step, initial_step);
 }

@@ -1,0 +1,24 @@
+{
+  "eu": {
+    "At point": "Puntuan",
+    "browser.canvases_hide_all": "Ezkutatu oihal guztiak",
+    "browser.canvases_show_all": "Erakutsi oihal guztiak",
+    "cmd.view_wireframe": "Txandakatu alanbre-bista",
+    "dialog.dimension_name_driven_value": "`{value}` balio bat da, ez izen bat. Kota gidatu batek neurtu baino ez du egiten. Balio bat emateko, erabili lehenik {command} bere eskuineko botoiko menuan.",
+    "document.opened_read_only_on_disk": "Irakurtzeko soilik ireki da, fitxategia irakurtzeko soilik baita diskoan: Gordetzeak fitxategi berri bat eskatuko du",
+    "sketch.fillet_used_up": "Biribiltzea: erradioak {lines} lerro guztiak behar ditu, beraz kendu egin dira. Geroago erradio txikiago batek ez ditu itzuliko.",
+    "sketch.fillet_used_up_one": "Biribiltzea: erradioak {lines} lerro osoa behar du, beraz lerroa kendu egin da. Geroago erradio txikiago batek ez du itzuliko.",
+    "sketch.fillet_used_up_released": "Murrizketak ere kendu dira: {names}.",
+    "sketch.select_redundant": "Hautatu soberako murrizketak ({count})",
+    "sketch.select_redundant_tip": "Hautatu beste batzuek ezarrita dauden murrizketak. Berrikusi hautapena, eta erabili Ezabatu kentzeko.",
+    "ui.drawing_check.stopped": "Ezin izan da planoa egiaztatu",
+    "ui.panel_host.placement_failed": "{subject}: Panel honek ezin du hara mugitu. Aukeratu {reset} lehenetsitako antolaketa berrezartzeko.",
+    "ui.panel_host.refusal": "{subject}: {reason}",
+    "ui.panel_host.restore_pending": "{subject}: Ezin izan da gordetako antolaketa berrezarri. Aukeratu {reset} lehenetsitako antolaketa erabiltzeko.",
+    "ui.pen_hold_move": "Punta geldirik mantendu eta gero mugitu da",
+    "ui.save_try_folder": "{error}. Saiatu beste karpeta batean, adibidez {folder}",
+    "ui.slicer_one_window_off": "{slicer}-en “{setting}” ezarpena desaktibatuta dago, beraz bidalketa bakoitzak {slicer} leiho berri bat irekitzen du. Aktibatu {slicer}-en Hobespenetan, piezak irekita dagoen leihoan gehitzeko",
+    "ui.surface_corner_rip": "Urratu",
+    "update.notes_english_only": "Bertsio-ohar hauek ingelesez baino ez daude eskuragarri."
+  }
+}

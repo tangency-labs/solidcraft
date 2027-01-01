@@ -25,18 +25,18 @@ pub static COMMANDS: &[CommandSpec] =
         .params(concat!(
             "plane: XY|XZ|YZ|plane name|{origin?, normal} (the parting plane; each side is drafted away from it; a plane that misses ",
             "the body is refused, one on a face of it (a flat-back pattern) drafts the whole body away from it); ",
-            "angle: expr; ",
+            "angle: expr (side the plane normal points to), angle2?: expr (opposite side, defaults to angle). Each must be above 0 and below 45 deg. ",
             "method?: enlarge|shrink (enlarge, the default, shown as \"Enlarge at parting line\": the outline at the parting line ",
-            "grows by H × tan(angle), H the taller side's height, so every wall keeps its size at the taller side's far end and a ",
-            "shorter feature's far end comes out oversize by (H − its height) × tan(angle); adds material. shrink, \"Shrink at far ",
+            "grows by the larger of the two values of height × tan(angle), so neither end loses material. shrink, \"Shrink at far ",
             "ends\": the walls keep their size at the parting line and get smaller toward the far ends; removes material. Faces ",
             "left alone keep their drawn size); ",
             "split?: bool (split the part into two bodies at the parting plane, one for each side; default false); ",
             "body_names?: [name on the normal's side, name on the other side] (with split; default `<body> (pos)`, `<body> (neg)`); ",
             "body? (default: the only body). ",
-            "Walls are planes along the plane's normal and cylinders and cones around it; planes across it, rounds cut through ",
-            "their axis by the plane (natural draft), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; faces that ",
-            "lean back toward the plane by more than 0.01° (undercuts), holes and inside rounds not square to the plane, and faces with less than the angle ",
+            "Walls are planes along the plane's normal and cylinders and cones around it; tops and bottoms (planes facing along it), outside rounds the ",
+            "plane cuts through the middle (they already draw from the sand), holes and inside rounds it cuts through their axis or centre (left as drawn, the reply's `note` naming ",
+            "the features that may need a core), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; faces that ",
+            "have negative draft, leaning back toward the plane by more than 0.01° (undercuts), other holes and inside rounds that may need a core, and faces with less than the angle ",
             "are refused, grouped by why and by the feature that made them, with what to do (a Fillet's rounds go after the draft). ",
             "Pieces of walls the plane cuts are named `<face>#[F<n>:split:pos]` and `…:split:neg`; with split, each side's ",
             "parting face is `F<n>:parting`. ",
@@ -48,11 +48,13 @@ pub static COMMANDS: &[CommandSpec] =
 fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.parting_draft";
     let angle = req_expr(cmd, p, "angle")?;
-    super::features::check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    // Angles evaluate to radians.
-    let degrees = s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?.to_degrees();
-    if !(degrees.is_finite() && degrees > 0.0 && degrees < 45.0) {
-        return Err(bad(cmd, "`angle` must be more than 0 deg and less than 45 deg"));
+    let angle2 = super::features::optional_expr(p, "angle2", cmd)?;
+    for (key, expr) in [("angle", Some(&angle)), ("angle2", angle2.as_ref())] {
+        let Some(expr) = expr else { continue };
+        let radians = super::features::typed_value(&s.doc, expr, Kind::Angle).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+        if !(radians > 0.0 && radians < std::f64::consts::FRAC_PI_4) {
+            return Err(bad(cmd, format!("`{key}` must be more than 0 deg and less than 45 deg")));
+        }
     }
     let method = match str_(p, "method") {
         None | Some("enlarge") => PartingMethod::Enlarge,
@@ -89,7 +91,8 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Split on a plane that only touches the body has nothing on the other side: say so.
     let one_side = split && p.get("plane").is_some_and(|pl| s.parting_draft_flat_back(pl, str_(p, "body"), None));
-    let mut out = super::features::add_feature(s, p, FeatureKind::PartingDraft { plane, angle, method, split, normal: Dir(normal), body, exclude })?;
+    let mut out =
+        super::features::add_feature(s, p, FeatureKind::PartingDraft { plane, angle, angle2, method, split, normal: Dir(normal), body, exclude })?;
     let mut notes: Vec<String> = Vec::new();
     if one_side {
         notes.push("split made one body: the parting plane lies on a face of it, so there is nothing on the other side".into());
@@ -114,6 +117,17 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     if !notes.is_empty() && out.get("warning").is_none_or(Value::is_null) {
         out["warning"] = Value::String(notes.join("; "));
     }
+    // Holes and inside rounds left as drawn through their axis may need a core: said as the
+    // History row says it, after any other note.
+    let core =
+        out.get("feature").and_then(Value::as_u64).and_then(|id| s.model.result(id)).and_then(solidcraft_doc::FeatureResult::parting_draft_note);
+    if let Some(core) = core {
+        let note = match out.get("note").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+            Some(other) => format!("{other} {core}"),
+            None => core,
+        };
+        out["note"] = Value::String(note);
+    }
     // What the feature did with each face.
     let faces = out
         .get("feature")
@@ -136,6 +150,12 @@ impl Session {
     /// a flat-back pattern, drafted whole, with nothing to split. False when either can't be
     /// read, or the plane crosses the body or misses it. `editing`, the Parting Draft being
     /// edited: its body is read as it was before it (a split renamed it).
+    ///
+    /// `plane` is read as it is, in the active component's frame: it must already be mapped, as
+    /// the command maps a construction plane of another (moved) component before it records it
+    /// (`construction_planes_in_frame`). A raw name of another component's construction plane is
+    /// read in that component's own frame, which is not where the view shows it; a plane picked
+    /// in the view goes through [`Session::parting_draft_flat_back_shown`].
     pub fn parting_draft_flat_back(&self, plane: &Value, body: Option<&str>, editing: Option<u64>) -> bool {
         let Ok(plane) = super::features::plane_param_named(self, Some(plane), "solid.parting_draft", "plane") else { return false };
         let (vals, _) = self.doc.param_values();

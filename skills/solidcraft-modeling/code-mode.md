@@ -19,18 +19,18 @@ Write down what the design must measure, and let SolidCraft check it as it build
 - **`expect({...})`** checks the design as it is, anywhere in the script, with the same keys. It returns what it measured.
 - **`check(ok, "what")`** fails the script with `check failed: what` when `ok` is false. Use it for your own numbers: hole positions, counts, walls.
 
-Each step that can change geometry is listed in the reply's `steps`, with its script `line`, its `command` and its `delta`: the bodies `added`, `removed` and `changed`, the design's `total` (bodies, volume and its change) and `valid`.
+Each step that can change geometry is listed in the reply's `steps`, with its script `line`, its `command` and its `delta`: the bodies `added`, `removed` and `changed`, the design's `total` (bodies, volume and its change) and `valid`. For a long script pass `steps: false`: every step is still checked (unless you also pass `deltas: false`), but only the ones with a problem or a warning are listed. A join that went through but made a separate body is not a problem to that check, so give such steps an `expect`, or keep the full list to compare with your plan.
 
 **The run stops at the first wrong step:**
 - a command error that the script does not catch;
 - an expectation that does not hold;
 - a step that leaves the design invalid: a feature that fails now and did not before, or a body that no longer encloses a volume. Pass `allow_invalid: true` to carry on past one.
 
-Expectations and invalid steps can't be caught by `try`/`catch`. The reply then has `error` (its `type`, `message`, `line`, `column` and `source_line`) and `failed_step` (the step number, line, command and why: the expectation's measured and expected numbers, or the delta's `problems`). The design goes back to where it was before the script, so fix the line and run the whole script again. Pass `rollback: false` to keep the steps that ran.
+Expectations and invalid steps can't be caught by `try`/`catch`. The reply then has `error` (its `type`, `message`, `line`, `column` and `source_line`) and `failed_step` (the step number, line, command and why: the expectation's measured and expected numbers, or the delta's `problems`). The design goes back to where it was before the script, so fix the line and run the whole script again. If someone else changed the design meanwhile, it does not go back: the reply says `rolled_back: false` and why in `rollback_refused`. Pass `rollback: false` to keep the steps that ran.
 
 ## Trying a change first
 
-`dry_run: true` runs every step, measures it and returns the steps and deltas, then puts the design back as it was. A dry run never writes a file: it refuses any command that reaches files, documents or settings (`file.save`, `file.export`). Use it to try a parameter change or a risky feature before keeping it.
+`dry_run: true` runs every step, measures it and returns the steps and deltas, then puts the design back as it was (not when someone else changed it meanwhile: `rollback_refused`). A dry run never writes a file: it refuses any command that reaches files, documents or settings (`file.save`, `file.export`). Use it to try a parameter change or a risky feature before keeping it.
 
 ## Example: parametric plate with 4 counterbored holes
 
@@ -104,6 +104,6 @@ For holes that must follow a parameter after the script ends, build them from a 
 ## When a run fails
 
 - Read `error.message` and `failed_step`. The line is your script's own line, even when the failing call is inside your own function.
-- Fix that line and send the whole script again: the failed run left nothing behind.
-- A `CommandError` message names the parameter and what it expected (`diameter: expected a length, got a mass`). For a parameter you are not sure of, `find_commands {"query": "solid.hole", "params": ["type"]}`.
-- A script that runs too long or too deep stops with `type: "limit"` or `"cancelled"`; nothing is kept.
+- Fix that line and send the whole script again: with `rolled_back: true` the failed run left nothing behind. With `rolled_back: false`, inspect the design first and undo or delete what the script made.
+- A `CommandError` message names the parameter and what it expected (`diameter: expression: expected a length, got a mass`). For a parameter you are not sure of, `find_commands {"query": "solid.hole", "detail": true}`.
+- A script that runs too long or too deep stops with `type: "limit"` or `"cancelled"`; nothing is kept. A script may run for two minutes. For a build with slow features, pass `timeout_ms`, up to 600000 (ten minutes).

@@ -728,6 +728,14 @@ impl BSplineSurface {
     /// centre (WR-103); here an arc whose centre is farther than `tol_3d` from the first arc's is refused with
     /// `SM_ERR` after the radius test.
     ///
+    /// Not upstream: the axis runs through the generator's own centre, so the sphere is the
+    /// generator's circle revolved, a sphere to the rounding of its points. About another
+    /// arc's centre, as upstream builds it, it is off every sphere by as far as that centre
+    /// is from the generator's, and the arcs' centres are apart by the rounding of how they
+    /// were made: a rounded offset's edge round ended 3.1e-12 off the corner of a block
+    /// grown by 0.005 mm, and the sphere read off its ball then disagreed with the ball
+    /// beyond the surface check's tolerance.
+    ///
     /// # Errors
     ///
     /// `SM_ERR` unless there are exactly three arcs of a common center and radius
@@ -767,12 +775,14 @@ impl BSplineSurface {
         let first_centre = first.frame.origin();
         let mut ref_frame = first.frame;
         let mut gen_curve_index = 0usize;
+        // the generator's own centre and radius (not upstream: the sphere's, below)
+        let mut gen_circle = (first_centre, rad);
 
         // extract Sphere Params from Arc shapes
         let mut angle_span = first.end_deg - first.start_deg;
         // (upstream's `rOrigin` is a reference into `sRefFrame`, which every later `IsArc`
-        // overwrites: the centre is read from the current frame at each use, WR-103. The
-        // copy above is read by the common-centre check.)
+        // overwrites, WR-103. The copy above is read by the common-centre check, and the
+        // sphere is built about the generator's own centre.)
 
         // for all other input arcs - check for Compatible centers and radii
         for i in 1..total_curves {
@@ -811,6 +821,7 @@ impl BSplineSurface {
             if angle_span1 > angle_span {
                 gen_curve_index = i; // Will choose the largest arc as generator curve
                 angle_span = angle_span1;
+                gen_circle = (a.frame.origin(), a.radius);
             }
         }
         let (mut start_ang, mut end_ang) = (0.0, 0.0);
@@ -916,8 +927,10 @@ impl BSplineSurface {
             ));
         }
 
-        // Define ZAxis in same general direction as sRefZAxis
-        let mut z_axis = ref_frame.origin() - non_common_pnt;
+        // Define ZAxis in same general direction as sRefZAxis (not upstream: through the
+        // generator's centre, not the last examined arc's)
+        let (centre, gen_radius) = gen_circle;
+        let mut z_axis = centre - non_common_pnt;
         if z_axis.dot(ref_z_axis) < 0.0 {
             z_axis = -z_axis;
         }
@@ -941,7 +954,7 @@ impl BSplineSurface {
         let other_end = if from_pole { end1 } else { st1 };
         let reach = far_side_reach(
             k,
-            ref_frame.origin(),
+            centre,
             non_common_pnt,
             other_end,
             arc(second_largest),
@@ -951,8 +964,8 @@ impl BSplineSurface {
         let gen_nurb = match reach {
             Some(reach) => {
                 longer = run_on_generator(
-                    ref_frame.origin(),
-                    rad,
+                    centre,
+                    gen_radius,
                     non_common_pnt,
                     other_end,
                     from_pole,
@@ -962,15 +975,8 @@ impl BSplineSurface {
             }
             None => gen_nurb,
         };
-        let sphere = Self::create_surf_of_revolution(
-            k,
-            gen_nurb,
-            ref_frame.origin(),
-            z_axis,
-            angle_span,
-            false,
-            None,
-        )?;
+        let sphere =
+            Self::create_surf_of_revolution(k, gen_nurb, centre, z_axis, angle_span, false, None)?;
         Ok(SphereFromArcs {
             ccw_arcs,
             orients,
@@ -982,6 +988,8 @@ impl BSplineSurface {
     /// loop (not upstream, WR-502): the whole
     /// sphere, a half-meridian revolved a turn about an axis square to the way the four arcs
     /// face, its seam on the far side, so the poles and the seam stay clear of the loop.
+    /// The arcs come back as one loop ([`Self::four_arc_loop`]), counter-clockwise about the
+    /// direction from the centre out to them.
     fn sphere_from_four_arcs(k: &Kernel, arcs: &[SmCurve], tol_3d: f64) -> Result<SphereFromArcs> {
         let mut centre = Point3::ZERO;
         let mut radius = 0.0;
@@ -1068,11 +1076,76 @@ impl BSplineSurface {
         )?;
         let sphere =
             Self::create_surf_of_revolution(k, &meridian, centre, axis, 360.0, false, None)?;
+        let (ccw_arcs, orients) = Self::four_arc_loop(&ends, centre, m, tol_3d)?;
         Ok(SphereFromArcs {
-            ccw_arcs: (0..4).collect(),
-            orients: vec![OrientType::Same; 4],
+            ccw_arcs,
+            orients,
             sphere,
         })
+    }
+
+    /// The four arcs of [`Self::sphere_from_four_arcs`] as one loop (#33152): `ends` are each
+    /// arc's start and end, `m` the unit direction from the centre out to the loop. The loop
+    /// starts at arc 0; each next arc is the unused one with an end at the loop's end
+    /// (within `tol_3d`), [`OrientType::Same`] when it runs from that end on, else
+    /// [`OrientType::Opposite`]. The loop runs counter-clockwise about `m`: the sum of
+    /// `((p_i - centre) x (p_(i+1) - centre)) . m` over its corners `p_i` in order is
+    /// positive, or the loop is reversed (its order turned round, every direction flipped).
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` when no unused arc continues the loop.
+    fn four_arc_loop(
+        ends: &[(Point3, Point3)],
+        centre: Point3,
+        m: Vec3,
+        tol_3d: f64,
+    ) -> Result<(Vec<usize>, Vec<OrientType>)> {
+        let do_not_meet = || SolidError::b_spline(OP_SPHERE, BSplineFailure::ArcsDoNotMeet);
+        let &(first_start, first_end) = ends.first().ok_or_else(do_not_meet)?;
+        let mut order = vec![0usize];
+        let mut orients = vec![OrientType::Same];
+        // the loop's corners: where each arc of the loop starts, as it is run
+        let mut corners = vec![first_start];
+        let mut at = first_end;
+        while order.len() < ends.len() {
+            let next = ends.iter().enumerate().find_map(|(j, &(s, e))| {
+                if order.contains(&j) {
+                    None
+                } else if at.distance(s) < tol_3d {
+                    Some((j, OrientType::Same, e))
+                } else if at.distance(e) < tol_3d {
+                    Some((j, OrientType::Opposite, s))
+                } else {
+                    None
+                }
+            });
+            let (j, orient, far) = next.ok_or_else(do_not_meet)?;
+            order.push(j);
+            orients.push(orient);
+            corners.push(at);
+            at = far;
+        }
+        let mut winding = 0.0;
+        for (i, &p) in corners.iter().enumerate() {
+            let q = corners
+                .get(i + 1)
+                .or_else(|| corners.first())
+                .copied()
+                .ok_or_else(do_not_meet)?;
+            winding += (p - centre).cross(q - centre).dot(m);
+        }
+        if winding < 0.0 {
+            order.reverse();
+            orients.reverse();
+            for o in &mut orients {
+                *o = match *o {
+                    OrientType::Same => OrientType::Opposite,
+                    _ => OrientType::Same,
+                };
+            }
+        }
+        Ok((order, orients))
     }
 
     /// The surface of revolution of `gen_curve` about the axis through `origin` along
@@ -1298,18 +1371,36 @@ impl BSplineSurface {
                 let origin_of_sweep = sweep_frame.origin();
                 let mut scale = radius / sweep_radius;
 
-                // Check for inverted circle.  [B505] This creates a transform with a
-                // negative scale, which creates an SmCircle with a negative radius. That
-                // works though, and the circle is transient (only its control points
-                // are used).
-                if x_vec.dot(sweep_frame.x_axis()) < 0.0 {
-                    scale *= -1.0;
-                }
-
-                // = -dScale * rOrigin + sCenter (translate to the current origin)
-                let move_vec = (-scale) * origin_of_sweep + center;
+                // Not upstream (B505): the copy starts at the control point, so it is turned
+                // about the axis from the given circle's own start to the control point's
+                // direction. Upstream only flips it, and where the control point faces away
+                // from the circle's X axis: the start of the sweep need not lie on that axis
+                // (a piece from 190 to 250 degrees), nor the control points in one plane
+                // through the axis.
+                let nurb = sweep_ellipse.base();
+                let from = nurb.evaluate_point(nurb.natural_interval().min())? - origin_of_sweep;
+                let (along, across) = (from.dot(x_vec), axis_dir.dot(from.cross(x_vec)));
                 let mut move_frame = Axis2Placement::IDENTITY;
-                move_frame.translate(move_vec);
+                if across.abs() > scaled_zero * from.length() {
+                    let length = crate::math::det::hypot(along, across);
+                    let (cos, sin) = (along / length, across / length);
+                    let turn = |v: Vec3| {
+                        v * cos
+                            + axis_dir.cross(v) * sin
+                            + axis_dir * (axis_dir.dot(v) * (1.0 - cos))
+                    };
+                    let at = center - turn(scale * origin_of_sweep);
+                    move_frame = Axis2Placement::new(at, turn(Vec3::X), turn(Vec3::Y));
+                } else {
+                    // on the line of the start's direction: as it is, or half a turn round (a
+                    // negative scale makes an SmCircle with a negative radius, which works:
+                    // the circle is transient, only its control points are used)
+                    if along < 0.0 {
+                        scale *= -1.0;
+                    }
+                    // = -dScale * rOrigin + sCenter (translate to the current origin)
+                    move_frame.translate((-scale) * origin_of_sweep + center);
+                }
                 // (the status is ignored upstream: SmEllipse::Transform refuses a scale
                 // below SM_EFF_ZERO before changing anything, so the copy is used as it is)
                 ignore_status(cir.transform(k, &move_frame, Some(Vec3::new(scale, scale, scale))))?;
@@ -2287,6 +2378,93 @@ mod tests {
         }
     }
 
+    /// A corner ball's three arcs whose centres are a hair apart, as a rounded offset's are:
+    /// there the end arc of an edge's round sat 3.1e-12 off the corner (#38842). The arcs
+    /// below are of radius `r` about `centre`: the generator, 120 degrees in the plane of the
+    /// centre, and two quarter turns from its ends up to the pole, the second moved `delta`
+    /// along z. The sphere is the generator revolved about an axis through the generator's
+    /// own centre, so it lies on the sphere of that circle, `r` about `centre`, to the
+    /// rounding of its points: a few hundred ulps of their coordinates, under `256 EPSILON
+    /// (|centre| + r)`. Revolved about the moved arc's centre, it was `delta` off any sphere,
+    /// and the sphere read off it disagreed with it past the surface check's tolerance
+    /// (`SmSurfOfRevolution` test 3 or 8). The generator is given first, second and third;
+    /// second or third, the moved arc comes first, so a sphere about the first arc's centre,
+    /// not the generator's, is `delta` off too.
+    #[test]
+    fn a_sphere_from_arcs_a_hair_apart_is_its_generators_sphere() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        let k = Kernel::default();
+        for (centre, r, delta) in [
+            (Vec3::new(1.0, 2.0, 3.0), 0.5, 1e-9),
+            (
+                Vec3::new(-0.287_544_659_710_284_15, 2.824, 3.593),
+                0.005,
+                3.1e-12,
+            ),
+        ] {
+            let at = |a: f64| {
+                [
+                    centre.x + r * det::cos(a),
+                    centre.y + r * det::sin(a),
+                    centre.z,
+                ]
+            };
+            let (end, half) = (120.0_f64.to_radians(), 60.0_f64.to_radians());
+            let far = r / det::cos(half);
+            let corner = [
+                centre.x + far * det::cos(half),
+                centre.y + far * det::sin(half),
+                centre.z,
+            ];
+            let generator = arc3(at(0.0), corner, det::cos(half), at(end));
+            // a quarter turn from the point at angle `a` to the pole, moved `dz` along z
+            let up = |a: f64, dz: f64| {
+                let p = at(a);
+                let pole = [centre.x, centre.y, centre.z + r + dz];
+                let c = [p[0], p[1], centre.z + r + dz];
+                arc3(
+                    [p[0], p[1], p[2] + dz],
+                    c,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    pole,
+                )
+            };
+            let (first, moved) = (up(0.0, 0.0), up(end, delta));
+            let orders = [
+                [generator.clone(), first.clone(), moved.clone()],
+                [moved.clone(), generator.clone(), first.clone()],
+                [moved, first, generator],
+            ];
+            for (order, arcs) in orders.iter().enumerate() {
+                let made = BSplineSurface::create_sphere_from_arcs(&k, arcs, 1e-6).unwrap();
+                let rounding = 256.0 * f64::EPSILON * (centre.length() + r);
+                let domain = made.sphere.natural_uv_domain();
+                for i in 0..=6 {
+                    for j in 0..=6 {
+                        let uv = domain.evaluate(f64::from(i) / 6.0, f64::from(j) / 6.0);
+                        let off = made.sphere.evaluate_point(uv).unwrap().distance(centre) - r;
+                        assert!(
+                            off.abs() <= rounding,
+                            "r {r}, order {order} at {uv:?}: {off:e} off its sphere"
+                        );
+                    }
+                }
+                let found =
+                    crate::surface::sphere::Sphere::is_nurb_surface_sphere(&k, &made.sphere, 1.0)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("r {r}, order {order}: no sphere read off it"));
+                let mut reports = AssertArray::new();
+                let surface = crate::surface::surface::Surface::from(found);
+                let valid = surface.assert_valid(&k, Some(&mut reports), 2, ObjectKey(1));
+                assert!(
+                    valid.unwrap(),
+                    "r {r}, order {order}: {:?}",
+                    reports.reports()
+                );
+            }
+        }
+    }
+
     /// At an interior knot of multiplicity above the degree `N_SrfExtractIsoCrv`
     /// fails and upstream returns the curve `sm_AllocateNurbCurve` calloc'd: every
     /// control point, weight and knot zero, sized like the surface's direction.
@@ -2444,6 +2622,86 @@ mod tests {
                 );
                 let d = surface.evaluate_point(&k, uv).unwrap().length();
                 assert!((d - 2.0).abs() < 1e-9, "{uv:?}: {d}");
+            }
+        }
+    }
+
+    /// Arc `i` of four of radius 2 about the origin, between the points at the polar angle
+    /// 40 degrees and the azimuths 90 `i` and 90 (`i` + 1) degrees; `reversed` runs it from
+    /// the second to the first.
+    fn loop_arc(i: usize, reversed: bool) -> SmCurve {
+        let theta = 40f64.to_radians();
+        let u = |i: usize| {
+            let phi = std::f64::consts::FRAC_PI_2 * i as f64;
+            [
+                det::sin(theta) * det::cos(phi),
+                det::sin(theta) * det::sin(phi),
+                det::cos(theta),
+            ]
+        };
+        let (a, b) = (u(i), u(i + 1));
+        let cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let c = [0, 1, 2].map(|j| 2.0 * (a[j] + b[j]) / (1.0 + cos));
+        let (a, b) = (a.map(|x| 2.0 * x), b.map(|x| 2.0 * x));
+        let w = det::cos(det::acos(cos) / 2.0);
+        if reversed {
+            arc3(b, c, w, a)
+        } else {
+            arc3(a, c, w, b)
+        }
+    }
+
+    /// #33152: four arcs given in any order and direction come back as one loop: each arc
+    /// once, each starting (as it is run) where the one before ends, counter-clockwise
+    /// about the direction from the centre out to them (+z here: the arcs lie about it at
+    /// z > 0, and the azimuth rises counter-clockwise about +z).
+    #[test]
+    fn four_arcs_come_back_as_a_counter_clockwise_loop() {
+        let k = Kernel::default();
+        for (order, reversed) in [
+            ([0, 1, 2, 3], [false; 4]),
+            ([0, 2, 1, 3], [false; 4]),
+            ([3, 1, 0, 2], [false, true, false, true]),
+            ([0, 1, 2, 3], [true; 4]),
+            ([2, 1, 0, 3], [true, false, false, true]),
+        ] {
+            let arcs: Vec<SmCurve> = order
+                .iter()
+                .zip(reversed)
+                .map(|(&i, r)| loop_arc(i, r))
+                .collect();
+            let made = BSplineSurface::create_sphere_from_arcs(&k, &arcs, 1e-6).unwrap();
+            let mut seen = made.ccw_arcs.clone();
+            seen.sort_unstable();
+            assert_eq!(seen, [0, 1, 2, 3], "{order:?} {reversed:?}");
+            assert_eq!(made.orients.len(), 4);
+            // each arc's start and end as the loop runs it
+            let runs: Vec<(Point3, Point3)> = made
+                .ccw_arcs
+                .iter()
+                .zip(&made.orients)
+                .map(|(&i, &o)| {
+                    let ivl = arcs[i].natural_interval();
+                    let s = arcs[i].evaluate_point(&k, ivl.min()).unwrap();
+                    let e = arcs[i].evaluate_point(&k, ivl.max()).unwrap();
+                    match o {
+                        OrientType::Same => (s, e),
+                        OrientType::Opposite => (e, s),
+                        OrientType::Unknown => panic!("{order:?} {reversed:?}: no direction"),
+                    }
+                })
+                .collect();
+            for i in 0..4 {
+                let (s, e) = runs[i];
+                assert!(
+                    e.distance(runs[(i + 1) % 4].0) < 1e-9,
+                    "{order:?} {reversed:?}: arc {i} of the loop does not meet the next"
+                );
+                // the azimuth rises along each arc: (s x e) . z > 0
+                assert!(
+                    s.x * e.y - s.y * e.x > 0.0,
+                    "{order:?} {reversed:?}: arc {i} of the loop runs clockwise"
+                );
             }
         }
     }

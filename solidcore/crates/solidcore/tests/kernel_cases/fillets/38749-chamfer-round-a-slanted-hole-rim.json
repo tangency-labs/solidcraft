@@ -1,0 +1,292 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b10": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b8": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 15.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        45.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        45.0,
+        30.0,
+        0.0
+       ],
+       "start": [
+        45.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        30.0,
+        0.0
+       ],
+       "start": [
+        45.0,
+        30.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        30.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b2"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b3"
+   ],
+   "op": "chamfer_sides",
+   "outputs": [
+    "b4"
+   ],
+   "params": {
+    "distance": 5.93,
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 0
+      }
+     ]
+    },
+    "first": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "second": {
+     "distance": 5.93
+    }
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b7"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 40.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        4.314,
+        20.029,
+        -1.0
+       ],
+       "end": 6.896285307179586,
+       "radius": 2.011,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.6131
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b5",
+    "b8"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b9"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b10"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b12"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b12"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b15"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 19
+      }
+     ]
+    },
+    "kind": "chamfer",
+    "sizes": [
+     0.739
+    ],
+    "turn": "mitre"
+   }
+  }
+ ],
+ "case": "38749-chamfer-round-a-slanted-hole-rim",
+ "expected": {
+  "body_count": 1,
+  "method": "The block less its chamfer, 20250 - 30 c^2 / 2, less the hole up to min(15, 9.07 + x) over its disk (a cylinder to the slanted face, less the segment past x = c), less the chamfer: the volume between the two faces and the straight lines joining the points where a ball of radius d / tan(b / 2) touches both, cos b = cos f / sqrt(2) at the angle f round the hole, below z = 15, integrated round the hole (3.685437).",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#38749"
+  ],
+  "tolerance": {
+   "rel": 1e-08
+  },
+  "volume_mm3": 19548.900245750752,
+  "what": "a 45 x 30 x 15 block with a 5.93 chamfer, an upright hole of radius 2.011 through it, and a 0.739 chamfer on the hole's rim on the slanted face, which rises only 0.395 over the top: the chamfer runs on below the top's short arc all the way round"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 24,
+   "faces": 9,
+   "vertices": 16
+  }
+ },
+ "result": [
+  {
+   "body": "A",
+   "made": "b15"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 4941.631495998329,
+   "body_count": 1,
+   "edges": 24,
+   "faces": 9,
+   "vertices": 16,
+   "volume_mm3": 19548.900245750643
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#38749"
+ ],
+ "traced_ops": [
+  "extrude",
+  "tagged",
+  "chamfer_sides",
+  "extrude",
+  "boolean_tagged",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [],
+ "what": "a 45 x 30 x 15 block with a 5.93 chamfer, an upright hole of radius 2.011 through it, and a 0.739 chamfer on the hole's rim on the slanted face, which rises only 0.395 over the top: the chamfer runs on below the top's short arc all the way round",
+ "why_not": [],
+ "records": "38749-chamfer-round-a-slanted-hole-rim.bodies.json.gz"
+}

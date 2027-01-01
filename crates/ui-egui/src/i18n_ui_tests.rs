@@ -359,6 +359,42 @@ fn tab_menu_close_is_not_the_close_clearance_fit() {
     assert!(h.widget(&fit).is_none(), "{fit:?} is the clearance fit, not the button");
 }
 
+/// A drawing section and a thread length both say "Full" in English. A French thread
+/// still runs its full length when the drawing tool has its own word for a full section.
+/// The same distinction applies to DXF layers, mesh options and annotation planes.
+#[test]
+fn french_dialog_terms_keep_their_own_meaning_in_shared_labels() {
+    crate::i18n::install();
+    let fr = solidcraft_ui_text::Locale::for_language("fr");
+    for (label, common, id, specific) in [
+        ("Full", "Complète", "ui.drawing_section.full", "Coupe complète"),
+        ("Layers", "Couches", "ui.frame_section.layers", "Calques"),
+        ("Compact", "Compacte", "ui.save_mesh.flat_faces_compact", "Maillage compact"),
+        ("On", "Activé", "ui.model_gdt.plane_on", "Support"),
+    ] {
+        assert_eq!(fr.label(label), common, "{label}");
+        assert_eq!(fr.label(id), specific, "{id}");
+    }
+}
+
+/// The dialog uses the English handles for picks and tests in every language.
+#[test]
+fn legacy_modeling_controls_have_french_captions() {
+    crate::i18n::install();
+    let fr = solidcraft_ui_text::Locale::for_language("fr");
+    for (handle, caption) in [
+        ("Hand", "Sens du filetage"),
+        ("Steep Flank", "Flanc raide"),
+        ("Up to", "Jusqu’à"),
+        ("Draft Angle", "Angle de dépouille"),
+        ("Root Fillet", "Congé de pied"),
+        ("Symmetric Offset", "Décalage symétrique"),
+        ("(no rule)", "(aucune règle)"),
+    ] {
+        assert_eq!(fr.label(handle), caption, "{handle}");
+    }
+}
+
 /// The Jog dialog's "Measure" row (how the offset is measured) has its own id, read by id
 /// only, so its translation ("measurement reference") is not what the Measure command and
 /// its menu entries show (#28027). The same holds for the model dimension's "Measure" row
@@ -367,7 +403,7 @@ fn tab_menu_close_is_not_the_close_clearance_fit() {
 fn the_measure_command_is_not_labelled_as_the_jogs_measure_row() {
     // The harness installs the catalogs.
     let _h = Harness::new();
-    for language in ["ja", "zh", "ar", "he", "vi", "de"] {
+    for language in ["ja", "zh", "ar", "he", "vi", "de", "fr"] {
         let locale = solidcraft_ui_text::Locale::for_language(language);
         let jog = locale.text("ui.sheet_jog.measure");
         assert_ne!(jog, "ui.sheet_jog.measure", "{language}: the Jog row is translated");
@@ -380,7 +416,13 @@ fn the_measure_command_is_not_labelled_as_the_jogs_measure_row() {
     assert_eq!(solidcraft_ui_text::Locale::for_language("en").label("ui.sheet_jog.measure"), "Measure");
     // The row's id by language: its own where the language has a text for it (and in English);
     // a language without one keeps its word for Measure instead of the English one.
-    for (language, id) in [("en", "ui.sheet_jog.measure"), ("ja", "ui.sheet_jog.measure"), ("de", "ui.sheet_jog.measure"), ("fr", "ui.measure")] {
+    for (language, id) in [
+        ("en", "ui.sheet_jog.measure"),
+        ("ja", "ui.sheet_jog.measure"),
+        ("de", "ui.sheet_jog.measure"),
+        ("fr", "ui.sheet_jog.measure"),
+        ("en-GB", "ui.measure"),
+    ] {
         let _language = solidcraft_ui_text::scope(language);
         assert_eq!(crate::dialogs_sheet::jog_measure_label(), id, "{language}");
         assert_ne!(solidcraft_ui_text::tr_label(id), id, "{language}");
@@ -390,6 +432,10 @@ fn the_measure_command_is_not_labelled_as_the_jogs_measure_row() {
     // Japanese words the three differently; the command must not take the model dimension's.
     let ja = solidcraft_ui_text::Locale::for_language("ja");
     assert_ne!(ja.label("Measure"), ja.text("ui.model_gdt.measure"));
+    let fr = solidcraft_ui_text::Locale::for_language("fr");
+    assert_eq!(fr.label("Measure"), "Mesurer");
+    assert_eq!(fr.label("ui.sheet_jog.measure"), "Référence de mesure");
+    assert_eq!(fr.label("ui.model_gdt.measure"), "Éléments à coter");
 }
 
 /// The continuity legend's Gap (an opening between faces) and the sheet-metal hem's gap are
@@ -589,4 +635,14 @@ fn a_string_id_reads_in_the_apps_language_as_the_checked_message() {
     let preferences = &preferences;
     assert_eq!(h.app.tr(preferences), h.app.tr_by_id("ui.preferences"));
     assert_eq!(h.app.tr(unknown), unknown);
+}
+
+#[test]
+fn end_cap_offset_has_distinct_localized_label() {
+    let _h = Harness::new();
+    let de = solidcraft_ui_text::Locale::for_language("de");
+    assert_eq!(de.label("ui.offset"), "Versatz");
+    assert_eq!(de.text("ui.end_cap.offset"), "Randabstand");
+    let en = solidcraft_ui_text::Locale::for_language("en");
+    assert_eq!(en.text("ui.end_cap.offset"), "Edge Offset");
 }

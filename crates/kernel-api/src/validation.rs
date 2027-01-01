@@ -88,4 +88,34 @@ pub trait BodyChecks: crate::Backend {
     /// # Errors
     /// The record cannot be made, or the check refuses it other than by a gap.
     fn largest_gap(&self, body: &Self::Form) -> Result<Option<f64>, String>;
+    /// The first edge of `body` that runs through the inside of one of its faces: two of its faces
+    /// cross. Not part of [`BodyChecks::validity`], the check a feature's result gets: asked for
+    /// on its own (a check on request, a certified export), as it costs a solve for each edge that
+    /// lies against a face it does not bound. A kernel without the test answers `Ok(None)`.
+    ///
+    /// # Errors
+    /// The record cannot be made, or the test could not run.
+    fn crossing(&self, body: &Self::Form) -> Result<Option<Crossing>, String> {
+        let _ = body;
+        Ok(None)
+    }
+}
+
+/// An edge of a body that runs through the inside of one of its faces ([`BodyChecks::crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Crossing {
+    /// The edge's index in the body's record (`None` where the record does not name it).
+    pub edge: Option<usize>,
+    /// The face's index in the body's record (`None` where the record does not name it).
+    pub face: Option<usize>,
+    /// A point where the edge passes through the face, in mm.
+    pub at: [f64; 3],
+}
+
+impl std::fmt::Display for Crossing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let index = |i: Option<usize>| i.map_or_else(|| "?".to_owned(), |i| i.to_string());
+        let [x, y, z] = self.at;
+        write!(f, "edge {} runs through face {} at ({x:.6}, {y:.6}, {z:.6})", index(self.edge), index(self.face))
+    }
 }

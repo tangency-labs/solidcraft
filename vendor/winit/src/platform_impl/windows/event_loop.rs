@@ -22,7 +22,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
+    ValidateRect, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    RDW_INTERNALPAINT, SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -55,7 +56,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -77,7 +79,7 @@ use crate::event_loop::{ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents, E
 use crate::keyboard::ModifiersState;
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::platform::dark_mode::try_theme;
-use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor};
+use crate::platform_impl::platform::dpi::{become_dpi_aware, dpi_to_scale_factor, hwnd_dpi};
 use crate::platform_impl::platform::drop_handler::FileDropHandler;
 use crate::platform_impl::platform::icon::WinCursor;
 use crate::platform_impl::platform::ime::ImeContext;
@@ -1238,7 +1240,13 @@ unsafe fn public_window_callback_inner(
                 // Use `MonitorFromRect` instead of `MonitorFromWindow` to select
                 // the correct monitor here.
                 // See https://github.com/MicrosoftEdge/WebView2Feedback/issues/2549
-                let monitor = unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL) };
+                // SolidCraft: keep `MonitorFromRect` primary for cross-monitor moves, but fall back
+                // to `MONITOR_DEFAULTTONEAREST` when `params.rgrc[0]` transiently misses every monitor
+                // instead of skipping the work-area clamp and leaving the `WS_THICKFRAME` overhang.
+                let monitor = maximized_nccalcsize_monitor(
+                    unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL) },
+                    || unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST) },
+                );
                 if let Ok(monitor_info) = monitor::get_monitor_info(monitor) {
                     params.rgrc[0] = monitor_info.monitorInfo.rcWork;
                 }
@@ -1555,6 +1563,13 @@ unsafe fn public_window_callback_inner(
             }
             let w = super::loword(lparam as u32) as u32;
             let h = super::hiword(lparam as u32) as u32;
+
+            // SolidCraft: if the window's effective DPI changed while minimized (when Windows may not
+            // deliver `WM_DPICHANGED`), refresh the cached scale factor on restore before emitting
+            // `Resized`.
+            if w > 0 && h > 0 {
+                sync_scale_factor(window, userdata);
+            }
 
             let physical_size = PhysicalSize::new(w, h);
             let event = Event::WindowEvent {
@@ -2580,6 +2595,13 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
+        // SolidCraft: refresh the cached scale factor when display settings change without a
+        // `WM_DPICHANGED` message reaching this window.
+        WM_DISPLAYCHANGE => {
+            sync_scale_factor(window, userdata);
+            result = ProcResult::DefWindowProc(wparam);
+        },
+
         WM_SETTINGCHANGE => {
             use crate::event::WindowEvent::ThemeChanged;
 
@@ -2958,6 +2980,16 @@ fn get_pointer_move_kind(
     }
 }
 
+/// SolidCraft: select the monitor to clamp a maximized undecorated window's `WM_NCCALCSIZE`
+/// rect against. Keeps `from_rect` when it matched an intersecting monitor, and otherwise falls
+/// back to `nearest`.
+fn maximized_nccalcsize_monitor(
+    from_rect: HMONITOR,
+    nearest: impl FnOnce() -> HMONITOR,
+) -> HMONITOR {
+    if from_rect != 0 { from_rect } else { nearest() }
+}
+
 /// `WM_DPICHANGED` applies the rect Windows suggests, as is, from Windows 11 on (the first build
 /// is 22000; `None` is a Windows whose version isn't 10.0, or a failed version query).
 ///
@@ -2974,6 +3006,70 @@ fn get_pointer_move_kind(
 /// A maximized or fullscreen window (`allow_resize` false) keeps its existing path.
 fn takes_suggested_rect(win10_build: Option<u32>, allow_resize: bool) -> bool {
     allow_resize && win10_build.map_or(true, |build| build >= 22000)
+}
+
+/// SolidCraft: returns `Some(live)` when `live` is a usable, positive scale factor that
+/// differs from `cached`; `None` when unchanged or invalid.
+fn reconciled_scale_factor(cached: f64, live: f64) -> Option<f64> {
+    (live.is_finite() && live > 0.0 && live != cached).then_some(live)
+}
+
+/// SolidCraft: returns `Some(requested)` when a `ScaleFactorChanged` callback explicitly wrote
+/// a non-zero inner size different from `current`; `None` when unchanged or zero.
+fn explicit_inner_size_request(
+    current: PhysicalSize<u32>,
+    requested: PhysicalSize<u32>,
+) -> Option<PhysicalSize<u32>> {
+    (requested != current && requested.width > 0 && requested.height > 0).then_some(requested)
+}
+
+/// SolidCraft: reconcile the cached `window_state.scale_factor` against the live window DPI
+/// when Windows changes a window's effective DPI without sending `WM_DPICHANGED` (for example
+/// while minimized, across display sleep/wake, or on `WM_DISPLAYCHANGE`). Emits
+/// `ScaleFactorChanged` without forcing a `SetWindowPos` resize unless the callback explicitly
+/// requests a new size through `inner_size_writer`.
+fn sync_scale_factor(window: HWND, userdata: &WindowData) {
+    if util::is_minimized(window) {
+        return;
+    }
+    let live_dpi = unsafe { hwnd_dpi(window) };
+    let live_scale = dpi_to_scale_factor(live_dpi);
+    let new_scale = {
+        let mut window_state = userdata.window_state_lock();
+        match reconciled_scale_factor(window_state.scale_factor, live_scale) {
+            Some(scale) => {
+                window_state.scale_factor = scale;
+                scale
+            },
+            None => return,
+        }
+    };
+    let current_inner_size = util::WindowArea::Inner
+        .get_rect(window)
+        .map(|r| {
+            PhysicalSize::new(
+                (r.right - r.left).max(0) as u32,
+                (r.bottom - r.top).max(0) as u32,
+            )
+        })
+        .unwrap_or_else(|_| PhysicalSize::new(0, 0));
+    let new_inner_size = Arc::new(Mutex::new(current_inner_size));
+    userdata.send_event(Event::WindowEvent {
+        window_id: RootWindowId(WindowId(window)),
+        event: WindowEvent::ScaleFactorChanged {
+            scale_factor: new_scale,
+            inner_size_writer: InnerSizeWriter::new(Arc::downgrade(&new_inner_size)),
+        },
+    });
+    let requested_inner_size =
+        new_inner_size.lock().map(|size| *size).unwrap_or(current_inner_size);
+    drop(new_inner_size);
+    if let Some(requested) =
+        explicit_inner_size_request(current_inner_size, requested_inner_size)
+    {
+        let window_flags = userdata.window_state_lock().window_flags;
+        window_flags.set_size(window, requested);
+    }
 }
 
 #[cfg(test)]
@@ -3050,5 +3146,49 @@ mod tests {
 
         // Normal focused path uses synchronous state alone.
         assert_eq!(effective_modifiers(true, shift, None, &mut inherited), shift);
+    }
+
+    #[test]
+    fn reconciled_scale_factor_detects_valid_changes_only() {
+        assert_eq!(reconciled_scale_factor(1.0, 1.25), Some(1.25));
+        assert_eq!(reconciled_scale_factor(1.5, 1.0), Some(1.0));
+        assert_eq!(reconciled_scale_factor(1.25, 1.25), None);
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(reconciled_scale_factor(1.0, invalid), None);
+        }
+    }
+
+    #[test]
+    fn hwnd_dpi_null_window_falls_back_to_base_dpi_without_panicking() {
+        assert_eq!(unsafe { hwnd_dpi(0) }, crate::platform_impl::platform::dpi::BASE_DPI);
+    }
+
+    #[test]
+    fn explicit_inner_size_request_applies_only_non_zero_changes() {
+        let current = PhysicalSize::new(1280, 720);
+        assert_eq!(explicit_inner_size_request(current, current), None);
+        assert_eq!(
+            explicit_inner_size_request(current, PhysicalSize::new(1600, 900)),
+            Some(PhysicalSize::new(1600, 900))
+        );
+        assert_eq!(explicit_inner_size_request(current, PhysicalSize::new(0, 900)), None);
+        assert_eq!(explicit_inner_size_request(current, PhysicalSize::new(1600, 0)), None);
+    }
+
+    #[test]
+    fn maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors() {
+        let mut called = false;
+        assert_eq!(
+            maximized_nccalcsize_monitor(42, || {
+                called = true;
+                99
+            }),
+            42
+        );
+        assert!(!called, "intersecting monitor keeps MonitorFromRect primary");
+
+        assert_eq!(maximized_nccalcsize_monitor(0, || 99), 99);
+        assert_eq!(maximized_nccalcsize_monitor(0, || 0), 0);
+        assert!(monitor::get_monitor_info(0).is_err(), "zero monitor handle errors without panicking");
     }
 }

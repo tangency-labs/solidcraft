@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.exact_stackup": "Exact stackup",
+    "ui.general_thickness": "General thickness",
+    "ui.stackup_dimensions": "Stackup dimensions"
+  },
+  "ar": {
+    "ui.exact_stackup": "تراص الطبقات الدقيق",
+    "ui.general_thickness": "السماكة العامة",
+    "ui.stackup_dimensions": "أبعاد تراص الطبقات"
+  },
+  "de": {
+    "ui.exact_stackup": "Exakter Lagenaufbau",
+    "ui.general_thickness": "Allgemeine Dicke",
+    "ui.stackup_dimensions": "Maße des Lagenaufbaus"
+  },
+  "he": {
+    "ui.exact_stackup": "מבנה שכבות מדויק",
+    "ui.general_thickness": "עובי כללי",
+    "ui.stackup_dimensions": "מידות מבנה השכבות"
+  },
+  "ja": {
+    "ui.exact_stackup": "正確な層構成",
+    "ui.general_thickness": "全体の厚さ",
+    "ui.stackup_dimensions": "層構成の寸法"
+  },
+  "ko": {
+    "ui.exact_stackup": "정확한 적층 구조",
+    "ui.general_thickness": "전체 두께",
+    "ui.stackup_dimensions": "적층 구조 치수"
+  },
+  "vi": {
+    "ui.exact_stackup": "Cấu trúc lớp chính xác",
+    "ui.general_thickness": "Độ dày chung",
+    "ui.stackup_dimensions": "Kích thước cấu trúc lớp"
+  },
+  "zh": {
+    "ui.exact_stackup": "精确叠层",
+    "ui.general_thickness": "总体厚度",
+    "ui.stackup_dimensions": "叠层尺寸"
+  }
+}

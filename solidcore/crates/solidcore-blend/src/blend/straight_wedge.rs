@@ -6,7 +6,7 @@
 //!
 //! Not upstream (solidcore's). [`straight_wedge`] decides where that construction applies and
 //! measures the wedge: the edge is a straight line between two vertices
-//! ([`crate::curve::curve::Curve::is_linear`]), both its faces are planar and hold the edge's
+//! (the control polygon check below), both its faces are planar and hold the edge's
 //! line, they are not tangent to each other, and no other edge at either end of it is concave:
 //! past each end the part falls away (a narrow round, a cove's edge), it does not rise into a
 //! wall the carried-on blend would run under or into another inside corner. Whether the edge
@@ -16,9 +16,27 @@
 use crate::blend::carried_face::{plane_normal, SQUARE};
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::curve::curve::p2::CurveKind;
+use crate::curve::curve::Curve;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
+
+/// With both edge ends on the line, an analytic line is straight. For a spline,
+/// require its whole control polygon in the tube about the unit direction
+/// `along`. Positive weights keep the curve inside that convex hull.
+pub(super) fn straight_along(curve: &Curve, origin: Point3, along: Vec3, tol: f64) -> Result<bool> {
+    let (points, weights) = match curve.kind() {
+        CurveKind::Line(_) => return Ok(true),
+        CurveKind::BSpline(c) => c.control_polygon()?,
+        _ => return Ok(false),
+    };
+    Ok(weights.iter().all(|&w| w.is_finite() && w > 0.0)
+        && points.iter().all(|&p| {
+            let v = p - origin;
+            (v - along * v.dot(along)).length() <= tol
+        }))
+}
 
 /// The least sine between the two faces' normals for the edge to be a corner a chamfer cuts:
 /// faces closer to tangent than this give a wedge too thin to cut.
@@ -64,6 +82,29 @@ pub fn straight_wedge(
     e: EdgeId,
     tol: f64,
 ) -> Result<Option<StraightWedge>> {
+    let Some(w) = flat_wedge(k, b, e, tol)? else {
+        return Ok(None);
+    };
+    for end in w.vertices {
+        for other in vertex::edges(b, end, None)? {
+            if other != e && is_concave_edge(k, b, other)? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(w))
+}
+
+/// [`straight_wedge`] whatever the other edges at the edge's ends are.
+///
+/// # Errors
+/// As [`straight_wedge`].
+pub(super) fn flat_wedge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    tol: f64,
+) -> Result<Option<StraightWedge>> {
     let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
         return Ok(None);
     };
@@ -88,7 +129,7 @@ pub fn straight_wedge(
     }
     let concave = is_concave_edge(k, b, e)?;
     let straight = match edge::curve(b, e)? {
-        Some(c) => c.is_linear(k, tol, false)?.linear,
+        Some(c) => straight_along(c, start, along, tol)?,
         None => false,
     };
     if !straight {
@@ -132,13 +173,6 @@ pub fn straight_wedge(
     let (Some(i0), Some(i1)) = (into_of(n0, n1), into_of(n1, n0)) else {
         return Ok(None);
     };
-    for end in [s, t] {
-        for other in vertex::edges(b, end, None)? {
-            if other != e && is_concave_edge(k, b, other)? {
-                return Ok(None);
-            }
-        }
-    }
     Ok(Some(StraightWedge {
         edge: e,
         start,

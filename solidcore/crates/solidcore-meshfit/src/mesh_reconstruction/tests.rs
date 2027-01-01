@@ -9,6 +9,11 @@ use solidcore_kernel::topology::face;
 
 use super::*;
 
+/// The mesh welded as [`reconstruct`] welds it, strips closed.
+fn weld(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<TriMesh> {
+    super::weld(positions, triangles, tolerance, Strips::Close)
+}
+
 fn convert(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Brep> {
     reconstruct(k, &mesh.positions, &mesh.triangles, tolerance).map(|result| result.body)
 }
@@ -854,6 +859,195 @@ fn chained_collinear_slivers_are_resolved_in_either_order() {
         assert_eq!(result.body.face_list().len(), 4);
         assert_volume(&mut k, &mut { result.body }, 64. / 6., 1e-7);
     }
+}
+
+/// A 30 x 20 x 10 mm box whose edge `y = 0, z = 10` is split at `top` by the top face and at
+/// `front` by the front face, the two joined by the zero-area triangles of `strip`, each given by
+/// the `x` of its corners along that edge.
+fn box_with_split_edge(
+    top: &[f64],
+    front: &[f64],
+    strip: &[[f64; 3]],
+) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let mut positions = Vec::new();
+    for z in [0., 10.] {
+        for (x, y) in [(0., 0.), (30., 0.), (30., 20.), (0., 20.)] {
+            positions.push(Vec3::new(x, y, z));
+        }
+    }
+    let mut at = |x: f64| -> u32 {
+        let p = Vec3::new(x, 0., 10.);
+        let i = positions.iter().position(|q| *q == p).unwrap_or_else(|| {
+            positions.push(p);
+            positions.len() - 1
+        });
+        u32::try_from(i).unwrap()
+    };
+    let mut triangles = vec![
+        [0, 3, 2],
+        [0, 2, 1],
+        [4, 6, 7],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+        [0, 1, 5],
+    ];
+    // `4, 6, 7` is the top's other half; the rest of the top fans from corner 6.
+    let top: Vec<u32> = [0.]
+        .iter()
+        .chain(top)
+        .chain(&[30.])
+        .map(|&x| at(x))
+        .collect();
+    triangles.extend(top.windows(2).map(|w| [6, w[0], w[1]]));
+    let front: Vec<u32> = [0.]
+        .iter()
+        .chain(front)
+        .chain(&[30.])
+        .map(|&x| at(x))
+        .collect();
+    triangles.extend(front.windows(2).map(|w| [0, w[1], w[0]]));
+    triangles.extend(strip.iter().map(|t| t.map(&mut at)));
+    (positions, triangles)
+}
+
+/// The box's volume is 30 x 20 x 10 = 6000 mm3 and it has six faces however its edge is split.
+/// In the first case the two middle slivers share the long side `6`-`24`, which no other
+/// triangle runs (#38555).
+#[test]
+fn a_strip_split_at_different_points_on_each_side_closes() {
+    type Case = (&'static [f64], &'static [f64], &'static [[f64; 3]]);
+    let cases: [Case; 5] = [
+        (
+            &[6., 12.],
+            &[18., 24.],
+            &[
+                [0., 18., 6.],
+                [6., 18., 24.],
+                [6., 24., 12.],
+                [12., 24., 30.],
+            ],
+        ),
+        (&[10.], &[20.], &[[0., 20., 10.], [10., 20., 30.]]),
+        (
+            &[8., 24.],
+            &[16., 20.],
+            &[
+                [0., 16., 8.],
+                [8., 16., 20.],
+                [8., 20., 24.],
+                [24., 20., 30.],
+            ],
+        ),
+        (&[6.], &[], &[[0., 30., 6.]]),
+        (
+            &[5., 10., 15., 20.],
+            &[],
+            &[
+                [0., 30., 5.],
+                [5., 30., 10.],
+                [10., 30., 15.],
+                [15., 30., 20.],
+            ],
+        ),
+    ];
+    for (top, front, strip) in cases {
+        let (positions, triangles) = box_with_split_edge(top, front, strip);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
+        assert_eq!(result.body.face_list().len(), 6, "{top:?} {front:?}");
+        assert_volume(&mut k, &mut { result.body }, 6000., 1e-6);
+    }
+}
+
+/// A strip joins sides, it fills nothing: the box split at 10 and 20 with the top's facet over 10
+/// to 30 missing stays open, though the strip runs along the gap. Open are that facet's sides to
+/// corner 6, from 10 and from 30, and the front's stretches 10 to 20 and 20 to 30, which no other
+/// facet with area runs: four edges.
+#[test]
+fn a_strip_beside_a_missing_facet_does_not_close_the_gap() {
+    let strip = [[0., 20., 10.], [10., 20., 30.]];
+    let (positions, mut triangles) = box_with_split_edge(&[10.], &[20.], &strip);
+    let corner = |x: f64| {
+        let p = Vec3::new(x, 0., 10.);
+        u32::try_from(positions.iter().position(|q| *q == p).unwrap()).unwrap()
+    };
+    let missing = [6, corner(10.), corner(30.)];
+    let before = triangles.len();
+    triangles.retain(|t| *t != missing);
+    assert_eq!(triangles.len(), before - 1);
+    let mut k = Kernel::default();
+    let error = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SolidError::MeshTopology {
+                open: 4,
+                nonmanifold: 0,
+                inconsistent: 0,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// A repaired mesh's strips are left as they are: the box whose strip closes above is refused for
+/// its open edges, and one without a strip still converts.
+#[test]
+fn strips_left_open_refuse_the_mesh_for_its_open_edges() {
+    let strip = [
+        [0., 18., 6.],
+        [6., 18., 24.],
+        [6., 24., 12.],
+        [12., 24., 30.],
+    ];
+    let (positions, triangles) = box_with_split_edge(&[6., 12.], &[18., 24.], &strip);
+    let mut k = Kernel::default();
+    let refused = reconstruct_leaving_strips_open(&mut k, &positions, &triangles, 0.05);
+    assert!(
+        matches!(
+            refused,
+            Err(ReconstructionError::Kernel(SolidError::MeshTopology {
+                open: 1..,
+                nonmanifold: 0,
+                ..
+            }))
+        ),
+        "{refused:?}"
+    );
+    let (positions, triangles) = box_with_split_edge(&[], &[], &[]);
+    let made = reconstruct_leaving_strips_open(&mut k, &positions, &triangles, 0.05).unwrap();
+    assert_eq!(made.body.face_list().len(), 6);
+    assert_volume(&mut k, &mut { made.body }, 6000., 1e-6);
+}
+
+/// The same box with its corner at `x = 12` raised 1 mm: the triangles there have area, so they
+/// are faces, not a strip. Moving a corner up 1 mm adds a third of the area, seen from above, of
+/// the loop of its neighbours `(30, 20)`, `(6, 0)`, `(24, 0)`, `(30, 0)`, which is 240 mm2:
+/// 80 mm3 more than the box.
+#[test]
+fn a_bent_edge_keeps_its_triangles() {
+    let (mut positions, triangles) = box_with_split_edge(
+        &[6., 12.],
+        &[18., 24.],
+        &[
+            [0., 18., 6.],
+            [6., 18., 24.],
+            [6., 24., 12.],
+            [12., 24., 30.],
+        ],
+    );
+    let raised = Vec3::new(12., 0., 10.);
+    for p in positions.iter_mut().filter(|p| **p == raised) {
+        p.z = 11.;
+    }
+    let mut k = Kernel::default();
+    let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
+    assert_volume(&mut k, &mut { result.body }, 6080., 1e-6);
 }
 
 /// A closed tetrahedron with a fin on one edge: two triangles on the same three corners, running
@@ -2620,4 +2814,493 @@ fn a_needle_folded_onto_its_neighbours_side_is_refused_as_facets() {
         assert_eq!(result.body.face_list().len(), 6, "{name}");
         assert_volume(&mut k, &mut { result.body }, 1000., 1e-6);
     }
+}
+
+/// Regression for #34774: a planar group of coplanar triangles whose boundary loops share a single
+/// vertex (outer loop touching a hole, or two holes touching each other) must be split into valid
+/// non-sharing faces so `faceted::build` succeeds with the exact mesh volume instead of failing
+/// validation with "Connected Face Loops: Face Loops must not share a Vertex".
+#[test]
+fn faceted_rebuilt_planar_face_splits_loops_sharing_a_vertex() {
+    let build_sheared_prism = |top_pts: &[(f64, f64)],
+                               bot_pts: &[(f64, f64)],
+                               top_tris: &[[usize; 3]],
+                               bot_tris: &[[usize; 3]],
+                               walls: &[(usize, usize, usize, usize)],
+                               h: f64,
+                               walls_first: bool|
+     -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let nb = bot_pts.len();
+        let mut positions = Vec::new();
+        for &(x, y) in bot_pts {
+            positions.push(Vec3::new(x, y, 0.0));
+        }
+        for &(x, y) in top_pts {
+            positions.push(Vec3::new(x, y, h));
+        }
+        let mut triangles = Vec::new();
+        for &[a, b, c] in bot_tris {
+            triangles.push([a as u32, c as u32, b as u32]);
+        }
+        let push_walls = |tris: &mut Vec<[u32; 3]>| {
+            for &(b0, b1, t0, t1) in walls {
+                tris.push([b0 as u32, b1 as u32, (nb + t1) as u32]);
+                tris.push([b0 as u32, (nb + t1) as u32, (nb + t0) as u32]);
+            }
+        };
+        let push_top = |tris: &mut Vec<[u32; 3]>| {
+            for &[a, b, c] in top_tris {
+                tris.push([(nb + a) as u32, (nb + b) as u32, (nb + c) as u32]);
+            }
+        };
+        if walls_first {
+            push_walls(&mut triangles);
+            push_top(&mut triangles);
+        } else {
+            push_top(&mut triangles);
+            push_walls(&mut triangles);
+        }
+        (positions, triangles)
+    };
+
+    // Case 1a: outer touches hole at (0, 0, 4) with outgoing neighbours indexed before incoming
+    // ones, so `face_loops` emits two distinct loops sharing vertex (0, 0, 4) and validation fails
+    // with "Connected Face Loops: Face Loops must not share a Vertex" (#34774).
+    // Square [0, 10] x [0, 10] minus diamond (0,0)-(5,2)-(7,7)-(2,5) (area = 21) -> vol = 79 * 4 = 316.
+    let c1a_top_pts = [
+        (0.0, 0.0),   // 0 (shared by outer and hole on z = 4)
+        (10.0, 0.0),  // 1 (outer outgoing: 0 -> 1)
+        (2.0, 5.0),   // 2 (hole outgoing:  0 -> 2)
+        (10.0, 10.0), // 3
+        (0.0, 10.0),  // 4 (outer incoming: 4 -> 0)
+        (7.0, 7.0),   // 5
+        (5.0, 2.0),   // 6 (hole incoming:  6 -> 0)
+    ];
+    let c1a_top_tris = [
+        [0, 1, 6],
+        [1, 3, 6],
+        [3, 5, 6],
+        [3, 4, 5],
+        [4, 2, 5],
+        [4, 0, 2],
+    ];
+    let c1_bot_pts = [
+        (0.0, 0.0),   // 0 (outer only on z = 0)
+        (10.0, 0.0),  // 1
+        (10.0, 10.0), // 2
+        (0.0, 10.0),  // 3
+        (6.0, 3.0),   // 4 (hole)
+        (8.0, 8.0),   // 5 (hole)
+        (3.0, 6.0),   // 6 (hole)
+        (1.0, 1.0),   // 7 (hole bottom-left, separated from outer (0, 0) by sqrt(2) mm)
+    ];
+    let c1_bot_tris = [
+        [0, 1, 7],
+        [1, 4, 7],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 3, 5],
+        [3, 6, 5],
+        [3, 7, 6],
+        [3, 0, 7],
+    ];
+    let c1a_walls = [
+        // Put the two walls leaving t0 (0->1 outer, 0->2 hole) first so `weld` indexes t0, t1, t2
+        // before t4 and t6, making `face_loops` emit two separate loops sharing t0 (#34774).
+        (0, 1, 0, 1),
+        (7, 6, 0, 2),
+        (1, 2, 1, 3),
+        (2, 3, 3, 4),
+        (3, 0, 4, 0),
+        (6, 5, 2, 5),
+        (5, 4, 5, 6),
+        (4, 7, 6, 0),
+    ];
+
+    // Case 1b: same geometry as 1a with incoming hole vertex indexed before outgoing hole vertex,
+    // so `face_loops` previously double-traced the outer loop across the shared vertex.
+    let c1b_top_pts = [
+        (0.0, 0.0),   // 0 (shared by outer and hole on z = 4)
+        (10.0, 0.0),  // 1
+        (10.0, 10.0), // 2
+        (0.0, 10.0),  // 3
+        (5.0, 2.0),   // 4
+        (7.0, 7.0),   // 5
+        (2.0, 5.0),   // 6
+    ];
+    let c1b_top_tris = [
+        [0, 1, 4],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 3, 5],
+        [3, 6, 5],
+        [3, 0, 6],
+    ];
+    let c1b_walls = [
+        (0, 1, 0, 1),
+        (1, 2, 1, 2),
+        (2, 3, 2, 3),
+        (3, 0, 3, 0),
+        (7, 6, 0, 6),
+        (6, 5, 6, 5),
+        (5, 4, 5, 4),
+        (4, 7, 4, 0),
+    ];
+
+    // Case 2: outer [0, 12] x [0, 10] with two diamond holes separated at z = 0 ((5.5, 5) and
+    // (6.5, 5)) that meet at the single vertex (6, 5, 4) on z = 4, with outgoing hole neighbours
+    // indexed before incoming ones so `face_loops` emits two hole loops sharing (6, 5, 4).
+    // Volume = (120 - 16) * 4 = 416.
+    let c2_top_pts = [
+        (6.0, 5.0),   // 0 (shared by both holes on z = 4)
+        (4.0, 3.0),   // 1 (left hole outgoing:  0 -> 1)
+        (8.0, 7.0),   // 2 (right hole outgoing: 0 -> 2)
+        (0.0, 0.0),   // 3
+        (6.0, 0.0),   // 4
+        (12.0, 0.0),  // 5
+        (12.0, 10.0), // 6
+        (6.0, 10.0),  // 7
+        (0.0, 10.0),  // 8
+        (2.0, 5.0),   // 9
+        (4.0, 7.0),   // 10 (left hole incoming:  10 -> 0)
+        (8.0, 3.0),   // 11 (right hole incoming: 11 -> 0)
+        (10.0, 5.0),  // 12
+    ];
+    let c2_top_tris = [
+        [3, 4, 1],
+        [4, 0, 1],
+        [4, 11, 0],
+        [4, 5, 11],
+        [3, 1, 9],
+        [3, 9, 8],
+        [8, 9, 10],
+        [8, 10, 7],
+        [7, 10, 0],
+        [7, 0, 2],
+        [7, 2, 6],
+        [5, 12, 11],
+        [5, 6, 12],
+        [6, 2, 12],
+    ];
+    let c2_bot_pts = [
+        (5.5, 5.0),   // 0  left hole right
+        (0.0, 0.0),   // 1
+        (6.0, 0.0),   // 2
+        (12.0, 0.0),  // 3
+        (12.0, 10.0), // 4
+        (6.0, 10.0),  // 5
+        (0.0, 10.0),  // 6
+        (1.5, 5.0),   // 7  left hole left
+        (3.5, 3.0),   // 8  left hole bottom
+        (3.5, 7.0),   // 9  left hole top
+        (8.5, 3.0),   // 10 right hole bottom
+        (10.5, 5.0),  // 11 right hole right
+        (8.5, 7.0),   // 12 right hole top
+        (6.5, 5.0),   // 13 right hole left (1 mm away from vertex 0)
+    ];
+    let c2_bot_tris = [
+        [1, 2, 8],
+        [2, 0, 8],
+        [2, 13, 0],
+        [2, 10, 13],
+        [2, 3, 10],
+        [1, 8, 7],
+        [1, 7, 6],
+        [6, 7, 9],
+        [6, 9, 5],
+        [5, 9, 0],
+        [5, 0, 13],
+        [5, 13, 12],
+        [5, 12, 4],
+        [3, 11, 10],
+        [3, 4, 11],
+        [4, 12, 11],
+    ];
+    let c2_walls = [
+        // Put the two hole walls leaving t0 (0->1 left hole, 0->2 right hole) first so `weld`
+        // indexes t0, t1, t2 before incoming hole vertices, making `face_loops` emit two hole
+        // loops sharing t0.
+        (0, 8, 0, 1),
+        (13, 12, 0, 2),
+        (1, 2, 3, 4),
+        (2, 3, 4, 5),
+        (3, 4, 5, 6),
+        (4, 5, 6, 7),
+        (5, 6, 7, 8),
+        (6, 1, 8, 3),
+        (8, 7, 1, 9),
+        (7, 9, 9, 10),
+        (9, 0, 10, 0),
+        (10, 13, 11, 0),
+        (12, 11, 2, 12),
+        (11, 10, 12, 11),
+    ];
+
+    // Case 3: three-way pinch — outer [0, 12] x [0, 12] plus TWO triangular holes all touching at
+    // the single vertex (0, 0, 4) (boundary out-degree 3 on z = 4), separated on z = 0 so the 3D
+    // mesh stays 2-manifold.
+    // Hole A on z = 4: (0,0)-(8,1)-(6,4) -> area = 0.5 * |8*4 - 1*6| = 13.
+    // Hole B on z = 4: (0,0)-(4,6)-(1,8) -> area = 0.5 * |4*8 - 6*1| = 13.
+    // Both holes are sheared uniformly by (+1, +1) (A) and (+0.5, +1.5) (B) on z = 0 -> same cross-
+    // sectional area 144 - 26 = 118 at every z, so exact volume = 118 * 4 = 472.
+    let c3_top_pts = [
+        (0.0, 0.0),   // 0 (shared by outer, hole A, and hole B on z = 4)
+        (12.0, 0.0),  // 1
+        (12.0, 12.0), // 2
+        (0.0, 12.0),  // 3
+        (8.0, 1.0),   // 4 hole A right
+        (6.0, 4.0),   // 5 hole A top
+        (4.0, 6.0),   // 6 hole B right
+        (1.0, 8.0),   // 7 hole B top
+    ];
+    let c3_top_tris = [
+        [0, 1, 4],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 6, 5],
+        [0, 5, 6],
+        [2, 3, 6],
+        [3, 7, 6],
+        [3, 0, 7],
+    ];
+    let c3_bot_pts = [
+        (0.0, 0.0),   // 0
+        (12.0, 0.0),  // 1
+        (12.0, 12.0), // 2
+        (0.0, 12.0),  // 3
+        (9.0, 2.0),   // 4 hole A right  (+1, +1)
+        (7.0, 5.0),   // 5 hole A top    (+1, +1)
+        (4.5, 7.5),   // 6 hole B right  (+0.5, +1.5)
+        (1.5, 9.5),   // 7 hole B top    (+0.5, +1.5)
+        (1.0, 1.0),   // 8 hole A corner (+1, +1)
+        (0.5, 1.5),   // 9 hole B corner (+0.5, +1.5)
+    ];
+    let c3_bot_tris = [
+        [0, 1, 8],
+        [1, 4, 8],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 6, 5],
+        [8, 5, 6],
+        [8, 6, 9],
+        [0, 8, 9],
+        [2, 3, 6],
+        [3, 7, 6],
+        [3, 9, 7],
+        [3, 0, 9],
+    ];
+    let c3_walls = [
+        // Put the three walls leaving t0 first so `weld` indexes all three outgoing neighbours first.
+        (0, 1, 0, 1),
+        (8, 5, 0, 5),
+        (9, 7, 0, 7),
+        (1, 2, 1, 2),
+        (2, 3, 2, 3),
+        (3, 0, 3, 0),
+        (5, 4, 5, 4),
+        (4, 8, 4, 0),
+        (7, 6, 7, 6),
+        (6, 9, 6, 0),
+    ];
+
+    for (name, (positions, triangles), want_vol) in [
+        (
+            "outer touches hole (two loops share vertex)",
+            build_sheared_prism(
+                &c1a_top_pts,
+                &c1_bot_pts,
+                &c1a_top_tris,
+                &c1_bot_tris,
+                &c1a_walls,
+                4.0,
+                true,
+            ),
+            316.0,
+        ),
+        (
+            "outer touches hole (incoming first)",
+            build_sheared_prism(
+                &c1b_top_pts,
+                &c1_bot_pts,
+                &c1b_top_tris,
+                &c1_bot_tris,
+                &c1b_walls,
+                4.0,
+                false,
+            ),
+            316.0,
+        ),
+        (
+            "two holes touch (two hole loops share vertex)",
+            build_sheared_prism(
+                &c2_top_pts,
+                &c2_bot_pts,
+                &c2_top_tris,
+                &c2_bot_tris,
+                &c2_walls,
+                4.0,
+                true,
+            ),
+            416.0,
+        ),
+        (
+            "three loops touch at one vertex (outer + two holes)",
+            build_sheared_prism(
+                &c3_top_pts,
+                &c3_bot_pts,
+                &c3_top_tris,
+                &c3_bot_tris,
+                &c3_walls,
+                4.0,
+                true,
+            ),
+            472.0,
+        ),
+    ] {
+        let mut dir_uses = std::collections::BTreeSet::new();
+        for &[a, b, c] in &triangles {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                assert!(
+                    dir_uses.insert((u, v)),
+                    "{name}: duplicate directed edge ({u}, {v})"
+                );
+            }
+        }
+        assert!(
+            dir_uses.iter().all(|&(u, v)| dir_uses.contains(&(v, u))),
+            "{name}: non-manifold directed edges"
+        );
+        let welded = weld(&positions, &triangles, 0.05).unwrap();
+        let mut k = Kernel::default();
+        let mut body = faceted::build(&mut k, &welded)
+            .unwrap_or_else(|e| panic!("{name}: faceted::build failed: {e:?}"));
+        assert_volume(&mut k, &mut body, want_vol, 1e-6);
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05)
+            .unwrap_or_else(|e| panic!("{name}: reconstruct failed: {e:?}"));
+        assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
+        assert_volume(&mut k, &mut { result.body }, want_vol, 1e-6);
+    }
+}
+
+/// `part` raised by `lift` and added to `mesh` as a shell of its own.
+fn add_shell(mesh: &mut TriMesh, part: &TriMesh, lift: f64) {
+    let n = u32::try_from(mesh.positions.len()).unwrap();
+    mesh.positions
+        .extend(part.positions.iter().map(|p| *p + Vec3::new(0., 0., lift)));
+    mesh.triangles
+        .extend(part.triangles.iter().map(|t| t.map(|i| i + n)));
+}
+
+/// A 20 x 20 x 2 plate with a twelve-sided post of radius 6 through or on it. The post's section
+/// is 12 / 2 · 6² · sin 30° = 108 mm², so the plate (800 mm³) and a post of height `h` that
+/// shares `s` of it with the plate hold 800 + 108 h − 108 s.
+#[test]
+fn a_post_through_a_plate_is_united_with_it() {
+    let plate = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    let outline = circular_points(Vec2::ZERO, 6., 12, 0.);
+    for (what, lift, height, shared) in [
+        ("level with the plate's far side", 0., 8., 2.),
+        ("out of both sides", -1., 8., 2.),
+        ("flush with both sides", 0., 2., 2.),
+        ("ending inside the plate", 1., 8., 1.),
+        ("standing on the plate", 2., 8., 0.),
+    ] {
+        let mut mesh = plate.clone();
+        add_shell(&mut mesh, &prism(&[&outline], height), lift);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+        assert!(!result.overlapping, "{what}");
+        let mut body = result.body;
+        assert_eq!(regions_and_shells(&mut k, &body), (2, 2), "{what}");
+        assert_volume(&mut k, &mut body, 800. + 108. * (height - shared), 1e-6);
+    }
+}
+
+/// The same plate and posts kept apart, as they were built before facets were united: a post out
+/// of both sides counts the 2 mm it shares with the plate twice, and only that is said to overlap.
+/// A post that ends 1 mm above the plate's underside is a boss, which the certified planes hold as
+/// one solid, before and since: it counts the 1 mm they share once.
+#[test]
+fn a_post_through_a_plate_stays_its_own_shell_when_asked() {
+    let plate = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    let outline = circular_points(Vec2::ZERO, 6., 12, 0.);
+    for (what, lift, counted, shared) in [
+        ("out of both sides", -1., 8., true),
+        ("ending inside the plate", 1., 7., false),
+        ("clear of the plate", 3., 8., false),
+    ] {
+        let mut mesh = plate.clone();
+        add_shell(&mut mesh, &prism(&[&outline], 8.), lift);
+        let mut k = Kernel::default();
+        let result = super::convert(
+            &mut k,
+            &mesh.positions,
+            &mesh.triangles,
+            0.05,
+            Strips::Close,
+            Overlaps::Keep,
+        )
+        .unwrap();
+        assert_eq!(result.overlapping, shared, "{what}");
+        let mut body = result.body;
+        let volume = native::volume(&mut k, &mut body).unwrap().unwrap();
+        let expected = 800. + 108. * counted;
+        assert!((volume - expected).abs() < 1e-6, "{what}: {volume}");
+    }
+}
+
+/// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box (180 mm³) from half its height, and one more
+/// box that meets one of them along an edge alone. The three stay the shells the mesh has, 18 faces,
+/// the material they share counted for each, and are said to overlap: designs saved by 0.72.0 name
+/// their faces so.
+/// - 6 x 6 x 4.5 (162 mm³) from z = 0.5, its corner on the first box's: 800 + 180 + 162 = 1142 mm³.
+/// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only:
+///   800 + 180 + 54 = 1034 mm³.
+#[test]
+fn parts_that_meet_along_an_edge_alone_stay_shells() {
+    let mut boxed = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    add_shell(&mut boxed, &prism(&[&rectangle(-6., -6., 6., 6.)], 5.), 1.);
+    for (what, part, lift, volume) in [
+        (
+            "two boxes corner to corner",
+            prism(&[&rectangle(0., 0., 6., 6.)], 4.5),
+            0.5,
+            800. + 180. + 162.,
+        ),
+        (
+            "a box on the plate's edge",
+            prism(&[&rectangle(10., -3., 3., 6.)], 3.),
+            -3.,
+            800. + 180. + 54.,
+        ),
+    ] {
+        let mut mesh = boxed.clone();
+        add_shell(&mut mesh, &part, lift);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+        assert!(result.overlapping, "{what}");
+        assert_eq!(result.kind, ReconstructionKind::Faceted, "{what}");
+        let mut body = result.body;
+        assert_eq!(body.face_list().len(), 18, "{what}");
+        let got = native::volume(&mut k, &mut body).unwrap().unwrap();
+        assert!((got - volume).abs() < 1e-6, "{what}: {got} of {volume}");
+    }
+}
+
+/// A 10 mm cube with a 6 mm cubic cavity (1000 − 216 = 784 mm³) and a 2 x 2 post from 2 mm
+/// below it to 3 mm into the cavity: the post's 28 mm³ share 2 x 2 x 2 = 8 mm³ with the wall,
+/// and the cavity stays one.
+#[test]
+fn a_post_through_the_wall_of_a_hollow_part_is_united_with_it() {
+    let mut mesh = prism(&[&rectangle(0., 0., 10., 10.)], 10.);
+    let mut cavity = prism(&[&rectangle(2., 2., 6., 6.)], 6.);
+    for t in &mut cavity.triangles {
+        t.swap(1, 2);
+    }
+    add_shell(&mut mesh, &cavity, 2.);
+    add_shell(&mut mesh, &prism(&[&rectangle(4., 4., 2., 2.)], 7.), -2.);
+    let mut k = Kernel::default();
+    let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+    assert!(!result.overlapping);
+    assert_volume(&mut k, &mut { result.body }, 784. + 28. - 8., 1e-6);
 }

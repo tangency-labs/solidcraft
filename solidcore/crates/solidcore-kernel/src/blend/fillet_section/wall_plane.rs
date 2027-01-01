@@ -1135,6 +1135,49 @@ mod tests {
         assert!(proved_far <= far.bound());
     }
 
+    /// Proved once, a round's net and each of its spans are read back: the same bits as proved
+    /// again, and as a kernel without a memo proves. Another target, and another radius, are proofs
+    /// of their own.
+    #[test]
+    fn the_same_round_is_proved_once() {
+        use super::super::recertify::{net_of_definition, recertify};
+        use crate::geom::certificates::lock;
+        let (mut k, faces, inputs) = blob_round();
+        let pb = built(&k, &faces, &inputs);
+        let ran = |k: &Kernel| lock(k).counts().1;
+        let target = pb.bound();
+
+        let net = recertify(&k, &pb).unwrap();
+        let (_, spans) = net_of_definition(&k, &pb, target).unwrap();
+        let first = ran(&k);
+        assert!(first > 1, "the net and its spans were proved: {first}");
+        assert_eq!(recertify(&k, &pb).unwrap().to_bits(), net.to_bits());
+        let again = net_of_definition(&k, &pb, target).unwrap().1;
+        assert_eq!(again.to_bits(), spans.to_bits());
+        assert_eq!(ran(&k), first, "nothing was proved a second time");
+
+        net_of_definition(&k, &pb, 0.5 * target).unwrap();
+        let other_target = ran(&k);
+        assert!(other_target > first, "another target is another proof");
+        let mut wider = pb.clone();
+        wider.def.offsets = [2.0 * wider.def.offsets[0], 2.0 * wider.def.offsets[1]];
+        // (this net is not that round's: it is proved, or refused, but never read back)
+        assert_ne!(
+            recertify(&k, &wider).ok().map(f64::to_bits),
+            Some(net.to_bits())
+        );
+
+        k.memoize_curve_caches = false;
+        assert_eq!(recertify(&k, &pb).unwrap().to_bits(), net.to_bits());
+        let fresh = net_of_definition(&k, &pb, target).unwrap().1;
+        assert_eq!(fresh.to_bits(), spans.to_bits());
+        assert_eq!(
+            ran(&k),
+            other_target,
+            "a kernel without a memo keeps nothing"
+        );
+    }
+
     #[test]
     fn small_closed_form_round_moved_far_from_origin_recertifies() {
         let (k, faces, inputs) = blob_round();

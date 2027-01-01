@@ -16,8 +16,8 @@ sha2 = { workspace = true }
 
 # NSURL's bookmark API (src/macos.rs); both already in the tree through eframe, winit and rfd.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL"] }
+objc2 = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true, default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSString", "NSURL"] }
 
 # The workspace lints, except unsafe_code: denied, not forbidden, so that src/macos.rs can allow
 # it: resolving a bookmark and starting its access have no safe API in objc2-foundation. Keep the

@@ -1,6 +1,6 @@
 //! Contract and reply types for `inspect.machinability` in `cmd/machinability.rs` (#24119).
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use super::types::{Direction3, StringList};
@@ -20,6 +20,11 @@ pub enum Machine {
     ThreePlusTwo,
     #[serde(rename = "5axis")]
     FiveAxis,
+}
+
+/// A number above 0 and at most 1e6 (null as left out): what `max_ld_ratio` takes.
+fn above_zero_to_a_million(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1000000.0})
 }
 
 /// `inspect.machinability`: check whether bodies can be milled, and which cutters their inside
@@ -47,14 +52,17 @@ pub struct MachinabilityParams {
     /// concave round under it, and a sharp inside corner (radius 0), are reported. Only
     /// corners whose axis runs along a setup count.
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1000000.0))]
     pub min_internal_radius_mm: Option<f64>,
     /// The largest cutter reach over diameter, depth / (2 × radius), above 0 and at most 1e6
     /// (default 5): a deeper round is reported.
     #[serde(default)]
+    #[schemars(schema_with = "above_zero_to_a_million")]
     pub max_ld_ratio: Option<f64>,
     /// The thinnest wall, in mm from 0 to 1e6 (default 1.5). Thin-wall detection is limited
     /// to two opposite parallel planar faces with material between them.
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1000000.0))]
     pub min_wall_mm: Option<f64>,
     /// The shop's cutter diameters in mm, at most 256, each above 0 (default none): each
     /// inside radius R is matched to the largest cutter of at most 2 R, and the radii that
@@ -100,6 +108,22 @@ pub struct FaceRef {
     pub body: String,
     /// The face's index in the body.
     pub face: usize,
+}
+
+/// A face the undercut test did not judge: only planes and cylinders are judged, so a face on
+/// any other surface is neither reached nor an undercut.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnjudgedFace {
+    /// The body's name.
+    pub body: String,
+    /// The face's index in the body.
+    pub face: usize,
+    /// The kind of its surface: `cone`, `sphere`, `torus`, `spline`, `revolution`, `blend` or
+    /// `sweep` (`plane` or `cylinder` for one with no shell side or boundary to read).
+    pub surface: String,
+    /// A point on the face's boundary, near its middle (left out for a face with no boundary).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<[f64; 3]>,
 }
 
 /// One finding.
@@ -213,8 +237,11 @@ pub struct Summary {
     pub narrow_gaps: usize,
     /// `no_matching_tool` findings.
     pub no_matching_tools: usize,
-    /// Whether every face is reached from at least one setup (no undercut).
+    /// Whether every judged face is reached from at least one setup (no undercut). Only planes
+    /// and cylinders are judged: see `unjudged_faces`.
     pub machinable_in_setups: bool,
+    /// The faces not judged for undercuts (the length of `unjudged_faces`).
+    pub unjudged_faces: usize,
 }
 
 /// `inspect.machinability`'s reply.
@@ -242,6 +269,14 @@ pub struct Machinability {
     pub internal_radii: Vec<RadiusGroup>,
     /// The cutters the radii ask for.
     pub tool_rationalization: ToolRationalization,
+    /// The faces the undercut test did not judge, bodies in order: only planes and cylinders are
+    /// judged, so a cone, sphere, torus or spline face is listed here and never reported as an
+    /// undercut, whatever `summary.machinable_in_setups` says.
+    pub unjudged_faces: Vec<UnjudgedFace>,
+    /// Cautions about what the check could not see. With no body named, one line names the shown
+    /// mesh and surface bodies it left out (the first ten, then a count). One line when
+    /// `unjudged_faces` is not empty.
+    pub warnings: Vec<String>,
     /// The findings counted.
     pub summary: Summary,
 }

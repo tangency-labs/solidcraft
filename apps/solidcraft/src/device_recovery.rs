@@ -1,5 +1,5 @@
 //! A lost graphics device on our own window runner (`own_runner`): instead of closing and
-//! starting again (`device_lost`, what eframe's runner still does), the app asks the runner for a
+//! starting again (`device_lost`), the app asks the runner for a
 //! new device for the same windows (`solidcraft_window_gpu::recovery`) and builds the 3D view's
 //! pipelines, the blur and the pictures on it again, the same way it did at the start. The
 //! designs, their undo history, the selection and every open dialog stay as they were: nothing of
@@ -25,7 +25,7 @@ pub struct Inputs {
 /// The app's side of recovering a lost device.
 #[derive(Default)]
 pub struct Recovery {
-    /// The runner's request handle; `None` on eframe's runner, which can't make a new device.
+    /// The runner's request handle; `None` once no new device could be made.
     pub reset: Option<DeviceReset>,
     /// Makes the software renderer's device setup (`wgpu_options(true, ..)`), for the fallback;
     /// made only when a device is lost.

@@ -335,6 +335,39 @@ pub struct NotifyRecords {
     /// [`Self::take_visits`] last ran (a tally for `Kernel::work_counters`; no result
     /// reads it).
     visits: u64,
+    /// What was written since [`Self::undo_point`], if a log runs. No part of the
+    /// store's value: a copy starts without one.
+    undo: RecordsUndo,
+}
+
+/// A [`NotifyRecords`] as it was before an edit ([`NotifyRecords::undo_point`]): the copy an
+/// edit inside another one's undo log takes, or `None` for the log the store holds.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct RecordsPoint(Option<Box<NotifyRecords>>);
+
+/// The undo log of a [`NotifyRecords`], if one runs ([`NotifyRecords::undo_point`]).
+#[derive(Debug, Default)]
+struct RecordsUndo(Option<Box<RecordsLog>>);
+
+impl Clone for RecordsUndo {
+    /// No log: the copy is another store.
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+/// A [`NotifyRecords`] as it was when its undo log began: each record written since, and
+/// every other field whole (the bookkeeping of what is checked, seeded and changed).
+#[derive(Debug)]
+struct RecordsLog {
+    /// Each record written since, by its key; `None` for a key that had none.
+    records: BTreeMap<ObjectKey, Option<Topology>>,
+    progress: Vec<SeedProgress>,
+    changed: Vec<ObjectKey>,
+    all_changed: bool,
+    mark: Option<ReseedMark>,
+    visits: u64,
 }
 
 /// What a [`NotifyRecords`] was last made exact for (not upstream): a default record for
@@ -455,6 +488,7 @@ impl From<BTreeMap<ObjectKey, Topology>> for NotifyRecords {
             all_changed,
             mark: None,
             visits: 0,
+            undo: RecordsUndo::default(),
         }
     }
 }
@@ -484,13 +518,85 @@ impl NotifyRecords {
     }
 
     /// The visits noted since this last ran ([`Self::note_visits`]).
-    pub(crate) fn take_visits(&mut self) -> u64 {
+    pub fn take_visits(&mut self) -> u64 {
         std::mem::take(&mut self.visits)
+    }
+
+    /// A point to come back to if the edit that follows is refused ([`Self::settle_undo`]):
+    /// an undo log that keeps each record as it was before its first write, or inside
+    /// another one a copy of the store.
+    pub(crate) fn undo_point(&mut self) -> RecordsPoint {
+        if self.undo.0.is_some() {
+            return RecordsPoint(Some(Box::new(self.clone())));
+        }
+        self.undo.0 = Some(Box::new(RecordsLog {
+            records: BTreeMap::new(),
+            progress: self.progress.clone(),
+            changed: self.changed.clone(),
+            all_changed: self.all_changed,
+            mark: self.mark.clone(),
+            visits: self.visits,
+        }));
+        RecordsPoint(None)
+    }
+
+    /// Ends the edit `point` was taken for: with `keep` its writes stand, else the store is
+    /// again what it was at `point`. The number of records copied to be able to.
+    pub(crate) fn settle_undo(&mut self, point: RecordsPoint, keep: bool) -> usize {
+        if let RecordsPoint(Some(saved)) = point {
+            let copied = saved.map.len();
+            if !keep {
+                // (the log under way goes on: what it has not kept was not written since it
+                // began, so the copy, taken after, holds it as it was)
+                let undo = std::mem::take(&mut self.undo);
+                *self = *saved;
+                self.undo = undo;
+            }
+            return copied;
+        }
+        let Some(log) = self.undo.0.take() else {
+            return 0;
+        };
+        let copied = log.records.len();
+        if !keep {
+            for (key, record) in log.records {
+                match record {
+                    Some(record) => self.map.insert(key, record),
+                    None => self.map.remove(&key),
+                };
+            }
+            self.progress = log.progress;
+            self.changed = log.changed;
+            self.all_changed = log.all_changed;
+            self.mark = log.mark;
+            self.visits = log.visits;
+        }
+        copied
+    }
+
+    /// Keeps the record of `key` as it is for a running undo log, before a write to it.
+    fn keep_record(&mut self, key: ObjectKey) {
+        if let Some(log) = self.undo.0.as_deref_mut() {
+            log.records
+                .entry(key)
+                .or_insert_with(|| self.map.get(&key).copied());
+        }
+    }
+
+    /// Keeps every record as it is for a running undo log, before a write that may reach
+    /// any of them.
+    fn keep_every_record(&mut self) {
+        if let Some(log) = self.undo.0.as_deref_mut() {
+            for (&key, record) in &self.map {
+                log.records.entry(key).or_insert(Some(*record));
+            }
+        }
     }
 
     /// Remembers that the record of `key` may change. Past one entry per record the list
     /// is dropped for a full reset, so a store that is never reset stays bounded.
     fn note_changed(&mut self, key: ObjectKey) {
+        self.keep_record(key);
         if self.all_changed {
             return;
         }
@@ -524,12 +630,14 @@ impl NotifyRecords {
     pub fn values_mut(
         &mut self,
     ) -> std::collections::btree_map::ValuesMut<'_, ObjectKey, Topology> {
+        self.keep_every_record();
         self.all_changed = true;
         self.map.values_mut()
     }
 
     /// Removes the record of `key`.
     pub fn remove(&mut self, key: &ObjectKey) -> Option<Topology> {
+        self.keep_record(*key);
         self.progress.clear();
         self.mark = None;
         self.map.remove(key)
@@ -537,6 +645,7 @@ impl NotifyRecords {
 
     /// Keeps the records `keep` accepts (it may also change them).
     pub fn retain(&mut self, keep: impl FnMut(&ObjectKey, &mut Topology) -> bool) {
+        self.keep_every_record();
         self.progress.clear();
         self.all_changed = true;
         self.mark = None;
@@ -545,6 +654,7 @@ impl NotifyRecords {
 
     /// Removes every record.
     pub fn clear(&mut self) {
+        self.keep_every_record();
         self.progress.clear();
         self.changed.clear();
         self.all_changed = false;
@@ -560,6 +670,7 @@ impl NotifyRecords {
     /// access) are reset; the others are default already. The key sets are matched in
     /// one ascending walk of both.
     pub(crate) fn reset_to_keys(&mut self, keys: &[ObjectKey]) {
+        self.keep_every_record();
         self.forget_seeding();
         // (the records reset, then the one walk of the records and of `keys`)
         let reset = if self.all_changed {
@@ -602,6 +713,7 @@ impl NotifyRecords {
             self.map.remove(&key);
         }
         for key in new {
+            self.keep_record(key);
             self.map.insert(key, Topology::default());
         }
     }
@@ -625,6 +737,7 @@ impl NotifyRecords {
     /// Gives `key` a default record when `live`, else none: a step of a reset after
     /// [`Self::changed_since`], so nothing is noted and the mark is kept.
     pub(crate) fn settle(&mut self, key: ObjectKey, live: bool) {
+        self.keep_record(key);
         if live {
             self.map.insert(key, Topology::default());
         } else {
@@ -640,7 +753,7 @@ impl NotifyRecords {
         self.changed.clear();
         self.all_changed = false;
         self.forget_seeding();
-        if let Some((_, progress)) = self.progress_for(mark.scheme.clone(), instance) {
+        if let Some(progress) = self.progress_for(mark.scheme.clone(), instance) {
             progress.seeded_to = mark.slots;
         }
         self.mark = Some(mark);
@@ -653,32 +766,29 @@ impl NotifyRecords {
         }
     }
 
-    /// The records and the progress kept for `id` on the B-rep value `instance` (made
-    /// empty if there is none), for `topology::brep::p3`'s per-edit check and seeding,
-    /// which only adds records.
+    /// The progress kept for `id` on the B-rep value `instance` (made empty if there is
+    /// none), for `topology::brep::p3`'s per-edit check and seeding.
     pub(crate) fn progress_for(
         &mut self,
         id: Vec<u64>,
         instance: Arc<()>,
-    ) -> Option<(&mut BTreeMap<ObjectKey, Topology>, &mut SeedProgress)> {
+    ) -> Option<&mut SeedProgress> {
         // (a value only the store still names is gone: its progress is never used again)
         self.progress.retain(|p| Arc::strong_count(&p.instance) > 1);
         let at = self
             .progress
             .iter()
             .position(|p| p.id == id && Arc::ptr_eq(&p.instance, &instance));
-        let Self { map, progress, .. } = self;
-        let p = if let Some(at) = at {
-            progress.get_mut(at)
+        if let Some(at) = at {
+            self.progress.get_mut(at)
         } else {
-            progress.push(SeedProgress {
+            self.progress.push(SeedProgress {
                 id,
                 instance,
                 ..SeedProgress::default()
             });
-            progress.last_mut()
-        };
-        Some((map, p?))
+            self.progress.last_mut()
+        }
     }
 }
 
@@ -1608,6 +1718,58 @@ mod tests {
 
     fn pool(n: u64) -> NotifyRecords {
         (0..n).map(|k| (ObjectKey(k), Topology::new())).collect()
+    }
+
+    /// A refused edit's undo point leaves the store as it was, whichever way its records were
+    /// written, and one inside another leaves the outer one able to.
+    #[test]
+    fn an_undo_point_puts_the_records_back() {
+        let marked = |f: u64| {
+            let mut t = Topology::new();
+            t.flags = f;
+            t
+        };
+        let write = |s: &mut NotifyRecords| {
+            s.or_default(ObjectKey(1)).flags = 7;
+            *s.or_default(ObjectKey(20)) = marked(2);
+            s.insert(ObjectKey(2), marked(3));
+            s.remove(&ObjectKey(3));
+            s.settle(ObjectKey(4), false);
+        };
+        let bulk: [fn(&mut NotifyRecords); 4] = [
+            |s| s.values_mut().for_each(|t| t.flags = 9),
+            |s| s.retain(|k, _| k.0 % 2 == 0),
+            NotifyRecords::clear,
+            |s| s.reset_to_keys(&[ObjectKey(5), ObjectKey(30)]),
+        ];
+        let mut s = pool(10);
+        s.settle(ObjectKey(9), true);
+        let before = format!("{s:?}");
+        let point = s.undo_point();
+        write(&mut s);
+        assert_eq!(s.settle_undo(point, false), 5);
+        assert_eq!(format!("{s:?}"), before);
+        for bulk in bulk {
+            let point = s.undo_point();
+            write(&mut s);
+            let here = s.clone();
+            // inside: put back, then kept
+            for keep in [false, true] {
+                let inner = s.undo_point();
+                bulk(&mut s);
+                assert_ne!(s, here);
+                s.settle_undo(inner, keep);
+                assert_eq!(s != here, keep);
+            }
+            write(&mut s);
+            s.settle_undo(point, false);
+            assert_eq!(format!("{s:?}"), before);
+        }
+        let point = s.undo_point();
+        write(&mut s);
+        s.settle_undo(point, true);
+        assert_eq!(s.get(&ObjectKey(1)), Some(&marked(7)));
+        assert_eq!((s.get(&ObjectKey(3)), s.len()), (None, 9));
     }
 
     #[test]

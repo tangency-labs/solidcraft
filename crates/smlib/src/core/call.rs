@@ -36,12 +36,24 @@ pub(crate) fn ops<T>(call: &'static str, f: impl FnOnce() -> solidcore_ops::Resu
 /// [`ops`] for a call that reads the bodies `inputs`: should it fail while a dump folder is set,
 /// they are left there. They are the caller's bodies, not the copies a consuming call is handed.
 pub(crate) fn ops_on<T>(call: &'static str, inputs: super::dump::Inputs<'_>, f: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
-    ops_as(call, inputs, error, f)
+    ops_once(call, inputs, error, f)
 }
 
 /// [`ops_on`] for a family whose refusals this crate has kinds of its own for: `kind` gives
 /// solidcore-ops' error as this crate's (the family's kinds, then [`error`] for the rest).
+/// Refused with a crossing the kernel added, `f` is run once more without
+/// ([`solidcore_ops::session::settling_crossings`]).
 pub(crate) fn ops_as<T>(
+    call: &'static str,
+    inputs: super::dump::Inputs<'_>,
+    kind: fn(&'static str, solidcore_ops::Error, Option<String>) -> Error,
+    f: impl FnMut() -> solidcore_ops::Result<T>,
+) -> Result<T> {
+    ops_once(call, inputs, kind, || solidcore_ops::session::settling_crossings(f))
+}
+
+/// [`ops_as`] for a call that takes its bodies, so cannot be run again.
+pub(crate) fn ops_once<T>(
     call: &'static str,
     inputs: super::dump::Inputs<'_>,
     kind: fn(&'static str, solidcore_ops::Error, Option<String>) -> Error,
@@ -80,7 +92,9 @@ pub(crate) fn ops_as<T>(
 /// other as [`Error::Solidcore`] with the call's name before it. Where the call failed with a
 /// kernel error, the text is the kernel's own statement of it (`detail`,
 /// [`solidcore_ops::session::take_failure_detail`]), exactly as a kernel error of a call this
-/// crate runs itself reads; else it is solidcore-ops' statement of its error.
+/// crate runs itself reads; else it is solidcore-ops' statement of its error. A call out of fuel
+/// keeps its type ([`Error::Refused`]): it is stopped work, no answer about its input
+/// ([`Error::is_stopped`]).
 pub(crate) fn error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     // A body whose solid test is named is the same refusal to this crate's callers. The
@@ -95,10 +109,17 @@ pub(crate) fn error(call: &'static str, e: solidcore_ops::Error, detail: Option<
         Ops::Exception => Error::Exception,
         Ops::NotOneFoot { found } => Error::NotOneFoot { found },
         Ops::Cancelled => Error::Cancelled(call),
+        e @ Ops::OutOfFuel { .. } => Error::Refused(e),
         Ops::Internal(what) => Error::Internal(what),
-        e => Error::Solidcore(match detail {
-            Some(kernel) => format!("{call}: {kernel}"),
-            None => format!("{call}: {e}"),
-        }),
+        e => {
+            let words = match detail {
+                Some(kernel) => format!("{call}: {kernel}"),
+                None => format!("{call}: {e}"),
+            };
+            match e {
+                Ops::SolidLeaks { by_rule } => Error::SolidLeaks { by_rule, words },
+                _ => Error::Solidcore(words),
+            }
+        }
     }
 }

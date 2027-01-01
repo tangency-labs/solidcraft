@@ -633,7 +633,7 @@ pub fn iges_126_curve(entity: &Entity126<'_>) -> Result<Curve> {
 /// knots are corrected with [`correct_surface_knots`].
 ///
 /// Errors with [`NurbsFailure::Degree`] for a degree outside `1..=MAX_DEGREE`,
-/// [`NurbsFailure::Weight`] for a weight outside `[WEIGHT_MIN, WEIGHT_MAX]`,
+/// [`NurbsFailure::Weight`] for a weight outside `[WEIGHT_MIN, WEIGHT_MAX]` or NaN,
 /// [`NurbsFailure::Knots`] from [`validate`] (u first), and as [`clamp_surface`] /
 /// [`correct_surface_knots`]; with `InvalidInput` when an array is shorter than the
 /// indices and degrees say.
@@ -681,7 +681,8 @@ pub fn iges_128_surface(entity: &Entity128<'_>) -> Result<Surface> {
     let mut rat = false;
     for row in w {
         for &wij in row.get(..=mm).unwrap_or(&[]) {
-            if wij < WEIGHT_MIN || wij > WEIGHT_MAX {
+            // `contains` is false for NaN, which upstream's `w < MIN || w > MAX` let through
+            if !(WEIGHT_MIN..=WEIGHT_MAX).contains(&wij) {
                 return Err(SolidError::nurbs(OP_128, NurbsFailure::Weight));
             }
             if wij != w00 {
@@ -888,6 +889,45 @@ mod tests {
         assert_eq!(sur.u_knots(), &[2.0, 2.0, 2.0, 3.0, 3.0, 3.0]);
         assert_eq!(sur.v_knots(), &t);
         assert_eq!(sur.indices().n, 2);
+    }
+
+    /// A NaN weight is outside `[WEIGHT_MIN, WEIGHT_MAX]` like any other bad weight
+    /// (#35667): `w < MIN || w > MAX` is false for NaN, so it used to build a NaN net.
+    #[test]
+    fn surface_128_refuses_a_nan_weight() {
+        let s = [0.0, 0.0, 1.0, 1.0];
+        let pts: Vec<Vec<Vec3>> = (0..2)
+            .map(|i| {
+                (0..2)
+                    .map(|j| Vec3::new(f64::from(i), f64::from(j), 0.0))
+                    .collect()
+            })
+            .collect();
+        let build = |w: &[Vec<f64>]| {
+            iges_128_surface(&Entity128 {
+                k1: 1,
+                k2: 1,
+                m1: 1,
+                m2: 1,
+                s: &s,
+                t: &s,
+                w,
+                pts: &pts,
+                u: [0.0, 1.0],
+                v: [0.0, 1.0],
+            })
+        };
+        assert!(build(&[vec![1.0, 2.0], vec![1.0, 1.0]]).is_ok());
+        for w in [
+            vec![vec![1.0, f64::NAN], vec![1.0, 1.0]],
+            vec![vec![f64::NAN; 2]; 2],
+        ] {
+            assert_eq!(
+                build(&w).err().and_then(|e| e.nurbs_failure().copied()),
+                Some(NurbsFailure::Weight),
+                "{w:?}"
+            );
+        }
     }
 
     #[test]

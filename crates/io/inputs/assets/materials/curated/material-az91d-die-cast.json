@@ -1,0 +1,126 @@
+{
+  "id": "material-az91d-die-cast",
+  "look": null,
+  "card": {
+    "schema_version": 2,
+    "designation": "AZ91D (die cast)",
+    "family": "metal",
+    "description": "Dynacast's values, process \"Hot-Chamber Die Casting\"; Dynacast's page prints no basis word. Its density, conductivity and expansion are printed in US units (lb/in³, BTU/h·ft·°F with the international table BTU, µin/in°F) and converted exactly; each state quotes the printed value.",
+    "designations": [
+      "AZ91D"
+    ],
+    "sources": [
+      {
+        "id": "NEW-22",
+        "title": "Dynacast, \"Die Casting Material Selector\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from Dynacast's public page; the page is not copied or redistributed.",
+        "reference": "https://www.dynacast.com/metals/metal-selector-tool"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 234421747.967712
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; heading \"Tensile Strength\"; Hot-Chamber Die Casting; printed \"34\" PSI x 10³"
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 158579417.742864
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Yield Strength (0.2%)\"; Hot-Chamber Die Casting; printed \"23\" PSI x 10³"
+        }
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 63
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Hot-Chamber Die Casting; scale printed \"Brinell (HB)\""
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.03
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Hot-Chamber Die Casting; printed \"% in 50mm\""
+        }
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1826.873710873406
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; printed \"0.066\" lb/in³, converted exactly; no temperature printed"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            72.34470905432414,
+            72.34470905432414,
+            72.34470905432414
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; printed \"41.8\" BTU/h∙ft∙°F (international table BTU, converted exactly); no temperature printed"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000252,
+            0.0000252,
+            0.0000252
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-22",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; printed \"14\" µin/in°F, converted exactly; no temperature printed"
+        }
+      }
+    ]
+  }
+}

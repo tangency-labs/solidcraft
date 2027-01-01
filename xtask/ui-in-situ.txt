@@ -87,7 +87,6 @@ crates/ui-egui/src/file_load.rs::show
 crates/ui-egui/src/file_load.rs::show_import_question
 crates/ui-egui/src/file_load.rs::show_refusal
 crates/ui-egui/src/forms_prototype.rs::repair_prompt
-crates/ui-egui/src/forms_prototype.rs::show
 crates/ui-egui/src/forms_prototype/tool_panel.rs::show
 crates/ui-egui/src/help.rs::about
 crates/ui-egui/src/help.rs::connect
@@ -130,7 +129,6 @@ crates/ui-egui/src/prefs/interface.rs::appearance
 crates/ui-egui/src/prefs/interface.rs::layout
 crates/ui-egui/src/prefs/mouse3d.rs::show
 crates/ui-egui/src/prefs/navbar.rs::show
-crates/ui-egui/src/prefs/navigation.rs::show
 crates/ui-egui/src/prefs/panel_layout.rs::confirm
 crates/ui-egui/src/prefs/panel_layout.rs::show
 crates/ui-egui/src/prefs/pen.rs::show

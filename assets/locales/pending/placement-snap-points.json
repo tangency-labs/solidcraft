@@ -1,0 +1,85 @@
+{
+  "en": {
+    "pick_snap.all": "All",
+    "pick_snap.centers": "Centers",
+    "pick_snap.ends": "Ends and corners",
+    "pick_snap.filter": "Snap points",
+    "pick_snap.held": "Snap points held",
+    "pick_snap.hold": "Hold {key} to keep these points",
+    "pick_snap.middles": "Midpoints",
+    "pick_snap.through": "Pick through bodies with {key}"
+  },
+  "ar": {
+    "pick_snap.all": "الكل",
+    "pick_snap.centers": "المراكز",
+    "pick_snap.ends": "النهايات والزوايا",
+    "pick_snap.filter": "نقاط الالتقاط",
+    "pick_snap.held": "تم تثبيت نقاط الالتقاط",
+    "pick_snap.hold": "اضغط مطولًا على {key} لتثبيت هذه النقاط",
+    "pick_snap.middles": "نقاط المنتصف",
+    "pick_snap.through": "التقاط عبر الأجسام باستخدام {key}"
+  },
+  "de": {
+    "pick_snap.all": "Alle",
+    "pick_snap.centers": "Mittelpunkte",
+    "pick_snap.ends": "Enden und Ecken",
+    "pick_snap.filter": "Fangpunkte",
+    "pick_snap.held": "Fangpunkte fixiert",
+    "pick_snap.hold": "{key} halten, um diese Punkte zu fixieren",
+    "pick_snap.middles": "Mittelstellen",
+    "pick_snap.through": "Mit {key} durch Körper wählen"
+  },
+  "he": {
+    "pick_snap.all": "הכול",
+    "pick_snap.centers": "מרכזים",
+    "pick_snap.ends": "קצוות ופינות",
+    "pick_snap.filter": "נקודות הצמדה",
+    "pick_snap.held": "נקודות ההצמדה נעולות",
+    "pick_snap.hold": "יש להחזיק את {key} כדי לנעול את הנקודות האלה",
+    "pick_snap.middles": "נקודות אמצע",
+    "pick_snap.through": "בחירה דרך גופים עם {key}"
+  },
+  "ja": {
+    "pick_snap.all": "すべて",
+    "pick_snap.centers": "中心",
+    "pick_snap.ends": "端点と角",
+    "pick_snap.filter": "スナップ点",
+    "pick_snap.held": "スナップ点を固定中",
+    "pick_snap.hold": "{key} を押したままにするとスナップ点を固定",
+    "pick_snap.middles": "中点",
+    "pick_snap.through": "{key} でボディを透過して選択"
+  },
+  "ko": {
+    "pick_snap.all": "모두",
+    "pick_snap.centers": "중심",
+    "pick_snap.ends": "끝점 및 모서리",
+    "pick_snap.filter": "스냅점",
+    "pick_snap.held": "스냅점 고정됨",
+    "pick_snap.hold": "{key} 키를 누르고 있으면 이 점들이 고정됩니다",
+    "pick_snap.middles": "중점",
+    "pick_snap.through": "{key} 키로 바디를 통과해 선택"
+  },
+  "vi": {
+    "pick_snap.all": "Tất cả",
+    "pick_snap.centers": "Tâm",
+    "pick_snap.ends": "Đầu mút và góc",
+    "pick_snap.filter": "Điểm bắt dính",
+    "pick_snap.held": "Đã giữ các điểm bắt dính",
+    "pick_snap.hold": "Giữ {key} để giữ các điểm này",
+    "pick_snap.middles": "Trung điểm",
+    "pick_snap.through": "Chọn xuyên qua vật thể bằng {key}"
+  },
+  "zh": {
+    "pick_snap.all": "全部",
+    "pick_snap.centers": "中心",
+    "pick_snap.ends": "端点和角点",
+    "pick_snap.filter": "捕捉点",
+    "pick_snap.held": "捕捉点已锁定",
+    "pick_snap.hold": "按住 {key} 锁定这些点",
+    "pick_snap.middles": "中点",
+    "pick_snap.through": "按住 {key} 穿透实体拾取"
+  },
+  "en-GB": {
+    "pick_snap.centers": "Centres"
+  }
+}

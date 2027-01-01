@@ -77,6 +77,13 @@ pub(crate) fn active_id(app: &SolveApp) -> Option<&str> {
     app.plugin_workspaces.active.as_ref().map(|workspace| workspace.id.as_str())
 }
 
+/// The name of the tab its own ribbon shows, while a plugin workspace is shown.
+pub(crate) fn ribbon_tab(app: &SolveApp) -> Option<&str> {
+    let workspace = app.plugin_workspaces.active.as_ref()?;
+    let index = app.plugin_workspaces.tabs.get(&workspace.id).copied().unwrap_or_default();
+    workspace.spec.ribbon.get(index).map(|tab| tab.name.as_str())
+}
+
 pub(crate) fn previous_layout_id(app: &SolveApp) -> Option<&WorkspaceId> {
     app.plugin_workspaces.previous.as_ref().map(|(_, layout)| layout)
 }
@@ -85,13 +92,29 @@ pub(crate) fn builtin_available(app: &SolveApp, panel: &str) -> bool {
     app.plugin_workspaces.active.as_ref().is_none_or(|workspace| workspace.spec.builtin_panels.iter().any(|id| id == panel))
 }
 
-/// Whether the plugin panel may open in the current layout. A plugin workspace shows exactly the
-/// panels it places; built-in workspaces open every declared panel as usual.
-pub(crate) fn panel_allowed(app: &SolveApp, plugin: &str, panel: &str) -> bool {
-    app.plugin_workspaces
-        .active
-        .as_ref()
-        .is_none_or(|workspace| workspace.plugin.id == plugin && workspace.spec.panels.iter().any(|(_, ids)| ids.iter().any(|id| id == panel)))
+/// How a plugin panel participates in the current workspace layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelAccess {
+    /// Built-in workspace, or placed in the active plugin workspace: opens when initially visible
+    /// and follows `show-panel` requests.
+    Placed,
+    /// Belongs to the active plugin workspace's plugin, but is not in its `panels` placements:
+    /// stays closed on entry and opens or closes only when the plugin calls `show-panel`.
+    OnDemand,
+    /// Belongs to another plugin while a plugin workspace is active: stays out of this workspace.
+    Hidden,
+}
+
+/// How `panel` of `plugin` participates in the current layout. A plugin workspace seeds only the
+/// panels it places, opens its own unplaced panels when `show-panel` asks for them, and keeps
+/// other plugins' panels out until a built-in workspace is active.
+pub(crate) fn panel_access(app: &SolveApp, plugin: &str, panel: &str) -> PanelAccess {
+    match &app.plugin_workspaces.active {
+        None => PanelAccess::Placed,
+        Some(workspace) if workspace.plugin.id != plugin => PanelAccess::Hidden,
+        Some(workspace) if workspace.spec.panels.iter().any(|(_, ids)| ids.iter().any(|id| id == panel)) => PanelAccess::Placed,
+        Some(_) => PanelAccess::OnDemand,
+    }
 }
 
 /// The identity the shared panel runtime gives one of a plugin's declared panels.
@@ -364,8 +387,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         let package_changed = app_error("ui.plugin_workspace.updated");
         #[cfg(not(target_arch = "wasm32"))]
-        let started = std::thread::Builder::new()
-            .name("plugin-workspace-hook".into())
+        let started = solidcraft_engine::kernel::kernel_thread("plugin-workspace-hook")
             .spawn(move || {
                 let result = solidcraft_engine::plugin::read_package(&workspace.plugin.path)
                     .and_then(|package| {
@@ -445,7 +467,7 @@ fn groups(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, workspace: &W
     use crate::ribbon;
     use crate::ui_kit::BackingTooltipExt as _;
     let t = solidcraft_theme::Tokens::get();
-    let labels = app.preferences.ribbon_labels;
+    let labels = crate::toolbar::labels(app);
     let built: Vec<(String, Vec<EntryButton>)> = tab
         .groups
         .iter()

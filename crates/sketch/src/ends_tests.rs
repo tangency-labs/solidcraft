@@ -22,6 +22,35 @@ fn loose_square(sk: &mut Sketch) -> Vec<usize> {
     (0..4).map(|i| sk.add_line(c[i], c[(i + 1) % 4], None, None, None).unwrap()).collect()
 }
 
+/// A slot of two lines and two half circles is one tangent chain from any of its curves, whether its
+/// ends share points or only lie together; a square's corners end it, a construction line never
+/// carries it on, and it stops where two curves both do.
+#[test]
+fn a_tangent_chain_follows_smooth_joints_only() {
+    let tolerance = 2f64.to_radians();
+    let mut sk = Sketch::new();
+    let top = sk.add_line(v(0.0, 5.0), v(20.0, 5.0), None, None, None).unwrap();
+    let right = sk.add_arc(v(20.0, 0.0), v(20.0, -5.0), v(20.0, 5.0), [None; 3], None).unwrap();
+    let bottom = sk.add_line(v(0.0, -5.0), v(20.0, -5.0), None, None, None).unwrap();
+    let left = sk.add_arc(v(0.0, 0.0), v(0.0, 5.0), v(0.0, -5.0), [None; 3], None).unwrap();
+    for start in [top, right, bottom, left] {
+        let mut chain = sk.tangent_chain(start, tolerance);
+        assert_eq!(chain.first(), Some(&start));
+        chain.sort_unstable();
+        assert_eq!(chain, [top, right, bottom, left]);
+    }
+    let mut square = Sketch::new();
+    let sides = shared_square(&mut square);
+    assert_eq!(square.tangent_chain(sides[0], tolerance), [sides[0]], "corners end it");
+    let on = square.add_line(v(10.0, 0.0), v(30.0, 0.0), None, None, None).unwrap();
+    assert_eq!(square.tangent_chain(sides[0], tolerance), [sides[0], on]);
+    let again = square.add_line(v(10.0, 0.0), v(25.0, 0.0), None, None, None).unwrap();
+    assert_eq!(square.tangent_chain(sides[0], tolerance), [sides[0]], "two curves carry it on");
+    square.curves[again].construction = true;
+    assert_eq!(square.tangent_chain(sides[0], tolerance), [sides[0], on]);
+    assert_eq!(square.tangent_chain(99, tolerance), [99], "an unknown curve alone");
+}
+
 #[test]
 fn shared_corners_are_tied() {
     let mut sk = Sketch::new();
