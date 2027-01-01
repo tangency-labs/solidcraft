@@ -86,7 +86,7 @@ impl Document {
     /// A Break or Trim cut lines of sketch `sketch`, each into the pieces that `cuts` gives it: an edge flange or hem
     /// on the side of a sheet that one draws runs on along all of them. `there`: whether the sketch still has a line.
     pub fn follow_cut_sides(&mut self, sketch: u64, cuts: &[(String, Vec<String>)], there: &dyn Fn(&str) -> bool) {
-        self.change_side_lines(sketch, &|lines| {
+        self.change_side_lines(sketch, &|_, _, lines| {
             for (line, pieces) in cuts {
                 if let Some(at) = lines.iter().position(|l| l == line) {
                     lines.splice(at..=at, pieces.iter().cloned());
@@ -97,9 +97,24 @@ impl Document {
     }
 
     /// The lines `gone` of sketch `sketch` became part of `kept`, which draws their side of a sheet from here on, whether
-    /// the edge flange or hem there stood on `kept` before or not.
+    /// the edge flange or hem there stood on `kept` before or not. Where another feature stands on `kept`, that one has
+    /// the merged line, as its edge is bent once: this one stays on the pieces it has besides, if any.
     pub fn follow_merged_sides(&mut self, sketch: u64, kept: &str, gone: &[String]) {
-        self.change_side_lines(sketch, &|lines| {
+        let bends = |f: &&Feature| matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetHem { .. } | FeatureKind::SheetPath { .. });
+        let mut on_kept: Vec<(u64, String)> = Vec::new();
+        for f in self.features.iter().filter(bends) {
+            for (k, name) in f.edge_names.iter().enumerate() {
+                let Some((side, own)) = side_line(name) else { continue };
+                let more = runs_on(&f.kind).and_then(|sides| sides.get(k));
+                if own == kept || more.is_some_and(|more| more.iter().any(|l| l == kept)) {
+                    on_kept.push((f.id, side.to_string()));
+                }
+            }
+        }
+        self.change_side_lines(sketch, &|id, side, lines| {
+            if on_kept.iter().any(|(other, at)| *other != id && at == side) {
+                lines.retain(|l| !gone.contains(l));
+            }
             for line in lines.iter_mut() {
                 if gone.contains(line) {
                     *line = kept.to_string();
@@ -108,9 +123,10 @@ impl Document {
         });
     }
 
-    /// Change the lines that draw each side an edge flange or hem stands on, where sketch `sketch` draws it. The first
-    /// one names the edge. A side left without a line stays as it was.
-    fn change_side_lines(&mut self, sketch: u64, change: &dyn Fn(&mut Vec<String>)) {
+    /// Change the lines that draw each side an edge flange or hem stands on, where sketch `sketch` draws it. `change` gets
+    /// the feature, the side as [`side_line`] gives it, and the lines. The first one names the edge. A side left without a
+    /// line stays as it was.
+    fn change_side_lines(&mut self, sketch: u64, change: &dyn Fn(u64, &str, &mut Vec<String>)) {
         let drawn = |f: &Feature| matches!(&f.kind, FeatureKind::SheetBase { sketch: s, .. } if s.0 == sketch);
         let sides: Vec<String> = self.features.iter().filter(|f| drawn(f)).map(|f| format!("F{}:side:", f.id)).collect();
         if sides.is_empty() {
@@ -121,9 +137,9 @@ impl Document {
             let (mut names, mut now) = (f.edge_names.clone(), was.clone());
             now.resize(names.len(), Vec::new());
             for (name, more) in names.iter_mut().zip(&mut now) {
-                let Some((_, own)) = side_line(name).filter(|(side, _)| sides.iter().any(|s| s == side)) else { continue };
+                let Some((side, own)) = side_line(name).filter(|(side, _)| sides.iter().any(|s| s == side)) else { continue };
                 let mut lines: Vec<String> = std::iter::once(own.to_string()).chain(more.iter().cloned()).collect();
-                change(&mut lines);
+                change(f.id, side, &mut lines);
                 // The edge picked stays the one that names the side while its line is there.
                 if let Some(at) = lines.iter().position(|l| l == own) {
                     let own = lines.remove(at);

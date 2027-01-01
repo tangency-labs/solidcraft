@@ -119,6 +119,11 @@ fn all_built(s: &Session) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
 }
 
+/// Why the feature `name` failed, if it did.
+fn error_of(s: &Session, name: &str) -> Option<String> {
+    s.model.result(s.doc.find_feature(name).unwrap().id).and_then(|r| r.error.clone())
+}
+
 /// #42978, with its script: a member's line broken at 200 of 300 mm is two members that are what the one was: steel,
 /// turned by 180 degrees, and as long together. The same whether the frame lists its lines or takes all of them, whether
 /// the sketch is open for an edit or not, and after it is saved and opened. One Undo takes it back.
@@ -619,6 +624,59 @@ fn a_flange_on_one_piece_follows_it_into_the_line_it_is_merged_into() {
         break_at(&mut s, "Outline", "r", [100, 20]);
         all_built(&s);
         assert_eq!(bends(&mut s), [60.0], "broken {broken}, and the merged line too");
+    }
+}
+
+/// A flange or hem with an edge picked on both pieces is one bend once they are one line, the sheet as if it was picked
+/// there once. Where the two have heights of their own, which one it takes is asked.
+#[test]
+fn edges_on_both_pieces_are_one_bend_once_merged() {
+    let merged = |command: &str, edges: Value, size: &str, mm: i32| {
+        let mut s = sheet();
+        let piece = added(&break_at(&mut s, "Outline", "r", [100, 40]));
+        run(&mut s, command, json!({"edges": edges, (size): mm, "name": "Lip"}));
+        assert_eq!(bends(&mut s), [20.0, 40.0], "{command}");
+        run(&mut s, "sketch.merge_lines", json!({"sketch": "Outline", "curves": ["r", piece]}));
+        s
+    };
+    for (command, size, mm) in [("sheet.flange", "height", 25), ("sheet.hem", "length", 8)] {
+        let mut whole = sheet();
+        run(&mut whole, command, json!({"edges": [[100, 30, 0]], (size): mm, "name": "Lip"}));
+        let want = sheet_as_it_is(&mut whole);
+        assert_same_sheet(&mut merged(command, json!([[100, 30, 0], [100, 50, 0]]), size, mm), &want, command);
+    }
+    let s = merged("sheet.flange", json!([[100, 30, 0], {"point": [100, 50, 0], "height": 15}]), "height", 25);
+    let why = error_of(&s, "Lip").unwrap();
+    assert!(why.contains("edges 1 and 2") && why.contains("one edge of the sheet, with different values"), "{why}");
+}
+
+/// Two features on the pieces, whichever was made first: the one on the line that is kept has the merged line. The other
+/// loses its edge and says so, or stays on the piece it has besides.
+#[test]
+fn a_merged_line_stays_with_the_feature_on_the_line_kept() {
+    for (first, second) in [("Kept", "Gone"), ("Gone", "Kept")] {
+        for broken in [false, true] {
+            let mut s = sheet();
+            let piece = added(&break_at(&mut s, "Outline", "r", [100, 40]));
+            for name in [first, second] {
+                let y = if name == "Kept" { 30 } else { 45 };
+                run(&mut s, "sheet.flange", json!({"edges": [[100, y, 0]], "height": 25, "name": name}));
+            }
+            if broken {
+                break_at(&mut s, "Outline", &piece, [100, 50]);
+            }
+            assert_eq!(bends(&mut s), [20.0, 40.0]);
+            run(&mut s, "sketch.merge_lines", json!({"sketch": "Outline", "curves": ["r", piece]}));
+            assert_eq!(error_of(&s, "Kept"), None, "{first} first, broken {broken}");
+            if broken {
+                all_built(&s);
+                assert_eq!(bends(&mut s), [10.0, 50.0], "{first} first");
+            } else {
+                let why = error_of(&s, "Gone").unwrap();
+                assert!(why.contains(&format!("`F2:bottom|F2:side:{piece}` no longer exists")), "{why}");
+                assert_eq!(bends(&mut s), [60.0], "{first} first");
+            }
+        }
     }
 }
 
