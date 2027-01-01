@@ -18,7 +18,7 @@
   "nav.creo.help": "Ťahaním stredným tlačidlom otáčate pohľad, so Shift ho posúvate a s Ctrl zvislým ťahaním meníte priblíženie (nadol približujete). Priblíženie zmeníte aj kolieskom.",
   "nav.drag_keeps_mode.help": "Pri ťahaní stredným alebo pravým tlačidlom zostane až do jeho pustenia aktívne pôvodné otáčanie, posúvanie alebo približovanie bez ohľadu na zmeny stlačených klávesov. Pri vypnutí rozhodujú počas celého ťahania aktuálne stlačené klávesy.",
   "nav.drag_keeps_mode.label": "Počas ťahania zachovať počiatočný spôsob navigácie",
-  "nav.free_orbit.snap_help": "Myš a 3D myš umožňujú otáčanie cez oba póly so zachovaním náklonu. Pri otáčaní podržte Shift na prichytenie smeru pohľadu a náklonu.",
+  "nav.free_orbit.snap_help": "Myš umožňuje otáčanie cez oba póly so zachovaním náklonu. 3D myš sa riadi týmto nastavením, ak na jej stránke nevyberiete iný spôsob otáčania. Pri otáčaní podržte Shift na prichytenie smeru pohľadu a náklonu.",
   "nav.free_orbit_key.help": "Ak pri začatí ťahania podržíte tento kláves, pohľad sa bude otáčať voľne. Ak je vyššie zvolené voľné otáčanie, prepne sa na otáčanie okolo zvislej osi. Pri zapnutej možnosti „Počas ťahania zachovať počiatočný spôsob navigácie“ sa režim zachová do pustenia tlačidla. Pri vypnutí rozhoduje aktuálne stlačený kláves. Kláves, ktorý už nastavenie myši vyžaduje na otáčanie, nemá ďalší účinok.",
   "nav.free_orbit_key.label": "Voľné otáčanie pri podržaní",
   "nav.free_orbit_upright.help": "Vodorovným ťahaním otáčate model okolo globálnej zvislej osi. Zvislým ťahaním ho môžete bez obmedzenia preklápať cez vrchol.",

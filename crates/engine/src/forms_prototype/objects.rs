@@ -185,6 +185,10 @@ impl Form {
         Ok(Some(id))
     }
     pub fn weld_definition(&mut self, other: &crate::doc::forms::Definition, first: [usize; 2], second: [usize; 2]) -> Result<()> {
+        // Weld closes the whole opening of `second`; a match goes only with its own opening.
+        if other.matched_opening()?.is_some_and(|ring| !ring.contains(&second[0])) {
+            return Err(match_would_be_lost("to weld"));
+        }
         // Joining openings keeps this Form's point numbers.
         self.weld_other(other, |cage, other| Ok((cage.weld_openings(other, first, second)?, None, ())))
     }
@@ -244,4 +248,11 @@ impl Form {
         found.validate_reflection(cage).ok()?;
         Some(found)
     }
+}
+/// The refusal of another Form whose matched opening would still be open after it joined.
+pub(super) fn match_would_be_lost(purpose: &str) -> EngineError {
+    error(format!(
+        "the other Form has an opening matched to a support, and that opening would stay open without its match; join the whole matched opening, \
+         or select a Form without a match {purpose}"
+    ))
 }

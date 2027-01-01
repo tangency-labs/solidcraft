@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "diagnostic.shaft_spline_foot_step": "تبقى درجة صغيرة عند قاعدة العمود لأن تدويرها أو شطفها لم يتمكن من اتباع قطر المسننات"
+  },
+  "de": {
+    "diagnostic.shaft_spline_foot_step": "am Fuß der Welle bleibt eine kleine Stufe, weil ihre Verrundung oder Fase dem Durchmesser der Verzahnung nicht folgen konnte"
+  },
+  "en": {
+    "diagnostic.shaft_spline_foot_step": "a small step stays at the shaft's foot because its fillet or chamfer could not follow the spline's diameter"
+  },
+  "he": {
+    "diagnostic.shaft_spline_foot_step": "נשארת מדרגה קטנה בבסיס הציר כי העיגול או השיפוע שם לא יכלו לעקוב אחר קוטר השגמים"
+  },
+  "ja": {
+    "diagnostic.shaft_spline_foot_step": "軸の根元のフィレットまたは面取りがスプラインの直径に追従できなかったため、小さな段差が残ります"
+  },
+  "ko": {
+    "diagnostic.shaft_spline_foot_step": "축 밑부분의 필렛 또는 모따기가 스플라인 지름을 따라갈 수 없어 작은 단차가 남습니다"
+  },
+  "vi": {
+    "diagnostic.shaft_spline_foot_step": "một bậc nhỏ còn lại ở chân trục vì góc bo hoặc cạnh vát ở đó không theo được đường kính then hoa"
+  },
+  "zh": {
+    "diagnostic.shaft_spline_foot_step": "轴根部留有一个小台阶，因为该处的圆角或倒角无法跟随花键的直径"
+  }
+}
