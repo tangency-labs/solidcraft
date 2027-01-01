@@ -56,7 +56,10 @@ pub(super) enum Tool {
 impl Tool {
     /// Drawn as its own tool card ([`crate::drawing_tool_panel`]), not in the drawing's docked panel. Each
     /// tool moved to a card is listed here.
-    pub(super) fn carded(self) -> bool {
+    pub(super) fn carded(self, app: &SolveApp) -> bool {
+        if self == Self::Dimension(None) {
+            return app.preferences.drawing_dimension_card;
+        }
         matches!(
             self,
             Self::PartsList(_)

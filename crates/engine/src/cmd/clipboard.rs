@@ -735,6 +735,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         shift[3][1] = t.y;
         shift[3][2] = t.z;
     }
+    // Whether the copies are placed elsewhere in the design, and not just in another component's frame.
+    let elsewhere = shift.iter().zip(&solidcraft_doc::IDENTITY).any(|(row, own)| row.iter().zip(own).any(|(v, o)| (v - o).abs() > 1e-12));
     let world_shift = solidcraft_doc::mat_mul(&target_frame, &solidcraft_doc::mat_mul(&shift, &to_target));
     let copied_frames: BTreeMap<u64, solidcraft_doc::Mat> =
         feats.iter().map(|f| (f.id, solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY)))).collect();
@@ -1050,6 +1052,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             dropped = super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift, held)?;
         }
+        if elsewhere || scaled.is_some() || plane_translation.is_some() {
+            // Placed elsewhere, a plane on a scan cannot follow the scan where it is.
+            doc.fix_scan_points(f.component, &mut kind);
+        }
         if let Some(by) = plane_translation {
             kind.transform_geometry(frame);
             if let FeatureKind::Sketch { plane, sketch } = &mut kind {
@@ -1108,6 +1114,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let id = doc.add_feature_in(kind, Some(&name), comp)?;
         if let Some(nf) = doc.feature_mut(id) {
             nf.body_names = copied_names;
+            nf.scan_mesh_source = f.scan_mesh_source.clone();
+            // The names are copied slot by slot, a lost pick's too (#42077).
+            nf.names_by_pick = f.names_by_pick;
             nf.plain_face_names = f.plain_face_names && !face_names.is_empty();
             nf.piece_face_names = f.piece_face_names && !face_names.is_empty();
             nf.face_names = face_names;
