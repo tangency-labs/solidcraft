@@ -27,6 +27,7 @@
 mod cli_support;
 
 use solidcraft_engine::geom::prelude::*;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -418,6 +419,12 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
 struct Build {
     names: Vec<(String, [f64; 4])>,
     refs: Vec<(String, bool)>,
+    /// A pick on every face and edge, for another kernel's build to look up ([`Picks::Make`]).
+    picks: Vec<Pick>,
+    /// The faces and edges no pick could be made on, with why: the comparison has to name them.
+    unpicked: Vec<String>,
+    /// What each of those picks finds in this build, in their order.
+    found: Vec<Found>,
     /// Whether the design, saved as JSON, opened and saved again, is the same bytes.
     saves_alike: Result<(), String>,
 }
@@ -445,13 +452,245 @@ fn saves_alike(s: &Session) -> Result<(), String> {
     ))
 }
 
+/// A pick on a face or edge as a feature saves it, and what was picked.
+#[derive(Clone, Debug)]
+struct Pick {
+    body: String,
+    /// A face, else an edge.
+    face: bool,
+    name: String,
+    at: Vec3,
+    /// What was picked ([`face_shape`], [`edge_shape`]); `None` where the kernel can't measure it.
+    shape: Option<Shape>,
+}
+
+/// A face's area, centre, the length of its border and the largest tolerance of its border's edges,
+/// or an edge's length, centre, 0 and 0, from the kernel's own measures: two kernels mesh one face
+/// differently.
+type Shape = [f64; 6];
+
+/// What the app's own look-up finds for a pick.
+#[derive(Clone, Debug)]
+enum Found {
+    Nothing(String),
+    /// Its label, what it is, and whether the pick's point lies on it.
+    Entity {
+        label: String,
+        shape: Option<Shape>,
+        on_point: bool,
+    },
+}
+
+/// What a build does about picks.
+enum Picks {
+    None,
+    /// Make one on every face and edge, and look it up in the same build.
+    Make,
+    /// Look these up.
+    Find(Vec<Pick>),
+}
+
+/// The measures of face `face`. Its border leaves out an edge with the face on both sides: a seam
+/// is no border, and where it runs is the kernel's choice.
+fn face_shape(b: &ModelBody, face: usize) -> Option<Shape> {
+    let (area, c) = b.body.face_centroid(face).ok().flatten()?;
+    let topology = b.body.topology();
+    let (mut border, mut tolerance) = (0.0, 0.0f64);
+    for e in 0..b.body.edge_count() {
+        let sides = topology.edge_uses(e).map_or(0, |uses| uses.filter(|u| u.face as usize == face).count());
+        if sides == 1 {
+            border += b.exact_edge_measure(e)?.1;
+            tolerance = tolerance.max(b.body.edge_tolerance(e).unwrap_or(0.0));
+        }
+    }
+    Some([area, c.x, c.y, c.z, border, tolerance])
+}
+
+fn edge_shape(b: &ModelBody, edge: usize) -> Option<Shape> {
+    b.exact_edge_measure(edge).map(|(c, length)| [length, c.x, c.y, c.z, 0.0, 0.0])
+}
+
+/// Whether two shapes are one: each measure apart by no more than 1e-6 of its own size (of 1 mm at
+/// least), so a large area does not widen what its centre may differ by. With `open`, a face may
+/// differ by what its body leaves open besides: an edge may lie off the face by its tolerance, so kernels that cut
+/// the same face there have areas apart by a strip that wide along the border, and centres apart by
+/// what the strip weighs at most a border's half away.
+fn same_shape(a: &Shape, b: &Shape, open: bool) -> bool {
+    let near = |x: f64, y: f64, size: f64, more: f64| (x - y).abs() <= 1e-6 * size.max(1.0) + more;
+    let far = a[1..4].iter().chain(&b[1..4]).fold(0.0f64, |s, v| s.max(v.abs()));
+    let strip = if open { a[4] * a[5].max(b[5]) } else { 0.0 };
+    let centre = if strip > 0.0 { strip / a[0].max(f64::MIN_POSITIVE) * a[4] / 2.0 } else { 0.0 };
+    near(a[0], b[0], a[0], strip) && near(a[4], b[4], a[4], 0.0) && (1..4).all(|i| near(a[i], b[i], far.max(a[4]), centre))
+}
+
+/// A pick on every face and edge of the bodies of `st`, at a point on it, and those the kernel
+/// gives no such point for, with why.
+fn make_picks(st: &ModelState) -> (Vec<Pick>, Vec<String>) {
+    let (mut out, mut unpicked) = (Vec::new(), Vec::new());
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let mut pick = |face: bool, name: &str, at: Result<Vec3, String>, shape: Option<Shape>| match at {
+            Ok(at) => out.push(Pick { body: b.name.to_string(), face, name: name.to_owned(), at, shape }),
+            Err(why) => unpicked.push(format!("{} {} {name}: {why}", b.name, if face { "face" } else { "edge" })),
+        };
+        for (i, name) in naming::face_names(b).iter().enumerate() {
+            pick(true, name, b.body.point_inside_face(i).map_err(|e| e.to_string()), face_shape(b, i));
+        }
+        for (i, name) in naming::edge_names(b).iter().enumerate() {
+            let at =
+                solidcraft_kernel::edge_middle(&b.body, i).map_err(|e| e.to_string()).and_then(|at| at.ok_or_else(|| "it has no middle".to_owned()));
+            pick(false, name, at, edge_shape(b, i));
+        }
+    }
+    (out, unpicked)
+}
+
+/// What `pick` finds in `st`, by the look-up a feature uses for the name and point it saved.
+/// `edge_names`: the names of each body's edges.
+fn look_up(st: &ModelState, edge_names: &[Vec<String>], pick: &Pick) -> Found {
+    if pick.face {
+        let Some(hit) = naming::locate_face_on_body(st, Some(&pick.body), &pick.name, pick.at) else {
+            return Found::Nothing("gone".to_owned());
+        };
+        let shape = st.bodies.get(hit.body).and_then(|b| face_shape(b, hit.face));
+        return Found::Entity { label: face_label(st, hit.body, hit.face), shape, on_point: hit.on_point };
+    }
+    let Some((b, names)) = st.bodies.iter().zip(edge_names).find(|(b, _)| b.name.as_str() == pick.body) else {
+        return Found::Nothing(format!("no body `{}`", pick.body));
+    };
+    match naming::locate_edge(b, &pick.name, pick.at) {
+        Ok(hit) => {
+            let label = format!("{} edge {}", b.name, names.get(hit.edge).map_or("?", String::as_str));
+            Found::Entity { label, shape: edge_shape(b, hit.edge), on_point: hit.on_point }
+        }
+        Err(e) => Found::Nothing(e),
+    }
+}
+
+/// How what a pick finds on another kernel stands to what was picked on solidcore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Outcome {
+    Same,
+    /// The same only because the edges of its border may lie off it ([`same_shape`]'s `open`):
+    /// counted by itself, so that a growing number is seen.
+    SameWithinTolerance,
+    /// It finds nothing: the feature asks for it to be picked again.
+    Nothing,
+    /// Another face or edge, or one that can't be measured: no message says so. One of another
+    /// shape counts here under the same name too, and where the pick lies on it.
+    Another,
+    /// On solidcore the pick doesn't find what was picked either, or that can't be measured there.
+    NotJudged,
+    /// No pick could be made on it ([`Build::unpicked`]).
+    NotTried,
+}
+
+impl Outcome {
+    fn words(self) -> &'static str {
+        match self {
+            Outcome::Same => "the same",
+            Outcome::SameWithinTolerance => "the same only within its edges' tolerance",
+            Outcome::Nothing => "nothing",
+            Outcome::Another => "another one",
+            Outcome::NotJudged => "not judged",
+            Outcome::NotTried => "not tried",
+        }
+    }
+}
+
+/// What `pick` finds (`here` on solidcore, `there` on the other kernel).
+fn outcome(pick: &Pick, here: &Found, there: &Found) -> Outcome {
+    let Some(picked) = &pick.shape else { return Outcome::NotJudged };
+    if !matches!(here, Found::Entity { shape: Some(s), .. } if same_shape(picked, s, true)) {
+        return Outcome::NotJudged;
+    }
+    match there {
+        Found::Nothing(_) => Outcome::Nothing,
+        Found::Entity { shape: Some(s), .. } if same_shape(picked, s, false) => Outcome::Same,
+        Found::Entity { shape: Some(s), .. } if same_shape(picked, s, true) => Outcome::SameWithinTolerance,
+        Found::Entity { .. } => Outcome::Another,
+    }
+}
+
+/// `pick` of design `design` as a line of the file `NAMING_CORPUS_PICKS` names.
+fn pick_line(design: &str, pick: &Pick) -> String {
+    json!([design, pick.body, pick.face, pick.name, [pick.at.x, pick.at.y, pick.at.z]]).to_string()
+}
+
+/// The design and pick of a [`pick_line`]. What was picked stays with the run that made it, which
+/// judges.
+fn pick_from(line: &str) -> Result<(String, Pick), String> {
+    let (design, body, face, name, at): (String, String, bool, String, [f64; 3]) =
+        serde_json::from_str(line).map_err(|e| format!("NAMING_CORPUS_PICKS: {e}: {line}"))?;
+    Ok((design, Pick { body, face, name, at: at.into(), shape: None }))
+}
+
+/// The picks of `NAMING_CORPUS_PICKS=<file>` by design, for this run to look up; `None` without it.
+fn picks_to_find() -> Option<BTreeMap<String, Vec<Pick>>> {
+    let path = std::env::var_os("NAMING_CORPUS_PICKS")?;
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("NAMING_CORPUS_PICKS: {}: {e}", Path::new(&path).display()));
+    let mut out: BTreeMap<String, Vec<Pick>> = BTreeMap::new();
+    for line in text.lines() {
+        let (design, pick) = pick_from(line).unwrap_or_else(|e| panic!("{e}"));
+        out.entry(design).or_default().push(pick);
+    }
+    Some(out)
+}
+
+/// What a pick found, as the end of a dump line.
+fn found_text(found: &Found) -> String {
+    match found {
+        Found::Nothing(why) => json!([why]).to_string(),
+        Found::Entity { label, shape, on_point } => json!([label, shape, on_point]).to_string(),
+    }
+}
+
+/// What [`found_text`] wrote.
+fn found_from(text: &str) -> Option<Found> {
+    if let Ok((label, shape, on_point)) = serde_json::from_str(text) {
+        return Some(Found::Entity { label, shape, on_point });
+    }
+    serde_json::from_str(text).ok().map(|(why,): (String,)| Found::Nothing(why))
+}
+
+/// What the picks of design `name` find on another kernel (`there`, one for each pick) against
+/// what was picked on solidcore: how many of each outcome, and a line for each that isn't the same.
+fn judge_picks(name: &str, ours: &Build, there: &[Found]) -> (BTreeMap<Outcome, usize>, Vec<String>) {
+    let mut counts = BTreeMap::new();
+    let mut lines = Vec::new();
+    let said = |found: &Found| match found {
+        Found::Nothing(why) => why.clone(),
+        Found::Entity { label, shape, on_point } => format!("{label} {shape:?}{}", if *on_point { ", which the pick lies on" } else { "" }),
+    };
+    let missing = Found::Nothing("not looked up".to_owned());
+    for (k, (pick, here)) in ours.picks.iter().zip(&ours.found).enumerate() {
+        let there = there.get(k).unwrap_or(&missing);
+        let how = outcome(pick, here, there);
+        *counts.entry(how).or_insert(0) += 1;
+        if how != Outcome::Same {
+            let kind = if pick.face { "face" } else { "edge" };
+            let on_solidcore = if how == Outcome::NotJudged { format!("; on solidcore: {}", said(here)) } else { String::new() };
+            let (body, picked, shape) = (&pick.body, &pick.name, &pick.shape);
+            lines.push(format!("{name}: a pick on {body} {kind} {picked} {shape:?} finds {}: {}{on_solidcore}", how.words(), said(there)));
+        }
+    }
+    for what in &ours.unpicked {
+        *counts.entry(Outcome::NotTried).or_insert(0) += 1;
+        lines.push(format!("{name}: no pick on {what}"));
+    }
+    (counts, lines)
+}
+
 /// The dump lines of design `name`'s first build ([`dump`]): each face's and edge's name with
-/// where it is, then what each stored name finds; one line saying why when it does not load.
+/// where it is, then what each stored name finds, then what each pick of `NAMING_CORPUS_PICKS`
+/// finds; one line saying why when it does not load.
 fn dump_lines(name: &str, got: &Result<(Build, Build), String>) -> Vec<String> {
     match got {
         Ok((first, _)) => {
             let names = first.names.iter().map(|(n, at)| format!("{name}\t{n}\t{at:?}"));
-            names.chain(first.refs.iter().map(|(r, ok)| format!("{name}\tref\t{r}\t{ok}"))).collect()
+            let refs = first.refs.iter().map(|(r, ok)| format!("{name}\tref\t{r}\t{ok}"));
+            // What solidcore's own picks find stays with their run, which judges by it.
+            let found = first.found.iter().filter(|_| first.picks.is_empty()).map(|f| format!("{name}\tpick\t{}", found_text(f)));
+            names.chain(refs).chain(found).collect()
         }
         Err(e) => vec![format!("{name}\tdoes not load\t{e}")],
     }
@@ -483,6 +722,8 @@ enum Compared {
     OnlyUnverifiedDiffer,
     /// A name, a place, or a stored name found from exact history differs.
     VerifiedDiffer,
+    /// Names, places and stored names are the same, but a pick finds something else ([`judge_picks`]).
+    PicksDiffer,
     /// It does not load on the other kernel (where it does on solidcore).
     FailsToBuild,
     /// It loads on neither kernel, for reasons put differently.
@@ -495,6 +736,7 @@ impl Compared {
             Compared::Identical => "identical",
             Compared::OnlyUnverifiedDiffer => "only unverified names differ",
             Compared::VerifiedDiffer => "verified names differ",
+            Compared::PicksDiffer => "names alike, picks find something else",
             Compared::FailsToBuild => "fails to build",
             Compared::FailsOnBoth => "fails to build on both, differently",
         }
@@ -567,7 +809,7 @@ fn t4812_builds_side_by_side_place_alike_to_the_bit() {
     let (_, source) = designs().into_iter().find(|(n, _)| n == name).expect("t4812 is in the corpus");
     let places = || -> Vec<(String, [u64; 4])> {
         let s = load(&source).unwrap_or_else(|e| panic!("{name} does not load: {e}"));
-        build(s).names.iter().map(|(n, at)| (n.clone(), at.map(f64::to_bits))).collect()
+        build(s, &Picks::None).names.iter().map(|(n, at)| (n.clone(), at.map(f64::to_bits))).collect()
     };
     let builds: Vec<Vec<(String, [u64; 4])>> = std::thread::scope(|scope| {
         let builds: Vec<_> =
@@ -591,10 +833,79 @@ fn t4812_builds_side_by_side_place_alike_to_the_bit() {
     }
 }
 
+/// A plate with a boss of radius `r` at x = `x` and, with `second`, one of radius 3 at x = 30.
+fn plate_with_bosses(x: f64, r: f64, second: bool) -> Session {
+    let mut s = crate::cli_support::session();
+    let mut run = |command: &str, params: Value| {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    };
+    run("solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0], "operation": "new_body"}));
+    run("solid.cylinder", json!({"radius": r, "height": 4, "base": [x, 10, 5], "operation": "join"}));
+    if second {
+        run("solid.cylinder", json!({"radius": 3, "height": 4, "base": [30, 10, 5], "operation": "join"}));
+    }
+    s
+}
+
+/// A pick saved on one build and looked up on another: the same on an equal build; another one
+/// where a boss's top has its name but is larger, and where it has its name but is elsewhere; and
+/// nothing where the boss isn't there. The app takes the two in the middle without a message, so
+/// the comparison has to tell them.
+#[test]
+fn a_pick_that_finds_something_else_on_another_build_is_told() {
+    let mut ours = build(plate_with_bosses(10.0, 3.0, true), &Picks::Make);
+    let entities = ours.names.len();
+    assert_eq!((ours.picks.len(), ours.unpicked.len()), (entities, 0), "a pick on every face and edge");
+    let top = |name: &str| ours.picks.iter().position(|p| p.face && p.name == name).unwrap_or_else(|| panic!("no pick on {name}"));
+    let area = ours.picks[top("F2:top")].shape.expect("a flat top is measured")[0];
+    assert!((area - 9.0 * std::f64::consts::PI).abs() < 1e-6, "a top of radius 3 has 9π mm², not {area}");
+    let on = |x: f64, r: f64, second: bool| -> Vec<Outcome> {
+        // Through the texts the two runs exchange.
+        let picks: Vec<Pick> = ours.picks.iter().map(|p| pick_from(&pick_line("d", p)).expect("a pick reads back").1).collect();
+        let theirs = build(plate_with_bosses(x, r, second), &Picks::Find(picks));
+        let there: Vec<Found> = theirs.found.iter().map(|f| found_from(&found_text(f)).expect("what a pick found reads back")).collect();
+        assert_eq!(there.len(), ours.picks.len());
+        ours.picks.iter().zip(&ours.found).zip(&there).map(|((p, here), there)| outcome(p, here, there)).collect()
+    };
+    let same = on(10.0, 3.0, true);
+    assert!(!same.is_empty() && same.iter().all(|o| *o == Outcome::Same), "{same:?}");
+    assert_eq!(on(10.0, 4.0, true)[top("F2:top")], Outcome::Another);
+    assert_eq!(on(20.0, 3.0, true)[top("F2:top")], Outcome::Another);
+    let without = on(10.0, 3.0, false);
+    assert_eq!((without[top("F3:top")], without[top("F2:top")]), (Outcome::Nothing, Outcome::Same));
+    // A face no pick could be made on is counted and named, not left out.
+    ours.unpicked.push("P face F9:top: no point".to_owned());
+    let (counts, lines) = judge_picks("d", &ours, &ours.found);
+    assert_eq!((counts.get(&Outcome::Same), counts.get(&Outcome::NotTried)), (Some(&entities), Some(&1)));
+    assert_eq!(lines, ["d: no pick on P face F9:top: no point"]);
+}
+
+/// A face of 10 × 10 whose edges may lie 0.0001 mm off it is the same with 0.003 mm² more, which is
+/// less than the strip of 0.004 along its border, and another with 0.005 more, with a border 0.001
+/// longer, or where its edges leave nothing open.
+#[test]
+fn a_face_may_differ_by_what_its_edges_leave_open_and_no_more() {
+    let face = |area: f64, border: f64, tolerance: f64| [area, 0.0, 0.0, 0.0, border, tolerance];
+    let picked = face(100.0, 40.0, 1e-4);
+    let how = |picked: Shape, found: Shape| {
+        let pick = Pick { body: "B".into(), face: true, name: "F1:top".into(), at: Vec3::ZERO, shape: Some(picked) };
+        let entity = |shape: Shape| Found::Entity { label: "B face F1:top".into(), shape: Some(shape), on_point: true };
+        outcome(&pick, &entity(picked), &entity(found))
+    };
+    assert_eq!(how(picked, picked), Outcome::Same);
+    assert_eq!(how(picked, face(100.003, 40.0, 1e-4)), Outcome::SameWithinTolerance);
+    assert_eq!(how(picked, face(100.005, 40.0, 1e-4)), Outcome::Another);
+    assert_eq!(how(picked, face(100.0, 40.001, 1e-4)), Outcome::Another);
+    assert_eq!(how(face(100.0, 40.0, 0.0), face(100.003, 40.0, 0.0)), Outcome::Another);
+}
+
 /// With `NAMING_CORPUS_KERNEL=<name>`: the corpus built again with `SOLIDCRAFT_KERNEL=<name>` (a
 /// run of this test in a child process, so nothing a build caches crosses between the kernels),
 /// and each design's first build there compared with solidcore's here ([`compare`]). The report:
-/// a count of each outcome, then every design that is not identical with its differences.
+/// a count of each outcome, then every design that is not identical with its differences, then what
+/// a pick on each face and edge of solidcore's bodies, saved with its name and a point, finds on
+/// the kernel: the same (those that are so only within their edges' tolerance counted apart),
+/// nothing (the app then asks), or another one (it says nothing).
 /// Written to `NAMING_CORPUS_KERNEL_REPORT=<file>` when given, else given back to print. `None`
 /// without `NAMING_CORPUS_KERNEL`; with `NAMING_CORPUS_KERNEL_STRICT=1`, an error for any design
 /// that is not identical (the report written or printed first).
@@ -647,6 +958,13 @@ fn kernel_run(results: &[(String, Result<(Build, Build), String>)], kernel: &str
     std::fs::create_dir_all(&dir).map_err(|e| format!("NAMING_CORPUS_KERNEL: {}: {e}", dir.display()))?;
     let other_dump = dir.join("dump.txt");
     let exe = std::env::current_exe().map_err(|e| format!("NAMING_CORPUS_KERNEL: this test's binary: {e}"))?;
+    let picks_file = dir.join("picks.txt");
+    let picks: String = results
+        .iter()
+        .filter_map(|(name, got)| Some((name, got.as_ref().ok()?)))
+        .flat_map(|(name, (first, _))| first.picks.iter().map(move |p| pick_line(name, p) + "\n"))
+        .collect();
+    std::fs::write(&picks_file, picks).map_err(|e| format!("NAMING_CORPUS_KERNEL: {}: {e}", picks_file.display()))?;
     let mut child = Command::new(exe);
     child
         .args(["corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone", "--exact", "--nocapture"])
@@ -655,6 +973,7 @@ fn kernel_run(results: &[(String, Result<(Build, Build), String>)], kernel: &str
         .env_remove("NAMING_CORPUS_KERNEL_STRICT")
         .env_remove("NAMING_CORPUS_KERNEL_ROUTE")
         .env("NAMING_CORPUS_DUMP", &other_dump)
+        .env("NAMING_CORPUS_PICKS", &picks_file)
         // Its designs open without their model cache, as they do here ([`without_model_cache`]).
         .env("NAMING_CORPUS_WITHOUT_MODEL_CACHE", "1");
     // With a route, solidcore makes every body the route does not send to the kernel, and the
@@ -667,15 +986,41 @@ fn kernel_run(results: &[(String, Result<(Build, Build), String>)], kernel: &str
     let text = std::fs::read_to_string(&other_dump)
         .map_err(|e| format!("NAMING_CORPUS_KERNEL: the run on {on} wrote no dump ({e}); it said:\n{}", String::from_utf8_lossy(&run.stderr)))?;
     let _ = std::fs::remove_file(&other_dump);
+    let _ = std::fs::remove_file(&picks_file);
     let _ = std::fs::remove_dir(&dir);
-    let mut theirs: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+    let mut theirs: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut found: BTreeMap<&str, Vec<Found>> = BTreeMap::new();
     for line in text.lines() {
-        theirs.entry(line.split('\t').next().unwrap_or_default()).or_default().push(line.to_string());
+        let design = line.split('\t').next().unwrap_or_default();
+        match line.strip_prefix(design).and_then(|l| l.strip_prefix("\tpick\t")) {
+            Some(f) => found.entry(design).or_default().push(found_from(f).ok_or_else(|| format!("NAMING_CORPUS_KERNEL: not a pick: {line}"))?),
+            None => theirs.entry(design).or_default().push(line.to_string()),
+        }
     }
-    let mut counts = std::collections::BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    let mut pick_counts: BTreeMap<Outcome, usize> = BTreeMap::new();
+    let mut pick_lines = String::new();
     let mut details = String::new();
     for (name, got) in results {
-        let (how, apart) = compare(&dump_lines(name, got), theirs.get(name.as_str()).map(Vec::as_slice).unwrap_or_default());
+        let (mut how, apart) = compare(&dump_lines(name, got), theirs.get(name.as_str()).map(Vec::as_slice).unwrap_or_default());
+        // A design that does not load there is counted as such: its picks were not looked up.
+        if let Ok((first, _)) = got
+            && how != Compared::FailsToBuild
+        {
+            let (outcomes, lines) = judge_picks(name, first, found.get(name.as_str()).map(Vec::as_slice).unwrap_or_default());
+            if how == Compared::Identical
+                && outcomes.keys().any(|o| !matches!(o, Outcome::Same | Outcome::SameWithinTolerance | Outcome::NotJudged | Outcome::NotTried))
+            {
+                how = Compared::PicksDiffer;
+            }
+            for (o, n) in outcomes {
+                *pick_counts.entry(o).or_insert(0) += n;
+            }
+            for line in lines {
+                pick_lines.push_str(&line);
+                pick_lines.push('\n');
+            }
+        }
         *counts.entry(how).or_insert(0usize) += 1;
         if how != Compared::Identical {
             details.push_str(&format!("{name}: {}\n  {}\n", how.words(), apart.join("\n  ")));
@@ -691,7 +1036,9 @@ fn kernel_run(results: &[(String, Result<(Build, Build), String>)], kernel: &str
         .take_while(|l| l.starts_with("kernel ") || l.starts_with("  "))
         .collect();
     let fell = if fell.is_empty() { String::new() } else { format!("{}\n", fell.join("\n")) };
-    let report = format!("naming corpus on {on} against solidcore, {} designs: {}\n{details}{fell}", results.len(), summary.join(", "));
+    let outcomes: Vec<String> = pick_counts.iter().map(|(o, n)| format!("{n} {}", o.words())).collect();
+    let picks = format!("picks made on solidcore find on {on}: {}\n{pick_lines}", outcomes.join(", "));
+    let report = format!("naming corpus on {on} against solidcore, {} designs: {}\n{details}{picks}{fell}", results.len(), summary.join(", "));
     Ok((report, results.len() - counts.get(&Compared::Identical).copied().unwrap_or(0)))
 }
 
@@ -712,11 +1059,27 @@ fn record_reads_report() -> Option<String> {
     Some(out)
 }
 
-/// The build of `s`: its names and how it saves, as the design was opened, then what its stored
-/// names find. A design saved rolled back is rolled to its end for those: the steps after the
+/// The build of `s`: its names, what `picks` find and how it saves, as the design was opened, then
+/// what its stored names find. A design saved rolled back is rolled to its end for those: the steps after the
 /// marker are not built where it was saved, and their names must find their faces and edges once
 /// they are.
-fn build(mut s: Session) -> Build {
+fn build(mut s: Session, picks: &Picks) -> Build {
+    let (picks, unpicked, found) = {
+        let st = s.model.state();
+        let find = |picks: &[Pick]| -> Vec<Found> {
+            let edge_names: Vec<Vec<String>> = st.bodies.iter().map(naming::edge_names).collect();
+            picks.iter().map(|p| look_up(&st, &edge_names, p)).collect()
+        };
+        match picks {
+            Picks::None => (Vec::new(), Vec::new(), Vec::new()),
+            Picks::Make => {
+                let (made, unpicked) = make_picks(&st);
+                let found = find(&made);
+                (made, unpicked, found)
+            }
+            Picks::Find(picks) => (Vec::new(), Vec::new(), find(picks)),
+        }
+    };
     let names = s.model.state().bodies.iter().flat_map(placed_names).collect();
     let saves_alike = saves_alike(&s);
     let mut refs = Vec::new();
@@ -735,7 +1098,7 @@ fn build(mut s: Session) -> Build {
             refs.iter_mut().skip(from).for_each(|(_, ok)| *ok = true);
         }
     }
-    Build { names, refs, saves_alike }
+    Build { names, refs, picks, unpicked, found, saves_alike }
 }
 
 /// Where two builds name their faces and edges apart (at most `cap` of them): a name only one
@@ -976,16 +1339,16 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
         Ok(paths) if !paths.trim().is_empty() => {
             let designs = only_listed(designs, &paths);
             eprintln!("NAMING_CORPUS_DESIGNS: {} design(s) checked", designs.len());
-            check(designs, false);
+            check(designs, true);
         }
         _ => check(designs, true),
     }
 }
 
 /// Every design of `designs` loads, two builds name it alike and its stored names find what they
-/// name. With `whole` (the whole corpus) it also writes `NAMING_CORPUS_DUMP` and compares with
-/// `NAMING_CORPUS_KERNEL`.
-fn check(designs: Vec<(String, Source)>, whole: bool) {
+/// name. With `compared` (the whole corpus, or the designs `NAMING_CORPUS_DESIGNS` lists) it also
+/// writes `NAMING_CORPUS_DUMP` and compares with `NAMING_CORPUS_KERNEL`.
+fn check(designs: Vec<(String, Source)>, compared: bool) {
     // Comparing with another kernel (`NAMING_CORPUS_KERNEL`), this run is the reference: solidcore.
     let asked = std::env::var("SOLIDCRAFT_KERNEL").unwrap_or_default();
     assert!(
@@ -1000,14 +1363,22 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
     let rank = |name: &str| HEAVIEST.iter().position(|h| *h == name).unwrap_or(HEAVIEST.len());
     let mut jobs: Vec<(usize, usize)> = (0..designs.len()).flat_map(|d| [(d, 0), (d, 1)]).collect();
     jobs.sort_by_key(|&(d, build)| (rank(&designs[d].0), d, build));
+    let to_find = if compared { picks_to_find() } else { None };
+    let make = compared && std::env::var_os("NAMING_CORPUS_KERNEL").is_some_and(|k| !k.is_empty());
+    // For the first build alone: the second only shows that a build repeats.
+    let picks = |d: usize, which: usize| match &to_find {
+        Some(all) if which == 0 => Picks::Find(all.get(&designs[d].0).cloned().unwrap_or_default()),
+        None if which == 0 && make => Picks::Make,
+        _ => Picks::None,
+    };
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let builds = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let builds = std::sync::Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len().max(1));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
                 while let Some(&(d, which)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let got = load(&designs[d].1).map(build);
+                    let got = load(&designs[d].1).map(|s| build(s, &picks(d, which)));
                     builds.lock().unwrap_or_else(|e| e.into_inner()).insert((d, which), got);
                 }
             });
@@ -1025,8 +1396,7 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
         })
         .collect();
     results.sort_by(|a, b| a.0.cmp(&b.0));
-    // The dump and the comparison with another kernel are of the whole corpus.
-    if let Err(e) = if whole { dump(&results) } else { Ok(()) } {
+    if let Err(e) = if compared { dump(&results) } else { Ok(()) } {
         eprintln!("{e}");
     }
     if let Some(report) = record_reads_report() {
@@ -1056,7 +1426,7 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
         }
     }
     let mut problems = Vec::new();
-    if let Some((report, verdict)) = if whole { kernel_report(&results) } else { None } {
+    if let Some((report, verdict)) = if compared { kernel_report(&results) } else { None } {
         if let Some(report) = report {
             eprintln!("{report}");
         }
