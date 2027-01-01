@@ -1971,10 +1971,8 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             // The count is not kept in the design, so the command gets the number it evaluates to
             // rather than the text, the way Scale and the pattern spacings send theirs.
             let count = offset_instances(app, instances)?;
-            // The command reads `1/4` in mm, so a text without a unit goes with the design's.
-            let sent = |text: &str| crate::sketch_dims::sent_length(app, text.trim());
             let mut params =
-                json!({"curves": curves, "distance": sent(distance), "flip": *flip && *mode != SYMMETRIC, "chain": chain, "instances": count});
+                json!({"curves": curves, "distance": distance.trim(), "flip": *flip && *mode != SYMMETRIC, "chain": chain, "instances": count});
             if let Value::Object(m) = &mut params {
                 if *free_ends {
                     m.insert("free_ends".into(), json!(true));
@@ -1992,7 +1990,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                         Some((name, rhs)) => format!("{name} = -({rhs})"),
                         None => format!("-({})", distance2.trim()),
                     };
-                    m.insert("distance2".into(), json!(sent(if d2 > 0.0 { distance2 } else { &negated })));
+                    m.insert("distance2".into(), json!(if d2 > 0.0 { distance2.trim().to_string() } else { negated }));
                 }
             }
             ("sketch.offset", params)
