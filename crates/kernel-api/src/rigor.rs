@@ -181,7 +181,11 @@ thread_local! {
 /// While it lives, whether a blend refused on this thread leaves the search for a smaller size that
 /// builds to a later run ([`sizes_left_to_a_later_run`]). That search makes the blend several times.
 /// A live preview's first pass runs at each step of a drag, so it leaves the search to the pass that
-/// follows once the inputs stand still. Work whose refusal nobody reads leaves it too. Dropped, the thread's own setting is back, also on a panic.
+/// follows once the inputs stand still. Work whose refusal nobody reads leaves it too. Dropped, the
+/// thread's own setting is back, also on a panic.
+///
+/// Not an option of the user: it only says how long a preview may search, as Fast and Certified do;
+/// only solidcore reads it, and it goes with solidcore.
 #[must_use = "the scope ends when the value is dropped"]
 pub struct SizesLeft((bool, bool));
 
@@ -202,6 +206,13 @@ impl Drop for SizesLeft {
     fn drop(&mut self) {
         SIZES_LEFT.with(|c| c.set(self.0));
     }
+}
+
+/// Whether this thread is inside a [`SizesLeft`] scope that leaves the search to a later run, for the
+/// work it hands to other threads. Notes nothing, unlike [`sizes_left_to_a_later_run`].
+#[must_use]
+pub fn leaves_sizes() -> bool {
+    SIZES_LEFT.with(std::cell::Cell::get).0
 }
 
 /// Whether the refusal being worded on this thread is to name no size it has to search for

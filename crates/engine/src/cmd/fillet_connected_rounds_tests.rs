@@ -2486,6 +2486,41 @@ fn a_drag_leaves_the_search_for_a_size_to_the_pass_after_it() {
     }
 }
 
+/// As [`a_drag_leaves_the_search_for_a_size_to_the_pass_after_it`], for one fillet over two bodies,
+/// each rounded on its own thread: the block takes 6 mm, the slab beside it has a strip 3 mm wide.
+#[test]
+fn a_drag_over_two_bodies_leaves_the_search_for_a_size_to_the_pass_after_it() {
+    for certify in [true, false] {
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            s.doc_mut().certify_geometry = certify;
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, 20, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Block"}),
+            );
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 3, "height": 10, "operation": "new", "body_name": "Slab"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [40, 1.5, 0], "radius": 4, "height": 10, "axis": [0, 0, 1], "operation": "join", "targets": ["Slab"]}),
+            );
+            let fillet = json!({"edges": [[10, 20, 10], [10, 0, 10]], "radius": "6 mm"});
+            let cmds = [("solid.fillet".to_string(), fillet.clone())];
+            let Err(first) = s.preview_world_evaluated(&cmds) else { panic!("certify {certify}: past the strip") };
+            assert!(first.is_size_unsearched(), "certify {certify}: {first}");
+            assert!(!first.to_string().contains("builds at"), "certify {certify}: {first}");
+            let mut rested = s.scratch();
+            rested.model.set_preview_at_rest(true);
+            let Err(shown) = rested.preview_world_evaluated(&cmds) else { panic!("certify {certify}: past the strip") };
+            let said = s.execute("solid.fillet", &fillet).unwrap_err().to_string();
+            assert!(said.contains("it builds at a radius of 2.9"), "certify {certify}: {said}");
+            assert_eq!(shown.to_string(), said, "certify {certify}");
+            assert!(!shown.is_size_unsearched() && !shown.is_unretried(), "certify {certify}: the pass at rest is the last");
+        });
+    }
+}
+
 /// #29568: with "Certify geometry" off, a fillet whose fast preview fails in a way the certified
 /// run builds reports an unretried refusal (`EngineError::is_unretried`), while a settled refusal
 /// (too large) does not. The certified preview pass builds the same round OK builds (adding about
