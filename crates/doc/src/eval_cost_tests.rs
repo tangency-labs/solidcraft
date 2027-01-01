@@ -24217,6 +24217,37 @@ fn a_design_with_text_parameters_resumes_only_while_every_value_and_text_stands(
     assert_as_fresh(&model, &doc, "box added beside texts");
 }
 
+/// #27041: a drawing view with thread symbols evaluates a copy of the design that differs from it only
+/// in `threads_as_symbols`. The copy is walked, not gone on with from the design's finished model,
+/// whose thread is cut: an M8 on a shaft of radius 4 and height 20 leaves it whole, π · 4² · 20, and
+/// is listed. Back on the design, the groove is there again.
+#[test]
+fn a_design_with_its_threads_as_symbols_is_walked_after_the_one_that_cuts_them() {
+    let mut doc = Document::new("symbols");
+    shaft(&mut doc, "Part", Vec3::ZERO, 4.0, 20.0);
+    let mut kind = marking(Vec3::new(4.0, 0.0, 10.0));
+    if let FeatureKind::Thread { designation, modeled, .. } = &mut kind {
+        *designation = Some("M8".into());
+        *modeled = true;
+    }
+    doc.add_feature(kind, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let whole = std::f64::consts::PI * 16.0 * 20.0;
+    let cut = volume(&model, "Part");
+    assert!(cut < 0.95 * whole && model.state().threads.is_empty(), "the thread is cut: {cut} of {whole}");
+    let mut symbols = doc.clone();
+    symbols.threads_as_symbols = true;
+    model.evaluate(&symbols);
+    assert_eq!(model.last_walked, 2, "the switch changed: the design is walked");
+    let listed = volume(&model, "Part");
+    assert!((listed - whole).abs() < 1e-6 * whole && model.state().threads.len() == 1, "{listed} for {whole}");
+    assert_as_fresh(&model, &symbols, "threads as symbols");
+    model.evaluate(&doc);
+    assert_eq!(volume(&model, "Part"), cut, "the groove is back");
+    assert_as_fresh(&model, &doc, "threads cut again");
+}
+
 /// #27041: a box added with the id a suppressed Pattern names walks the design. The Pattern's
 /// fingerprint reads its sources whether or not it is suppressed, so the box changes it: a resume
 /// would keep the Pattern's old fingerprint (the debug check below stops on it). A box with any
