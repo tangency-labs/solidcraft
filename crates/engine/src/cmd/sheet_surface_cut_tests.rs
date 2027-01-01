@@ -73,6 +73,50 @@ fn a_hole_drilled_through_a_folded_sheet_is_a_cut_out_of_its_flat() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// Sketches a wavy outline 80 mm long, 20 mm deep below its waves, starting at (`x`, `y`): eight
+/// curves that all but line up where they meet, each turning 4e-5 rad from the one before it, as
+/// an imported outline's curves do. Returns its area.
+fn wave(s: &mut Session, name: &str, x: f64, y: f64) -> f64 {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    let mut segs = Vec::new();
+    for k in 0..8 {
+        let (x0, up) = (x + 10.0 * f64::from(k), if k % 2 == 0 { 3.0 } else { -3.0 });
+        // The way in is a hair off the way out of the curve before.
+        let (dx, dy) = if k == 0 { (10.0 / 3.0, up) } else { (10.0 / 3.0 + 1.2e-4, up * (1.0 - 4.444e-5)) };
+        let p = [[x0, y], [x0 + dx, y + dy], [x0 + 20.0 / 3.0, y + up], [x0 + 10.0, y]];
+        run(s, "sketch.spline.control_point", json!({"points": p}));
+        let [p0, p1, p2, p3] = p.map(|[x, y]| Vec2::new(x, y));
+        segs.push(Seg2::Cubic { p0, p1, p2, p3 });
+    }
+    let corners = [[x + 80.0, y], [x + 80.0, y - 20.0], [x, y - 20.0], [x, y]];
+    run(s, "sketch.line", json!({"points": corners}));
+    run(s, "sketch.finish", json!({}));
+    segs.extend(corners.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0][0], w[0][1]), b: Vec2::new(w[1][0], w[1][1]) }));
+    Region2 { outer: Loop2 { segs }, holes: Vec::new() }.area()
+}
+
+/// #35933: an outline whose curves all but line up where they meet, such as an imported one, was
+/// refused both as a sheet and as a cut in a flat one ("an edge of the folded sheet bends too much
+/// to follow"): its curves were walled as one, which turns no corner however small.
+#[test]
+fn an_outline_whose_curves_all_but_line_up_makes_a_sheet_and_cuts_one() {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    let area = wave(&mut s, "Wave", 0.0, 0.0);
+    run(&mut s, "sheet.flange", json!({"sketch": "Wave", "body_name": "Plate"}));
+    assert!((exact_volume(&s) - area * T).abs() < 1e-6 * area * T, "{} vs {}", exact_volume(&s), area * T);
+
+    let mut s = plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    let v0 = exact_volume(&s);
+    let want = v0 - wave(&mut s, "Wave", 10.0, 35.0) * T;
+    run(&mut s, "solid.extrude", json!({"sketch": "Wave", "operation": "cut", "extent": "through_all", "direction": "symmetric"}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+}
+
 /// #41841: on a long sheet the hem gap is smaller than the tolerance for matching faces.
 /// The other layer across the gap must not become the floor of a pocket.
 #[test]
@@ -97,6 +141,39 @@ fn drilling_through_a_narrow_hem_removes_only_two_discs() {
         run(&mut s, "sheet.refold", json!({}));
         let refolded = volume(&mut s);
         assert!((refolded - want).abs() < 1e-6, "flip {flip}, refolded: {refolded} vs {want}");
+    }
+}
+
+/// #45236: three flanges in a row, a window cut out of the last one (the lip) down to its bend, and a
+/// tab in the window that ends at x = 86, on the plane of the lip's far face. A round on the lip's
+/// corner 80 mm away was refused at about half of the K-factors: with a rounding in where the fold puts
+/// the lip, the tab's end was read as the floor of a pocket in it. The round takes 4 - pi mm3 off, 1 mm
+/// thick. The same with the tab's end a hair inside the lip.
+#[test]
+fn a_tab_that_ends_level_with_a_lip_leaves_its_far_corner_free_to_round() {
+    for (end, k_factors) in [(86.0, &[0.2, 0.25, 0.3, 0.31, 0.38, 0.4, 0.44, 0.45, 0.5][..]), (85.99999, &[0.3, 0.4][..])] {
+        for &k in k_factors {
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "Rule", "active": true, "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": k}));
+            let outline = |s: &mut Session, name: &str, z: f64, p0: [f64; 2], p1: [f64; 2]| {
+                run(s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+                run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+                run(s, "sketch.finish", json!({}));
+            };
+            outline(&mut s, "Blank", 0.0, [0.0, 0.0], [100.0, 200.0]);
+            run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+            for (edge, height) in [([100, 80, 1], 22), ([99, 80, 22], 15), ([85, 80, 22], 11)] {
+                run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [edge], "height": height, "angle": "90 deg", "position": "inside"}));
+            }
+            outline(&mut s, "Window", 32.0, [85.0, 80.0], [87.0, 140.0]);
+            run(&mut s, "solid.extrude", json!({"sketch": "Window", "operation": "cut", "direction": "negative", "distance": 11}));
+            outline(&mut s, "Strip", 22.0, [end, 82.0], [87.0, 138.0]);
+            run(&mut s, "sheet.tab", json!({"sketch": "Strip"}));
+            let before = volume(&mut s);
+            run(&mut s, "solid.fillet", json!({"edges": [[85.5, 0, 32]], "radius": 2}));
+            let (after, want) = (volume(&mut s), before - (4.0 - PI));
+            assert!((after - want).abs() < 1e-5, "tab from {end}, K {k}: {after} vs {want}");
+        }
     }
 }
 
@@ -5395,4 +5472,84 @@ fn a_cut_that_ends_with_a_bend_at_a_torn_relief_takes_the_bend() {
             assert!((taken - want).abs() < 1e-3, "radius {radius}, corner {corner}: took {taken} vs {want}");
         }
     }
+}
+
+/// The plate of [`plate`], drawn as a base flange.
+fn base_plate() -> Session {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    s
+}
+
+/// #42939: a slot inside a frame was lost, without a message, when one cut took both: the piece
+/// inside the frame came back whole. So was everything inside the outer one of two frames, one in
+/// the other. Areas by hand: the frame 80 x 40 less 74 x 34, the one inside it 60 x 20 less
+/// 56 x 16, the slot 40 x 3, a notch 5 x 4 in the plate's edge.
+#[test]
+fn a_slot_inside_a_cut_frame_is_cut_with_it() {
+    type Rect = [[f64; 2]; 2];
+    let frame: [Rect; 2] = [[[10.0, 10.0], [90.0, 50.0]], [[13.0, 13.0], [87.0, 47.0]]];
+    let inner: [Rect; 2] = [[[20.0, 20.0], [80.0, 40.0]], [[22.0, 22.0], [78.0, 38.0]]];
+    let slot: Rect = [[30.0, 28.0], [70.0, 31.0]];
+    let notch: Rect = [[-5.0, 20.0], [5.0, 24.0]];
+    let cases: [(&str, Vec<Rect>, f64); 6] = [
+        ("a slot in a frame", vec![frame[0], frame[1], slot], 684.0 + 120.0),
+        ("the slot drawn first", vec![slot, frame[0], frame[1]], 684.0 + 120.0),
+        ("a slot in a frame in a frame", vec![frame[0], frame[1], inner[0], inner[1], slot], 684.0 + 304.0 + 120.0),
+        ("a slot in a frame, and a notch", vec![frame[0], frame[1], slot, notch], 684.0 + 120.0 + 20.0),
+        ("a frame alone", frame.to_vec(), 684.0),
+        ("a slot alone", vec![slot], 120.0),
+    ];
+    let cut = |s: &mut Session, rects: &[Rect]| {
+        run(s, "sketch.create", json!({"plane": "XY", "offset": -1, "name": "Cut"}));
+        for [p0, p1] in rects {
+            run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        }
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Cut", "distance": 4, "operation": "cut"}));
+    };
+    for (sheet, made) in [("converted", plate as fn() -> Session), ("a base flange", base_plate)] {
+        for (what, rects, area) in &cases {
+            let mut s = made();
+            cut(&mut s, rects);
+            let want = 12000.0 - area * T;
+            assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{sheet}, {what}: {} vs {want}", exact_volume(&s));
+            // Cut in the flat, and folded again.
+            let mut s = made();
+            run(&mut s, "sheet.flange", json!({"edges": [[100, 30, T]], "height": 20}));
+            let want = exact_volume(&s) - area * T;
+            run(&mut s, "sheet.unfold", json!({}));
+            cut(&mut s, rects);
+            run(&mut s, "sheet.refold", json!({}));
+            assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{sheet}, {what}, unfolded: {} vs {want}", exact_volume(&s));
+        }
+        // The frame and the slot as bodies that one Combine cuts with.
+        let mut s = made();
+        run(&mut s, "solid.box", json!({"corner": [10, 10, -1], "length": 80, "width": 40, "height": 4, "operation": "new", "body_name": "Frame"}));
+        run(&mut s, "solid.box", json!({"corner": [13, 13, -1], "length": 74, "width": 34, "height": 4, "operation": "cut", "targets": ["Frame"]}));
+        run(&mut s, "solid.box", json!({"corner": [30, 28, -1], "length": 40, "width": 3, "height": 4, "operation": "new", "body_name": "Slot"}));
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Frame", "Slot"], "operation": "cut"}));
+        let want = 12000.0 - (684.0 + 120.0) * T;
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{sheet}, combined: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// `sheet-slot-in-a-cut-frame-lost-0.76.0.sc` is the converted plate of
+/// [`a_slot_inside_a_cut_frame_is_cut_with_it`] with the frame and the slot in one cut, as the
+/// 0.76.0 release saved it, the slot's 240 mm³ still there: it opens as saved, says that it came
+/// out differently, and Undo shows it with the slot.
+#[test]
+fn a_design_saved_without_the_slot_in_its_frame_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-slot-in-a-cut-frame-lost-0.76.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    assert!((exact_volume(&old) - 10632.0).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 10392.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }

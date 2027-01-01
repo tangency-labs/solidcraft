@@ -49,8 +49,8 @@ pub use solidcraft_kernel_api::measure::ParallelTurnError;
 /// every write refused.
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::step_export::{
-    Ap242Edition, CurveSet, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
-    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, SetCurve, StepExport, StepHeader, StepPmi,
+    Ap242Edition, CurveSet, LengthUnit, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured,
+    PmiQualifier, PmiSize, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, SetCurve, StepExport, StepHeader, StepPmi,
 };
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
@@ -294,6 +294,8 @@ pub use solidcraft_kernel_api::heal_preference::{
     HealPreferenceForTests, heal_preference_for_tests, heals_tolerance_defects, set_heals_tolerance_defects,
 };
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
+/// Why a face Surface Extend took back to its bounds was left apart from the others.
+pub use solidcraft_kernel_api::op_values::BoundsApart;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
     Boundary, BoundaryNote, BridgedWalls, ChannelFill, ClosedLoftSection, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal,

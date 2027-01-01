@@ -1082,6 +1082,63 @@ fn the_root_round_0_72_0_refused_on_a_bar_swept_without_turning_comes_off_when_r
     is(&mut opened, sharp * reach, "rebuilt");
 }
 
+/// A 60 x 40 x 10 plate with upright corners rounded at 8 and a 1 mm chamfer all round its top.
+fn chamfered_rounded_plate() -> (Session, f64) {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 5], [60, 0, 5], [60, 40, 5], [0, 40, 5]], "radius": 8}));
+    let plain = volume(&mut s, "Plate");
+    run(&mut s, "solid.chamfer", json!({"edges": [[30, 0, 10]], "distance": 1, "tangent_chain": true}));
+    assert_eq!(faces(&s, "Plate"), 18, "the chamfer runs all the way round");
+    (s, plain)
+}
+
+/// Every strip of a chamfer round a plate with rounded corners, picked together: the plate as it
+/// was before the chamfer.
+#[test]
+fn a_chamfer_round_rounded_corners_comes_off_in_one_pick() {
+    let (mut s, plain) = chamfered_rounded_plate();
+    let c = 7.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut picks = vec![json!([30, 0.5, 9.5]), json!([30, 39.5, 9.5]), json!([0.5, 20, 9.5]), json!([59.5, 20, 9.5])];
+    for (x, y) in [(8.0 - c, 8.0 - c), (52.0 + c, 8.0 - c), (52.0 + c, 32.0 + c), (8.0 - c, 32.0 + c)] {
+        picks.push(json!([x, y, 9.5]));
+    }
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "Plate"}));
+    assert_eq!(faces(&s, "Plate"), 10);
+    let v = volume(&mut s, "Plate");
+    assert!((v - plain).abs() < 1e-4, "{v} vs {plain}");
+}
+
+/// One flat strip of that chamfer goes alone, its 24 mm of edge sharp again, and the round corners
+/// it ran into end in a small flat face each. The next pick takes the round strip past one of them,
+/// and that end face with it, which the reply says. The flat strip on its other side needs no end
+/// face: it runs on up into the round until it reaches the top.
+#[test]
+fn a_flat_strip_of_a_chamfer_goes_alone_and_the_round_one_beside_it_next() {
+    let (mut s, _) = chamfered_rounded_plate();
+    let chamfered = volume(&mut s, "Plate");
+    let grown = |s: &Session, r: &serde_json::Value| {
+        let id = r["feature"].as_u64().unwrap();
+        s.model.result(id).and_then(|r| r.state.grown_faces(id).cloned()).map(|g| g.notice())
+    };
+    let r = run(&mut s, "face.delete", json!({"faces": [[59.5, 20, 9.5]], "body": "Plate"}));
+    assert_eq!((faces(&s, "Plate"), grown(&s, &r)), (19, None));
+    let v = volume(&mut s, "Plate");
+    assert!((v - chamfered - 12.0).abs() < 1e-4, "{chamfered} {v}");
+    let c = 7.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let r = run(&mut s, "face.delete", json!({"faces": [[52.0 + c, 8.0 - c, 9.5]], "body": "Plate"}));
+    let said = "Delete Face: also removed 1 face (the face left with nothing to close against)";
+    assert_eq!((faces(&s, "Plate"), grown(&s, &r).as_deref()), (17, Some(said)));
+    // a triangle of 1 x 1 swept a quarter turn round the corner, its middle 1/3 inside the wall
+    let bend = 0.5 * (8.0 - 1.0 / 3.0) * std::f64::consts::FRAC_PI_2;
+    // The flat strip's plane, run on, cuts off what lies outside it above z 9: x past the round's
+    // start, a triangle with legs of sqrt(64 - x^2) - 7, up to x = sqrt(15), where they are 0.
+    let up = 15.0_f64.sqrt();
+    let cut = 0.5 * (64.0 * up - 5.0 * up - 448.0 * cad_geom::det::atan(up / 7.0));
+    let w = volume(&mut s, "Plate");
+    assert!((w - v - (bend - cut)).abs() < 1e-4, "{v} {w}");
+}
+
 /// #25617: the round at the foot of a round boss, opened by cutting both sides of the plate off
 /// after it was made. Its two halves mirror each other in x = 0, but the one at x > 0 crosses the
 /// seam of the round's surface (39 degrees round the boss from +X), so the body holds it as two
