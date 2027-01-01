@@ -90,7 +90,8 @@ another version of the `craft:plugin` interfaces is refused the same way before 
 
 Entry inputs are object schemas; selection and target fields are arrays. Named slots use
 `{"kind":"menu","name":"…"}` or `{"kind":"ribbon","name":"…"}`; the app decides which
-slots exist. SolidCraft matches File and Help menu names ignoring case; other menu names draw no
+slots exist. `{"kind":"context","name":"…"}` adds a command entry to a context menu; its name is one
+of a [fixed list](plugins.md#context-menu-entries), and another name is refused. SolidCraft matches File and Help menu names ignoring case; other menu names draw no
 host menu items. The Model tab's Plugins group (and its Plugins menu) lists every installed entry regardless of its slots.
 Ribbon names match the existing Design tabs ignoring case; Model and unknown names draw no extra
 button, and there is no separate Plugins tab.

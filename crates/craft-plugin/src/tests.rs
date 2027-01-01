@@ -2430,6 +2430,49 @@ fn slot_declarations_support_custom_labels_and_model_group_flags() {
 }
 
 #[test]
+fn context_slots_name_a_place_the_app_knows() {
+    let with = |slot: Value| {
+        let mut value = manifest();
+        value["runtime"]["entries"] = json!([{"name": "tidy", "slots": [slot]}]);
+        value
+    };
+    let slot = |value: &Value| parse(value).unwrap().runtime.unwrap().entries.remove(0).slots.remove(0);
+    for (name, place) in [
+        ("body", ContextPlace::Body),
+        ("face", ContextPlace::Face),
+        ("edge", ContextPlace::Edge),
+        ("sketch", ContextPlace::Sketch),
+        ("open_sketch", ContextPlace::OpenSketch),
+        ("sketch_entity", ContextPlace::SketchEntity),
+        ("sketch_dimension", ContextPlace::SketchDimension),
+    ] {
+        assert_eq!(slot(&with(json!({"kind": "context", "name": name}))), UiSlot::Context { name: place, label: None });
+    }
+    assert_eq!(
+        slot(&with(json!({"kind": "context", "name": "face", "label": "Tidy"}))),
+        UiSlot::Context { name: ContextPlace::Face, label: Some("Tidy".into()) }
+    );
+    for (slot, says) in [(json!({"kind": "context", "name": "toolbar"}), "toolbar"), (json!({"kind": "context", "place": "face"}), "no \"name\"")] {
+        let Err(HostError::InvalidManifest { field, reason }) = parse(&with(slot)) else { panic!("a slot without a known place is refused") };
+        assert_eq!(field, "runtime.entries.slots");
+        assert!(reason.contains(says) && reason.contains(&ContextPlace::names()), "{reason}");
+    }
+    let known = serde_json::from_value::<ContextPlace>(json!("toolbar")).unwrap_err().to_string().replace('`', "\"");
+    assert!(known.ends_with(&ContextPlace::names()), "the list in messages is every place there is: {known}");
+    for slot in [json!({"kind": "context", "name": "face", "label": " "}), json!({"kind": "context", "name": "Face"})] {
+        assert!(parse(&with(slot.clone())).is_err(), "{slot}");
+    }
+    let mut importer = with(json!({"kind": "context", "name": "body"}));
+    importer["capabilities"] = json!(["formats@0.1"]);
+    importer["runtime"]["commands"] = json!([]);
+    importer["runtime"]["entries"][0]["kind"] = json!("importer");
+    importer["runtime"]["entries"][0]["extensions"] = json!(["sample"]);
+    assert!(matches!(parse(&importer), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.entries.slots"));
+    importer["runtime"]["entries"][0]["slots"] = json!([{"kind": "menu", "name": "File"}]);
+    assert!(parse(&importer).is_ok(), "only the context slot is refused");
+}
+
+#[test]
 fn host_ui_false_declares_an_entry_with_no_menu_or_ribbon_item() {
     let mut value = manifest();
     value["runtime"]["entries"] = json!([

@@ -109,8 +109,8 @@ Create `plate-maker/plugin.json`:
 The input schema is the entry's dialog: SolidCraft draws a field per property, with the `title`,
 `default`, limits and `unit`, and passes the values to the plugin as JSON. A field can also take
 geometry picked in the viewport, a dropdown, or a picture per option: see
-[Plugins](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#integration-apis). `slots` place the entry in a ribbon tab or the
-File or Help menu; every entry is in the Plugins menu anyway.
+[Plugins](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#integration-apis). `slots` place the entry in a ribbon tab, the
+File or Help menu, or the context menu of a body, face, edge, sketch or dimension; every entry is in the Plugins menu anyway.
 
 ## Step 2: the crate
 

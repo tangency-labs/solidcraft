@@ -156,9 +156,6 @@ fn fix_for(field: &str) -> String {
         "runtime.entries" => {
             "Declare 1 to 32 entries, all commands, all importers or all exporters, each with its own name of lowercase letters, digits and dashes, such as \"make-gear\" (no underscores)."
         }
-        "runtime.entries.slots" => {
-            "Give each entry at most 16 slots, each {\"kind\": \"menu\" or \"ribbon\", \"name\": \"...\"} with a name of at most 80 characters."
-        }
         "runtime.permissions" => {
             "An importer reads only its file (and, with input_folder, the files beside it): remove \"files\" and \"command_groups\"."
         }
@@ -194,6 +191,12 @@ fn fix_for(field: &str) -> String {
         return format!(
             "List the capabilities the plugin uses: \"commands@0.2\" for a command plugin, \"formats@0.2\" for an importer (with \"evaluate@0.2\" to check its result) or an exporter. This SolidCraft serves {}, and still runs plugins built for 0.1.",
             served()
+        );
+    }
+    if field == "runtime.entries.slots" {
+        return format!(
+            "Give each entry at most 16 slots, each {{\"kind\": \"menu\" or \"ribbon\", \"name\": \"...\"}} with a name of at most 80 characters, or, on a command entry, {{\"kind\": \"context\", \"name\": \"...\"}} with one of these places: {}.",
+            ContextPlace::names()
         );
     }
     if !fix.is_empty() {
