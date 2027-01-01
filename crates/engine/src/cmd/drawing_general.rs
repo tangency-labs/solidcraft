@@ -7,10 +7,10 @@ use solidcraft_doc::annotations::AnnotationId;
 use solidcraft_doc::annotations::general::{Applies, Covers, Measured};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, EdgePick, ModelDimension, Reference, ReferencePart, Resolved};
-use solidcraft_doc::drawing::measure::LinearDirection;
+use solidcraft_doc::drawing::measure::{self, LinearDirection};
 use solidcraft_doc::model_ref::{ModelFace, ModelPoint};
-use solidcraft_geom::Vec3Geom;
-use solidcraft_kernel::api::record::{Plane, Vec3};
+use solidcraft_geom::PlaneGeom;
+use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use super::annotation_check::face_opposite_ways;
 use super::annotation_general::{Facts, effective, role};
@@ -20,15 +20,11 @@ use crate::schema::annotation_general::EffectiveTolerance;
 
 /// The way a dimension in a view through `basis` runs between two `points` of the design.
 pub(super) fn runs_along(direction: &LinearDirection, basis: &Plane, points: &[Vec3]) -> Option<Vec3> {
-    match direction {
-        LinearDirection::Horizontal => Some(basis.x),
-        LinearDirection::Vertical => Some(basis.y),
-        LinearDirection::Along(v) => (basis.x * v.x + basis.y * v.y).normalized(),
-        LinearDirection::Aligned => {
-            let run = *points.get(1)? - *points.first()?;
-            (basis.x * run.dot(basis.x) + basis.y * run.dot(basis.y)).normalized()
-        }
-    }
+    let run = match points {
+        [from, to, ..] => basis.dir_to_local(*to - *from),
+        _ => Vec2::ZERO,
+    };
+    Some(basis.dir_to_world(measure::axis(*direction, run).ok()?))
 }
 
 /// Which tolerance holds for `dimension` of `d`, which reads as `r` on the model of `s`, the design its
