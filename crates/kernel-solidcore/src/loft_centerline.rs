@@ -44,7 +44,12 @@ fn piece(seg: &PathSeg) -> Result<Piece> {
 /// of lines, arcs and splines meeting tangent that crosses the plane of every section once, in the
 /// sections' order. `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
 pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
-    let _span = solidcraft_profile::span("kernel", "loft_along_centerline");
+    loft_along_centerline_connected(sections, centerline, homogeneous_spacing, &[], &[])
+}
+
+// Pair in the moving frame. Handles use these same planes, but keep the points on the
+// original sketch planes for display.
+fn straightened(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<(Vec<Piece>, Vec<Plane>)> {
     if centerline.is_empty() || centerline.len() > 1000 {
         return Err(KernelError::Invalid("a loft's centerline needs 1…1000 curves".into()));
     }
@@ -64,8 +69,39 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
     if straight.len() != sections.len() {
         return Err(KernelError::Invalid("loft sections".into()));
     }
+    Ok((pieces, straight))
+}
+
+/// Section planes for a centerline loft's connector handles, in the order drawn.
+///
+/// # Errors
+/// A path that cannot locate all sections in order.
+pub fn loft_centerline_planes(sections: &[(Plane, Loop2)], centerline: &[PathSeg]) -> Result<Vec<Plane>> {
+    straightened(sections, centerline).map(|(_, planes)| planes)
+}
+
+/// Match the sections of a centerline loft at the given sketch points. Each flag in
+/// `joins` links a piece to the preceding piece of the same drawn curve.
+///
+/// # Errors
+/// As for [`loft_along_centerline`], and a pairing the profile matcher refuses.
+pub fn loft_along_centerline_connected(
+    sections: &[(Plane, Loop2)],
+    centerline: &[PathSeg],
+    homogeneous_spacing: bool,
+    joins: &[bool],
+    connectors: &[Vec<crate::LoftPoint>],
+) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "loft_along_centerline");
+    let (pieces, straight) = straightened(sections, centerline)?;
     let laid: Vec<(Plane, Loop2)> = straight.into_iter().zip(sections).map(|(p, (_, l))| (p, l.clone())).collect();
-    let (plan, first) = crate::build::loft_plan(&laid)?;
+    // With no manual pairing retain the original piece-by-piece plan, including its seams.
+    let (plan, first) = if connectors.is_empty() {
+        crate::build::loft_plan(&laid)?
+    } else {
+        let pins = crate::loft_shape::Pins { connectors, guides: &[] };
+        crate::build::loft_plan_by(&laid, Some(joins), pins)?
+    };
     // The plan is in the loft's canonical order, which may run from the section given last:
     // each matched section goes back on the plane it was drawn on.
     let last = plan.len().saturating_sub(1);
@@ -74,7 +110,7 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
         .enumerate()
         .map(|(i, (_, section))| {
             let given = if first == 0 { i } else { last.saturating_sub(i) };
-            planes.get(given).map(|p| (*p, section)).ok_or_else(|| KernelError::Invalid("loft sections".into()))
+            sections.get(given).map(|(p, _)| (*p, section)).ok_or_else(|| KernelError::Invalid("loft sections".into()))
         })
         .collect::<Result<Vec<_>>>()?;
     crate::smlib_sweeps::loft_centerline(&matched, first, &pieces, homogeneous_spacing)

@@ -4397,7 +4397,11 @@ mod imp {
         centerline: &[solidcore_ops::sweep::controlled::Piece],
         homogeneous_spacing: bool,
     ) -> Result<Body> {
-        let planar = skin_sections(&matched(sections)?)?
+        // A connector can pair several pieces of a drawn curve as one run.
+        // Preserve that parameterization between stations. The original, unpinned
+        // centerline plan has no joined pieces and still uses matched(sections).
+        let runs = sections.iter().any(|(_, pieces)| pieces.iter().any(|p| p.joins_previous));
+        let planar = skin_sections(&rail_sections(sections, runs)?)?
             .into_iter()
             .map(|s| {
                 let (origin, normal) = s.plane.ok_or_else(|| KernelError::Invalid("a loft section without a plane".into()))?;

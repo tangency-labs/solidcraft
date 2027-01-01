@@ -304,14 +304,13 @@ pub(crate) fn shape_params(extra: &Map<String, Value>, sections: usize, p: &mut 
     }
 }
 
-/// The command's parameters `p` for a loft along a centerline, which takes no connectors or end
-/// leaves: where the dialog holds some, none are sent in so many words, since an edit that names
-/// none keeps the feature's stored ones. The dialog still holds them, for when the type is set
-/// back.
-pub(crate) fn no_shape_params(extra: &Map<String, Value>, p: &mut Value) {
+/// Send the whole pairing, even when a section was added or removed: the command
+/// must explain the mismatch rather than accepting an unconnected centerline loft.
+/// End controls remain unavailable, as before.
+pub(crate) fn centerline_params(extra: &Map<String, Value>, p: &mut Value) {
     let Value::Object(m) = p else { return };
-    if extra.contains_key(CONNECTORS) {
-        m.insert(CONNECTORS.into(), json!([]));
+    if let Some(connectors) = extra.get(CONNECTORS) {
+        m.insert(CONNECTORS.into(), connectors.clone());
     }
     if extra.contains_key(LEAVE) {
         m.insert(LEAVE.into(), json!([null, null]));
@@ -531,10 +530,12 @@ pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> 
 /// reset, so a button removes them (Undo brings them back). And why a loft that builds has no
 /// handles at all.
 fn notes(host: &mut impl ToolBody, d: &mut Dialog) {
-    let sections = d.loft_shape.asked.as_ref().and_then(|a| a.params.get("sections")).and_then(Value::as_array).map(Vec::len);
+    let asked = d.loft_shape.asked.as_ref();
+    let sections = asked.and_then(|a| a.params.get("sections")).and_then(Value::as_array).map(Vec::len);
     let stored = d.extra.get(CONNECTORS).and_then(Value::as_array).is_some_and(|l| !l.is_empty());
     if let Some(n) = sections
         && stored
+        && !asked.is_some_and(Asked::along_centerline)
         && connector_list(&d.extra, n).is_empty()
     {
         host.show([Field::warning("unused_connectors", tr!("ui.loft_connectors_unused"))]);
@@ -554,29 +555,40 @@ fn notes(host: &mut impl ToolBody, d: &mut Dialog) {
     {
         host.show([Field::warning("loft_no_handles", &tr!("ui.loft_no_handles", reason = why))]);
     }
-    let (count, lost) = unplaced(d);
+    // A changed section count can prevent even the handle query. The command
+    // reports the mismatch. Keep valid pairs when the user removes the lost ones.
+    let malformed = asked.filter(|a| a.along_centerline()).and_then(|a| a.wrong_counts());
+    let lost = malformed.unwrap_or_else(|| unplaced(d));
     if !lost.is_empty() {
         let mut remove = false;
         host.show([Field::action("remove_lost_connectors", tr!("ui.loft_remove_lost_connectors"), true, &mut remove)
             .target("dialog:loft_remove_lost_connectors")]);
         if remove {
             let before = d.extra.clone();
-            let kept: Vec<Value> =
-                connector_list(&d.extra, count).into_iter().enumerate().filter(|(i, _)| !lost.contains(i)).map(|(_, c)| c).collect();
+            let kept: Vec<Value> = d
+                .extra
+                .get(CONNECTORS)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(i, _)| !lost.contains(i))
+                .map(|(_, c)| c.clone())
+                .collect();
             d.extra.insert(CONNECTORS.into(), Value::Array(kept));
             crate::dialog_drag_undo::record(d, before);
         }
     }
 }
 
-/// The places in the dialog's stored list (of connectors on `count` sections) of the stored
+/// The places in the dialog's stored list of the stored
 /// connectors the handles left out: each names a curve its section no longer has, and has no
 /// dot. None while the handles shown answer older parameters.
-fn unplaced(d: &Dialog) -> (usize, Vec<usize>) {
-    let Some(shown) = d.loft_shape.shown.as_ref().filter(|_| d.loft_shape.fresh) else { return (0, Vec::new()) };
+fn unplaced(d: &Dialog) -> Vec<usize> {
+    let Some(shown) = d.loft_shape.shown.as_ref().filter(|_| d.loft_shape.fresh) else { return Vec::new() };
     let count = shown.outlines.len();
     let stored = connector_list(&d.extra, count).len();
-    (count, (0..stored).filter(|i| !shown.handles.connectors.iter().any(|c| c.stored == Some(*i))).collect())
+    (0..stored).filter(|i| !shown.handles.connectors.iter().any(|c| c.stored == Some(*i))).collect()
 }
 
 /// A value as its row shows it: an angle in degrees with its unit, a strength as a number, with
@@ -616,6 +628,17 @@ fn set_leave(extra: &mut Map<String, Value>, end: usize, angle: f64, strength: f
 }
 
 impl Asked {
+    fn along_centerline(&self) -> bool {
+        self.params.get("centerline").is_some_and(|c| !c.is_null())
+    }
+
+    fn wrong_counts(&self) -> Option<Vec<usize>> {
+        let n = self.params.get("sections")?.as_array()?.len();
+        let list = self.params.get(CONNECTORS)?.as_array()?;
+        let wrong: Vec<_> = list.iter().enumerate().filter_map(|(i, c)| c.as_array().is_none_or(|a| a.len() != n).then_some(i)).collect();
+        (!wrong.is_empty()).then_some(wrong)
+    }
+
     /// Whether one of the loft's sections is a sketch point.
     fn to_point(&self) -> bool {
         self.params.get("sections").and_then(Value::as_array).is_some_and(|l| l.iter().any(|s| s.get("point").is_some_and(|p| !p.is_null())))
@@ -658,7 +681,9 @@ fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked, built: bool) -> Option
                 state.fresh = false;
                 state.refused = Some(e.to_string());
                 let count = asked.params.get("sections").and_then(Value::as_array).map_or(0, Vec::len);
-                if state.shown.as_ref().is_some_and(|s| s.handles.sections.len() != count) {
+                if (asked.along_centerline() && asked.wrong_counts().is_some())
+                    || state.shown.as_ref().is_some_and(|s| s.handles.sections.len() != count)
+                {
                     state.shown = None;
                 }
             }
@@ -714,14 +739,11 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         return;
     };
-    // A loft along a centerline has no handles: the ones drawn for the loft before the type was
-    // set to Centerline go, so none is left on the canvas that the loft would not take.
-    if asked.params.get("centerline").is_some_and(|c| !c.is_null()) {
+    // A new path changes the frame used for pairing. Never retain the previous
+    // dots or arrows while a different centerline is being validated.
+    if d.loft_shape.asked.as_ref().is_some_and(|last| last.params.get("centerline") != asked.params.get("centerline")) {
         d.loft_shape.drag = None;
         d.loft_shape.shown = None;
-        d.loft_shape.asked = None;
-        d.loft_shape.refused = None;
-        return;
     }
     // A drop the loft is refused at goes back before the handles are asked again, so the reason
     // shows with the values put back.
@@ -733,9 +755,8 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         };
         asked = again;
     }
-    // Other sections end a drag. The stored connectors stay in the dialog: the command gets
-    // none while they do not fit the sections (the rows say so), and Undo of the pick that
-    // changed them finds them as they were.
+    // Other sections end a drag. The stored connectors stay in the dialog so
+    // Undo of the pick that changed the sections finds them as they were.
     let sections_now = asked.params.get("sections").cloned();
     if d.loft_shape.sections.is_some() && d.loft_shape.sections != sections_now {
         d.loft_shape.drag = None;
@@ -762,7 +783,7 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         let end = shown.handles.ends.get(e);
         [end.is_some_and(|x| x.angle_refused.is_none()), end.is_some_and(|x| x.strength_refused.is_none())]
     });
-    if d.loft_shape.fresh {
+    if d.loft_shape.fresh && !asked.along_centerline() {
         for e in 0..2 {
             let [takes_angle, takes_strength] = d.loft_shape.ends_shown.get(e).copied().unwrap_or_default();
             let (angle, strength) = leave_of(&d.extra, e);

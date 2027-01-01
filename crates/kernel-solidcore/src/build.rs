@@ -1415,7 +1415,7 @@ pub(crate) fn loft_plan_joined(sections: &[(Plane, Loop2)], joins: LoftJoins) ->
 }
 
 /// [`loft_plan`] with the sections' `joins`, matched with `pins`.
-fn loft_plan_by(sections: &[(Plane, Loop2)], joins: LoftJoins, pins: Pins) -> Result<(LoftPieces, usize)> {
+pub(crate) fn loft_plan_by(sections: &[(Plane, Loop2)], joins: LoftJoins, pins: Pins) -> Result<(LoftPieces, usize)> {
     let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
     let mut pieces = loft_pieces_of(&loops);
     // The smlib wrapper's `MAX_CURVES` bounds the curves in all its sections (and stations): matching

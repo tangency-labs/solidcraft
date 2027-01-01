@@ -580,8 +580,8 @@ pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::closed_loft;
 pub use loft_blend::{loft_blend, loft_blend_strips};
-pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
+pub use loft_centerline::{loft_along_centerline, loft_along_centerline_connected, loft_centerline_planes};
 pub use loft_centerline::{loft_sheet_along_centerline, walls_of_loft};
 pub use loft_rails::loft_rails_meet;
 pub use loft_shape::{

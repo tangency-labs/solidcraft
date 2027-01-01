@@ -1785,12 +1785,8 @@ pub(super) fn eval(
             }
             // A centerline (#7754): the walls of the solid loft along it, without its two ends.
             if let Some(line) = centerline {
-                // The command refuses these together, so only a file edited by hand holds both:
-                // said, not built without the connectors.
-                if !connectors.is_empty() || leaving {
-                    return Err(DocError::Invalid(
-                        "a surface loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
-                    ));
+                if leaving {
+                    return Err(DocError::Invalid(super::loft_shape::CENTERLINE_TAKES_NO_LEAVE.into()));
                 }
                 if keep_between.is_some() {
                     return Err(DocError::Invalid(
@@ -1804,6 +1800,7 @@ pub(super) fn eval(
                     f,
                     sections,
                     line,
+                    connectors,
                     planar,
                     rails,
                     *continuity,
@@ -5128,6 +5125,7 @@ fn surface_loft_along_centerline(
     f: &Feature,
     sections: &[SheetSection],
     line: &crate::SweepRail,
+    connectors: &[crate::LoftConnector],
     planar: bool,
     rails: &[crate::SweepRail],
     continuity: [kernel::Continuity; 2],
@@ -5159,7 +5157,14 @@ fn surface_loft_along_centerline(
     // A 3D sketch's curves as they are, not the polyline through their points (a centerline is
     // new to a surface loft, so no design main builds changes).
     let path = super::centerline_segments(doc, st, line, f.component, start, super::SpaceCurves::Exact)?;
-    let body = kernel::loft_sheet_along_centerline(&outlines, &path, homogeneous_spacing)?;
+    let body = if connectors.is_empty() {
+        kernel::loft_sheet_along_centerline(&outlines, &path, homogeneous_spacing)?
+    } else {
+        let shaped: Vec<_> = sketches.iter().zip(&outlines).map(|(ss, (_, lp))| super::loft_shape::ShapeSection { ss, segs: &lp.segs }).collect();
+        let joins: Vec<_> = shaped.iter().flat_map(|s| section_joins(s.ss, s.segs)).collect();
+        let shape = super::loft_shape::kernel_shape(connectors, &[None, None], &shaped)?;
+        kernel::loft_sheet_along_centerline_connected(&outlines, &path, homogeneous_spacing, &joins, &shape.connectors)?
+    };
     let traced = crate::lineage::SectionRoles {
         sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
     }
