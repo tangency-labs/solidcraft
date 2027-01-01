@@ -266,8 +266,7 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some()
-        && matches!(mode, Some(Mode::AddFace | Mode::Inset | Mode::MergeEdge | Mode::SlideEdge | Mode::Thicken | Mode::Weld))
+    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Inset | Mode::MergeEdge | Mode::SlideEdge | Mode::Thicken | Mode::Weld))
     {
         return Some("forms.prototype.base_tool_required");
     }
