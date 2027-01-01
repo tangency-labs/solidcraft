@@ -134,13 +134,40 @@ pub const OCCURRENCES: Accept = 131072;
 pub const CLOUD_POINTS: Accept = 262144;
 /// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
 pub const CURVE_PLACES: Accept = 524288;
-/// Cut faces of the section on show (#6620): no faces of a body, so only what measures takes them.
+/// Dimensions of annotation planes, picked by their value text in the view: a `SketchConstraint`
+/// named `"<plane id>:<dimension id>"`, as a constraint's id is its own sketch's.
+pub const DIMENSIONS: Accept = 2_097_152;
+/// Cut faces of the section on show, their edges and corners (#6620): not a body's own, so only
+/// what measures takes them.
 pub const CUT_FACES: Accept = 1_048_576;
+/// An edge and a corner of a cut face, each a kind of its own for the selection filter, which
+/// leaves them out with the model's edges and vertices. An input takes them with [`CUT_FACES`].
+pub const CUT_EDGES: Accept = 4_194_304;
+pub const CUT_VERTICES: Accept = 8_388_608;
+/// Named joint origins, picked by name from the Browser.
+pub const JOINT_ORIGINS: Accept = 16_777_216;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
+/// What a direction input takes (Rectangular Pattern, Sweep, Ruled Surface, Split Face): an origin
+/// or construction axis, a straight sketch line and an edge of the model, a round one standing for
+/// its axis (`dialogs::axis_of`).
+pub const DIRECTION_PICKS: Accept = AXES | EDGES;
+/// What a plane input takes (Create Sketch, Mirror, Offset Plane, Draft's Neutral plane): an
+/// origin or construction plane, and a flat face of the model.
+pub const PLANE_PICKS: Accept = PLANES | PLANAR_FACES;
+/// What a field for one point of the model takes (Offset Plane's Through point, Plane at Angle's
+/// Pivot, Cell Grid's Anchor): a vertex, a sketch point, a construction point, a snap point (the
+/// middle of an edge, a circle's centre) and the origin. A round edge stands for its centre
+/// (`Dialog::circle_centre_pick`), so edges are not among the kinds.
+pub const POINT_PICKS: Accept = VERTICES | POINTS | CONSTRUCTION_POINTS | SNAP_POINTS | ORIGIN;
+/// What a field for a position and a direction takes (Align's From and To while it matches
+/// frames): a component and a named joint origin, which are a whole frame each, the origin's and
+/// construction planes, axes and points, and a face, an edge or a point of the model
+/// (`pick_frame::reference`).
+pub const FRAME_PICKS: Accept = POINT_PICKS | FACES | EDGES | PLANES | AXES | OCCURRENCES | JOINT_ORIGINS;
 
 /// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
 /// the view and how its chips read, so every field of one purpose behaves the same (#39314).
@@ -152,6 +179,18 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One axis in space, or the direction square to a flat face ([`SelInput::axis_or_face`]).
+    AxisOrFace,
+    /// One direction in space ([`SelInput::direction`]). Where the pick lies does not count.
+    Direction,
+    /// One plane ([`SelInput::plane`]).
+    Plane,
+    /// One point of the model ([`SelInput::point`]).
+    Point,
+    /// A position with a direction ([`SelInput::frame`]).
+    Frame,
+    /// A plane, a flat face or a cylinder ([`SelInput::plane_or_cylinder`]).
+    PlaneOrCylinder,
 }
 
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
@@ -180,7 +219,8 @@ pub struct SelInput {
     pub from_face: Vec<(Sel, solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)>,
     /// Whether the input offers Tangent Chain, and whether it is on: `None` for no switch. On,
     /// a picked edge or sketch curve brings its smooth continuations (a path,
-    /// rail or boundary to run along: [`crate::dialogs::Dialog::sync_input_chains`]).
+    /// rail or boundary to run along: [`crate::dialogs::Dialog::sync_input_chains`]), and in an
+    /// input that takes faces alone a picked face brings the faces that continue it smoothly.
     pub chain: Option<bool>,
     /// While Tangent Chain is on: each pick, with the items its chain brought in. `None` for a
     /// pick that lies in an earlier pick's chain: its own chain lies in that one too, so it is
@@ -238,9 +278,51 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
-    /// Is this a field for an axis ([`SelInput::axis`])?
+    /// A field for one direction as Translate takes it: an axis field ([`SelInput::axis`]) that also takes a flat face,
+    /// for the direction square to it, out of the material.
+    pub fn axis_or_face(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::AxisOrFace, ..SelInput::axis(label) }
+    }
+
+    /// A field for one direction: it takes [`DIRECTION_PICKS`]. A field that also uses where the
+    /// line lies is not one (Perpendicular Plane's Line).
+    pub fn direction(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Direction, ..SelInput::new(label, DIRECTION_PICKS, false) }
+    }
+
+    /// A field for one plane: it takes [`PLANE_PICKS`], a face only where it is flat
+    /// (`Dialog::candidate_on`).
+    pub fn plane(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Plane, ..SelInput::new(label, PLANE_PICKS, false) }
+    }
+
+    /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
+    /// what was picked, or that says it keeps the place alone.
+    pub fn point(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Point, ..SelInput::new(label, POINT_PICKS, false) }
+    }
+
+    /// A field for what a Tangent Plane is lined up with: a plane, a flat face, or the round face
+    /// of a second cylinder, which the plane then touches too. Of the curved faces it takes
+    /// cylinders only (`dialogs::takes_as_plane_or_cylinder`).
+    pub fn plane_or_cylinder(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::PlaneOrCylinder, ..SelInput::new(label, PLANES | FACES, false) }
+    }
+
+    /// A field for a position and a direction: it takes [`FRAME_PICKS`], and
+    /// `pick_frame::reference` says which frame a pick means.
+    pub fn frame(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Frame, ..SelInput::new(label, FRAME_PICKS, false) }
+    }
+
+    /// Is this a field for a position and a direction ([`SelInput::frame`])?
+    pub fn is_frame(&self) -> bool {
+        self.purpose == Purpose::Frame
+    }
+
+    /// Is this a field for an axis ([`SelInput::axis`], [`SelInput::axis_or_face`])?
     pub fn is_axis(&self) -> bool {
-        self.purpose == Purpose::Axis
+        matches!(self.purpose, Purpose::Axis | Purpose::AxisOrFace)
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
@@ -304,8 +386,13 @@ impl SelInput {
     /// here so every path into a `SNAPS` input shares one definition. Only an input that takes
     /// exactly the joint-origin kinds: one that takes more besides them (Measure's items take
     /// sketch curves too) handles them itself.
+    ///
+    /// A field for one point of the model ([`SelInput::point`]) has no reference to a sketch point
+    /// on another copy of its part, which `fits` lets through with the snap points: OK would fail
+    /// on it.
     pub fn rejects(&self, sel: &Sel) -> bool {
         (self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            || (self.purpose == Purpose::Point && matches!(sel, Sel::PlacedSketchPoint { .. }))
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
             || (self.other_sketches
                 && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))
@@ -360,7 +447,7 @@ impl SelInput {
             Hit::PointCloudPoint { cloud, index, point, .. } if a & CLOUD_POINTS != 0 => {
                 Some(Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point })
             }
-            Hit::CutFace { body, plane, point, .. } if a & CUT_FACES != 0 => Some(Sel::CutFace { body: body.clone(), plane: *plane, point: *point }),
+            Hit::CutFace { .. } | Hit::CutEdge { .. } | Hit::CutVertex { .. } if a & CUT_FACES != 0 => crate::viewport::hit_sel(h),
             _ => None,
         }
     }
@@ -572,6 +659,16 @@ impl BoxSel {
 
     /// Does the marquee take the rectangular footprint of an on-screen selection target?
     pub(crate) fn takes_rect(&self, rect: Rect) -> bool {
+        if !self.crossing {
+            // Both a window and a lasso must enclose all four corners. A concave lasso
+            // can still cross an edge, so keep its full test for candidates.
+            let contained = self.rect.contains_rect(rect);
+            if !contained || !self.is_lasso() {
+                return contained;
+            }
+        } else if !self.rect.intersects(rect) && self.rect.is_finite() && self.rect.is_positive() && rect.is_finite() && rect.is_positive() {
+            return false;
+        }
         self.takes(&[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()])
     }
 
@@ -582,8 +679,8 @@ impl BoxSel {
         if n < 3 || !pts.iter().all(|p| self.rect.contains(*p) && inside_polygon(*p, &self.lasso)) {
             return false;
         }
-        let edges: Vec<(Pos2, Pos2)> = self.lasso.iter().copied().zip(self.lasso.iter().copied().cycle().skip(1)).collect();
-        !pts.windows(2).any(|w| edges.iter().any(|&(r, s)| segments_cross(w[0], w[1], r, s)))
+        let edges = self.lasso.iter().zip(self.lasso.iter().cycle().skip(1));
+        !pts.windows(2).any(|w| edges.clone().any(|(&r, &s)| segments_cross(w[0], w[1], r, s)))
     }
 }
 
@@ -664,6 +761,24 @@ mod tests {
         let c = BoxSel::from_drag(pos2(100.0, 100.0), pos2(0.0, 0.0));
         assert!(c.crossing);
         assert!(c.takes(&inside) && c.takes(&partly) && c.takes(&through) && !c.takes(&away));
+    }
+
+    #[test]
+    fn rectangular_selection_matches_the_original_closed_path() {
+        let lasso = BoxSel::lasso(&[pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(40.0, 40.0), pos2(100.0, 100.0), pos2(0.0, 100.0)]);
+        let a = pos2(0.0, 0.0);
+        let b = pos2(100.0, 100.0);
+        for select in [BoxSel::from_drag(a, b), BoxSel::from_drag(b, a), lasso] {
+            for x in [-20.0, 0.0, 10.0, 40.0, 100.0, 101.0] {
+                for y in [-10.0, 0.0, 50.0, 100.0] {
+                    for (w, h) in [(0.0, 0.0), (30.0, 0.0), (30.0, 40.0), (140.0, 120.0)] {
+                        let r = Rect::from_two_pos(pos2(x, y), pos2(x + w, y + h));
+                        let path = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                        assert_eq!(select.takes_rect(r), select.takes(&path), "{select:?} {r:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// #4376: a freehand lasso takes what is wholly inside it, whichever way it was drawn. An L
@@ -749,7 +864,11 @@ mod shared_geometry_baseline_tests {
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
             CURVE_PLACES,
+            DIMENSIONS,
             CUT_FACES,
+            JOINT_ORIGINS,
+            CUT_EDGES,
+            CUT_VERTICES,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());

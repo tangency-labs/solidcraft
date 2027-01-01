@@ -16,7 +16,7 @@
 //! Deviations: bounded work ([`SelfIntersectionProbeOptions::with_max_pair_tests`] and
 //! `MAX_CANDIDATE_PAIRS`); no recursion.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::PoisonError;
 
 use crate::curve::curve::Curve;
@@ -86,6 +86,9 @@ pub struct SelfIntersectionProbeOptions {
     /// candidate pairs whose joint overlap box meets the cut region before scanning the rest of
     /// the body.
     focus_boxes: Vec<Extent3d>,
+    /// The caller's marks on the faces, each face's ascending: two faces with a mark in common
+    /// are not paired. Empty for a caller that marks none.
+    marks: BTreeMap<FaceId, Vec<u32>>,
 }
 
 impl Default for SelfIntersectionProbeOptions {
@@ -94,6 +97,7 @@ impl Default for SelfIntersectionProbeOptions {
             max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
             max_face_slot: None,
             focus_boxes: Vec::new(),
+            marks: BTreeMap::new(),
         }
     }
 }
@@ -117,6 +121,22 @@ impl SelfIntersectionProbeOptions {
     #[must_use]
     pub fn with_focus_boxes(mut self, focus_boxes: Vec<Extent3d>) -> Self {
         self.focus_boxes = focus_boxes;
+        self
+    }
+
+    /// Marks the faces: two faces with a mark in common are not paired, as two that share an edge
+    /// are not. For a B-rep made face by face from another, whose faces no longer share the
+    /// corners the faces they came from did (an offset's, marked with those corners).
+    #[must_use]
+    pub fn with_marks(mut self, marks: impl IntoIterator<Item = (FaceId, Vec<u32>)>) -> Self {
+        self.marks = marks
+            .into_iter()
+            .map(|(face, mut marks)| {
+                marks.sort_unstable();
+                marks.dedup();
+                (face, marks)
+            })
+            .collect();
         self
     }
 }
@@ -229,6 +249,7 @@ fn answer_key(
         max_pair_tests,
         max_face_slot,
         focus_boxes,
+        marks,
     } = options;
     let salt = bounds_memo::salt(k, brep)?;
     let mut d = Digest::new();
@@ -244,6 +265,7 @@ fn answer_key(
         focus.min().content(&mut d)?;
         focus.max().content(&mut d)?;
     }
+    d.hashed(marks);
     d.usize(brep.face_list().len());
     for &f in brep.face_list() {
         d.hashed(&f);
@@ -273,6 +295,8 @@ struct FaceEntry {
     face: FaceId,
     bbox: Extent3d,
     edges: Vec<EdgeId>,
+    /// The caller's marks ([`SelfIntersectionProbeOptions::with_marks`]).
+    marks: Vec<u32>,
 }
 
 /// Probes `brep` within `options` for two non-edge-adjacent faces that cross transversely
@@ -366,6 +390,7 @@ fn search_non_adjacent_crossing(
             face: f,
             bbox,
             edges,
+            marks: options.marks.get(&f).cloned().unwrap_or_default(),
         });
     }
     if entries.len() < 2 {
@@ -446,7 +471,7 @@ fn collect_candidate_pairs(
             if ei.bbox.are_disjoint(&ej.bbox, 0.0) {
                 continue;
             }
-            if shares_edge(k, &ei.edges, &ej.edges)? {
+            if shares_one(k, &ei.edges, &ej.edges)? || shares_one(k, &ei.marks, &ej.marks)? {
                 continue;
             }
             let pair = if ei.face < ej.face { (i, j) } else { (j, i) };
@@ -793,15 +818,15 @@ fn clear_of_boundary_edges(
     Ok(true)
 }
 
-/// Two-pointer check whether two sorted edge lists share any edge.
-fn shares_edge(k: &Kernel, a: &[EdgeId], b: &[EdgeId]) -> Result<bool> {
+/// Two-pointer check whether two sorted lists (edges, or marks) share any item.
+fn shares_one<T: Ord>(k: &Kernel, a: &[T], b: &[T]) -> Result<bool> {
     let (mut i, mut j) = (0usize, 0usize);
-    while let (Some(&ea), Some(&eb)) = (a.get(i), b.get(j)) {
+    while let (Some(ea), Some(eb)) = (a.get(i), b.get(j)) {
         let steps = i.wrapping_add(j);
         if steps != 0 && steps.trailing_zeros() >= 8 {
             k.check_cancelled(OP)?;
         }
-        match ea.cmp(&eb) {
+        match ea.cmp(eb) {
             core::cmp::Ordering::Equal => return Ok(true),
             core::cmp::Ordering::Less => i = i.saturating_add(1),
             core::cmp::Ordering::Greater => j = j.saturating_add(1),
@@ -903,6 +928,7 @@ mod tests {
                 face: FaceId::from_index(face),
                 bbox,
                 edges: Vec::new(),
+                marks: Vec::new(),
             })
             .collect();
         let options = SelfIntersectionProbeOptions::default()
@@ -995,6 +1021,19 @@ mod tests {
         assert_eq!(
             find_non_adjacent_crossing(&k, &mut brep, &capped).unwrap(),
             None
+        );
+
+        // Faces with a mark in common are not paired; other marks change nothing.
+        let marked = |a: Vec<u32>, b: Vec<u32>| {
+            SelfIntersectionProbeOptions::default().with_marks([(f1, a), (f2, b)])
+        };
+        assert_eq!(
+            find_non_adjacent_crossing(&k, &mut brep, &marked(vec![7, 3], vec![5, 7])).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_non_adjacent_crossing(&k, &mut brep, &marked(vec![3], vec![5])).unwrap(),
+            Some(hit)
         );
 
         // Cancellation propagates immediately as Cancelled rather than Ok(None).

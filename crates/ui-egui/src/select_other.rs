@@ -29,6 +29,10 @@
 //!   A pen whose Hold has a job on the Pen & Touch page does that job instead of the box when it
 //!   moves on (`pen_buttons::hold_moved`).
 //!
+//! - On a drawing sheet the sheet menu's "Select Other…" opens the same list, of the objects and
+//!   automatic centre marks and lines under the right-click ([`OnSheet`]): what a click there
+//!   selects first, then what lies beneath it. Holding still opens nothing there.
+//!
 //! The control channel's `ui.selectOther` opens, describes and picks from the list.
 
 use crate::ui_kit::BackingTooltipExt as _;
@@ -42,6 +46,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 use crate::SolveApp;
+use crate::drawing_sheet_page::{Listed, Under};
 use crate::tool_modifiers::Held;
 use crate::viewport::{Hit, Proj};
 use solidcraft_theme::Tokens;
@@ -89,10 +94,11 @@ impl Category {
             | Sel::SketchCurve { .. }
             | Sel::ExternalSketchCurve { .. }
             | Sel::SketchConstraint { .. }
+            | Sel::SketchPattern { .. }
             | Sel::Profile { .. } => Category::Sketch,
             Sel::Face { .. } | Sel::CutFace { .. } | Sel::Feature { .. } => Category::Faces,
-            Sel::Edge { .. } => Category::Edges,
-            Sel::Vertex { .. } | Sel::PointCloudPoint { .. } => Category::Vertices,
+            Sel::Edge { .. } | Sel::CutEdge { .. } => Category::Edges,
+            Sel::Vertex { .. } | Sel::CutVertex { .. } | Sel::PointCloudPoint { .. } => Category::Vertices,
             Sel::Body { .. } | Sel::Occurrence { .. } => Category::Bodies,
             Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } | Sel::JointOrigin { .. } => {
                 Category::Construction
@@ -173,11 +179,22 @@ pub struct Row {
     pub hierarchy: Vec<GroupSeg>,
 }
 
+/// The rows of a list opened on a drawing sheet.
+#[derive(Clone, Debug)]
+pub(crate) struct OnSheet {
+    /// The sheet it was opened on: it closes when another one shows.
+    sheet: u64,
+    pub(crate) rows: Vec<Listed>,
+}
+
 /// The open list.
 #[derive(Clone, Debug)]
 pub struct Popup {
     pub at: Pos2,
+    /// What is listed in the model view.
     pub rows: Vec<Row>,
+    /// What is listed on a drawing sheet instead.
+    pub(crate) sheet: Option<OnSheet>,
     /// How many things were under the cursor in all (the rows are capped per kind).
     pub total: usize,
     /// The row under the pointer (lit in the viewport).
@@ -501,9 +518,13 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
         _ => true,
     });
     let mut found = crate::viewport::candidates(app, &hits);
-    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    let section =
+        app.dialog.as_ref().is_some_and(|d| crate::dialogs::section_box::by_plane(&d.kind) && crate::dialogs::section::takes_picks(&app.session, d));
     if section {
-        found.extend(hits.iter().flat_map(|hit| crate::dialogs::section::alternatives(&app.session, hit)));
+        // A partly cut rim's centre can lie in the half the section removes.
+        let cut = crate::viewport::section_planes(app);
+        let kept = |sel: &Sel| !matches!(sel, Sel::Vertex { point, .. } if !crate::view_pick::section_keeps(&cut, *point));
+        found.extend(hits.iter().flat_map(|hit| crate::dialogs::section::alternatives(&app.session, hit)).filter(|(_, sel)| kept(sel)));
     }
     let dialog = app.dialog.as_ref().is_some_and(|d| d.wants_picks());
     // A body behind each face (a whole-object selection mode already turns faces into objects).
@@ -599,9 +620,10 @@ fn order(app: &SolveApp, proj: &Proj, pos: Pos2, found: Vec<(Hit, Sel)>, sketchi
 }
 
 /// The body a hit lies on (the origin point, a vertex of no body, has none).
-fn body_of(h: &Hit) -> Option<&str> {
+pub(crate) fn body_of(h: &Hit) -> Option<&str> {
     match h {
-        Hit::Vertex { body, .. } | Hit::Edge { body, .. } | Hit::Face { body, .. } | Hit::CutFace { body, .. } if !body.is_empty() => Some(body),
+        Hit::Vertex { body, .. } | Hit::Edge { body, .. } | Hit::Face { body, .. } if !body.is_empty() => Some(body),
+        Hit::CutFace { body, .. } | Hit::CutEdge { body, .. } | Hit::CutVertex { body, .. } => Some(body),
         _ => None,
     }
 }
@@ -617,7 +639,8 @@ fn hit_depth(
 ) -> Option<f64> {
     let along = |p: cad_values::Vec3| Some((p - o).dot(d)).filter(|t| t.is_finite());
     match h {
-        Hit::Vertex { point, .. } | Hit::Face { point, .. } | Hit::CutFace { point, .. } => along(*point),
+        Hit::Vertex { point, .. } | Hit::Face { point, .. } => along(*point),
+        Hit::CutFace { point, .. } | Hit::CutEdge { point, .. } | Hit::CutVertex { point, .. } => along(*point),
         Hit::Edge { body, index: ei, mid, .. } => {
             let under = index.get(body.as_str()).and_then(|i| st.bodies.get(*i)).and_then(|b| {
                 let (m, place) = b.mesh_in_place();
@@ -656,9 +679,9 @@ fn rank(s: &Sel, sketching: bool) -> (u8, u8) {
     let kind = match s {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::ExternalSketchPoint { .. } | Sel::PlacedSketchPoint { .. } => 0,
         Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } => 1,
-        Sel::SketchConstraint { .. } => 2,
-        Sel::Vertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => 3,
-        Sel::Edge { .. } => 4,
+        Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => 2,
+        Sel::Vertex { .. } | Sel::CutVertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => 3,
+        Sel::Edge { .. } | Sel::CutEdge { .. } => 4,
         Sel::Face { .. } | Sel::CutFace { .. } | Sel::Feature { .. } => 5,
         Sel::Body { .. } | Sel::Occurrence { .. } => 6,
         Sel::Profile { .. } => 7,
@@ -756,6 +779,7 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
         }
         Sel::ExternalSketchCurve { sketch, id } => format!("{} · {}", in_sketch(*sketch, &|sk| curve_label(sk, id)), sketch_name(app, *sketch)),
         Sel::SketchConstraint { id } => format!("Constraint {id}"),
+        Sel::SketchPattern { id } => crate::sketch_pattern_tree::active_label(&app.session, id),
         Sel::Vertex { body, .. } => format!("Vertex · {body}"),
         Sel::PointCloudPoint { cloud, index, .. } => {
             let name = app.session.doc.point_clouds.iter().find(|c| c.id == *cloud).map(|c| c.name.as_str()).unwrap_or("Point Cloud");
@@ -764,6 +788,8 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
         Sel::Edge { body, index, .. } => format!("Edge {} · {body}", index + 1),
         Sel::Face { body, index, .. } => format!("Face {} · {body}", solidcraft_engine::doc::face_numbers::number(*index)),
         Sel::CutFace { body, .. } => tr!("cut_face.of_body", body = body),
+        Sel::CutEdge { body, .. } => tr!("cut_edge.of_body", body = body),
+        Sel::CutVertex { body, .. } => tr!("cut_vertex.of_body", body = body),
         Sel::Body { name } => format!("Body · {name}"),
         Sel::JointOrigin { name } => name.clone(),
         Sel::Occurrence { path } => format!("Occurrence {path:?}"),
@@ -797,12 +823,14 @@ fn icon(app: &SolveApp, sel: &Sel) -> &'static str {
         | Sel::ExternalSketchPoint { .. }
         | Sel::PlacedSketchPoint { .. }
         | Sel::Vertex { .. }
+        | Sel::CutVertex { .. }
         | Sel::ConstructionPoint { .. }
         | Sel::PointCloudPoint { .. } => "point",
         Sel::SketchCurve { id, .. } => curve(app.session.active_sketch, id),
         Sel::ExternalSketchCurve { sketch, id } => curve(Some(*sketch), id),
         Sel::SketchConstraint { .. } => "dimension",
-        Sel::Edge { .. } => "fillet",
+        Sel::SketchPattern { .. } => "sketch_rect_pattern",
+        Sel::Edge { .. } | Sel::CutEdge { .. } => "fillet",
         Sel::Face { .. } | Sel::Feature { .. } => "presspull",
         Sel::CutFace { .. } => "section",
         Sel::Body { .. } => "body",
@@ -824,6 +852,8 @@ fn short_label(app: &SolveApp, sel: &Sel) -> String {
         Sel::Edge { index, .. } => format!("Edge {}", index + 1),
         Sel::Face { index, .. } => format!("Face {}", solidcraft_engine::doc::face_numbers::number(*index)),
         Sel::CutFace { .. } => tr!("cut_face.name").to_string(),
+        Sel::CutEdge { .. } => tr!("cut_edge.name").to_string(),
+        Sel::CutVertex { .. } => tr!("cut_vertex.name").to_string(),
         Sel::Body { name } => body_display_name(app, name),
         Sel::ExternalSketchPoint { sketch, id } | Sel::PlacedSketchPoint { sketch, id, .. } => in_sketch(*sketch, &|sk| point_label(sk, id)),
         Sel::ExternalSketchCurve { sketch, id } => in_sketch(*sketch, &|sk| curve_label(sk, id)),
@@ -921,11 +951,10 @@ fn body_hierarchy(app: &SolveApp, body_name: &str) -> Vec<GroupSeg> {
 /// body/sketch.
 fn hierarchy_for(app: &SolveApp, sel: &Sel) -> Vec<GroupSeg> {
     match sel {
-        Sel::Vertex { body, .. } | Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::CutFace { body, .. } | Sel::Body { name: body } => {
-            body_hierarchy(app, body)
-        }
+        Sel::Vertex { body, .. } | Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Body { name: body } => body_hierarchy(app, body),
+        Sel::CutFace { body, .. } | Sel::CutEdge { body, .. } | Sel::CutVertex { body, .. } => body_hierarchy(app, body),
         Sel::Occurrence { path } => occurrence_chain(app, path),
-        Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchCurve { .. } | Sel::SketchConstraint { .. } => {
+        Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchCurve { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => {
             let Some(sid) = app.session.active_sketch else { return Vec::new() };
             let comp = app.session.doc.feature(sid).map(|f| f.component).unwrap_or(0);
             let mut segs = component_chain(app, comp);
@@ -979,8 +1008,19 @@ fn projection_now(app: &SolveApp) -> Option<Proj> {
 /// Open the list at a screen point; false (with a status message) when nothing is there. `held`:
 /// the keys held at the click that opened it.
 pub fn open(app: &mut SolveApp, at: Pos2, held: Held) -> bool {
+    if crate::drawing_workspace::active(app) {
+        return open_on_sheet(app, at, held);
+    }
     let Some(proj) = projection_now(app) else { return false };
     open_with(app, &proj, at, held)
+}
+
+/// [`open`] on the drawing sheet shown.
+fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: Held) -> bool {
+    let rows = crate::drawing_sheet_page::listed_under(app, at);
+    let total = rows.len();
+    let sheet = crate::drawing_sheet_page::active_sheet(app).filter(|_| total > 0).map(|sheet| OnSheet { sheet, rows });
+    open_list(app, at, held, Vec::new(), sheet, total)
 }
 
 fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
@@ -988,14 +1028,19 @@ fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
     // large ones.
     crate::browser::prepare_body_paths(app);
     let (rows, total) = rows_capped(app, proj, at, app.preferences.select_other_hidden);
+    open_list(app, at, held, rows, None, total)
+}
+
+fn open_list(app: &mut SolveApp, at: Pos2, held: Held, rows: Vec<Row>, sheet: Option<OnSheet>, total: usize) -> bool {
     close(app);
-    if rows.is_empty() {
-        app.set_status("Nothing to select here", false);
+    if rows.is_empty() && sheet.is_none() {
+        app.set_status(tr!(app, "select_other.nothing"), false);
         return false;
     }
     app.viewport.select_other.popup = Some(Popup {
         at,
         rows,
+        sheet,
         total,
         hovered: None,
         hovered_occurrence: None,
@@ -1041,6 +1086,20 @@ pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<R
     Ok(row)
 }
 
+/// [`choose`] for a list on a drawing sheet: select what row `i` stands for and close the list. An
+/// automatic centre mark or line is no object of the selection: it is picked in its place, as by a
+/// click on it. Returns the row's label.
+fn choose_on_sheet(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<String, String> {
+    let Some((at, held, sheet)) = app.viewport.select_other.popup.as_ref().and_then(|p| Some((p.at, p.held, p.sheet.clone()?))) else {
+        return Err("Select Other is not open".into());
+    };
+    let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
+    let row = sheet.rows.get(i).cloned().ok_or_else(|| format!("no row {i} (the list has {})", sheet.rows.len()))?;
+    close(app);
+    crate::drawing_sheet_page::choose(app, at, row.under, add || opened_add, toggle || opened_toggle);
+    Ok(row.label)
+}
+
 /// Select a component occurrence directly from its tree node and close the popup.
 fn choose_occurrence(app: &mut SolveApp, path: Vec<u64>, add: bool, toggle: bool) {
     let Some(p) = app.viewport.select_other.popup.as_ref() else { return };
@@ -1063,7 +1122,7 @@ fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
         {
             d.prepare_add_pick(&app.session, &row.sel);
         }
-        crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
+        crate::viewport::dialog_pick_with_add(app, &row.hit, row.sel.clone(), add);
     } else {
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
         crate::brush_3d::remember_pick(app, &row.hit);
@@ -1074,6 +1133,26 @@ fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
 pub fn describe(app: &SolveApp) -> Value {
     match &app.viewport.select_other.popup {
         None => json!({ "open": false }),
+        Some(Popup { at, hovered, sheet: Some(sheet), .. }) => json!({
+            "open": true,
+            "at": [at.x, at.y],
+            "hovered": hovered,
+            "total": sheet.rows.len(),
+            "filter": null,
+            "grouped": false,
+            "filters": false,
+            "categories": [],
+            "visible_rows": (0..sheet.rows.len()).collect::<Vec<_>>(),
+            "groups": [],
+            "rows": sheet.rows.iter().map(|row| {
+                let mut shown = json!({ "label": row.label, "short_label": row.label, "icon": row.icon });
+                match &row.under {
+                    Under::Object(object) => shown["object"] = json!(solidcraft_engine::doc::ids::encode(*object)),
+                    Under::AutoMark(mark) => shown["auto_mark"] = mark.params(),
+                }
+                shown
+            }).collect::<Vec<_>>(),
+        }),
         Some(p) => {
             let counts = category_counts(&p.rows);
             let (display, grouped) = build_display_rows(&p.rows, p.filter, &p.collapsed);
@@ -1168,7 +1247,8 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     }
     if let Some(i) = p.get("hover").and_then(Value::as_u64) {
         let Some(pop) = app.viewport.select_other.popup.as_mut() else { return Err("Select Other is not open".into()) };
-        pop.hovered = Some(i as usize).filter(|i| *i < pop.rows.len());
+        let rows = pop.sheet.as_ref().map_or(pop.rows.len(), |sheet| sheet.rows.len());
+        pop.hovered = Some(i as usize).filter(|i| *i < rows);
         pop.hovered_occurrence = None;
         hover_override(app);
         return Ok(describe(app));
@@ -1176,6 +1256,10 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     if let Some(i) = p.get("pick").and_then(Value::as_u64) {
         // Control channel: `add` enables both add and toggle (legacy API).
         let add = p.get("add").and_then(Value::as_bool).unwrap_or(false);
+        if app.viewport.select_other.popup.as_ref().is_some_and(|p| p.sheet.is_some()) {
+            let label = choose_on_sheet(app, i as usize, add, add)?;
+            return Ok(json!({ "picked": label, "selection": app.session.selection }));
+        }
         let row = choose(app, i as usize, add, add)?;
         return Ok(json!({ "picked": row.label, "sel": row.sel, "selection": app.session.selection }));
     }
@@ -1330,12 +1414,22 @@ fn active_popup(app: &SolveApp) -> Option<&Popup> {
     if app.viewport.card || crate::render_workspace::active(app) {
         return None;
     }
+    let sheet = crate::drawing_sheet_page::active_sheet(app).filter(|_| crate::drawing_workspace::active(app));
     app.viewport.select_other.popup.as_ref().filter(|p| {
+        if p.sheet.as_ref().map(|on| on.sheet) != sheet {
+            return false;
+        }
         p.revision == app.session.revision
             && p.dialog == app.dialog.is_some()
             && p.include_hidden == app.preferences.select_other_hidden
             && (app.tool.is_none() || tool_picks(app))
     })
+}
+
+/// What the pointer is on in a list opened on a drawing sheet: the sheet lights it alone.
+pub(crate) fn hovered_on_sheet(app: &SolveApp) -> Option<&Under> {
+    let popup = active_popup(app)?;
+    popup.sheet.as_ref()?.rows.get(popup.hovered?).map(|row| &row.under)
 }
 
 pub(crate) fn hovered_body(app: &SolveApp) -> Option<&str> {
@@ -1379,7 +1473,7 @@ pub(crate) fn hovered_profile(app: &SolveApp) -> Option<(u64, usize)> {
 /// While the list is open, the hovered row is what the viewport lights up.
 pub fn hover_override(app: &mut SolveApp) {
     let Some(popup) = active_popup(app) else { return };
-    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    let section = app.dialog.as_ref().is_some_and(|d| crate::dialogs::section_box::by_plane(&d.kind));
     app.viewport.hover =
         popup.hovered.and_then(|i| popup.rows.get(i)).filter(|row| !matches!(row.sel, Sel::Body { .. } | Sel::Occurrence { .. })).map(|row| {
             match (&row.hit, &row.sel) {
@@ -1744,7 +1838,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let t = Tokens::get();
     let counts = category_counts(&p.rows);
     let show_filters = shows_filters(&p.rows);
-    let (display_rows, show_tree) = build_display_rows(&p.rows, p.filter, &p.collapsed);
+    let (display_rows, show_tree) = match &p.sheet {
+        Some(sheet) => {
+            let item = |(row_idx, row): (usize, &Listed)| {
+                let (label, icon) = (row.label.clone(), row.icon);
+                DisplayRow::Item { row_idx, tooltip: label.clone(), label, icon, depth: 0, toggle: None }
+            };
+            (sheet.rows.iter().enumerate().map(item).collect(), false)
+        }
+        None => build_display_rows(&p.rows, p.filter, &p.collapsed),
+    };
 
     let chip_font = FontId::proportional(t.font_small);
     let chips: Vec<ChipSpec> = if show_filters {
@@ -1802,7 +1905,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 // Header: title (+ total when capped).
                 let (r, _) = ui.allocate_exact_size(vec2(w, header), Sense::hover());
                 let title = solidcraft_ui_text::tr_label("Select Other").to_uppercase();
-                let title = if p.total > p.rows.len() { format!("{title} · {} / {}", p.rows.len(), p.total) } else { title };
+                let title = if p.sheet.is_none() && p.total > p.rows.len() { format!("{title} · {} / {}", p.rows.len(), p.total) } else { title };
                 ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, title, FontId::proportional(t.font_panel), t.text_dim);
 
                 // Category filter chips bar (shown when 2+ categories are present).
@@ -1989,7 +2092,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(i) = picked {
         let held = Held::from_modifiers(mods);
         let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
-        let _ = choose(app, i, add, toggle);
+        if p.sheet.is_some() {
+            let _ = choose_on_sheet(app, i, add, toggle);
+        } else {
+            let _ = choose(app, i, add, toggle);
+        }
     } else if let Some(path) = picked_occ {
         let held = Held::from_modifiers(mods);
         let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
@@ -1997,7 +2104,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     } else if pressed && !pointer.is_some_and(|q| resp.response.rect.contains(q)) {
         // A press elsewhere only closes the list.
         close(app);
-        app.viewport.select_other.held = true;
+        // The model view doesn't click with it either; a sheet takes no press while a list is open.
+        app.viewport.select_other.held = p.sheet.is_none();
     }
 }
 

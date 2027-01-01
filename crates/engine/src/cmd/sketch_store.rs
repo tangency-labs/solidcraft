@@ -88,6 +88,16 @@ pub(super) fn settle_section(doc: &mut Document, id: u64, link: &str, section: s
     }
 }
 
+/// Store exact face names learned for an `Intersect` link saved without `curve_edges`
+/// ([`super::old_sections`], #43660): nothing the sketch draws changes, so nothing is checked.
+pub(super) fn settle_curve_edges(doc: &mut Document, id: u64, link: &str, edges: Vec<String>) {
+    if let Ok(sketch) = doc.sketch_mut(id)
+        && let Some(link) = sketch.links.iter_mut().find(|l| l.id == link && l.curve_edges.is_empty())
+    {
+        link.curve_edges = edges;
+    }
+}
+
 /// Change sketch `id` on a copy of the document, then keep both: the link and text commands'
 /// edit. As those commands always have, it neither solves the sketch nor runs [`checked`],
 /// but [`write`] still validates spline handles before keeping the edit. The copy is kept as it

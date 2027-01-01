@@ -9,6 +9,8 @@
 //! - **The alignment** ([`HAlign`], the one title blocks and tables use) says which end of the text
 //!   sits at the place: its start (left), its middle (centre) or its end (right), each line the same
 //!   way. A new note starts at its place; a note saved before this has none and keeps its layout.
+//! - **The rotation** (#34834) turns the text about the place, its lines and its wrap with it, so it
+//!   can run along an edge or a fold line. It is on paper: a view's own turn doesn't add to it.
 //! - **The content** is the title block's text with fields ([`Content`]), so a sheet's number works
 //!   in a note. It reads what a note can name: never an answer given when a block was placed, or a
 //!   table's row.
@@ -40,6 +42,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use super::by_id::Record;
 use super::dimension::{CentreEnd, Lookup, ModelEdge, ModelPoint, Reference, Status, check_edge, check_point};
 use super::hardware_callout::{self, HardwareRef};
+use super::view::kept_turn;
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -183,6 +186,14 @@ pub fn leaders_refused(on_view: bool, branches: usize, leaders: usize) -> Option
     }
 }
 
+/// A drawing-only joint indication. The note's content supplies its designation or process reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointKind {
+    Folded,
+    Pressed,
+}
+
 /// One note of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -209,6 +220,10 @@ pub struct Note {
     /// did; the commands make a new note left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<HAlign>,
+    /// How far its text is turned about its place, in degrees anticlockwise, kept as a view's turn is
+    /// ([`kept_turn`], #34834). 0, as every note was before: level, and not written.
+    #[serde(default, skip_serializing_if = "level")]
+    pub rotation: f64,
     /// Its leaders beside its anchor's, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<Branch>,
@@ -217,10 +232,18 @@ pub struct Note {
     /// A flat pattern view's leader ends on that hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HardwareRef>,
+    /// A joint on the anchored edge, independent of any model feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint: Option<JointKind>,
     /// Part of its sheet's format, as an imported template brings its text (#3875): only on a sheet,
     /// read-only to the note commands, and replaced when a template is applied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub format: bool,
+}
+
+/// Whether a note isn't turned.
+fn level(rotation: &f64) -> bool {
+    *rotation == 0.0
 }
 
 impl Note {
@@ -334,6 +357,15 @@ impl Drawing {
         require(!n.content.0.is_empty(), || "it has some text".into())?;
         require(!n.format || matches!(n.anchor, Anchor::Sheet(_)), || "a note of a sheet's format is on a sheet".into())?;
         n.content.validate().map_err(|e| DocError::Invalid(e.0.into()))?;
+        if n.joint.is_some() {
+            require(matches!(n.anchor, Anchor::Edge { .. }), || "a joint callout needs an edge anchor".into())?;
+            require(n.hardware.is_none(), || "a hardware callout cannot also label a joint".into())?;
+            let [Part::Text(reference)] = n.content.0.as_slice() else {
+                return Err(DocError::Invalid("a joint designation must be plain text".into()));
+            };
+            require(!reference.trim().is_empty(), || "a joint needs a designation or process reference".into())?;
+            solidcraft_geom::cell::check_label(reference).map_err(|e| DocError::Invalid(e.0.into()))?;
+        }
         let can_read = |part: &Part| !matches!(part, Part::Field { source: Source::Prompt | Source::Row, .. });
         require(n.content.0.iter().all(can_read), || "its fields read the drawing, its sheet, its component or its newest revision".into())?;
         let [x, y] = n.at;
@@ -341,7 +373,8 @@ impl Drawing {
         require(n.cap_mm.is_none_or(|cap| CAP_MM.contains(&cap)), || format!("its text height is {} to {} mm", CAP_MM.start(), CAP_MM.end()))?;
         require(n.wrap_mm.is_none_or(|width| WRAP_MM.contains(&width)), || {
             format!("the width it wraps to is {} to {} mm", WRAP_MM.start(), WRAP_MM.end())
-        })
+        })?;
+        require(n.rotation == kept_turn(n.rotation), || "its rotation is 0 up to 360 degrees, kept to 0.01°".into())
     }
 }
 

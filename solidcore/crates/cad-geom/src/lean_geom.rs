@@ -336,6 +336,33 @@ impl GuideProfile {
         })
     }
 
+    /// Where a rounded corner's faces would meet: the cylinder rounding it — its axis through
+    /// `origin` along `axis` at `radius` — carries the corner the edge replaced, and its two
+    /// tangent flats' outward directions, `support` out of the face the cable leans on and
+    /// `far` across the corner, meet again at the pick's own station on the axis, an R√2 step
+    /// along each. `None` for an axis or a pick with no length, or numbers that do not read.
+    pub fn rounded_corner_point(
+        origin: Vec3,
+        axis: Vec3,
+        radius: f64,
+        pick: Vec3,
+        support: Vec3,
+        far: Vec3,
+    ) -> Option<Vec3> {
+        let axis = axis.normalized().filter(|v| v.is_finite())?;
+        if !origin.is_finite()
+            || !pick.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !support.is_finite()
+            || !far.is_finite()
+        {
+            return None;
+        }
+        let station = origin + axis * (pick - origin).dot(axis);
+        Some(station + support * radius + far * radius)
+    }
+
     /// The profile's parameter at a point: the support's own distance before the join, the
     /// corner's own unwound arc, the far edge's own distance past the quarter.
     pub fn param(&self, p: Vec3) -> f64 {
@@ -802,6 +829,60 @@ mod tests {
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)
+    }
+
+    #[test]
+    fn a_rounded_corners_point_stands_where_its_faces_would_meet() {
+        // The bracket's round: the edge at (40, 0, z) of a block, rounded R8, its cylinder's
+        // axis through (32, 8), the flats x = 40 and y = 0 facing out along +x and -y.
+        let (origin, axis, radius) = (v(32.0, 8.0, 0.0), v(0.0, 0.0, 1.0), 8.0);
+        let support = v(1.0, 0.0, 0.0);
+        let far = v(0.0, -1.0, 0.0);
+        // From the end arc's own 45° point the corner stands at the edge the round replaced.
+        let pick = v(
+            32.0 + 8.0 / std::f64::consts::SQRT_2,
+            8.0 - 8.0 / std::f64::consts::SQRT_2,
+            0.0,
+        );
+        let point =
+            GuideProfile::rounded_corner_point(origin, axis, radius, pick, support, far).unwrap();
+        assert!((point - v(40.0, 0.0, 0.0)).len() < 1e-9, "{point:?}");
+        // From a tangent edge's own station, z taken along the axis, the same corner.
+        let point = GuideProfile::rounded_corner_point(
+            origin,
+            axis,
+            radius,
+            v(40.0, 8.0, 5.0),
+            support,
+            far,
+        )
+        .unwrap();
+        assert!((point - v(40.0, 0.0, 5.0)).len() < 1e-9, "{point:?}");
+        // And the profile over it leans a cable radius off the flats, as over_edge does.
+        let profile = GuideProfile::over_edge(point, far, support, radius, 2.0).unwrap();
+        assert!(
+            (profile.clearance(profile.join) - 0.0).abs() < 1e-9,
+            "{profile:?}"
+        );
+        assert!(
+            (profile.clearance(profile.centre + profile.along * profile.radius) - 0.0).abs() < 1e-9,
+            "{profile:?}"
+        );
+        // A degenerate axis or radius reads as nothing.
+        assert!(
+            GuideProfile::rounded_corner_point(
+                origin,
+                v(0.0, 0.0, 0.0),
+                radius,
+                pick,
+                support,
+                far
+            )
+            .is_none()
+        );
+        assert!(
+            GuideProfile::rounded_corner_point(origin, axis, -1.0, pick, support, far).is_none()
+        );
     }
 
     #[test]

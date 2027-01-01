@@ -1,0 +1,34 @@
+{
+  "en": {
+    "hole.off_face_points": "Snap to sketch points off the face",
+    "hole.off_face_points_tip": "A click near a point of a sketch on another plane puts the hole where the point lands on the face, and the hole follows the point. Kept after SolidCraft restarts."
+  },
+  "de": {
+    "hole.off_face_points": "An Skizzenpunkte außerhalb der Fläche fangen",
+    "hole.off_face_points_tip": "Ein Klick nahe einem Punkt einer Skizze auf einer anderen Ebene setzt die Bohrung dorthin, wo der Punkt auf der Fläche landet, und die Bohrung folgt dem Punkt. Bleibt nach einem Neustart von SolidCraft erhalten."
+  },
+  "ja": {
+    "hole.off_face_points": "面の外にあるスケッチ点にスナップ",
+    "hole.off_face_points_tip": "別の平面にあるスケッチの点の近くをクリックすると、その点が面上に落ちる位置に穴を置き、穴は点に追従します。SolidCraft を再起動しても保持されます。"
+  },
+  "zh": {
+    "hole.off_face_points": "捕捉面外的草图点",
+    "hole.off_face_points_tip": "在另一平面上草图的点附近单击，会把孔放在该点落到面上的位置，并且孔会跟随该点。重启 SolidCraft 后仍会保留。"
+  },
+  "ar": {
+    "hole.off_face_points": "الالتقاط إلى نقاط الرسم خارج الوجه",
+    "hole.off_face_points_tip": "النقر قرب نقطة من رسم على مستوى آخر يضع الثقب حيث تقع النقطة على الوجه، ويتبع الثقب النقطة. يبقى محفوظًا بعد إعادة تشغيل SolidCraft."
+  },
+  "he": {
+    "hole.off_face_points": "הצמדה לנקודות סקיצה שמחוץ לפאה",
+    "hole.off_face_points_tip": "לחיצה ליד נקודה של סקיצה במישור אחר מציבה את החור במקום שבו הנקודה נוחתת על הפאה, והחור עוקב אחרי הנקודה. נשמר גם אחרי הפעלה מחדש של SolidCraft."
+  },
+  "vi": {
+    "hole.off_face_points": "Bắt vào điểm phác thảo nằm ngoài mặt",
+    "hole.off_face_points_tip": "Nhấp gần một điểm của phác thảo trên mặt phẳng khác sẽ đặt lỗ tại nơi điểm đó rơi xuống mặt, và lỗ đi theo điểm. Vẫn được giữ sau khi khởi động lại SolidCraft."
+  },
+  "ko": {
+    "hole.off_face_points": "면 밖의 스케치 점에 스냅",
+    "hole.off_face_points_tip": "다른 평면에 있는 스케치의 점 근처를 클릭하면 그 점이 면에 닿는 위치에 구멍을 놓고, 구멍은 점을 따라갑니다. SolidCraft를 다시 시작해도 유지됩니다."
+  }
+}

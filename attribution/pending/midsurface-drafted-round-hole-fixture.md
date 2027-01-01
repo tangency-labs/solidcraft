@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/midsurface-drafted-round-hole-0.70.0.sc | SolidCraft contributors | Original design saved with the SolidCraft 0.70.0 release: a drafted wall with a round hole and its Midsurface; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
