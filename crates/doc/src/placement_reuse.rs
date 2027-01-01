@@ -1613,6 +1613,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        loose_face_picks,
         sheet_by_order,
         old_cap_names,
         exact_box_pick,
@@ -1667,6 +1668,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *loose_face_picks == b.loose_face_picks
         && *sheet_by_order == b.sheet_by_order
         && *old_cap_names == b.old_cap_names
         && *exact_box_pick == b.exact_box_pick

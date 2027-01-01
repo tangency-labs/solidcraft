@@ -8227,6 +8227,11 @@ pub struct Feature {
     /// made now that picks a piece keeping the face's own name, without the other pieces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
+    /// The places in [`Self::face_names`] whose pick lay a little off its face when it was made, so
+    /// the name is of the face nearest it (Offset Surface and Edit Face, #37147). When such a name
+    /// finds no face, the feature takes the face nearest the pick again, and says so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose_face_picks: Vec<usize>,
     /// A sheet feature that names no body, saved when it took its sheet by the sheets' order
     /// (`format/pending/sheet-found-by-its-pick.rs`): it still does, until the design opens, names
     /// the body and drops this mark (see `Document::with_sheet_bodies`).
@@ -12320,6 +12325,7 @@ impl Document {
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,
+            loose_face_picks: Vec::new(),
             sheet_by_order: false,
             old_cap_names: Vec::new(),
             require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),

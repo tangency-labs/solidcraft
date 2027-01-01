@@ -2012,6 +2012,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         if to.iter().filter(|t| matches!(t, solidcraft_doc::frame::TrimTarget::Member { side: None, .. })).nth(1).is_some());
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
+    let loose_face_picks = solidcraft_doc::loose_face_picks(&s.model.state(), &kind, &face_names);
     // A Boundary Surface through a curve network made now names its face from history (#41287).
     let network_face_history = matches!(kind, FeatureKind::SurfaceNetwork { .. });
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
@@ -2042,6 +2043,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.plain_face_names = false;
         f.piece_face_names = one_piece;
         f.exact_box_pick = false;
+        f.loose_face_picks = loose_face_picks;
         f.profile_frame = profile_frame;
     }
     // Made before the history marker, it would stay where a plane on a face that comes after the
