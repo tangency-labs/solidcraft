@@ -2012,7 +2012,7 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
 
 /// The rest of `sketch.create` once the active component is settled: `flip`, the sketch, the reply's `frame`.
 fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Option<&str>, cmd: &str) -> Result<CreateResult> {
-    if let Some(about_y) = flip_param(s, p, &plane, cmd)? {
+    if let Some(about_y) = flip_param(s, &s.model.state(), p, &plane, cmd)? {
         plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
     }
     let mut out = sketch_on_plane(s, p, plane, None)?;
@@ -2020,26 +2020,26 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     Ok(out)
 }
 
-/// Evaluate the local attachment in the same placement on create and redefine.
-pub(super) fn resolve_attached_frame(s: &Session, plane: &PlaneRef) -> Result<cad_values::Plane> {
-    let model = s.model.state();
+/// Evaluate the local attachment on the model `st` in the same placement on create and redefine.
+pub(super) fn resolve_attached_frame(s: &Session, st: &solidcraft_doc::ModelState, plane: &PlaneRef) -> Result<cad_values::Plane> {
     let doc = s.design_document();
     let frame = s.active_component_frame();
-    let mut state = solidcraft_doc::state_in_frame_at(&doc, &model, s.active_component, frame)?;
+    let mut state = solidcraft_doc::state_in_frame_at(&doc, st, s.active_component, frame)?;
     plane.frame_attachment(&doc, &mut state, s.active_component, &frame)?;
     Ok(doc.resolve_plane_in(&s.doc.evaluation_values(), plane, 0, s.active_component, Some(&state))?)
 }
 
 /// `flip` of `sketch.create`: `None` keeps the plane's own side, otherwise the axis to turn
 /// about (`true`: about y when the plane's y axis points upward, so it stays up, else about x).
-pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
+/// The plane is found on the model `st`.
+pub(super) fn flip_param(s: &Session, st: &solidcraft_doc::ModelState, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
     let about_y = match p.get("flip") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => return Ok(None),
         Some(Value::String(a)) if a.eq_ignore_ascii_case("x") => false,
         Some(Value::String(a)) if a.eq_ignore_ascii_case("y") => true,
         Some(Value::Bool(true)) => {
             let vals = s.doc.evaluation_values();
-            let resolved = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(&s.model.state()))?;
+            let resolved = s.doc.resolve_plane_in(&vals, plane, 0, s.active_component, Some(st))?;
             resolved.y.z > 1e-9
         }
         Some(_) => return Err(bad(cmd, "`flip` must be true, false, \"x\" or \"y\"")),
@@ -2100,7 +2100,7 @@ pub(super) fn sketch_on_plane_with_translation(
         && let FeatureKind::Sketch { plane, .. } = &mut kind
     {
         super::construct::attach(s, p, "sketch.create", plane)?;
-        resolve_attached_frame(s, plane)?;
+        resolve_attached_frame(s, &s.model.state(), plane)?;
     }
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
@@ -5467,6 +5467,9 @@ fn two_curves_or_axes(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<(usize, u
     Ok((line_or_axis_ref(sk, p.get("a"), cmd, "a")?, line_or_axis_ref(sk, p.get("b"), cmd, "b")?))
 }
 
+/// Tangent's refusal of two straight lines (#39496); the window shows it in its own language.
+pub const TANGENT_TWO_LINES: &str = "Tangent needs at least one circle, arc or other curve. For a circle that touches both lines use 2-Tangent Circle, for a rounded corner use Fillet.";
+
 fn c_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.tangent";
     if let Some(made) = super::sketch_3d::relation_3d(s, p, cmd)? {
@@ -5478,7 +5481,12 @@ fn c_tangent(s: &mut Session, p: &Value) -> Result<Value> {
         return tangent_at_end(s, p, cmd);
     }
     let made = constrain(s, p, cmd, |sk| {
-        two_curves_or_axes(sk, p, cmd).and_then(|ab| two_different(cmd, ab)).map(|(a, b)| ConstraintKind::Tangent { a, b })
+        let (a, b) = two_different(cmd, two_curves_or_axes(sk, p, cmd)?)?;
+        let is_line = |i: usize| matches!(sk.curves.get(i).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+        if is_line(a) && is_line(b) {
+            return Err(bad(cmd, TANGENT_TWO_LINES));
+        }
+        Ok(ConstraintKind::Tangent { a, b })
     })?;
     reply(cmd, TangentResult { made: TangentMade::Curves(made), param_warnings: Vec::new() })
 }
@@ -5973,9 +5981,18 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(reply) = super::sketch_3d::symmetry_3d(s, p, cmd)? {
         return Ok(reply);
     }
+    let about_origin_axis = p.get("line").is_some_and(|line| line.get("axis").is_some());
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "line", "point"])?;
     let mut mirrored_lines_instead = false;
     let (ids, info) = edit(s, p, cmd, true, |sk, _| {
+        // The line an origin axis comes in as is reference geometry: it stays out of profiles, as
+        // the lines for the sketch's own axes and for Mirror's axis do (#45719).
+        if about_origin_axis
+            && let Some(line) = p.get("line").and_then(Value::as_str).and_then(|id| sk.curve_index(id))
+            && let Some(curve) = sk.curves.get_mut(line)
+        {
+            curve.construction = true;
+        }
         let center = symmetry_center(sk, p, cmd)?;
         if matches!(mode, SymmetryMode::Lines) {
             if center.is_some() {

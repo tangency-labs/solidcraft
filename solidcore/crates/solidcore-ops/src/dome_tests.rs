@@ -253,6 +253,39 @@ fn a_slot_s_cap_lacks_no_trim_curve_and_each_is_flat() {
     .unwrap();
 }
 
+/// A slot's dome cut across by a box, beside its crest (x = 4) and through it (x = 0). The slot's
+/// area is 14 * 30 + 49 pi = 573.938, so the body holds 573.938 * (8 + 2/3 * 1) = 4974.13 mm3: the
+/// two pieces together make that, and cut through the middle plane each is half of it, 2487.06.
+#[test]
+fn a_slot_s_dome_cut_across_gives_two_sound_pieces_of_the_whole() {
+    all_fixes();
+    let whole = (14.0 * 30.0 + 49.0 * PI) * (8.0 + 2.0 / 3.0);
+    for (x, in_half) in [(4.0, false), (0.0, true)] {
+        let piece = |op: BooleanOp| {
+            let b = prism(&wide_slot(0.0), 8.0);
+            let o = order(&b);
+            let top = flat_at(&b, &o, 8.0);
+            let domed = dome(&b, &o, top, 1.0, DomeShape::Elliptical, false).unwrap();
+            let cutter = make_box([x, -20.0, -5.0], [40.0, 40.0, 25.0]).unwrap();
+            let cut = boolean(domed, cutter, op).unwrap().unwrap();
+            assert!(cut.is_manifold_solid().unwrap(), "x = {x}, {op:?}");
+            cut.check_solid().unwrap();
+            volume(&cut)
+        };
+        let (left, right) = (piece(BooleanOp::Subtract), piece(BooleanOp::Intersect));
+        assert!(
+            (left + right - whole).abs() <= whole * 1e-6,
+            "x = {x}: {left} + {right} vs {whole}"
+        );
+        if in_half {
+            assert!(
+                (left - 0.5 * whole).abs() <= whole * 1e-6,
+                "{left} vs half of {whole}"
+            );
+        }
+    }
+}
+
 /// A slot 14 wide with its end centres 30 apart whose round ends are cut out of whole circles that start
 /// 35.13 degrees round, not at a quarter point: each arc ends with a weight of 0.85992, and one end is
 /// two arcs, 15.287 and 6.704 long. Domed by 1 on 8: 7 faces (5 walls, the bottom, the cap) and

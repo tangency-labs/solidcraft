@@ -648,6 +648,9 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
     }
     let Some(pattern) = sk.patterns.iter().find(|p| p.id == id) else { return false };
     let input = |key: &str, fallback: String| pattern.expressions.get(key).cloned().unwrap_or(fallback);
+    // A length saved without a unit is in mm: in another design it shows it, so OK keeps its size.
+    let kept = |text: &str| app.session.kept_length_text(text, "mm");
+    let gaps = |list: &[String]| list.iter().map(|gap| kept(gap)).collect::<Vec<_>>().join("; ");
     let spacing_text = |second: bool, key: &str, value: f64| {
         sk.constraints
             .iter()
@@ -656,12 +659,12 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
                     c.param
                         .as_deref()
                         .and_then(|p| app.session.doc.param(p))
-                        .map(|p| p.expr.clone())
+                        .map(|p| app.session.kept_length_text(&p.expr, &p.unit))
                         .unwrap_or_else(|| app.session.doc.design_length(value).1),
                 ),
                 _ => None,
             })
-            .unwrap_or_else(|| input(key, format!("{value} mm")))
+            .unwrap_or_else(|| kept(&input(key, format!("{value} mm"))))
     };
     let kind = match &pattern.kind {
         SketchPatternKind::Circular { count, angle, alignment, reversed, .. } => Mod::PatternCirc {
@@ -674,10 +677,10 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
             Mod::PatternRect {
                 distance: row.distance,
                 distance2: row2.distance,
-                extent: row.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
-                extent2: row2.extent.clone().unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
-                list: row.spacing_list.join("; "),
-                list2: row2.spacing_list.join("; "),
+                extent: row.extent.as_deref().map(kept).unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                extent2: row2.extent.as_deref().map(kept).unwrap_or_else(|| crate::dialogs::length_default(&app.session, "40")),
+                list: gaps(&row.spacing_list),
+                list2: gaps(&row2.spacing_list),
                 copy_at_end: row.copy_at_end,
                 copy_at_end2: row2.copy_at_end,
                 count: input("count", count.to_string()),
@@ -2092,6 +2095,21 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             if n1.saturating_mul(n2) > MAX_COPIES as u64 {
                 return Err(format!("Quantity and Quantity 2 together must make at most {MAX_COPIES:.0} instances"));
             }
+            // The command reads a formula's bare numbers in mm; typed here they are in the design's unit.
+            // A direction's values that its distance type doesn't use are not sent, so not checked.
+            let paper = app.session.sheet_sketching();
+            let in_unit = |label: &str, text: &str| -> Result<String, String> {
+                let text = text.trim();
+                if paper {
+                    return Ok(text.to_string());
+                }
+                app.session.typed_length_text(text).ok_or_else(|| {
+                    let unit = crate::length_input::unit(&app.session.doc);
+                    format!("{label}: write the unit of each length in `{text}`, as in `1 {unit}`")
+                })
+            };
+            let spacing = if distance.uses_spacing() { in_unit("Spacing", spacing)? } else { spacing.clone() };
+            let spacing2 = if distance2.uses_spacing() { in_unit("Spacing 2", spacing2)? } else { spacing2.clone() };
             let mut p = json!({"entities": entities, "count": count, "spacing": spacing, "count2": count2, "spacing2": spacing2, "alignment": alignment, "alignment2": alignment2, "reversed": reversed, "reversed2": reversed2});
             // The distance types go with the pattern only when one is chosen, or when an edited
             // pattern has to learn it is back to Quantity and Spacing (a key left out keeps its
@@ -2114,11 +2132,13 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 }
                 p[format!("distance{k}")] = json!(distance.as_str());
                 if distance.uses_extent() {
-                    p[format!("extent{k}")] = json!(extent.trim());
+                    p[format!("extent{k}")] = json!(in_unit(if k == "1" { "Extent" } else { "Extent 2" }, extent)?);
                 }
                 if distance.uses_list() {
                     // Each gap with the design's unit made explicit, as the other lengths are sent.
-                    p[format!("spacing_list{k}")] = json!(crate::dialogs::spacing_list_values(&app.session.doc, list));
+                    let gaps = crate::dialogs::spacing_list_values(&app.session.doc, list);
+                    let gaps = gaps.iter().map(|gap| in_unit("Spacing", gap)).collect::<Result<Vec<_>, _>>()?;
+                    p[format!("spacing_list{k}")] = json!(gaps);
                 }
                 p[format!("copy_at_end{k}")] = json!(*copy_at_end && *distance == PatternDistance::SpacingExtent);
             }

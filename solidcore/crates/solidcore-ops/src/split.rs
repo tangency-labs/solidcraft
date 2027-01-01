@@ -57,7 +57,7 @@ use solidcore_record::brep::Surface as RecordSurface;
 
 use crate::body::Body;
 use crate::error::status;
-use crate::session::{run_on, with_body};
+use crate::session::{run_on, run_parallel, with_body};
 use crate::{Error, Result};
 
 /// The most faces one call splits.
@@ -612,23 +612,21 @@ fn both_sides(
     k: &mut Kernel,
     body: &Body,
     whole: bool,
-    mut side: impl FnMut(&mut Kernel, bool) -> solidcore::Result<Result<Brep>>,
+    side: impl Fn(&mut Kernel, bool) -> solidcore::Result<Result<Brep>> + Sync,
 ) -> solidcore::Result<Result<Option<(Brep, Brep)>>> {
     if !is_manifold_solid(&body.lock())? {
         return Ok(Err(Error::NotSolid));
     }
-    let mut parts = [None, None];
-    for (part, flip) in parts.iter_mut().zip([true, false]) {
-        let sheet = match side(k, flip)? {
-            Ok(s) => s,
-            Err(e) => return Ok(Err(e)),
-        };
-        *part = match slice(k, body, sheet)? {
-            Ok(p) => p,
-            Err(e) => return Ok(Err(e)),
-        };
-    }
-    let [Some(back), Some(front)] = parts else {
+    // each slice is a whole boolean of its own on copies: both at once, where there are cores for it
+    let sliced = run_parallel(k, vec![true, false], |k, flip| match side(k, flip)? {
+        Ok(sheet) => slice(k, body, sheet),
+        Err(e) => Ok(Err(e)),
+    })?;
+    let parts = match sliced.into_iter().collect::<Result<Vec<_>>>() {
+        Ok(parts) => <[Option<Sliced>; 2]>::try_from(parts),
+        Err(e) => return Ok(Err(e)),
+    };
+    let Ok([Some(back), Some(front)]) = parts else {
         return Ok(Ok(None));
     };
     let [from_back, from_front] = left_over(&back, &front);

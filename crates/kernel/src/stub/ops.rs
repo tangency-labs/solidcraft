@@ -253,6 +253,14 @@ pub fn fillet_setback(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[
     refused("fillet setback")
 }
 
+/// A loft through closed loops (`sections`, in order), each segment a curve of its own.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft(_sections: &[(Plane, Loop2)]) -> Result<Body> {
+    refused("loft")
+}
+
 /// A loft through regions with matching hole counts: hole walls are built alongside the outline
 /// and share the end caps.
 ///
@@ -2763,6 +2771,14 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, crate::Ke
 /// Always, in the stub build.
 pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Option<f64>) -> Result<FitSearch> {
     refused("chamfer max why")
+}
+
+/// `fillet_max`, with what the search found when nothing builds.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_max_why(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<FitSearch> {
+    refused("fillet max why")
 }
 
 /// Whether the chamfer of a distance a refusal named and an angle builds: none does in the stub.

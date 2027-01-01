@@ -7181,6 +7181,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "solidcraft-color",
  "solidcraft-derive",
@@ -7966,6 +7967,7 @@ dependencies = [
  "syn 2.0.119",
  "tiny-skia",
  "ttf-parser",
+ "unicode-normalization",
  "wat",
  "web-time",
  "winreg",
@@ -8077,6 +8079,7 @@ dependencies = [
 name = "solidcraft-viewport-gpu"
 version = "0.79.0"
 dependencies = [
+ "cad-geom",
  "cad-mesh",
  "cad-values",
  "log",
