@@ -3163,6 +3163,7 @@ fn history_brought_in(
         let (now, was) = (&mut next.visibility, &s.visibility);
         now.hidden_bodies.clone_from(&was.hidden_bodies);
         now.locked_bodies.clone_from(&was.locked_bodies);
+        now.unpickable_bodies.clone_from(&was.unpickable_bodies);
         now.before_isolate.clone_from(&was.before_isolate);
         now.opacity = was.opacity.clone();
     }

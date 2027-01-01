@@ -1024,6 +1024,36 @@ fn an_edge_middle_over_its_face_is_the_face_and_a_hole_centre_stays_a_point() {
     );
 }
 
+/// A snap point still awake on a body made unselectable since (#8146) is no pick: the click goes
+/// through that body at once, not only after the next snap update.
+#[test]
+fn a_woken_point_of_a_body_made_unselectable_is_not_picked() {
+    let mut h = plate_and_cover(0.0);
+    let at = Vec3::new(80.0, 0.0, 10.0);
+    h.call("ui.camera", json!({"yaw": 0.0, "pitch": 0.1, "target": [80, 0, 10], "distance": 150}));
+    h.frames(2);
+    h.step(&json!({ "move": { "world": [80, 0, 10] } })).unwrap();
+    h.frames(2);
+    let on_plate = |h: &Harness| {
+        let rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::Proj {
+            cam: h.app.cam,
+            vp: h.app.cam.view_proj(f64::from(rect.width() / rect.height()), crate::viewport::scene_radius(&h.app)),
+            rect,
+            bounds: None,
+        };
+        let pos = proj.to_screen(at).unwrap();
+        crate::viewport::pick(&h.app, &proj, pos)
+            .into_iter()
+            .filter(|hit| matches!(hit, crate::viewport::Hit::Vertex { body, .. } | crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Face { body, .. } if body == "Base Plate"))
+            .count()
+    };
+    assert!(!h.app.viewport.woken.points.is_empty() && on_plate(&h) > 0, "{:?}", h.app.viewport.woken);
+    h.app.session.execute("body.selectable", &json!({"body": "Base Plate", "selectable": false})).unwrap();
+    assert!(!h.app.viewport.woken.points.is_empty(), "no snap update has run");
+    assert_eq!(on_plate(&h), 0);
+}
+
 /// Round to round (Gabe, round 3): with both picks ends (a rim, or a flat end face for its rim)
 /// the picked ends meet; with a side face on either, coaxial only, and the part keeps its place
 /// along the axis. Each case both ways round (the peg onto the hole, then the plate onto the

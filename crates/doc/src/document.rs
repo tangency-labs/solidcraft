@@ -9788,6 +9788,10 @@ pub struct Visibility {
     /// stay pickable, so other parts can be sketched and built against them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled_occurrences: Vec<Vec<u64>>,
+    /// Bodies the 3D view doesn't pick, by name: drawn as always, but a click, a selection box
+    /// and a snap go through them to what is behind. The browser still selects them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unpickable_bodies: Vec<String>,
     /// Mark the viewport while shown and hidden items are swapped. Only the session and its
     /// undo steps remember this, even if the user moves individual items between the two sets.
     #[serde(skip)]
@@ -9859,6 +9863,7 @@ impl Visibility {
             && self.hidden_folders.is_empty()
             && self.opacity.is_empty()
             && self.disabled_occurrences.is_empty()
+            && self.unpickable_bodies.is_empty()
     }
 }
 

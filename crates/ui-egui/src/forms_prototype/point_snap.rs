@@ -150,7 +150,7 @@ fn gather(app: &SolveApp, drag: &Drag, gizmo: bool, proj: &Proj) -> Targets {
     // The bodies the main view shows: not those the Form stands in for while it is edited.
     let replaced = replaced_bodies(app);
     let world = crate::open_meshing::session_world(&app.session);
-    let shown = |body: &ModelBody| (!replaced.contains(&body.name) && crate::viewport::body_shown(app, &body.name)).then_some(0);
+    let shown = |body: &ModelBody| (!replaced.contains(&body.name) && crate::viewport::body_pickable(app, &body.name)).then_some(0);
     crate::assemble_snap::for_each_face(&world.bodies, &mut [crate::assemble_snap::MAX_FACES], shown, |body, _, index| {
         // The face's point only says where it was picked; its points come from its exact shape.
         let face = Sel::Face { body: body.name.clone(), index, point: Vec3::ZERO };

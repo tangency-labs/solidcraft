@@ -19,15 +19,15 @@ use super::features::{add_feature, check_expr};
 use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern};
 use crate::params::{bad, bool_, expr, str_};
 use crate::schema::browser::{
-    BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
-    BrowserMoveParams, BrowserMoved, BrowserOpacityParams, BrowserOpacityResult, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams,
-    BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentCertifyGeometryParams,
-    DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, FrameFaceParam, HiddenByFolder,
-    Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
-    PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
-    RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
-    ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams,
-    VisibilityState,
+    BodyRenameParams, BodyRenamed, BodySelectableParams, BodySelectableResult, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade,
+    BrowserGroupParams, BrowserGroupRenamed, BrowserMoveParams, BrowserMoved, BrowserOpacityParams, BrowserOpacityResult, BrowserOrderParams,
+    BrowserOrdered, BrowserRenameGroupParams, BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult,
+    DocumentCertifyGeometryParams, DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis,
+    FrameFaceParam, HiddenByFolder, Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState,
+    PlaneFrame, PlaneSizeParams, PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace,
+    RepairHole, RepairParams, RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted,
+    ViewFrameParams, ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams,
+    ViewSaved, ViewSetHomeParams, VisibilityState,
 };
 use crate::schema::view_navigation::CameraReply;
 use crate::schema::{TypedContract, output_schema_for};
@@ -52,6 +52,7 @@ const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams
 const ISOLATE_CONTRACT: TypedContract<crate::schema::browser::BrowserIsolateParams> = TypedContract::new();
 const SWAP_CONTRACT: TypedContract<crate::schema::browser::BrowserSwapParams> = TypedContract::new();
 const ENABLE_CONTRACT: TypedContract<OccurrenceEnableParams> = TypedContract::new();
+const SELECTABLE_CONTRACT: TypedContract<BodySelectableParams> = TypedContract::new();
 const FOLD_CONTRACT: TypedContract<BrowserFoldParams> = TypedContract::new();
 const REDEFINE_SKETCH_CONTRACT: TypedContract<RedefineSketchParams> = TypedContract::new();
 const VIEW_SAVE_CONTRACT: TypedContract<ViewSaveParams> = TypedContract::new();
@@ -240,6 +241,16 @@ pub static COMMANDS: &[CommandSpec] = &[
          browser.opacity does; when all of them are see-through already, puts them back to 100%, with the placements above that made them so. \
          → percent: what was set, 40 or 100; changed: how many bodies and placements it was set for",
     ),
+    CommandSpec::new("body.selectable", "Selectable in 3D View", crate::checked!("body.selectable", body_selectable))
+        .icon("select")
+        .contract(&SELECTABLE_CONTRACT)
+        .output(output_schema_for::<BodySelectableResult>)
+        .params(
+            "body: its name, or bodies: several names (as the 3D view shows them: each placement of a part has its own); selectable?: bool \
+         (default true): false leaves the bodies drawn as they are, but clicks, selection boxes and view.pick go through them to what is \
+         behind (a large part others are built in); the browser and commands that name them still select them; true makes them \
+         selectable again. Saved with the design and undone like any other change",
+        ),
     CommandSpec::new("occurrence.enable", "Enable/Disable", crate::checked!("occurrence.enable", enable_occurrences))
         .icon("eye")
         .contract(&ENABLE_CONTRACT)
@@ -1256,6 +1267,46 @@ fn enable_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
         cmd,
         OccurrenceEnableResult { enabled, changed, disabled_occurrences: s.visibility.disabled_occurrences.clone(), param_warnings: Vec::new() },
     )
+}
+
+/// `body.selectable`: whether the 3D view picks bodies. Every name is checked before anything
+/// changes.
+fn body_selectable(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "body.selectable";
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    let key = match (given("body"), given("bodies")) {
+        (true, true) => return Err(bad(cmd, "give `body` or `bodies`, not both")),
+        (false, false) => return Err(bad(cmd, "give `body` or `bodies`")),
+        (true, false) => "body",
+        (false, true) => "bodies",
+    };
+    let bodies = crate::params::string_list(cmd, p, key)?;
+    if bodies.is_empty() {
+        return Err(bad(cmd, "`bodies` is empty"));
+    }
+    let selectable = match p.get("selectable").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`selectable` must be true or false"))?,
+    };
+    let world = s.world_state()?;
+    // One set of the names: a Select All can send tens of thousands of bodies.
+    let known: std::collections::HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
+    if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
+        return Err(bad(cmd, super::no_body(name, world.bodies.iter().map(|b| b.name.as_str()))));
+    }
+    let asked: BTreeSet<&str> = bodies.iter().map(String::as_str).collect();
+    // A body already as asked keeps its place in the list: no reorder, so no undo step.
+    let list = &mut s.visibility.unpickable_bodies;
+    // Counted in bodies: `ui.set` takes a list that can hold a name twice.
+    let had: std::collections::HashSet<String> = list.iter().filter(|name| asked.contains(name.as_str())).cloned().collect();
+    let changed = if selectable {
+        list.retain(|name| !asked.contains(name.as_str()));
+        had.len()
+    } else {
+        list.extend(asked.iter().filter(|name| !had.contains(**name)).map(|name| name.to_string()));
+        asked.len() - had.len()
+    };
+    reply(cmd, BodySelectableResult { selectable, changed, unpickable_bodies: s.visibility.unpickable_bodies.clone(), param_warnings: Vec::new() })
 }
 
 /// `browser.isolate`: Isolate on the selection, for its key (#3504): placements when components
@@ -4341,8 +4392,8 @@ fn move_body_aside(s: &mut Session, cmd: &str, name: &str, at: usize, sources: &
     true
 }
 
-/// The display state bodies have under their old names (hidden, locked, opacity, what an Isolate
-/// put back) follows each to its new one (`names`), as a rename's refresh does for a body in the
+/// The display state bodies have under their old names (hidden, locked, unselectable, opacity, what an
+/// Isolate put back) follows each to its new one (`names`), as a rename's refresh does for a body in the
 /// model.
 pub(in crate::cmd) fn follow_moved_bodies(s: &mut Session, names: &BTreeMap<String, String>) {
     if names.is_empty() {
@@ -4354,7 +4405,7 @@ pub(in crate::cmd) fn follow_moved_bodies(s: &mut Session, names: &BTreeMap<Stri
         }
     };
     let v = &mut s.visibility;
-    v.hidden_bodies.iter_mut().chain(v.locked_bodies.iter_mut()).for_each(rename);
+    v.hidden_bodies.iter_mut().chain(v.locked_bodies.iter_mut()).chain(v.unpickable_bodies.iter_mut()).for_each(rename);
     if let Some(before) = v.before_isolate.as_mut() {
         before.hidden_bodies.iter_mut().for_each(rename);
         before.shown_bodies = std::mem::take(&mut before.shown_bodies).into_iter().map(|b| names.get(&b).cloned().unwrap_or(b)).collect();
@@ -7358,6 +7409,71 @@ mod tests {
         assert_eq!(shown(&s, &all), [false, false, false]);
     }
 
+    /// Locked and unselectable bodies are kept like hidden ones (#8146): one set while a computation
+    /// ran follows the computation's rename, and undoing any of its steps leaves it.
+    #[test]
+    fn a_body_made_unselectable_or_locked_meanwhile_stays_so_through_a_rename_and_undo() {
+        let start = |bodies: &[&str]| {
+            let mut s = Session::default();
+            for name in bodies {
+                run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": name, "operation": "new_body"}));
+            }
+            s
+        };
+        let mut s = start(&["Peg", "Lid"]);
+        run(&mut s, "body.selectable", json!({"body": "Lid", "selectable": false}));
+        let mut computed = s.scratch();
+        run(&mut computed, "body.rename", json!({"body": "Peg", "name": "Stud"}));
+        run(&mut s, "body.selectable", json!({"body": "Peg", "selectable": false}));
+        run(&mut s, "body.selectable", json!({"body": "Lid"}));
+        s.visibility.locked_bodies = vec!["Peg".into()];
+        s.accept_computed(computed).unwrap();
+        assert_eq!(
+            (s.visibility.unpickable_bodies.as_slice(), s.visibility.locked_bodies.as_slice()),
+            (&["Stud".to_string()][..], &["Stud".to_string()][..])
+        );
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(
+            (s.visibility.unpickable_bodies.as_slice(), s.visibility.locked_bodies.as_slice()),
+            (&["Peg".to_string()][..], &["Peg".to_string()][..])
+        );
+
+        let mut s = start(&["Peg"]);
+        let mut computed = s.scratch();
+        run(&mut computed, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Pin", "operation": "new_body"}));
+        run(&mut computed, "body.selectable", json!({"body": "Pin", "selectable": false}));
+        run(&mut s, "body.selectable", json!({"body": "Peg", "selectable": false}));
+        s.visibility.locked_bodies = vec!["Peg".into()];
+        s.accept_computed(computed).unwrap();
+        let picks = |s: &Session| (s.body_selectable("Peg"), s.body_selectable("Pin"), s.visibility.locked_bodies.len());
+        assert_eq!(picks(&s), (false, false, 1));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(picks(&s), (false, true, 1), "undoing the second step leaves what was set meanwhile");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(picks(&s), (false, true, 1), "so does undoing the first");
+
+        // A rename and a second step together: each step's undo leaves the settings, in the names
+        // the bodies have there. The free name `Peg` goes to a new body, which takes none of them.
+        let mut s = start(&["Peg", "Lid"]);
+        run(&mut s, "body.selectable", json!({"body": "Lid", "selectable": false}));
+        let mut computed = s.scratch();
+        run(&mut computed, "body.rename", json!({"body": "Peg", "name": "Stud"}));
+        run(&mut computed, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Pin", "operation": "new_body"}));
+        run(&mut computed, "body.rename", json!({"body": "Pin", "name": "Peg"}));
+        run(&mut s, "body.selectable", json!({"body": "Peg", "selectable": false}));
+        run(&mut s, "body.selectable", json!({"body": "Lid"}));
+        run(&mut s, "browser.visibility", json!({"items": ["Peg"], "visible": false}));
+        s.visibility.locked_bodies = vec!["Peg".into()];
+        s.accept_computed(computed).unwrap();
+        for (undone, name) in ["Stud", "Stud", "Stud", "Peg"].into_iter().enumerate() {
+            if undone > 0 {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            let view = &s.visibility;
+            assert_eq!([&view.unpickable_bodies, &view.locked_bodies, &view.hidden_bodies], [&[name.to_string()]; 3], "after {undone} undo steps");
+        }
+    }
+
     #[test]
     fn computed_visibility_merges_large_hidden_sets_by_membership() {
         // Ten thousand hidden bodies, a few changed: the result is the live list with them.
@@ -10263,6 +10379,77 @@ mod tests {
         let second = run(&mut s, "browser.group", params)["group"].as_u64().unwrap();
         assert!(second > first, "deleted group {first} was reused as {second}");
         assert!(s.execute("browser.rename_group", &json!({"group": first, "name": "Stale reference"})).is_err());
+    }
+
+    /// #8146: a body made unselectable stays drawn and counted, but a pick goes through it to the
+    /// body behind, or meets nothing. The state follows the body through a rename, a copy of its
+    /// placement and a save, goes with a deleted body, and is one undo step.
+    #[test]
+    fn a_body_made_unselectable_is_drawn_but_picks_go_through_it() {
+        let mut s = Session::default();
+        for (name, z) in [("Low", 0), ("High", 20)] {
+            let size = if name == "Low" { 10 } else { 20 };
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": size, "width": 10, "height": 10, "corner": [0, 0, z], "operation": "new", "name": name, "body_name": name}),
+            );
+        }
+        // Down over both boxes, and over High alone.
+        let met = |s: &mut Session| {
+            let rays = json!([{"origin": [5, 5, 50], "dir": [0, 0, -1]}, {"origin": [15, 5, 50], "dir": [0, 0, -1]}]);
+            let r = run(s, "view.pick", json!({ "rays": rays }));
+            [0, 1].map(|i| r["hits"][i]["body"].as_str().unwrap_or("nothing").to_string())
+        };
+        assert_eq!(met(&mut s), ["High", "High"]);
+        let steps = s.undo.len();
+        let r = run(&mut s, "body.selectable", json!({"body": "High", "selectable": false}));
+        assert_eq!((r["changed"].clone(), r["unpickable_bodies"].clone()), (json!(1), json!(["High"])), "{r}");
+        assert_eq!(s.undo.len(), steps + 1);
+        assert_eq!(met(&mut s), ["Low", "nothing"]);
+        assert!(s.body_visible("High") && !s.body_selectable("High") && s.body_selectable("Low"));
+        run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "High"}]}));
+        assert_eq!(s.selection.len(), 1, "commands that name it still take it");
+        // Asked again, nothing changes; a wrong name or a missing one is refused before anything does.
+        assert_eq!(run(&mut s, "body.selectable", json!({"bodies": ["High", "High"], "selectable": false}))["changed"], 0);
+        assert_eq!(s.undo.len(), steps + 1);
+        for wrong in [
+            json!({}),
+            json!({"bodies": []}),
+            json!({"body": "Low", "bodies": ["Low"]}),
+            json!({"bodies": ["Low", "Nobody"], "selectable": false}),
+            json!({"body": "Low", "selectable": "no"}),
+        ] {
+            assert!(s.execute("body.selectable", &wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(s.visibility.unpickable_bodies, ["High"]);
+        // A list from `ui.set` can name a body twice: one body changed.
+        s.visibility.unpickable_bodies = vec!["Low".into(), "High".into(), "Low".into()];
+        assert_eq!(run(&mut s, "body.selectable", json!({"body": "Low"}))["changed"], 1);
+        assert_eq!(s.visibility.unpickable_bodies, ["High"]);
+
+        run(&mut s, "body.rename", json!({"body": "High", "name": "Lid"}));
+        assert_eq!(met(&mut s), ["Low", "nothing"], "it follows the new name");
+        assert_eq!(crate::as_saved(&s.doc, &s.visibility, &Default::default()).visibility.unpickable_bodies, ["Lid"]);
+        run(&mut s, "body.selectable", json!({"body": "Lid"}));
+        assert_eq!(met(&mut s), ["Lid", "Lid"]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(met(&mut s), ["Low", "nothing"]);
+        run(&mut s, "timeline.delete", json!({"feature": "High"}));
+        assert!(s.visibility.unpickable_bodies.is_empty(), "it goes with its body: {:?}", s.visibility.unpickable_bodies);
+    }
+
+    /// Each placement of a part is made unselectable on its own, as a body is locked.
+    #[test]
+    fn one_placement_of_a_body_is_made_unselectable() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "K"}));
+        run(&mut s, "solid.box", json!({"body_name": "KB", "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "occurrence.copy", json!({"component": "K", "translate": [30, 0, 0]}));
+        run(&mut s, "body.selectable", json!({"body": "KB (K:2)", "selectable": false}));
+        assert!(s.body_selectable("KB") && !s.body_selectable("KB (K:2)"));
+        run(&mut s, "body.rename", json!({"body": "KB", "name": "Lid"}));
+        assert_eq!(s.visibility.unpickable_bodies, ["Lid (K:2)"]);
     }
 
     #[test]

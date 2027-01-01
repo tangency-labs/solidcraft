@@ -59,7 +59,7 @@ pub fn paint_glyph(ui: &Ui, c: Caption, maximized: bool, at: egui::Pos2, s: Stro
     }
 }
 
-/// [`Glyphs::badge`]: the `lock`, `pin` or `free` status badge in `r`.
+/// [`Glyphs::badge`]: the `lock`, `pin`, `free` or `unpickable` status badge in `r`.
 pub fn badge(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
     let s = Stroke::new(1.3, c);
     match name {
@@ -83,6 +83,13 @@ pub fn badge(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
             let head = pos2(r.center().x + 2.0, r.top() + 4.0);
             p.circle_filled(head, 3.2, c);
             p.line_segment([head, pos2(r.left() + 1.5, r.bottom() - 1.0)], Stroke::new(1.6, c));
+        }
+        // Unpickable: a ring with a stroke across it, for a body clicks go through.
+        "unpickable" => {
+            let radius = r.width().min(r.height()) / 2.0 - 1.5;
+            let reach = radius * std::f32::consts::FRAC_1_SQRT_2;
+            p.circle_stroke(r.center(), radius, s);
+            p.line_segment([r.center() + vec2(-reach, -reach), r.center() + vec2(reach, reach)], s);
         }
         // Free: an arrow with a dashed tail, for a placement that can still move. Drawn pointing
         // right on a 24-unit grid, then turned to point up and right along the square's diagonal,
