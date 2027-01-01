@@ -1,6 +1,6 @@
 {
   "nav.creo.help": "Középső húzás: keringés, Shift+középső húzás: pásztázás, Ctrl+középső függőleges húzás: nagyítás (lefelé húzva közelít); az egérgörgő görgetése: nagyítás",
-  "nav.free_orbit.snap_help": "Az egér és a 3D-egér mindkét póluson átforgat, és megőrzi az elfordulást. Keringéskor tartsa lenyomva a Shiftet a nézetirány és az elfordulás illesztéséhez.",
+  "nav.free_orbit.snap_help": "Az egér mindkét póluson átforgat, és megőrzi az elfordulást. A 3D-egér ezt a beállítást követi, hacsak a saját oldalán nem választ másik keringési stílust. Keringéskor tartsa lenyomva a Shiftet a nézetirány és az elfordulás illesztéséhez.",
   "nav.free_orbit_upright.help": "Az oldalirányú egérhúzás a modellt a világ függőleges tengelye körül forgatja; a fel-le húzás korlátlanul átbillenti a tetején át.",
   "nav.free_orbit_upright.label": "Forgás a függőleges tengely körül",
   "nav.right_drag_orbits.label": "Jobb gombos húzás: keringés",

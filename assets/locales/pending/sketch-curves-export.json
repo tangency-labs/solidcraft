@@ -17,7 +17,7 @@
     "file_menu.iges_options": "خيارات IGES…",
     "iges_export.button": "تصدير IGES…",
     "iges_export.title": "تصدير IGES",
-    "step_export.sketch_curves_help": "يكتب أيضًا منحنيات كل رسم ظاهر بأداة الكتابة الخاصة بـ SolidCraft، مع مجموعة مسماة لكل رسم. تُترك المنحنيات المساعدة، ويُدرج كل منحنى غير دقيق في «الرسائل».",
+    "step_export.sketch_curves_help": "يكتب أيضًا منحنيات كل رسم ظاهر بأداة الكتابة الخاصة بـ SolidCraft، مع مجموعة مسماة لكل رسم. تُترك المنحنيات الإنشائية، ويُدرج كل منحنى غير دقيق في «الرسائل».",
     "ui.exportSketchCurves": "تصدير STEP أو IGES…"
   },
   "he": {
