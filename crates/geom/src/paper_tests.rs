@@ -489,27 +489,45 @@ fn text_past_the_grids_pieces_is_refused() {
         (fit, vec![lines(rest + 1)], None),
         (fit, vec![lines(rest - 2), square()], None),
     ];
-    std::thread::scope(|s| {
-        let handles: Vec<_> = cases
-            .into_iter()
-            .map(|(glyphs, with, expect_ok)| {
-                let run_ref = &run;
-                let on_grid_ref = &on_grid;
-                s.spawn(move || {
-                    let res = on_grid_ref(run_ref, glyphs, with);
-                    if let Some(expected) = expect_ok {
-                        assert_eq!(res, Ok(expected), "{glyphs} glyphs make {} pieces", glyphs * walked);
-                    } else {
-                        let e = res.unwrap_err();
-                        assert!(e.to_string().contains("on another sheet"), "{e}");
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
+    let check_case = |(glyphs, with, expect_ok): (usize, Vec<Item>, Option<usize>)| {
+        let res = on_grid(&run, glyphs, with);
+        if let Some(expected) = expect_ok {
+            assert_eq!(res, Ok(expected), "{glyphs} glyphs make {} pieces", glyphs * walked);
+        } else {
+            let e = res.unwrap_err();
+            assert!(e.to_string().contains("on another sheet"), "{e}");
         }
-    });
+    };
+    let workers = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        .min(cases.len())
+        .max(1);
+    if workers <= 1 {
+        for case in cases {
+            check_case(case);
+        }
+    } else {
+        let queue = std::sync::Mutex::new(cases.into_iter());
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let queue = &queue;
+                    let check_case = &check_case;
+                    s.spawn(move || {
+                        while let Some(case) = queue.lock().unwrap().next() {
+                            check_case(case);
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+    }
 }
 
 /// Slivers are measured in the grid's own steps: a 5 mm piece goes straight on to the next on a

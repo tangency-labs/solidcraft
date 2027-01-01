@@ -2358,88 +2358,100 @@ fn every_element_has_geometry_and_stays_in_its_allocation_in_both_themes() {
 /// `context()`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn check_elements(elements: &[Element], context: fn() -> egui::Context) {
-    let cases: Vec<(bool, &Element)> = [false, true].into_iter().flat_map(|dark| elements.iter().map(move |e| (dark, e))).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len()).clamp(1, 8);
-    std::thread::scope(|scope_guard| {
-        for _ in 0..workers {
-            let cases = &cases;
-            let next = &next;
-            scope_guard.spawn(move || {
-                let previous = solidcraft_theme::is_dark();
-                loop {
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&(dark, element)) = cases.get(idx) else { break };
-                    solidcraft_theme::set_dark(dark);
-                    let name = element.name;
-                    let ctx = context();
-                    ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-                    for pass in 0..3 {
-                        let events = if element.name.starts_with("checkbox_hovered") && pass > 0 {
-                            vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("gallery:allocation").expect("hover allocation").center())]
-                        } else if element.name == "table_selection" && pass > 0 {
-                            vec![egui::Event::PointerMoved(
-                                solidcraft_ui_registry::rect_of("dialog:table:selection:Depth").expect("hover row").center(),
-                            )]
-                        } else {
-                            vec![]
-                        };
-                        solidcraft_ui_registry::clear_handles();
-                        let mut allocation = egui::Rect::NOTHING;
-                        let mut published = ("", None);
-                        let mut output = ctx.run_ui(
-                            egui::RawInput {
-                                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))),
-                                events,
-                                ..Default::default()
-                            },
-                            |ui| {
-                                ui.set_width(320.0);
-                                allocation = ui
-                                    .scope(|ui| {
-                                        scope(ui, |ui| {
-                                            published = example(ui, element);
-                                        })
-                                    })
-                                    .response
-                                    .rect;
-                            },
-                        );
-                        output.textures_delta.clear();
-                        let rect = solidcraft_ui_registry::rect_of(published.0).unwrap_or_else(|| panic!("{name}: missing {}", published.0));
-                        assert!(rect.is_finite() && rect.is_positive(), "{name}: {rect:?}");
-                        assert!(allocation.expand(1.0).contains_rect(rect), "{name}: {rect:?} outside {allocation:?}");
-                        if let Some(handle) = published.1 {
-                            assert!(
-                                rect.contains(solidcraft_ui_registry::handle_at(handle).unwrap_or_else(|| panic!("{name}: missing {handle}"))),
-                                "{name}: handle outside {rect:?}"
-                            );
-                        }
-                        if published.0.starts_with("dialog:row:") {
-                            let expected_height = if name == "sized_row" { row_height() * 2.0 } else { Tokens::get().control_height };
-                            assert_eq!(rect.height(), expected_height, "{name}");
-                        }
-                        for shape in output.shapes {
-                            // Native icon-only buttons keep an empty text shape. It has no vertices;
-                            // its sentinel bounds do not describe any painted pixels.
-                            if matches!(&shape.shape, egui::Shape::Text(text) if text.galley.num_vertices == 0) {
-                                continue;
-                            }
-                            let painted = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
-                            if painted.is_positive() {
-                                assert!(
-                                    allocation.expand(1.0).contains_rect(painted),
-                                    "{name}: paint {painted:?} outside {allocation:?}: {:?}",
-                                    shape.shape
-                                );
-                            }
-                        }
-                    }
+    let run_case = |dark: bool, element: &Element| {
+        solidcraft_theme::set_dark(dark);
+        let name = element.name;
+        let ctx = context();
+        ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        for pass in 0..3 {
+            let events = if element.name.starts_with("checkbox_hovered") && pass > 0 {
+                vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("gallery:allocation").expect("hover allocation").center())]
+            } else if element.name == "table_selection" && pass > 0 {
+                vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("dialog:table:selection:Depth").expect("hover row").center())]
+            } else {
+                vec![]
+            };
+            solidcraft_ui_registry::clear_handles();
+            let mut allocation = egui::Rect::NOTHING;
+            let mut published = ("", None);
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))), events, ..Default::default() },
+                |ui| {
+                    ui.set_width(320.0);
+                    allocation = ui
+                        .scope(|ui| {
+                            scope(ui, |ui| {
+                                published = example(ui, element);
+                            })
+                        })
+                        .response
+                        .rect;
+                },
+            );
+            output.textures_delta.clear();
+            let rect = solidcraft_ui_registry::rect_of(published.0).unwrap_or_else(|| panic!("{name}: missing {}", published.0));
+            assert!(rect.is_finite() && rect.is_positive(), "{name}: {rect:?}");
+            assert!(allocation.expand(1.0).contains_rect(rect), "{name}: {rect:?} outside {allocation:?}");
+            if let Some(handle) = published.1 {
+                assert!(
+                    rect.contains(solidcraft_ui_registry::handle_at(handle).unwrap_or_else(|| panic!("{name}: missing {handle}"))),
+                    "{name}: handle outside {rect:?}"
+                );
+            }
+            if published.0.starts_with("dialog:row:") {
+                let expected_height = if name == "sized_row" { row_height() * 2.0 } else { Tokens::get().control_height };
+                assert_eq!(rect.height(), expected_height, "{name}");
+            }
+            for shape in output.shapes {
+                // Native icon-only buttons keep an empty text shape. It has no vertices;
+                // its sentinel bounds do not describe any painted pixels.
+                if matches!(&shape.shape, egui::Shape::Text(text) if text.galley.num_vertices == 0) {
+                    continue;
                 }
-                solidcraft_theme::set_dark(previous);
-            });
+                let painted = shape.shape.visual_bounding_rect().intersect(shape.clip_rect);
+                if painted.is_positive() {
+                    assert!(allocation.expand(1.0).contains_rect(painted), "{name}: paint {painted:?} outside {allocation:?}: {:?}", shape.shape);
+                }
+            }
         }
-    });
+    };
+
+    let cases: Vec<(bool, &Element)> = [false, true].into_iter().flat_map(|dark| elements.iter().map(move |e| (dark, e))).collect();
+    let Some((&last_case, parallel_cases)) = cases.split_last() else { return };
+    let workers = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
+        .min(parallel_cases.len())
+        .clamp(1, 8);
+    let previous = solidcraft_theme::is_dark();
+    if workers <= 1 || parallel_cases.is_empty() {
+        for &(dark, element) in parallel_cases {
+            run_case(dark, element);
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope_guard| {
+            for _ in 0..workers {
+                let next = &next;
+                let run_case = &run_case;
+                scope_guard.spawn(move || {
+                    let worker_previous = solidcraft_theme::is_dark();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(dark, element)) = parallel_cases.get(idx) else { break };
+                        run_case(dark, element);
+                    }
+                    solidcraft_theme::set_dark(worker_previous);
+                });
+            }
+        });
+    }
+    // Run the final case on the caller thread so callers inspecting the thread-local
+    // UI registry after `check_elements` see the same published handles/rects as before.
+    run_case(last_case.0, last_case.1);
+    solidcraft_theme::set_dark(previous);
 }
 
 #[test]

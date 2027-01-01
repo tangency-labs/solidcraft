@@ -6822,7 +6822,6 @@ fn cpu_environment_caustics_match_disk_radiometry_and_preserve_finite_sun() {
         let request = ImageRequest { raytrace: Some(options.clone()), ..original.request.clone() };
         path_mean(ImageTask::new(scene, request, CancelToken::default(), options).unwrap()).0
     };
-    let render = |environment, photon_depth, camera_depth, sun, blocker| render_mode(environment, photon_depth, camera_depth, sun, blocker, false);
 
     // The receiver plane crosses the launch sphere's center. Project the
     // disk sample onto it along the incident line, independently of tracing.
