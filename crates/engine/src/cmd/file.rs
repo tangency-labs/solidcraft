@@ -5130,7 +5130,7 @@ impl Session {
         }
         store_link_names(doc, link_pins);
         doc.reserved_body_names.extend(reserve);
-        self.model.refingerprint_shared(&self.doc, keep);
+        self.keep_results(keep);
     }
 
     /// Pin evaluated body names across the timeline before a history reorder or move, including

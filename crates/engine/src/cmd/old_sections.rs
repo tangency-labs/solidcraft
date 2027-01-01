@@ -122,7 +122,7 @@ pub(crate) fn settle(s: &mut Session) {
     for (id, link, edges) in faces {
         sketch_store::settle_curve_edges(doc, id, &link, edges);
     }
-    s.model.refingerprint_shared(&s.doc, keep);
+    s.keep_results(keep);
     if clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();

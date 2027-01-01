@@ -965,6 +965,32 @@ fn joint_value_before_a_captured_position_is_read_as_it_is_now() {
     assert!((volume(true) - 192.0).abs() < 1e-6, "{}", volume(true));
 }
 
+/// A name stored while a drag holds the joint's value leaves what reads the value to be built when
+/// the drag ends, also in a design with a named driven dimension.
+#[test]
+fn joint_value_name_stored_in_a_drag_leaves_the_reader_to_be_built_at_its_end() {
+    for driven in [false, true] {
+        let mut s = slider_and_reader("slide + 2 mm");
+        if driven {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [230, 40]}));
+            run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 9, "continuous": true, "frame": true, "quiet": true}));
+        assert!(s.joint_value_hold.is_some(), "driven {driven}: the drag holds the value");
+        // The last frame finds a name to store.
+        let named = s.doc.features.iter().find(|f| !f.body_names.is_empty()).map(|f| f.id).expect("a feature with a body");
+        s.doc_mut().feature_mut(named).expect("the feature").body_names.clear();
+        s.pin_body_names();
+        assert!(s.doc.feature(named).is_some_and(|f| !f.body_names.is_empty()), "driven {driven}: the name is stored");
+        // Any command without `frame` is the release. Two 2 mm cubes and the 4 x 4 reader, 9 + 2 mm tall.
+        let volume = total_volume(&mut s);
+        assert!(s.joint_value_hold.is_none(), "driven {driven}: the release ended the hold");
+        assert!((volume - 192.0).abs() < 1e-6, "driven {driven}: {volume}");
+    }
+}
+
 /// A failed release also puts back which joints were moved since the last captured position.
 #[test]
 fn joint_value_failed_release_restores_the_uncaptured_joints() {

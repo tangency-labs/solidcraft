@@ -68,7 +68,7 @@ pub(crate) fn settle(s: &mut Session) {
             f.name_kept_by = Some(record);
         }
     }
-    s.model.refingerprint_shared(&s.doc, keep);
+    s.keep_results(keep);
     if clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();

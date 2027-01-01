@@ -448,7 +448,7 @@ fn keep_as_named(s: &mut Session, id: u64, split: &SplitBody) {
     if let Some(f) = s.doc_mut().feature_mut(id) {
         keep_record(f, (split.source, face));
     }
-    s.model.refingerprint_shared(&s.doc, keep);
+    s.keep_results(keep);
 }
 
 /// Store in `f` the piece that keeps the name of the body that feature `record.0` made.

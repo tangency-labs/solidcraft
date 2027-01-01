@@ -2144,7 +2144,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             if let Some(f) = s.doc_mut().feature_mut(id) {
                 f.body_names = made;
             }
-            s.model.refingerprint_shared(&s.doc, keep);
+            s.keep_results(keep);
         }
     }
     let mut reply = feature_reply(s, id, &before, false)?;

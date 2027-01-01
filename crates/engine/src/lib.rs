@@ -3693,7 +3693,8 @@ impl Session {
         let places = pattern_names::places_to_keep(&doc, &model);
         if !places.is_empty() {
             let keep = model.pinned_prefix(&doc, &[]);
-            pattern_names::store_places(&mut doc, &mut model, places, keep);
+            pattern_names::store_places(&mut doc, places);
+            model.refingerprint_shared(&doc, keep);
         }
         cmd::old_sections::keep_faces(&mut doc, &mut model);
         let document_id = solidcraft_doc::ids::new_document_id();
@@ -5984,6 +5985,22 @@ impl Session {
         Some(Arc::new(held))
     }
 
+    /// After the design stored what its results have already (the names of bodies, say): give the
+    /// results its fingerprints, so none is evaluated again. The first `keep` stand
+    /// ([`solidcraft_doc::Model::pinned_prefix`]). While a drag holds named joint values the
+    /// results are those of the held design and get its fingerprints: with the design's own, what
+    /// reads a value the drag changed would be taken as built when the drag ends.
+    pub(crate) fn keep_results(&mut self, keep: usize) {
+        match self.held_design() {
+            Some(held) => {
+                self.model.refingerprint_shared(&held, 0);
+                // The held design is dropped here, and another may get its address.
+                self.model.forget_fingerprints();
+            }
+            None => self.model.refingerprint_shared(&self.doc, keep),
+        }
+    }
+
     /// Start or end the hold of [`Session::joint_value_hold`] for command `id` with `params`: a
     /// `joint.drive` or `joint.reach` with `frame: true` is a frame of a drag on the design, which
     /// takes the named values as they are now unless they are held already. Any command without
@@ -6644,7 +6661,7 @@ impl Session {
         let keep = (!marked.is_empty() && self.model.fingerprinted_for(&self.doc)).then(|| self.model.pinned_prefix(&self.doc, marked));
         self.doc = doc;
         if let Some(keep) = keep {
-            self.model.refingerprint_shared(&self.doc, keep);
+            self.keep_results(keep);
         }
     }
 
@@ -6654,9 +6671,7 @@ impl Session {
     /// has. So is one that was in the design `previous` with configurations and without a mark
     /// ([`Session::to_name_by_pick`]).
     fn name_bodies_by_pick(&mut self, previous: &Document) {
-        // While a drag holds named joint values the model is built for those, not for the design: marking
-        // it as the design's would leave what reads them as it is when the drag ends.
-        if self.model.is_stale() || self.joint_value_hold.is_some() {
+        if self.model.is_stale() {
             return;
         }
         let mut marked = self.counted_with_a_body_per_pick();
@@ -6669,7 +6684,7 @@ impl Session {
         let keep = self.model.pinned_prefix(&self.doc, &marked);
         self.mark_names_by_pick(&marked);
         // By pick or counted, the bodies have the same names: no result changes, so none is evaluated.
-        self.model.refingerprint_shared(&self.doc, keep);
+        self.keep_results(keep);
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
@@ -6711,7 +6726,7 @@ impl Session {
         // No result reads it, so none is evaluated again.
         let keep = self.model.pinned_prefix(&self.doc, &[]);
         self.doc_mut().copied_bodies = Arc::new(copied);
-        self.model.refingerprint_shared(&self.doc, keep);
+        self.keep_results(keep);
     }
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
@@ -7098,7 +7113,7 @@ impl Session {
         }
         doc.reserved_body_names.extend(reserve);
         // The pinned names are the ones the bodies have: no result changes, so none is evaluated.
-        self.model.refingerprint_shared(&self.doc, keep);
+        self.keep_results(keep);
     }
 
     /// Whether a link of a sketch still has the guessed name its design dropped as it opened.
@@ -7151,7 +7166,7 @@ impl Session {
         let keep = self.model.pinned_prefix(&self.doc, &ids);
         store_link_names(self.doc_mut(), pins);
         // The stored names are the ones the evaluation found: no result changes.
-        self.model.refingerprint_shared(&self.doc, keep);
+        self.keep_results(keep);
     }
 
     /// Give the names an older build gave the caps of two-sided extrudes, and that could not be
@@ -7503,7 +7518,7 @@ impl Session {
             }
         }
         if changed {
-            self.model.refingerprint_shared(&self.doc, keep);
+            self.keep_results(keep);
             if let Ok(mut cache) = self.world_cache.lock()
                 && let Some(cache) = cache.as_mut()
                 && Arc::as_ptr(&cache.doc) as usize == before_ptr
@@ -8333,7 +8348,7 @@ impl Session {
                 self.mark_names_by_pick(&marked);
             }
             if let Some(keep) = keep {
-                self.model.refingerprint_shared(&self.doc, keep);
+                self.keep_results(keep);
             }
             self.share_design_revision(from);
             Some(Arc::downgrade(&self.doc))
