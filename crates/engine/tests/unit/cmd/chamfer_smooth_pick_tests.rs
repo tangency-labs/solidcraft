@@ -348,3 +348,88 @@ fn a_blend_beside_a_post_whose_seam_ends_0_13_degrees_past_the_rim_is_still_refu
         }
     }
 }
+
+/// #41015: a round of the two long top rims of a plate whose post touches one of them builds where
+/// the post's seam ends at the touch, and where it ends 4.9 degrees beside it (the maintainer's rows
+/// 1 and 10 of 13 such parts, the post joined by the Cylinder tool itself). Both are parts that main and 0.78.0 build and an earlier state of
+/// this fix refused: "a face beside its edge narrows to a point … where the edge touches another
+/// edge of that face tangentially". At the touch the seam was turned away although it ran nearer
+/// the picked rim than the round's band reaches, so the vertex the plan reads the touch from was
+/// gone. Beside the touch the seam was put back on the wall's surface from before the round, which
+/// ends at the post's foot, while the round under the foot takes the wall further down.
+///
+/// The post is joined as it is, a whole cylinder on the plate's top, so it keeps what stands under
+/// its foot of the rim's round. With `R` the post's radius, `r` the round's and `d` the distance in
+/// from the plate's side, the round takes `r − √(r² − (r − d)²)` off the top and the foot is
+/// `2·√(2Rd − d²)` wide there; the post keeps the integral of their product over `d` from 0 to `r`.
+/// - Seam at the touch: plate 11.112 × 31.142 × 8.071 = 2792.968775, post π·4.318008²·8.324 =
+///   487.583308, the two rims' rounds 2·(1 − π/4)·1²·31.142 = 13.366261, kept under the foot
+///   0.528030: 3267.713852 mm³, which is what main and 0.78.0 give.
+/// - Seam beside the touch (the plate is turned 4.9 degrees about the post's axis, the touch with
+///   it): plate 102.316 × 270.683 × 84.689 = 2345478.9476, post π·42.516524²·31.347 = 178016.9510,
+///   the rounds 2·(1 − π/4)·10²·270.683 = 11617.8138, kept under the foot 523.8036:
+///   2512401.8885 mm³; main gives 2512401.88845. A volume is measured to a hundred-millionth of
+///   itself, 0.025 mm³ here.
+#[test]
+fn a_fillet_of_the_rims_beside_a_touching_post_builds_with_its_seam_at_and_beside_the_touch() {
+    struct Plate {
+        name: &'static str,
+        outline: [[f64; 2]; 4],
+        high: f64,
+        post: f64,
+        tall: f64,
+        rims: [[f64; 3]; 2],
+        radius: f64,
+        volume: f64,
+        within: f64,
+    }
+    let plates = [
+        Plate {
+            name: "seam at the touch",
+            outline: [[4.318008, -14.0139], [4.318008, 17.1281], [-6.793992, 17.1281], [-6.793992, -14.0139]],
+            high: 8.071,
+            post: 4.318008,
+            tall: 8.324,
+            rims: [[4.318008, -13.39106, 8.071], [-6.793992, -13.39106, 8.071]],
+            radius: 1.0,
+            volume: 3267.713852,
+            within: 1e-4,
+        },
+        Plate {
+            name: "seam beside the touch",
+            outline: [[31.959948486, -124.992987883], [55.073912308, 144.701341248], [-46.868378044, 153.438233932], [-69.982341866, -116.256095199]],
+            high: 84.689,
+            post: 42.516524,
+            tall: 31.347,
+            rims: [[32.422227762, -119.5991013, 84.689], [-69.52006259, -110.862208616, 84.689]],
+            radius: 10.0,
+            volume: 2512401.8885,
+            within: 0.03,
+        },
+    ];
+    let mut failed = Vec::new();
+    for p in &plates {
+        let mut x = crate::session();
+        let mut closed = p.outline.to_vec();
+        closed.push(p.outline[0]);
+        run(&mut x, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut x, "sketch.line", json!({"points": closed}));
+        run(&mut x, "sketch.finish", json!({}));
+        run(&mut x, "solid.extrude", json!({"sketch": "S", "distance": p.high, "operation": "new", "body_name": "B"}));
+        run(
+            &mut x,
+            "solid.cylinder",
+            json!({"base": [0, 0, p.high], "radius": p.post, "height": p.tall, "axis": [0, 0, 1], "operation": "join", "targets": ["B"]}),
+        );
+        if let Err(e) = x.execute("solid.fillet", &json!({"body": "B", "edges": p.rims, "radius": p.radius})) {
+            failed.push(format!("{}: {e}", p.name));
+            continue;
+        }
+        let m = run(&mut x, "inspect.measure", json!({"bodies": ["B"]}));
+        let v = m["bodies"][0]["volume_mm3"].as_f64().expect("volume");
+        if (v - p.volume).abs() >= p.within {
+            failed.push(format!("{}: {v} mm³, not {} within {}", p.name, p.volume, p.within));
+        }
+    }
+    assert!(failed.is_empty(), "{} of {} failed:\n{}", failed.len(), plates.len(), failed.join("\n"));
+}
