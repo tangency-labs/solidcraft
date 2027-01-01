@@ -2879,8 +2879,8 @@ pub struct ModelState {
     /// Live non-envelope body names created or modified by each feature in this evaluation (by
     /// feature id), in model order. Populated by [`ModelState::stamp`] so dynamic feature-body
     /// selection works for every body-creating or body-modifying feature (Combine, Shell, Fillet,
-    /// Move, Pattern, etc.).
-    pub(crate) feature_bodies: BTreeMap<u64, Vec<String>>,
+    /// Move, Pattern, etc.). Later states share each list until a body in it is renamed.
+    pub(crate) feature_bodies: BTreeMap<u64, Arc<[String]>>,
     /// How far each Hole feature moved its start along the axis onto the first face ahead of the
     /// position it was given (by feature id): absent when the start stayed.
     hole_start_moved: BTreeMap<u64, f64>,
@@ -3443,7 +3443,7 @@ impl ModelState {
         if touched.is_empty() {
             self.feature_bodies.remove(&feature);
         } else {
-            self.feature_bodies.insert(feature, touched);
+            self.feature_bodies.insert(feature, touched.into());
         }
         // A join of an older design has no record: which piece has the name of each body it splits is
         // told now, while the faces' history is here (a cached result has none), for the session to
@@ -6335,6 +6335,23 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Rebuild saved edge and path flanges whose side cuts could repeat a tear on a
         // hole's edge, whether the relief came from the rule or the flange (#40420).
         "sheet-hole-slit-overlap-40420".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetContour { .. }
+            | FeatureKind::SheetHem { .. }
+            | FeatureKind::SheetPath { .. }
+            | FeatureKind::SheetFold { .. }
+            | FeatureKind::SheetJog { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+    ) {
+        // Saved bends predating reliefs checking for material within their own footprint rebuild
+        // once: a distant tab, or an opening's edge along the start of the bend, no longer cuts a
+        // slot into an edge on the tangent line.
+        "sheet-bend-relief-local-footprint".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
         // Saved edge and path flanges beside a small chamfered corner staying inside the sheet's
@@ -17054,8 +17071,10 @@ impl Model {
                         *b = new.to_string();
                     }
                     // A feature's touched-body record names the bodies it changed (#39643).
-                    for b in st.feature_bodies.values_mut().flatten().filter(|b| b.as_str() == old) {
-                        *b = new.to_string();
+                    for names in st.feature_bodies.values_mut().filter(|names| names.iter().any(|b| b == old)) {
+                        for b in Arc::make_mut(names).iter_mut().filter(|b| b.as_str() == old) {
+                            *b = new.to_string();
+                        }
                     }
                     // A cut's note names the pieces it made, by which it reads their volumes.
                     st.cut_splits.values_mut().for_each(|split| split.rename(old, new));
@@ -27901,6 +27920,19 @@ thread_local! {
 struct LeftOutSlivers;
 
 impl LeftOutSlivers {
+    /// Leaving a sliver out needs both a hairline and a wider region. Curve picks resolve
+    /// to indices in the solved sketch, even if a saved loop now maps to several pieces.
+    /// All and drawn material can find different profiles, so keep their retry snapshot.
+    fn needs_snapshot(st: &ModelState, kind: &FeatureKind) -> bool {
+        let FeatureKind::Extrude { sketch, profiles, thin: None, .. } = kind else { return false };
+        match profiles {
+            ProfileSel::Curves { .. } => st.sketch(sketch.0).is_none_or(|ss| ss.profiles.len() > 1),
+            ProfileSel::Indices { indices } => indices.len() > 1,
+            ProfileSel::Points { points } => points.len() > 1,
+            _ => true,
+        }
+    }
+
     fn scope() -> LeftOutSlivers {
         SLIVERS.with(|s| {
             s.wanted.set(Slivers::LeftOut);
@@ -43971,7 +44003,7 @@ fn eval_feature_on_any(
     // costs a reference count and a name per body, not a copy of the geometry (#30466: 50
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
     let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
-    let before_slivers = matches!(&f.kind, FeatureKind::Extrude { thin: None, .. }).then(|| (st.clone(), warning.clone()));
+    let before_slivers = LeftOutSlivers::needs_snapshot(st, &f.kind).then(|| (st.clone(), warning.clone()));
     let forced = keeping_edges && keep_edges_forced_to_fail();
     // A Surface Fillet or Chamfer extends a surface that stops short of the other at every side the
     // other is cut along. Whether the seams of them all can be blended is known only once they

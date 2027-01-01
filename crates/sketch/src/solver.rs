@@ -172,6 +172,11 @@ impl SolveReport {
     pub fn shown_dof(&self) -> usize {
         self.dof.saturating_sub(self.sliding).saturating_add(self.wires.as_ref().map_or(0, |w| w.dof))
     }
+    /// The freedoms no constraint holds firmly: `dof`, and those held only by a touch. A constraint
+    /// that lowers it is worth keeping although `dof` stays (#43692).
+    pub fn unheld(&self) -> usize {
+        self.dof.saturating_add(self.touching)
+    }
     /// The 3D constraints hold (or there are none).
     pub fn wires_ok(&self) -> bool {
         self.wires.as_ref().is_none_or(|w| w.ok)

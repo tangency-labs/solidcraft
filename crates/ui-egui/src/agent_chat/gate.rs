@@ -267,6 +267,7 @@ fn reads_only(id: &str) -> bool {
                 | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"
+                | "mesh.check"
                 | "motion.load_case"
                 | "motion.motor_check"
                 | "canvas.check_dimensions"

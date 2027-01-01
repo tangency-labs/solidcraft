@@ -2400,6 +2400,9 @@ pub struct Session {
     /// Pairs `inspect.interference` answered, by the bodies' geometry where they stood (shared
     /// with scratch copies): a pair whose bodies did not change or move is not checked again.
     interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
+    /// The trial repairs `mesh.check` ran, by the mesh's geometry (shared with scratch copies):
+    /// a mesh checked on a copy is not repaired again on the window thread.
+    mesh_checks: std::sync::Arc<std::sync::Mutex<cmd::mesh::CheckCache>>,
     /// Numbers `measurement.list` measured, by the bodies' geometry where they stood (shared with
     /// scratch copies): a kept measurement whose bodies did not change or move is not measured again.
     measured_cache: std::sync::Arc<std::sync::Mutex<cmd::measurements::MeasuredCache>>,
@@ -3800,6 +3803,7 @@ impl Session {
             clearance_cache: Default::default(),
             cut_faces: Default::default(),
             interference_cache: Default::default(),
+            mesh_checks: Default::default(),
             measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
@@ -5159,7 +5163,7 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks and kept measurements. The fresh model keeps its results in `kept`, if
+    /// or the clearance, interference and mesh checks and kept measurements. The fresh model keeps its results in `kept`, if
     /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
     /// and the run that follows here takes it rather than building it all again on the window.
     pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
@@ -5173,6 +5177,9 @@ impl Session {
             cache.clear();
         }
         if let Ok(mut cache) = self.interference_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.mesh_checks.lock() {
             cache.clear();
         }
         if let Ok(mut cache) = self.measured_cache.lock() {
@@ -5819,24 +5826,11 @@ impl Session {
     /// occurrence in `keep` (copies placed by an explicit joint) before comparing against
     /// `self.doc`, so unchanged refreshes keep the exact same `Arc<Document>`.
     fn reconcile_component_patterns_if_changed(&mut self, keep: &std::collections::BTreeSet<u64>) -> bool {
-        let state = self.model.state();
-        let mut doc = (*self.doc).clone();
-        if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() {
-            if !keep.is_empty() {
-                for occ in &mut doc.occurrences {
-                    if keep.contains(&occ.id)
-                        && let Some(prev) = self.doc.occurrences.iter().find(|o| o.id == occ.id)
-                    {
-                        occ.transform = prev.transform;
-                    }
-                }
-            }
-            if doc != *self.doc {
-                self.set_doc(doc);
-                return true;
-            }
-        }
-        false
+        let Some(doc) = reconciled_component_patterns(&self.doc, &self.model.state(), keep) else {
+            return false;
+        };
+        self.set_doc(doc);
+        true
     }
 
     /// Re-evaluate the model after occurrences moved (by expressed moves or a joint solve),
@@ -8989,6 +8983,7 @@ impl Session {
             clearance_cache: self.clearance_cache.clone(),
             cut_faces: self.cut_faces.clone(),
             interference_cache: self.interference_cache.clone(),
+            mesh_checks: self.mesh_checks.clone(),
             measured_cache: self.measured_cache.clone(),
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
@@ -9309,6 +9304,7 @@ impl Session {
             clearance_cache: Default::default(),
             cut_faces: Default::default(),
             interference_cache: Default::default(),
+            mesh_checks: Default::default(),
             measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
@@ -10898,6 +10894,27 @@ fn has_component_pattern(doc: &solidcraft_doc::Document) -> bool {
     })
 }
 
+/// `doc` with the copies its Patterns of components made laid out again
+/// ([`solidcraft_doc::reconcile_component_patterns`]), those in `keep` (placed by a joint) left
+/// where they are. `None` when that changes nothing or cannot be worked out.
+fn reconciled_component_patterns(
+    doc: &solidcraft_doc::Document,
+    state: &solidcraft_doc::ModelState,
+    keep: &std::collections::BTreeSet<u64>,
+) -> Option<solidcraft_doc::Document> {
+    let mut next = doc.clone();
+    solidcraft_doc::reconcile_component_patterns(&mut next, state).ok()?;
+    if !keep.is_empty() {
+        let kept: std::collections::HashMap<u64, _> = doc.occurrences.iter().filter(|o| keep.contains(&o.id)).map(|o| (o.id, o.transform)).collect();
+        for occ in &mut next.occurrences {
+            if let Some(at) = kept.get(&occ.id) {
+                occ.transform = *at;
+            }
+        }
+    }
+    (next != *doc).then_some(next)
+}
+
 #[cfg(test)]
 mod browser_find_tests;
 #[cfg(test)]
@@ -11416,6 +11433,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         design_notes,
         visibility,
         hidden_sketch_copies,
+        placed_after,
         placement_orders,
         weld_sequence,
         drawings,
@@ -11506,6 +11524,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *design_notes == b.design_notes
         && *visibility == b.visibility
         && *hidden_sketch_copies == b.hidden_sketch_copies
+        && *placed_after == b.placed_after
         && *placement_orders == b.placement_orders
         && *weld_sequence == b.weld_sequence
         && *drawings == b.drawings

@@ -5019,8 +5019,10 @@ impl SolveApp {
             let _ = self.run_heavy(id, json!({}));
             return;
         }
-        // Auto Constrain solves the sketch many times over: off the window thread when slow.
-        if deferred::auto_constrains(id) {
+        // Check Mesh repairs a copy of the mesh, seconds on a large scan: off the window thread too.
+        // The run here then finds the report kept. Auto Constrain solves the sketch many times
+        // over: off the window thread when slow.
+        if id == "mesh.check" || deferred::auto_constrains(id) {
             if self.run_heavy(id, json!({})).is_err() {
                 self.restore_command_tab();
             }

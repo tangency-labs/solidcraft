@@ -65,6 +65,8 @@ const REVERT_POSITION_CONTRACT: TypedContract<RevertPositionParams> = TypedContr
 pub(crate) mod align;
 #[path = "component_body_history.rs"]
 mod body_history;
+#[path = "component_capture_in_place.rs"]
+mod capture_in_place;
 #[path = "component_drag.rs"]
 mod drag;
 #[path = "component_foreign.rs"]
@@ -2001,9 +2003,13 @@ fn place_occurrence(
                 }
             }
             repin_after_move(s, id);
+            if !result.reverted {
+                s.doc_mut().note_placed(id);
+            }
             return reply(result);
         }
         repin_after_move(s, id);
+        s.doc_mut().note_placed(id);
     } else {
         let (doc_transform, grounded) =
             s.doc.occurrences.iter().find(|o| o.id == id).map_or((solidcraft_doc::IDENTITY, false), |o| (o.transform, o.grounded));
@@ -2233,6 +2239,10 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "feature name is too long"));
     }
     let feature_name = params.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    let entry = bool_(p, "timeline").unwrap_or(true);
+    if !entry && (explicit || feature_name.is_some()) {
+        return Err(bad(cmd, "`moves`, `joints` and `name` are for a timeline entry, and `timeline: false` makes none"));
+    }
 
     if explicit {
         let raw_moves = params.moves.unwrap_or_default();
@@ -2367,6 +2377,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             captured: occ_ids.len(),
             joints: resolved_joints.len(),
             feature: Some(feature_id),
+            pending: 0,
             reverted,
             warning,
             param_warnings: Vec::new(),
@@ -2376,6 +2387,9 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     // Interactive Capture Pos. `{}`:
     // The exploded view is shown, never captured: it stays shown, the design keeps its placements.
     let uncaptured = s.uncaptured_moves().into_owned();
+    if !entry {
+        return capture_in_place::capture(s, &uncaptured);
+    }
     // As the timeline reads the steps: a move it would still read differently is kept as numbers, so
     // the part stays where it stands but no longer follows a parameter (#42919).
     let vals = s.doc.evaluation_values();
@@ -2488,6 +2502,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             captured: 0,
             joints: 0,
             feature: None,
+            pending: 0,
             reverted: Vec::new(),
             warning: None,
             param_warnings: Vec::new(),
@@ -2534,7 +2549,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.revision += 1;
     let (reverted, warning) = put_back_by_joints(s, &uncaptured.keys().copied().collect());
-    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), reverted, warning, param_warnings: Vec::new() })
+    reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), pending: 0, reverted, warning, param_warnings: Vec::new() })
 }
 
 /// A move reads a bare number in a formula as a millimetre, the timeline in the design's unit
