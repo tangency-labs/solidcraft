@@ -673,12 +673,7 @@ mod tests {
         let at = Vec3::new(0.0, -20.0, 60.0);
         let start = Vec3::new(2.4, 19.8555, 60.0);
         // Only the circular rim is selected; the notch's three top edges stay sharp.
-        // Both constant limiting radii fit, as does the monotone law in the report.
-        for radius in [1.0, 2.0] {
-            crate::fillet(&body, &[at], radius).unwrap();
-        }
-        let monotone = fillet_variable(&body, at, start, 1.0, 2.0).unwrap();
-        let cornered = fillet_variable_points(&body, at, start, &[(0.0, 1.0), (0.5, 2.0), (1.0, 1.0)], false).unwrap();
+        // Both constant limiting radii fit, as do the monotone and cornered laws.
         // The notch takes from the disc, over |x| <= a, the strip between y = y0 and the circle:
         // cap = a sqrt(R² - a²) + R² asin(a / R) - 2 a y0, over a depth of 20. A round of radius
         // at most 2 removes material only in the top ring 18 <= rho <= 20, 58 <= z <= 60.
@@ -686,11 +681,35 @@ mod tests {
         let cap = a * (400.0 - a * a).sqrt() + 400.0 * (a / 20.0).det_asin() - 2.0 * a * 17.6;
         let original = std::f64::consts::PI * 400.0 * 60.0 - 20.0 * cap;
         let ring = std::f64::consts::PI * (400.0 - 324.0) * 2.0;
-        for rounded in [monotone, cornered] {
+        let check_rounded = |rounded: Body| {
             let volume = measure(&rounded).unwrap().volume;
             assert!(volume > original - ring && volume < original, "{volume}");
             assert_eq!(rounded.unmeshed_faces(), 0);
-        }
+        };
+        std::thread::scope(|scope| {
+            let h1 = std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    crate::fillet(&body, &[at], 1.0).unwrap();
+                })
+                .unwrap();
+            let h2 = std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    crate::fillet(&body, &[at], 2.0).unwrap();
+                })
+                .unwrap();
+            let h3 = std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    check_rounded(fillet_variable(&body, at, start, 1.0, 2.0).unwrap());
+                })
+                .unwrap();
+            check_rounded(fillet_variable_points(&body, at, start, &[(0.0, 1.0), (0.5, 2.0), (1.0, 1.0)], false).unwrap());
+            h1.join().unwrap();
+            h2.join().unwrap();
+            h3.join().unwrap();
+        });
     }
 
     /// A radius through a middle point, smooth: the removed volume is the balls' union.
@@ -901,49 +920,89 @@ mod tests {
     #[test]
     fn taper_follows_the_room_along_the_edge() {
         let (at, start) = (Vec3::new(20.0, 0.0, 15.0), Vec3::new(0.0, 0.0, 15.0));
-        let plate = ledge();
-        let full = 6600.0 + 20.0 * 38.0 * 45.0;
-        assert!(matches!(crate::fillet(&plate, &[at], 3.0), Err(KernelError::TooLarge(_))));
-        let (f, tapers) = fillet_tapered(&plate, &[at], 3.0).unwrap();
-        let t = tapers.into_iter().flatten().next().unwrap();
-        let law = if t.start.dist(start) < 1e-9 { t.spline } else { t.spline.reversed() };
-        assert!((law.eval(0.0) - 3.0).abs() < 1e-9 && (law.eval(1.0) - 1.8).abs() < 1e-9);
-        let v = fine_volume(&f);
-        assert!(rel(v, full - removed(&law, 40.0)) < 1e-4, "{v} vs {}", full - removed(&law, 40.0));
-        // A radius that fits stays constant.
-        let (g, tapers) = fillet_tapered(&plate, &[at], 1.0).unwrap();
-        assert_eq!(tapers, vec![None]);
-        assert!(rel(measure(&g).unwrap().volume, measure(&crate::fillet(&plate, &[at], 1.0).unwrap()).unwrap().volume) < 1e-12);
+        // Run the independent `plate` (ledge) and `wedge` checks concurrently, and overlap their
+        // independent kernel calls & closed-form integrals.
+        std::thread::scope(|scope| {
+            let h_plate = std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    let plate = ledge();
+                    let full = 6600.0 + 20.0 * 38.0 * 45.0;
+                    std::thread::scope(|ps| {
+                        let h_refuse = std::thread::Builder::new()
+                            .stack_size(8 << 20)
+                            .spawn_scoped(ps, || {
+                                assert!(matches!(crate::fillet(&plate, &[at], 3.0), Err(KernelError::TooLarge(_))));
+                            })
+                            .unwrap();
+                        let h_const = std::thread::Builder::new()
+                            .stack_size(8 << 20)
+                            .spawn_scoped(ps, || {
+                                // A radius that fits stays constant.
+                                let (g, tapers) = fillet_tapered(&plate, &[at], 1.0).unwrap();
+                                assert_eq!(tapers, vec![None]);
+                                assert!(
+                                    rel(measure(&g).unwrap().volume, measure(&crate::fillet(&plate, &[at], 1.0).unwrap()).unwrap().volume) < 1e-12
+                                );
+                            })
+                            .unwrap();
+                        let (f, tapers) = fillet_tapered(&plate, &[at], 3.0).unwrap();
+                        let t = tapers.into_iter().flatten().next().unwrap();
+                        let law = if t.start.dist(start) < 1e-9 { t.spline } else { t.spline.reversed() };
+                        assert!((law.eval(0.0) - 3.0).abs() < 1e-9 && (law.eval(1.0) - 1.8).abs() < 1e-9);
+                        let (v, expected_removed) = std::thread::scope(|fs| {
+                            let h_rem = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(fs, || removed(&law, 40.0)).unwrap();
+                            (fine_volume(&f), h_rem.join().unwrap())
+                        });
+                        assert!(rel(v, full - expected_removed) < 1e-4, "{v} vs {}", full - expected_removed);
+                        h_refuse.join().unwrap();
+                        h_const.join().unwrap();
+                    });
+                })
+                .unwrap();
 
-        let wedge = prism(&[(0.0, 0.0), (40.0, 0.0), (0.0, 20.0)], 15.0);
-        // At x the section is the rectangle [0, w] × [0, 15], w = 20 (1 − x/40), less the part
-        // of the 16 × 16 square at the edge outside the circle about (16, 16): integrated along x.
-        let cut = |w: f64| {
-            let (r, s, t) = (16.0f64, 16.0f64.min(w), 15.0);
-            let f = |v: f64| 0.5 * (v * (r * r - v * v).max(0.0).sqrt() + r * r * (v / r).clamp(-1.0, 1.0).det_asin());
-            let s1 = (r - (r * r - (r - t) * (r - t)).sqrt()).min(s);
-            t * s1 + r * (s - s1) - (f(r - s1) - f(r - s))
-        };
-        let n = 20000;
-        let removed16: f64 = (0..n).map(|i| cut(20.0 * (1.0 - (i as f64 + 0.5) / n as f64))).sum::<f64>() * 40.0 / n as f64;
-        let (f, tapers) = fillet_tapered(&wedge, &[at], 16.0).unwrap();
-        assert_eq!(tapers, vec![None]);
-        let v = measure(&f).unwrap().volume;
-        assert!(rel(v, 6000.0 - removed16) < 1e-6, "{v} vs {}", 6000.0 - removed16);
-        // The taper the room gives: the top face is 20 (1 − u) wide, the front 15 high.
-        let t = taper(&wedge, at, 16.0).unwrap();
-        let law = if t.start.dist(start) < 1e-9 { t.spline.clone() } else { t.spline.reversed() };
-        for i in 0..=100 {
-            let u = i as f64 / 100.0;
-            let r = law.eval(u);
-            assert!(r <= 0.9 * (20.0 * (1.0 - u)).min(15.0) + 1e-9 && r <= 16.0, "{u}: {r}");
-        }
-        assert_eq!(law.eval(1.0), 0.0);
-        assert!((law.eval(0.0) - 13.5).abs() < 1e-9);
-        let f = fillet_variable_spline(&wedge, at, t.start, &t.spline).unwrap();
-        let v = fine_volume(&f);
-        assert!(rel(v, 6000.0 - removed(&law, 40.0)) < 1e-4, "{v} vs {}", 6000.0 - removed(&law, 40.0));
-        assert!(f.validity().is_empty(), "{:?}", f.validity());
+            let wedge = prism(&[(0.0, 0.0), (40.0, 0.0), (0.0, 20.0)], 15.0);
+            std::thread::scope(|ws| {
+                let h_r16 = std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(ws, || {
+                        // At x the section is the rectangle [0, w] × [0, 15], w = 20 (1 − x/40), less the part
+                        // of the 16 × 16 square at the edge outside the circle about (16, 16): integrated along x.
+                        let cut = |w: f64| {
+                            let (r, s, t) = (16.0f64, 16.0f64.min(w), 15.0);
+                            let f = |v: f64| 0.5 * (v * (r * r - v * v).max(0.0).sqrt() + r * r * (v / r).clamp(-1.0, 1.0).det_asin());
+                            let s1 = (r - (r * r - (r - t) * (r - t)).sqrt()).min(s);
+                            t * s1 + r * (s - s1) - (f(r - s1) - f(r - s))
+                        };
+                        let n = 20000;
+                        let removed16: f64 = (0..n).map(|i| cut(20.0 * (1.0 - (i as f64 + 0.5) / n as f64))).sum::<f64>() * 40.0 / n as f64;
+                        let (f, tapers) = fillet_tapered(&wedge, &[at], 16.0).unwrap();
+                        assert_eq!(tapers, vec![None]);
+                        let v = measure(&f).unwrap().volume;
+                        assert!(rel(v, 6000.0 - removed16) < 1e-6, "{v} vs {}", 6000.0 - removed16);
+                    })
+                    .unwrap();
+                // The taper the room gives: the top face is 20 (1 − u) wide, the front 15 high.
+                let t = taper(&wedge, at, 16.0).unwrap();
+                let law = if t.start.dist(start) < 1e-9 { t.spline.clone() } else { t.spline.reversed() };
+                for i in 0..=100 {
+                    let u = i as f64 / 100.0;
+                    let r = law.eval(u);
+                    assert!(r <= 0.9 * (20.0 * (1.0 - u)).min(15.0) + 1e-9 && r <= 16.0, "{u}: {r}");
+                }
+                assert_eq!(law.eval(1.0), 0.0);
+                assert!((law.eval(0.0) - 13.5).abs() < 1e-9);
+                let (f, expected_removed) = std::thread::scope(|fs| {
+                    let h_rem = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(fs, || removed(&law, 40.0)).unwrap();
+                    (fillet_variable_spline(&wedge, at, t.start, &t.spline).unwrap(), h_rem.join().unwrap())
+                });
+                let v = fine_volume(&f);
+                assert!(rel(v, 6000.0 - expected_removed) < 1e-4, "{v} vs {}", 6000.0 - expected_removed);
+                assert!(f.validity().is_empty(), "{:?}", f.validity());
+                h_r16.join().unwrap();
+            });
+            h_plate.join().unwrap();
+        });
     }
 
     /// A radius spline given directly: a cubic with its control radii pulling the radius up in

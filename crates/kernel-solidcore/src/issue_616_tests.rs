@@ -44,28 +44,46 @@ fn tri_dist(p: Vec3, [a, b, c]: [Vec3; 3]) -> f64 {
 
 /// A point of `from`'s surface outside `region` that is not on `onto`'s surface.
 fn moved_outside(from: &Mesh, onto: &Mesh, region: &Aabb3, tol: f64) -> Option<Vec3> {
-    let tris: Vec<[Vec3; 3]> = onto.triangles.iter().filter_map(|t| onto.tri(t)).collect();
+    let tris: Vec<([Vec3; 3], [f64; 6])> = onto
+        .triangles
+        .iter()
+        .filter_map(|t| onto.tri(t))
+        .map(|tri @ [a, b, c]| {
+            let lo_x = a.x.min(b.x).min(c.x) - tol;
+            let hi_x = a.x.max(b.x).max(c.x) + tol;
+            let lo_y = a.y.min(b.y).min(c.y) - tol;
+            let hi_y = a.y.max(b.y).max(c.y) + tol;
+            let lo_z = a.z.min(b.z).min(c.z) - tol;
+            let hi_z = a.z.max(b.z).max(c.z) + tol;
+            (tri, [lo_x, hi_x, lo_y, hi_y, lo_z, hi_z])
+        })
+        .collect();
     from.triangles.iter().filter_map(|t| from.tri(t)).find_map(|[a, b, c]| {
         let p = (a + b + c) / 3.0;
         let inside = p.x > region.min.x && p.y > region.min.y && p.z > region.min.z && p.x < region.max.x && p.y < region.max.y && p.z < region.max.z;
-        (!inside && !tris.iter().any(|t| tri_dist(p, *t) < tol)).then_some(p)
+        (!inside
+            && !tris
+                .iter()
+                .any(|(t, bb)| p.x >= bb[0] && p.x <= bb[1] && p.y >= bb[2] && p.y <= bb[3] && p.z >= bb[4] && p.z <= bb[5] && tri_dist(p, *t) < tol))
+        .then_some(p)
     })
 }
 
 /// The join of `tool` onto `target` left `target` as it was away from the tool: no new surface
 /// (a slit, a moved face) and none lost, outside the tool's box.
 fn assert_local(target: &Body, tool: &Body, joined: &Body, what: &str) {
+    let mt = target.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+    assert_local_with_mesh(&mt, tool, joined, what);
+}
+
+fn assert_local_with_mesh(mt: &Mesh, tool: &Body, joined: &Body, what: &str) {
     let tol = 1e-3;
-    let (mt, mtool, mj) = (
-        target.mesh(&crate::MeshTolerance::chord(0.01)).unwrap(),
-        tool.mesh(&crate::MeshTolerance::chord(0.01)).unwrap(),
-        joined.mesh(&crate::MeshTolerance::chord(0.01)).unwrap(),
-    );
+    let (mtool, mj) = (tool.mesh(&crate::MeshTolerance::chord(0.01)).unwrap(), joined.mesh(&crate::MeshTolerance::chord(0.01)).unwrap());
     let mut region = mtool.bounds();
     region.min -= Vec3::new(0.01, 0.01, 0.01);
     region.max += Vec3::new(0.01, 0.01, 0.01);
-    assert_eq!(moved_outside(&mj, &mt, &region, tol), None, "{what}: new surface away from the tool");
-    assert_eq!(moved_outside(&mt, &mj, &region, tol), None, "{what}: surface lost away from the tool");
+    assert_eq!(moved_outside(&mj, mt, &region, tol), None, "{what}: new surface away from the tool");
+    assert_eq!(moved_outside(mt, &mj, &region, tol), None, "{what}: surface lost away from the tool");
 }
 
 /// The four ribs of the issue, 1.6 × 6 × 11.7, sit on the plate (z = 2.4), over the skirt, flush
@@ -115,9 +133,8 @@ fn boxes_joined_flush_to_a_shelled_box_stay_local() {
     };
     // Sizes and places on a 0.1 grid, like typed values.
     let q = |x: f64| (x * 10.0).round() / 10.0;
-    let (mut joined, mut refused) = (0, 0);
-    for (name, target) in [("shelled", &shelled), ("framed", &framed)] {
-        let base = volume(target);
+    let mut specs = Vec::with_capacity(40);
+    for (ti, name) in ["shelled", "framed"].into_iter().enumerate() {
         for case in 0..20 {
             let s = [q(next(1.0, 6.0)), q(next(1.0, 6.0)), q(next(1.0, 12.0))];
             let (x, y) = (q(next(t + 1.0, w - t - 8.0)), q(next(gap, d - gap - 8.0)));
@@ -139,22 +156,47 @@ fn boxes_joined_flush_to_a_shelled_box_stay_local() {
                 _ => [w - ledge, y, t],
             };
             let s = if name == "framed" && case % 4 != 2 { [1.6, s[1], s[2]] } else { s };
-            let tool = bx(c, s);
-            let what = format!("{name} case {case}: corner {c:?} size {s:?}");
-            match boolean(target, &tool, BoolOp::Union) {
-                Ok(Some(r)) => {
-                    assert!(volume(&r) >= base - 1e-6, "{what}: the join lost volume ({} < {base})", volume(&r));
-                    assert!(volume(&r) <= base + volume(&tool) + 1e-6, "{what}");
-                    assert_local(target, &tool, &r, &what);
-                    joined += 1;
-                }
-                Ok(None) => panic!("{what}: a join came out empty"),
-                Err(e) => {
-                    eprintln!("{what}: refused: {e}");
-                    refused += 1;
-                }
-            }
+            specs.push((ti, name, case, c, s));
         }
     }
-    assert_eq!((joined, refused), (40, 0), "every one of these joins works");
+    let targets = [(&shelled, volume(&shelled)), (&framed, volume(&framed))];
+    let target_meshes = [shelled.mesh(&crate::MeshTolerance::chord(0.01)).unwrap(), framed.mesh(&crate::MeshTolerance::chord(0.01)).unwrap()];
+    let joined = std::sync::atomic::AtomicUsize::new(0);
+    let refused = std::sync::atomic::AtomicUsize::new(0);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).clamp(1, 8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= specs.len() {
+                        break;
+                    }
+                    let (ti, name, case, c, s) = specs[i];
+                    let (target, base) = targets[ti];
+                    let tool = bx(c, s);
+                    let what = format!("{name} case {case}: corner {c:?} size {s:?}");
+                    match boolean(target, &tool, BoolOp::Union) {
+                        Ok(Some(r)) => {
+                            assert!(volume(&r) >= base - 1e-6, "{what}: the join lost volume ({} < {base})", volume(&r));
+                            assert!(volume(&r) <= base + volume(&tool) + 1e-6, "{what}");
+                            assert_local_with_mesh(&target_meshes[ti], &tool, &r, &what);
+                            joined.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Ok(None) => panic!("{what}: a join came out empty"),
+                        Err(e) => {
+                            eprintln!("{what}: refused: {e}");
+                            refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(
+        (joined.load(std::sync::atomic::Ordering::Relaxed), refused.load(std::sync::atomic::Ordering::Relaxed)),
+        (40, 0),
+        "every one of these joins works"
+    );
 }

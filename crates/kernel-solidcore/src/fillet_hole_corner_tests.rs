@@ -43,21 +43,48 @@ fn rounds_picked_with_a_corner_over_a_hole_build_as_each_alone() {
     let r = 16.0;
     let by_hole = Vec3::new(40.0, 5.0, 25.0);
     let before = measure(&body).unwrap().volume;
-    let (alone, gone) = fillet_removing(&body, &[by_hole], r, FilletTurn::Mitre).unwrap();
-    assert!(gone.is_empty());
-    let hole_corner = measure(&alone).unwrap().volume - before;
+    let others = [Vec3::new(170.0, 5.0, 25.0), Vec3::new(40.0, 5.0, 100.0), Vec3::new(170.0, 5.0, 100.0)];
+    let (hole_corner, results) = std::thread::scope(|scope| {
+        let body = &body;
+        let h_alone = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, move || {
+                let (alone, gone) = fillet_removing(body, &[by_hole], r, FilletTurn::Mitre).unwrap();
+                assert!(gone.is_empty());
+                measure(&alone).unwrap().volume - before
+            })
+            .unwrap();
+        let handles: Vec<_> = [(1usize, 1.0_f64), (3, 3.0)]
+            .into_iter()
+            .map(|(n, rounds)| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut picks = vec![by_hole];
+                        picks.extend(others.iter().take(n));
+                        let (raw_err, (out, gone)) = std::thread::scope(|inner| {
+                            let h_raw =
+                                std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(inner, || fillet(body, &picks, r).is_err()).unwrap();
+                            let rem = fillet_removing(body, &picks, r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{n}: {e}"));
+                            (h_raw.join().unwrap(), rem)
+                        });
+                        assert!(raw_err, "{n}: SMLib refuses them together");
+                        assert!(gone.is_empty(), "{n}: {gone:?}");
+                        assert!(out.validity().is_empty(), "{n}: {:?}", out.validity());
+                        let m = measure(&out).unwrap();
+                        (n, rounds, m)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let hole_corner = h_alone.join().unwrap();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        (hole_corner, results)
+    });
     let whole = (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 20.0;
     // the hole carries on up through the round: less than a whole round
     assert!(hole_corner > 0.5 * whole && hole_corner < whole - 1.0, "{hole_corner} of {whole}");
-    let others = [Vec3::new(170.0, 5.0, 25.0), Vec3::new(40.0, 5.0, 100.0), Vec3::new(170.0, 5.0, 100.0)];
-    for (n, rounds) in [(1, 1.0), (3, 3.0)] {
-        let mut picks = vec![by_hole];
-        picks.extend(others.iter().take(n));
-        assert!(fillet(&body, &picks, r).is_err(), "{n}: SMLib refuses them together");
-        let (out, gone) = fillet_removing(&body, &picks, r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{n}: {e}"));
-        assert!(gone.is_empty(), "{n}: {gone:?}");
-        assert!(out.validity().is_empty(), "{n}: {:?}", out.validity());
-        let m = measure(&out).unwrap();
+    for (n, rounds, m) in results {
         let added = m.volume - before;
         let expected = hole_corner + whole * rounds;
         assert!(m.shells == 1 && (expected - added).abs() < 1e-6 * m.volume, "{n}: added {added}, expected {expected}");
@@ -93,26 +120,51 @@ fn cancelled_retry_returns_cancelled_not_original_refusal() {
     let total = counter.polls.load(Ordering::Relaxed);
     assert!(total >= 2, "expected watch polls during retry, got {total}");
 
-    for limit in [0, total / 2, total - 1] {
-        crate::failure::clear();
-        let watch = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit });
-        let err =
-            crate::watch::watching(watch, || fillet_removing(&body, &picks, r, FilletTurn::Mitre)).expect_err("cancelled retry must return an error");
-        assert!(err.to_string().contains("cancelled"), "limit={limit}: {err}");
-        assert!(crate::failure::code_for(&err).is_none(), "limit={limit}: unexpected failure code {:?}", crate::failure::code_for(&err));
-    }
-
-    // A stopped SMLib stop token also surfaces cancellation rather than a geometry refusal.
-    crate::failure::clear();
-    let stop = solidcraft_smlib::stop::Stop::new();
-    stop.stop();
-    let err = stop.within(|| fillet_removing(&body, &picks, r, FilletTurn::Mitre)).expect_err("stopped call must fail");
-    assert!(err.to_string().contains("cancelled"), "stop: {err}");
-    assert!(crate::failure::code_for(&err).is_none(), "stop: unexpected failure code {:?}", crate::failure::code_for(&err));
-
-    // Ordinary failure without cancellation still keeps SMLib's refusal (80 mm exceeds the 75 mm window height).
-    let err = fillet_removing(&body, &picks, 80.0, FilletTurn::Mitre).expect_err("oversized fillet must fail");
-    assert!(!err.to_string().contains("cancelled"), "ordinary refusal should not look cancelled: {err}");
+    let limits = [0, total / 2, total - 1];
+    std::thread::scope(|scope| {
+        let body = &body;
+        let picks = &picks;
+        let mut handles = Vec::new();
+        for limit in limits {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        crate::failure::clear();
+                        let watch = Arc::new(CancelAt { polls: AtomicUsize::new(0), limit });
+                        let err = crate::watch::watching(watch, || fillet_removing(body, picks, r, FilletTurn::Mitre))
+                            .expect_err("cancelled retry must return an error");
+                        assert!(err.to_string().contains("cancelled"), "limit={limit}: {err}");
+                        assert!(
+                            crate::failure::code_for(&err).is_none(),
+                            "limit={limit}: unexpected failure code {:?}",
+                            crate::failure::code_for(&err)
+                        );
+                    })
+                    .unwrap(),
+            );
+        }
+        handles.push(
+            std::thread::Builder::new()
+                .stack_size(16 << 20)
+                .spawn_scoped(scope, move || {
+                    // A stopped SMLib stop token also surfaces cancellation rather than a geometry refusal.
+                    crate::failure::clear();
+                    let stop = solidcraft_smlib::stop::Stop::new();
+                    stop.stop();
+                    let err = stop.within(|| fillet_removing(body, picks, r, FilletTurn::Mitre)).expect_err("stopped call must fail");
+                    assert!(err.to_string().contains("cancelled"), "stop: {err}");
+                    assert!(crate::failure::code_for(&err).is_none(), "stop: unexpected failure code {:?}", crate::failure::code_for(&err));
+                })
+                .unwrap(),
+        );
+        // Ordinary failure without cancellation still keeps SMLib's refusal (80 mm exceeds the 75 mm window height).
+        let err = fillet_removing(body, picks, 80.0, FilletTurn::Mitre).expect_err("oversized fillet must fail");
+        assert!(!err.to_string().contains("cancelled"), "ordinary refusal should not look cancelled: {err}");
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The corner over the hole picked together with a far outer edge of the plate builds cleanly
@@ -191,16 +243,50 @@ fn a_top_round_ending_just_outside_a_bore_builds_at_every_gap() {
     let section = [[0.0, 0.0], [20.0, 0.0], [14.6, 24.0], [0.0, 24.0]];
     let boss = crate::build::revolve_about_axis(Vec3::new(0.0, 0.0, 8.0), -Vec3::Z, &section).pop().unwrap();
     let whole = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
-    let rounded = measure(&fillet(&whole, &top, 3.0).unwrap()).unwrap().volume;
-    for gap in [1e-6, 5e-6, 1e-5, 2e-5, 3e-5, 4e-5, 5e-5, 1e-4] {
+    let gaps = [1e-6_f64, 5e-6, 1e-5, 2e-5, 3e-5, 4e-5, 5e-5, 1e-4];
+    // Compute the reference rounded boss and all 8 bored+filleted gaps in parallel.
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(gaps.len() + 1).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let rounded_vol = std::sync::Mutex::new(None::<f64>);
+    let results: Vec<std::sync::Mutex<Option<(usize, f64)>>> = (0..gaps.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx == 0 {
+                                *rounded_vol.lock().unwrap() = Some(measure(&fillet(&whole, &top, 3.0).unwrap()).unwrap().volume);
+                            } else if idx <= gaps.len() {
+                                let gi = idx - 1;
+                                let gap = gaps[gi];
+                                let radius = 12.2 - gap;
+                                let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, radius, 34.0).unwrap();
+                                let bored = boolean(&whole, &bore, BoolOp::Cut).unwrap().unwrap();
+                                let out = fillet(&bored, &top, 3.0).unwrap_or_else(|e| panic!("gap {gap}: {e}"));
+                                assert!(out.validity().is_empty(), "gap {gap}: {:?}", out.validity());
+                                let m = measure(&out).unwrap();
+                                *results[gi].lock().unwrap() = Some((m.shells, m.volume));
+                            } else {
+                                break;
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let rounded = rounded_vol.into_inner().unwrap().unwrap();
+    for (gi, gap) in gaps.into_iter().enumerate() {
         let radius = 12.2 - gap;
-        let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, radius, 34.0).unwrap();
-        let bored = boolean(&whole, &bore, BoolOp::Cut).unwrap().unwrap();
-        let out = fillet(&bored, &top, 3.0).unwrap_or_else(|e| panic!("gap {gap}: {e}"));
-        assert!(out.validity().is_empty(), "gap {gap}: {:?}", out.validity());
-        let m = measure(&out).unwrap();
+        let (shells, volume) = results[gi].lock().unwrap().unwrap();
         let expected = rounded - std::f64::consts::PI * radius * radius * 32.0;
-        assert!(m.shells == 1 && (m.volume - expected).abs() < 1e-6 * expected, "gap {gap}: {} is not {expected}", m.volume);
+        assert!(shells == 1 && (volume - expected).abs() < 1e-6 * expected, "gap {gap}: {volume} is not {expected}");
     }
 }
 
@@ -213,14 +299,60 @@ fn a_top_round_ending_just_outside_a_bore_builds_at_every_gap() {
 fn a_posts_rims_round_beside_the_round_of_a_boss_foot() {
     let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
     let volume = |b: &Body| measure(b).unwrap().volume;
-    for (boss, foot, rim) in [(5.0, 4.0, 1.5), (5.0, 4.0, 2.3), (4.0, 4.0, 2.8)] {
+    let build_footed = |boss: f64, foot: f64| -> (Body, f64) {
         let side = cylinder(Vec3::Z * 10.0, -Vec3::Y, boss, 20.0).unwrap();
         let joined = boolean(&post, &side, BoolOp::Union).unwrap().unwrap();
         let footed = fillet(&joined, &[Vec3::new(0.0, -10.0, 10.0 + boss)], foot).unwrap();
-        let (top, bottom) = (Vec3::new(-8.0, 6.0, 20.0), Vec3::new(-8.0, 6.0, 0.0));
-        let taken = |rims: &[Vec3]| volume(&footed) - volume(&fillet(&footed, rims, rim).unwrap());
-        let (one, other, both) = (taken(&[top]), taken(&[bottom]), taken(&[top, bottom]));
-        let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+        let vol = volume(&footed);
+        (footed, vol)
+    };
+    let (footed_5, footed_4) = std::thread::scope(|scope| {
+        let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || build_footed(4.0, 4.0)).unwrap();
+        let f5 = build_footed(5.0, 4.0);
+        (f5, h.join().unwrap())
+    });
+    let bases = [footed_5, footed_4];
+    let cases = [(0usize, 5.0_f64, 4.0_f64, 1.5_f64), (0, 5.0, 4.0, 2.3), (1, 4.0, 4.0, 2.8)];
+    let (top, bottom) = (Vec3::new(-8.0, 6.0, 20.0), Vec3::new(-8.0, 6.0, 0.0));
+    let rim_sets: [&[Vec3]; 3] = [&[top], &[bottom], &[top, bottom]];
+    // 3 cases x 3 rim sets = 9 independent rim-fillet jobs (heaviest both-rims jobs first).
+    let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(9);
+    for rim_idx in [2usize, 0, 1] {
+        for case_idx in 0..cases.len() {
+            jobs.push((case_idx, rim_idx));
+        }
+    }
+    let results: Vec<std::sync::Mutex<Option<f64>>> = (0..9).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(case_idx, rim_idx)) = jobs.get(j) else { break };
+                            let (base_idx, _, _, rim) = cases[case_idx];
+                            let (ref footed, base_vol) = bases[base_idx];
+                            let taken = base_vol - volume(&fillet(footed, rim_sets[rim_idx], rim).unwrap());
+                            *results[case_idx * 3 + rim_idx].lock().unwrap() = Some(taken);
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+    for (case_idx, &(_, boss, foot, rim)) in cases.iter().enumerate() {
+        let one = results[case_idx * 3].lock().unwrap().unwrap();
+        let other = results[case_idx * 3 + 1].lock().unwrap().unwrap();
+        let both = results[case_idx * 3 + 2].lock().unwrap().unwrap();
         assert!(one > 0.0 && near(one, other) && near(both, 2.0 * one), "boss {boss}, foot {foot}, rim {rim}: {one}, {other}, {both}");
     }
 }

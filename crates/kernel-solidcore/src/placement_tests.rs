@@ -59,21 +59,38 @@ fn periodic_step_seam_survives_identity_rotation_and_translation() {
     let unchanged = crate::step_export(&[body], "source snapshot").unwrap();
     let before = body.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
     assert!((before - 2000. * std::f64::consts::PI).abs() < 1.);
-    for matrix in [
+    let matrices = [
         [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
         [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [10., 10., 0., 1.]],
         [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [10., 10., 30., 1.]],
-    ] {
-        let moved = transform_matrix(body, matrix).unwrap();
-        assert_topology(body, &moved, matrix);
-        let after = moved.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
-        assert!((after - before).abs() < 1e-5, "{after} vs {before}");
-        let roundtrip = crate::step_import(&crate::step_export(&[&moved], "placement regression").unwrap()).unwrap();
-        assert!(roundtrip.warnings.is_empty(), "{:?}", roundtrip.warnings);
-        assert!((roundtrip.bodies.first().unwrap().body.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume - before).abs() < 1e-4);
-    }
-    let rigid = transform(body, Vec3::new(10., 10., 30.), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2).unwrap();
-    assert_topology(body, &rigid, [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [10., 10., 30., 1.]]);
+    ];
+    std::thread::scope(|scope| {
+        let h_rigid = scope.spawn(|| {
+            let rigid = transform(body, Vec3::new(10., 10., 30.), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2).unwrap();
+            assert_topology(body, &rigid, [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [10., 10., 30., 1.]]);
+        });
+        let hs: Vec<_> = matrices
+            .into_iter()
+            .map(|matrix| {
+                scope.spawn(move || {
+                    let moved = transform_matrix(body, matrix).unwrap();
+                    assert_topology(body, &moved, matrix);
+                    let after = moved.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+                    assert!((after - before).abs() < 1e-5, "{after} vs {before}");
+                    let roundtrip = crate::step_import(&crate::step_export(&[&moved], "placement regression").unwrap()).unwrap();
+                    assert!(roundtrip.warnings.is_empty(), "{:?}", roundtrip.warnings);
+                    assert!(
+                        (roundtrip.bodies.first().unwrap().body.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume - before).abs()
+                            < 1e-4
+                    );
+                })
+            })
+            .collect();
+        h_rigid.join().unwrap();
+        for h in hs {
+            h.join().unwrap();
+        }
+    });
     assert_eq!(crate::step_export(&[body], "source snapshot").unwrap(), unchanged);
 }
 
@@ -169,21 +186,44 @@ fn a_box_scaled_or_sheared_keeps_its_planes() {
     let volume = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
     let source = crate::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
     assert!(planes(&source));
-    for (matrix, want) in [
+    let affine_cases = [
         ([[2., 0., 0., 0.], [0., 3., 0., 0.], [0., 0., 0.5, 0.], [0., 0., 0., 1.]], 3000.),
         ([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1.0001, 0.], [5., 0., 0., 1.]], 1000.1),
         ([[1., 0., 0., 0.], [0.5, 1., 0., 0.], [0., 0., 2., 0.], [0., 0., 0., 1.]], 2000.),
-    ] {
-        let scaled = transform_matrix(&source, matrix).unwrap();
-        assert_topology(&source, &scaled, matrix);
-        assert!(planes(&scaled));
-        assert!((volume(&scaled) - want).abs() < 1e-6, "{} vs {want}", volume(&scaled));
-        assert!(scaled.record().tolerance >= source.record().tolerance);
-    }
-    let mirrored = transform_matrix(&source, [[-2., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).unwrap();
-    assert!((volume(&mirrored) - 2000.).abs() < 1e-6);
-    let stretched = transform_matrix(&periodic_cylinder(), [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 2., 0.], [0., 0., 0., 1.]]).unwrap();
-    assert!((volume(&stretched) - 4000. * std::f64::consts::PI).abs() < 5., "{}", volume(&stretched));
+    ];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).clamp(1, 5);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    match i {
+                        0..=2 => {
+                            let (matrix, want) = affine_cases[i];
+                            let scaled = transform_matrix(&source, matrix).unwrap();
+                            assert_topology(&source, &scaled, matrix);
+                            assert!(planes(&scaled));
+                            assert!((volume(&scaled) - want).abs() < 1e-6, "{} vs {want}", volume(&scaled));
+                            assert!(scaled.record().tolerance >= source.record().tolerance);
+                        }
+                        3 => {
+                            let mirrored =
+                                transform_matrix(&source, [[-2., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).unwrap();
+                            assert!((volume(&mirrored) - 2000.).abs() < 1e-6);
+                        }
+                        4 => {
+                            let stretched =
+                                transform_matrix(&periodic_cylinder(), [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 2., 0.], [0., 0., 0., 1.]])
+                                    .unwrap();
+                            assert!((volume(&stretched) - 4000. * std::f64::consts::PI).abs() < 5., "{}", volume(&stretched));
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// A turned L-block with a square hole, scaled by different factors, has faces whose planes' axes
@@ -236,30 +276,62 @@ fn blend_kinds(body: &Body) -> Vec<&'static str> {
 /// Rounded bodies, by what their rounds are: a cylinder's rim (the 900-copy pattern's part), a
 /// box's edge, a boss on a plate, and a round where a slanted plane cuts a cylinder.
 fn rounded_bodies() -> Vec<(&'static str, Body)> {
-    let mut out = Vec::new();
-    let rim = crate::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 6.0).unwrap();
-    out.push(("cylinder rim", crate::fillet(&rim, &[Vec3::new(3.0, 0.0, 6.0)], 1.0).unwrap()));
-    let block = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-    out.push(("box edge", crate::fillet(&block, &[Vec3::new(5.0, 0.0, 10.0)], 2.0).unwrap()));
-    let plate = crate::box_solid(Vec3::new(-10.0, -10.0, -4.0), Vec3::new(10.0, 10.0, 0.0)).unwrap();
-    let boss = crate::cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 4.0, 7.0).unwrap();
-    let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
-    out.push(("boss on a plate", crate::fillet(&bossed, &[Vec3::new(4.0, 0.0, 0.0)], 1.0).unwrap()));
-    // Two cylinders meeting at a tee: the round along their quartic edge is of no exact class.
-    let post = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
-    let arm = crate::cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::X, 3.0, 15.0).unwrap();
-    let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
-    let foot = Vec3::new((25.0f64 - 9.0).sqrt(), 0.0, 13.0);
-    out.push(("tee", crate::fillet(&tee, &[foot], 1.0).unwrap()));
-    let tube = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
-    let slant = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 10.0), x: Vec3::X, y: Vec3::new(0.0, 1.0, -0.5).normalized().unwrap() };
-    if let Ok(parts) = split_by_plane(&tube, &slant)
-        && let Some(lower) = parts.into_iter().find(|p| p.mesh(&crate::MeshTolerance::chord(0.1)).is_ok_and(|m| m.bounds().min.z < 1.0))
-        && let Ok(rounded) = crate::fillet(&lower, &[Vec3::new(5.0, 0.0, 10.0)], 1.5)
-    {
-        out.push(("slanted cut", rounded));
-    }
-    out
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Option<(&'static str, Body)>>>> = (0..5).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).clamp(1, 5);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let item = match i {
+                        0 => {
+                            let rim = crate::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 6.0).unwrap();
+                            Some(("cylinder rim", crate::fillet(&rim, &[Vec3::new(3.0, 0.0, 6.0)], 1.0).unwrap()))
+                        }
+                        1 => {
+                            let block = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+                            Some(("box edge", crate::fillet(&block, &[Vec3::new(5.0, 0.0, 10.0)], 2.0).unwrap()))
+                        }
+                        2 => {
+                            let plate = crate::box_solid(Vec3::new(-10.0, -10.0, -4.0), Vec3::new(10.0, 10.0, 0.0)).unwrap();
+                            let boss = crate::cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 4.0, 7.0).unwrap();
+                            let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+                            Some(("boss on a plate", crate::fillet(&bossed, &[Vec3::new(4.0, 0.0, 0.0)], 1.0).unwrap()))
+                        }
+                        3 => {
+                            // Two cylinders meeting at a tee: the round along their quartic edge is of no exact class.
+                            let post = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+                            let arm = crate::cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::X, 3.0, 15.0).unwrap();
+                            let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+                            let foot = Vec3::new((25.0f64 - 9.0).sqrt(), 0.0, 13.0);
+                            Some(("tee", crate::fillet(&tee, &[foot], 1.0).unwrap()))
+                        }
+                        4 => {
+                            let tube = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+                            let slant = solidcore_record::Plane {
+                                origin: Vec3::new(0.0, 0.0, 10.0),
+                                x: Vec3::X,
+                                y: Vec3::new(0.0, 1.0, -0.5).normalized().unwrap(),
+                            };
+                            if let Ok(parts) = split_by_plane(&tube, &slant)
+                                && let Some(lower) =
+                                    parts.into_iter().find(|p| p.mesh(&crate::MeshTolerance::chord(0.1)).is_ok_and(|m| m.bounds().min.z < 1.0))
+                                && let Ok(rounded) = crate::fillet(&lower, &[Vec3::new(5.0, 0.0, 10.0)], 1.5)
+                            {
+                                Some(("slanted cut", rounded))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => break,
+                    };
+                    *slots[i].lock().unwrap() = Some(item);
+                }
+            });
+        }
+    });
+    slots.into_iter().filter_map(|s| s.into_inner().unwrap().unwrap()).collect()
 }
 
 /// A rounded body moves as exactly as any other: its rounds' definitions move with their nets
@@ -273,60 +345,105 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
         [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [290., 290., 0., 1.]],
         [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [10., -20., 30., 1.]],
     ];
-    let mut kinds = Vec::new();
-    for (what, body) in rounded_bodies() {
-        let found = blend_kinds(&body);
-        kinds.extend(found.iter().copied());
-        let before = body.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
-        for m in matrices {
-            let motion = crate::placement::Rigid::of_matrix(&m).unwrap();
-            assert!(crate::placement::moved(body.record(), &motion).is_some(), "{what} {found:?}: moved exactly");
-            let placed = transform_matrix(&body, m).unwrap();
-            assert_topology(&body, &placed, m);
-            assert_eq!(blend_kinds(&placed), found, "{what}: the rounds stay rounds by their definitions");
-            assert!(placed.smlib().is_ok(), "{what}: the kernel takes the moved body: {:?}", placed.smlib_refusal());
-            let after = placed.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+    let bodies = rounded_bodies();
+    let corner = crate::box_solid(Vec3::new(-50.0, -50.0, 3.0), Vec3::new(50.0, 1.0, 50.0)).unwrap();
+    let corner_moved = matrices.map(|m| transform_matrix(&corner, m).unwrap());
+    let cut =
+        |b: &Body, tool: &Body| boolean(b, tool, BoolOp::Cut).unwrap().unwrap().mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+    let founds: Vec<Vec<&'static str>> = bodies.iter().map(|(_, b)| blend_kinds(b)).collect();
+    // Schedule 3 tasks per body (base mesh+cut, matrix 0, matrix 1), heaviest body (`tee`) first so
+    // its 3 independent booleans/meshes run concurrently across cores.
+    let mut order: Vec<usize> = (0..bodies.len()).collect();
+    order.sort_by_key(|&i| if bodies[i].0 == "tee" { 0usize } else { 1 + i });
+    let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(bodies.len() * 3);
+    for &idx in &order {
+        tasks.push((idx, 0));
+        tasks.push((idx, 1));
+        tasks.push((idx, 2));
+    }
+    let base_vals: Vec<std::sync::Mutex<Option<(f64, f64)>>> = (0..bodies.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let moved_vals: Vec<[std::sync::Mutex<Option<(f64, f64)>>; 2]> =
+        (0..bodies.len()).map(|_| [std::sync::Mutex::new(None), std::sync::Mutex::new(None)]).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).min(tasks.len()).clamp(1, 8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if t >= tasks.len() {
+                        break;
+                    }
+                    let (idx, kind) = tasks[t];
+                    let (what, ref body) = bodies[idx];
+                    let found = &founds[idx];
+                    if kind == 0 {
+                        let before = body.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+                        let base_cut = cut(body, &corner);
+                        if !found.is_empty() {
+                            // A rotation only near orthonormal would move the net and its definition apart by
+                            // more than rounding: that is left to the kernel, as before.
+                            let mut near = matrices[1];
+                            near[0][0] *= 1.0 + 1e-12;
+                            let motion = crate::placement::Rigid::of_matrix(&near).unwrap();
+                            assert!(crate::placement::moved(body.record(), &motion).is_none(), "{what}");
+                        }
+                        *base_vals[idx].lock().unwrap() = Some((before, base_cut));
+                    } else {
+                        let mi = kind - 1;
+                        let m = matrices[mi];
+                        let motion = crate::placement::Rigid::of_matrix(&m).unwrap();
+                        assert!(crate::placement::moved(body.record(), &motion).is_some(), "{what} {found:?}: moved exactly");
+                        let placed = transform_matrix(body, m).unwrap();
+                        assert_topology(body, &placed, m);
+                        assert_eq!(&blend_kinds(&placed), found, "{what}: the rounds stay rounds by their definitions");
+                        assert!(placed.smlib().is_ok(), "{what}: the kernel takes the moved body: {:?}", placed.smlib_refusal());
+                        let after = placed.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+                        // The kernel's own move gives the same body.
+                        let kernels = transformed(body, &m).unwrap();
+                        for (a, b) in placed.record().vertices.iter().zip(&kernels.record().vertices) {
+                            assert!(Vec3::from(a.point).dist(Vec3::from(b.point)) < 1e-9, "{what}");
+                        }
+                        if mi == 0 && found.contains(&"procedural") {
+                            // The bound takes in the move's rounding: it only widens.
+                            let bounds = |b: &Body| -> Vec<f64> {
+                                b.record()
+                                    .faces
+                                    .iter()
+                                    .filter_map(|f| match &f.surface {
+                                        solidcore_record::brep::Surface::Blend { definition } => match definition.as_ref() {
+                                            solidcore_record::brep::blend::BlendDefinition::Procedural(d) => Some(d.bound),
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    })
+                                    .collect()
+                            };
+                            assert!(
+                                bounds(body).iter().zip(bounds(&placed)).all(|(a, b)| b > *a),
+                                "{what}: {:?} -> {:?}",
+                                bounds(body),
+                                bounds(&placed)
+                            );
+                        }
+                        // It is an operand like any other: cut through a round, as the source is cut.
+                        let moved_cut = cut(&placed, &corner_moved[mi]);
+                        *moved_vals[idx][mi].lock().unwrap() = Some((after, moved_cut));
+                    }
+                }
+            });
+        }
+    });
+    for idx in 0..bodies.len() {
+        let what = bodies[idx].0;
+        let (before, base_cut) = base_vals[idx].lock().unwrap().unwrap();
+        for slot in &moved_vals[idx] {
+            let (after, moved_cut) = slot.lock().unwrap().unwrap();
             assert!((after - before).abs() < 1e-6 * before, "{what}: {after} vs {before}");
-            // The kernel's own move gives the same body.
-            let kernels = transformed(&body, &m).unwrap();
-            for (a, b) in placed.record().vertices.iter().zip(&kernels.record().vertices) {
-                assert!(Vec3::from(a.point).dist(Vec3::from(b.point)) < 1e-9, "{what}");
-            }
-            // It is an operand like any other: cut through a round, as the source is cut.
-            let corner = crate::box_solid(Vec3::new(-50.0, -50.0, 3.0), Vec3::new(50.0, 1.0, 50.0)).unwrap();
-            let cut = |b: &Body, tool: &Body| {
-                boolean(b, tool, BoolOp::Cut).unwrap().unwrap().mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume
-            };
-            let moved_cut = cut(&placed, &transform_matrix(&corner, m).unwrap());
-            assert!((moved_cut - cut(&body, &corner)).abs() < 1e-5 * before, "{what}: cut {moved_cut}");
-        }
-        if found.contains(&"procedural") {
-            // The bound takes in the move's rounding: it only widens.
-            let bounds = |b: &Body| -> Vec<f64> {
-                b.record()
-                    .faces
-                    .iter()
-                    .filter_map(|f| match &f.surface {
-                        solidcore_record::brep::Surface::Blend { definition } => match definition.as_ref() {
-                            solidcore_record::brep::blend::BlendDefinition::Procedural(d) => Some(d.bound),
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                    .collect()
-            };
-            let placed = transform_matrix(&body, matrices[0]).unwrap();
-            assert!(bounds(&body).iter().zip(bounds(&placed)).all(|(a, b)| b > *a), "{what}: {:?} -> {:?}", bounds(&body), bounds(&placed));
-        }
-        if !found.is_empty() {
-            // A rotation only near orthonormal would move the net and its definition apart by
-            // more than rounding: that is left to the kernel, as before.
-            let mut near = matrices[1];
-            near[0][0] *= 1.0 + 1e-12;
-            let motion = crate::placement::Rigid::of_matrix(&near).unwrap();
-            assert!(crate::placement::moved(body.record(), &motion).is_none(), "{what}");
+            assert!((moved_cut - base_cut).abs() < 1e-5 * before, "{what}: cut {moved_cut}");
         }
     }
+    let kinds: Vec<&'static str> = founds.into_iter().flatten().collect();
     assert!(kinds.contains(&"exact") && kinds.contains(&"procedural"), "{kinds:?}");
 }
 
@@ -522,23 +639,30 @@ fn an_offset_face_moves_with_its_definition_proved_when_read() {
     let placed = transform_matrix(&body, turn).unwrap();
     assert!(placed.record.pending(), "moved without moving its record or proving a bound");
     assert_eq!(blend_kinds(&placed), kinds, "the offsets stay offsets by their definitions");
-    let (after, before) = (offsets(&placed), offsets(&body));
-    assert_eq!(after.len(), before.len());
-    for ((m, net), (o, _)) in after.iter().zip(&before) {
-        assert_eq!((m.distance, &m.map), (o.distance, &o.map), "the distance and the map stay");
-        for (p, q) in m.base.points.iter().zip(&o.base.points) {
-            // (a turn about the origin: a weighted point moves as its point does)
-            assert!(Vec3::from(*p).dist(moved(turn, *q)) < 1e-9, "the base moves with the net");
+    let kernels = std::thread::scope(|scope| {
+        let h_kernels = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, || transformed(&body, &turn).unwrap()).unwrap();
+        let (after, before) = (offsets(&placed), offsets(&body));
+        assert_eq!(after.len(), before.len());
+        for ((m, net), (o, _)) in after.iter().zip(&before) {
+            assert_eq!((m.distance, &m.map), (o.distance, &o.map), "the distance and the map stay");
+            for (p, q) in m.base.points.iter().zip(&o.base.points) {
+                // (a turn about the origin: a weighted point moves as its point does)
+                assert!(Vec3::from(*p).dist(moved(turn, *q)) < 1e-9, "the base moves with the net");
+            }
+            let proved = solidcore_ops::blend_definition::offset_bound(m, net).unwrap();
+            assert_eq!(proved.to_bits(), m.bound.to_bits(), "the bound stored is the reader's proof of the moved numbers");
         }
-        let proved = solidcore_ops::blend_definition::offset_bound(m, net).unwrap();
-        assert_eq!(proved.to_bits(), m.bound.to_bits(), "the bound stored is the reader's proof of the moved numbers");
-    }
-    assert_topology(&body, &placed, turn);
-    assert!(placed.smlib().is_ok(), "the kernel reads the moved body: {:?}", placed.smlib_refusal());
-    let volume = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
-    assert!((volume(&placed) - volume(&body)).abs() < 1e-6 * volume(&body));
-    // The kernel's own move gives the same body.
-    let kernels = transformed(&body, &turn).unwrap();
+        assert_topology(&body, &placed, turn);
+        assert!(placed.smlib().is_ok(), "the kernel reads the moved body: {:?}", placed.smlib_refusal());
+        let volume = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
+        let (v_placed, v_body) = std::thread::scope(|inner| {
+            let hp = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(inner, || volume(&placed)).unwrap();
+            let vb = volume(&body);
+            (hp.join().unwrap(), vb)
+        });
+        assert!((v_placed - v_body).abs() < 1e-6 * v_body);
+        h_kernels.join().unwrap()
+    });
     for (a, b) in placed.record().vertices.iter().zip(&kernels.record().vertices) {
         assert!(Vec3::from(a.point).dist(Vec3::from(b.point)) < 1e-9);
     }
@@ -849,23 +973,53 @@ fn measuring_a_placed_copy_leaves_its_record_unmoved() {
         same_digits("the box", &got, &own);
     }
     // Rounded parts, their rounds held by definitions: a move keeps the volume and the area.
-    for (what, body) in rounded_bodies() {
-        let before = crate::measure_mass(&body).unwrap();
-        let placed = transform_matrix(&body, turn).unwrap();
-        let after = crate::measure(&placed).unwrap();
-        assert!(placed.record.pending(), "{what}: measured without moving the record");
-        // The merged counts are the ones the moved record gives.
-        placed.record();
-        assert!(!placed.record.pending(), "{what}");
-        assert_eq!(after.merged, crate::merged_topology(&placed).unwrap(), "{what}");
-        let own = crate::measure(&Body::from_record(placed.record().clone()).unwrap()).unwrap();
-        assert_eq!([after.volume, after.area].map(f64::to_bits), [own.volume, own.area].map(f64::to_bits), "{what}: {after:?} against {own:?}");
-        assert_eq!((after.centroid, after.bbox), (own.centroid, own.bbox), "{what}");
-        assert!((after.volume - before.volume).abs() < 1e-7 * before.volume, "{what}: {} against {}", after.volume, before.volume);
-        assert!((after.area - before.area).abs() < 1e-7 * before.area, "{what}: {} against {}", after.area, before.area);
-        let c = [before.centroid.x, before.centroid.y, before.centroid.z];
-        assert!(after.centroid.dist(moved(turn, c)) < 1e-6, "{what}: {after:?}");
-    }
+    let rounded = rounded_bodies();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(rounded.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let rounded = &rounded;
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((what, body)) = rounded.get(idx) else { break };
+                            let before = crate::measure_mass(body).unwrap();
+                            let placed = transform_matrix(body, turn).unwrap();
+                            let after = crate::measure(&placed).unwrap();
+                            assert!(placed.record.pending(), "{what}: measured without moving the record");
+                            // The merged counts are the ones the moved record gives.
+                            placed.record();
+                            assert!(!placed.record.pending(), "{what}");
+                            assert_eq!(after.merged, crate::merged_topology(&placed).unwrap(), "{what}");
+                            let own = crate::measure(&Body::from_record(placed.record().clone()).unwrap()).unwrap();
+                            assert_eq!(
+                                [after.volume, after.area].map(f64::to_bits),
+                                [own.volume, own.area].map(f64::to_bits),
+                                "{what}: {after:?} against {own:?}"
+                            );
+                            assert_eq!((after.centroid, after.bbox), (own.centroid, own.bbox), "{what}");
+                            assert!(
+                                (after.volume - before.volume).abs() < 1e-7 * before.volume,
+                                "{what}: {} against {}",
+                                after.volume,
+                                before.volume
+                            );
+                            assert!((after.area - before.area).abs() < 1e-7 * before.area, "{what}: {} against {}", after.area, before.area);
+                            let c = [before.centroid.x, before.centroid.y, before.centroid.z];
+                            assert!(after.centroid.dist(moved(turn, c)) < 1e-6, "{what}: {after:?}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #26513: a measure of a placed copy stopped while its form is made ends as a stop; it

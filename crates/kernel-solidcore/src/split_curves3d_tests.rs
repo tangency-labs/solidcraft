@@ -375,9 +375,12 @@ fn a_loop_on_the_front_of_a_cylinder_leaves_the_back_whole() {
         let sides = split_piece_sides(&split, &faces, tool).unwrap().sides;
         (a.iter().map(|x| x.0).collect::<Vec<_>>(), sides, split)
     };
-    let (areas, _, _) = patches(&through);
-    assert_eq!(areas.len(), 3, "swept through, the back is cut too: {areas:?}");
-    let (areas, sides, split) = patches(&held);
+    let ((areas_through, _, _), (areas, sides, split)) = std::thread::scope(|scope| {
+        let h_through = scope.spawn(|| patches(&through));
+        let held_res = patches(&held);
+        (h_through.join().unwrap(), held_res)
+    });
+    assert_eq!(areas_through.len(), 3, "swept through, the back is cut too: {areas_through:?}");
     assert_eq!(areas.len(), 2, "{areas:?}");
     assert!(areas[0] < 719.99 && areas[0] > 719.99 * 0.998, "{areas:?}");
     assert!(rel(areas[0] + areas[1], 80.0 * PI * 100.0) < 1e-6, "{areas:?}");
@@ -429,7 +432,11 @@ fn a_loop_round_a_ring_is_cut_along_its_top_only() {
     let top = vec![PathSeg::Arc { a: Vec3::new(30.0, 0.0, 10.0), center: Vec3::new(0.0, 0.0, 10.0), axis: Vec3::Z, angle: TAU }];
     let through = curves3d_tool(&b, &[0], vec![top], None).unwrap();
     let on = curves3d_on_faces(&b, &[0], &through).unwrap().unwrap();
-    let (all, one) = (split_faces(&b, &[0], &through).unwrap(), split_faces(&b, &[0], &on).unwrap());
+    let (all, one) = std::thread::scope(|scope| {
+        let h_all = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, || split_faces(&b, &[0], &through).unwrap()).unwrap();
+        let one = split_faces(&b, &[0], &on).unwrap();
+        (h_all.join().unwrap(), one)
+    });
     assert!(one.face_count() > 1 && one.face_count() < all.face_count(), "{} and {}", one.face_count(), all.face_count());
     for s in [&all, &one] {
         assert!(rel(areas(s).iter().sum(), 4.0 * PI * PI * 300.0) < 1e-6, "{:?}", areas(s));

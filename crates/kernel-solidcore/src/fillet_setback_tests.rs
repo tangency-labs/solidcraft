@@ -52,35 +52,57 @@ fn a_setback_off_the_rounded_corner_is_refused() {
 /// at most twice the one asked for (the certificate scales the setbacks up to 2); that one builds.
 #[test]
 fn a_setback_not_past_the_radius_is_refused_naming_the_least() {
-    // 5 itself too: there the rails would cross at their ends.
-    for s in [2.0, 5.0] {
-        let why = match corner_case(Some(s)) {
-            Err(KernelError::Invalid(why)) => why,
-            other => panic!("setback {s}: {:?}", other.map(|b| b.face_count())),
-        };
-        assert!(why.contains("setback must be more than 5 mm") && why.contains("contact lines meet 5 mm from it"), "{why}");
-        assert!(!why.contains(SETBACK_AT_LEAST), "{why}");
-    }
-    // Just past the crossing too: there the model's rounds certify 5.935005935, which the fill
-    // on the real rounds does not; solidcore names the setback its real fill certifies.
-    for asked in [5.000005, 5.5] {
-        let least = match corner_case(Some(asked)) {
-            Err(KernelError::Invalid(why)) => {
-                let named = why.split_once(SETBACK_AT_LEAST).and_then(|(_, rest)| rest.split_once(" mm")).and_then(|(n, _)| n.parse::<f64>().ok());
-                named.unwrap_or_else(|| panic!("no least setback named: {why}"))
-            }
-            other => panic!("setback {asked}: {:?}", other.map(|b| b.face_count())),
-        };
-        eprintln!("setback {asked} refused: the smallest that builds is {least}");
-        assert!(least > asked && least <= 2.0 * asked, "{least}");
-        let out = corner_case(Some(least)).unwrap();
-        assert!(out.validity().is_empty(), "{:?}", out.validity());
-    }
-    // The least the refusal names, for a form to show before it runs; none at no vertex.
-    let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
-    let least = crate::fillet_least_setback(&b, Vec3::new(60.0, 40.0, 20.0), 5.0).unwrap();
-    assert!(least.is_some_and(|l| (l - 5.0).abs() < 1e-9), "{least:?}");
-    assert_eq!(crate::fillet_least_setback(&b, Vec3::new(30.0, 20.0, 10.0), 5.0).unwrap(), None);
+    std::thread::scope(|scope| {
+        let h_short = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                // 5 itself too: there the rails would cross at their ends.
+                for s in [2.0, 5.0] {
+                    let why = match corner_case(Some(s)) {
+                        Err(KernelError::Invalid(why)) => why,
+                        other => panic!("setback {s}: {:?}", other.map(|b| b.face_count())),
+                    };
+                    assert!(why.contains("setback must be more than 5 mm") && why.contains("contact lines meet 5 mm from it"), "{why}");
+                    assert!(!why.contains(SETBACK_AT_LEAST), "{why}");
+                }
+            })
+            .unwrap();
+        // Just past the crossing too: there the model's rounds certify 5.935005935, which the fill
+        // on the real rounds does not; solidcore names the setback its real fill certifies.
+        let h_past: Vec<_> = [5.000005_f64, 5.5]
+            .into_iter()
+            .map(|asked| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let least = match corner_case(Some(asked)) {
+                            Err(KernelError::Invalid(why)) => {
+                                let named = why
+                                    .split_once(SETBACK_AT_LEAST)
+                                    .and_then(|(_, rest)| rest.split_once(" mm"))
+                                    .and_then(|(n, _)| n.parse::<f64>().ok());
+                                named.unwrap_or_else(|| panic!("no least setback named: {why}"))
+                            }
+                            other => panic!("setback {asked}: {:?}", other.map(|b| b.face_count())),
+                        };
+                        eprintln!("setback {asked} refused: the smallest that builds is {least}");
+                        assert!(least > asked && least <= 2.0 * asked, "{least}");
+                        let out = corner_case(Some(least)).unwrap();
+                        assert!(out.validity().is_empty(), "{:?}", out.validity());
+                    })
+                    .unwrap()
+            })
+            .collect();
+        // The least the refusal names, for a form to show before it runs; none at no vertex.
+        let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let least = crate::fillet_least_setback(&b, Vec3::new(60.0, 40.0, 20.0), 5.0).unwrap();
+        assert!(least.is_some_and(|l| (l - 5.0).abs() < 1e-9), "{least:?}");
+        assert_eq!(crate::fillet_least_setback(&b, Vec3::new(30.0, 20.0, 10.0), 5.0).unwrap(), None);
+        h_short.join().unwrap();
+        for h in h_past {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// For the 3.5 mm request, certified_scale returns s = 3.5 * k / 1000 = 35*k/10000,

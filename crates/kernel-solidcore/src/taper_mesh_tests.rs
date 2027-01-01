@@ -21,9 +21,22 @@ fn wedge() -> Body {
 /// `removed_by_balls` along the 40 mm edge, about 754.28, on whichever kernel the test runs.
 #[test]
 fn the_wedge_round_keeps_its_volume() {
-    let v = crate::measure(&wedge()).unwrap().volume;
-    let law = taper(&wedge_body(), Vec3::new(20., 0., 15.), 16.).unwrap().spline;
-    let want = 6000.0 - super::tests::removed_by_balls(40.0, &|u| law.eval(u), &|_, _| f64::INFINITY, &[]);
+    let body = wedge_body();
+    let at = Vec3::new(20., 0., 15.);
+    let t = taper(&body, at, 16.).unwrap();
+    let (v, want) = std::thread::scope(|scope| {
+        let body = &body;
+        let t = &t;
+        let h_vol = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let rounded = fillet_variable_spline(body, at, t.start, &t.spline).unwrap();
+                crate::measure(&rounded).unwrap().volume
+            })
+            .unwrap();
+        let want = 6000.0 - super::tests::removed_by_balls(40.0, &|u| t.spline.eval(u), &|_, _| f64::INFINITY, &[]);
+        (h_vol.join().unwrap(), want)
+    });
     assert!(((v - want) / want).abs() < 1e-4, "{v} vs {want}");
 }
 
@@ -35,11 +48,26 @@ fn the_wedge_round_keeps_its_volume() {
 fn collapsed_taper_mesh_stays_accurate_as_tolerance_decreases() {
     let body = wedge();
     let exact = crate::measure(&body).unwrap();
-    for tol in [0.002, 0.001, 0.0005, 0.0002] {
-        let mesh = body.mesh(&crate::MeshTolerance::chord(tol)).unwrap();
-        assert!(mesh.positions.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()));
-        let got = mesh.measure().volume;
-        let bound = exact.area * tol;
-        assert!((got - exact.volume).abs() <= bound, "tol={tol}: mesh {got} vs exact {} (within {bound})", exact.volume);
-    }
+    let tols = [0.0002_f64, 0.0005, 0.001, 0.002];
+    std::thread::scope(|scope| {
+        let body = &body;
+        let handles: Vec<_> = tols
+            .iter()
+            .map(|&tol| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mesh = body.mesh(&crate::MeshTolerance::chord(tol)).unwrap();
+                        assert!(mesh.positions.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()));
+                        let got = mesh.measure().volume;
+                        let bound = exact.area * tol;
+                        assert!((got - exact.volume).abs() <= bound, "tol={tol}: mesh {got} vs exact {} (within {bound})", exact.volume);
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }

@@ -111,30 +111,85 @@ fn open_pocket_chamfer(r: f64, gap: f64, d: f64) -> f64 {
 /// A plate 60 × 40 × 20 with a ball's pocket in its top, `gap` from each side of it in turn,
 /// the rim chamfered at each of `sizes`: every one is a valid solid with as many faces as a
 /// chamfer of 1, and takes off the closed form ([`open_pocket_chamfer`]).
-fn chamfers_of_an_open_pocket(r: f64, gap: f64, sizes: &[f64]) {
+fn chamfers_of_open_pockets(configs: &[(f64, f64, &[f64])]) {
     let plate = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 20.0)).unwrap();
-    for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-        let c = Vec3::new(x * (30.0 - gap), y * (20.0 - gap), 20.0);
-        let pocketed = boolean(&plate, &crate::build::sphere(c, r).unwrap(), BoolOp::Cut).unwrap().unwrap();
-        // a pick every 20 degrees takes each of the arcs the rim is split into
-        let rim: Vec<Vec3> = (0..18)
-            .map(|i| {
-                let (sin, cos) = (f64::from(i) * 20.0 + 7.0).to_radians().det_sin_cos();
-                c + Vec3::new(r * cos, r * sin, 0.0)
-            })
-            .filter(|p| p.x.abs() < 30.0 && p.y.abs() < 20.0)
-            .collect();
-        let faces = crate::chamfer(&pocketed, &rim, 1.0).unwrap().face_count();
-        let before = crate::measure(&pocketed).unwrap().volume;
-        for &d in sizes {
-            let case = format!("ball {r}, {gap} from the side at ({x}, {y}), chamfer {d}");
-            let b = crate::chamfer(&pocketed, &rim, d).unwrap_or_else(|e| panic!("{case}: {e}"));
-            assert!(b.validity().is_empty(), "{case}: {:?}", b.validity());
-            let (v, want) = (crate::measure(&b).unwrap().volume, before - open_pocket_chamfer(r, gap, d));
-            assert!((v - want).abs() < 1e-5, "{case}: {v} vs {want}");
-            assert_eq!(b.face_count(), faces, "{case}");
+    let sides = [(1.0_f64, 0.0_f64), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+    let mut part_specs: Vec<(f64, f64, f64, f64, &[f64])> = Vec::new();
+    for &(r, gap, sizes) in configs {
+        for (x, y) in sides {
+            part_specs.push((r, gap, x, y, sizes));
         }
     }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8);
+    let base_slots: Vec<std::sync::Mutex<Option<(Body, Vec<Vec3>, usize, f64)>>> =
+        (0..part_specs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(part_specs.len()))
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(r, gap, x, y, _)) = part_specs.get(i) else { break };
+                            let c = Vec3::new(x * (30.0 - gap), y * (20.0 - gap), 20.0);
+                            let pocketed = boolean(&plate, &crate::build::sphere(c, r).unwrap(), BoolOp::Cut).unwrap().unwrap();
+                            // a pick every 20 degrees takes each of the arcs the rim is split into
+                            let rim: Vec<Vec3> = (0..18)
+                                .map(|k| {
+                                    let (sin, cos) = (f64::from(k) * 20.0 + 7.0).to_radians().det_sin_cos();
+                                    c + Vec3::new(r * cos, r * sin, 0.0)
+                                })
+                                .filter(|p| p.x.abs() < 30.0 && p.y.abs() < 20.0)
+                                .collect();
+                            let faces = crate::chamfer(&pocketed, &rim, 1.0).unwrap().face_count();
+                            let before = crate::measure(&pocketed).unwrap().volume;
+                            *base_slots[i].lock().unwrap() = Some((pocketed, rim, faces, before));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let bases: Vec<(Body, Vec<Vec3>, usize, f64)> = base_slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
+
+    let mut jobs: Vec<(usize, f64)> = Vec::new();
+    for (pi, &(_, _, _, _, sizes)) in part_specs.iter().enumerate() {
+        for &d in sizes {
+            jobs.push((pi, d));
+        }
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(jobs.len()))
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let ji = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(pi, d)) = jobs.get(ji) else { break };
+                            let (r, gap, x, y, _) = part_specs[pi];
+                            let (ref pocketed, ref rim, faces, before) = bases[pi];
+                            let case = format!("ball {r}, {gap} from the side at ({x}, {y}), chamfer {d}");
+                            let b = crate::chamfer(pocketed, rim, d).unwrap_or_else(|e| panic!("{case}: {e}"));
+                            assert!(b.validity().is_empty(), "{case}: {:?}", b.validity());
+                            let (v, want) = (crate::measure(&b).unwrap().volume, before - open_pocket_chamfer(r, gap, d));
+                            assert!((v - want).abs() < 1e-5, "{case}: {v} vs {want}");
+                            assert_eq!(b.face_count(), faces, "{case}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #32020: the rim of a ball's pocket that opens through a plate's side, chamfered so wide that
@@ -143,9 +198,7 @@ fn chamfers_of_an_open_pocket(r: f64, gap: f64, sizes: &[f64]) {
 /// one of no thickness, between two flat faces at the side.
 #[test]
 fn a_chamfer_past_a_ball_pocket_s_opening_leaves_no_wall_in_it() {
-    chamfers_of_an_open_pocket(5.0, 4.0, &[3.1, 3.3, 3.5, 3.8]);
-    chamfers_of_an_open_pocket(6.0, 4.8, &[4.2]);
-    chamfers_of_an_open_pocket(10.0, 8.0, &[7.0, 7.5]);
+    chamfers_of_open_pockets(&[(5.0, 4.0, &[3.1, 3.3, 3.5, 3.8]), (6.0, 4.8, &[4.2]), (10.0, 8.0, &[7.0, 7.5])]);
 }
 
 /// A rib 4 mm wide: chamfers of its two top edges meet in the middle of its top face at 2 mm;
@@ -239,8 +292,38 @@ fn a_chamfer_past_a_ring_s_top_names_the_one_that_fits() {
     let ring = crate::build::torus(Vec3::ZERO, 17.0, 3.0).unwrap();
     let body = boolean(&plate, &ring, BoolOp::Union).unwrap().unwrap();
     let edge = [Vec3::new(20.0, 0.0, 0.0)];
-    for d in [4.0, 4.3, 5.0, 6.0, 7.0] {
-        assert!(crate::chamfer(&body, &edge, d).is_err(), "{d}");
-        assert_eq!(crate::chamfer_max(&body, &edge, d).unwrap().map(|x| x.0), Some(3.0), "{d}");
-    }
+    let ds = [4.0_f64, 4.3, 5.0, 6.0, 7.0];
+    let jobs: Vec<(f64, bool)> = ds.into_iter().flat_map(|d| [(d, false), (d, true)]).collect();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let body = &body;
+                let edge = &edge;
+                let jobs = &jobs;
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (d, is_max) = jobs[idx];
+                            if is_max {
+                                assert_eq!(crate::chamfer_max(body, edge, d).unwrap().map(|x| x.0), Some(3.0), "{d}");
+                            } else {
+                                assert!(crate::chamfer(body, edge, d).is_err(), "{d}");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }

@@ -150,44 +150,105 @@ fn open_pocket_chamfer(r: f64, gap: f64, d: f64) -> f64 {
         .sum()
 }
 
-/// A plate 60 × 40 × 20 with a ball's pocket in its top, `gap` from each side of it in turn,
-/// the rim chamfered at each of `sizes`: every one is a valid solid with as many faces as a
-/// chamfer of 1, and takes off the closed form ([`open_pocket_chamfer`]).
-fn chamfers_of_an_open_pocket(r: f64, gap: f64, sizes: &[f64]) {
-    let plate = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 20.0)).unwrap();
-    for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-        let c = Vec3::new(x * (30.0 - gap), y * (20.0 - gap), 20.0);
-        let pocketed = boolean(&plate, &crate::build::sphere(c, r).unwrap(), BoolOp::Cut).unwrap().unwrap();
-        // a pick every 20 degrees takes each of the arcs the rim is split into
-        let rim: Vec<Vec3> = (0..18)
-            .map(|i| {
-                let (sin, cos) = (f64::from(i) * 20.0 + 7.0).to_radians().det_sin_cos();
-                c + Vec3::new(r * cos, r * sin, 0.0)
-            })
-            .filter(|p| p.x.abs() < 30.0 && p.y.abs() < 20.0)
-            .collect();
-        let faces = crate::chamfer(&pocketed, &rim, 1.0).unwrap().face_count();
-        let before = crate::measure(&pocketed).unwrap().volume;
-        for &d in sizes {
-            let case = format!("ball {r}, {gap} from the side at ({x}, {y}), chamfer {d}");
-            let b = crate::chamfer(&pocketed, &rim, d).unwrap_or_else(|e| panic!("{case}: {e}"));
-            assert!(b.validity().is_empty(), "{case}: {:?}", b.validity());
-            let (v, want) = (crate::measure(&b).unwrap().volume, before - open_pocket_chamfer(r, gap, d));
-            assert!((v - want).abs() < 1e-5, "{case}: {v} vs {want}");
-            assert_eq!(b.face_count(), faces, "{case}");
-        }
-    }
-}
-
 /// #32021: the rim of a ball's pocket that opens through a plate's side, chamfered at sizes
 /// whose edge on the ball still ends on the side. Sizes scattered between ones that build were
 /// refused as "not a closed solid".
 #[test]
 fn a_chamfer_of_a_ball_pocket_open_at_a_plate_s_side_builds_at_every_size() {
-    chamfers_of_an_open_pocket(5.0, 4.0, &[2.3, 2.5, 2.75]);
-    chamfers_of_an_open_pocket(7.5, 6.5, &[1.9, 2.2, 2.3, 2.5, 2.6, 2.8, 2.9, 3.0]);
-    chamfers_of_an_open_pocket(8.0, 7.0, &[2.0, 3.0]);
-    chamfers_of_an_open_pocket(10.0, 8.0, &[3.6, 4.0, 4.1, 4.2, 4.5, 4.6, 4.7, 4.9, 5.0, 5.1, 5.3, 5.5]);
+    let configs: [(f64, f64, &[f64]); 4] = [
+        (5.0, 4.0, &[2.3, 2.5, 2.75]),
+        (7.5, 6.5, &[1.9, 2.2, 2.3, 2.5, 2.6, 2.8, 2.9, 3.0]),
+        (8.0, 7.0, &[2.0, 3.0]),
+        (10.0, 8.0, &[3.6, 4.0, 4.1, 4.2, 4.5, 4.6, 4.7, 4.9, 5.0, 5.1, 5.3, 5.5]),
+    ];
+    let sides = [(1.0_f64, 0.0_f64), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+    let plate = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 20.0)).unwrap();
+    // Precompute Simpson integral once per (r, gap, d) instead of repeating it 4x across sides.
+    let expected_removed: Vec<Vec<f64>> =
+        configs.iter().map(|&(r, gap, sizes)| sizes.iter().map(|&d| open_pocket_chamfer(r, gap, d)).collect()).collect();
+
+    struct PocketBase {
+        cfg_idx: usize,
+        x: f64,
+        y: f64,
+        pocketed: Body,
+        rim: Vec<Vec3>,
+        faces: usize,
+        before: f64,
+    }
+    let pocket_specs: Vec<(usize, f64, f64)> = (0..configs.len()).flat_map(|ci| sides.into_iter().map(move |(x, y)| (ci, x, y))).collect();
+    let pocket_slots: Vec<std::sync::Mutex<Option<PocketBase>>> = (0..pocket_specs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(cfg_idx, x, y)) = pocket_specs.get(idx) else { break };
+                            let (r, gap, _) = configs[cfg_idx];
+                            let c = Vec3::new(x * (30.0 - gap), y * (20.0 - gap), 20.0);
+                            let pocketed = boolean(&plate, &crate::build::sphere(c, r).unwrap(), BoolOp::Cut).unwrap().unwrap();
+                            // a pick every 20 degrees takes each of the arcs the rim is split into
+                            let rim: Vec<Vec3> = (0..18)
+                                .map(|i| {
+                                    let (sin, cos) = (f64::from(i) * 20.0 + 7.0).to_radians().det_sin_cos();
+                                    c + Vec3::new(r * cos, r * sin, 0.0)
+                                })
+                                .filter(|p| p.x.abs() < 30.0 && p.y.abs() < 20.0)
+                                .collect();
+                            let faces = crate::chamfer(&pocketed, &rim, 1.0).unwrap().face_count();
+                            let before = crate::measure(&pocketed).unwrap().volume;
+                            *pocket_slots[idx].lock().unwrap() = Some(PocketBase { cfg_idx, x, y, pocketed, rim, faces, before });
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let bases: Vec<PocketBase> = pocket_slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect();
+    let mut jobs: Vec<(usize, usize)> = Vec::new();
+    for (base_idx, base) in bases.iter().enumerate() {
+        for size_idx in 0..configs[base.cfg_idx].2.len() {
+            jobs.push((base_idx, size_idx));
+        }
+    }
+    let next_job = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(base_idx, size_idx)) = jobs.get(j) else { break };
+                            let base = &bases[base_idx];
+                            let (r, gap, sizes) = configs[base.cfg_idx];
+                            let d = sizes[size_idx];
+                            let case = format!("ball {r}, {gap} from the side at ({}, {}), chamfer {d}", base.x, base.y);
+                            let b = crate::chamfer(&base.pocketed, &base.rim, d).unwrap_or_else(|e| panic!("{case}: {e}"));
+                            assert!(b.validity().is_empty(), "{case}: {:?}", b.validity());
+                            let (v, want) = (crate::measure(&b).unwrap().volume, base.before - expected_removed[base.cfg_idx][size_idx]);
+                            assert!((v - want).abs() < 1e-5, "{case}: {v} vs {want}");
+                            assert_eq!(b.face_count(), base.faces, "{case}");
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -447,16 +508,32 @@ fn spline_outline_rim_by_two_distances() {
     // The whole rim, as a pick takes it: the four Béziers' tangent chain.
     let rim = crate::tangent_chain(&oval, &[Vec3::new(14.6, 10.2, 10.0)]).unwrap();
     assert_eq!(rim.len(), 4);
-    // 1 across the top, 7 down the wall; flipped, 1 down the wall and 7 across the top.
-    for (flip, across, down) in [(false, 1.0, 7.0), (true, 7.0, 1.0)] {
-        let out = chamfer_sides(&oval, &rim, 1.0, ChamferSide::Distance(7.0), flip).unwrap();
+    // 1 across the top, 7 down the wall; flipped, 1 down the wall and 7 across the top;
+    // and by an angle: 2 across the top at 60° from it, 2·tan 60° down the square wall.
+    std::thread::scope(|scope| {
+        let h_d1 = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                let out = chamfer_sides(&oval, &rim, 1.0, ChamferSide::Distance(7.0), false).unwrap();
+                sound(&out);
+                let expected = base - rim_volume(perimeter, 1.0, 7.0);
+                assert!(rel(volume(&out), expected) < 1e-4, "flip false: {} vs {expected}", volume(&out));
+            })
+            .unwrap();
+        let h_d2 = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                let out = chamfer_sides(&oval, &rim, 1.0, ChamferSide::Distance(7.0), true).unwrap();
+                sound(&out);
+                let expected = base - rim_volume(perimeter, 7.0, 1.0);
+                assert!(rel(volume(&out), expected) < 1e-4, "flip true: {} vs {expected}", volume(&out));
+            })
+            .unwrap();
+        let out = chamfer_sides(&oval, &rim, 2.0, ChamferSide::Angle(60f64.to_radians()), false).unwrap();
         sound(&out);
-        let expected = base - rim_volume(perimeter, across, down);
-        assert!(rel(volume(&out), expected) < 1e-4, "flip {flip}: {} vs {expected}", volume(&out));
-    }
-    // By an angle: 2 across the top at 60° from it, 2·tan 60° down the square wall.
-    let out = chamfer_sides(&oval, &rim, 2.0, ChamferSide::Angle(60f64.to_radians()), false).unwrap();
-    sound(&out);
-    let expected = base - rim_volume(perimeter, 2.0, 2.0 * 60f64.to_radians().det_tan());
-    assert!(rel(volume(&out), expected) < 1e-4, "{} vs {expected}", volume(&out));
+        let expected = base - rim_volume(perimeter, 2.0, 2.0 * 60f64.to_radians().det_tan());
+        assert!(rel(volume(&out), expected) < 1e-4, "{} vs {expected}", volume(&out));
+        h_d1.join().unwrap();
+        h_d2.join().unwrap();
+    });
 }

@@ -29,9 +29,16 @@ fn groove(major: f64, pitch: f64, base: f64, turns: f64) -> Body {
 /// foot was measured over its whole parameter rectangle, which goes on below the foot.
 #[test]
 fn a_threaded_post_narrower_than_two_walls_stays_solid() {
-    for foot in [0.0, 40.0, 350.0, 1000.0] {
-        shells_round_the_post(foot);
-    }
+    let foots = [0.0_f64, 40.0, 350.0, 1000.0];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = foots
+            .iter()
+            .map(|&foot| std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, move || shells_round_the_post(foot)).unwrap())
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The shell of the block and its post with the block's top face at z = `foot`. The result does

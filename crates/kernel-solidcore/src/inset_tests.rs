@@ -185,13 +185,27 @@ fn a_full_tube_insets_to_the_shorter_tube_and_a_point_on_its_seam_is_kept() {
     });
     let seam_x = seam.map(|e| Vec3::from(r.vertices[e.vertices[0] as usize].point)).expect("the tube has a seam");
     let on_seam = Vec3::new(seam_x.x, seam_x.y, 10.0);
-    for keep in [on_seam, Vec3::new(-10.0, 0.0, 10.0)] {
-        let cut = inset_face(&body, 0, 2.0, &[keep], TOL).unwrap_or_else(|e| panic!("{keep:?}: {e}"));
-        let want = 320.0 * PI;
-        assert!((area(&cut) - want).abs() < 1e-3, "{keep:?}: {} vs {want}", area(&cut));
-        let b = cut.exact_bounds().unwrap();
-        assert!((b.min.z - 2.0).abs() < 1e-5 && (b.max.z - 18.0).abs() < 1e-5, "{b:?}");
-    }
+    std::thread::scope(|scope| {
+        let body = &body;
+        let handles: Vec<_> = [on_seam, Vec3::new(-10.0, 0.0, 10.0)]
+            .into_iter()
+            .map(|keep| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let cut = inset_face(body, 0, 2.0, &[keep], TOL).unwrap_or_else(|e| panic!("{keep:?}: {e}"));
+                        let want = 320.0 * PI;
+                        assert!((area(&cut) - want).abs() < 1e-3, "{keep:?}: {} vs {want}", area(&cut));
+                        let b = cut.exact_bounds().unwrap();
+                        assert!((b.min.z - 2.0).abs() < 1e-5 && (b.max.z - 18.0).abs() < 1e-5, "{b:?}");
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A sheet of two faces side by side in one plane (two 20 × 20 walls in a row, 40 × 20), inset
@@ -235,16 +249,41 @@ fn a_flat_face_running_into_a_round_insets_along_both() {
 #[test]
 fn tubes_inset_a_little_way_from_their_edges() {
     let h = 20.0;
-    for r in [5.0, 10.0, 20.0, 50.0] {
-        let body = extrude_sheet(&Plane::XY, &[Loop2::circle(Vec2::ZERO, r).segs], 0.0, h).unwrap();
-        for share in [0.01, 0.015, 0.025, 0.035, 0.04] {
-            let d: f64 = r * share;
-            let fit = (d * 1e-2).min(1e-2);
-            let cut = inset_face(&body, 0, d, &[Vec3::new(-r, 0.0, 0.5 * h)], fit).unwrap_or_else(|e| panic!("{r}, {d}: {e}"));
-            let want = 2.0 * PI * r * (h - 2.0 * d);
-            assert!((area(&cut) - want).abs() < fit * 4.0 * PI * r, "{r}, {d}: {} vs {want}", area(&cut));
+    let radii = [5.0_f64, 10.0, 20.0, 50.0];
+    let bodies: Vec<Body> = radii.iter().map(|&r| extrude_sheet(&Plane::XY, &[Loop2::circle(Vec2::ZERO, r).segs], 0.0, h).unwrap()).collect();
+    let shares = [0.01_f64, 0.015, 0.025, 0.035, 0.04];
+    let mut jobs: Vec<(usize, f64)> = Vec::with_capacity(radii.len() * shares.len());
+    for ri in 0..radii.len() {
+        for &share in &shares {
+            jobs.push((ri, share));
         }
     }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let ji = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(ri, share)) = jobs.get(ji) else { break };
+                            let r = radii[ri];
+                            let d: f64 = r * share;
+                            let fit = (d * 1e-2).min(1e-2);
+                            let cut = inset_face(&bodies[ri], 0, d, &[Vec3::new(-r, 0.0, 0.5 * h)], fit).unwrap_or_else(|e| panic!("{r}, {d}: {e}"));
+                            let want = 2.0 * PI * r * (h - 2.0 * d);
+                            assert!((area(&cut) - want).abs() < fit * 4.0 * PI * r, "{r}, {d}: {} vs {want}", area(&cut));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// Walls of `degrees` of a cylinder of radius R, H = 2 R high, inset by d at the fit the feature
@@ -252,27 +291,59 @@ fn tubes_inset_a_little_way_from_their_edges() {
 /// strip along an edge on until the offsets were fitted with shorter spans.
 #[test]
 fn part_cylinder_walls_inset_a_little_way_from_their_edges() {
-    let mut wrong = Vec::new();
-    for (r, degrees, distances) in [
-        (10.0, 150.0, &[0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 1.0, 2.0][..]),
-        (10.0, 240.0, &[0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0, 2.0][..]),
-        (40.0, 240.0, &[0.02, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0][..]),
-    ] {
-        let (h, turn) = (2.0 * r, f64::to_radians(degrees));
-        let arc = Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: turn };
-        let body = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, h).unwrap();
-        let keep = Vec3::new(r * (0.5 * turn).det_cos(), r * (0.5 * turn).det_sin(), 0.5 * h);
+    let specs: [(f64, f64, &[f64]); 3] = [
+        (10.0, 150.0, &[0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 1.0, 2.0]),
+        (10.0, 240.0, &[0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0, 2.0]),
+        (40.0, 240.0, &[0.02, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0]),
+    ];
+    let bases: Vec<(Body, Vec3, f64, f64, f64, f64)> = specs
+        .iter()
+        .map(|&(r, degrees, _)| {
+            let (h, turn) = (2.0 * r, f64::to_radians(degrees));
+            let arc = Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: turn };
+            let body = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, h).unwrap();
+            let keep = Vec3::new(r * (0.5 * turn).det_cos(), r * (0.5 * turn).det_sin(), 0.5 * h);
+            (body, keep, r, degrees, h, turn)
+        })
+        .collect();
+    let mut jobs: Vec<(usize, f64)> = Vec::new();
+    for (bi, &(_, _, distances)) in specs.iter().enumerate() {
         for &d in distances {
-            let d: f64 = d;
-            let fit = (d * 1e-2).min(1e-2);
-            let want = (r * turn - 2.0 * d) * (h - 2.0 * d);
-            // Each side of the rectangle lies within the fit of its place.
-            match inset_face(&body, 0, d, &[keep], fit).map(|cut| area(&cut)) {
-                Ok(got) if (got - want).abs() < fit * 2.0 * (r * turn + h) => {}
-                got => wrong.push(format!("radius {r}, {degrees} degrees, {d} mm: {got:?} vs {want}")),
-            }
+            jobs.push((bi, d));
         }
     }
+    let wrong = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let ji = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(bi, d)) = jobs.get(ji) else { break };
+                            let (ref body, keep, r, degrees, h, turn) = bases[bi];
+                            let fit = (d * 1e-2).min(1e-2);
+                            let want = (r * turn - 2.0 * d) * (h - 2.0 * d);
+                            // Each side of the rectangle lies within the fit of its place.
+                            match inset_face(body, 0, d, &[keep], fit).map(|cut| area(&cut)) {
+                                Ok(got) if (got - want).abs() < fit * 2.0 * (r * turn + h) => {}
+                                got => wrong.lock().unwrap().push((ji, format!("radius {r}, {degrees} degrees, {d} mm: {got:?} vs {want}"))),
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort_by_key(|(ji, _)| *ji);
+    let wrong: Vec<String> = wrong.into_iter().map(|(_, msg)| msg).collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -303,21 +374,65 @@ fn walls_cut_by_a_slanting_plane_inset_to_what_lies_the_distance_inside() {
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: turn };
     let wall = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 80.0).unwrap();
     let at = |z: f64| Vec3::new(r * (0.5 * turn).det_cos(), r * (0.5 * turn).det_sin(), z);
-    let mut wrong = Vec::new();
-    for (mid, slope) in [(46.0f64, 0.15f64), (40.0, -0.3), (50.0, 0.05)] {
-        let x = Vec3::new(1.0, 0.0, slope).normalized().unwrap();
-        let plane = Plane { origin: Vec3::new(0.0, 0.0, mid), x, y: Vec3::new(0.0, 1.0, 0.0) };
-        let body = trim_keep(&wall, &SplitTool::Plane(plane), TrimKeep::Side(at(1.0))).unwrap();
-        for d in [0.3, 0.69, 1.7, 3.5, 6.0, 9.2, 13.9, 17.0] {
-            let fit = (d * 1e-2f64).min(1e-2);
-            let want = slanted_inset(r, r * turn, mid, slope, d);
-            let keep = at(0.5 * (mid - 0.5 * r * slope));
-            match inset_face(&body, 0, d, &[keep], fit).map(|cut| area(&cut)) {
-                Ok(got) if (got - want).abs() < fit * 450.0 => {}
-                got => wrong.push(format!("{mid} + {slope} x, {d} mm: {got:?} vs {want}")),
-            }
+    let planes = [(46.0f64, 0.15f64), (40.0, -0.3), (50.0, 0.05)];
+    let wall_ref = &wall;
+    let at_ref = &at;
+    let trimmed: Vec<Body> = std::thread::scope(|scope| {
+        let handles: Vec<_> = planes
+            .into_iter()
+            .map(|(mid, slope)| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let x = Vec3::new(1.0, 0.0, slope).normalized().unwrap();
+                        let plane = Plane { origin: Vec3::new(0.0, 0.0, mid), x, y: Vec3::new(0.0, 1.0, 0.0) };
+                        trim_keep(wall_ref, &SplitTool::Plane(plane), TrimKeep::Side(at_ref(1.0))).unwrap()
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let distances = [0.3_f64, 0.69, 1.7, 3.5, 6.0, 9.2, 13.9, 17.0];
+    let mut jobs: Vec<(usize, f64)> = Vec::with_capacity(planes.len() * distances.len());
+    for pi in 0..planes.len() {
+        for &d in &distances {
+            jobs.push((pi, d));
         }
     }
+    let wrong = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let ji = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(pi, d)) = jobs.get(ji) else { break };
+                            let (mid, slope) = planes[pi];
+                            let body = &trimmed[pi];
+                            let fit = (d * 1e-2f64).min(1e-2);
+                            let want = slanted_inset(r, r * turn, mid, slope, d);
+                            let keep = at(0.5 * (mid - 0.5 * r * slope));
+                            match inset_face(body, 0, d, &[keep], fit).map(|cut| area(&cut)) {
+                                Ok(got) if (got - want).abs() < fit * 450.0 => {}
+                                got => wrong.lock().unwrap().push((ji, format!("{mid} + {slope} x, {d} mm: {got:?} vs {want}"))),
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort_by_key(|(ji, _)| *ji);
+    let wrong: Vec<String> = wrong.into_iter().map(|(_, msg)| msg).collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -421,15 +536,37 @@ fn bent(legs: f64, turn: f64) -> (Body, Vec3) {
 /// face each other.
 #[test]
 fn a_bent_sheet_insets_to_the_smaller_rectangle_however_far_it_bends() {
-    let mut wrong = Vec::new();
-    for degrees in [60.0f64, 85.0, 89.0, 91.0, 95.0, 120.0, 150.0, 180.0] {
-        let (body, keep) = bent(30.0, degrees.to_radians());
-        let want = (56.0 + 5.0 * degrees.to_radians()) * 16.0;
-        match inset_face(&body, 0, 2.0, &[keep], TOL).map(|c| (area(&c), c.face_count())) {
-            Ok((got, 3)) if (got - want).abs() < 1e-3 => {}
-            got => wrong.push(format!("{degrees}: {got:?} vs {want}")),
+    let angles = [60.0f64, 85.0, 89.0, 91.0, 95.0, 120.0, 150.0, 180.0];
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(angles.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let wrong = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let wrong = &wrong;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&degrees) = angles.get(idx) else { break };
+                            let (body, keep) = bent(30.0, degrees.to_radians());
+                            let want = (56.0 + 5.0 * degrees.to_radians()) * 16.0;
+                            match inset_face(&body, 0, 2.0, &[keep], TOL).map(|c| (area(&c), c.face_count())) {
+                                Ok((got, 3)) if (got - want).abs() < 1e-3 => {}
+                                got => wrong.lock().unwrap().push(format!("{degrees}: {got:?} vs {want}")),
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
+    let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -487,26 +624,57 @@ fn a_notch_beside_an_edge_is_rounded_where_its_sides_offsets_lie_off_the_face() 
         [(0.0, 0.0)].iter().chain(notch).chain(&[(25.0, 0.0), (25.0, 20.0), (0.0, 20.0)]).copied().collect()
     };
     let keep = Vec3::new(8.0, 10.0, 0.0);
-    let cut = inset_face(&sheet(&plate(&[(23.0, 0.0), (23.0, 4.0), (24.0, 4.0), (24.0, 0.0)]), vec![]), 0, 4.0, &[keep], TOL).unwrap();
-    let want = 204.0 - (8.0 * PI / 3.0 - 2.0 * 3f64.sqrt());
-    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
-
-    let mut wrong = Vec::new();
-    for (notch, d) in [
+    let cases = [
         (vec![(20.0, 0.0), (22.0, 4.0), (24.0, 0.0)], 4.0),
         (vec![(18.0, 0.0), (23.0, 6.0), (23.5, 0.0)], 4.0),
         (vec![(22.0, 0.0), (20.5, 7.0), (24.0, 0.0)], 3.0),
         (vec![(23.0, 0.0), (21.0, 5.0), (22.0, 9.0), (24.0, 0.0)], 4.0),
         (vec![(10.0, 0.0), (12.0, 3.0), (13.0, 0.0)], 5.0),
         (vec![(3.0, 0.0), (1.5, 6.0), (4.0, 0.0)], 5.0),
-    ] {
-        let outline = plate(&notch);
-        let want = grid_inset(std::slice::from_ref(&outline), d, (14.003, 13.007), 0.02);
-        match inset_face(&sheet(&outline, vec![]), 0, d, &[Vec3::new(14.0, 13.0, 0.0)], TOL).map(|c| area(&c)) {
-            Ok(got) if (got - want).abs() < 0.3 => {}
-            got => wrong.push(format!("{notch:?} at {d}: {got:?} vs {want}")),
+    ];
+    let total = cases.len() + 1;
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(total).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let wrong = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let cases = &cases;
+                let next = &next;
+                let wrong = &wrong;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            if idx == 0 {
+                                let cut =
+                                    inset_face(&sheet(&plate(&[(23.0, 0.0), (23.0, 4.0), (24.0, 4.0), (24.0, 0.0)]), vec![]), 0, 4.0, &[keep], TOL)
+                                        .unwrap();
+                                let want = 204.0 - (8.0 * PI / 3.0 - 2.0 * 3f64.sqrt());
+                                assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+                            } else {
+                                let (notch, d) = &cases[idx - 1];
+                                let outline = plate(notch);
+                                let want = grid_inset(std::slice::from_ref(&outline), *d, (14.003, 13.007), 0.02);
+                                match inset_face(&sheet(&outline, vec![]), 0, *d, &[Vec3::new(14.0, 13.0, 0.0)], TOL).map(|c| area(&c)) {
+                                    Ok(got) if (got - want).abs() < 0.3 => {}
+                                    got => wrong.lock().unwrap().push(format!("{notch:?} at {d}: {got:?} vs {want}")),
+                                }
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
+    let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -607,21 +775,49 @@ fn a_point_near_the_limit_is_measured_along_a_curved_face() {
     // The offsets of a 628 mm rim are fitted a little past TOL; two of them within `fit` move the
     // band's area by 0.13 at most.
     let fit = 1e-4;
-    let e = inset_face(&tube, 0, 10.005, &keep, fit).unwrap_err();
-    assert!(e.to_string().contains("reach the face's edges"), "{e}");
-    let cut = inset_face(&tube, 0, 9.99, &keep, fit).unwrap();
-    let want = 200.0 * PI * 0.02;
-    assert!((area(&cut) - want).abs() < 2.0 * 200.0 * PI * fit, "{} vs {want}", area(&cut));
-
     let arc = Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.0, sweep: PI / 2.0 };
     let wall = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 20.0).unwrap();
     let at = |along: f64| Vec3::new(20.0 * (along / 20.0).det_cos(), 20.0 * (along / 20.0).det_sin(), 10.0);
     assert!(at(2.0005).dist(at(0.0)) < 2.0);
-    let cut = inset_face(&wall, 0, 2.0, &[at(2.0005)], TOL).unwrap();
-    let want = (10.0 * PI - 4.0) * 16.0;
-    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
-    let e = inset_face(&wall, 0, 2.0, &[at(1.9995)], TOL).unwrap_err();
-    assert!(e.to_string().contains("reach the face's edges"), "{e}");
+    let p_in = at(2.0005);
+    let p_out = at(1.9995);
+    std::thread::scope(|scope| {
+        let tube = &tube;
+        let wall = &wall;
+        let h1 = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let e = inset_face(tube, 0, 10.005, &keep, fit).unwrap_err();
+                assert!(e.to_string().contains("reach the face's edges"), "{e}");
+            })
+            .unwrap();
+        let h2 = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let cut = inset_face(tube, 0, 9.99, &keep, fit).unwrap();
+                let want = 200.0 * PI * 0.02;
+                assert!((area(&cut) - want).abs() < 2.0 * 200.0 * PI * fit, "{} vs {want}", area(&cut));
+            })
+            .unwrap();
+        let h3 = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let cut = inset_face(wall, 0, 2.0, &[p_in], TOL).unwrap();
+                let want = (10.0 * PI - 4.0) * 16.0;
+                assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+            })
+            .unwrap();
+        let h4 = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let e = inset_face(wall, 0, 2.0, &[p_out], TOL).unwrap_err();
+                assert!(e.to_string().contains("reach the face's edges"), "{e}");
+            })
+            .unwrap();
+        for h in [h1, h2, h3, h4] {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The two checks that accept an inset, on the record of a 40 × 20 rectangle and its inset by 5.
@@ -675,17 +871,44 @@ fn a_cancel_during_the_checks_is_passed_on() {
 #[test]
 fn an_inset_cancelled_part_way_is_a_cancel() {
     let (body, on) = cylinder_l();
+    let batch_size = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
     let mut polls = 1u64;
     let mut cancelled = 0;
     loop {
-        let (made, stopped) = solidcraft_smlib::stop::within_polls(polls, || inset_face(&body, 0, 2.0, &[on], TOL));
-        if !stopped {
-            assert!(made.is_ok(), "{:?}", made.err());
+        let mut batch = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            batch.push(polls);
+            polls += (polls / 4).max(1);
+        }
+        let results: Vec<(u64, Result<Body>, bool)> = std::thread::scope(|scope| {
+            let body = &body;
+            let handles: Vec<_> = batch
+                .into_iter()
+                .map(|p| {
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let (made, stopped) = solidcraft_smlib::stop::within_polls(p, || inset_face(body, 0, 2.0, &[on], TOL));
+                            (p, made, stopped)
+                        })
+                        .unwrap()
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut done = false;
+        for (p, made, stopped) in results {
+            if !stopped {
+                assert!(made.is_ok(), "{:?}", made.err());
+                done = true;
+                break;
+            }
+            assert!(matches!(made, Err(KernelError::Stopped(_))), "at check {p}: {:?}", made.map(|b| b.face_count()));
+            cancelled += 1;
+        }
+        if done {
             break;
         }
-        assert!(matches!(made, Err(KernelError::Stopped(_))), "at check {polls}: {:?}", made.map(|b| b.face_count()));
-        cancelled += 1;
-        polls += (polls / 4).max(1);
     }
     assert!(cancelled > 5, "{cancelled}");
 }

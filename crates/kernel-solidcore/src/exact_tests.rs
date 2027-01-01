@@ -305,30 +305,72 @@ fn sides_survive(what: &str, body: &Body) {
 fn round_faces_keep_their_sides_through_the_exchange() {
     let block = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 4.0)).unwrap();
     let hole = crate::cylinder(v(5.0, 5.0, -1.0), v(0.0, 0.0, 1.0), 2.0, 6.0).unwrap();
-    sides_survive("a box with a hole", &crate::boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap());
-    sides_survive("a cylinder", &crate::cylinder(v(1.0, 2.0, 3.0), v(0.0, 0.0, 1.0), 2.0, 5.0).unwrap());
-    sides_survive("a sphere", &crate::sphere(v(1.0, -1.0, 2.0), 3.0).unwrap());
-    sides_survive("a box with a round", &crate::fillet(&block, &[v(10.0, 5.0, 4.0)], 1.0).unwrap());
-    sides_survive("a torus", &crate::torus(v(0.0, 0.0, 0.0), 5.0, 1.0).unwrap());
-    let tri = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(0.0, 3.0)]), holes: Vec::new() };
-    sides_survive("a cone", &crate::revolve(&Plane::XY, &[tri], Vec2::ZERO, Vec2::new(0.0, 1.0), 2.0 * PI).unwrap().pop().unwrap());
-    let ball = crate::sphere(v(10.0, 10.0, 4.0), 3.0).unwrap();
-    sides_survive("a box with a ball cut from a corner", &crate::boolean(&block, &ball, BoolOp::Cut).unwrap().unwrap());
-    // A cone narrowing along its axis: the apex above the base.
-    let tri = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(2.0, 3.0), Vec2::new(0.0, 3.0)]), holes: Vec::new() };
-    sides_survive("a cone narrowing upwards", &crate::revolve(&Plane::XY, &[tri], Vec2::ZERO, Vec2::new(0.0, 1.0), 2.0 * PI).unwrap().pop().unwrap());
-    // Mirrored, and read back from STEP: forms another producer would make.
+    let (drilled, rounded, sphere_body, torus_body) = std::thread::scope(|scope| {
+        let h_drilled = scope.spawn(|| crate::boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap());
+        let h_rounded = scope.spawn(|| crate::fillet(&block, &[v(10.0, 5.0, 4.0)], 1.0).unwrap());
+        let h_sphere = scope.spawn(|| crate::sphere(v(1.0, -1.0, 2.0), 3.0).unwrap());
+        let torus_body = crate::torus(v(0.0, 0.0, 0.0), 5.0, 1.0).unwrap();
+        (h_drilled.join().unwrap(), h_rounded.join().unwrap(), h_sphere.join().unwrap(), torus_body)
+    });
     let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let drilled = crate::boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
-    for (what, body) in [
-        ("a box with a hole", drilled.clone()),
-        ("a sphere", crate::sphere(v(1.0, -1.0, 2.0), 3.0).unwrap()),
-        ("a torus", crate::torus(v(0.0, 0.0, 0.0), 5.0, 1.0).unwrap()),
-        ("a box with a round", crate::fillet(&block, &[v(10.0, 5.0, 4.0)], 1.0).unwrap()),
-    ] {
-        sides_survive(&format!("{what}, mirrored"), &crate::transform_matrix(&body, mirror).unwrap());
-        let text = crate::step_export(&[&body], "sides").unwrap();
-        let read = crate::step_import(&text).unwrap().bodies.pop().unwrap().body;
-        sides_survive(&format!("{what}, through STEP"), &read);
-    }
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mirror_bodies = [("a box with a hole", &drilled), ("a sphere", &sphere_body), ("a torus", &torus_body), ("a box with a round", &rounded)];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    loop {
+                        let task = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        match task {
+                            0 => sides_survive("a box with a hole", &drilled),
+                            1 => sides_survive("a cylinder", &crate::cylinder(v(1.0, 2.0, 3.0), v(0.0, 0.0, 1.0), 2.0, 5.0).unwrap()),
+                            2 => sides_survive("a sphere", &sphere_body),
+                            3 => sides_survive("a box with a round", &rounded),
+                            4 => sides_survive("a torus", &torus_body),
+                            5 => {
+                                let tri = Region2 {
+                                    outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(0.0, 3.0)]),
+                                    holes: Vec::new(),
+                                };
+                                sides_survive(
+                                    "a cone",
+                                    &crate::revolve(&Plane::XY, &[tri], Vec2::ZERO, Vec2::new(0.0, 1.0), 2.0 * PI).unwrap().pop().unwrap(),
+                                );
+                            }
+                            6 => {
+                                let ball = crate::sphere(v(10.0, 10.0, 4.0), 3.0).unwrap();
+                                sides_survive("a box with a ball cut from a corner", &crate::boolean(&block, &ball, BoolOp::Cut).unwrap().unwrap());
+                            }
+                            7 => {
+                                // A cone narrowing along its axis: the apex above the base.
+                                let tri = Region2 {
+                                    outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(2.0, 3.0), Vec2::new(0.0, 3.0)]),
+                                    holes: Vec::new(),
+                                };
+                                sides_survive(
+                                    "a cone narrowing upwards",
+                                    &crate::revolve(&Plane::XY, &[tri], Vec2::ZERO, Vec2::new(0.0, 1.0), 2.0 * PI).unwrap().pop().unwrap(),
+                                );
+                            }
+                            8..=11 => {
+                                let (what, body) = mirror_bodies[task - 8];
+                                sides_survive(&format!("{what}, mirrored"), &crate::transform_matrix(body, mirror).unwrap());
+                            }
+                            12..=15 => {
+                                let (what, body) = mirror_bodies[task - 12];
+                                let text = crate::step_export(&[body], "sides").unwrap();
+                                let read = crate::step_import(&text).unwrap().bodies.pop().unwrap().body;
+                                sides_survive(&format!("{what}, through STEP"), &read);
+                            }
+                            _ => break,
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }

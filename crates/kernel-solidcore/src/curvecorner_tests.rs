@@ -84,36 +84,72 @@ fn off_arc(p: Vec3) -> bool {
 /// Kept when all three are rounded and the corner with them: within 2 of a ball centre 2 from
 /// all three faces (z ≤ 8, y ≥ −19, 23 from the arc's axis), the nearest on a face, an edge
 /// or the corner of that region.
-fn kept_by_balls(p: Vec3) -> bool {
-    let c = Vec3::new(upright_centre(), -19.0, 8.0);
+fn kept_by_balls(p: Vec3, uc: f64) -> bool {
+    let c = Vec3::new(uc, -19.0, 8.0);
     let inside = |q: Vec3| q.z <= 8.0 + 1e-12 && q.y >= -19.0 - 1e-12 && (q.x - CX).det_hypot(q.y + 21.0) >= 23.0 - 1e-12;
-    let mut near =
-        vec![c, Vec3::new(p.x.min(c.x), -19.0, 8.0), Vec3::new(c.x, -19.0, p.z.min(8.0)), Vec3::new(p.x, p.y, 8.0), Vec3::new(p.x, -19.0, p.z)];
+    if !in_part(p) {
+        return false;
+    }
+    if inside(p) {
+        return true;
+    }
+    let mut near = [
+        c,
+        Vec3::new(p.x.min(c.x), -19.0, 8.0),
+        Vec3::new(c.x, -19.0, p.z.min(8.0)),
+        Vec3::new(p.x, p.y, 8.0),
+        Vec3::new(p.x, -19.0, p.z),
+        Vec3::ZERO,
+        Vec3::ZERO,
+    ];
+    let mut len = 5usize;
     let (dx, dy) = (p.x - CX, p.y + 21.0);
     let d = dx.det_hypot(dy);
     if d > 1e-9 {
         let (ux, uy) = (dx / d, dy / d);
-        near.push(Vec3::new(CX + ux * 23.0, -21.0 + uy * 23.0, p.z));
-        near.push(Vec3::new(CX + ux * 23.0, -21.0 + uy * 23.0, 8.0));
+        near[5] = Vec3::new(CX + ux * 23.0, -21.0 + uy * 23.0, p.z);
+        near[6] = Vec3::new(CX + ux * 23.0, -21.0 + uy * 23.0, 8.0);
+        len = 7;
     }
-    in_part(p) && (inside(p) || near.iter().filter(|q| inside(**q)).any(|q| q.dist(p) <= 2.0))
+    near[..len].iter().any(|q| inside(*q) && q.dist(p) <= 2.0)
 }
 
 /// Volume of the points of the box about the corner where `f` holds (midpoint rule).
-fn corner_volume(f: impl Fn(Vec3) -> bool) -> f64 {
+fn corner_volume(f: impl Fn(Vec3) -> bool + Sync) -> f64 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let h = 0.02;
     let (lo, hi) = (Vec3::new(38.0, -21.0, 7.5), Vec3::new(42.5, -17.5, 10.0));
     let n = |a: f64, b: f64| ((b - a) / h).round() as usize;
-    let mut count = 0usize;
-    for i in 0..n(lo.x, hi.x) {
-        for j in 0..n(lo.y, hi.y) {
-            for k in 0..n(lo.z, hi.z) {
-                if f(lo + Vec3::new((i as f64 + 0.5) * h, (j as f64 + 0.5) * h, (k as f64 + 0.5) * h)) {
-                    count += 1;
+    let (nx, ny, nz) = (n(lo.x, hi.x), n(lo.y, hi.y), n(lo.z, hi.z));
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(nx);
+    let count: usize = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let f = &f;
+            handles.push(scope.spawn(move || {
+                let mut local = 0usize;
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= nx {
+                        break;
+                    }
+                    let x = lo.x + (i as f64 + 0.5) * h;
+                    for j in 0..ny {
+                        let y = lo.y + (j as f64 + 0.5) * h;
+                        for k in 0..nz {
+                            if f(Vec3::new(x, y, lo.z + (k as f64 + 0.5) * h)) {
+                                local += 1;
+                            }
+                        }
+                    }
                 }
-            }
+                local
+            }));
         }
-    }
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    });
     count as f64 * h * h * h
 }
 
@@ -126,14 +162,56 @@ fn corner_volume(f: impl Fn(Vec3) -> bool) -> f64 {
 /// part reaches).
 #[test]
 fn rounds_meeting_at_a_corner_of_an_arc_wall() {
+    let body = arc_part();
+    let body_vol = volume(&body);
+    let rem = |pts: &[Vec3]| body_vol - volume(&crate::fillet(&body, pts, 2.0).unwrap());
     let offs: [(Vec3, fn(Vec3) -> bool); 3] = [(LONG, off_long), (arc_top(), off_arc), (UPRIGHT, off_upright)];
-    let alone: Vec<f64> = offs.iter().map(|(p, f)| removed(true, &[*p]) - corner_volume(f)).collect();
-    for which in [vec![0, 2], vec![0, 1], vec![1, 2], vec![0, 1, 2]] {
-        let pts: Vec<Vec3> = which.iter().map(|i| offs[*i].0).collect();
-        let fs: Vec<fn(Vec3) -> bool> = which.iter().map(|i| offs[*i].1).collect();
-        let together = if which.len() == 3 { corner_volume(|p| in_part(p) && !kept_by_balls(p)) } else { corner_volume(|p| fs.iter().any(|f| f(p))) };
-        let want = which.iter().map(|i| alone[*i]).sum::<f64>() + together;
-        let got = removed(true, &pts);
+    let uc = upright_centre();
+    let combos: [&[usize]; 4] = [&[0, 2], &[0, 1], &[1, 2], &[0, 1, 2]];
+    let (alone_rem, combo_rem, alone_vol, combo_vol) = std::thread::scope(|scope| {
+        let body = &body;
+        let offs = &offs;
+        let h_alone: Vec<_> = (0..3)
+            .map(|i| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || body_vol - volume(&crate::fillet(body, &[offs[i].0], 2.0).unwrap()))
+                    .unwrap()
+            })
+            .collect();
+        let h_combo: Vec<_> = combos
+            .iter()
+            .map(|&which| {
+                let pts: Vec<Vec3> = which.iter().map(|&i| offs[i].0).collect();
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || body_vol - volume(&crate::fillet(body, &pts, 2.0).unwrap()))
+                    .unwrap()
+            })
+            .collect();
+        let alone_vol: Vec<f64> = offs.iter().map(|(_, f)| corner_volume(f)).collect();
+        let combo_vol: Vec<f64> = combos
+            .iter()
+            .map(|&which| {
+                if which.len() == 3 {
+                    corner_volume(|p| in_part(p) && !kept_by_balls(p, uc))
+                } else {
+                    let fs: Vec<fn(Vec3) -> bool> = which.iter().map(|&i| offs[i].1).collect();
+                    corner_volume(|p| fs.iter().any(|f| f(p)))
+                }
+            })
+            .collect();
+        let _ = &rem;
+        (
+            h_alone.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>(),
+            h_combo.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>(),
+            alone_vol,
+            combo_vol,
+        )
+    });
+    let alone: Vec<f64> = alone_rem.into_iter().zip(alone_vol).map(|(r, v)| r - v).collect();
+    for ((which, got), together) in combos.iter().zip(combo_rem).zip(combo_vol) {
+        let want = which.iter().map(|&i| alone[i]).sum::<f64>() + together;
         assert!((got - want).abs() < 0.03, "{which:?}: removed {got} vs {want}");
     }
 }
@@ -145,31 +223,47 @@ fn tip_ball() -> Vec2 {
 
 /// Integral over the cusp between the arc and the top line (midpoint rule, the last cell of
 /// each column cut at the top line), from `x0` to the tip.
-fn over_cusp(x0: f64, f: impl Fn(f64, f64) -> f64) -> f64 {
+fn over_cusp(x0: f64, f: impl Fn(f64, f64) -> f64 + Sync) -> f64 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let (hx, hy) = (0.001, 0.0002);
-    let mut sum = 0.0;
+    let mut xs = Vec::new();
     let mut x = x0 + hx / 2.0;
     while x < CX {
-        let lo = -21.0 + (441.0 - (x - CX) * (x - CX)).max(0.0).sqrt();
-        let n = ((0.0 - lo) / hy).ceil().max(0.0) as usize;
-        sum += (0..n)
-            .map(|j| {
-                let (y0, y1) = (lo + j as f64 * hy, (lo + (j + 1) as f64 * hy).min(0.0));
-                f(x, (y0 + y1) * 0.5) * (y1 - y0)
-            })
-            .sum::<f64>()
-            * hx;
+        xs.push(x);
         x += hx;
     }
-    sum
-}
-
-/// Whether the tip's round takes off (x, y), all the way up: the cusp beyond the ball, on the
-/// tip's side of its contacts.
-fn off_tip(x: f64, y: f64) -> bool {
-    let k = tip_ball();
-    let a = (y - k.y).det_atan2(x - k.x);
-    (x - k.x).det_hypot(y - k.y) > 2.0 && a >= (-21.0 - k.y).det_atan2(CX - k.x) && a <= std::f64::consts::FRAC_PI_2
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(xs.len().max(1));
+    let partials: Vec<f64> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let xs = &xs;
+            let f = &f;
+            handles.push(scope.spawn(move || {
+                let mut local = 0.0;
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= xs.len() {
+                        break;
+                    }
+                    let x = xs[i];
+                    let lo = -21.0 + (441.0 - (x - CX) * (x - CX)).max(0.0).sqrt();
+                    let n = ((0.0 - lo) / hy).ceil().max(0.0) as usize;
+                    let mut col = 0.0;
+                    for j in 0..n {
+                        let y0 = lo + j as f64 * hy;
+                        let y1 = (lo + (j + 1) as f64 * hy).min(0.0);
+                        col += f(x, (y0 + y1) * 0.5) * (y1 - y0);
+                    }
+                    local += col * hx;
+                }
+                local
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    partials.into_iter().sum()
 }
 
 /// The tip's round with the arc's or the back edge's at the top, where all three meet: as at
@@ -178,16 +272,54 @@ fn off_tip(x: f64, y: f64) -> bool {
 #[test]
 fn rounds_meeting_at_a_knife_edge_tip() {
     let k = tip_ball();
-    let tip = removed(true, &[TIP]);
+    let a_min = (-21.0 - k.y).det_atan2(CX - k.x);
+    let a_max = std::f64::consts::FRAC_PI_2;
+    let off_tip_fast = move |x: f64, y: f64| {
+        let (dx, dy) = (x - k.x, y - k.y);
+        if dx * dx + dy * dy <= 4.0 {
+            return false;
+        }
+        let a = dy.det_atan2(dx);
+        a >= a_min && a <= a_max && dx.det_hypot(dy) > 2.0
+    };
+    let body = arc_part();
+    let body_vol = volume(&body);
+    let arc = arc_top();
     let arc_d = |x: f64, y: f64| 23.0 - (x - CX).det_hypot(y + 21.0);
     let back_d = |_: f64, y: f64| y + 2.0;
-    for (edge, d) in [(arc_top(), &arc_d as &dyn Fn(f64, f64) -> f64), (BACK, &back_d)] {
-        let both = over_cusp(k.x - 1.0, |x, y| {
-            let d = d(x, y);
-            if off_tip(x, y) && d > 0.0 && d < 2.0 { 2.0 - (4.0 - d * d).sqrt() } else { 0.0 }
+    let (tip, rem_arc, rem_back, got_arc, got_back, both_arc, both_back) = std::thread::scope(|scope| {
+        let body = &body;
+        let spawn_rem = |pts: Vec<Vec3>| {
+            std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, move || body_vol - volume(&crate::fillet(body, &pts, 2.0).unwrap()))
+                .unwrap()
+        };
+        let h_tip = spawn_rem(vec![TIP]);
+        let h_arc = spawn_rem(vec![arc]);
+        let h_back = spawn_rem(vec![BACK]);
+        let h_got_arc = spawn_rem(vec![arc, TIP]);
+        let h_got_back = spawn_rem(vec![BACK, TIP]);
+        let both_arc = over_cusp(k.x - 1.0, |x, y| {
+            let d = arc_d(x, y);
+            if d > 0.0 && d < 2.0 && off_tip_fast(x, y) { 2.0 - (4.0 - d * d).sqrt() } else { 0.0 }
         });
-        let want = tip + removed(true, &[edge]) - both;
-        let got = removed(true, &[edge, TIP]);
+        let both_back = over_cusp(k.x - 1.0, |x, y| {
+            let d = back_d(x, y);
+            if d > 0.0 && d < 2.0 && off_tip_fast(x, y) { 2.0 - (4.0 - d * d).sqrt() } else { 0.0 }
+        });
+        (
+            h_tip.join().unwrap(),
+            h_arc.join().unwrap(),
+            h_back.join().unwrap(),
+            h_got_arc.join().unwrap(),
+            h_got_back.join().unwrap(),
+            both_arc,
+            both_back,
+        )
+    });
+    for (edge, rem_edge, got, both) in [(arc, rem_arc, got_arc, both_arc), (BACK, rem_back, got_back, both_back)] {
+        let want = tip + rem_edge - both;
         assert!((got - want).abs() < want * 1e-3, "{edge:?}: removed {got} vs {want}");
     }
 }
@@ -262,9 +394,23 @@ fn one_then_the_other(first: Vec3, then: Vec3) {
 #[test]
 fn rounds_together_in_any_order() {
     let body = arc_part();
-    for (a, b) in [(UPRIGHT, LONG), (TIP, arc_top()), (TIP, BACK)] {
-        let v = |x: &[Vec3]| volume(&crate::fillet(&body, x, 2.0).unwrap());
-        let (ab, ba) = (v(&[a, b]), v(&[b, a]));
+    let pairs = [(UPRIGHT, LONG), (TIP, arc_top()), (TIP, BACK)];
+    let jobs: Vec<(usize, [Vec3; 2])> = pairs.iter().enumerate().flat_map(|(i, &(a, b))| [(i * 2, [a, b]), (i * 2 + 1, [b, a])]).collect();
+    let vols: Vec<f64> = std::thread::scope(|scope| {
+        let body = &body;
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|&(_, pts)| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || volume(&crate::fillet(body, &pts, 2.0).unwrap()))
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (i, &(a, b)) in pairs.iter().enumerate() {
+        let (ab, ba) = (vols[i * 2], vols[i * 2 + 1]);
         assert!((ab - ba).abs() < 1e-3, "{a:?} + {b:?}: {ab} vs {ba}");
     }
 }
@@ -274,6 +420,7 @@ fn rounds_together_in_any_order() {
 /// full size, scaled by the cube, so the tolerances and limits follow the model's size.
 #[test]
 fn corner_blends_hold_at_any_scale() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let cases: [(&str, Vec<Vec<Vec3>>); 6] = [
         ("tip and arc", vec![vec![TIP, arc_top()]]),
         ("arc and tip", vec![vec![arc_top(), TIP]]),
@@ -282,23 +429,65 @@ fn corner_blends_hold_at_any_scale() {
         ("back, then tip", vec![vec![BACK], vec![TIP]]),
         ("arc, then back", vec![vec![arc_top()], vec![BACK]]),
     ];
-    // What a blend takes off the part scaled by `k`, over k³, through a display plan of matching
-    // accuracy.
-    let removed = |k: f64, steps: &[Vec<Vec3>]| {
-        let volume = |b: &Body| b.mesh_plan(&crate::MeshTolerance::chord(2e-4 * k)).unwrap().evaluate_mesh().measure().volume;
-        let body = scaled_arc_part(k);
-        let mut b = body.clone();
-        for pts in steps {
-            let pts: Vec<Vec3> = pts.iter().map(|p| *p * k).collect();
-            b = crate::fillet(&b, &pts, 2.0 * k).unwrap_or_else(|e| panic!("at {k}x: {steps:?}: {e}"));
-            assert!(b.validity().is_empty(), "at {k}x: {steps:?}: {:?}", b.validity());
+    let scales = [1.0_f64, 0.01, 100.0];
+    let bases: Vec<(f64, Body, f64)> = scales
+        .iter()
+        .map(|&k| {
+            let body = scaled_arc_part(k);
+            let vol = body.mesh_plan(&crate::MeshTolerance::chord(2e-4 * k)).unwrap().evaluate_mesh().measure().volume;
+            (k, body, vol)
+        })
+        .collect();
+    let total = cases.len() * scales.len();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(total);
+    let mut values = vec![[0.0_f64; 3]; cases.len()];
+    let partials: Vec<Vec<(usize, usize, f64)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let cases = &cases;
+            let bases = &bases;
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            let ci = idx / 3;
+                            let si = idx % 3;
+                            let (k, body, base_vol) = &bases[si];
+                            let k = *k;
+                            let steps = &cases[ci].1;
+                            let mut b = body.clone();
+                            for pts in steps {
+                                let pts: Vec<Vec3> = pts.iter().map(|p| *p * k).collect();
+                                b = crate::fillet(&b, &pts, 2.0 * k).unwrap_or_else(|e| panic!("at {k}x: {steps:?}: {e}"));
+                                assert!(b.validity().is_empty(), "at {k}x: {steps:?}: {:?}", b.validity());
+                            }
+                            let vol = b.mesh_plan(&crate::MeshTolerance::chord(2e-4 * k)).unwrap().evaluate_mesh().measure().volume;
+                            local.push((ci, si, (base_vol - vol) / (k * k * k)));
+                        }
+                        local
+                    })
+                    .unwrap(),
+            );
         }
-        (volume(&body) - volume(&b)) / (k * k * k)
-    };
-    for (name, steps) in &cases {
-        let full = removed(1.0, steps);
-        for k in [0.01, 100.0] {
-            let got = removed(k, steps);
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for chunk in partials {
+        for (ci, si, v) in chunk {
+            values[ci][si] = v;
+        }
+    }
+    for (ci, (name, _)) in cases.iter().enumerate() {
+        let full = values[ci][0];
+        for (si, &k) in scales.iter().enumerate().skip(1) {
+            let got = values[ci][si];
             assert!((got - full).abs() < full * 1e-4, "{name} at {k}x: removed {got} (scaled back) vs {full}");
         }
     }

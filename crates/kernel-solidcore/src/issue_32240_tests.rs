@@ -130,42 +130,142 @@ fn a_rim_cut_by_a_ball_blends_past_the_points_the_balls_rim_is_split_at() {
         (Pocket(5.0), Pocket(3.0), &[[5.0, -2.8], [-5.0, -2.8]], &[Chamfer(0.2), Chamfer(1.0), Chamfer(2.0)]),
     ];
     let plate = box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, TOP)).unwrap();
-    let mut wrong = Vec::new();
-    for (form, beside, centres, blends) in cases {
-        for &[x, y] in centres {
-            let apart = x.det_hypot(y);
-            let part = beside.put(&form.put(&plate, 0.0, 0.0), x, y);
-            let before = crate::measure(&part).unwrap().volume;
-            // the side of the rim away from the ball, and what runs on from it
-            let far = -form.radius() / apart;
-            let rim = tangent_chain(&part, &[Vec3::new(x * far, y * far, TOP)]).unwrap();
-            for &blend in blends {
-                let case = format!("{form:?}, {beside:?} at {x}, {y}, {blend:?}");
-                let built = match blend {
-                    Chamfer(d) => chamfer(&part, &rim, d),
-                    Round(d) => fillet(&part, &rim, d),
-                };
-                let b = match built {
-                    Ok(b) => b,
-                    Err(e) => {
-                        wrong.push(format!("{case}: {e}"));
-                        continue;
-                    }
-                };
-                assert!(b.validity().is_empty(), "{case}: {:?}", b.validity());
-                let after = crate::measure(&b).unwrap().volume;
-                // taken off a rim cut into the plate, added at the foot of what stands on it
-                let v = match form {
-                    Bore(_) | Pocket(_) => before - after,
-                    Boss(_) | Ball(_) => after - before,
-                };
-                let want = blended(form, beside, apart, blend);
-                if (v - want).abs() > 1e-3 {
-                    wrong.push(format!("{case}: {v} for {want}"));
-                }
-            }
+    // Deduplicate `form.put(&plate, 0.0, 0.0)` across cases (e.g. Bore(8.0) is shared by 4 cases).
+    let form_key = |f: Form| -> (u8, u64) {
+        match f {
+            Bore(r) => (0, r.to_bits()),
+            Boss(r) => (1, r.to_bits()),
+            Pocket(r) => (2, r.to_bits()),
+            Ball(r) => (3, r.to_bits()),
+        }
+    };
+    let mut unique_forms: Vec<Form> = Vec::new();
+    let mut case_form_idx: Vec<usize> = Vec::with_capacity(cases.len());
+    for &(form, _, _, _) in &cases {
+        let key = form_key(form);
+        let idx = if let Some(i) = unique_forms.iter().position(|&u| form_key(u) == key) {
+            i
+        } else {
+            unique_forms.push(form);
+            unique_forms.len() - 1
+        };
+        case_form_idx.push(idx);
+    }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8);
+    let formed_slots: Vec<std::sync::Mutex<Option<Body>>> = (0..unique_forms.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(unique_forms.len()))
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&form) = unique_forms.get(i) else { break };
+                            *formed_slots[i].lock().unwrap() = Some(form.put(&plate, 0.0, 0.0));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let formed: Vec<Body> = formed_slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
+
+    // Build all 21 (part, before, rim) bases in parallel.
+    let mut part_specs: Vec<(usize, Form, Form, [f64; 2], &[Blend])> = Vec::new();
+    for (ci, &(form, beside, centres, blends)) in cases.iter().enumerate() {
+        let fi = case_form_idx[ci];
+        for &xy in centres {
+            part_specs.push((fi, form, beside, xy, blends));
         }
     }
+    let part_slots: Vec<std::sync::Mutex<Option<(Body, f64, Vec<Vec3>, f64)>>> = (0..part_specs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(part_specs.len()))
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(fi, form, beside, [x, y], _)) = part_specs.get(i) else { break };
+                            let apart = x.det_hypot(y);
+                            let part = beside.put(&formed[fi], x, y);
+                            let before = crate::measure(&part).unwrap().volume;
+                            let far = -form.radius() / apart;
+                            let rim = tangent_chain(&part, &[Vec3::new(x * far, y * far, TOP)]).unwrap();
+                            *part_slots[i].lock().unwrap() = Some((part, before, rim, apart));
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let parts: Vec<(Body, f64, Vec<Vec3>, f64)> = part_slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
+
+    // Run all 33 (part, blend) checks in parallel.
+    let mut jobs: Vec<(usize, Blend)> = Vec::new();
+    for (pi, &(_, _, _, _, blends)) in part_specs.iter().enumerate() {
+        for &blend in blends {
+            jobs.push((pi, blend));
+        }
+    }
+    let wrong = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(jobs.len()))
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let ji = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(pi, blend)) = jobs.get(ji) else { break };
+                            let (_, form, beside, [x, y], _) = part_specs[pi];
+                            let (ref part, before, ref rim, apart) = parts[pi];
+                            let case = format!("{form:?}, {beside:?} at {x}, {y}, {blend:?}");
+                            let built = match blend {
+                                Chamfer(d) => chamfer(part, rim, d),
+                                Round(d) => fillet(part, rim, d),
+                            };
+                            let b = match built {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    wrong.lock().unwrap().push((ji, format!("{case}: {e}")));
+                                    continue;
+                                }
+                            };
+                            assert!(b.validity().is_empty(), "{case}: {:?}", b.validity());
+                            let after = crate::measure(&b).unwrap().volume;
+                            // taken off a rim cut into the plate, added at the foot of what stands on it
+                            let v = match form {
+                                Bore(_) | Pocket(_) => before - after,
+                                Boss(_) | Ball(_) => after - before,
+                            };
+                            let want = blended(form, beside, apart, blend);
+                            if (v - want).abs() > 1e-3 {
+                                wrong.lock().unwrap().push((ji, format!("{case}: {v} for {want}")));
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort_by_key(|(ji, _)| *ji);
+    let wrong: Vec<String> = wrong.into_iter().map(|(_, msg)| msg).collect();
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 

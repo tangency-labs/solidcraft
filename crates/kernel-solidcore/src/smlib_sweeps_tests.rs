@@ -700,21 +700,43 @@ fn a_sweep_wider_than_a_free_form_bend_is_refused_with_the_place_and_sizes() {
     let plane = Plane { origin: Vec3::new(-10.0, 10.0, 0.0), x: across, y: Vec3::Z };
     let rect = |lo: f64, hi: f64| region(Loop2::polygon(&[Vec2::new(lo, -2.0), Vec2::new(hi, -2.0), Vec2::new(hi, 2.0), Vec2::new(lo, 2.0)]));
     let disc = |r: f64| region(Loop2::circle(Vec2::ZERO, r));
-    for profile in [disc(6.0), rect(-2.0, 6.0)] {
-        // As an evaluation runs it: the check is left to the feature's end.
-        let (swept, _) = crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false));
-        let e = swept.and_then(|b| crate::check_kept(&b)).unwrap_err().to_string();
-        assert!(e.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{e}");
-    }
-    // The length is 10 (sqrt 5 + asinh(2) / 2) = 29.578857151. A disc 0.01 inside the bend's
-    // radius, centred on the path: V = pi r² L (Pappus).
     let length = 29.578857151;
-    let b = smlib_sweeps::sweep(&plane, &pieces_of(&disc(4.99)), &path, false).unwrap();
-    close(volume(&b), PI * 4.99 * 4.99 * length, 1e-3, "disc just inside the bend");
-    // 6 to the outside of the bend and 2 inside: nothing folds. The centroid lies 2 outside, so
-    // it travels L + 2 x the path's turn, 2 atan(2) = 2.214297435588; the area is 32.
-    let b = smlib_sweeps::sweep(&plane, &pieces_of(&rect(-6.0, 2.0)), &path, false).unwrap();
-    close(volume(&b), 32.0 * (length + 2.0 * 2.214297435588), 1e-3, "rectangle reaching outwards");
+    std::thread::scope(|scope| {
+        let h1 = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                let (swept, _) =
+                    crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&plane, &pieces_of(&disc(6.0)), &path, false));
+                let e = swept.and_then(|b| crate::check_kept(&b)).unwrap_err().to_string();
+                assert!(e.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{e}");
+            })
+            .unwrap();
+        let h2 = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                let (swept, _) =
+                    crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&plane, &pieces_of(&rect(-2.0, 6.0)), &path, false));
+                let e = swept.and_then(|b| crate::check_kept(&b)).unwrap_err().to_string();
+                assert!(e.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{e}");
+            })
+            .unwrap();
+        let h3 = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                // The length is 10 (sqrt 5 + asinh(2) / 2) = 29.578857151. A disc 0.01 inside the bend's
+                // radius, centred on the path: V = pi r² L (Pappus).
+                let b = smlib_sweeps::sweep(&plane, &pieces_of(&disc(4.99)), &path, false).unwrap();
+                close(volume(&b), PI * 4.99 * 4.99 * length, 1e-3, "disc just inside the bend");
+            })
+            .unwrap();
+        // 6 to the outside of the bend and 2 inside: nothing folds. The centroid lies 2 outside, so
+        // it travels L + 2 x the path's turn, 2 atan(2) = 2.214297435588; the area is 32.
+        let b = smlib_sweeps::sweep(&plane, &pieces_of(&rect(-6.0, 2.0)), &path, false).unwrap();
+        close(volume(&b), 32.0 * (length + 2.0 * 2.214297435588), 1e-3, "rectangle reaching outwards");
+        h1.join().unwrap();
+        h2.join().unwrap();
+        h3.join().unwrap();
+    });
 }
 
 /// #38767. The disc of radius 6 along the parabola above, still unchecked when it is moved and
@@ -725,22 +747,37 @@ fn a_sweep_wider_than_a_bend_says_so_moved_and_in_a_boolean() {
     let seg = Seg2::Conic { a: Vec2::new(-10.0, 10.0), apex: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, 10.0), w: 1.0 };
     let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
     let plane = Plane { origin: Vec3::new(-10.0, 10.0, 0.0), x: Vec3::new(2.0, 1.0, 0.0).normalized().unwrap(), y: Vec3::Z };
+    let disc = |r: f64| smlib_sweeps::sweep(&plane, &pieces_of(&region(Loop2::circle(Vec2::ZERO, r))), &path, false).unwrap();
+    let (wide, fitting) = std::thread::scope(|scope| {
+        let h_fit = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || crate::validating(crate::Validation::EachFeature, || disc(4.99)).0)
+            .unwrap();
+        let wide = crate::validating(crate::Validation::EachFeature, || disc(6.0)).0;
+        (wide, h_fit.join().unwrap())
+    });
     crate::validating(crate::Validation::EachFeature, || {
-        let disc = |r: f64| smlib_sweeps::sweep(&plane, &pieces_of(&region(Loop2::circle(Vec2::ZERO, r))), &path, false).unwrap();
-        let wide = disc(6.0);
         let far = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
         let moved = crate::transform_matrix(&wide, far).unwrap();
         // A block clear of the moved sweep: the two are one body of two pieces.
         let block = crate::box_solid(Vec3::new(-300.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
-        let joined = crate::boolean(&block, &moved, crate::BoolOp::Union).unwrap().unwrap();
         let noted = |b: &Body| crate::noted_folds([b]).refusal().map(|e| e.to_string());
-        let (from_moved, from_joined) = (noted(&moved).unwrap(), noted(&joined).unwrap());
-        let (in_boolean, own) = (crate::check_kept(&joined).unwrap_err().to_string(), crate::check_kept(&wide).unwrap_err().to_string());
+        let (own, (joined, from_moved)) = std::thread::scope(|scope| {
+            let h_own = std::thread::Builder::new()
+                .stack_size(16 << 20)
+                .spawn_scoped(scope, || crate::validating(crate::Validation::EachFeature, || crate::check_kept(&wide).unwrap_err().to_string()).0)
+                .unwrap();
+            let joined = crate::boolean(&block, &moved, crate::BoolOp::Union).unwrap().unwrap();
+            let from_moved = noted(&moved).unwrap();
+            (h_own.join().unwrap(), (joined, from_moved))
+        });
+        let from_joined = noted(&joined).unwrap();
+        let in_boolean = crate::check_kept(&joined).unwrap_err().to_string();
         assert!(own.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{own}");
         assert_eq!([&from_moved, &from_joined, &in_boolean], [&own; 3]);
         // Once a check judged the body, later features are not told of the sweep.
         assert_eq!(noted(&joined), None);
-        assert_eq!(noted(&disc(4.99)), None);
+        assert_eq!(noted(&fitting), None);
     });
 }
 
@@ -878,9 +915,41 @@ fn a_controlled_sweep_takes_a_profile_drawn_part_way_along_its_path_as_its_start
     let cornered = [line, crate::PathSeg::Line { a: Vec3::new(-20.0, 15.0, 0.0), b: Vec3::new(10.0, 15.0, 0.0) }];
     let twist = crate::SweepOptions { twist: PI / 3.0, ..Default::default() };
     let scale = crate::SweepOptions { scale: 1.5, ..Default::default() };
-    for (what, path, ctl) in [("twisted", &smooth[..], &twist), ("scaled", &smooth[..], &scale), ("scaled round a corner", &cornered[..], &scale)] {
-        let want = smlib_sweeps::sweep_controlled(&at(-15.0), &tri, path, ctl).unwrap();
-        let got = smlib_sweeps::sweep_controlled(&at(0.0), &tri, path, ctl).unwrap();
+    let jobs = [("twisted", &smooth[..], &twist), ("scaled", &smooth[..], &scale), ("scaled round a corner", &cornered[..], &scale)];
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len() * 2).clamp(1, 6);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Body>>> = (0..jobs.len() * 2).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let tri = &tri;
+                let jobs = &jobs;
+                let next = &next;
+                let slots = &slots;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() * 2 {
+                                break;
+                            }
+                            let (_, path, ctl) = jobs[idx / 2];
+                            let y = if idx.is_multiple_of(2) { -15.0 } else { 0.0 };
+                            let b = smlib_sweeps::sweep_controlled(&at(y), tri, path, ctl).unwrap();
+                            *slots[idx].lock().unwrap() = Some(b);
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    for (ci, (what, _, _)) in jobs.iter().enumerate() {
+        let want = slots[ci * 2].lock().unwrap().take().unwrap();
+        let got = slots[ci * 2 + 1].lock().unwrap().take().unwrap();
         close(volume(&got), volume(&want), 1e-6, what);
         let (b, w) = (got.exact_bounds().unwrap(), want.exact_bounds().unwrap());
         assert!(b.min.dist(w.min) < 1e-6 && b.max.dist(w.max) < 1e-6, "{what}: {b:?} vs {w:?}");
@@ -2387,35 +2456,85 @@ fn a_drafted_rounded_rectangle_a_hair_off_xy_has_cone_corners_and_shells() {
     let taper = -2f64.to_radians();
     let corner = crate::DraftCorner::PreserveCurvature;
     let xy = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
-    let square = crate::extrude_tapered(&xy, &r, 30.0, 1.0, taper, corner).unwrap();
-    let kinds = surface_kinds(&square);
-    assert_eq!(kinds.iter().filter(|k| *k == "cone").count(), 4, "{kinds:?}");
-    let shelled = volume(&crate::shell(&square, &[Vec3::ZERO], 2.0).unwrap());
-    for eps in [1e-6, 1e-5, 1e-4, 1e-2] {
-        // Turned eps about x and moved off the origin.
-        let (c, s) = (eps.det_cos(), eps.det_sin());
-        let plane = Plane { origin: Vec3::new(5.0, -3.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, c, s) };
-        let b = crate::extrude_tapered(&plane, &r, 30.0, 1.0, taper, corner).unwrap();
-        assert_eq!(surface_kinds(&b), kinds, "eps {eps}");
-        close(volume(&b), volume(&square), 1e-9, "drafted housing");
-        // Standing on the sketch plane, 30 up its normal, within the 40 x 30 of the profile.
-        let n = plane.x.cross(plane.y);
-        for v in &b.record().vertices {
-            let d = Vec3::new(v.point[0], v.point[1], v.point[2]) - plane.origin;
-            let (along, x, y) = (d.dot(n), d.dot(plane.x), d.dot(plane.y));
-            assert!((-1e-6..=30.0 + 1e-6).contains(&along) && x.abs() <= 40.0 + 1e-6 && y.abs() <= 30.0 + 1e-6, "eps {eps}: {v:?}");
-        }
-        close(volume(&crate::shell(&b, &[Vec3::new(5.0, -3.0, 2.0)], 2.0).unwrap()), shelled, 1e-6, "shelled housing");
-    }
-    // With a straight foot, and with a hole drafted the other way, on a plane 1e-5 off XY.
-    let plane = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1e-5.det_cos(), 1e-5.det_sin()) };
-    let footed = crate::extrude_tapered_between(&plane, &r, 0.0, 30.0, 4.0, 1.0, taper, corner).unwrap();
-    let footed_xy = crate::extrude_tapered_between(&xy, &r, 0.0, 30.0, 4.0, 1.0, taper, corner).unwrap();
-    assert_eq!(surface_kinds(&footed), surface_kinds(&footed_xy));
-    close(volume(&footed), volume(&footed_xy), 1e-9, "footed housing");
+    let plane_e5 = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1e-5.det_cos(), 1e-5.det_sin()) };
     let holed = Region2 { outer: rounded_rectangle(80.0, 60.0, 6.0), holes: vec![Loop2::circle(Vec2::ZERO, 8.0)] };
-    let b = crate::extrude_tapered(&plane, &holed, 30.0, 1.0, taper, corner).unwrap();
-    let b_xy = crate::extrude_tapered(&xy, &holed, 30.0, 1.0, taper, corner).unwrap();
-    assert_eq!(surface_kinds(&b), surface_kinds(&b_xy));
-    close(volume(&b), volume(&b_xy), 1e-9, "holed housing");
+    let epses = [1e-6_f64, 1e-5, 1e-4, 1e-2];
+
+    enum Out {
+        Base(Vec<String>, f64, f64),
+        Eps(f64, Vec<String>, f64, f64),
+        Pair(Vec<String>, f64),
+    }
+    let slots: Vec<std::sync::Mutex<Option<Out>>> = (0..9).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).clamp(1, 8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let res = match i {
+                        0 => {
+                            let square = crate::extrude_tapered(&xy, &r, 30.0, 1.0, taper, corner).unwrap();
+                            let kinds = surface_kinds(&square);
+                            assert_eq!(kinds.iter().filter(|k| *k == "cone").count(), 4, "{kinds:?}");
+                            let v = volume(&square);
+                            let shelled = volume(&crate::shell(&square, &[Vec3::ZERO], 2.0).unwrap());
+                            Out::Base(kinds, v, shelled)
+                        }
+                        1..=4 => {
+                            let eps = epses[i - 1];
+                            let (c, s) = (eps.det_cos(), eps.det_sin());
+                            let plane = Plane { origin: Vec3::new(5.0, -3.0, 2.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, c, s) };
+                            let b = crate::extrude_tapered(&plane, &r, 30.0, 1.0, taper, corner).unwrap();
+                            let n = plane.x.cross(plane.y);
+                            for v in &b.record().vertices {
+                                let d = Vec3::new(v.point[0], v.point[1], v.point[2]) - plane.origin;
+                                let (along, x, y) = (d.dot(n), d.dot(plane.x), d.dot(plane.y));
+                                assert!(
+                                    (-1e-6..=30.0 + 1e-6).contains(&along) && x.abs() <= 40.0 + 1e-6 && y.abs() <= 30.0 + 1e-6,
+                                    "eps {eps}: {v:?}"
+                                );
+                            }
+                            let sh = volume(&crate::shell(&b, &[Vec3::new(5.0, -3.0, 2.0)], 2.0).unwrap());
+                            Out::Eps(eps, surface_kinds(&b), volume(&b), sh)
+                        }
+                        5 => {
+                            let b = crate::extrude_tapered_between(&plane_e5, &r, 0.0, 30.0, 4.0, 1.0, taper, corner).unwrap();
+                            Out::Pair(surface_kinds(&b), volume(&b))
+                        }
+                        6 => {
+                            let b = crate::extrude_tapered_between(&xy, &r, 0.0, 30.0, 4.0, 1.0, taper, corner).unwrap();
+                            Out::Pair(surface_kinds(&b), volume(&b))
+                        }
+                        7 => {
+                            let b = crate::extrude_tapered(&plane_e5, &holed, 30.0, 1.0, taper, corner).unwrap();
+                            Out::Pair(surface_kinds(&b), volume(&b))
+                        }
+                        8 => {
+                            let b = crate::extrude_tapered(&xy, &holed, 30.0, 1.0, taper, corner).unwrap();
+                            Out::Pair(surface_kinds(&b), volume(&b))
+                        }
+                        _ => break,
+                    };
+                    *slots[i].lock().unwrap() = Some(res);
+                }
+            });
+        }
+    });
+    let mut outs: Vec<Out> = slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect();
+    let Out::Base(kinds, sq_vol, shelled) = &outs[0] else { panic!("expected Out::Base") };
+    for out in &outs[1..=4] {
+        let Out::Eps(eps, k, v, sh) = out else { panic!("expected Out::Eps") };
+        assert_eq!(k, kinds, "eps {eps}");
+        close(*v, *sq_vol, 1e-9, "drafted housing");
+        close(*sh, *shelled, 1e-6, "shelled housing");
+    }
+    let (Out::Pair(fk, fv), Out::Pair(fxyk, fxyv)) = (&outs[5], &outs[6]) else { panic!("expected Out::Pair") };
+    assert_eq!(fk, fxyk);
+    close(*fv, *fxyv, 1e-9, "footed housing");
+    let (Out::Pair(hk, hv), Out::Pair(hxyk, hxyv)) = (&outs[7], &outs[8]) else { panic!("expected Out::Pair") };
+    assert_eq!(hk, hxyk);
+    close(*hv, *hxyv, 1e-9, "holed housing");
+    let _ = &mut outs;
 }

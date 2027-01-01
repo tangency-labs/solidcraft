@@ -43,11 +43,24 @@ fn tube(body: &Body, volume: f64, genus: usize) {
 
 #[test]
 fn closed_circle_sweeps_have_no_caps() {
-    for twist in [0.0, FRAC_PI_2, PI, TAU, -PI] {
-        let ctl = SweepOptions { twist, ..SweepOptions::default() };
-        let b = sweep_with(&profile_plane(), &square(4.0), &circle_path(), &ctl).unwrap();
-        tube(&b, 64.0 * TAU * 30.0, 1);
-    }
+    let twists = [0.0, FRAC_PI_2, PI, TAU, -PI];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).min(twists.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= twists.len() {
+                        break;
+                    }
+                    let ctl = SweepOptions { twist: twists[i], ..SweepOptions::default() };
+                    let b = sweep_with(&profile_plane(), &square(4.0), &circle_path(), &ctl).unwrap();
+                    tube(&b, 64.0 * TAU * 30.0, 1);
+                }
+            });
+        }
+    });
 }
 
 #[test]

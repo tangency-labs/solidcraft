@@ -751,20 +751,43 @@ mod tests {
     #[test]
     fn a_holes_wall_and_mouth_join_wherever_it_stands() {
         let (outer, hole, h) = (16.0, 10.0, 25.0);
-        for (o, axis) in [(Vec3::ZERO, Vec3::X), (Vec3::new(300.0, 400.0, 0.0), Vec3::X), (Vec3::new(700.0, 900.0, -200.0), Vec3::X)] {
-            let tool = cylinder(o - axis, axis, hole, h + 2.0).unwrap();
-            let part = crate::boolean(&cylinder(o, axis, outer, h).unwrap(), &tool, crate::BoolOp::Cut).unwrap().unwrap();
-            let faces = [face_at(&part, o + Vec3::Z * hole + axis * (h / 2.0)), face_at(&part, o + Vec3::Z * 13.0 + axis * h)];
-            for d in [2.0, -2.0] {
-                let (out, kept_apart) = offset_surface_with(&part, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
-                assert!(kept_apart.is_empty(), "{o:?} by {d}: {kept_apart:?}");
-                let r = hole - d;
-                let want = std::f64::consts::PI * (2.0 * r * (h + d) + outer * outer - r * r);
-                let area = measure(&out).unwrap().area;
-                assert!(rel(area, want) < 1e-9, "{o:?} by {d}: {area} vs {want}");
-                assert_eq!(out.face_count(), 2, "{o:?} by {d}");
+        let jobs: Vec<(Vec3, Vec3, f64)> =
+            [(Vec3::ZERO, Vec3::X), (Vec3::new(300.0, 400.0, 0.0), Vec3::X), (Vec3::new(700.0, 900.0, -200.0), Vec3::X)]
+                .into_iter()
+                .flat_map(|(o, axis)| [(o, axis, 2.0), (o, axis, -2.0)])
+                .collect();
+        let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 6);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let jobs = &jobs;
+                    let next = &next;
+                    std::thread::Builder::new()
+                        .stack_size(16 << 20)
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(o, axis, d)) = jobs.get(idx) else { break };
+                                let tool = cylinder(o - axis, axis, hole, h + 2.0).unwrap();
+                                let part = crate::boolean(&cylinder(o, axis, outer, h).unwrap(), &tool, crate::BoolOp::Cut).unwrap().unwrap();
+                                let faces = [face_at(&part, o + Vec3::Z * hole + axis * (h / 2.0)), face_at(&part, o + Vec3::Z * 13.0 + axis * h)];
+                                let (out, kept_apart) = offset_surface_with(&part, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
+                                assert!(kept_apart.is_empty(), "{o:?} by {d}: {kept_apart:?}");
+                                let r = hole - d;
+                                let want = std::f64::consts::PI * (2.0 * r * (h + d) + outer * outer - r * r);
+                                let area = measure(&out).unwrap().area;
+                                assert!(rel(area, want) < 1e-9, "{o:?} by {d}: {area} vs {want}");
+                                assert_eq!(out.face_count(), 2, "{o:?} by {d}");
+                            }
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
             }
-        }
+        });
     }
 
     /// Rows 7, 8, 10 and 25: a single face, and faces meeting smoothly (a tangent arc; a turn of
@@ -1280,25 +1303,41 @@ mod tests {
     fn an_imported_degree_12_loft_joined_c1_offsets_by_its_certified_net() {
         let base = crate::step_import(&elliptic_loft_step()).unwrap().bodies.remove(0).body;
         let d = -1.2;
-        for tol in [0.023] {
-            let off = offset_surface(&base, &[0], d, tol).unwrap();
-            assert_eq!(off.face_count(), 1);
-            let face = off.record().faces.first().unwrap().clone();
-            let [[u0, u1], [v0, v1]] = face.domain;
-            let uvs: Vec<[f64; 2]> =
-                (0..=20).flat_map(|i| (0..=20).map(move |j| [u0 + (u1 - u0) * f64::from(i) / 20.0, v0 + (v1 - v0) * f64::from(j) / 20.0])).collect();
-            let points = solidcore_ops::pcurve::surface_points(face.parameters(), &uvs).unwrap();
-            let (mut least, mut largest) = (f64::INFINITY, 0.0_f64);
-            for p in points {
-                let gap = base.closest_to_point(&[0], &[], p).unwrap().unwrap().distance;
-                least = least.min(gap);
-                largest = largest.max(gap);
-            }
-            assert!(
-                (least - d.abs()).abs() <= 1e-6 && (largest - d.abs()).abs() <= 1e-6,
-                "tolerance {tol}: the offset lies {least} to {largest} from the loft, not 1.2 ± 1e-6"
-            );
-        }
+        let tol = 0.023;
+        let off = offset_surface(&base, &[0], d, tol).unwrap();
+        assert_eq!(off.face_count(), 1);
+        let face = off.record().faces.first().unwrap().clone();
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let uvs: Vec<[f64; 2]> =
+            (0..=20).flat_map(|i| (0..=20).map(move |j| [u0 + (u1 - u0) * f64::from(i) / 20.0, v0 + (v1 - v0) * f64::from(j) / 20.0])).collect();
+        let points = solidcore_ops::pcurve::surface_points(face.parameters(), &uvs).unwrap();
+        let workers = std::thread::available_parallelism().map_or(2, usize::from).min(points.len()).clamp(1, 8);
+        let chunk_size = points.len().div_ceil(workers);
+        let (least, largest) = std::thread::scope(|scope| {
+            let handles: Vec<_> = points
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let base = &base;
+                    std::thread::Builder::new()
+                        .stack_size(16 << 20)
+                        .spawn_scoped(scope, move || {
+                            let (mut lo, mut hi) = (f64::INFINITY, 0.0_f64);
+                            for &p in chunk {
+                                let gap = base.closest_to_point(&[0], &[], p).unwrap().unwrap().distance;
+                                lo = lo.min(gap);
+                                hi = hi.max(gap);
+                            }
+                            (lo, hi)
+                        })
+                        .unwrap()
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).fold((f64::INFINITY, 0.0_f64), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+        });
+        assert!(
+            (least - d.abs()).abs() <= 1e-6 && (largest - d.abs()).abs() <= 1e-6,
+            "tolerance {tol}: the offset lies {least} to {largest} from the loft, not 1.2 ± 1e-6"
+        );
     }
 
     /// The offset sheet of the imported elliptical loft (degree 12, two spans joined `C1`), its
@@ -1324,13 +1363,47 @@ mod tests {
                 .fold((f64::INFINITY, 0.0_f64), |(lo, hi), g| (lo.min(g), hi.max(g)))
         };
         let started = std::time::Instant::now();
-        let again = offset_surface(&sheet, &[0], -1.0, 0.023).unwrap();
-        let (lo, hi) = gaps(&again, 0);
-        assert!((lo - 1.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6, "offset again: {lo} to {hi}");
-        let solid = crate::thicken(&sheet, -1.0, false).unwrap();
-        let inner = (0..solid.face_count()).max_by(|&a, &b| gaps(&solid, a).0.total_cmp(&gaps(&solid, b).0)).unwrap();
-        let (lo, hi) = gaps(&solid, inner);
-        assert!((lo - 1.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6, "thickened: {lo} to {hi}");
+        // Run offset_surface and thicken concurrently, and evaluate `gaps(&solid, face)` once per
+        // face instead of O(N) redundant evaluations inside `max_by`.
+        std::thread::scope(|scope| {
+            let h_offset = std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, || {
+                    let again = offset_surface(&sheet, &[0], -1.0, 0.023).unwrap();
+                    let (lo, hi) = gaps(&again, 0);
+                    assert!((lo - 1.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6, "offset again: {lo} to {hi}");
+                })
+                .unwrap();
+            let solid = crate::thicken(&sheet, -1.0, false).unwrap();
+            let face_count = solid.face_count();
+            let workers = std::thread::available_parallelism().map_or(2, usize::from).min(face_count).clamp(1, 8);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results: Vec<std::sync::Mutex<Option<(f64, f64)>>> = (0..face_count).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|inner_scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        std::thread::Builder::new()
+                            .stack_size(8 << 20)
+                            .spawn_scoped(inner_scope, || {
+                                loop {
+                                    let f = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if f >= face_count {
+                                        break;
+                                    }
+                                    *results[f].lock().unwrap() = Some(gaps(&solid, f));
+                                }
+                            })
+                            .unwrap()
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+            let (lo, hi) = results.into_iter().map(|m| m.into_inner().unwrap().unwrap()).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            assert!((lo - 1.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6, "thickened: {lo} to {hi}");
+            h_offset.join().unwrap();
+        });
         eprintln!("offset again and thickened in {:?}", started.elapsed());
     }
 
