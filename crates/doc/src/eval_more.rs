@@ -3783,7 +3783,7 @@ pub(super) fn replay_sheet_flange(
         choice.apply(&mut sheet, |edge| Ok(if *edge == choice.covering { covering } else { covered }), |expr| val(vals, expr, Kind::Length))?;
     }
     st.surface_sheets.set(i, sheet);
-    rebuild_surface_sheet(st, i)
+    rebuild_surface_sheet(st, i, &doc.units)
 }
 
 /// The corner choices `corners` of edge flange `src`, as a copy of it placed by `m` makes them. The
@@ -3918,7 +3918,7 @@ pub(super) fn replay_sheet_fold(
         }
     }
     for i in touched {
-        rebuild_surface_sheet(st, i)?;
+        rebuild_surface_sheet(st, i, &doc.units)?;
     }
     Ok(())
 }
@@ -4165,17 +4165,18 @@ impl<'a> SheetFront<'a> {
         if !st.surface_sheets.set(self.at, self.sheet) {
             return Err(DocError::Invalid("sheet".into()));
         }
-        rebuild_surface_sheet(st, self.at)
+        rebuild_surface_sheet(st, self.at, &self.doc.units)
     }
 }
 
 /// Builds a sheet made from surfaces again after a change to it, and puts its body in place, its
 /// faces named from what the sheet says each was made for (see `lineage::sheet_lineage`).
-fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
+/// A refused bead's lengths are in the design's `units`.
+fn rebuild_surface_sheet(st: &mut ModelState, i: usize, units: &str) -> Result<()> {
     let mut sk = st.surface_sheets.get(i).cloned().ok_or_else(|| DocError::Invalid("sheet".into()))?;
     // What the body's faces were made for, as the sheet last built it.
     let prev = std::mem::take(&mut sk.parts);
-    let solid = sk.build()?;
+    let solid = sk.build_in(units)?;
     // A tab or a flange can grow the flat under a field made before it: the field's holes are counted on the flat as it is now.
     if sk.perforations.iter().any(|p| crate::sheet::perforation_over_limit(&sk.regions, p)) {
         return Err(DocError::Invalid(crate::sheet::perforation_too_many()));
@@ -4373,7 +4374,7 @@ fn sheet_eval_ending(
             if !st.surface_sheets.set(i, next) {
                 return Err(DocError::Invalid("sheet".into()));
             }
-            rebuild_surface_sheet(st, i)
+            rebuild_surface_sheet(st, i, &doc.units)
         }
         FeatureKind::SheetFlange {
             edges,
@@ -4754,7 +4755,7 @@ fn sheet_eval_ending(
             }
             if !corners.is_empty() {
                 let prev = std::mem::take(&mut sk.parts);
-                let solid = sk.build()?;
+                let solid = sk.build_in(&doc.units)?;
                 sk.scaled = None;
                 let mut built = st.body(&before.body).cloned().ok_or_else(|| DocError::reselect(&before.body))?;
                 let depth = built.names.depth().unwrap_or(0).saturating_add(1);
@@ -4891,7 +4892,7 @@ fn sheet_eval_ending(
             let joints = sh.sheet.joints.len();
             sh.perforation_joints.push((f.id, joints));
             // Cut into the solid: the body is built again with the holes (#732).
-            if model { rebuild_surface_sheet(st, i) } else { Ok(()) }
+            if model { rebuild_surface_sheet(st, i, &doc.units) } else { Ok(()) }
         }
         FeatureKind::SheetHem { edges, length, gap, flip, body } => {
             let i = feature_sheet(doc, st, f)?.ok_or_else(|| no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component))?;
@@ -5025,7 +5026,7 @@ fn sheet_eval_ending(
             match <[(usize, crate::SurfaceSheet); 1]>::try_from(took) {
                 Ok([(i, sk)]) => {
                     st.surface_sheets.set(i, sk);
-                    rebuild_surface_sheet(st, i)
+                    rebuild_surface_sheet(st, i, &doc.units)
                 }
                 Err(took) if !took.is_empty() => Err(DocError::Invalid(sheet::TAB_SEVERAL.into())),
                 Err(_) => Err(first_error.unwrap_or_else(|| DocError::Invalid(sheet::TAB_OFF_SHEET.into()))),
@@ -5103,8 +5104,10 @@ fn sheet_eval_ending(
                 (Some(e), None) => val(vals, e, Kind::Angle)?,
                 (None, Some(e)) => {
                     let c = val(vals, e, Kind::Length)?;
-                    solidcraft_feature_sheet_metal::bead_flank_angle(d, w, c)
-                        .map_err(|_| DocError::Invalid(format!("a bead's crown width ({c}) must be at least 0 and less than its width ({w})")))?
+                    let len = |mm: f64| crate::sheet_surface_bead::length(mm, &doc.units);
+                    solidcraft_feature_sheet_metal::bead_flank_angle(d, w, c).map_err(|_| {
+                        DocError::Invalid(format!("a bead's crown width ({}) must be at least 0 and less than its width ({})", len(c), len(w)))
+                    })?
                 }
                 (None, None) => std::f64::consts::FRAC_PI_4,
             };
@@ -5138,7 +5141,7 @@ fn sheet_eval_ending(
                     crown_radius: rc,
                     end_length: el,
                 };
-                sk.check_new_bead(&bead, m, &mut notes)?;
+                sk.check_new_bead(&bead, m, &doc.units, &mut notes)?;
                 sk.beads.push(bead);
             }
             notes.dedup();
@@ -5159,7 +5162,7 @@ fn sheet_eval_ending(
                 }
                 sk.unfolded = !*refold;
             }
-            rebuild_surface_sheet(st, i)
+            rebuild_surface_sheet(st, i, &doc.units)
         }
         // Convert (#6748): the body becomes the folded sheet, and the model keeps the sheet.
         // Convert takes every face of the body but the skipped ones, or the faces picked and
@@ -5379,6 +5382,7 @@ fn takes_part(f: &Feature, targets: &[String], b: &ModelBody) -> bool {
 /// sheets' bodies cut; none, and nothing changed, for any other cut, which the generic path
 /// takes.
 pub(super) fn surface_prism_cut(
+    units: &str,
     f: &Feature,
     vals: &BTreeMap<String, Value>,
     st: &mut ModelState,
@@ -5585,7 +5589,7 @@ pub(super) fn surface_prism_cut(
         }
         handled.push(sk.body.clone());
         st.surface_sheets.set(i, sk);
-        rebuild_surface_sheet(st, i)?;
+        rebuild_surface_sheet(st, i, units)?;
     }
     Ok(handled)
 }
@@ -5654,7 +5658,7 @@ fn stops_inside(sk: &crate::SurfaceSheet, reach: &[Option<Aabb3>], plane: &Plane
 /// panel all that the drill's whole width does, at a slanted rim too (#41520). Each drill must
 /// meet one panel so and nothing else of the sheet. The sheets' bodies drilled; none, and nothing
 /// changed, for any other hole, which the generic path takes.
-pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super::HoleTool]) -> Result<Vec<String>> {
+pub(super) fn surface_hole_cut(units: &str, f: &Feature, st: &mut ModelState, tools: &[super::HoleTool]) -> Result<Vec<String>> {
     if tools.is_empty() || tools.len() > 10_000 {
         return Ok(Vec::new());
     }
@@ -5829,7 +5833,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
     for (i, sk) in plans {
         handled.push(sk.body.clone());
         st.surface_sheets.set(i, sk);
-        rebuild_surface_sheet(st, i)?;
+        rebuild_surface_sheet(st, i, units)?;
     }
     Ok(handled)
 }
@@ -5841,6 +5845,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
 /// a cut there does. The sheets' bodies it joined; none, and nothing changed, for any other join,
 /// which the generic path takes.
 pub(super) fn surface_sheet_join(
+    units: &str,
     f: &Feature,
     st: &mut ModelState,
     targets: &[String],
@@ -5945,14 +5950,14 @@ pub(super) fn surface_sheet_join(
         // that its zone's trim would take back).
         let area = |rs: &[Region2]| rs.iter().map(Region2::area).sum::<f64>();
         let mut built = out.clone();
-        built.build()?;
+        built.build_in(units)?;
         let added = regions.iter().map(Region2::area).sum::<f64>();
         if ((area(&built.regions) - area(&sk.regions)) - added).abs() > 1e-6 * added.max(1.0) {
             return Ok(Vec::new());
         }
         let body = out.body.clone();
         st.surface_sheets.set(i, out);
-        rebuild_surface_sheet(st, i)?;
+        rebuild_surface_sheet(st, i, units)?;
         return Ok(vec![body]);
     }
     Ok(Vec::new())

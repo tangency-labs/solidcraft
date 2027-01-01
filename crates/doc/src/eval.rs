@@ -45010,7 +45010,7 @@ fn eval_feature_kind(
             // A cut square through flat panels of sheets made from surfaces goes into their outlines.
             if *operation == Operation::Cut && matches!(f.kind, FeatureKind::Extrude { .. }) && !st.surface_sheets.is_empty() {
                 let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
-                let handled = more::surface_prism_cut(f, vals, st, &bodies, targets, constructor.as_ref())?;
+                let handled = more::surface_prism_cut(&doc.units, f, vals, st, &bodies, targets, constructor.as_ref())?;
                 if !handled.is_empty() {
                     apply_beside_sheet_cut(doc, st, f, tools, *operation, targets, &handled)?;
                     unchanged(st, warning);
@@ -45024,7 +45024,7 @@ fn eval_feature_kind(
                 && to_body.is_empty()
                 && matches!(f.kind, FeatureKind::Extrude { .. })
                 && !st.surface_sheets.is_empty()
-                && !more::surface_sheet_join(f, st, targets, constructor.as_ref())?.is_empty()
+                && !more::surface_sheet_join(&doc.units, f, st, targets, constructor.as_ref())?.is_empty()
             {
                 return Ok(());
             }
@@ -45213,7 +45213,7 @@ fn eval_feature_kind(
             let (tools, cut_slots) = hole_feature_tools(doc, vals, st, f, &mut report, spotted.then_some((spots.as_slice(), dir)))?;
             // A drill square through a flat panel of a sheet made from surfaces the hole cuts goes
             // into its outline, and one along the panel into its rim is a bore of it.
-            let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(f, st, &tools)? };
+            let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(&doc.units, f, st, &tools)? };
             let tools: Vec<Traced> = tools.into_iter().map(|tool| tool.traced).collect();
             // Whether the cut left every body as it was (read from the exact bodies, below).
             let mut removed_nothing = false;

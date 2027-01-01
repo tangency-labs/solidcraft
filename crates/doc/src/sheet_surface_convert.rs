@@ -6906,8 +6906,14 @@ impl SurfaceSheet {
     }
 
     /// Lays the sheet out again after a change to it, and builds its body: the folded sheet, or
-    /// its flat while it is unfolded.
+    /// its flat while it is unfolded. A refused bead's lengths are in millimetres: where the sheet
+    /// may have beads and the refusal is shown, call [`Self::build_in`] with the design's unit.
     pub fn build(&mut self) -> Result<Body> {
+        self.build_in("mm")
+    }
+
+    /// [`Self::build`], a refused bead's lengths written in the design's `units`.
+    pub fn build_in(&mut self, units: &str) -> Result<Body> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let tol = ring_tol(&dev);
         if let Some(m) = dev.loops.iter().find(|m| !ring_closes(m.distance, m.angle, tol)) {
@@ -7022,14 +7028,14 @@ impl SurfaceSheet {
         let modelled = |fold: Option<&Fold>| {
             let footprints = match fold {
                 _ if self.beads.is_empty() || !self.perforations.iter().any(|p| p.model) => Vec::new(),
-                Some(fold) => crate::sheet_surface_bead::footprints(self, fold)?,
-                None => crate::sheet_surface_bead::footprints(self, &fold_onto(&self.sheet, &dev, &self.places)?)?,
+                Some(fold) => crate::sheet_surface_bead::footprints(self, fold, units)?,
+                None => crate::sheet_surface_bead::footprints(self, &fold_onto(&self.sheet, &dev, &self.places)?, units)?,
             };
             crate::sheet_surface_perforation::modelled_holes(self, &dev, &footprints)
         };
         let (mut body, mut keys) = match &folded {
             Some(folded) => {
-                let forms = crate::sheet_surface_bead::forms(self, &solid_pieces, folded)?;
+                let forms = crate::sheet_surface_bead::forms(self, &solid_pieces, folded, units)?;
                 let holes = modelled(Some(folded))?;
                 crate::sheet_surface_fold::lapped_solid(
                     &self.sheet,

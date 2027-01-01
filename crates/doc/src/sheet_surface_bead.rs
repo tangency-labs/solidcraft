@@ -23,11 +23,28 @@ use solidcraft_feature_sheet_metal::{
 };
 use solidcraft_kernel::{EdgeSpec, FaceSpec, SurfSpec};
 
+use crate::display_units::{first_digit_decimals, format_length, unit_scale};
 use crate::sheet_surface::Piece;
 use crate::{DocError, Result, SurfaceSheet};
 
 /// Most beads on one sheet.
 pub const MAX_BEADS: usize = 200;
+
+/// A length of `mm` in a bead's message, in the design's `units` with the unit beside it: to 4
+/// decimals, or as many more as show its first digit, so a tiny length never reads as 0.
+pub(crate) fn length(mm: f64, units: &str) -> String {
+    const DECIMALS: u8 = 4;
+    const MOST: u8 = 8;
+    let (scale, unit) = unit_scale(units);
+    let value = mm * scale;
+    if value == 0.0 || !value.is_finite() {
+        return format_length(mm, units, DECIMALS);
+    }
+    match first_digit_decimals(value, DECIMALS, MOST) {
+        Some(decimals) => format_length(mm, units, decimals),
+        None => format!("{value:.4e} {unit}"),
+    }
+}
 
 /// A bead on a sheet, in its panel's chart (see the module notes).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,40 +105,50 @@ impl SurfaceBead {
         Some(Loop2 { segs: vec![Seg2::Line { a: p0, b: p1 }, Seg2::Line { a: p1, b: p2 }, Seg2::Line { a: p2, b: p3 }, Seg2::Line { a: p3, b: p0 }] })
     }
 
-    /// The kernel's refusal of this bead, in words: what would fit.
-    fn refused(&self, why: BeadRefusal) -> DocError {
+    /// The kernel's refusal of this bead, in words: what would fit, its lengths in the design's
+    /// `units`.
+    fn refused(&self, why: BeadRefusal, units: &str) -> DocError {
+        let len = |mm: f64| length(mm, units);
         DocError::Invalid(match why {
             BeadRefusal::NotFinite => "a bead needs finite sizes on a sheet of positive thickness".into(),
             BeadRefusal::NoLength => "a bead's centreline has no length".into(),
             BeadRefusal::NotPositive => format!(
                 "a bead needs a depth, a width and an end length above 0 (depth {}, width {}, end length {})",
-                self.depth, self.width, self.end_length
+                len(self.depth),
+                len(self.width),
+                len(self.end_length)
             ),
             BeadRefusal::Angle { angle } => format!("a bead's flanks need an angle between 0° and 90° (got {:.3}°)", angle.to_degrees()),
-            BeadRefusal::Radius => format!("a bead's radii must be at least {} mm", solidcraft_feature_sheet_metal::MIN_BEAD_RADIUS),
+            BeadRefusal::Radius => format!("a bead's radii must be at least {}", len(solidcraft_feature_sheet_metal::MIN_BEAD_RADIUS)),
             BeadRefusal::GentleBend { rise } => format!(
-                "a bead's gentlest bend rises only {rise:e} mm, too little to build: make its flanks or its end ramps steeper, or its radii larger"
+                "a bead's gentlest bend rises only {}, too little to build: make its flanks or its end ramps steeper, or its radii larger",
+                len(rise)
             ),
             BeadRefusal::ShallowFlanks { angle, min_depth } => format!(
-                "a bead {} deep is too shallow for its radii at {:.3}°: at least {min_depth:.4} deep, or smaller radii",
-                self.depth,
-                angle.to_degrees()
+                "a bead {} deep is too shallow for its radii at {:.3}°: at least {} deep, or smaller radii",
+                len(self.depth),
+                angle.to_degrees(),
+                len(min_depth)
             ),
             BeadRefusal::ShallowRamps { angle } => format!(
                 "a bead {} deep is too shallow for its radii on its end ramps ({:.3}°): lengthen the end length or make the radii smaller",
-                self.depth,
+                len(self.depth),
                 angle.to_degrees()
             ),
-            BeadRefusal::NoCrown { angle, min_width } => {
-                format!("a bead {} wide leaves no crown at {:.3}°, {} deep: at least {min_width:.4} wide", self.width, angle.to_degrees(), self.depth)
-            }
+            BeadRefusal::NoCrown { angle, min_width } => format!(
+                "a bead {} wide leaves no crown at {:.3}°, {} deep: at least {} wide",
+                len(self.width),
+                angle.to_degrees(),
+                len(self.depth),
+                len(min_width)
+            ),
             BeadRefusal::TooShort { length, min_length } => {
-                format!("a bead {length:.4} long is too short for its two end ramps: at least {min_length:.4}")
+                format!("a bead {} long is too short for its two end ramps: at least {}", len(length), len(min_length))
             }
-            BeadRefusal::Crease { off } => format!("a bead's crease could not be traced (off by {off:e} mm)"),
+            BeadRefusal::Crease { off } => format!("a bead's crease could not be traced (off by {})", len(off)),
             BeadRefusal::Unplaced => "a bead's panel has no place on the folded sheet".into(),
             BeadRefusal::CrownWidth { crown_width, width } => {
-                format!("a bead's crown width ({crown_width}) must be at least 0 and less than its width ({width})")
+                format!("a bead's crown width ({}) must be at least 0 and less than its width ({})", len(crown_width), len(width))
             }
             BeadRefusal::Undecided => "not supported yet: a bead beside an outline the kernel cannot place it against".into(),
         })
@@ -158,13 +185,13 @@ pub(crate) struct Form {
 }
 
 /// The folded solid's forms, one for each of the sheet's beads, after each is checked against
-/// what the development leaves of its panel.
-pub(crate) fn forms(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], fold: &Fold) -> Result<Vec<Form>> {
+/// what the development leaves of its panel. A refusal gives its lengths in `units`.
+pub(crate) fn forms(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], fold: &Fold, units: &str) -> Result<Vec<Form>> {
     let t = sk.sheet.thickness;
     let mut out = Vec::with_capacity(sk.beads.len());
     for (bead, b) in sk.beads.iter().enumerate() {
-        sk.check_bead(b, pieces, fold, None, &mut Vec::new())?;
-        let form = fold.bead_form(&b.record(), t).map_err(|why| b.refused(why))?;
+        sk.check_bead(b, pieces, fold, None, units, &mut Vec::new())?;
+        let form = fold.bead_form(&b.record(), t).map_err(|why| b.refused(why, units))?;
         let open = open_loop(form.open);
         let faces = form
             .faces
@@ -193,13 +220,13 @@ pub(crate) fn forms(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], fold: &Fold)
 
 /// The footprint in the flat of each of `sk`'s beads on `fold`, the sheet's fold (as its form
 /// leaves its panel's cell open, see [`Form::open`]): what the holes of a perforation cut into the
-/// solid keep clear of (#732), folded or laid flat.
-pub(crate) fn footprints(sk: &SurfaceSheet, fold: &Fold) -> Result<Vec<Region2>> {
+/// solid keep clear of (#732), folded or laid flat. A refusal gives its lengths in `units`.
+pub(crate) fn footprints(sk: &SurfaceSheet, fold: &Fold, units: &str) -> Result<Vec<Region2>> {
     let t = sk.sheet.thickness;
     sk.beads
         .iter()
         .map(|b| {
-            let form = fold.bead_form(&b.record(), t).map_err(|why| b.refused(why))?;
+            let form = fold.bead_form(&b.record(), t).map_err(|why| b.refused(why, units))?;
             Ok(Region2 { outer: Loop2 { segs: open_loop(form.open) }, holes: Vec::new() })
         })
         .collect()
@@ -213,18 +240,20 @@ fn open_loop([c0, c1, c2, c3]: [Vec2; 4]) -> Vec<Seg2> {
 impl SurfaceSheet {
     /// Bead `b` in the flat as a flat pattern is read (see [`SurfaceSheet::shown`]): its
     /// footprint, its centreline, its crown, and how a note along it is written.
-    pub fn bead_outline(&self, b: &SurfaceBead) -> Result<BeadOutline> {
+    /// A refusal gives its lengths in the design's `units`.
+    pub fn bead_outline(&self, b: &SurfaceBead, units: &str) -> Result<BeadOutline> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let fold = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
-        fold.bead_outline(&b.record(), self.sheet.thickness, true).map_err(|why| b.refused(why))
+        fold.bead_outline(&b.record(), self.sheet.thickness, true).map_err(|why| b.refused(why, units))
     }
 
     /// Where a note `height` high along bead `b` stands in the flat as a flat pattern is read (see
-    /// [`SurfaceSheet::shown`]): its anchor and its angle (radians).
-    pub fn bead_note(&self, b: &SurfaceBead, height: f64) -> Result<(Vec2, f64)> {
+    /// [`SurfaceSheet::shown`]): its anchor and its angle (radians). A refusal gives its
+    /// lengths in the design's `units`.
+    pub fn bead_note(&self, b: &SurfaceBead, height: f64, units: &str) -> Result<(Vec2, f64)> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let fold = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
-        fold.bead_note(&b.record(), self.sheet.thickness, true, height).map_err(|why| b.refused(why))
+        fold.bead_note(&b.record(), self.sheet.thickness, true, height).map_err(|why| b.refused(why, units))
     }
 
     /// Where a straight sketch line from `a` to `b`, drawn on the plane through `origin` with unit
@@ -249,24 +278,26 @@ impl SurfaceSheet {
 
     /// Checks a new bead `b` as [`SurfaceSheet::check_bead`] does, laying the sheet out first;
     /// `notes` gets what lies within `margin` of it, and how far it goes past the usual forming
-    /// limits.
-    pub(crate) fn check_new_bead(&self, b: &SurfaceBead, margin: f64, notes: &mut Vec<String>) -> Result<()> {
+    /// limits. Both give their lengths in the design's `units`.
+    pub(crate) fn check_new_bead(&self, b: &SurfaceBead, margin: f64, units: &str, notes: &mut Vec<String>) -> Result<()> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new())?.geometry;
         let fold = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
-        self.check_bead(b, &pieces, &fold, Some(margin), notes)
+        self.check_bead(b, &pieces, &fold, Some(margin), units, notes)
     }
 
     /// Whether bead `b` can be pressed: on a planar panel, its footprint inside what the
     /// development leaves of that panel, clear of the sheet's edges, its cuts, its bends'
     /// zones, its recesses and the other beads. With a `margin`, `notes` gets what lies closer
     /// than that, and how far the bead goes past the usual forming limits.
+    /// Lengths are given in the design's `units`.
     pub(crate) fn check_bead(
         &self,
         b: &SurfaceBead,
         pieces: &[(Piece, Region2)],
         fold: &Fold,
         margin: Option<f64>,
+        units: &str,
         notes: &mut Vec<String>,
     ) -> Result<()> {
         let t = self.sheet.thickness;
@@ -275,7 +306,7 @@ impl SurfaceSheet {
             return Err(DocError::Invalid("not supported yet: a bead on a rolled or free-form panel".into()));
         }
         let bead = b.record();
-        let against = |l: &Loop2, near: f64| solidcraft_feature_sheet_metal::bead_against(&bead, t, l, near).map_err(|why| b.refused(why));
+        let against = |l: &Loop2, near: f64| solidcraft_feature_sheet_metal::bead_against(&bead, t, l, near).map_err(|why| b.refused(why, units));
         // What lies in the flat, moved into the panel's chart: a planar panel's chart and the
         // flat differ by a rigid move, which moves every curve exactly.
         let back = fold.placement(b.panel).map(|m| m.inverse()).ok_or_else(|| DocError::Invalid("a bead's panel has no place in the flat".into()))?;
@@ -348,14 +379,15 @@ impl SurfaceSheet {
             return Err(DocError::Invalid("a bead must lie on the material of one panel".into()));
         }
         if let Some(m) = margin {
+            let len = |mm: f64| length(mm, units);
             if let Some(what) = hits(m)? {
-                notes.push(format!("a bead lies within {m} mm of {what}"));
+                notes.push(format!("a bead lies within {} of {what}", len(m)));
             }
             if b.depth > b.width / 3.0 + 1e-9 {
-                notes.push(format!("a bead {} deep is deeper than a third of its width ({:.4})", b.depth, b.width / 3.0));
+                notes.push(format!("a bead {} deep is deeper than a third of its width ({})", len(b.depth), len(b.width / 3.0)));
             }
             if b.depth > 3.0 * t + 1e-9 {
-                notes.push(format!("a bead {} deep is deeper than 3 × the sheet's thickness ({:.4})", b.depth, 3.0 * t));
+                notes.push(format!("a bead {} deep is deeper than 3 × the sheet's thickness ({})", len(b.depth), len(3.0 * t)));
             }
         }
         Ok(())
