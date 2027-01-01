@@ -75,7 +75,8 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: Read
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
 /// 5: the import keeps the shapes of the parts the file gives alternatives of.
 /// 6: bodies keep the names the file gives their colours.
-const MAGIC: &[u8; 8] = b"SCSTEPI6";
+/// 7: flat faces written as B-splines are planes, so an import kept before that is read again.
+const MAGIC: &[u8; 8] = b"SCSTEPI7";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());

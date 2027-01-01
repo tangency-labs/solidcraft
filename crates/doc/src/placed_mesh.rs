@@ -142,6 +142,29 @@ impl ModelBody {
         true
     }
 
+    /// Make the mesh the view draws this body from, and its box, on the thread that built the body
+    /// rather than on the window's. For drawing only: the body stays the solid it is.
+    pub fn make_drawn(&self) {
+        let q = crate::display_quality::current();
+        if q != crate::display_quality::DisplayQuality::Normal {
+            let _ = self.plan_mesh_at(q);
+        }
+        let _ = self.mesh_bounds();
+    }
+
+    /// This body, `old` moved by `transform`, drawn from `old`'s display mesh moved where that is
+    /// made already: a moved solid is not meshed again to be drawn.
+    #[must_use]
+    pub fn drawn_from(self, old: &ModelBody, transform: &crate::Mat) -> Self {
+        if old.mesh.get().is_some()
+            && let Some(placed) = PlacedMesh::new(old, transform)
+            && let Ok(mesh) = placed.mesh()
+        {
+            let _ = self.mesh.ready.set(mesh);
+        }
+        self
+    }
+
     /// [`ModelBody::mesh`] without keeping a placement's moved copy with the body: for a one-off
     /// reader (a thumbnail), which must not leave every placed part's triangles in memory.
     pub fn mesh_uncached(&self) -> kernel::Result<Arc<Mesh>> {
@@ -159,7 +182,8 @@ pub(super) struct PlacedMesh {
     body: Body,
     mesh: Arc<MeshCell>,
     /// The box of `mesh`, unmoved ([`ModelBody::reference_bounds`]).
-    bounds: OnceLock<solidcraft_geom::Aabb3>,
+    /// Shared by every placement, as the mesh is: the box goes over all its points.
+    bounds: Arc<OnceLock<solidcraft_geom::Aabb3>>,
     /// The definition's display plans and their meshes by display quality (its own cells):
     /// each placement draws them moved, so a part is planned once however often it is placed.
     plans: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
@@ -217,7 +241,7 @@ impl PlacedMesh {
             Some(original) => Self {
                 body: original.body.clone(),
                 mesh: original.mesh.clone(),
-                bounds: OnceLock::new(),
+                bounds: original.bounds.clone(),
                 plans: original.plans.clone(),
                 plan_meshes: original.plan_meshes.clone(),
                 running_on: original.running_on.clone(),
@@ -228,7 +252,7 @@ impl PlacedMesh {
             None => Self {
                 body: source.body.clone(),
                 mesh: source.mesh.clone(),
-                bounds: OnceLock::new(),
+                bounds: source.bounds.clone(),
                 plans: source.plan.clone(),
                 plan_meshes: source.plan_mesh.clone(),
                 running_on: source.running_on.clone(),
@@ -324,6 +348,7 @@ impl PlacedMesh {
             edge_faces: source.edge_faces.clone(),
             seams: source.seams.clone(),
             smooth_edges: source.smooth_edges.clone(),
+            tangent_edges: source.tangent_edges.clone(),
             sharp_edges: source.sharp_edges.clone(),
         }
     }
@@ -1133,6 +1158,9 @@ mod tests {
         for p in &placed {
             let (mesh, m) = p.mesh_in_place();
             assert!(Arc::ptr_eq(&mesh, &own), "the definition's mesh, not a copy");
+            let _ = p.reference_bounds();
+            let box_of = |b: &ModelBody| b.mesh_placement.as_ref().map(|m| m.bounds.clone()).unwrap();
+            assert!(Arc::ptr_eq(&box_of(p), &source.bounds) && source.mesh_bounds_made(), "its box worked out once for all copies");
             assert!(!p.mesh_bounds_made());
             let bounds = p.mesh_bounds();
             assert!(p.mesh_bounds_made() && p.clone().mesh_bounds_made(), "worked out once, shared by its clones");

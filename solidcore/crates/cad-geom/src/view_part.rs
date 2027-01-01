@@ -81,6 +81,17 @@ impl ViewVolume {
         }
     }
 
+    /// The same view through a picture `by` times as wide and as high round the same middle.
+    #[must_use]
+    pub fn widened(&self, by: [f64; 2]) -> ViewVolume {
+        let [w, h] = self.half;
+        let [x, y] = by;
+        ViewVolume {
+            half: [w * x, h * y],
+            ..*self
+        }
+    }
+
     /// The same view of everything moved: `point` says where a point goes and `direction` where a
     /// direction does, both of one rigid map. A placed copy is looked at in its definition's own
     /// frame this way, where its box is tight however the copy is turned.

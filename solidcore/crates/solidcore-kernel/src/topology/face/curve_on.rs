@@ -5,7 +5,8 @@
 //! The curve is on the surface by the kernel's simple coincidence check
 //! ([`crate::surface::surface::Surface::simple_coincidence_checker`], the one the B-rep's
 //! coincidence validator runs on an edge and a face), with every sampled point of the interval
-//! within the tolerance of the surface and the curve tangent to it there. It is inside the trim
+//! within the tolerance of the surface and the curve tangent to it there; across a closed
+//! surface's seam each sample is dropped by itself. It is inside the trim
 //! by the kernel's classification of each part of the interval against the face's boundary
 //! (`classify_interval_on_face`): each part is in the face or on
 //! an edge of it, none outside.
@@ -13,10 +14,16 @@
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::solution_array::SolutionType;
+use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::solution_array::{SolutionArray, SolutionType};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
+use crate::math::{Point2, EFF_ZERO};
+use crate::nurbs::knots::Side;
 use crate::query::brep::BrepFaceServices;
+use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
+use crate::surface::surface::Surface;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::face::{p1, p2};
 use crate::topology::{Brep, FaceId};
@@ -69,13 +76,16 @@ pub fn curve_lies_on_face(
             &mut services,
         )?
     };
-    let Some(found) = found else {
-        return Ok(false);
-    };
-    if found.solution_type != SolutionType::RangeOfValues
-        || found.start.solution_value > tol
-        || found.end.solution_value > tol
-    {
+    let coincident = found.is_some_and(|found| {
+        found.solution_type == SolutionType::RangeOfValues
+            && found.start.solution_value <= tol
+            && found.end.solution_value <= tol
+    });
+    // The check walks from the middle of the interval to its ends, each sample dropped from the
+    // surface parameters of the last. Across a closed surface's seam that walk can stop at the
+    // wrong side of it, as it does for a curve whose middle lies on the seam, so a no is
+    // asked again of each sample by itself.
+    if !coincident && !samples_lie_on_surface(k, b, f, &surface, &domain, curve, &interval, tol)? {
         return Ok(false);
     }
     Ok(
@@ -85,13 +95,67 @@ pub fn curve_lies_on_face(
     )
 }
 
+/// Whether every sample of `curve` over `interval`, as many as the coincidence check takes and
+/// evenly spaced, lies within `tol` of `surface`, the surface of face `f`, over `domain`, with the
+/// curve tangent to it there. Each is dropped to the surface by a global solve, with no guess.
+#[allow(clippy::too_many_arguments)]
+fn samples_lie_on_surface(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    surface: &Surface,
+    domain: &Extent2d,
+    curve: &Curve,
+    interval: &Extent1d,
+    tol: f64,
+) -> Result<bool> {
+    let steps = 2 * (curve.degree()? + 5);
+    let mut services = BrepFaceServices::new(b);
+    for step in 0..=steps {
+        let t = interval.evaluate(step as f64 / steps as f64);
+        let at = curve.evaluate(k, t, 1, true, true)?;
+        let (Some(point), Some(tangent)) = (at.first(), at.get(1)) else {
+            return Ok(false);
+        };
+        let mut nearest = SolutionArray::new();
+        surface.global_point_solve_into_with_context(
+            k,
+            Some(CacheObject::Surface(f)),
+            None,
+            &mut services,
+            domain,
+            SolverOperation::Minimize,
+            *point,
+            tol,
+            None,
+            SolutionRequested::Single,
+            &mut nearest,
+        )?;
+        let Some(nearest) = nearest.as_slice().first() else {
+            return Ok(false);
+        };
+        if nearest.start.solution_value > tol {
+            return Ok(false);
+        }
+        let uv = Point2::new(nearest.start.param(0)?, nearest.start.param(1)?);
+        let normal = surface.evaluate_normal(k, uv, Side::Right, Side::Right)?;
+        if tangent.dot(normal).abs() >= COINCIDENT_TANGENT_SINE * tangent.length().max(EFF_ZERO) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::curve::arc_of::arc_of_circle;
+    use crate::curve::ellipse::Ellipse;
     use crate::curve::line::Line;
+    use crate::eval::Frame;
     use crate::math::Point3;
-    use crate::primitive::api_primitives::create_box;
+    use crate::primitive::api_primitives::{create_box, create_cylinder};
     use crate::topology::brep::p1 as brep1;
 
     /// The faces of a 10 by 20 by 30 box at the origin that the segment `p` to `q` lies on.
@@ -143,6 +207,43 @@ mod tests {
             0,
             "tilted off the top"
         );
+    }
+
+    /// An arc of a cylinder's wall 0.6 radians long, turned round the wall: over the seam (at 0)
+    /// with its middle on it, a hair beside it, off the middle, and away from it. It lies on the
+    /// wall every time, and on neither end. Moved 0.001 out of the wall, it never does.
+    #[test]
+    fn an_arc_across_a_cylinder_s_seam_lies_on_the_wall() {
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 30.0).unwrap();
+        let faces = brep1::faces(&b, None).unwrap();
+        let mut held = |radius: f64, start: f64| {
+            let circle = Frame {
+                origin: [0.0, 0.0, 12.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            };
+            let arc = arc_of_circle(&circle, radius, [start, start + 0.6]).unwrap();
+            let arc = Curve::from(Ellipse::arc(&k, &arc).unwrap());
+            let interval = arc.natural_interval();
+            faces
+                .iter()
+                .filter(|f| curve_lies_on_face(&k, &mut b, **f, &arc, interval, 1.0e-6).unwrap())
+                .count()
+        };
+        for start in [
+            -0.3,
+            -0.3 + 1.0e-9,
+            -0.3 - 1.0e-9,
+            -0.45,
+            -0.15,
+            -0.5,
+            0.0,
+            1.2,
+        ] {
+            assert_eq!(held(10.0, start), 1, "from {start}");
+            assert_eq!(held(10.001, start), 0, "from {start}, off the wall");
+        }
     }
 
     #[test]

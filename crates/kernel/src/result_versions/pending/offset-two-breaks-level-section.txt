@@ -1,1 +1,0 @@
-offset: a level face cut along a spline wall with two breaks almost on top of each other meets it in a curve without the piece between them, instead of being refused (#37607)

@@ -72,12 +72,16 @@ fn start(path: String, job: Job) -> Running {
     {
         let (tx, rx) = std::sync::mpsc::channel();
         let design = path.clone();
-        let Job { mut copy, formats, writer, flat_faces, language } = job;
-        let spawned = std::thread::Builder::new().name("also-export".into()).spawn(move || {
+        let started = crate::worker::spawn_job("also-export", (job, tx), move |(job, tx)| {
+            let Job { mut copy, formats, writer, flat_faces, language } = job;
             let _language = solidcraft_ui_text::scope(&language);
             let _ = tx.send(solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer, flat_faces));
         });
-        Running { path, done: spawned.ok().map(|_| rx), waiting: None }
+        if let Err(((job, tx), error)) = started {
+            // Said like any failed export: the files beside the design are still the last save's.
+            let _ = tx.send(solidcraft_engine::cmd::also_export::not_started(&job.copy, &path, &job.formats, &error));
+        }
+        Running { path, done: Some(rx), waiting: None }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -114,7 +118,7 @@ fn take_up(app: &mut SolveApp, wait: bool) {
                 },
                 None => None,
             };
-            // `None`: the worker could not start or stopped, and wrote nothing.
+            // `None`: the worker stopped, and wrote nothing.
             for failed in finished.iter().flatten().filter(|e| e.error.is_some()) {
                 report_failure(app, failed);
             }

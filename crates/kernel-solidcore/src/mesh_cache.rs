@@ -84,6 +84,7 @@ pub(crate) fn bytes(m: &Mesh) -> usize {
         + m.edge_faces.iter().map(|f| f.len() * 4 + 24).sum::<usize>()
         + m.seams.len()
         + m.smooth_edges.len()
+        + m.tangent_edges.len()
         + m.sharp_edges.len()
 }
 

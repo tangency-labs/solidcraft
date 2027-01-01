@@ -7,6 +7,7 @@ use solidcraft_doc::sketch_pmi::SketchPmi;
 
 use super::annotation::{dimension_text, json};
 use super::annotation_check::{kind_of, status_fix};
+use super::annotation_coverage::{Recorder, checked};
 use super::drawing_dimension::status_words;
 use crate::schema::annotation::{CheckFinding, CheckKind, CheckedRecord, ItemResult, ReferenceResult};
 use crate::{Result, Session};
@@ -34,6 +35,7 @@ pub(super) fn items(s: &Session, component: Option<u64>) -> Result<Vec<ItemResul
                 sketch: Some(d.sketch),
                 component: d.component,
                 record: json(&d.dimension)?,
+                inspection: None,
                 text: d.dimension.kind.value().map(|value| dimension_text(&d.dimension, value, scale)),
                 references: faces
                     .into_iter()
@@ -49,10 +51,14 @@ pub(super) fn items(s: &Session, component: Option<u64>) -> Result<Vec<ItemResul
 }
 
 /// As `annotation.check` finds what is wrong with them.
-pub(super) fn findings(s: &Session, component: Option<u64>) -> Vec<CheckFinding> {
-    of(s, component)
-        .filter_map(|d| {
-            let (kind, why) = attention(&d)?;
+pub(super) fn findings(s: &Session, component: Option<u64>, mut report: Option<&mut Recorder>) -> Result<Vec<CheckFinding>> {
+    let mut findings = Vec::new();
+    for d in of(s, component) {
+        let issue = attention(&d);
+        if let Some(r) = &mut report {
+            r.dimension(s, d.component, None, Some(d.sketch), &d.dimension.id, checked(issue.as_ref().map(|f| f.0))?)?;
+        }
+        if let Some((kind, why)) = issue {
             let off = "take its tolerance or role off with sketch.dimension_tolerance";
             let fix = match kind {
                 CheckKind::Lost => format!("undo the change that took the faces it measures, or {off}"),
@@ -61,7 +67,8 @@ pub(super) fn findings(s: &Session, component: Option<u64>) -> Vec<CheckFinding>
                 _ => status_fix(kind, "dimension"),
             };
             let object = CheckedRecord { kind: "dimension".into(), id: d.dimension.id.into() };
-            Some(CheckFinding { kind, object, plane: None, sketch: Some(d.sketch), component: d.component, why, fix })
-        })
-        .collect()
+            findings.push(CheckFinding { kind, object, plane: None, sketch: Some(d.sketch), component: d.component, why, fix });
+        }
+    }
+    Ok(findings)
 }
