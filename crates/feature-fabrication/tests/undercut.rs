@@ -681,6 +681,24 @@ fn a_ring_lying_flat_comes_free() {
     about(&report, [1973.92, 1973.92, 0.0, 0.0, 0.0, 0.0, 0.0]);
 }
 
+/// A ball of radius 10 and a block of 2 × 2 × 1 over its middle.
+#[test]
+fn a_tiny_undercut_on_a_ball_is_only_possible() {
+    let body = join_apart(&[sphere(v(0.0, 0.0, 0.0), 10.0).unwrap(), block([-1.0, -1.0, 15.0], [2.0, 2.0, 1.0])]).unwrap().unwrap();
+    let report = check(&body, Z);
+    let [ball] = faces(&report, |f| f.area.unwrap() > 100.0)[..] else { panic!("{report:#?}") };
+    let ball = &report.faces[ball];
+    // Under the block lies ∬ 10 / √(100 - x² - y²) over its 2 × 2, which is 4 + (8 / 3) / 200 = 4.013 and
+    // next to nothing more. That is 0.32% of the ball's 400 π.
+    near(ball.possible, 4.013, 0.05);
+    assert_eq!((ball.undercut, ball.error), (0.0, None));
+    near(ball.side_a, 200.0 * PI - 4.013, 6.3);
+    // The block's underside is flat, and all of it is over the ball.
+    let under = faces(&report, |f| f.undercut > 0.0);
+    let [under] = under[..] else { panic!("{report:#?}") };
+    near(report.faces[under].undercut, 4.0, 1e-9);
+}
+
 #[test]
 fn a_ball_on_a_post_shades_the_plate() {
     let body = ball_on_a_post();
@@ -956,6 +974,31 @@ fn a_limit_spent_on_the_error_pass_is_told() {
     let hole = faces(&short, |f| f.undercut > 0.0);
     assert_eq!(hole.len(), 1);
     assert_eq!((short.faces[hole[0]].approximate, short.faces[hole[0]].error), (true, None));
+}
+
+/// The same with a curved face, which the coarser pass reads anew. The limits are parts of what the
+/// whole check takes, so they stay right when that changes: some end the finer pass, which leaves faces
+/// unchecked, and the later ones the coarser pass, at the least the last one, a step short of all.
+#[test]
+fn a_limit_spent_on_the_coarser_pieces_is_told() {
+    let body = ball_on_a_post();
+    let full = check(&body, Z);
+    let (mut in_fine, mut in_coarse) = (0, 0);
+    for limit in (1..16).map(|part| full.steps * part / 16).chain([full.steps - 1]) {
+        let short = checked(&body, Z, Some(limit));
+        assert!(short.limit_reached, "{limit}");
+        if faces(&short, |f| f.reason.is_some()).is_empty() {
+            in_coarse += 1;
+            assert_eq!(totals(&short), totals(&full), "{limit}");
+            assert!(short.faces.iter().all(|f| f.error == (!f.approximate).then_some(0.0)), "{limit}: {short:#?}");
+        } else {
+            in_fine += 1;
+            assert_eq!(in_coarse, 0, "{limit}");
+        }
+    }
+    // The coarser pass is asked for about half as many lines across the ball as the finer one, and both take
+    // most of their steps for those.
+    assert!(in_fine > 1 && in_coarse > 1, "{in_fine}, {in_coarse}");
 }
 
 /// Cells across each parameter of a face that rays are sent from.

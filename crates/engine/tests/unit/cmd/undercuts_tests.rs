@@ -262,6 +262,39 @@ fn a_ball_is_clear() {
     near(&ball["free_tolerance_mm"], 0.2, 1e-9);
 }
 
+/// A ball of radius 10 with a post of radius 1 out of its top, and a cap of radius 2 on that.
+#[test]
+fn a_tiny_undercut_on_a_ball_is_a_possible_one() {
+    let mut s = crate::session();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 5], "axis": "Z", "radius": 1, "height": 10.5, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 15], "axis": "Z", "radius": 2, "height": 1, "operation": "join"}));
+    let r = check(&mut s, json!({}));
+    let list = |r: &Value, key: &str| r[key].as_array().cloned().unwrap_or_default();
+    // Of the ball the zone between the radii 1 and 2 is under the cap: 2π × 10 (√99 - √96) = 9.545, which
+    // is 0.76% of it.
+    let [ball] = &list(&r, "possible_undercuts")[..] else { panic!("{r}") };
+    near(&ball["area_mm2"], 9.545, 0.1);
+    assert!(ball["face_area_mm2"].as_f64().is_some_and(|a| a > 1200.0) && ball["error_estimate_mm2"].is_null(), "{r}");
+    // Stuck for sure are the cap's underside, π (2² - 1²), and the post, 2π × (15 - √99) = 31.73.
+    let stuck = list(&r, "undercuts");
+    assert!(stuck.len() == 2 && stuck.iter().all(|f| f["face"] != ball["face"]), "{r}");
+    near(&r["areas_mm2"]["undercut"], 41.16, 0.41);
+    assert_eq!((r["complete"].clone(), r["clear"].clone()), (json!(true), json!(false)), "{r}");
+
+    // One step short of all, the limit ends the work on the errors: what was found stays.
+    let steps = r["steps"].as_u64().unwrap_or_default();
+    let short = check(&mut s, json!({"max_steps": steps - 1}));
+    assert_eq!(
+        (short["limit_reached"].clone(), short["complete"].clone(), short["clear"].clone()),
+        (json!(true), json!(false), json!(false)),
+        "{short}"
+    );
+    assert_eq!((short["unchecked"].clone(), short["areas_mm2"].clone()), (json!([]), r["areas_mm2"].clone()), "{short}");
+    let found = [list(&short, "undercuts"), list(&short, "possible_undercuts")].concat();
+    assert!(found.len() == 3 && found.iter().all(|f| f["approximate"] == json!(false) || f["error_estimate_mm2"].is_null()), "{short}");
+}
+
 #[test]
 fn a_spent_limit_is_never_clear() {
     let r = check(&mut plain(), json!({"max_steps": 1}));

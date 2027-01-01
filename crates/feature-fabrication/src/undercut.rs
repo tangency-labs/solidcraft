@@ -62,10 +62,14 @@ const COARSE_TURN: f64 = 2.0 * PIECE_TURN;
 /// How much further along the pull a face must lie to block another where one of them is a piece,
 /// as a part of how far the pieces may lie off.
 const PIECE_HEIGHT: f64 = 0.1;
-/// The most pieces a curved face is read in, and the most triangles they are cut from, about 38 MB
-/// of corners. A ball takes about 4,000.
+/// The most pieces a curved face is read in, and the most triangles they are cut from: 38 MB of them,
+/// and up to 63 MB of corners while they are made. A ball takes about 4,000, and one of 2.2 m radius
+/// not yet more than this.
 const MOST_PIECES: usize = 262_144;
-/// The most pieces of all curved faces of a body together, which are held at once.
+/// The most pieces of all curved faces of a body together, which are held at once. Each takes about
+/// 250 bytes, and 500 more while the body is shaded, for how it is seen and its place in the grid:
+/// about 0.8 GB for as many as this. In the coarser pass the finer pieces are still held, so with as
+/// many again there it is about 1 GB.
 const MOST_PIECES_BODY: usize = 1_048_576;
 /// The steps that a line across a curved face counts as. The kernel takes 0.06 to 0.3 ms to cut
 /// one to the face's outline, where a million steps take about 6 ms: this counts each as the slowest.
@@ -695,7 +699,7 @@ fn judged(s: &Shaded, area: f64, faces: &[Face], face: &Face) -> FaceUndercut {
 fn weigh(entry: &mut FaceUndercut, error: f64) {
     entry.error = Some(error);
     if entry.undercut <= error {
-        entry.possible = std::mem::take(&mut entry.undercut);
+        entry.possible += std::mem::take(&mut entry.undercut);
     }
 }
 
@@ -985,6 +989,11 @@ mod tests {
             let (real, maybe) = if possible { (0.0, undercut) } else { (undercut, 0.0) };
             assert_eq!(got, FaceUndercut { undercut: real, possible: maybe, error: Some(0.3), ..entry(undercut) });
         }
+        // What was possible before stays so. Both are told by the one place and the same faces.
+        let before = || FaceUndercut { possible: 1.0, ..entry(0.25) };
+        let mut got = before();
+        weigh(&mut got, 0.3);
+        assert_eq!(got, FaceUndercut { undercut: 0.0, possible: 1.25, error: Some(0.3), ..before() });
     }
 
     /// What the two passes said of one face of 10 mm²: free on side A over `free`, the rest

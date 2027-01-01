@@ -74,7 +74,8 @@ pub struct UndercutFace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UncheckedReason {
-    /// The face or one of its edges can't be read, or its outline has a gap.
+    /// The face or one of its edges can't be read, or its outline has a gap; or it is a curved face
+    /// that would need too many flat pieces, by itself or with the body's others.
     Unreadable,
     /// Its outline doesn't match its surface or its area, or what could be read of a curved face
     /// doesn't add up to it.
@@ -122,8 +123,9 @@ pub struct Undercuts {
     pub sealed: Vec<usize>,
     /// The faces, or parts of faces, that could not be judged.
     pub unchecked: Vec<UncheckedFace>,
-    /// "Free" means free down to this size, in mm: 0.004, but on the faces in `coarser_faces`.
-    /// Beside a sharp inner corner or a round face a wider strip of a wall can be missed.
+    /// "Free" means free down to this size, in mm, always 0.004. It is the finest promise, not one
+    /// for the whole body: for each face in `coarser_faces` only the size given there holds, so read
+    /// both. Beside a sharp inner corner or a round face a wider strip of a wall can be missed.
     pub free_tolerance_mm: f64,
     /// The faces with some free area where "free" is coarser than that: cones, balls, rings and
     /// free-form faces with 0.2 or a little more, what lies near them, and tall walls that lean a

@@ -38,7 +38,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", 
          behind_unchecked | work_limit}], free_tolerance_mm, \
          coarser_faces: [{face, free_tolerance_mm}], steps, limit_reached, complete, clear. \
          Reports what no parting surface can release. A part can be free here and still lock in a mold split at a flat plane. \
-         Free means free down to `free_tolerance_mm`, and on each face in `coarser_faces` only down to the size given there: these are cones, balls, rings and free-form faces, \
+         Free means free down to `free_tolerance_mm`. That is the finest promise, always 0.004, not one for the whole body: on each face in `coarser_faces` free is only \
+         promised down to the size given there, so read that list too. In it are cones, balls, rings and free-form faces, \
          what lies near them, and tall walls that lean a little. One with nothing free isn't listed there. It is not a proof. Beside a sharp inner corner or a round face a wider strip of a wall can be missed. \
          A face, or a part of a curved face, counts as running along the pull only within 0.000001 radians, so with a pull slightly off, one side of an upright wall can be an undercut: \
          give `pull` with all its digits. \
@@ -46,6 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", 
          An undercut under 1% of a cone, ball, ring or free-form face is listed there too, as the areas of such a face are always approximate. \
          `approximate` areas come with `error_estimate_mm2`, an estimate and not a bound. \
          It is null when it could not be worked out, and on every cone, ball, ring and free-form face: beside the line where such a face turns over, a few percent of it can be told as free where they are stuck. \
+         A curved face that would need too many flat pieces, such as a whole ball of several metres, is listed under `unchecked` as `unreadable`. \
          `max_steps` ends a long check early and lists the rest under `unchecked`. Use it from a script, where nobody can press Stop. The faces' own areas and boxes are read first and are not counted, \
          so a body of many thousand faces can take some seconds whatever the limit. \
          Then all faces are read before the first one is judged, and that counts, for a cone, ball, ring or free-form face with millions of steps: \
