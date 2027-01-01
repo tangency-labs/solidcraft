@@ -1359,6 +1359,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
         "ui.living_hinge.bend_axis" | "ui.living_hinge.clip" => Role::ComboBox,
+        "ui.rib_thickness_side" => Role::ComboBox,
         "Radius" if command == "joint.rack_pinion" => Role::Label,
         "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
         "Automatic size" | "Reverse" | "Other side" | "All Lines" | "Mirror" => Role::CheckBox,
@@ -1826,7 +1827,7 @@ fn mesh_convert_sends_replace_source_only_when_unticked() {
 form_case!(axis_two_planes, "construct.axis.two_planes", []);
 form_case!(point_along_path, "construct.point.along_path", ["Position (0 to 1)"]);
 form_case!(angle_plane, "construct.plane.at_angle", ["Angle"]);
-form_case!(path_plane, "construct.plane.along_path", ["Position (0 to 1)"]);
+form_case!(path_plane, "construct.plane.along_path", ["Position (0 to 1)", "Distance"]);
 form_case!(split, "solid.split_body", []);
 form_case!(scale, "solid.scale", ["Type", "Scale factor"]);
 
@@ -2158,7 +2159,7 @@ fn scale_about_follows_the_features_before_it() {
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
-form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
+form_case!(rib, "solid.rib", ["Direction", "Thickness", "ui.rib_thickness_side", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 
 /// Extend ends is opt-in (#13019): a new Rib or Web starts with it off, so it builds as before
 /// unless it is ticked.
@@ -2167,7 +2168,7 @@ fn a_new_rib_starts_with_extend_ends_off() {
     let h = Harness::new();
     for command in ["solid.rib", "solid.web"] {
         let d = Dialog::for_command(&h.app, command).unwrap();
-        assert!(matches!(&d.kind, Kind::Rib { extend: false, .. }), "{command}");
+        assert!(matches!(&d.kind, Kind::Rib { extend: false, thickness_side: 0, .. }), "{command}");
     }
 }
 
@@ -2295,7 +2296,7 @@ fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
     }
 }
 
-form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
+form_case!(web, "solid.web", ["Direction", "Thickness", "ui.rib_thickness_side", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
     cell_grid,
@@ -9261,4 +9262,38 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     for note in report {
         eprintln!("Viewport registration: {note}");
     }
+}
+
+/// A parameter change moves the open face off its saved point, and its nearest point is on the
+/// edge it shares with the side face: Edit Feature sent that point, and OK with nothing changed
+/// opened the side face instead.
+#[test]
+fn edit_ok_keeps_a_shells_open_face_after_it_moved() {
+    let mut h = Harness::new();
+    for (name, value) in [("L", "100 mm"), ("Y0", "5 mm")] {
+        h.app.run("parameters.add", json!({"name":name,"expression":value})).unwrap();
+    }
+    h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,5],"p1":[100,25]})).unwrap();
+    h.app.run("sketch.constraint.horizontal_vertical", json!({"points":["origin","l1.start"],"mode":"vertical"})).unwrap();
+    for (entities, kind, value) in
+        [(json!(["origin", "l1.start"]), "vertical", "Y0"), (json!(["l1"]), "length", "L"), (json!(["l4"]), "length", "20 mm")]
+    {
+        h.app.run("sketch.dimension", json!({"entities":entities,"type":kind,"value":value})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"S","distance":"20 mm","operation":"new","body_name":"Bar"})).unwrap();
+    let shell = h.app.run("solid.shell", json!({"faces":[[100,15,10]],"thickness":"2 mm","body":"Bar"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("parameters.change", json!({"name":"L","expression":"150 mm"})).unwrap();
+    h.app.run("parameters.change", json!({"name":"Y0","expression":"15 mm"})).unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    // Open at the end: 150 x 20 x 20 less a cavity of 148 x 16 x 16.
+    let open_end = 150.0 * 20.0 * 20.0 - 148.0 * 16.0 * 16.0;
+    assert!((volume(&mut h) - open_end).abs() < 1e-3, "{}", volume(&mut h));
+    h.app.edit_feature(shell);
+    h.frames(6);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(6);
+    assert!(h.app.dialog.is_none(), "OK closes the window");
+    assert!((volume(&mut h) - open_end).abs() < 1e-3, "the same face stays open: {}", volume(&mut h));
 }

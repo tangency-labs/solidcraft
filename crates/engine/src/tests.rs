@@ -1913,6 +1913,7 @@ fn edge_picks_on_bodies_apart_keep_the_body_they_lie_on() {
 
 mod sheet_cut_into_relief;
 mod sheet_extrude_cut_beside_relief;
+mod sheet_relief_corner_loose;
 mod sketch_face_plane_saved;
 
 /// The halves of a split box share the edges along the cut: a pick on one is refused naming both
@@ -3843,6 +3844,7 @@ mod turned_ball_parts_saved;
 mod rings_ends_apart_saved;
 
 mod arc_and_rim_chamfer_saved;
+mod arc_smooth_round_saved;
 mod ball_corner_delete_saved;
 mod ball_post_rim_round_saved;
 mod ball_seam_on_loose_edge;
@@ -3873,6 +3875,7 @@ mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
+mod chamfered_slot_seam_saved;
 mod chord_g2_band_features;
 mod coaxial_tori_rounds_saved;
 mod coil_touches_rod_saved;
@@ -3887,6 +3890,7 @@ mod copied_hole_wall_piece_saved;
 mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
 mod cove_round_past_strip_saved;
+mod crossed_rods_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod cube_hair_notch_saved;
@@ -3897,6 +3901,7 @@ mod cut_a_hair_off_two_ways;
 mod cut_join_copies;
 mod cut_round_press_pull_saved;
 mod cylinder_join_lost_saved;
+mod cylinder_parts_saved;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
 mod drafted_octagon_shell_saved;
@@ -3909,12 +3914,14 @@ mod extend_up_to_bodies_saved;
 mod extend_up_to_longer_saved;
 mod extended_split_thicken_saved;
 mod fillet_cone_run_out_saved;
+mod fillet_corner_beside_a_round_saved;
 mod fillet_ends_on_round_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_keep_edges_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
+mod fillet_recess_corner_saved;
 mod fillet_reduce_failed;
 mod fillet_rib_top_and_foot_saved;
 mod fillet_rim_touching_a_foot_saved;
@@ -3931,6 +3938,7 @@ mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
+mod hair_offset_cut_saved;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
 mod hole_wider_than_pocket_saved;
@@ -3964,6 +3972,7 @@ mod leg_foot_cut_saved;
 mod loft_between_sizes_saved;
 mod loft_connector_after_a_gap_saved;
 mod loft_rail_shell_saved;
+mod loft_rails_level_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_shell_inside_out_saved;
@@ -4054,6 +4063,7 @@ mod seam_point_follows_height_saved;
 mod sheet_takes_moved_end;
 mod shell_a_duct_whose_quick_try_gaps;
 mod shell_bar_across_edge_saved;
+mod shell_bars_that_part_at_their_ends;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_both_hollow_touching_saved;
@@ -4089,6 +4099,7 @@ mod split_copies;
 mod split_face_past_a_sharp_corner_saved;
 mod split_openings_shelled_saved;
 mod split_part_passed_by_saved;
+mod split_picks;
 mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
@@ -4098,8 +4109,10 @@ mod stitch_face_history_saved;
 mod stitch_mirrored_nose_saved;
 mod stitch_overlapping_solids_saved;
 mod stitch_squeezed_corner_saved;
+mod stl_coarse_chord;
 mod surface_fillet_arch_saved;
 mod surface_fillet_shelf_saved;
+mod surface_loft_tangent_ends_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
@@ -4121,6 +4134,7 @@ mod torus_round_used_saved;
 mod torus_seam_touched_saved;
 mod touching_holes_saved;
 mod transform_face_through_saved;
+mod trim_further_side;
 mod trim_past_a_sharp_corner_saved;
 mod trim_three_kept_end_saved;
 mod tspline_sheets_saved;
@@ -7426,6 +7440,126 @@ fn section_lengths_are_in_the_design_units() {
     assert!((only_cut(&s).0.z - 5.0).abs() < 1e-9, "{:?}", only_cut(&s));
 }
 
+/// In an inch design the commands read a formula's bare numbers in mm, where a bare number alone is in
+/// inches (#43834). Scripts rely on both, so that waits for the versioned rule (#23215): a section, a
+/// Thickness limit and an inserted profile are what they were.
+#[test]
+fn a_scripts_formula_without_a_unit_reads_as_before_in_an_inch_design() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
+    run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": "1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (i, (text, mm)) in [("0.25", 6.35), ("1/4", 0.25), ("p + 1/8", 3.3), ("1/4 in", 6.35)].into_iter().enumerate() {
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": text, "slice": text}));
+        assert!((only_cut(&s).0.z - mm).abs() < 1e-9, "{text}: {:?}", only_cut(&s));
+        assert!(s.section_slices.values().all(|t| (t - mm).abs() < 1e-9), "{text}: {:?}", s.section_slices);
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "offset": text}));
+        assert!((r["origin"][2].as_f64().unwrap() + mm).abs() < 1e-9, "{text}: {r}");
+        run(&mut s, "inspect.thickness", json!({"min": text, "edge_margin": text}));
+        let limits = match s.analysis {
+            Some(crate::SurfaceAnalysis::Thickness { min, edge_margin, .. }) => (min, edge_margin),
+            _ => panic!("no thickness analysis"),
+        };
+        assert!((limits.0 - mm).abs() < 1e-9 && (limits.1 - mm).abs() < 1e-9, "{text}: {limits:?}");
+        let bar = json!({"profile": {"kind": "bar", "width": text, "height": "1 in"}});
+        let r = run(&mut s, "frame.profile.properties", bar.clone());
+        assert!((r["width"].as_f64().unwrap() - mm).abs() < 1e-9, "{text}: {r}");
+        let mut beside = bar;
+        beside["at"] = json!([100 * i, 0]);
+        let r = run(&mut s, "frame.profile.insert", beside);
+        assert!((r["section"]["width"].as_f64().unwrap() - mm).abs() < 1e-9, "{text}: {r}");
+    }
+}
+
+/// A section that follows a plane keeps its offset as text and reads it again at every rebuild, with
+/// its bare numbers in mm. The window sends what is typed in an inch design with its unit
+/// (`typed_length_text`), so the cut stays a quarter of an inch from the plane: after another change, a
+/// change of `p` and of the design's units, and when the design is opened again. An offset given
+/// without a unit, by a script or in an older design, stays in mm.
+#[test]
+fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
+    let design = || {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+        run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": "1"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "0.5", "name": "Mid"}));
+        s
+    };
+    let follow = |offset: &str| json!({"plane": "Mid", "follow": true, "save": "S", "offset": offset});
+    // How far below the plane, 12.7 mm up, the cut is on show and in the saved section.
+    let below = |s: &Session| (12.7 - only_cut(s).0.z, 12.7 - s.doc.saved_sections[0].planes[0].origin.z);
+    let at = |s: &Session, want: f64, when: &str| {
+        let (shown, saved) = below(s);
+        assert!((shown - want).abs() < 1e-9 && (saved - want).abs() < 1e-9, "{when}: {shown}, {saved}, not {want}");
+    };
+    let kept = |s: &Session| s.doc.saved_sections[0].planes[0].attachment.as_ref().unwrap().offset.clone();
+    // The offset, as it is kept, and its length when `p` is 1/8 in, then 1/2 in (`n` stays 2).
+    for (offset, text, first, then) in [
+        ("0.25", "0.25 in", 6.35, 6.35),
+        ("1/4", "(1/4) * 1 in", 6.35, 6.35),
+        ("=1/4", "(1/4) * 1 in", 6.35, 6.35),
+        ("n / 8", "(n / 8) * 1 in", 6.35, 6.35),
+        ("p", "p", 3.175, 12.7),
+        ("p + 1/8", "p + 1/8 in", 6.35, 15.875),
+        ("p + 1", "p + 1 in", 28.575, 38.1),
+        ("2 * p", "2 * p", 6.35, 25.4),
+        ("max(p, 1/4 in)", "max(p, 1/4 in)", 6.35, 12.7),
+        ("max(p, 0)", "max(p, 0)", 3.175, 12.7),
+    ] {
+        let mut s = design();
+        assert_eq!(s.typed_length_text(offset).as_deref(), Some(text), "{offset}");
+        run(&mut s, "inspect.section", follow(text));
+        assert_eq!(kept(&s), text, "{offset}");
+        at(&s, first, offset);
+        run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": "1", "width": "1", "height": "1"}));
+        at(&s, first, &format!("{offset} after another change"));
+        let mut opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut opened, "inspect.section.show", json!({"section": "S"}));
+        at(&opened, first, &format!("{offset} opened again"));
+        run(&mut opened, "parameters.change", json!({"name": "p", "expression": "1/2"}));
+        at(&opened, then, &format!("{offset} with p at 1/2 in"));
+        run(&mut opened, "document.units", json!({"units": "mm"}));
+        run(&mut opened, "parameters.change", json!({"name": "p", "expression": "12.7 mm"}));
+        at(&opened, then, &format!("{offset} in a millimetre design"));
+    }
+
+    // No place for the unit, now or at another `n`.
+    let mut s = design();
+    for offset in ["max(p, 1/4)", "p + (n - 2) / 8", "p + if(gt(n, 100), 1, 0)"] {
+        assert_eq!(s.typed_length_text(offset), None, "{offset}");
+    }
+
+    // Without a unit: in mm, now and later, given by a script or saved by an older version.
+    for (offset, first, then, typed) in
+        [("1/4", 0.25, 0.25, "(1/4) * 1 mm"), ("p + 1/8", 3.3, 12.825, "p + 1/8 mm"), ("max(p, 21/4)", 5.25, 12.7, "(max((p / 1 mm), 21/4)) * 1 mm")]
+    {
+        run(&mut s, "inspect.section", follow(offset));
+        assert_eq!(kept(&s), offset);
+        at(&s, first, &format!("a script's {offset}"));
+        let mut old = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut old, "inspect.section.show", json!({"section": "S"}));
+        at(&old, first, &format!("an old {offset}"));
+        // Typed again as the dialog shows it, it is where it was.
+        assert_eq!(old.kept_length_text(offset, "mm"), typed);
+        assert_eq!(old.typed_length_text(typed).as_deref(), Some(typed));
+        run(&mut old, "inspect.section", follow(typed));
+        at(&old, first, &format!("an old {offset} saved again"));
+        run(&mut old, "parameters.change", json!({"name": "p", "expression": "1/2"}));
+        at(&old, then, &format!("an old {offset} with p at 1/2 in"));
+    }
+
+    // A millimetre design keeps the text as it was typed.
+    let mut s = design();
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    assert_eq!(s.typed_length_text("p + 1/8").as_deref(), Some("p + 1/8"));
+    run(&mut s, "inspect.section", follow("p + 1/8"));
+    assert_eq!(kept(&s), "p + 1/8");
+    at(&s, 3.3, "a millimetre design");
+}
+
 /// Each plane of a section has its own flip: flipping one leaves the others as they are, and a
 /// plane added at a face's outward plane cuts nothing more until it moves in, then cuts the
 /// corner both planes hide.
@@ -8609,6 +8743,24 @@ fn attached_section_picks_one_of_two_outputs_of_the_same_pattern() {
     let a = s.doc.saved_sections[0].planes[0].attachment.as_ref().unwrap();
     assert_eq!(a.support.output.as_ref(), Some(&name));
     assert!(!a.stale);
+}
+
+/// `save_plane` is refused, with the view and the saved section left as they were, when there is
+/// nothing for the plane to take the place of.
+#[test]
+fn save_plane_names_a_plane_of_the_saved_section_being_saved() {
+    let mut s = Session::default();
+    run(&mut s, "inspect.section", json!({"plane":"XY","at":10,"save":"One"}));
+    let before = (s.doc.saved_sections.clone(), s.section[0].origin.z);
+    for params in [
+        json!({"replace":1,"plane":{"origin":[0,0,20],"normal":[0,0,1]},"save_plane":1}),
+        json!({"replace":1,"plane":{"origin":[0,0,20],"normal":[0,0,1]},"save":"One","save_plane":2}),
+        json!({"replace":1,"plane":{"origin":[0,0,20],"normal":[0,0,1]},"save":"Other","save_plane":1}),
+        json!({"box":{"min":[0,0,0],"max":[10,10,10]},"save":"One","save_plane":1}),
+    ] {
+        assert!(s.execute("inspect.section", &params).is_err(), "{params}");
+        assert_eq!((s.doc.saved_sections.clone(), s.section[0].origin.z), before, "{params}");
+    }
 }
 
 #[test]
@@ -15101,8 +15253,11 @@ fn a_chamfer_wider_than_its_step_keeps_the_foot_only_when_asked() {
 /// - a rail 4 wide and 30 high, 20 long, chamfered 5: 12 x 20 = 240 of 2400;
 /// - two such plates in one chamfer (blended apart): 240 each, and said once;
 /// - a step 25 wide and 1.082 high on a 50 x 30 x 10 block, with a pin of radius 0.806 and height
-///   4 on it at x = 22.584, chamfered 1.837: the chamfer starts at x = 23.163, under the pin. The
-///   whole triangle 1.837^2 / 2 x 30 comes off below the step's top, and the pin stays.
+///   4 on it at x = 22.584, chamfered 1.837: the chamfer starts at x = 23.163, under the pin, and
+///   stops on the pin's wall. The triangle 1.837^2 / 2 x 30 comes off below the step's top,
+///   except the volume straight under the pin past x = 23.163: with r = 0.806,
+///   a = 23.163 - 22.584 = 0.579, and s = sqrt(r^2 - a^2),
+///   int_a^r 2 (u - a) sqrt(r^2 - u^2) du = (2 / 3) s^3 - a (r^2 acos(a / r) - a s) = 0.016112 mm^3.
 ///
 /// A chamfer that fits its faces says nothing, also one exactly as wide as a face: the plate
 /// chamfered 4 (4 x 4 / 2 x 20 = 160) and the rail's edge chamfered 1 (1 x 1 / 2 x 60 = 30).
@@ -15121,7 +15276,10 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
         bx([0.0, 0.0, 10.0], [25.0, 30.0, 1.082], "join"),
         ("solid.cylinder", json!({"radius": 0.806, "height": 4, "base": [22.584, 15, 11.082], "operation": "join"})),
     ];
-    let pin_left = 15_811.5 + PI * 0.806 * 0.806 * 4.0 - 1.837 * 1.837 / 2.0 * 30.0;
+    let (r, a) = (0.806_f64, 23.163 - 22.584);
+    let s = (r * r - a * a).sqrt();
+    let under_pin = (2.0 / 3.0) * s * s * s - a * (r * r * (a / r).det_acos() - a * s);
+    let pin_left = 15_811.5 + PI * r * r * 4.0 - 1.837 * 1.837 / 2.0 * 30.0 + under_pin;
     for (what, part, edges, distance, want, warns) in [
         ("both faces narrower", &rail, json!([[30, 28, 20]]), 9.0, 66_480.0, true),
         ("plate", &plate, json!([[25, 10, 4]]), 5.0, 1760.0, true),
@@ -19872,6 +20030,573 @@ fn a_null_hole_direction_in_a_deferred_run_reads_the_design_after_the_edits_befo
         s.set_defer_edit_refreshes(false);
         assert!(r.as_ref().is_err_and(|e| e.to_string().contains("no face at the hole's position")), "deferred {deferred}: {r:?}");
     }
+}
+
+/// #33320: deferring refreshes across a mixed run of `parameters.change`, `timeline.edit`, and
+/// `timeline.delete` evaluates the design once and matches executing the same 12 steps one by one
+/// (bodies, volumes, names, parameters, timeline, undo history).
+#[test]
+fn deferred_mixed_param_edit_delete_evaluates_once_and_matches_step_by_step() {
+    let build = |s: &mut Session| {
+        for (name, expr) in [("p1", "10 mm"), ("p2", "12 mm"), ("p3", "14 mm"), ("p4", "16 mm")] {
+            run(s, "parameters.add", json!({"name": name, "expression": expr}));
+        }
+        let b1 = run(s, "solid.box", json!({"length": "p1", "width": "p2", "height": "p3", "body_name": "Base"}))["feature"].as_u64().unwrap();
+        let b2 = run(
+            s,
+            "solid.box",
+            json!({"length": "p4", "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "Block2"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let b3 =
+            run(s, "solid.box", json!({"length": 8, "width": 8, "height": 8, "corner": [80, 0, 0], "operation": "new_body", "body_name": "Block3"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let b4 =
+            run(s, "solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [120, 0, 0], "operation": "new_body", "body_name": "Block4"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let d1 =
+            run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [160, 0, 0], "operation": "new_body", "body_name": "Drop1"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let d2 =
+            run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "body_name": "Drop2"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let d3 =
+            run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [240, 0, 0], "operation": "new_body", "body_name": "Drop3"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        (b1, b2, b3, b4, d1, d2, d3)
+    };
+    let mut coalesced = Session::default();
+    let (b1, b2, b3, b4, d1, d2, d3) = build(&mut coalesced);
+    let mut reference = Session::default();
+    let (rb1, rb2, rb3, rb4, rd1, rd2, rd3) = build(&mut reference);
+    assert_eq!((b1, b2, b3, b4, d1, d2, d3), (rb1, rb2, rb3, rb4, rd1, rd2, rd3));
+
+    let steps: Vec<(&str, Value)> = vec![
+        ("parameters.change", json!({"name": "p1", "expression": "15 mm"})),
+        ("timeline.edit", json!({"feature": b3, "set": {"height": "11"}})),
+        ("timeline.delete", json!({"feature": d1})),
+        ("parameters.change", json!({"name": "p2", "expression": "18 mm"})),
+        ("timeline.edit", json!({"feature": b4, "set": {"length": "9"}})),
+        ("parameters.change", json!({"name": "p3", "expression": "20 mm"})),
+        ("timeline.delete", json!({"feature": d2})),
+        ("timeline.edit", json!({"feature": b3, "set": {"width": "13"}})),
+        ("parameters.change", json!({"name": "p4", "expression": "22 mm"})),
+        ("timeline.delete", json!({"feature": d3})),
+        ("timeline.edit", json!({"feature": b4, "set": {"height": "12"}})),
+        ("parameters.change", json!({"name": "p1", "expression": "25 mm"})),
+    ];
+    assert_eq!(steps.len(), 12);
+
+    let evals_before = coalesced.evaluation_count();
+    for (i, (cmd, params)) in steps.iter().enumerate() {
+        coalesced.set_defer_edit_refreshes(i + 1 < steps.len());
+        let r = coalesced.execute(cmd, params);
+        coalesced.set_defer_edit_refreshes(false);
+        r.unwrap_or_else(|e| panic!("coalesced step {i} ({cmd}) failed: {e}"));
+    }
+    let coalesced_evals = coalesced.evaluation_count() - evals_before;
+    // The 3 mid-run `timeline.delete` steps flush pending edits before pinning body names, plus
+    // the final evaluation: 4 rebuilds instead of 12.
+    assert_eq!(coalesced_evals, 4, "12 mixed edits with 3 mid-run deletes must evaluate 4 times, got {coalesced_evals}");
+
+    let ref_evals_before = reference.evaluation_count();
+    for (cmd, params) in &steps {
+        run(&mut reference, cmd, params.clone());
+    }
+    let ref_evals = reference.evaluation_count() - ref_evals_before;
+    assert_eq!(ref_evals, 12, "uncoalesced baseline should evaluate 12 times");
+
+    // Bit-for-bit equivalence: document, bodies, volumes, bounds, params, timeline, undo history.
+    assert_eq!(*coalesced.doc, *reference.doc, "documents must match");
+    assert_eq!(coalesced.undo.len(), reference.undo.len(), "undo history length must match");
+    let m_c = run(&mut coalesced, "inspect.measure", json!({}));
+    let m_r = run(&mut reference, "inspect.measure", json!({}));
+    assert_eq!(m_c, m_r, "measured bodies and volumes must match bit-for-bit");
+
+    // A pure param + edit + terminal delete run evaluates once.
+    let single_steps =
+        [("parameters.change", json!({"name": "p1", "expression": "28 mm"})), ("timeline.edit", json!({"feature": b3, "set": {"height": "14"}}))];
+    let evals_before = coalesced.evaluation_count();
+    for (i, (cmd, params)) in single_steps.iter().enumerate() {
+        coalesced.set_defer_edit_refreshes(i + 1 < single_steps.len());
+        let r = coalesced.execute(cmd, params);
+        coalesced.set_defer_edit_refreshes(false);
+        r.unwrap();
+    }
+    assert_eq!(coalesced.evaluation_count() - evals_before, 1);
+    for (cmd, params) in &single_steps {
+        run(&mut reference, cmd, params.clone());
+    }
+    assert_eq!(*coalesced.doc, *reference.doc);
+
+    // A non-deferrable reading (`inspect.measure`) flushes deferred edits immediately so it never
+    // returns stale values.
+    coalesced.set_defer_edit_refreshes(true);
+    run(&mut coalesced, "parameters.change", json!({"name": "p1", "expression": "30 mm"}));
+    coalesced.set_defer_edit_refreshes(false);
+    let after_read = run(&mut coalesced, "inspect.measure", json!({}));
+    run(&mut reference, "parameters.change", json!({"name": "p1", "expression": "30 mm"}));
+    let ref_read = run(&mut reference, "inspect.measure", json!({}));
+    assert_eq!(after_read, ref_read, "reading after deferred parameter change must not be stale");
+}
+
+fn assert_state_matches(label: &str, coalesced: &mut Session, reference: &mut Session) {
+    assert_eq!(*coalesced.doc, *reference.doc, "{label}: doc mismatch");
+    assert_eq!(coalesced.doc.occurrences, reference.doc.occurrences, "{label}: occurrences mismatch");
+    let errs = |s: &Session| -> Vec<(u64, String)> { s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (r.id, e.clone()))).collect() };
+    assert_eq!(errs(coalesced), errs(reference), "{label}: model errors mismatch");
+    assert_eq!(
+        run(coalesced, "inspect.measure", json!({})),
+        run(reference, "inspect.measure", json!({})),
+        "{label}: measured bodies/volumes mismatch"
+    );
+    assert_eq!(coalesced.undo.len(), reference.undo.len(), "{label}: undo len mismatch");
+    assert_eq!(coalesced.redo.len(), reference.redo.len(), "{label}: redo len mismatch");
+}
+
+fn assert_coalesced_matches_step_by_step_with_undo_redo(label: &str, coalesced: &mut Session, reference: &mut Session, steps: &[(&str, Value)]) {
+    for (i, (cmd, params)) in steps.iter().enumerate() {
+        coalesced.set_defer_edit_refreshes(i + 1 < steps.len());
+        let r = coalesced.execute(cmd, params);
+        coalesced.set_defer_edit_refreshes(false);
+        r.unwrap_or_else(|e| panic!("{label}: coalesced step {i} ({cmd}) failed: {e}"));
+    }
+    for (i, (cmd, params)) in steps.iter().enumerate() {
+        reference.execute(cmd, params).unwrap_or_else(|e| panic!("{label}: reference step {i} ({cmd}) failed: {e}"));
+    }
+    assert_state_matches(&format!("{label} (after batch)"), coalesced, reference);
+
+    for step in 1..=steps.len() {
+        run(coalesced, "edit.undo", json!({}));
+        run(reference, "edit.undo", json!({}));
+        assert_state_matches(&format!("{label} (undo #{step})"), coalesced, reference);
+    }
+    for redo_step in 1..=steps.len() {
+        run(coalesced, "edit.redo", json!({}));
+        run(reference, "edit.redo", json!({}));
+        assert_state_matches(&format!("{label} (redo #{redo_step})"), coalesced, reference);
+    }
+}
+
+/// #33320 (4946634002 / 4946634031): coalesced `parameters.change` followed by `timeline.edit`
+/// (or another `parameters.change` + `timeline.edit` + `edit.undo`/`edit.redo`) on a thin extrude
+/// with a parametric sketch pattern keeps all added rows, never corrupts `thin.curves` on shrink,
+/// handles round-trips (`4 -> 2 -> 4`), and matches step-by-step at every undo and redo.
+#[test]
+fn coalesced_edit_of_a_thin_extrude_keeps_the_rows_its_parameter_added() {
+    let build = |s: &mut Session, initial_rows: &str| {
+        run(s, "parameters.add", json!({"name": "rows", "expression": initial_rows, "unit": ""}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        let line = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let seed = line["created"]["curves"][0].as_str().unwrap().to_string();
+        run(s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 1, "spacing": 10, "count2": "rows", "spacing2": 10}));
+        run(s, "sketch.finish", json!({}));
+        let extrude =
+            run(s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10}))["feature"].as_u64().unwrap();
+        let other = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "Other"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        (extrude, other)
+    };
+
+    // Grow rows 2 -> 3, then edit thin wall thickness to 3 -> must yield 3 walls (1800 mm^3).
+    let mut c1 = Session::default();
+    let mut r1 = Session::default();
+    let (ext_id, _) = build(&mut c1, "2");
+    assert_eq!(build(&mut r1, "2").0, ext_id);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "thin_extrude_grow_and_edit",
+        &mut c1,
+        &mut r1,
+        &[
+            ("parameters.change", json!({"name": "rows", "expression": "3"})),
+            ("timeline.edit", json!({"feature": ext_id, "set": {"thin": {"thickness": "3"}}})),
+        ],
+    );
+    // Each wall is a body of its own.
+    let measured = run(&mut c1, "inspect.measure", json!({}));
+    let walls: Vec<f64> =
+        measured["bodies"].as_array().unwrap().iter().filter(|b| b["name"] != "Other").map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+    assert_eq!(walls.len(), 3, "{measured}");
+    assert!((walls.iter().sum::<f64>() - 3.0 * 20.0 * 3.0 * 10.0).abs() < 1e-3, "{walls:?}");
+
+    // Round-trip `rows` 4 -> 2 -> 4 on a thin wall using a subset of curves.
+    let mut c3 = Session::default();
+    let mut r3 = Session::default();
+    for s in [&mut c3, &mut r3] {
+        run(s, "parameters.add", json!({"name": "rows", "expression": "4", "unit": ""}));
+        let sk_id = run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}))["sketch"].as_u64().unwrap();
+        let line = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let seed = line["created"]["curves"][0].as_str().unwrap().to_string();
+        run(s, "sketch.pattern.rectangular", json!({"entities": [&seed], "count": 1, "spacing": 10, "count2": "rows", "spacing2": 10}));
+        run(s, "sketch.finish", json!({}));
+        let fourth = s.doc.sketch(sk_id).unwrap().curves.last().unwrap().id.clone();
+        run(s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "curves": [seed, fourth], "thickness": 2, "distance": 10}));
+    }
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "thin_extrude_roundtrip_4_2_4",
+        &mut c3,
+        &mut r3,
+        &[("parameters.change", json!({"name": "rows", "expression": "2"})), ("parameters.change", json!({"name": "rows", "expression": "4"}))],
+    );
+}
+
+/// #33320 (C): shrinking a parametric sketch pattern (`4 -> 2`) followed by `timeline.edit` on
+/// another feature settles the sketch pattern immediately so undoing never restores removed curves
+/// in `thin.curves`.
+#[test]
+fn coalesced_shrink_of_a_thin_extrude_drops_removed_rows() {
+    let build = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "rows", "expression": "4", "unit": ""}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        let line = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let seed = line["created"]["curves"][0].as_str().unwrap().to_string();
+        run(s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 1, "spacing": 10, "count2": "rows", "spacing2": 10}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10}));
+        run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "Other"}),
+        )["feature"]
+            .as_u64()
+            .unwrap()
+    };
+    let mut c2 = Session::default();
+    let mut r2 = Session::default();
+    let other_id = build(&mut c2);
+    assert_eq!(build(&mut r2), other_id);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "thin_extrude_shrink_and_other_edit",
+        &mut c2,
+        &mut r2,
+        &[
+            ("parameters.change", json!({"name": "rows", "expression": "2"})),
+            ("timeline.edit", json!({"feature": other_id, "set": {"height": "15"}})),
+        ],
+    );
+}
+
+/// #33320 (4946634002): coalesced `parameters.change` raising a component pattern's count followed
+/// by `timeline.edit` on the pattern leaves zero orphan copies and matches step-by-step across
+/// every `edit.undo` / `edit.redo`.
+#[test]
+fn coalesced_edit_of_a_component_pattern_leaves_no_orphan_copies() {
+    let build = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+        run(s, "component.create", json!({"name": "Unit"}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new", "body_name": "Block"}));
+        run(s, "component.activate", json!({"component": "root"}));
+        run(s, "solid.pattern.rectangular", json!({"components": ["Unit"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 30}))["feature"]
+            .as_u64()
+            .unwrap()
+    };
+    let mut coalesced = Session::default();
+    let mut reference = Session::default();
+    let pat_id = build(&mut coalesced);
+    assert_eq!(build(&mut reference), pat_id);
+
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "component_pattern_grow_and_edit",
+        &mut coalesced,
+        &mut reference,
+        &[
+            ("parameters.change", json!({"name": "n", "expression": "4"})),
+            ("timeline.edit", json!({"feature": pat_id, "set": {"pattern": {"spacing1": "40"}}})),
+        ],
+    );
+    let non_root: Vec<u64> = coalesced.doc.occurrences.iter().filter(|o| o.component != 0).map(|o| o.id).collect();
+    assert_eq!(non_root.len(), 4, "must have 4 Unit occurrences (no orphan copies): {:?}", coalesced.doc.occurrences);
+    if let solidcraft_doc::FeatureKind::Pattern { occurrences, .. } = &coalesced.doc.feature(pat_id).unwrap().kind {
+        assert_eq!(non_root.iter().filter(|occ| occurrences.contains(occ)).count(), 3, "the seed and the pattern's own 3 copies: {non_root:?}");
+    } else {
+        panic!("expected Pattern feature");
+    }
+}
+
+/// #33320 (H): a `timeline.edit` on a box whose dimension parameter drives a sketch pattern,
+/// followed by an unrelated `parameters.change`, still settles the sketch pattern instead of
+/// leaving the thin extrude stale.
+#[test]
+fn a_parameter_change_after_an_edit_that_moves_a_pattern_settles_the_thin_wall() {
+    let build = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "q", "expression": "5 mm"}));
+        let driver = run(s, "solid.box", json!({"length": 30, "width": 7, "height": 8, "corner": [0, 100, 0], "body_name": "Driver"}))["feature"]
+            .as_u64()
+            .unwrap();
+        let other =
+            run(s, "solid.box", json!({"length": "q", "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "Other"}))
+                ["feature"]
+                .as_u64()
+                .unwrap();
+        let length = s.doc.param_defs().into_iter().find(|d| d.expr.starts_with("30")).unwrap().name;
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        let line = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let seed = line["created"]["curves"][0].as_str().unwrap().to_string();
+        let rows = format!("{length} / 10 mm");
+        run(s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 1, "spacing": 10, "count2": rows, "spacing2": 10}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10, "operation": "new_body"}));
+        (driver, other)
+    };
+    let mut coalesced = Session::default();
+    let mut reference = Session::default();
+    let (driver, other) = build(&mut coalesced);
+    assert_eq!(build(&mut reference), (driver, other));
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "edit_moves_a_pattern_then_a_parameter",
+        &mut coalesced,
+        &mut reference,
+        &[
+            ("timeline.edit", json!({"feature": driver, "set": {"length": "40"}})),
+            ("parameters.change", json!({"name": "q", "expression": "6 mm"})),
+            ("timeline.edit", json!({"feature": other, "set": {"height": "9"}})),
+        ],
+    );
+}
+
+/// #33320 (4946634015): `timeline.delete` flushes pending edits before pinning surviving body names
+/// so a cut (from `parameters.change` or `timeline.edit`) or fillet edit before a delete keeps the
+/// exact disambiguated piece names (`Base (2)` instead of sliding into freed `Base (1)`).
+#[test]
+fn coalesced_delete_after_split_cut_and_fillet_pins_right_body_names() {
+    let build = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+        let base = run(s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}))["feature"]
+            .as_u64()
+            .unwrap();
+        let drop = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "operation": "new_body", "body_name": "Base (1)"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let cut = run(s, "solid.box", json!({"length": 2, "width": 30, "height": "h", "corner": [9, -5, 0], "operation": "cut"}))["feature"]
+            .as_u64()
+            .unwrap();
+        (base, drop, cut)
+    };
+
+    // Variant 1: cut deepened via `parameters.change`, then Base (1) deleted.
+    let mut c1 = Session::default();
+    let mut r1 = Session::default();
+    let (_, drop1, _) = build(&mut c1);
+    assert_eq!(build(&mut r1).1, drop1);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "split_cut_param_then_delete",
+        &mut c1,
+        &mut r1,
+        &[("parameters.change", json!({"name": "h", "expression": "12 mm"})), ("timeline.delete", json!({"feature": drop1}))],
+    );
+    let body_names: Vec<String> = c1.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert!(body_names.contains(&"Base (2)".to_string()), "split piece must keep pinned name `Base (2)`: {body_names:?}");
+    assert!(!body_names.contains(&"Base (1)".to_string()), "deleted `Base (1)` must not be reused: {body_names:?}");
+
+    // Variant 2: cut deepened via `timeline.edit`, then Base (1) deleted.
+    let mut c2 = Session::default();
+    let mut r2 = Session::default();
+    let (_, drop2, cut2) = build(&mut c2);
+    assert_eq!((build(&mut r2).1, build_cut_check(&r2)), (drop2, cut2));
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "split_cut_edit_then_delete",
+        &mut c2,
+        &mut r2,
+        &[("timeline.edit", json!({"feature": cut2, "set": {"height": "12"}})), ("timeline.delete", json!({"feature": drop2}))],
+    );
+
+    // Variant 3: `parameters.change` + fillet `timeline.edit` + `timeline.delete`.
+    let build_fillet = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "len", "expression": "20 mm"}));
+        run(s, "solid.box", json!({"length": "len", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let drop = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "operation": "new_body", "body_name": "Plate (1)"}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let fillet = run(s, "solid.fillet", json!({"body": "Plate", "edges": [[20, 10, 10]], "radius": 2}))["feature"].as_u64().unwrap();
+        (drop, fillet)
+    };
+    let mut c3 = Session::default();
+    let mut r3 = Session::default();
+    let (drop3, fillet3) = build_fillet(&mut c3);
+    assert_eq!(build_fillet(&mut r3), (drop3, fillet3));
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "fillet_edit_and_delete",
+        &mut c3,
+        &mut r3,
+        &[
+            ("parameters.change", json!({"name": "len", "expression": "30 mm"})),
+            ("timeline.edit", json!({"feature": fillet3, "set": {"edges": [[30.0, 10.0, 10.0]], "radius": "3"}})),
+            ("timeline.delete", json!({"feature": drop3})),
+        ],
+    );
+}
+
+fn build_cut_check(s: &Session) -> u64 {
+    s.doc.features.last().unwrap().id
+}
+
+/// #33320 (Fault A): a failing deferred edit on feature `F` followed immediately by
+/// `timeline.delete { feature: F }` must flush first and return the failure instead of letting
+/// `delete` remove `F` and erase the error.
+#[test]
+fn coalesced_error_erased_by_delete_surfaces_at_delete() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Keep"}));
+    let bad = run(
+        &mut s,
+        "solid.box",
+        json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "operation": "new_body", "body_name": "Bad"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    s.set_defer_edit_refreshes(true);
+    s.execute("timeline.edit", &json!({"feature": bad, "set": {"height": "0"}})).unwrap();
+    s.set_defer_edit_refreshes(false);
+    let err = s.execute("timeline.delete", &json!({"feature": bad})).unwrap_err();
+    assert!(!err.to_string().is_empty(), "deferred error must surface instead of being erased by delete");
+}
+
+/// A `timeline.delete` in a coalesced run that removes a hidden body forgets the hide in its own
+/// step, as without coalescing: a piece a later step makes under the freed name is shown, and a
+/// later step that changes nothing keeps no undo step.
+#[test]
+fn coalesced_delete_of_a_hidden_body_forgets_its_hide_in_its_own_step() {
+    let hidden = |s: &Session| s.visibility.hidden_bodies.clone();
+    let compare = |label: &str, build: &dyn Fn(&mut Session) -> Vec<(&'static str, Value)>, undo_steps: usize| {
+        let (mut coalesced, mut reference) = (Session::default(), Session::default());
+        let steps = build(&mut coalesced);
+        assert_eq!(build(&mut reference), steps, "{label}: the same design");
+        let undo_before = coalesced.undo.len();
+        for (i, (cmd, params)) in steps.iter().enumerate() {
+            coalesced.set_defer_edit_refreshes(i + 1 < steps.len());
+            let r = coalesced.execute(cmd, params);
+            coalesced.set_defer_edit_refreshes(false);
+            r.unwrap_or_else(|e| panic!("{label}: coalesced step {i} ({cmd}) failed: {e}"));
+            run(&mut reference, cmd, params.clone());
+        }
+        assert_state_matches(label, &mut coalesced, &mut reference);
+        assert_eq!(coalesced.undo.len() - undo_before, undo_steps, "{label}: undo steps");
+        assert_eq!(hidden(&coalesced), Vec::<String>::new(), "{label}: nothing stays hidden");
+        assert_eq!(hidden(&reference), Vec::<String>::new(), "{label}: nothing stays hidden without coalescing");
+        // the undo brings the hide back with the body
+        for _ in 0..undo_steps {
+            run(&mut coalesced, "edit.undo", json!({}));
+            run(&mut reference, "edit.undo", json!({}));
+            assert_state_matches(label, &mut coalesced, &mut reference);
+            assert_eq!(hidden(&coalesced), hidden(&reference), "{label}: hidden bodies after an undo");
+        }
+        assert_eq!(hidden(&coalesced).len(), 1, "{label}: the deleted body is back, hidden");
+        (coalesced, reference)
+    };
+
+    // The cut, deepened, splits `Base`: its new piece takes the deleted body's name.
+    let split = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"}));
+        let drop = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "Base (1)"}),
+        )["feature"]
+            .clone();
+        let cut = run(s, "solid.box", json!({"length": 2, "width": 40, "height": 5, "corner": [9, -5, 0], "operation": "cut"}))["feature"].clone();
+        run(s, "browser.visibility", json!({"items": ["Base (1)"], "visible": false}));
+        vec![("timeline.delete", json!({"feature": drop})), ("timeline.edit", json!({"feature": cut, "set": {"height": "15"}}))]
+    };
+    let (mut coalesced, _) = compare("a split takes the freed name", &split, 2);
+    run(&mut coalesced, "edit.redo", json!({}));
+    run(&mut coalesced, "edit.redo", json!({}));
+    let names: Vec<String> = coalesced.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert!(names.contains(&"Base (1)".to_string()), "the new piece has the freed name: {names:?}");
+
+    // The parameter is set to the value it has: only the delete is an undo step.
+    let same_value = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+        run(s, "solid.box", json!({"length": "w", "width": 20, "height": 10, "body_name": "A"}));
+        let drop = run(
+            s,
+            "solid.box",
+            json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new_body", "body_name": "D"}),
+        )["feature"]
+            .clone();
+        run(s, "browser.visibility", json!({"items": ["D"], "visible": false}));
+        vec![("timeline.delete", json!({"feature": drop})), ("parameters.change", json!({"name": "w", "expression": "8 mm"}))]
+    };
+    compare("a parameter set to the value it has", &same_value, 1);
+}
+
+/// #33320 (Fault D): path-dependent sketches (underconstrained geometry and angle-dimension
+/// continuation across 10 -> 100 -> 190 deg) match step-by-step execution bit-for-bit across
+/// every `edit.undo` and `edit.redo`.
+#[test]
+fn coalesced_underconstrained_and_angle_sketches_match_every_undo_redo() {
+    // 1. Underconstrained L-chain sketch + trailing box edit.
+    let build_under = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Free"}));
+        let l1 = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 15]]}));
+        let curves: Vec<String> = l1["created"]["curves"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        run(s, "sketch.dimension", json!({"entities": [curves[0]], "value": "w"}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Ref"}))["feature"].as_u64().unwrap()
+    };
+    let mut c1 = Session::default();
+    let mut r1 = Session::default();
+    let b1 = build_under(&mut c1);
+    assert_eq!(build_under(&mut r1), b1);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "underconstrained_sketch",
+        &mut c1,
+        &mut r1,
+        &[
+            ("parameters.change", json!({"name": "w", "expression": "28 mm"})),
+            ("parameters.change", json!({"name": "w", "expression": "42 mm"})),
+            ("timeline.edit", json!({"feature": b1, "set": {"height": "14"}})),
+        ],
+    );
+
+    // 2. Angle dimension stepped across quadrants (10 -> 100 -> 190 deg).
+    let build_angle = |s: &mut Session| {
+        run(s, "parameters.add", json!({"name": "ang", "expression": "10 deg"}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Arm"}));
+        let l = run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        let line = l["created"]["curves"][0].as_str().unwrap().to_string();
+        run(s, "sketch.dimension", json!({"entities": [line], "type": "angle", "value": "=ang"}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}))["feature"].as_u64().unwrap()
+    };
+    let mut c2 = Session::default();
+    let mut r2 = Session::default();
+    let b2 = build_angle(&mut c2);
+    assert_eq!(build_angle(&mut r2), b2);
+    assert_coalesced_matches_step_by_step_with_undo_redo(
+        "angle_quadrants_10_100_190",
+        &mut c2,
+        &mut r2,
+        &[
+            ("parameters.change", json!({"name": "ang", "expression": "100 deg"})),
+            ("parameters.change", json!({"name": "ang", "expression": "190 deg"})),
+            ("timeline.edit", json!({"feature": b2, "set": {"height": "16"}})),
+        ],
+    );
 }
 
 #[test]

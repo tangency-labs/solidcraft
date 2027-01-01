@@ -372,14 +372,16 @@ pub struct LoftHandleEnd {
     pub outward: Option<[f64; 3]>,
     pub angle: f64,
     pub strength: f64,
-    /// Why this end takes no angle (rails, sections with holes, a section not in a plane, a
-    /// surface loft end above g0); `None` where it takes one.
+    /// Why this end takes no angle (rails, sections with holes, a section not in a plane, an end
+    /// of the loft above g0); `None` where it takes one.
     pub angle_refused: Option<String>,
-    /// Why this end takes no strength (rails, a surface loft end above g0); `None` where it takes
-    /// one.
+    /// Why this end takes no strength (rails, a surface loft end above g0, a solid loft's g0 end
+    /// beside one above g0); `None` where it takes one.
     pub strength_refused: Option<String>,
-    /// The unit direction the strength arrow stands in at angle 0: `leaving`, else the section
-    /// plane's normal turned towards the other end (solidcore's [`kernel::loft_end_arrows`]).
+    /// The unit direction the strength arrow stands in at angle 0: `leaving`, but at a solid
+    /// loft's end above g0 the section plane's normal, along which the loft leaves there.
+    /// Without either, the normal of the section's outline, turned towards the other end
+    /// (solidcore's [`kernel::loft_end_arrows`]).
     pub direction: Option<[f64; 3]>,
     /// The unit direction square to `direction` that a positive angle turns the strength arrow
     /// towards, on the side of `outward` (else away from the section's middle).
@@ -615,17 +617,33 @@ impl<'a, 'b> Lookup<'a, 'b> {
     }
 }
 
-/// Why a loft's ends take no angle or no strength, at both ends alike.
+/// Why an end of a loft takes no angle or no strength.
 #[derive(Clone, Debug, Default)]
 struct LeaveRefused {
     angle: Option<String>,
     strength: Option<String>,
+    /// The end's continuity is above g0: the loft leaves square to the section's plane, so the
+    /// strength arrow stands along its normal.
+    square: bool,
 }
 
 impl LeaveRefused {
-    /// Both refused, for `why`.
-    fn both(why: &str) -> Self {
-        LeaveRefused { angle: Some(why.to_string()), strength: Some(why.to_string()) }
+    /// Both refused at both ends, for `why`.
+    fn both(why: &str) -> [Self; 2] {
+        [(); 2].map(|()| LeaveRefused { angle: Some(why.to_string()), strength: Some(why.to_string()), square: false })
+    }
+
+    /// At the ends of a solid loft with one above g0: no angle, and a strength only where the
+    /// `continuity` is above g0, which it scales.
+    fn beside_continuity(continuity: [kernel::Continuity; 2]) -> [Self; 2] {
+        continuity.map(|g| {
+            let square = g != kernel::Continuity::G0;
+            LeaveRefused {
+                angle: Some("an end angle needs both ends of the loft at g0".into()),
+                strength: (!square).then(|| "a strength at a g0 end needs the other end at g0 too".into()),
+                square,
+            }
+        })
     }
 }
 
@@ -670,7 +688,7 @@ fn handles_of(
     connectors: &[LoftConnector],
     leave: &[Option<LoftEndLeave>; 2],
     frames: EndFrames,
-    refused: &LeaveRefused,
+    refused: &[LeaveRefused; 2],
     ring: bool,
     steady_halves: bool,
     at: Option<&LoftHandleAt>,
@@ -707,7 +725,7 @@ fn handles_of(
             connector(c.connector.and_then(|i| places.get(i).copied()), points)
         })
         .collect();
-    let ends = [lookups.first().and_then(|l| l.end(first, leave[0], refused)), lookups.last().and_then(|l| l.end(last, leave[1], refused))];
+    let ends = [lookups.first().and_then(|l| l.end(first, leave[0], &refused[0])), lookups.last().and_then(|l| l.end(last, leave[1], &refused[1]))];
     let mut ends: Vec<LoftHandleEnd> = ends.into_iter().flatten().collect();
     // The directions the arrows stand in, each end's from its section's outline.
     let feet: Vec<Vec3> = ends.iter().map(|e| Vec3::from(e.foot.at)).collect();
@@ -718,7 +736,7 @@ fn handles_of(
         let given = kernel::LoftArrowsGiven {
             foot: *foot,
             other: feet.get(1 - e.min(1)).copied(),
-            leaving: end.leaving.map(Vec3::from),
+            leaving: end.leaving.filter(|_| !refused.get(e).is_some_and(|r| r.square)).map(Vec3::from),
             normal: end.normal.map(Vec3::from),
             tangent: end.tangent.map(Vec3::from),
             outward: end.outward.map(Vec3::from),
@@ -785,11 +803,9 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             for sec in sections {
                 let ss = super::require_sketch(doc, st, sec.sketch.0, "sketch")?;
                 let ss = super::sketch_in_feature_frame(doc, ss, component)?;
-                let regions = solidcraft_sketch::merge_regions(&super::select_profiles(&ss, &sec.profiles)?);
-                let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+                let r = super::loft_section_region(&ss, &sec.profiles)?;
                 holes |= !r.holes.is_empty();
-                let segs = r.outer.segs.clone();
-                found.push((ss, segs));
+                found.push((ss, r.outer.segs));
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
@@ -811,12 +827,13 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 LeaveRefused::both(RAILS_TAKE_NO_LEAVE)
             } else if continuity.iter().any(|c| *c != kernel::Continuity::G0) {
                 // An end's continuity (#20545) is measured against its section's extrusion, not
-                // against the loft without it.
-                LeaveRefused::both("an end angle or strength needs both ends of the loft at g0")
+                // against the loft without it: its direction is set, and its strength is not.
+                LeaveRefused::beside_continuity(*continuity)
             } else if holes {
-                LeaveRefused { angle: Some("a loft through sections with holes takes no end angle yet".into()), strength: None }
+                let angle = Some("a loft through sections with holes takes no end angle yet".to_string());
+                [(); 2].map(|()| LeaveRefused { angle: angle.clone(), ..LeaveRefused::default() })
             } else {
-                LeaveRefused::default()
+                <[LeaveRefused; 2]>::default()
             };
             handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, false, false, at)
         }
@@ -879,7 +896,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             } else if continuity.iter().any(|c| *c != kernel::Continuity::G0) {
                 LeaveRefused::both("an end angle or strength needs both ends of the surface loft at g0")
             } else {
-                LeaveRefused::default()
+                <[LeaveRefused; 2]>::default()
             };
             let ring = *continuity == [kernel::Continuity::G0; 2];
             handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, ring, *steady_halves, at)
