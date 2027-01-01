@@ -274,7 +274,7 @@ fn origin(
             solidcraft_doc::joints::Snap::Axis { axis, .. } => match axis.as_mut() {
                 AxisRef::Target(AxisTarget::Datum { datum } | AxisTarget::Geo { geo: GeoRef::Datum { datum } }) => remap(datum)?,
                 AxisRef::Target(AxisTarget::Construction { feature } | AxisTarget::Geo { geo: GeoRef::Axis { feature } }) => {
-                    feature.0 = *features.get(&feature.0)?;
+                    feature.0 = solidcraft_doc::construct::moved_id(feature.0, features)?;
                 }
                 AxisRef::Target(AxisTarget::Geo { geo: GeoRef::SketchCurve { sketch, .. } }) => *sketch = *features.get(sketch)?,
                 // An axis on a face of a copied body: the same face of the copy's body.
@@ -293,7 +293,7 @@ fn origin(
     out.inside = origin.inside.iter().map(|o| occurrences.get(o).copied()).collect::<Option<_>>()?;
     plane_or_axis(&mut out.snap, occurrences, features, bodies, doc)?;
     if let Some(feature) = out.snap.secondary_axis_feature_mut() {
-        *feature = *features.get(feature)?;
+        *feature = solidcraft_doc::construct::moved_id(*feature, features)?;
     }
     if let Some(sketch) = out.snap.sketch_feature_mut() {
         *sketch = *features.get(sketch)?;

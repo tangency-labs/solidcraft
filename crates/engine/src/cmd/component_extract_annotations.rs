@@ -51,7 +51,7 @@ impl Along<'_> {
 
     /// Whether all that `source` is projected from goes along: its bodies, and the sketch or construction geometry.
     fn projects(&self, part: &Document, source: &LinkSource) -> bool {
-        let there = |feature: u64| part.feature(feature).is_some();
+        let there = |feature: u64| part.feature(solidcraft_doc::construct::made_by(feature)).is_some();
         let made_by = match source {
             LinkSource::ConstructionPoint { feature }
             | LinkSource::ConstructionAxis { feature }

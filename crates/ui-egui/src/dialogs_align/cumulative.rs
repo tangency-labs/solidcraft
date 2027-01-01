@@ -173,7 +173,7 @@ impl Moving {
             Sel::SketchPoint { id } if !self.paths.is_empty() => id.split_once(':')?.0.parse().ok()?,
             _ => return body(sel).map(|name| self.bodies.iter().any(|b| b == name)),
         };
-        let component = session.doc.feature(feature)?.component;
+        let component = session.doc.construction_component(feature)?;
         Some(carries(&session.feature_path(component)))
     }
 }

@@ -715,11 +715,10 @@ pub(super) fn construction_plane(s: &Session, v: &Value, cmd: &str) -> Result<Pl
     let r = super::features::plane_param(s, Some(v), cmd)?;
     let solidcraft_doc::PlaneRef::Construction { feature, .. } = &r else { return Err(bad(cmd, "`plane` must be a plane")) };
     let st = s.world_state()?;
-    let c = st
-        .construct
-        .iter()
-        .find(|c| c.feature == feature.0)
-        .ok_or_else(|| bad(cmd, format!("construction plane `{feature}` is not built (rolled back, suppressed or failed)")))?;
+    let c = st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| {
+        let shown = s.doc.construction_shown(feature.0);
+        bad(cmd, format!("construction plane `{shown}` is not built (rolled back, suppressed or failed)"))
+    })?;
     let solidcraft_doc::construct::ConstructGeom::Plane(pl) = &c.geom else {
         return Err(bad(cmd, format!("construction plane `{}` is not built (rolled back, suppressed or failed)", c.name)));
     };
@@ -1242,8 +1241,8 @@ fn attachment(s: &Session, p: &mut Value) -> Result<Box<SectionAttachment>> {
         let solidcraft_doc::PlaneRef::Construction { feature, .. } = super::features::plane_param(s, p.get("plane"), cmd)? else {
             return Err(bad(cmd, "choose a construction plane to follow"));
         };
-        let f = s.doc.feature(feature.0).ok_or_else(|| bad(cmd, "missing construction plane"))?;
-        let paths = s.doc.component_placement_paths(f.component).unwrap_or_default();
+        let component = s.doc.construction_component(feature.0).ok_or_else(|| bad(cmd, "missing construction plane"))?;
+        let paths = s.doc.component_placement_paths(component).unwrap_or_default();
         let [path] = paths.as_slice() else { return Err(bad(cmd, "specify the exact occurrence path for this plane")) };
         pick = SectionReference::Construction { feature: feature.0, path: path.clone() };
     }

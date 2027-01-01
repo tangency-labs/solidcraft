@@ -9,7 +9,7 @@ use solidcraft_doc::construct::{self, ConstructGeom, DatumItem, DatumRef, GeoRef
 use solidcraft_doc::{DocError, FeatureKind, Mat, ModelState, apply_point, apply_vector, mat_inverse, mat_mul};
 use solidcraft_geom::inertia::{self, Tensor3};
 
-use crate::cmd::construct::{GeoForm, GeoFormError, construction_feature, geo_form, is_model_axis, is_sketch_curve_ref, stored_axis_key};
+use crate::cmd::construct::{GeoForm, GeoFormError, construction_named, geo_form, is_model_axis, is_sketch_curve_ref, stored_axis_key};
 use crate::params::{bad, vec3};
 use crate::schema::component::{AboutAxis, InertiaAbout};
 use crate::{Result, Session};
@@ -193,7 +193,7 @@ impl Place<'_> {
 
     /// The component of the sketch or construction feature `feature`; 0 for the design's own.
     fn component_of(&self, feature: u64) -> u64 {
-        self.s.doc.feature(feature).map_or(0, |f| f.component)
+        self.s.doc.construction_component(feature).unwrap_or(0)
     }
 
     /// [`Place::world`] for a pick on the model; with `body` in it, that body alone. Every
@@ -220,9 +220,9 @@ impl Place<'_> {
             PointRef::Construction(feature) => self.construction_point(feature),
             PointRef::Datum(datum) => self.origin_point(&datum),
             PointRef::Named(name) => {
-                let found = construction_feature(self.s, name, "construction point", self.cmd)?;
-                if let Some(f) = found.filter(|f| matches!(f.kind, FeatureKind::ConstructionPoint { .. })) {
-                    return self.construction_point(f.id);
+                let found = construction_named(self.s, name, "construction point", self.cmd)?;
+                if let Some((id, _)) = found.filter(|(_, kind)| matches!(kind, FeatureKind::ConstructionPoint { .. })) {
+                    return self.construction_point(id);
                 }
                 match crate::origins::datum(name).filter(|d| d.item == DatumItem::O) {
                     Some(datum) => self.origin_point(&datum),
@@ -298,9 +298,9 @@ impl Place<'_> {
             "Z" => return Ok((Vec3::ZERO, Vec3::Z)),
             _ => {}
         }
-        let found = construction_feature(self.s, name, "construction axis", self.cmd)?;
-        let geom = if let Some(f) = found.filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. })) {
-            self.construction(f.id)?
+        let found = construction_named(self.s, name, "construction axis", self.cmd)?;
+        let geom = if let Some((id, _)) = found.filter(|(_, kind)| matches!(kind, FeatureKind::ConstructionAxis { .. })) {
+            self.construction(id)?
         } else if let Some(datum) = crate::origins::datum(name) {
             self.origin(&datum)?
         } else {

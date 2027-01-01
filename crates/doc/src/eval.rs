@@ -8566,6 +8566,26 @@ fn construct_digest(
         });
         // A sketch's links to construction geometry carry plain feature ids (#28953).
         json_construction_ids(&json, &mut ids);
+        // A pattern's copy of construction geometry (#26900): as it came out, else its pattern.
+        let mut patterns = std::collections::BTreeSet::new();
+        for &copy in ids.iter().filter(|&&id| crate::construct::copy_of(id).is_some()) {
+            if !seen.insert(copy) {
+                continue;
+            }
+            named = true;
+            copy.hash(&mut h);
+            match st.map(|st| st.construct.iter().filter(|x| x.feature == copy).collect::<Vec<_>>()).filter(|v| !v.is_empty()) {
+                Some(done) => serde_json::to_string(&done).unwrap_or_default().hash(&mut h),
+                None => {
+                    if let Some(pattern) = doc.feature(crate::construct::made_by(copy))
+                        && patterns.insert(pattern.id)
+                    {
+                        fingerprint(doc, 0, pattern, vals, false, &digests.texts_only()).hash(&mut h);
+                        todo.push(pattern);
+                    }
+                }
+            }
+        }
         for c in constructions
             .iter()
             .filter_map(|&idx| doc.features.get(idx))
@@ -9126,7 +9146,7 @@ impl PlacementReads {
                 }
             }),
             GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } => {
-                if let Some(source) = doc.feature(feature.0) {
+                if let Some(source) = doc.feature(crate::construct::made_by(feature.0)) {
                     self.components.insert(source.component);
                 }
                 return;
@@ -9280,12 +9300,14 @@ impl PlacementReads {
                 }
                 None => self.all = true,
             },
-            L::ConstructionPoint { feature } | L::ConstructionAxis { feature } | L::ConstructionPlane { feature } => match doc.feature(*feature) {
-                Some(construct) => {
-                    self.components.insert(construct.component);
+            L::ConstructionPoint { feature } | L::ConstructionAxis { feature } | L::ConstructionPlane { feature } => {
+                match doc.construction_component(*feature) {
+                    Some(component) => {
+                        self.components.insert(component);
+                    }
+                    None => self.all = true,
                 }
-                None => self.all = true,
-            },
+            }
             L::Plane { name } => {
                 if Plane::named(name).is_none() {
                     match doc.find_feature(name) {
@@ -9328,7 +9350,7 @@ impl PlacementReads {
         match g {
             // A scan point is read by `scan_points::clouds_digest`.
             G::Point { .. } | G::CloudPoint { .. } | G::Origin | G::World { .. } | G::Datum { .. } => {}
-            G::Axis { feature } | G::ConstructPoint { feature } => match doc.feature(feature.0) {
+            G::Axis { feature } | G::ConstructPoint { feature } => match doc.feature(crate::construct::made_by(feature.0)) {
                 Some(feat) => {
                     if feat.component != comp {
                         self.components.insert(feat.component);
@@ -10135,7 +10157,7 @@ impl Feature {
                     Some(())
                 }
                 crate::AxisRef::Construction { feature } => {
-                    if !doc.feature(feature.0).is_some_and(|x| x.component == self.component) {
+                    if doc.construction_component(feature.0) != Some(self.component) {
                         return None;
                     }
                     Some(())
@@ -11792,7 +11814,7 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
 fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut std::collections::BTreeSet<u64>) {
     match p {
         PlaneRef::Construction { feature, placement: None } => {
-            if let Some(owner) = doc.features.iter().find(|f| f.id == feature.0).map(|f| f.component)
+            if let Some(owner) = doc.features.iter().find(|f| f.id == crate::construct::made_by(feature.0)).map(|f| f.component)
                 && owner != comp
             {
                 out.insert(owner);
@@ -11853,7 +11875,7 @@ fn geo_construction_owners(doc: &Document, comp: u64, g: &crate::construct::GeoR
     match g {
         crate::construct::GeoRef::Plane { plane } => plane_construction_owners(doc, comp, plane, out),
         crate::construct::GeoRef::Axis { feature } | crate::construct::GeoRef::ConstructPoint { feature } => {
-            if let Some(owner) = doc.feature(feature.0).map(|f| f.component)
+            if let Some(owner) = doc.feature(crate::construct::made_by(feature.0)).map(|f| f.component)
                 && owner != comp
             {
                 out.insert(owner);
@@ -12173,7 +12195,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             AxisRef::World { .. } => Some(0),
             AxisRef::Construction { feature } | AxisRef::Model { geo: crate::construct::GeoRef::Axis { feature } } => st
                 .and_then(|st| st.construct.iter().find(|c| c.feature == feature.0))
-                .map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component)),
+                .map(|c| doc.feature(crate::construct::made_by(c.feature)).map_or(0, |feature| feature.component)),
             AxisRef::SketchLine { sketch: Some(sketch), .. } => doc.feature(*sketch).map(|s| s.component),
             AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } } => {
                 reads.placed_edge(path, author_path);
@@ -12204,7 +12226,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 }
             }
             AxisRef::Construction { feature } => {
-                if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
+                if let Some(owner) = doc.construction_component(feature.0)
                     && owner != f.component
                 {
                     reads.components.insert(owner);
@@ -12856,7 +12878,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                             }
                         }
                         AxisRef::Construction { feature } => {
-                            if let Some(owner) = doc.feature(feature.0).map(|feature| feature.component)
+                            if let Some(owner) = doc.construction_component(feature.0)
                                 && owner != src.component
                             {
                                 reads.components.insert(owner);
@@ -24213,7 +24235,7 @@ pub(crate) fn construction_point_in(doc: &Document, st: &ModelState, feature: cr
     if doc.occurrences.is_empty() {
         return Ok(*p);
     }
-    let owner = doc.feature(c.feature).map_or(0, |f| f.component);
+    let owner = doc.feature(crate::construct::made_by(c.feature)).map_or(0, |f| f.component);
     // The same definition is authored in this occurrence, even when it is not the first.
     // Its point is already in the author coordinates; using the first occurrence here
     // would introduce the difference between the two placements.
@@ -24237,7 +24259,8 @@ pub(crate) fn construction_axis_in(doc: Option<&Document>, st: &ModelState, feat
 /// was: the legacy convention starts a symmetric turn and measures a To point about the signed
 /// axis, and a surface revolve sweeps about it.
 pub(crate) fn construction_axis_unreversed_in(doc: &Document, st: &ModelState, feature: crate::FeatureId, comp: u64) -> Result<(Vec3, Vec3)> {
-    let reversed = matches!(doc.feature(feature.0).map(|a| &a.kind), Some(FeatureKind::ConstructionAxis { reverse: true, .. }));
+    // A copy keeps its source's direction, reversed or not (#26900).
+    let reversed = matches!(doc.feature(doc.copy_source(feature.0)).map(|a| &a.kind), Some(FeatureKind::ConstructionAxis { reverse: true, .. }));
     construction_axis_in(Some(doc), st, feature, comp).map(|(o, d)| if reversed { (o, -d) } else { (o, d) })
 }
 
@@ -24270,7 +24293,7 @@ fn construction_axis_in_with(
         return Err(DocError::Invalid(format!("`{}` is not a construction axis", c.name)));
     };
     let Some(doc) = doc else { return Ok((*origin, *dir)) };
-    let owner = doc.feature(c.feature).map_or(0, |f| f.component);
+    let owner = doc.feature(crate::construct::made_by(c.feature)).map_or(0, |f| f.component);
     if owner == author || doc.occurrences.is_empty() {
         return Ok((*origin, *dir));
     }
@@ -29283,9 +29306,7 @@ fn feature_tools_with_constructor(
                 && !revolve_plane_holds_axis(turn_axis, target)
             {
                 let name = match to_ref.as_ref().map(|r| &r.0) {
-                    Some(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } }) => {
-                        doc.feature(feature.0).map(|f| f.name.clone()).unwrap_or_default()
-                    }
+                    Some(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } }) => doc.feature_label(feature.0),
                     Some(crate::construct::GeoRef::Plane { plane: PlaneRef::Origin { name } | PlaneRef::Face { name: Some(name), .. } }) => {
                         name.clone()
                     }
@@ -29584,7 +29605,9 @@ fn feature_tools_with_constructor(
                     let recorded = sketch.and_then(|sk| {
                         let profile_owner = doc.feature(sk.0)?.component;
                         let axis = st.construct.iter().find(|axis| axis.feature == feature.0)?;
-                        (doc.feature(axis.feature)?.component == profile_owner).then(|| crate::body_transfer::profile_frame(doc, f, sk.0)).flatten()
+                        (doc.construction_component(axis.feature)? == profile_owner)
+                            .then(|| crate::body_transfer::profile_frame(doc, f, sk.0))
+                            .flatten()
                     });
                     if let Some(frame) = recorded {
                         // The axis belongs to the transferred profile: read both through the
@@ -31838,6 +31861,8 @@ pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
 /// The most copies one pattern makes (the original included), and so one mirror or pattern step
 /// of nested ones; perforated plates and perfboard grids need a few thousand (#3042).
 pub const MAX_PATTERN_INSTANCES: usize = 10_000;
+/// The most copies of construction geometry the patterns of a design make (#26900).
+const MAX_CONSTRUCTION_COPIES: usize = 100_000;
 const MAX_INSTANCES: usize = MAX_PATTERN_INSTANCES;
 
 const PATTERN_SPACING_COORDINATE_RANGE: &str = "A pattern copy would lie beyond the supported coordinate range. Reduce the spacing or count.";
@@ -34218,7 +34243,11 @@ fn source_pattern_transforms(
                 if bodies.is_empty() && !features.is_empty() && features.iter().all(|id| doc.feature(id.0).is_some_and(|f| f.suppressed)) {
                     return Ok(Vec::new());
                 }
-                Some((pattern_seed_center(doc, vals, st, component, features, bodies, placements, copier)?, construction_state(doc, st, component)?))
+                let at = match construction_seed(doc, st, features) {
+                    Some(at) => at,
+                    None => pattern_seed_center(doc, vals, st, component, features, bodies, placements, copier)?,
+                };
+                Some((at, construction_state(doc, st, component)?))
             } else {
                 None
             };
@@ -36411,6 +36440,87 @@ fn pattern_total_extent(
     Ok(resolved)
 }
 
+/// Whether a pattern copies construction geometry (#26900): its one feature is a construction plane,
+/// axis or point. One that copies it with anything else, or several, is refused, as the command
+/// refuses it: a copy's id holds which source it copies by its place in the list, so one source
+/// keeps every copy's id when the list is edited.
+pub fn construction_sources(doc: &Document, features: &[FeatureId]) -> Result<bool> {
+    let construction = |id: &FeatureId| doc.feature(id.0).is_some_and(|g| g.kind.is_construction());
+    match (features.iter().filter(|id| construction(id)).count(), features.len()) {
+        (0, _) => Ok(false),
+        (1, 1) => Ok(true),
+        _ => Err(DocError::Invalid(
+            "a pattern copies one construction plane, axis or point on its own: make another pattern for each of the others".into(),
+        )),
+    }
+}
+
+/// Where a pattern of construction geometry sits: its first source's origin, axis origin or point.
+fn construction_seed(doc: &Document, st: &ModelState, features: &[FeatureId]) -> Option<Vec3> {
+    let first = features.first().filter(|id| doc.feature(id.0).is_some_and(|g| g.kind.is_construction()))?;
+    st.construct.iter().find(|c| c.feature == first.0).map(|c| match &c.geom {
+        crate::construct::ConstructGeom::Plane(p) => p.origin,
+        crate::construct::ConstructGeom::Axis { origin, .. } => *origin,
+        crate::construct::ConstructGeom::Point(p) => *p,
+    })
+}
+
+/// The option for body copies pattern `kind` is saved with, if any.
+fn saved_body_option(kind: &FeatureKind) -> Option<&'static str> {
+    use crate::PatternKind as P;
+    let FeatureKind::Pattern { join, body_name_template, pattern, .. } = kind else { return None };
+    let (P::Rectangular { skip, skip_members, .. } | P::Circular { skip, skip_members, .. } | P::Path { skip, skip_members, .. }) = pattern;
+    let saved = [
+        ("join", *join),
+        ("body_name_template", body_name_template.is_some()),
+        ("skip", !skip.is_empty()),
+        ("skip_members", !skip_members.is_empty()),
+    ];
+    saved.into_iter().find(|(_, given)| *given).map(|(option, _)| option)
+}
+
+/// Pattern `f` of construction geometry (#26900): each copy of each of `features` is construction
+/// geometry of its own, known by its copy id ([`crate::construct::copy_id`]) and named after its
+/// source and instance, "Plane1 (2)". The sources are of the pattern's own component.
+fn pattern_constructions(doc: &Document, vals: &BTreeMap<String, Value>, st: &mut ModelState, f: &Feature, features: &[FeatureId]) -> Result<()> {
+    // Kept from when the pattern copied bodies: an edit can change what it copies.
+    if let Some(option) = saved_body_option(&f.kind) {
+        return Err(DocError::Invalid(format!("`{option}` is for bodies: a pattern of construction geometry makes construction geometry")));
+    }
+    let mats = own_copies(doc, vals, st, f)?;
+    // As many as a copy's id holds.
+    if mats.len() >= crate::construct::MAX_COPIES {
+        return Err(DocError::Invalid(format!("a pattern makes at most {} copies of construction geometry", crate::construct::MAX_COPIES - 1)));
+    }
+    // Each feature makes one construction, a pattern many: a file of many patterns stays small.
+    let made = st.construct.iter().filter(|c| crate::construct::copy_of(c.feature).is_some()).count();
+    if made + mats.len() > MAX_CONSTRUCTION_COPIES {
+        return Err(DocError::Invalid(format!("the patterns of a design make at most {MAX_CONSTRUCTION_COPIES} copies of construction geometry")));
+    }
+    let mut copies = Vec::with_capacity(mats.len() * features.len());
+    for (k, id) in features.iter().enumerate() {
+        if doc.feature(id.0).is_some_and(|g| g.component != f.component) {
+            return Err(DocError::Invalid(format!(
+                "`{}` is in another component: a pattern copies construction geometry of its own",
+                doc.feature_label(id.0)
+            )));
+        }
+        let source = st
+            .construct
+            .iter()
+            .find(|c| c.feature == id.0)
+            .ok_or_else(|| DocError::Unknown(format!("construction `{}` (it must come earlier in the timeline)", doc.feature_label(id.0))))?;
+        for (i, m) in mats.iter().enumerate() {
+            let feature = crate::construct::copy_id(f.id, k, i + 2)
+                .ok_or_else(|| DocError::Invalid("this design has too many features for a pattern of construction geometry".into()))?;
+            let name = format!("{} ({})", source.name, i + 2);
+            copies.push(crate::construct::Construct { feature, name, geom: source.geom.placed(m), bodies: Vec::new() });
+        }
+    }
+    st.construct.extend(copies);
+    Ok(())
+}
+
 /// The transforms of a pattern's or mirror's own copies, in its component's frame.
 fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Mat>> {
     own_copies_noting(doc, vals, st, f, None)
@@ -36429,6 +36539,8 @@ fn own_copies_noting(
             let seed = occurrence_origin(doc, f.component, components, seeds, 0).or_else(|| {
                 (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
             });
+            // Construction geometry is measured along a path from where it sits.
+            let seed = seed.or_else(|| construction_seed(doc, st, features));
             let copier = doc.feature_index(f.id);
             let path_names = pattern_path_names(Some(f), pattern);
             let sources = PatternSources { features, bodies, placements, seed, path_names, copier, closed_path };
@@ -46090,6 +46202,9 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::Pattern { features, pattern, bodies, placements, join, body_name_template, body_name_start, faces, faces_body, .. } => {
+            if construction_sources(doc, features)? {
+                return pattern_constructions(doc, vals, st, f, features);
+            }
             let is_comp_pattern = doc.validate_component_pattern(f.id)?;
             if body_name_template.is_some() && (is_comp_pattern || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
@@ -49303,7 +49418,7 @@ fn state_in_frame_pinned<'a>(
         return Ok(Cow::Borrowed(st));
     }
     let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
-    let comp_of_feature = |id: u64| doc.feature(id).map(|f| f.component).unwrap_or(0);
+    let comp_of_feature = |id: u64| doc.feature(crate::construct::made_by(id)).map(|f| f.component).unwrap_or(0);
     let rel = |c: u64| {
         let pinned = if c == comp { None } else { pins.iter().find(|p| p.component == c) };
         match pinned {
@@ -49680,7 +49795,7 @@ fn world_state_placed(
     // Looked up once: every sketch, construction and tap asked the timeline, and every placement
     // went through all bodies, each time searching (a large assembly paid this every command).
     let feature_components: std::collections::HashMap<u64, u64> = doc.features.iter().rev().map(|f| (f.id, f.component)).collect();
-    let comp_of_feature = |id: u64| feature_components.get(&id).copied().unwrap_or(0);
+    let comp_of_feature = |id: u64| feature_components.get(&crate::construct::made_by(id)).copied().unwrap_or(0);
     let mut first_occ_by_comp: std::collections::HashMap<u64, &crate::Occurrence> = std::collections::HashMap::new();
     for o in doc.active_occurrences() {
         first_occ_by_comp.entry(o.component).or_insert(o);
@@ -49881,6 +49996,7 @@ pub(crate) fn construction_planes_in_frame<'a>(
     use std::borrow::Cow;
     // The component of a feature, read from the timeline without `Document::feature`'s search counter.
     fn owner_of(doc: &Document, id: u64) -> Option<u64> {
+        let id = crate::construct::made_by(id);
         doc.features.iter().find(|f| f.id == id).map(|f| f.component)
     }
     fn foreign(doc: &Document, comp: u64, plane: &PlaneRef) -> bool {

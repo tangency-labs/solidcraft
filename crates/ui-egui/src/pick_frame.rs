@@ -37,7 +37,7 @@ pub(crate) fn owner(s: &Session, pick: &Sel) -> Option<Vec<u64>> {
             solidcraft_engine::origins::datum(name).map(|d| d.path)
         }
         Sel::ConstructionPoint { feature: Some(id), .. } | Sel::Axis { feature: Some(id), .. } | Sel::Plane { feature: Some(id), .. } => {
-            Some(s.feature_path(s.doc.feature(*id)?.component))
+            Some(s.feature_path(s.doc.construction_component(*id)?))
         }
         _ => None,
     }

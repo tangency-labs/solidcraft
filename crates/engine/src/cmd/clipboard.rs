@@ -527,7 +527,7 @@ pub(in crate::cmd) fn explicit_planes(plane: &mut PlaneRef) {
 /// When the plane comes along, its own move already carries the sketch.
 pub(in crate::cmd) fn external_plane_placement(plane: &mut PlaneRef, came_along: impl Fn(u64) -> bool) -> Option<&mut Option<solidcraft_doc::Mat>> {
     if let PlaneRef::Construction { feature, placement } = base_plane(plane)
-        && !came_along(feature.0)
+        && !came_along(solidcraft_doc::construct::made_by(feature.0))
     {
         return Some(placement);
     }

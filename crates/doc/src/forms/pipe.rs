@@ -212,7 +212,7 @@ impl Pipe {
         };
         let axis = match self.axis() {
             Some(AxisRef::SketchLine { sketch: Some(owner), .. }) => ids.contains_key(owner),
-            Some(AxisRef::Construction { feature }) => ids.contains_key(&feature.0),
+            Some(AxisRef::Construction { feature }) => ids.contains_key(&crate::construct::made_by(feature.0)),
             Some(AxisRef::Model { geo }) => model_axis_copied(geo, ids, bodies),
             Some(AxisRef::SketchLine { sketch: None, .. } | AxisRef::SketchAxis { .. } | AxisRef::World { .. } | AxisRef::Line { .. }) | None => true,
         };
@@ -237,7 +237,7 @@ fn model_axis_copied(geo: &crate::construct::GeoRef, ids: &BTreeMap<u64, u64>, b
     match geo {
         GeoRef::Edge { name: Some(name), .. } | GeoRef::Face { name: Some(name), .. } => crate::remap_topology(name, ids, bodies) != *name,
         GeoRef::PlacedEdge { body, .. } => bodies.contains_key(body.as_ref()),
-        GeoRef::Axis { feature } => ids.contains_key(&feature.0),
+        GeoRef::Axis { feature } => ids.contains_key(&crate::construct::made_by(feature.0)),
         GeoRef::SketchCurve { sketch, .. } => ids.contains_key(sketch),
         GeoRef::Datum { .. } | GeoRef::Origin | GeoRef::World { .. } => true,
         _ => false,

@@ -58,7 +58,7 @@ fn target(app: &SolveApp) -> Option<(u64, String, Plane)> {
         return None;
     }
     let [Sel::Plane { name, feature }] = app.session.selection.as_slice() else { return None };
-    if !app.session.construction_visible(name) {
+    if !feature.map_or_else(|| app.session.construction_visible(name), |id| app.session.construct_visible(id, name)) {
         return None;
     }
     // The picked plane by its id when the pick carries one: another can share its name (#28984).

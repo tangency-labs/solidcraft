@@ -19,12 +19,12 @@ pub(super) struct Binding {
 fn pick_of(s: &Session, item: &Sel) -> Option<Pick> {
     match item {
         Sel::Plane { name, feature } | Sel::Axis { name, feature } => {
-            let f = match feature {
-                Some(id) => s.doc.feature(*id)?,
-                None if !matches!(name.as_str(), "X" | "Y" | "Z" | "XY" | "XZ" | "YZ") => s.doc.find_feature(name)?,
+            let feature = match feature {
+                Some(id) => *id,
+                None if !matches!(name.as_str(), "X" | "Y" | "Z" | "XY" | "XZ" | "YZ") => s.doc.find_feature(name)?.id,
                 _ => return None,
             };
-            Some(Pick::Construction { feature: f.id, path: s.doc.first_placed_path(f.component) })
+            Some(Pick::Construction { feature, path: s.doc.first_placed_path(s.doc.construction_component(feature)?) })
         }
         Sel::Face { body, index, .. } => Some(Pick::Face { body: body.clone(), face: *index }),
         Sel::Edge { body, index, .. } => Some(Pick::Edge { body: body.clone(), edge: *index }),

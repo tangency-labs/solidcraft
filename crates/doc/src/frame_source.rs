@@ -48,7 +48,7 @@ pub fn fill_tools(st: &ModelState, kind: &FeatureKind) -> Vec<String> {
 fn plane_source(doc: &Document, plane: &PlaneRef) -> Option<FrameSource> {
     match plane {
         PlaneRef::Construction { feature, placement: None } => {
-            doc.feature(feature.0).map(|f| FrameSource { feature: Some(feature.0), component: f.component })
+            doc.feature(crate::construct::made_by(feature.0)).map(|f| FrameSource { feature: Some(f.id), component: f.component })
         }
         PlaneRef::Datum { datum } => doc.stored_path_placement(&datum.path).map(|(component, _)| FrameSource { feature: None, component }),
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {

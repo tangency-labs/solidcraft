@@ -696,12 +696,17 @@ fn an_origin_on_a_construction_plane_or_axis_needs_the_copys_own() {
     let axis = |feature: u64| on(AxisRef::construction(feature));
     let geo_axis = |feature: u64| on(AxisRef::geo(GeoRef::Axis { feature: feature.into() }));
     let line = |sketch: u64| on(AxisRef::geo(GeoRef::SketchCurve { sketch, curve: "l1".into() }));
+    let copy = |pattern: u64| solidcraft_doc::construct::copy_id(pattern, 0, 2).unwrap();
     let (occurrences, doc) = (BTreeMap::from([(1, 101)]), Document { occurrences: vec![occurrence(101)], ..Document::default() });
     for (old, new) in [
         (plane(above(17)), plane(above(117))),
         (plane(flipped(17)), plane(flipped(117))),
         (axis(17), axis(117)),
         (geo_axis(17), geo_axis(117)),
+        // A pattern's copy of a plane or axis is the copied pattern's (#26900).
+        (plane(above(copy(17))), plane(above(copy(117)))),
+        (axis(copy(17)), axis(copy(117))),
+        (geo_axis(copy(17)), geo_axis(copy(117))),
         (line(17), line(117)),
     ] {
         let source = JointOrigin::new(1, old);

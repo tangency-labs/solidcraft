@@ -56,7 +56,7 @@ fn used_by(doc: &Document, f: &Feature) -> BTreeSet<u64> {
         used.extend(sketch.links.iter().filter_map(|link| match &link.source {
             LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => Some(*sketch),
             LinkSource::ConstructionPoint { feature } | LinkSource::ConstructionAxis { feature } | LinkSource::ConstructionPlane { feature } => {
-                Some(*feature)
+                Some(solidcraft_doc::construct::made_by(*feature))
             }
             _ => None,
         }));

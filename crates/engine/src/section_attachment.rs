@@ -142,13 +142,13 @@ impl Session {
             SectionReference::Named(_) => return None,
             SectionReference::Saved { saved, plane } => self.saved_section_plane(*saved, *plane)?.attachment.as_ref()?.support.clone(),
             SectionReference::Construction { feature, path } => {
-                let f = self.doc.feature(*feature)?;
+                let component = self.doc.construction_component(*feature)?;
                 let geometry = match st.construct.iter().find(|c| c.feature == *feature)?.geom {
                     construct::ConstructGeom::Plane(_) => Geometry::Plane,
                     construct::ConstructGeom::Axis { .. } => Geometry::Axis,
                     _ => return None,
                 };
-                SectionSupport { feature: *feature, component: f.component, path: path.clone(), output: None, geometry, label: f.name.clone() }
+                SectionSupport { feature: *feature, component, path: path.clone(), output: None, geometry, label: self.doc.feature_label(*feature) }
             }
             SectionReference::Face { body, .. } | SectionReference::Edge { body, .. } => {
                 let (_, own, component, path, _) =
@@ -178,7 +178,7 @@ impl Session {
         let st = self.model.state();
         let base = match &support.geometry {
             Geometry::Plane | Geometry::Axis => {
-                let f = doc.feature(support.feature)?;
+                let f = doc.feature(construct::made_by(support.feature))?;
                 if f.component != support.component || f.suppressed {
                     return None;
                 }
@@ -204,7 +204,8 @@ impl Session {
 
     pub fn section_support_label(&self, support: &SectionSupport) -> String {
         let mut label = match &support.geometry {
-            Geometry::Plane | Geometry::Axis => self.doc.feature(support.feature).map(|f| f.name.clone()).unwrap_or_else(|| support.label.clone()),
+            Geometry::Plane | Geometry::Axis if self.doc.construction_component(support.feature).is_some() => self.doc.feature_label(support.feature),
+            Geometry::Plane | Geometry::Axis => support.label.clone(),
             Geometry::Face(name) | Geometry::Bore(name) | Geometry::Edge(name) => format!("{} · {name}", support.label),
         };
         for id in &support.path {
