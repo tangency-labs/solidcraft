@@ -11,7 +11,8 @@
 //! - through three or more sections with curves: it spaces them by their control points, and solidcore by
 //!   points on the curves.
 //!
-//! Nor are sections with holes, as it takes none here.
+//! Nor are sections with holes, as it takes none here, nor of the Loft feature's settings its connectors, how it
+//! leaves its ends and circles that keep where they start.
 
 mod words;
 
@@ -25,6 +26,7 @@ use scx_nurbs::{KnotVector, NurbsCurve};
 use scx_surface::certificate::SpanBound;
 use solidcraft_kernel_api::fit::trimmed_mm;
 use solidcraft_kernel_api::history::FaceOrigin;
+use solidcraft_kernel_api::op_values::LoftShape;
 use solidcraft_kernel_api::{BackendError, Loop2, Note, PathSpan, Plane, RailFit, Region2, Seg2, Vec2, Vec3};
 
 use crate::body::ScxBody;
@@ -47,13 +49,11 @@ const RAIL_REACH: f64 = 1e-4;
 /// # Errors
 /// scx refuses the loft, or the work was cancelled.
 pub(crate) fn through(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], how: RailFit) -> Result<ScxBody, BackendError> {
-    if sections.len() > 2 && sections.iter().any(|(_, lp)| lp.segs.iter().any(|s| !matches!(s, Seg2::Line { .. }))) {
-        return Err(not_asked(WHAT, "scx spaces three or more sections with curves in another way"));
-    }
+    let given: Vec<(&Plane, &Loop2)> = sections.iter().map(|(plane, lp)| (plane, lp)).collect();
+    spaced_alike(&given)?;
     if rails.iter().any(|rail| bends(rail)) {
         return Err(not_asked(WHAT, "scx can't tell from the sections how to follow a guide rail that bends"));
     }
-    let given: Vec<(&Plane, &Loop2)> = sections.iter().map(|(plane, lp)| (plane, lp)).collect();
     let read = given.iter().map(|(plane, lp)| section(plane, lp)).collect::<Result<Vec<_>, _>>()?;
     let (made, notes) = if rails.is_empty() {
         (with_cx(WHAT, &Document::default(), |cx| scx_make::loft::loft_piecewise(&read, cx).map_err(|e| words::refused(&e)))?, Vec::new())
@@ -66,11 +66,55 @@ pub(crate) fn through(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], how: Rai
 
 /// [`through`] sections that may have holes.
 pub(crate) fn through_regions(sections: &[(Plane, Region2)]) -> Result<ScxBody, BackendError> {
+    let outlines: Vec<(Plane, Loop2)> = outlines(sections)?.into_iter().map(|(plane, lp)| (*plane, lp.clone())).collect();
+    through(&outlines, &[], RailFit::Scale)
+}
+
+/// [`through_regions`] as the Loft feature asks for it: `joins` says of each segment, through the sections in
+/// order, whether it goes on the drawn curve of the one before it, and the pieces of one curve make one wall.
+///
+/// How `shape` spaces the sections, and by what its ends leave, changes none of the lofts asked of scx: through
+/// two sections or through sections of lines, between free ends.
+///
+/// # Errors
+/// As [`through`], and where `shape` asks for what isn't asked of scx.
+pub(crate) fn through_drawn(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<ScxBody, BackendError> {
+    let given = outlines(sections)?;
+    if !shape.connectors.is_empty() {
+        return Err(not_asked(WHAT, "connectors say which points of the sections go together"));
+    }
+    if !(shape.free_ends() && shape.leaves_default()) {
+        return Err(not_asked(WHAT, "the loft says how it leaves an end"));
+    }
+    if !shape.align_circle_seams {
+        return Err(not_asked(WHAT, "circles keep where they start"));
+    }
+    spaced_alike(&given)?;
+    let mut read = Vec::new();
+    let mut rest = joins;
+    for (plane, lp) in &given {
+        let (of, after) = rest.split_at_checked(lp.segs.len()).ok_or_else(|| invalid("a loft's sections have more segments than it was told of"))?;
+        rest = after;
+        read.push(section(plane, lp)?.with_joins(of.to_vec()));
+    }
+    let made = with_cx(WHAT, &Document::default(), |cx| scx_make::loft::loft(&read, &Loft::new(), cx).map_err(|e| words::refused(&e)))?;
+    named(made, Vec::new(), &given)
+}
+
+/// The sections' outlines, where none has a hole.
+fn outlines(sections: &[(Plane, Region2)]) -> Result<Vec<(&Plane, &Loop2)>, BackendError> {
     if sections.iter().any(|(_, region)| !region.holes.is_empty()) {
         return Err(not_asked(WHAT, "a section has holes"));
     }
-    let outlines: Vec<(Plane, Loop2)> = sections.iter().map(|(plane, region)| (*plane, region.outer.clone())).collect();
-    through(&outlines, &[], RailFit::Scale)
+    Ok(sections.iter().map(|(plane, region)| (plane, &region.outer)).collect())
+}
+
+/// Refuses sections that scx and solidcore space each in its own way: three or more with curves.
+fn spaced_alike(sections: &[(&Plane, &Loop2)]) -> Result<(), BackendError> {
+    if sections.len() > 2 && sections.iter().any(|(_, lp)| lp.segs.iter().any(|s| !matches!(s, Seg2::Line { .. }))) {
+        return Err(not_asked(WHAT, "scx spaces three or more sections with curves in another way"));
+    }
+    Ok(())
 }
 
 /// The loft from the loop `lp` on `plane` to `apex`, along `rails` if any.
