@@ -1,0 +1,1 @@
+blend: a round or chamfer whose inner boolean meets a cylinder or cone seam grazing a plane has no sliver face there (#13802, #16349)

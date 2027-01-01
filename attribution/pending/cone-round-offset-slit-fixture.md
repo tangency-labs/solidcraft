@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/cone-round-offset-slit-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a cone with a corner cut away, its top edge rounded and the round offset, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

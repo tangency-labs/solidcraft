@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/half-cone-round-offset-small-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a small half cone, its top edge rounded and the round offset, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/half-cone-round-offset-large-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a large half cone, its top edge rounded and the round offset, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
