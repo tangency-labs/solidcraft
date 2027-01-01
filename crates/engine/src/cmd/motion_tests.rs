@@ -8674,6 +8674,40 @@ fn too_many_near_pairs_report_counts_limit_and_advice() {
     assert!(interf_all.contains("(check fewer parts: list the `occurrences`)"), "{interf_all}");
 }
 
+/// #45526: the limit on near pairs holds where a check starts. A study of a design with a cable, whose
+/// pairs are read again at every sample, goes on where its bodies come near each other later.
+#[test]
+fn a_study_with_a_cable_goes_on_where_many_bodies_come_near() {
+    let mut s = Session::default();
+    for (name, count1, x) in [("Base", 16, 0), ("Carriage", 15, 210)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": name == "Base"}));
+        let seed = format!("{name}Cube");
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 50, "corner": [x, 0, 0], "operation": "new", "body_name": seed}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": [seed], "dir1": [1, 0, 0], "count1": count1, "spacing1": 1, "dir2": [0, 1, 0], "count2": 12, "spacing2": 1}),
+        );
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = json!({"point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Base:1", "b": "Carriage:1", "at": at, "name": "X"}));
+    // Clear of the blocks, and 20 mm long where the carriage has come all the way.
+    let anchors = json!([{"occurrence": "Base", "point": [0, -10, 0]}, {"occurrence": "Carriage", "point": [210, -30, 0]}]);
+    run(&mut s, "route.create", json!({"name": "Lead", "od": 2, "anchors": anchors}));
+    run(&mut s, "route.body", json!({"route": "Lead", "body_name": "Wire"}));
+    // At the end all 192 blocks of one meet all 180 of the other: 34,560 pairs, past the limit.
+    run(&mut s, "motion.study", json!({"name": "Close", "steps": 4, "keys": [{"joint": "X", "points": [[0, 0], [4, -210]]}]}));
+    let r = run(&mut s, "motion.interference", json!({"study": "Close"}));
+    assert!(r["clear"] == false && r["truncated"] == false && r["samples"] == 5, "{r}");
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(1), "{r}");
+    // Started there, it is refused.
+    run(&mut s, "joint.drive", json!({"joint": "X", "value": -210}));
+    let err = s.execute("motion.interference", &json!({"study": "Close"})).unwrap_err().to_string();
+    assert!(err.contains("too many pairs of bodies near each other") && err.contains("at most 32640 (check fewer parts"), "{err}");
+}
+
 /// #45526: bodies far from each other do not count against the pairs a sweep measures, however many
 /// there are. #33064: when more than five members contribute past the 256 bodies of `route.check`,
 /// only the five largest are named followed by a summary.
