@@ -153,6 +153,7 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::brep::Surface;
     use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+    use solidcraft_geom::PlaneGeom as _;
 
     /// `rho` from the Z axis towards `angle` degrees, at height `z`.
     fn at(rho: f64, angle: f64, z: f64) -> Vec3 {
