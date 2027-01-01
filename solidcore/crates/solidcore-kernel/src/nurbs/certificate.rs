@@ -1544,7 +1544,7 @@ pub fn axis_foot(axis_point: Point3, axis: Vec3, near: Point3) -> Option<(Point3
 /// depth is bounded, not how far along the axis the part past it runs), and may touch the
 /// axis inside where a piece ends with a zero (a horn torus, whose touch is a knot or a
 /// halving point; an interior touch elsewhere leaves a coefficient of the other sign and is
-/// decided to the tolerance, below). Where
+/// refused, but see [`planar_meridian_collapse`]). Where
 /// `x` keeps its sign the normal `N ~ x (x' a - z' e)` keeps its side of the profile; past a
 /// tangential touch it does not change. With
 /// `A = W H' - W' H` (so `X' = A / W^2`) and `B = (A x A') . m` the curvature is
@@ -1566,16 +1566,6 @@ pub fn axis_foot(axis_point: Point3, axis: Vec3, near: Point3) -> Option<(Point3
 /// `18 r - 6`). A generatrix that meets the axis is not proved this way (`sigma` comes to
 /// zero), nor is a profile with an inflection or a straight one (a circle square to the
 /// axis).
-///
-/// **To the tolerance.** What neither proves is asked once more of the generatrix's projection
-/// onto the plane through the axis, if it is within `tol` of that plane all along: the surface
-/// the projection sweeps is within `tol` of the generatrix's. The distance times the weight is
-/// charged to every coefficient, and the projection may come up to `tol` past the axis between
-/// its ends too, as at an end above ([`Touch::Anywhere`]: `x >= -max(tol, 2 e / w)`
-/// everywhere). A horn torus is such a surface when its axis was fitted to its circles, or its
-/// circle placed, with a few units in the last place more than the rounding charged above (a
-/// pipe bent as tightly as it is thick, solidcraft#45613). A generatrix that crosses the axis
-/// by more than `tol` is not proved this way either. An answer given before is never asked again.
 ///
 /// **Both.** For `q <= 0` (rounding keeps the sign of a sum, and gives zero only for an
 /// exact zero) no point collapses: `rho - along >= rho + tol >= tol`. A piece whose test
@@ -1608,6 +1598,53 @@ pub fn meridian_collapse(
     center: Point3,
     along: f64,
     tol: f64,
+) -> Result<Collapse> {
+    collapse_of(k, nurb, axis_point, axis, center, along, tol, false)
+}
+
+/// [`meridian_collapse`] of a generatrix whose surface is offset within a plane through the axis
+/// (a planar generator), to the tolerance: what that leaves unproved is asked once more of the
+/// generatrix's projection onto the plane through the axis, if it is within `tol` of that plane
+/// all along.
+///
+/// The surface the projection sweeps is within `tol` of the generatrix's. The distance times the
+/// weight is charged to every coefficient, and the projection may come up to `tol` past the axis
+/// between its ends too, as at an end there ([`Touch::Anywhere`]: `x >= -max(tol, 2 e / w)`
+/// everywhere). A horn torus is such a surface when its axis was fitted to its circles, or its
+/// circle placed, with a few units in the last place more than the rounding charged there (a
+/// pipe bent as tightly as it is thick, solidcraft#45613). A generatrix that crosses the axis by
+/// more than `tol` is not proved this way either. An answer given before is never asked again.
+///
+/// Not for a surface offset by its own normals: where such a generatrix passes the axis at a
+/// distance `g`, however small, the normal turns from the plane to square to it within about
+/// `sqrt(2 r g)`, and the offset flares there, which the projection does not show.
+///
+/// # Errors
+///
+/// Those of [`meridian_collapse`].
+pub fn planar_meridian_collapse(
+    k: &Kernel,
+    nurb: &NurbCurve,
+    axis_point: Point3,
+    axis: Vec3,
+    center: Point3,
+    along: f64,
+    tol: f64,
+) -> Result<Collapse> {
+    collapse_of(k, nurb, axis_point, axis, center, along, tol, true)
+}
+
+/// [`meridian_collapse`], and with `to_tolerance` [`planar_meridian_collapse`].
+#[allow(clippy::too_many_arguments)]
+fn collapse_of(
+    k: &Kernel,
+    nurb: &NurbCurve,
+    axis_point: Point3,
+    axis: Vec3,
+    center: Point3,
+    along: f64,
+    tol: f64,
+    to_tolerance: bool,
 ) -> Result<Collapse> {
     let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
     if !finite(axis_point) || !finite(axis) || !finite(center) || !along.is_finite() {
@@ -1643,7 +1680,7 @@ pub fn meridian_collapse(
         }
         None => profile_collapse(k, nurb, axis, foot, off, q, &bi)?,
     };
-    if strict != Collapse::Unproved || 12 * nurb.degree() > MAX_DEGREE + 6 {
+    if !to_tolerance || strict != Collapse::Unproved || 12 * nurb.degree() > MAX_DEGREE + 6 {
         return Ok(strict);
     }
     // to the tolerance: the generatrix's projection onto the plane, which may touch the axis

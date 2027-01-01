@@ -35883,7 +35883,16 @@ fn a_turned_step_of_flat_faces_thickens_with_one_face_on_each_side() {
 /// Volume: the section is the same all along the middle line, so the walls are the ring
 /// `pi (r^2 - (r - w)^2)` times the lines' and the arc's length (Pappus: the section's middle is on
 /// the middle line), and the closed end adds the disc of radius `r - w` and thickness `w`.
+///
+/// Walls to the outside grow the tube to `R = r + w`, past the bend's axis: the shell is refused or
+/// has this volume. In the slice at height `z` the grown tube is `2 s` wide, `s = sqrt(R^2 - z^2)`,
+/// and reaches `h = s - r` past the axis where `s > r`. There the bend keeps a quarter of the whole
+/// disc of radius `r + s`, which is `pi h^2 / 4` more than Pappus gives, and the two lines' tubes
+/// share a square of side `h` beside the axis. So the grown pipe with its closed end is
+/// `pi R^2 (length + w) - (1 - pi / 4) J`, `J` the integral of `h^2` over `|z| < c`,
+/// `c = sqrt(R^2 - r^2)`: `J = 2 ((R^2 + r^2) c - c^3 / 3) - 2 r (c r + R^2 asin(c / R))`.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed form of the expected value, not ops geometry
 fn a_pipe_bent_as_tightly_as_it_is_thick_shells_wherever_it_starts() {
     use crate::sweep::{sweep_placed, Curve, SweepFrame};
     all_fixes();
@@ -35954,24 +35963,36 @@ fn a_pipe_bent_as_tightly_as_it_is_thick_shells_wherever_it_starts() {
             },
         ];
         let (swept, _, _) = sweep_placed(&[profile], &path, SweepFrame::Follow, true).unwrap();
-        let (b, o) = Body::from_record(&swept.to_record().unwrap().0, true).unwrap();
+        let record = swept.to_record().unwrap().0;
         let along = (end - start) + PI / 2.0 * r + (to - from);
         let solid = PI * r * r * along;
-        assert!(rel(volume(&b), solid) < 1e-9, "{label}: {}", volume(&b));
-        let open = face(&b, &o, |bx| bx.max().y < start + 1e-6);
-        // every case is tried before the test fails
-        if let Err(e) = shell(&b, &o, &[open], -wall) {
-            misses.push(format!("{label}: {e}"));
-            continue;
-        }
         let inner = r - wall;
-        let want = PI * (r * r - inner * inner) * along + PI * inner * inner * wall;
-        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
-        if !b.is_manifold_solid().unwrap() || failures != 0 || rel(volume(&b), want) >= 1e-7 {
-            misses.push(format!(
-                "{label}: {failures} check failures, volume {} for {want}",
-                volume(&b)
-            ));
+        let inward = PI * (r * r - inner * inner) * along + PI * inner * inner * wall;
+        let grown = r + wall;
+        let c = (grown * grown - r * r).sqrt();
+        let past = 2.0 * ((grown * grown + r * r) * c - c * c * c / 3.0)
+            - 2.0 * r * (c * r + grown * grown * (c / grown).asin());
+        let outward = PI * grown * grown * (along + wall) - (1.0 - PI / 4.0) * past - solid;
+        // every case is tried before the test fails
+        for (way, thickness, want) in [("inside", -wall, inward), ("outside", wall, outward)] {
+            let (b, o) = Body::from_record(&record, true).unwrap();
+            assert!(rel(volume(&b), solid) < 1e-9, "{label}: {}", volume(&b));
+            let open = face(&b, &o, |bx| bx.max().y < start + 1e-6);
+            if let Err(e) = shell(&b, &o, &[open], thickness) {
+                eprintln!("{label}, to the {way}: {e}");
+                if thickness < 0.0 {
+                    misses.push(format!("{label}, to the {way}: {e}"));
+                }
+                continue;
+            }
+            let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+            let got = volume(&b);
+            eprintln!("{label}, to the {way}: volume {got} for {want}");
+            if !b.is_manifold_solid().unwrap() || failures != 0 || rel(got, want) >= 1e-7 {
+                misses.push(format!(
+                    "{label}, to the {way}: {failures} check failures, volume {got} for {want}"
+                ));
+            }
         }
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));

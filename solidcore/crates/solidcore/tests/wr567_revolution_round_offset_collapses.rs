@@ -663,8 +663,12 @@ fn wr567_a_horn_torus_is_decided() {
 /// its circle a hair past the axis (the centre at `1 - past`) or a hair off the plane through it
 /// (the centre at y `aside`), by less than the tolerance `1e-7`. It is within that hair of the horn
 /// torus and is decided as it is; allowing only the rounding of its own control points refused
-/// every offset. The circle `1e-6` past the axis turns into a torus that runs through itself to ten
-/// times the tolerance, and one `1e-6` aside is in no plane through the axis: still refused.
+/// every offset. Still refused: the circle `1e-6` past the axis, a torus that runs through itself to
+/// ten times the tolerance, and every circle farther aside than a generator counts as planar
+/// (`1e-10`), however far within the tolerance. Such a surface is offset by its own normals, and
+/// they turn to face along y beside the axis, so its offset would flare there. (Its profile's
+/// distance from the axis is `sqrt(x^2 + y^2)`, with `x` about `t^2 / 2` beside the touch and `y`
+/// the hair: straight at the touch, so it is never proved to bend to one side.)
 #[test]
 fn wr567_a_horn_torus_to_the_tolerance_is_decided() {
     let k = Kernel::default();
@@ -685,8 +689,8 @@ fn wr567_a_horn_torus_to_the_tolerance_is_decided() {
         (1e-10, 0.0),
         (4e-8, 0.0),
         (0.0, 1e-13),
-        (0.0, 1e-10),
-        (1e-10, 1e-10),
+        (0.0, 3e-11),
+        (1e-10, 3e-11),
     ] {
         let s = turned(past, aside);
         let at = |d: f64| s.offset_collapses(&k, d, 1e-7).unwrap();
@@ -700,13 +704,24 @@ fn wr567_a_horn_torus_to_the_tolerance_is_decided() {
             "{past} {aside}"
         );
     }
-    for (past, aside) in [(1e-6, 0.0), (0.0, 1e-6)] {
+    for (past, aside) in [
+        (1e-6, 0.0),
+        (0.0, 1e-9),
+        (0.0, 5e-8),
+        (1e-10, 5e-8),
+        (0.0, 1e-6),
+    ] {
         let s = turned(past, aside);
         for d in [-2.0, 2.0, 0.5, -0.5] {
             let r = s.offset_collapses(&k, d, 1e-7);
             assert!(
                 matches!(r, Err(SolidError::Unsupported { .. })),
                 "{past} {aside} {d}: {r:?}"
+            );
+            let r = s.create_offset_surface(&k, d, 1e-7);
+            assert!(
+                matches!(r, Err(SolidError::Unsupported { .. })),
+                "{past} {aside} {d}"
             );
         }
     }
