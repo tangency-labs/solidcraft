@@ -847,9 +847,22 @@ End it is is read before the trace: W lies on the strip of S the round takes off
 corner's tolerance (`fillet_corner/topology/nx1_end/run_on.rs`). At a cusp the Roll-over's second pass
 then runs on along both ribs. Not built: a round of a curved edge or on curved faces, a varying
 radius, a curved seam, and an End whose other rail passes an edge of its own face before it reaches
-the end face. Tests: `solidcore-ops/tests/blend.rs`
+the end face, but for the one below. Tests: `solidcore-ops/tests/blend.rs`
 `a_slot_rim_round_ends_on_the_upright_s_round_and_then_on_the_wall` and
 `a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall`.
+
+**An End past an inner corner of the rail's face.** The slot of the last paragraph can be narrow: its
+side G, which the other rail runs on, stops at the slot's inner corner, a concave edge N with the
+slot's next wall K behind it, before that rail reaches the foot of F run on. The part behind K is
+solid, so the round ends on K there: the rail ends on N, the rib runs on K, run on into the part, up
+to the point T where it meets F run on, and from T as above. The cap has one more face, on K, between
+the rib, N and the curve K ∩ F; N is gone between the rail and that curve, and G is in two parts. In
+K, F ∩ K leaves N tangent to it and so does the round's section, each bending towards the other, so
+they cross once, and T is found by halving. This holds for a round whose rail on S ends on F's foot
+too. Not built: a wall K that is no plane, an end face that is no cylinder, and a K that already cuts
+the seam's line before the round does. Tests: `solidcore-ops/tests/blend.rs`
+`a_slot_rim_round_past_the_slot_s_inner_corner_ends_on_the_next_wall` and, with the round along the
+foot of F after it, `a_foot_round_at_a_narrow_slot_ends_on_the_slot_s_next_wall`.
 
 **An End at the sharp closing corner of a wall.** The trace runs on past both ends of its edge. Along
 the rim of one wall that closes on itself in a sharp corner it runs round again, so the round and
@@ -1809,7 +1822,8 @@ A rational spine with a rational radius gives a real rational canal surface [35,
 rolling ball on a surface with rational offsets along a rational rail is rational [35, §4]; minimal
 degrees with the two rails as boundary are in [27], and the variable-radius cylinder and cone cases
 in [24]. A pair whose offsets happen to touch at one radius is not taken as exact unless proved for
-that radius. Between planes, the Gⁿ section is rational too (the feet are linear), and a Gⁿ section
+that radius: a singular quartic is kept where it lies on both offsets to rounding, and the round is
+traced where they touch only within the tolerance. Between planes, the Gⁿ section is rational too (the feet are linear), and a Gⁿ section
 with rotational symmetry is that section revolved; both are stored as rational surfaces. Between
 planes the chord is the plane through the feet, and the chord with a sagitta (§2.2) the circular
 cylinder through the feet's lines; both are exact, stored with bound 0.

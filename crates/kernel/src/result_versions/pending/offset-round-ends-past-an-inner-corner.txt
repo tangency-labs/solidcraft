@@ -1,0 +1,1 @@
+offset: a round put back after a face move, whose rail passes an inner corner of its face before it reaches the end face, ends on the wall behind that corner; it left a sharp wedge there, was reduced or was refused (tangency-labs/solidcore#3750)

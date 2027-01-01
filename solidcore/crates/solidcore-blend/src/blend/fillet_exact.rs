@@ -2636,18 +2636,15 @@ fn exact_fillet_geom_of_class(
         }
         // tangency-labs/smlib@0061c41 (conic) and 1b5f1e7 (conic pair): the exact
         // rational surface of the ball's arcs
-        BlendSpine::Conic | BlendSpine::ConicPair => {
-            spine_geom::calc_rational_spine_fillet_geom(
-                ops,
-                k,
-                b,
-                pseudo,
-                blend,
-                tsects,
-                fillet_geom,
-            )?;
-            Ok(true)
-        }
+        BlendSpine::Conic | BlendSpine::ConicPair => spine_geom::calc_rational_spine_fillet_geom(
+            ops,
+            k,
+            b,
+            pseudo,
+            blend,
+            tsects,
+            fillet_geom,
+        ),
         // tangency-labs/smlib@dda3b5d: faces touching at one point, exact on their nodal
         // quartic
         BlendSpine::NodalQuartic => {
@@ -2670,8 +2667,7 @@ fn exact_fillet_geom_of_class(
                 blend,
                 tsects,
                 fillet_geom,
-            )?;
-            Ok(true)
+            )
         }
         BlendSpine::Traced => Ok(false),
     }
