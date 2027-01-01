@@ -1249,8 +1249,13 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 ///
 /// Where all that gives no answer that stands, and two flat faces touched along a strip thinner than
 /// the tolerance, it is done once more with the two as one patch ([`ContactReadings::one_patch`],
-/// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
+/// tangency-labs/solidcraft#40612). That comes after the others, as it leaves out a thin wedge that
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
+///
+/// Where all that gives no answer that stands, and two flat faces that cross at a hair's angle were
+/// read at an edge that lies farther off them than the line they cross in, it is done once more with
+/// them read at that line ([`ContactReadings::at_crossings`], tangency-labs/solidcraft#32811). It is
+/// not tried in a later try either.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
 /// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
@@ -1279,6 +1284,7 @@ pub fn settling_splits_held<T>(
     let line_beside = Cell::new(false);
     let in_part = Cell::new(false);
     let past = Cell::new(false);
+    let crossing = Cell::new(false);
     let strip = Cell::new(false);
     let own_curve = Cell::new(false);
     let first = settling_contacts_held(
@@ -1291,6 +1297,7 @@ pub fn settling_splits_held<T>(
                 line_beside.set(line_beside.get() || readings.had_line_beside());
                 in_part.set(in_part.get() || readings.along_in_part());
                 past.set(past.get() || readings.point_past_tolerance());
+                crossing.set(crossing.get() || readings.had_crossing_planes());
                 strip.set(strip.get() || readings.touched_along_a_strip());
                 own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
@@ -1306,6 +1313,7 @@ pub fn settling_splits_held<T>(
         &line_beside,
         &in_part,
         &past,
+        &crossing,
         &strip,
         &own_curve,
     ];
@@ -1370,6 +1378,12 @@ pub fn settling_splits_held<T>(
         let (patched, stands) = again(ContactReadings::one_patch);
         if stands {
             return patched;
+        }
+    }
+    if crossing.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (crossed, stands) = again(ContactReadings::at_crossings);
+        if stands {
+            return crossed;
         }
     }
     DETAIL.with(|d| d.replace(words));

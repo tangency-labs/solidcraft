@@ -173,8 +173,26 @@
 //! for an operation done again after the first answer did not stand
 //! ([`crate::kernel::ContactReadings::one_patch`]).
 //!
+//! **Two planes that cross at another edge** ([`planes_cross_at_another_edge`], #32811). Where two
+//! plane faces cross at a hair's angle, an edge of one can lie within the intersection tolerance
+//! of the other's plane and be related to an edge there, though the planes cross elsewhere: a
+//! blind round hole cut again by a cylinder tilted 5e-6 rad has two floors that cross along a
+//! diameter and lie 1.5e-5 apart at the far side of their rims. The radial sector at the rim steps
+//! off it towards the crossing, where the planes come together. So they never part there, and
+//! the pair reads as coincident, or the angle the faces leave the rim at puts the face on the wrong
+//! side. At the crossing both planes go through the edge, and the exact angle between them
+//! tells the side. So a face with another common edge that is such a crossing, a line on both
+//! planes where only plane faces meet, nearer to both planes than the rim is, is classified there, in an operation that failed with it
+//! classified at the rim ([`crate::kernel::ContactReadings::at_crossings`]): the rim's sector can be
+//! right too, and where it finds the two faces coincident it also draws the one's edges in the other.
+//! Planes at a wider angle than the one the sector's steps read as none
+//! (`LEAVING_TOGETHER_ANGLE`, 0.01°) are left to the sector.
+//! The faces must be proved to part (`faces_on_other_surfaces`): two that stay within the
+//! coincidence tolerance of each other are one surface (docs/booleans.md §5).
+//!
 //! | Rust | What |
 //! |------|------|
+//! | [`planes_cross_at_another_edge`] | whether a plane face's side is read at another common edge, where it crosses the other plane |
 //! | [`touching_strip`] | the face of the other operand that a face touches along such a strip |
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
 //! | [`outside_sliver`] | whether a cylinder wall lies just outside a wall of the other operand, within the tolerance |
@@ -219,7 +237,7 @@ use crate::nurbs::math::gamma;
 use crate::query::distance_bound::{
     face_distance_lower_bound, plane_distance_lower_bound, sphere_distance_lower_bound,
 };
-use crate::query::edge::{PLANES_TOGETHER_ANGLE, SECTOR_CLEAR_ANGLE};
+use crate::query::edge::{LEAVING_TOGETHER_ANGLE, PLANES_TOGETHER_ANGLE, SECTOR_CLEAR_ANGLE};
 use crate::query::face::p1::faces_on_other_surfaces;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -906,6 +924,96 @@ pub(crate) fn touching_strip(
         }
     }
     Ok(None)
+}
+
+/// Whether the side of the plane face `f` of `a` is read at another common edge than `at`, one of
+/// both bodies (the module's "Two planes that cross at another edge"): a plane face of `b` at
+/// `at`'s edge of it crosses `f`, at an angle the sector's steps read as none
+/// ([`LEAVING_TOGETHER_ANGLE`]), in a line that is one of the `common` edges
+/// (each an edge of `a` and the edge of `b` related to it), where only plane faces meet, and `at`
+/// lies farther off the other's plane than that line.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges and vertices and of the edges' evaluation.
+pub(crate) fn planes_cross_at_another_edge(
+    k: &Kernel,
+    a: &Brep,
+    f: FaceId,
+    b: &Brep,
+    at: (EdgeId, EdgeId),
+    common: [&[EdgeId]; 2],
+) -> Result<bool> {
+    let Some(own) = plane(a, f)? else {
+        return Ok(false);
+    };
+    let contact = contact_tol_3d(k);
+    // how far the farthest of an edge's ends and middle lies off the plane, and the size of its
+    // coordinates
+    let off = |brep: &Brep, e: EdgeId, (origin, normal): (Point3, Vec3)| -> Result<_> {
+        let data = brep.edge(e)?;
+        let Some(curve) = data.curve.as_ref() else {
+            return Ok(None);
+        };
+        let (mut most, mut size) = (0.0_f64, origin.max_dimension());
+        for s in [0.0, 0.5, 1.0] {
+            let p = curve.evaluate_point(k, data.interval.evaluate(s))?;
+            most = most.max((p - origin).dot(normal).abs());
+            size = size.max(p.max_dimension());
+        }
+        Ok(Some((most, size)))
+    };
+    // the same for an edge of `a` and the one of `b` related to it, each off the other's plane
+    let pair_off = |e: EdgeId, mate: EdgeId, other: (Point3, Vec3)| -> Result<_> {
+        Ok(match (off(a, e, other)?, off(b, mate, own)?) {
+            (Some(one), Some(two)) => Some((one.0.max(two.0), one.1.max(two.1))),
+            _ => None,
+        })
+    };
+    let all_planes = |brep: &Brep, e: EdgeId| -> Result<bool> {
+        for face in edge::faces(brep, e, None)? {
+            if plane(brep, face)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let mut edges = None;
+    for g in edge::faces(b, at.1, None)? {
+        let Some(other) = plane(b, g)? else {
+            continue;
+        };
+        let sine = own.1.cross(other.1).length();
+        if sine <= PARALLEL || sine > det::sin(LEAVING_TOGETHER_ANGLE) {
+            continue;
+        }
+        let Some((here, _)) = pair_off(at.0, at.1, other)? else {
+            continue;
+        };
+        let edges: &Vec<EdgeId> = match &edges {
+            Some(edges) => edges,
+            None => edges.insert(face4::edges(a, f, None, false, None)?),
+        };
+        let theirs = face4::edges(b, g, None, false, None)?;
+        for (&e, &mate) in common[0].iter().zip(common[1]) {
+            let line = matches!(
+                a.edge(e)?.curve.as_ref().map(Curve::kind),
+                Some(CurveKind::Line(_))
+            );
+            if !line || !edges.contains(&e) || !theirs.contains(&mate) {
+                continue;
+            }
+            if pair_off(e, mate, other)?.is_some_and(|(there, size)| {
+                there < here && within_contact_tol(there, contact, size)
+            }) && all_planes(a, e)?
+                && all_planes(b, mate)?
+                && faces_on_other_surfaces(k, a, f, b, g)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the line `crossing`, an edge of the plane face `f` of `a`, is an edge of the plane

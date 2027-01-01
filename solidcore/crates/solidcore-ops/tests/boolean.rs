@@ -30376,3 +30376,142 @@ fn a_flange_is_cut_off_by_a_ring_a_hair_off_its_wall() {
         }
     }
 }
+
+/// tangency-labs/solidcraft#32811: a block or a disc with a blind hole, cut again by a cylinder a
+/// hair beside the hole's own. The two floors cross along a line at the tilt's angle and lie within
+/// the intersection tolerance of each other at their rims, where the radial sector read them as one
+/// or on the wrong side, and neither was kept. The ellipses two walls of one radius cross in are
+/// `2 r / tilt` in long radius, and their two forms have to agree for the body to pass the check.
+///
+/// The hole runs along -x from x = 21 to x = 8, the second cylinder's radius is `dr` more, its base
+/// `dz` higher and its axis turned up by `tilt`. Both have their seam where SolidCraft puts it. What
+/// the two holes take out is integrated over y: at each x the two heights less what they share, and
+/// under the old floor the wedge down to the new one. The volume has to be that within a tenth of the
+/// intersection tolerance over the hole's wall and floor.
+///
+/// The last disc is refused, as the two walls cross along a curve that is not found: with the floors
+/// read where they cross it built 0.007 mm³ too large. The one before it builds with the floors read
+/// at their rims, and not where they cross.
+#[test]
+fn a_blind_hole_is_cut_again_by_a_cylinder_a_hair_beside_it() {
+    all_fixes();
+    for (disc, [r, dr, dz, tilt], builds) in [
+        (false, [0.5, 0.0, 0.0, 3e-5], true),
+        (false, [0.5, 0.0, 0.0, 5e-5], true),
+        (false, [0.5, 0.0, 0.25, 3e-5], true),
+        (false, [3.0, 0.0, 0.0, 5e-6], true),
+        (false, [3.0, 0.0, 0.0, 1.5e-5], true),
+        (false, [3.0, 0.0, 0.0, 1e-4], true),
+        (false, [3.0, 0.0, 0.01, 5e-6], true),
+        (false, [3.0, 0.0, 1.5, 1e-5], true),
+        (false, [10.0, 0.0, 0.01, 2e-6], true),
+        (false, [10.0, 0.0, 5.0, 3e-6], true),
+        (true, [3.0, 0.0, 1e-4, 1e-5], true),
+        (true, [3.0, 1e-4, 0.0, 1e-5], true),
+        (true, [3.0, 1e-3, 0.0, 1e-5], true),
+        (true, [3.0, 5e-5, 1e-4, 1.3e-5], true),
+        (true, [3.0, 5e-5, 1e-4, 1e-5], false),
+    ] {
+        let label = format!("disc {disc}, r {r} + {dr}, {dz} up, tilt {tilt}");
+        let (got, want) = blind_hole_cut_again(disc, r, dr, dz, tilt);
+        match got {
+            Ok(got) => {
+                let slack = 2e-6 * (TAU * r * 12.0 + PI * r * r);
+                assert!(builds, "{label}: {got}, want {want}");
+                assert!((got - want).abs() < slack, "{label}: {got}, want {want}");
+            }
+            Err(e) => assert!(!builds, "{label}: {e}"),
+        }
+    }
+}
+
+/// The volume of the body of [`a_blind_hole_is_cut_again_by_a_cylinder_a_hair_beside_it`], cut as
+/// the application does (done again another way where the check refuses the answer), and the volume
+/// it has to have.
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn blind_hole_cut_again(
+    disc: bool,
+    r: f64,
+    dr: f64,
+    dz: f64,
+    tilt: f64,
+) -> (Result<f64, String>, f64) {
+    let (seam_sin, seam_cos) = det::sin_cos(0.6131_f64);
+    let cylinder = |center, axis, reference, radius, height| {
+        let circle = [Curve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start: 0.0,
+            end: TAU,
+        }];
+        extrude(&circle, axis, height, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let (sin, cos) = det::sin_cos(tilt);
+    let tool = |radius: f64, dz: f64, sin: f64, cos: f64| {
+        let reference = [seam_sin * sin, -seam_cos, seam_sin * cos];
+        cylinder(
+            [21.0, 0.0, 20.0 + dz],
+            [-cos, 0.0, sin],
+            reference,
+            radius,
+            13.0,
+        )
+    };
+    let body = if disc {
+        cylinder(
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [seam_cos, seam_sin, 0.0],
+            20.0,
+            40.0,
+        )
+    } else {
+        make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 40.0]).unwrap()
+    };
+    let drilled = boolean(body, tool(r, 0.0, 0.0, 1.0), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let again = tool(r + dr, dz, sin, cos);
+    let stands = |made: &solidcore_ops::Result<Option<Body>>| match made {
+        Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    let cut = || boolean(drilled.copy()?, again.copy()?, BooleanOp::Subtract);
+    let made = session::settling_splits(cut, stands, |_| true);
+    let got = if stands(&made) {
+        made.map(|b| b.map_or(0.0, |b| volume(&b)))
+            .map_err(|e| e.to_string())
+    } else {
+        Err(made.map_or_else(|e| e.to_string(), |_| "fails the check".into()))
+    };
+    // the middle of each of `n` equal parts of `[a, b]`, summed
+    let middles = |a: f64, b: f64, n: u32, f: &dyn Fn(f64) -> f64| -> f64 {
+        let h = (b - a) / f64::from(n);
+        (0..n).map(|i| f(a + (f64::from(i) + 0.5) * h) * h).sum()
+    };
+    let most = r + dr.max(0.0);
+    let half = |r: f64, y: f64| (r * r - y * y).max(0.0).sqrt();
+    let taken = |y: f64| {
+        let end = if disc { half(20.0, y) } else { 20.0 };
+        let (one, two) = (half(r, y), half(r + dr, y));
+        let height = |x: f64| {
+            let up = dz + tilt * (21.0 - x);
+            let shared = one.min(up + two) - (-one).max(up - two);
+            2.0 * (one + two) - shared.max(0.0)
+        };
+        // (the new floor lies under the old one where it is turned to smaller x)
+        let middle = dz + 13.0 * tilt;
+        let under = |z: f64| (-tilt * (z - middle)).max(0.0);
+        middles(8.0, end, 40, &height) + middles(middle - two, middle + two, 40, &under)
+    };
+    // (`y = most cos a`, for the square roots at the ends)
+    let holes = middles(0.0, PI, 3000, &|a| {
+        let (s, c) = det::sin_cos(a);
+        taken(most * c) * most * s
+    });
+    let whole = if disc { 16_000.0 * PI } else { 64_000.0 };
+    (got, whole - holes)
+}

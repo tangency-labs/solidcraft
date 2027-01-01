@@ -905,7 +905,40 @@ impl PolarConversion {
                     },
                 ));
             }
-            param
+            // (not upstream, #32811) The inversion asks for more digits than it can get. Along an
+            // ellipse of a large radius the curve and the analytic form lie a rounding of the
+            // radius apart, more than the test above allows, and the inversion can stop short of the
+            // foot or farther off than the guess was. Where its point is farther off than
+            // `Ellipse::assert_valid` lets it be (its test 1), the nearest is taken of it, the guess
+            // and one plain Newton step from the nearer of the two.
+            let read = |t: f64| -> Result<(f64, [Vec3; 2])> {
+                curve.base.charge_query_point(k, OP_TO_NURBS)?;
+                let mut at = [Vec3::ZERO; 2];
+                curve.base.evaluate_into(t, true, false, &mut at)?;
+                let [p, along] = at;
+                Ok(((p - step_pnt).length(), [p - step_pnt, along]))
+            };
+            let (refined, _) = read(param)?;
+            let allowed = EFF_ZERO * 100.0 * (1.0 + nurb_pnt.max_dimension());
+            if refined < allowed {
+                param
+            } else {
+                let mut near = if refined <= dist {
+                    (refined, param)
+                } else {
+                    (dist, nurbs_guess)
+                };
+                let (_, [way, along]) = read(near.1)?;
+                let stepped = near.1 - way.dot(along) / along.dot(along);
+                if stepped.is_finite() {
+                    let stepped = curve.base.natural_interval().clamp_value(stepped);
+                    let (left, _) = read(stepped)?;
+                    if left < near.0 {
+                        near = (left, stepped);
+                    }
+                }
+                near.1
+            }
         };
         charge_query(k, Some(0), OP_TO_NURBS)?;
         *written = Some(nurbs_param);

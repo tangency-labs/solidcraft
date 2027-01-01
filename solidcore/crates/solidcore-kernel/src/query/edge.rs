@@ -102,6 +102,10 @@ use crate::topology::{Brep, BrepEdit, EdgeId, EdgeuseId, FaceId, VertexId};
 /// ([`crate::query::face::p1::faces_on_other_surfaces`]).
 pub(crate) const PLANES_TOGETHER_ANGLE: f64 = 0.001 * PI / 180.0;
 
+/// The angle (0.01°, radians) under which the sector test's steps read two faces as leaving an
+/// edge together, over several of them.
+pub(crate) const LEAVING_TOGETHER_ANGLE: f64 = 0.01 * PI / 180.0;
+
 /// The angle (10°, radians) every face at an edge must leave the classified face's binormal by
 /// for the sector test to decide at the edge, without stepping off it.
 pub(crate) const SECTOR_CLEAR_ANGLE: f64 = 10.0 * PI / 180.0;
@@ -596,11 +600,6 @@ fn stepped_off(r: Result<()>) -> Result<bool> {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(true),
     }
-}
-
-/// `x * (SM_PI / 180.0)` (`SM_DEG2RAD`).
-fn deg2rad(x: f64) -> f64 {
-    x * (PI / 180.0)
 }
 
 /// The face surface of a loop edge use is a plane (`GetFace()->GetSurface()->
@@ -1803,7 +1802,8 @@ fn sector_classify(
         }
 
         // when angle between binormals has been very small over several iterations
-        if count > 2 && together && (ang2 < deg2rad(0.01) || ang3 < deg2rad(0.01)) {
+        if count > 2 && together && (ang2 < LEAVING_TOGETHER_ANGLE || ang3 < LEAVING_TOGETHER_ANGLE)
+        {
             coincidence = true;
         }
 
