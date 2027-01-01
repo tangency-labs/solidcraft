@@ -24,6 +24,10 @@ The family and edition travel with each record; conversion is never automatic.
 - One tolerance compartment: width, diameter or spherical diameter, a value in
   millimetres, optional maximum/least material modifier and optional projected
   height. No arbitrary symbol strings or mutually conflicting material modifiers.
+- A text beside the tolerance value (`tolerance_text`, on a drawing's frames), such as
+  `TBD`: up to 24 characters the lettering has, right after the number. It is words,
+  not grammar: nothing here reads it, and the rest of the frame is checked as before. It
+  can't start with a digit, a point or a dash, which would read as part of the number.
 - A surface or derived feature of size is explicitly recorded. Roundness,
   cylindricity, profiles and runout control surfaces in this subset. Position,
   concentricity/coaxiality and symmetry control derived size features here.
@@ -79,6 +83,91 @@ that cited datums exist, are unique within the part, are size features when a
 material modifier requires that, or constrain the intended degrees of freedom.
 Those checks need a document/model context absent from this foundation slice.
 
+## Which model frames share datums
+
+`annotation.datum_system.list` reads the existing model frames across annotation planes.
+Omit `component` to list all components or pass `0` for the root. Each entry in `systems`
+gives the component, its ordered `datums` and the IDs of all `frames` that use them.
+
+For example, two tolerances relative to A then B share one entry even when their values
+differ. B then A is a different entry, as is A then B with a maximum material modifier on B.
+A frame without datum references uses no system.
+
+Each reference preserves its letters and material modifier. A unique match in the frame's
+component gives `status: "resolved"` and the datum feature ID in `datum`. If a letter has
+no match or several matches, the frame appears separately in `unresolved` with the affected
+references marked `missing` or `ambiguous`. Other references keep their IDs.
+This checks the saved links only. Use `annotation.datum.inspect` to check the geometry.
+The list is derived on each call and saves no new records.
+
+## Finding missing checks in a first report
+
+Use `annotation.check.audit` when you have a checklist and a first report for
+one **model annotation plane**. Prepare the complete list of expected checks
+independently, including rules the checker has never implemented. The usual
+`annotation.check` reply lists problems and omits successes. It cannot supply
+either the checklist or positive evidence that a check ran.
+
+For example, the shop expects a comparison of two bore sizes, an exception
+on the second size only and a check of the position frame's datum. Replace the
+example plane, dimension, frame and datum IDs with ones from `annotation.list`.
+The shop rule names and evidence below illustrate the input format.
+
+```json
+{
+  "catalog": {
+    "scope": {"document":"Plate rev A","plane":7,"catalog_version":"shop-1","edition":"iso1101_2017_iso5459_2024"},
+    "obligations": [
+      {"key":{"rule":"size_pair","target":{"dimension":"k1"}}, "dependencies":[{"dimension":"k2"}],
+       "source":"internal_advice","basis":"Compare the two size limits","applicability":"applicable"},
+      {"key":{"rule":"local_exception","target":{"dimension":"k2"}},
+       "source":"internal_advice","basis":"Shop exception on bore two","applicability":"applicable"},
+      {"key":{"rule":"datum_scope","target":{"frame":9}}, "dependencies":[{"datum":8}],
+       "source":"internal_advice","basis":"Check the common datum","applicability":"applicable"}
+    ]
+  },
+  "report": {
+    "scope": {"document":"Plate rev A","plane":7,"catalog_version":"shop-1","edition":"iso1101_2017_iso5459_2024"},
+    "checks": [
+      {"key":{"rule":"datum_scope","target":{"frame":9}},"implementation":"v1","outcome":"passed","evidence":"A found"},
+      {"key":{"rule":"size_pair","target":{"dimension":"k1"}},"implementation":"v1","outcome":"passed","evidence":"Both sizes 11.95 to 12.05"}
+    ]
+  }
+}
+```
+
+With those targets present, the result has three applicable obligations,
+two evaluated, zero violations and one `missing_check` for `local_exception`
+on `k2`. This means the report supplied no check for that key. Look in
+`unmapped` for reported checks outside the catalog. Row order is immaterial.
+The key is the rule and its typed target within the plane.
+
+- Both inputs must name the same document revision, plane, catalog version
+  and edition. The caller maintains the revision identifiers and must pair
+  them with the correct open design. The command checks the plane and its
+  effective edition (`iso1101_2017_iso5459_2024` or `asme_y14_5_2018`).
+  If changing units changes an automatic standard, the previous edition
+  is refused. `explicit_standard` identifies a component override.
+- `declared` includes every obligation. Only `"applicable"` enters `applicable`.
+  Use `{"uncertain":"reason"}` for unresolved applicability and
+  `{"not_applicable":"reason"}` for an exclusion. A check on an excluded
+  target contradicts the catalog. Empty catalogs and duplicate keys are refused.
+- Only `passed` and `finding` count as evaluated. A finding adds a violation.
+  A checker can also report `missing_geometry` or `uncertain` with evidence.
+  Missing or lost targets and dependencies appear in `unavailable` and block
+  evaluation even if a check says it passed. Limit each input to 4096 rows
+  and each obligation to 32 dependencies.
+- The catalog author supplies the basis and labels its source as
+  `normative_requirement`, `exchange_recommendation` or `internal_advice`.
+  An optional `review` names the `implementation`, `positive_test` and
+  `negative_test`. The output marks `review_matches` false for absent or
+  mismatched review evidence. An optional `waiver` records `accepted_by`
+  and `reason` on that obligation without affecting counts.
+
+The command neither verifies the supplied evidence nor certifies the catalog
+as a complete standard. Keep both inputs separately from the design. Reuse
+them only for the same revision. The audit makes no edits.
+
 ## Which tolerances fit a model pick
 
 The grammar above doesn't know what a frame is on. For model annotations, five rules
@@ -103,8 +192,98 @@ not be found. Each rule also names the standards it is used for, today ISO and A
 standard it doesn't name, it answers `unchecked` too, so another family can be added rule
 by rule. The five follow from the shapes alone and quote no clause of a standard.
 
+`annotation.check` also names a plane on a face as `turned_part` when a version before the plane's sketch kept where
+its part stood (`plane_placement`) saved it on a part standing turned. Its dimensions can measure wrong
+lengths. They are not changed: make the plane and its dimensions again.
+
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
+
+## Comparing checker runs on one design
+
+Run `annotation.check` with `{"coverage": true}` and keep the returned `coverage`
+object. Repeat on the same saved design with the next checker. Pass those two
+objects as `before` and `after` to `annotation.check.compare`. It reads neither
+the current model nor external files. Omitting `coverage` leaves the usual reply
+unchanged. Neither report certifies a design or contains supplier inspection results.
+
+Format 1 records a SHA-256 design fingerprint, the component scope,
+the standard and edition per component, the checker version and a revision per
+rule. For an unchanged saved design, `design_sha256` is the SHA-256 of the
+file bytes read at open or written at the last save. Opening the same file in
+a newer version can upgrade the document in memory without changing this hash.
+Re-saving it can change the bytes, so use the same file for both runs.
+
+With unsaved changes, pending moves or no file digest, `unsaved:` precedes
+the SHA-256 of the checked design JSON and any uncaptured placements. Two
+such reports can be compared only within one checker version. To compare
+versions, capture or revert pending moves, save once and check that file in
+both versions. A mix of saved and unsaved fingerprints, a different fingerprint,
+scope, standard, edition or an unsupported format gives reasons in
+`incompatible` and no comparisons.
+
+Each row names the record, its parent plane or sketch where present, its target,
+the component's full occurrence path and the rule. A face or edge is identified
+by a digest of its saved reference. A component check applies to each of its
+active placements, including repeated instances in subassemblies. The root path
+is empty unless the assembly annotation picks a child occurrence. A report over
+100,000 rows is refused. Use the same `component` filter
+in both runs for a smaller report.
+
+For example, the same bore can be checked at paths `[1,4]` and `[2,4]`. If
+`shape_mismatch` changes from `"evaluated"` to
+`{"unchecked":"insufficient geometry information"}` only at `[2,4]`, both runs
+can have zero findings. The comparison returns one entry in `lost_coverage`
+with that path and reason.
+
+- `lost_coverage` includes checks previously evaluated (with or without a finding)
+  that are now unchecked, not applicable or absent.
+- `newly_evaluated` requires an earlier explicit unchecked or not applicable row.
+- `changed_findings` compares two evaluated outcomes, including a finding that
+  appeared, changed or went away.
+- `unknown` includes rows with no earlier evidence. A missing row is null.
+  Rules missing from both reports cannot be detected by comparing runs.
+
+Rule revisions may differ. Row order is immaterial.
+Duplicate keys are refused.
+
+## Flatness checks on the model
+
+For flatness on a face, `annotation.frame.add` and `annotation.frame.edit` take
+`filters` on the requirement. Each entry names its owner, the controlled feature
+or the tolerance. The native subset accepts one Gaussian declaration per owner.
+For example, the following condition has a cut-off of 0.8 mm.
+
+```json
+{"filters":[{"owner":"tolerance","kind":"gaussian","parameters":[{"um":800}]}]}
+```
+
+The first parameter is a positive length in mm or µm (`mm` or `um`). Further
+parameters keep their order and may also be positive integer counts (`count`).
+There are at most eight parameters. A count never equals a length. An empty
+list removes the conditions. A frame without a filter has no implied cut-off.
+When changing the controlled face, explicitly replace or clear any feature
+filter. A tolerance filter belongs to the frame and follows it.
+
+Supply points already filtered and aligned, and declare the filters used in
+`applied_filters` on `annotation.zone.check`. The point checker does no
+filtering. It compares each owner's parameters in order after converting
+lengths to mm. The two owners can be supplied in either order.
+A missing or different declaration makes the verdict undecided with reason
+`filter_mismatch`. The command remains read-only.
+
+`annotation.zone.save_check` takes the same inputs for a flatness frame at
+its own placement. It saves a decided result with its face, standard, cut-off,
+tolerance, point count, uncertainty and width. A frame holds up to 100 checks.
+`annotation.frame.inspect` and `annotation.list` return them in `record.checks`.
+In the same order, `inspection.checks` says `matches_requirement` or
+`historical`. This compares the requirement only. It does not certify the
+part or remeasure it after a geometry change. A camera or leader move leaves
+the requirement unchanged. Undo restores the previous definition.
+
+STEP export reports a filtered frame in `not_written` so that an unfiltered
+tolerance cannot stand in for it. Filter exchange and surface texture are
+separate from these native checks.
 
 ## Geometry and text
 
@@ -128,7 +307,8 @@ to the deferred leader/attachment layer.
 
 All geometry is original code: lines, analytic circular arcs and filled runout
 arrowheads, plus a small original single-stroke alphabet for values, decimal point,
-comma, narrow space (U+202F) and datum letters. Characteristic and modifier Unicode characters are transcriptions only;
+comma, narrow space (U+202F), datum letters and the text beside a tolerance (which also
+has a space and `- / ( ) *`). Characteristic and modifier Unicode characters are transcriptions only;
 no font glyph is used to draw a symbol. No standard's figures, fonts, text or
 commercial CAD assets/code were copied.
 
@@ -213,3 +393,50 @@ stacked frame, model evaluation, document persistence or UI/engine command is
 introduced. Tangent-plane/free-state modifiers, unequal profiles, common datums,
 auxiliary plane indicators and ISO 5459:2024's advanced datum operators also await
 separate validated grammar. Unknown variants fail rather than being approximated.
+
+## What is asked of a hole or a face
+
+`annotation.query` answers "what must this hole meet?" with each dimension, tolerance and
+datum feature once. Ask by a point on the model or a saved face or edge name (`on`), by the
+step that made it (`feature`), or by component, annotation plane, kind or state. Several
+conditions narrow the result. It reads the design and changes nothing. A name that doesn't say
+which step made a face, as on a body that 400 steps made one after another, counts for the step that made the
+body, and so does the end of a dimension on the outline of a whole body, which names no face or
+edge. On a body's section a dimension is on the faces cut there, as a hole's diameter on its wall.
+
+Asking for a hole's wall or its rim asks for the whole hole: its size on the rim, the
+tolerances on that size and on the wall, and every datum those name. A datum that comes in
+only because a tolerance names it says so in `through`. A flat face gives what is on that face
+and the distances from it to another flat face, such as a wall's thickness or a step's depth, not
+the holes that open in it. A distance to a hole's centre is on the hole, also when the plane shows
+the whole face the hole opens in. Of a part placed more than once, ask for one placement with
+`path`: what is saved in the part is on each of them, and what an assembly's plane has on one is on
+that one only, also when the part was copied later or the face or edge is gone.
+
+Each entry has an `id` that lasts:
+
+| `id` | Is |
+|---|---|
+| `frame/7` | tolerance 7 |
+| `datum/5` | datum feature 5 |
+| `dimension/4/k1` | dimension `k1` on annotation plane 4 |
+
+It is made of the ids the design already saves. It stays the same when steps move, a body or
+datum letter gets another name, or the design is saved and opened, and a deleted one isn't given
+again. It holds inside one design.
+
+An entry whose face or edge is gone stays in the answer, with its `status` and the findings
+of `annotation.check`. `suppressed` means that a suppressed or rolled back step made it, so it
+comes back with the step, and `lost` that the model no longer has it. A size on one edge then keeps
+the number it was saved with. A dimension between two places gives no number while either is gone,
+and `notes` says so: the design may since have saved one end where it is now and the other where it
+was. Two places on one face that was projected whole are saved together, so that number stays.
+Where a later step cut the face or edge in pieces, asking for any piece finds what was saved on
+the whole.
+
+The numbers are millimetres or degrees whatever the design's unit, and `text` is what the window
+shows. A dimension's `upper` and `lower` are worked out from its tolerance, but not yet for a fit
+code such as H7. A dimension with a quantity (`4×`) is one entry, and the design saves only the
+one feature it measures. A flatness with filter conditions lists them in `filters`, as its frame does.
+Dimensions of ordinary sketches are not in the answer yet: `annotation.list` has them. `standard` is a name and where it comes from, so another family of
+standards fits the same reply.

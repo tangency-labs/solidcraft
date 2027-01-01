@@ -535,6 +535,7 @@ fn designs_from_before_bend_edges_open_as_recognize_of_the_plate() {
                 skip: Vec::new(),
                 bends: Vec::new(),
                 rule: rule.clone(),
+                keep_radii: false,
             };
             f.kind = kind;
         }
@@ -3022,5 +3023,114 @@ fn a_converted_sheet_saved_by_0_66_0_rebuilds_with_its_panels_keyed_by_face_name
         assert_eq!(keys.first().map(String::as_str), Some("F2/F1:+z"), "{file:?}: {keys:?}");
         assert!(keys.len() == 2 && keys.iter().skip(1).all(|k| k.starts_with("F3/F2/F1:+z/")), "{file:?}: {keys:?}");
         assert!((volume(&mut s) - 15285.929).abs() < 0.01, "{file:?}: {}", volume(&mut s));
+    }
+}
+
+/// #42603: a solid plate that comes out thinner or thicker than it was says so.
+#[test]
+fn converting_a_plate_of_another_thickness_than_the_rule_says_so() {
+    for (height, told) in [(3.0, true), (2.5, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": height, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+        let out = run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [30, 20, height]}));
+        assert_eq!(out.to_string().contains("the body is 3.000 mm thick: the sheet is the rule's 2.500 mm"), told, "{height}: {out}");
+        assert_eq!(out.to_string().contains("mm thick"), told, "{height}: {out}");
+    }
+}
+
+/// #42684: builds up to 0.51.2 named the rims of a converted sheet's walls by where each lies to its
+/// bend (`F3:far:<wall>`, `F3:end0:<wall>`); later builds name each by the edge of the body it was.
+/// `converted-sheet-rims-0.51.2.json` has the designs 0.51.2 saved of one tray (100 mm long) with a
+/// flange, a hem, a fillet, a sketch or a projection on such a rim, or on what was made there, also
+/// where a wall has a slanted rim or a notch, and the volume 0.51.2 gives each, as saved and made 20
+/// mm longer. Each opens as it was: nothing fails, every projected point is where it was saved and
+/// the volumes are the same, and so once more after this build has saved it.
+/// Beside a notch, other faces tell the pieces of the longer part's rim apart than as it was saved.
+#[test]
+fn designs_saved_by_0_51_2_find_the_rims_of_their_converted_sheets() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/fixtures/converted-sheet-rims-0.51.2.json")).unwrap();
+    assert_eq!(cases.len(), 29);
+    let failed = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    let mut wrong = Vec::new();
+    for case in &cases {
+        let name = case["case"].as_str().unwrap();
+        let mut json = case["design"].to_string();
+        for opened in ["as 0.51.2 saved it", "saved again"] {
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&json).unwrap());
+            if !failed(&s).is_empty() {
+                wrong.push(format!("{name}, {opened}: {:?}", failed(&s)));
+                continue;
+            }
+            let (got, want) = (volume(&mut s), case["volume"].as_f64().unwrap());
+            if (got - want).abs() > 1e-3 {
+                wrong.push(format!("{name}, {opened}: {got} mm3, not {want}"));
+            }
+            let state = s.model.state();
+            for saved in case["design"]["features"].as_array().unwrap().iter().filter(|f| f["type"] == "sketch") {
+                let sketch = serde_json::to_value(&state.sketch(saved["id"].as_u64().unwrap()).unwrap().sketch).unwrap();
+                let points = |sketch: &Value| -> Vec<(String, [f64; 2])> {
+                    let list = sketch["points"].as_array().cloned().unwrap_or_default();
+                    list.iter().map(|p| (p["id"].to_string(), [0, 1].map(|k| p["pos"][k].as_f64().unwrap()))).collect()
+                };
+                let (was, now) = (points(&saved["sketch"]), points(&sketch));
+                let same = was.len() == now.len()
+                    && was.iter().zip(&now).all(|((a, p), (b, q))| a == b && (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6);
+                if !same || sketch["links"].as_array().is_some_and(|l| l.iter().any(|l| l["lost"] == true)) {
+                    wrong.push(format!("{name}, {opened}: {was:?} is now {now:?}, {}", sketch["links"]));
+                }
+            }
+            json = s.doc.to_json();
+            let Some(want) = case["longer"].as_f64() else { continue };
+            run(&mut s, "timeline.edit", json!({"feature": 1, "set": {"length": "120"}}));
+            let got = volume(&mut s);
+            let lost = s.model.state().sketches.iter().any(|k| k.sketch.links.iter().any(|l| l.lost));
+            if lost || !failed(&s).is_empty() || (got - want).abs() > 1e-3 {
+                wrong.push(format!("{name}, {opened}, 20 mm longer: {got} mm3, not {want}: {:?}", failed(&s)));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #42684: a hem 0.51.2 saved on the left piece of a notched rim of a 120 mm tray, by the name it
+/// gave that piece there (`F3:far:F1:-y`). Where an edit leaves that name on one piece and the point
+/// it was picked at on the other, nothing says which is meant: the hem asks for its edge again, and
+/// does not move to the other piece.
+#[test]
+fn a_hem_beside_a_notch_asks_when_its_name_and_its_point_are_on_different_pieces() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/fixtures/converted-sheet-rims-0.51.2.json")).unwrap();
+    let case = cases.iter().find(|c| c["case"] == "hem beside a notch").unwrap();
+    let (piece, plain) = ("F1:-y|F3:far:F1:-y#[F3:end0:F1:-y]", "F1:-y|F3:far:F1:-y");
+    let saved = case["design"].to_string();
+    assert!(saved.contains(piece));
+    let mut design: Value = serde_json::from_str(&saved.replace(piece, plain)).unwrap();
+    design["features"][0]["length"] = json!("120");
+    // The errors and volume with the tray and the notch starting at these x, the tray so long.
+    let at = |tray: f64, notch: f64, length: &str| {
+        let mut design = design.clone();
+        design["features"][0]["corner"][0] = json!(tray);
+        design["features"][0]["length"] = json!(length);
+        design["features"][3]["corner"][0] = json!(notch);
+        let moved = |face: &mut Value| face[0] = json!(face[0].as_f64().unwrap() + tray);
+        design["features"][1]["faces"].as_array_mut().unwrap().iter_mut().for_each(moved);
+        moved(&mut design["features"][2]["face"]);
+        let open = |design: &Value| Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+        let mut s = open(&design);
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        // The rim's face, by its name and a point on the left piece as it was saved, before the hem.
+        assert_eq!(design["features"].as_array_mut().unwrap().pop().unwrap()["type"], "sheet_hem");
+        let saved_at = cad_values::Vec3::new(20.0, 0.5, 30.0);
+        let rim = solidcraft_doc::naming::locate_face(&open(&design).model.state(), "F3:far:F1:-y", saved_at);
+        (errors, volume(&mut s), rim.map(|hit| hit.point.x))
+    };
+    let (errors, got, rim) = at(0.0, 40.0, "120");
+    assert!(errors.is_empty() && (got - case["longer"].as_f64().unwrap()).abs() < 1e-3, "{got} mm3, {errors:?}");
+    assert!(rim.is_some_and(|x| (x - 20.0).abs() < 1e-6), "{rim:?}");
+    // The notch past the bend's middle, so that the name is the right piece's; and all of it moved by
+    // 40 mm, so that the point is on the right piece.
+    for (tray, notch, length) in [(0.0, 40.0, "70"), (-40.0, 0.0, "120")] {
+        let (errors, _, rim) = at(tray, notch, length);
+        assert!(errors.len() == 1 && errors[0].contains("F3:far:F1:-y"), "{tray}, {length}: {errors:?}");
+        assert!(rim.is_none(), "{tray}, {length}: {rim:?}");
     }
 }

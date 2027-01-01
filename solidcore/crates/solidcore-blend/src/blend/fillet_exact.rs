@@ -806,7 +806,8 @@ pub fn ball_zone_state(
     );
 
     // each end of the edge: does the plane through it square to the edge hold the centre?
-    for (end, t) in [ivl.min(), ivl.max()].into_iter().enumerate() {
+    let (from, to) = (ivl.min(), ivl.max());
+    for (end, (t, far)) in [(from, to), (to, from)].into_iter().enumerate() {
         let pv = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&v), Some(&d)) = (pv.first(), pv.get(1)) else {
             return Ok(CollapsedBallZone::Unclassified);
@@ -814,6 +815,7 @@ pub fn ball_zone_state(
         let Ok(along) = d.unitize() else {
             return Ok(CollapsedBallZone::Unclassified);
         };
+        let far = curve.evaluate_point(k, far)?;
         if end_runs_on(b, e, v, tol, joined)? {
             continue;
         }
@@ -848,7 +850,12 @@ pub fn ball_zone_state(
         // and the end is judged by the plane square to the edge, as any other. (Not for a
         // round with a concave edge at that end, a wall's foot or a notch's floor: there the
         // two ends' arcs are made one across the touch point, a pole of the ball's face,
-        // which must keep a vertex)
+        // which must keep a vertex. Where the blend runs on past the edge's other end and does
+        // not come back to that side there ([`runs_on_clear_of`]), there is no second arc to
+        // make one with, so a wall's foot that passes through that pole ([`FOOT_AT_POLE`]) ends
+        // it as a convex edge does, whether or not the side reaches as far as the centre. That
+        // holds for a wall square to the round it meets ([`square_to`]): beside a slanted one the
+        // round's arc on the ball is not the edge)
         let side_holds_touch = match (touches_at_one_point(&other), faces.get(usize::from(c == 0)))
         {
             (true, Some(other_face)) => {
@@ -858,8 +865,11 @@ pub fn ball_zone_state(
                     Some((centre, touch)) if !crossed.is_empty() => {
                         faces_hold(k, b, &crossed, touch, approx)? == Some(true)
                             && !(faces_hold(k, b, &crossed, centre, approx)? == Some(true)
-                                && all_flat(k, b, &crossed)?
+                                && planes_hold(k, b, &crossed, centre, approx)?
                                 && (chamfer || edges_at_end_convex(k, b, e, v, tol)?))
+                            && !(square_to(&here, &other, face_radius, tol * FOOT_AT_POLE)
+                                && planes_hold(k, b, &crossed, centre, tol * FOOT_AT_POLE)?
+                                && runs_on_clear_of(b, e, far, tol, joined, &crossed)?)
                     }
                     _ => false,
                 }
@@ -1123,17 +1133,77 @@ fn faces_hold(
     Ok(Some(true))
 }
 
-/// Not the fork's: whether every face of `faces` is flat.
+/// Not the fork's: whether a ball of `radius` with its centre on the axis `line` meets the flat
+/// face offset to `other` square: over the ball's radius the axis leaves the plane's normal by at
+/// most `tol`. The ball then touches the round about that axis along the edge itself.
+fn square_to(line: &BlendQuadric, other: &BlendQuadric, radius: f64, tol: f64) -> bool {
+    line.kind == QuadricKind::Line
+        && other.kind == QuadricKind::Plane
+        && line.dir.cross(other.dir).length() * radius <= tol
+}
+
+/// Not the fork's: whether the blend runs on past the edge `e`'s end `at` ([`end_runs_on`]) over
+/// edges that do not end on a face of `sides`. A second arc about the same centre does: a wall's
+/// half-round end drawn as two arcs, both ending on the face at its foot.
+///
+/// # Errors
+///
+/// Those of the topology lookups.
+fn runs_on_clear_of(
+    b: &Brep,
+    e: EdgeId,
+    at: Point3,
+    tol: f64,
+    joined: &[EdgeId],
+    sides: &[FaceId],
+) -> Result<bool> {
+    use crate::topology::{edge, vertex};
+    let mut runs_on = false;
+    let (start, end) = edge::start_end_vertices(b, e)?;
+    for v in [start, end].into_iter().flatten() {
+        if vertex::point(b, v)?.distance(at) > tol {
+            continue;
+        }
+        for next in vertex::edges(b, v, None)? {
+            if next == e || !joined.contains(&next) {
+                continue;
+            }
+            runs_on = true;
+            let (from, to) = edge::start_end_vertices(b, next)?;
+            for w in [from, to].into_iter().flatten().filter(|&w| w != v) {
+                if vertex::faces(b, w)?.iter().any(|f| sides.contains(f)) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(runs_on)
+}
+
+/// Not the fork's: how near a wall's foot must pass the pole of the ball that ends on it, as a
+/// share of the body's tolerance ([`ball_zone_state`]). A foot farther off, though within the
+/// tolerance, leaves a strip of the wall between the two that the blend does not take away.
+const FOOT_AT_POLE: f64 = 1.0e-3;
+
+/// Not the fork's: whether every face of `faces` is flat and its plane passes within `tol` of
+/// `point`. The whole plane is asked, not the part of it the face's surface covers: a side cuts
+/// the ball square through its centre also where the centre lies past the side's own edge.
 ///
 /// # Errors
 ///
 /// Those of the topology lookups and the evaluations.
-fn all_flat(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<bool> {
+fn planes_hold(k: &Kernel, b: &Brep, faces: &[FaceId], point: Point3, tol: f64) -> Result<bool> {
     for &f in faces {
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             return Ok(false);
         };
-        if !surface.is_planar(k, EFF_ZERO)?.is_planar {
+        let plane = surface.is_planar(k, EFF_ZERO)?;
+        // a flat box's normal need not be a unit vector; one of no direction holds nothing
+        let Ok(normal) = plane.normal.unitize() else {
+            return Ok(false);
+        };
+        let distance = normal.dot(point - plane.point).abs();
+        if !(plane.is_planar && distance <= tol) {
             return Ok(false);
         }
     }
@@ -3016,6 +3086,39 @@ mod tests {
             radii_can_change: false,
         };
         (classify_faces(faces, &inputs), middle, major)
+    }
+
+    /// #39425: only a wall that leans by a hair, or whose apex is too far off to be judged from, is
+    /// read from its axis beside the round. A wall of a real taper is read from its apex, as it was
+    /// before: read from beside, its rounds changed in their last digits, the crease between two of
+    /// them was traced with other stations, and a chamfer up that crease that had built was refused.
+    #[test]
+    fn a_wall_of_a_real_taper_is_read_from_its_apex() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let level = |foot: f64, lean: f64| {
+            let (blend, ..) = rod_rim(foot, up, lean, 0.0);
+            let cones = blend.offsets.into_iter().chain(blend.faces);
+            let mut read: Vec<bool> = cones
+                .filter(|q| q.kind == QuadricKind::Cone)
+                .map(|q| q.level.is_some())
+                .collect();
+            read.dedup();
+            assert_eq!(read.len(), 1, "foot {foot}, lean {lean:e}");
+            read[0]
+        };
+        for (foot, lean) in [
+            (25.0, 1.1e-9),
+            (25.0, 1.5e-7),
+            (1000.0, 1.2e-8),
+            (1000.0, 1e-7),
+        ] {
+            assert!(level(foot, lean), "foot {foot}, lean {lean:e}");
+        }
+        for foot in [5.0, 25.0, 1000.0] {
+            for lean in [1e-5, 1e-4, 1.0_f64.to_radians(), 7.0_f64.to_radians(), 0.35] {
+                assert!(!level(foot, lean), "foot {foot}, lean {lean:e}");
+            }
+        }
     }
 
     /// #39425: a revolved rod's wall that leans by 1e-9 is a cone whose apex is 2.5e10 mm away.

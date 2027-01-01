@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/extend-past-a-body-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: flat sheets, one extended up to a wall with a slot, one beside the sheet it extends up to, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

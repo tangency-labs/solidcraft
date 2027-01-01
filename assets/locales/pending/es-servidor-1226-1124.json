@@ -1,0 +1,24 @@
+{
+  "es": {
+    "constrain.browser_name": "{rule}{number}",
+    "forms.point_snap.enabled": "Imantar a puntos",
+    "forms.point_snap.help": "Mientras un arrastre en el plano de la vista o en el centro del gizmo mueve la selección, un punto en movimiento que se acerca a pocos píxeles de otro punto queda exactamente sobre él: otro punto del Form, una esquina, el punto medio de una arista o el centro de un cuerpo visible, o un punto de un croquis visible. Las flechas, los cuadrados de plano y la extrusión con Mayús mantienen su ajuste por pasos. Ctrl/Cmd desactiva el imán; Alt también lo desactiva si está activado en la preferencia existente del manipulador.",
+    "forms.prototype.pipe_end": "Final",
+    "forms.prototype.pipe_end_flat": "Plano",
+    "forms.prototype.pipe_end_open": "Abierto",
+    "forms.prototype.pipe_end_point": "Punta",
+    "forms.prototype.pipe_end_round": "Redondo",
+    "forms.prototype.pipe_end_soft": "Suave",
+    "forms.prototype.pipe_ends_help": "Inicio y Final rematan los extremos libres del recorrido, donde no llega ningún otro segmento; el punto marca dónde empieza el segmento seleccionado. Suave cierra un extremo con una malla que la superficie redondea, Plano con una cara plana tras un borde afilado, Redondo con una media esfera y Punta con un cono hasta una punta afilada. Abierto lo deja abierto, y el Form terminado es una superficie.",
+    "forms.prototype.pipe_start": "Inicio",
+    "forms.symmetry.turned_off": "La simetría está desactivada: el resultado no puede mantenerla.",
+    "joint.browser_name": "Unión {kind}{number}",
+    "joint.row_tip": "Unión {kind}",
+    "nav.catia_edge_roll.help": "Empieza un giro con dos botones cerca del borde para rodar. Muévete al círculo central para orbitar durante el resto del giro.",
+    "nav.catia_edge_roll.label": "Rodar en el borde de la vista",
+    "ui.equation_copied_units": "Esta curva se copió de otro diseño: sus números sin unidad siguen estando en {unit}.",
+    "ui.fullness": "Plenitud",
+    "ui.fullness_boundary_tip": "Cuánto se desplaza el centro de la superficie: 0 es la superficie simple, más la empuja en un sentido y menos en el otro. Entre dos curvas cambia cómo se curvan los lados abiertos.",
+    "ui.fullness_patch_tip": "Cuánto sube el centro del parche: 0 es el parche simple, más es más lleno, menos es más plano. Una abertura plana en Posición (G0) sigue plana."
+  }
+}

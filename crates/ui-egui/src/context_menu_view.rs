@@ -22,9 +22,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.showAllBodies" => {
             // Bodies, placements and the Bodies folders and groups only, in one step: hidden
-            // sketches, construction items and joints stay hidden (#22707).
-            let _ = app.run("browser.visibility", json!({ "folder": "bodies", "visible": true }));
+            // sketches, construction items and joints stay hidden (#22707). On components, those in them
+            // alone (#42087).
+            let mut shown = json!({ "folder": "bodies", "visible": true });
+            if let Some(paths) = p.get("paths") {
+                shown["paths"] = paths.clone();
+            }
+            let _ = app.run("browser.visibility", shown);
         }
+        "ui.isolate" if p.get("welds").is_some() => crate::browser::isolate_welds(app, &ids_of(p, "welds").unwrap_or_default()),
         "ui.isolate" => {
             // The picked bodies stay (shown if they were hidden) and everything else goes, other
             // components as components (#7896), in one step.
@@ -190,6 +196,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.preferences.navigator_position = position;
             }
         }
+        "ui.navigatorSize" => {
+            if let Some(size) = p.get("size").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                app.preferences.navigator_size = size;
+            }
+        }
         "ui.navPreset" => {
             // Picked here, a preset sets what Preferences › Navigation sets for it.
             if let Some(preset) = crate::prefs::NAV_PRESETS.iter().find(|preset| p.get("preset").and_then(Value::as_str) == Some(preset.id)) {
@@ -277,9 +288,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let _ = app.run("browser.visibility", json!({ "items": keys, "visible": show }));
             }
         }
+        "ui.lookAtSection" => {
+            if let Some(section) = p.get("section") {
+                crate::section_look_at::look_at(app, section);
+            }
+        }
         "ui.lookAt" => {
             let st = crate::open_meshing::session_world(&app.session);
-            if let Some(ss) = id_of(p, "sketch").and_then(|id| st.sketch(id)) {
+            if let Some(section) = p.get("section") {
+                crate::section_look_at::look_at(app, section);
+            } else if let Some(ss) = id_of(p, "sketch").and_then(|id| st.sketch(id)) {
                 let to = crate::dialogs::onto_sketch(app.cam.looking_from(ss.plane.normal()), ss);
                 app.animate_to(to);
             } else if let Some(plane) = p.get("plane").and_then(Value::as_str).and_then(|name| crate::dialogs::plane_by_name(&app.session, name)) {
@@ -339,6 +357,10 @@ fn section_view(app: &mut SolveApp, on: Sel) {
     let adding = !app.session.section.is_empty() || !app.session.section_hidden.is_empty();
     let section_hatch = app.session.section_hatch;
     app.start_section_edit();
+    if let Some(d) = app.dialog.as_mut() {
+        // It may have opened on the box on show, whose picks are parts.
+        crate::dialogs::section_box::choose(&app.session, d, false);
+    }
     if let Some(d) = app.dialog.as_mut()
         && let crate::dialogs::Kind::Section { add, flip, hatch, edit, .. } = &mut d.kind
     {

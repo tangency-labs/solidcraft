@@ -25,7 +25,6 @@ solidcore = ["solidcraft-kernel/solidcore"]
 mesh-convert = ["solidcraft-feature-mesh-fit/mesh-convert"]
 
 [dependencies]
-solidcraft-feature-cam = { workspace = true }
 solidcraft-feature-cell-grid = { workspace = true }
 solidcraft-feature-fabrication = { workspace = true }
 solidcraft-feature-frames = { workspace = true }
@@ -54,6 +53,8 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 log = { workspace = true }
+# Lasting ids (#36632): a version 5 UUID is made with SHA-1.
+sha1 = { workspace = true }
 sha2 = { workspace = true }
 web-time = { workspace = true }
 # New object ids (#1017): 128 bits from the operating system's random source; `js` is the
@@ -64,6 +65,8 @@ getrandom = { workspace = true, features = ["js"] }
 # CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
 # machine doesn't stretch.
 solidcraft-testkit = { workspace = true }
+# A kernel that never gives a record, for tests of what a drawing reads of a body.
+solidcraft-kernel-probe = { workspace = true }
 # Counts what reading a saved model back allocates (tests/saved_model_decode.rs).
 dhat = { workspace = true }
 

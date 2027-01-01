@@ -125,9 +125,16 @@ fn arc_angles(c: Vec2, a: Vec2, b: Vec2) -> (f64, f64) {
     (start, if sweep < 1e-12 { TAU } else { sweep })
 }
 
-/// A number with at most four decimals and no trailing zeros; `-0` is `0`.
+/// A coordinate or length, with at most nine decimals, as the DXF writer gives. An arc is written
+/// by its ends and radius, so a half turn's centre moves by the square root of the radius times
+/// their rounding: at four decimals, a tenth of a millimetre for a hole in an inch drawing.
 fn num(v: f64) -> String {
-    let s = format!("{v:.4}");
+    decimals(v, 9)
+}
+
+/// A number with at most `places` decimals and no trailing zeros; `-0` is `0`.
+fn decimals(v: f64, places: usize) -> String {
+    let s = format!("{v:.places$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s.is_empty() || s == "-0" { "0".to_string() } else { s.to_string() }
 }
@@ -281,7 +288,8 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
         return Err(IoError::Invalid("the visible curves have no width or no height, so the SVG would have no size".into()));
     }
     let page = Page { left: b.min.x, top: b.max.y, k: per_mm };
-    let (ws, hs) = (num(w), num(h));
+    // The size of the page, which nothing is measured from, stays short.
+    let (ws, hs) = (decimals(w, 4), decimals(h, 4));
     let mut out = String::new();
     let _ = writeln!(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
     let _ = writeln!(out, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{ws}{unit}\" height=\"{hs}{unit}\" viewBox=\"0 0 {ws} {hs}\">");
@@ -520,6 +528,41 @@ mod tests {
             let mid = (p0 + p1 * 3.0 + p2 * 3.0 + p3) * 0.125;
             for (what, p) in [("start", p0), ("middle", mid), ("end", p3)] {
                 assert!(off(p) < 6e-3, "piece {i} {what}: {} mm off the ellipse", off(p));
+            }
+        }
+    }
+
+    /// A circle cut in a plate is written as two half turns: read back, both keep its centre, also
+    /// in inches, where neither the radius nor the ends are round numbers.
+    #[test]
+    fn a_holes_half_turns_read_back_about_its_centre() {
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let corners = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)];
+        let outer = Loop2 { segs: (0..4).map(|i| line(corners[i], corners[(i + 1) % 4])).collect() };
+        for r in [5.0, 3.217, 0.8] {
+            let hole = Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(10.0, 10.0), radius: r, start: 0.0, sweep: -TAU }] };
+            for unit in ["mm", "cm", "in"] {
+                let (name, k) = svg_unit(unit).unwrap();
+                let svg = write_svg(&[SvgShape::Region { outer: &outer, holes: vec![&hole] }], name, k).unwrap();
+                let read = crate::read_svg(&svg).unwrap();
+                let corner = read
+                    .iter()
+                    .filter_map(|g| match g {
+                        crate::Geom2::Line(a, _) => Some(*a),
+                        _ => None,
+                    })
+                    .fold(Vec2::new(f64::MAX, f64::MAX), |m, p| Vec2::new(m.x.min(p.x), m.y.min(p.y)));
+                let centres: Vec<Vec2> = read
+                    .iter()
+                    .filter_map(|g| match g {
+                        crate::Geom2::Arc { c, .. } => Some(*c - corner),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!centres.is_empty(), "{svg}");
+                for c in centres {
+                    assert!(c.dist(Vec2::new(10.0, 10.0)) < 1e-3, "{unit}, radius {r}: centre {c:?}");
+                }
             }
         }
     }

@@ -69,19 +69,20 @@ fn save_library(app: &mut SolveApp, token: Arc<()>, overwrite: bool) {
     app.pick_save("my-library.solidcraft-library.json", &["json"], move |app, path| {
         let Some(path) = path else { return };
         if !Arc::ptr_eq(&origin, &app.session.doc) {
-            app.set_status("The library export document changed while choosing its destination", true);
+            app.set_status(tr!(app, "library.export_design_changed"), true);
             return;
         }
         match app.run("library.export", json!({"path":path,"overwrite":overwrite})) {
             Ok(result) => {
                 let parsed = result.get("catalog").cloned().and_then(|v| serde_json::from_value::<Catalog>(v).ok()).map(display_order);
                 let count = parsed.as_ref().map_or(0, |c| c.entries.len());
+                let note = tr!(app, "library.saved", count = &count.to_string());
                 if let Some(k) = editor(app, &token) {
                     k.local.path = path;
                     k.local.catalog = parsed;
                     k.local.selected = None;
                     k.local.search.clear();
-                    k.note = Some(format!("Saved {count} reusable definitions. The design is unchanged."));
+                    k.note = Some(note);
                 }
             }
             Err(error) => {
@@ -120,7 +121,7 @@ fn export(app: &mut SolveApp, k: &mut Ap, path: String, overwrite: bool) {
             k.local.catalog = parsed;
             k.local.selected = None;
             k.local.search.clear();
-            format!("Saved {count} reusable definitions. The design is unchanged.")
+            tr!(app, "library.saved", count = &count.to_string())
         }
         Err(error) => error,
     });
@@ -151,6 +152,7 @@ pub(crate) fn local_looks(k: &Ap) -> Vec<crate::dialogs_appearance::Look> {
                 color: look.color,
                 opacity: look.opacity,
                 pbr: look.pbr,
+                emissive: None,
             }),
             _ => None,
         })
@@ -165,7 +167,7 @@ fn catalog_name(k: &Ap) -> String {
 fn load(app: &mut SolveApp, library: &mut LocalLibrary) -> Result<String, String> {
     let result = app.run("library.inspect", json!({"path":library.path}))?;
     let catalog: Catalog = serde_json::from_value(result.get("catalog").cloned().ok_or("Library response is missing")?).map_err(|e| e.to_string())?;
-    let note = format!("Opened {} ({} entries)", catalog.name, catalog.entries.len());
+    let note = tr!(app, "library.opened", name = &catalog.name, count = &catalog.entries.len().to_string());
     library.catalog = Some(display_order(catalog));
     library.selected = None;
     library.search.clear();
@@ -225,6 +227,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
         .cloned();
     let (mut open, mut load_selected, mut apply, mut copy, mut save, mut keep) = (false, false, false, false, false, kept);
     let mut chosen = None;
+    let mut activated = false;
     let material = entry.as_ref().and_then(|entry| if let Definition::Material(m) = &entry.definition { Some(m) } else { None });
     let density = material.map(|m| format!("{}: {} g/cm³", tr!("material.editor.assigned_density"), m.density_g_cm3));
     let record = material.and_then(|m| m.physical_card.as_ref());
@@ -266,12 +269,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
                     color: appearance.map(|look| look.color),
                     removable: false,
                     target: format!("library:entry:{index}"),
-                    tip: format!(
-                        "{} · {} · {}",
-                        entry.id,
-                        entry.provenance.license,
-                        entry.provenance.source_url.as_deref().unwrap_or("Local definition")
-                    ),
+                    tip: {
+                        let about = format!(
+                            "{} · {} · {}",
+                            entry.id,
+                            entry.provenance.license,
+                            entry.provenance.source_url.as_deref().unwrap_or("Local definition")
+                        );
+                        if materials { about } else { format!("{about}\n{}", tr!(app, "appearance.library_apply_tip")) }
+                    },
                 }
             })
             .collect();
@@ -283,7 +289,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
         }
         fields.push(Field::accessory(
             "local_library_entries",
-            Accessory::List { items, selected: k.local.selected.as_deref(), chosen: &mut chosen, visible_rows: 5 },
+            Accessory::List { items, selected: k.local.selected.as_deref(), chosen: &mut chosen, activated: &mut activated, visible_rows: 15 },
         ));
     }
     if materials {
@@ -330,6 +336,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
         k.local.selected = Some(id);
         k.local.material_name = chosen.definition.name().to_owned();
     }
+    // A double-click's first click chose the look, so the button's own way applies it on the second.
+    if activated && !materials && entry.as_ref().map(|entry| &entry.id) == k.local.selected.as_ref() {
+        if selected.is_some() {
+            apply = true;
+        } else {
+            k.note = Some(tr!(app, "appearance.library_select_first").to_string());
+        }
+    }
     if open {
         open_library(app, k.local.token.clone());
     }
@@ -362,6 +376,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
                     k.color = look.color;
                     k.opacity = look.opacity;
                     k.pbr = look.pbr;
+                    k.emissive = None;
                     k.look = Some(look.name.clone());
                     k.preset_id = None;
                     k.remove_override = false;

@@ -329,6 +329,24 @@ fn snapshot_under(dir: &Scratch, script: &Path, out: &str, policy: &str) -> Outp
         .unwrap()
 }
 
+#[test]
+fn cpu_snapshot_allows_empty_and_hidden_scenes() {
+    let dir = Scratch::new();
+    let script = dir.0.join("scene.json");
+    let take = |commands: Value| {
+        std::fs::write(&script, json!({"commands":commands}).to_string()).unwrap();
+        let output = snapshot_under(&dir, &script, "scene.png", "cpu");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::read(dir.0.join("scene.png")).unwrap()
+    };
+    let empty = take(json!([]));
+    let part = json!({"command":"solid.box","params":{"body_name":"Plate","length":10,"width":10,"height":10}});
+    let visible = take(json!([part]));
+    let hidden = take(json!([part, {"command":"browser.visibility","params":{"items":["Plate"],"visible":false}}]));
+    assert_ne!(visible, empty);
+    assert_eq!(hidden, empty);
+}
+
 /// The last tier: `SOLIDCRAFT_GPU=cpu` draws with the CPU rasterizer whatever adapters there are,
 /// says so (`renderer: cpu` and a warning that overlays are not drawn), and the picture is the
 /// rasterizer's own.
@@ -406,6 +424,57 @@ fn body_labels_point_into_the_picture_and_report_the_bodies_out_of_view() {
     assert_eq!(pixels[(y * 160 + x) * 4 + 3], 255, "the leader points into the opaque cover");
     assert_eq!(decode(&labelled_png).2[3], 0, "a corner keeps its transparent background");
     assert_differs(&plain_png, &labelled_png, "the label is drawn into the image");
+}
+
+/// `--threads` draws the marks of a cosmetic thread. Without it a threaded rod's picture is the
+/// smooth rod's.
+///
+/// The camera looks along +Y, in parallel projection, at the middle of a rod 6.35 mm across and
+/// 20 mm high from Z 0. At distance 40 the view is ±0.4 × 40 = ±16 mm high, so 100 px show 32 mm,
+/// 3.125 px/mm, about the centre (80, 50). The rod's outline is then 80 ± 3.175 × 3.125 = 70.1 to
+/// 89.9 across and 50 ± 10 × 3.125 = 18.75 to 81.25 down; 2 px more are allowed for the width of
+/// a line and its anti-aliased edge.
+#[test]
+fn threads_are_drawn_only_when_asked_and_only_on_the_rod() {
+    let dir = Scratch::new();
+    let rod = json!({"command": "solid.cylinder", "params": {"diameter": 6.35, "height": 20, "base": [0, 0, 0]}});
+    let thread = json!({"command": "solid.thread", "params": {"face": [3.175, 0, 10], "series": "acme", "designation": "1/4-16 ACME"}});
+    let snapshot = |name: &str, commands: &[&Value], flags: &[&str]| {
+        let script = dir.0.join(format!("{name}.json"));
+        std::fs::write(&script, json!({"commands": commands}).to_string()).unwrap();
+        let out = dir.0.join(format!("{name}.png"));
+        let output = crate::cli_support::command()
+            .env("SOLIDCRAFT_GPU", "cpu")
+            .arg("snapshot")
+            .args(flags)
+            .arg(&script)
+            .arg("--out")
+            .arg(&out)
+            .args(["--width", "160", "--height", "100", "--no-grid", "--no-axes"])
+            .args(["--camera", r#"{"target":[0,0,10],"yaw":0,"pitch":0,"distance":40}"#])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::read(out).unwrap()
+    };
+    let smooth = snapshot("smooth", &[&rod], &[]);
+    let threaded = snapshot("threaded", &[&rod, &thread], &[]);
+    assert_eq!(threaded, smooth, "the default leaves the marks out");
+    let marked = snapshot("marked", &[&rod, &thread], &["--threads"]);
+    let ((_, _, plain), (_, _, marks)) = (decode(&smooth), decode(&marked));
+    let changed: Vec<(usize, usize)> = plain
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(marks.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| (i % 160, i / 160))
+        .collect();
+    assert!(changed.len() >= 20, "only {} pixels differ", changed.len());
+    for (x, y) in changed {
+        assert!((68..=92).contains(&x) && (16..=84).contains(&y), "a pixel outside the rod's outline differs: ({x}, {y})");
+    }
 }
 
 /// The box from the side, centred in a view ±64 mm high and ±102 mm across, so it covers the centre and no corner.
@@ -512,6 +581,23 @@ fn a_strict_policy_never_falls_to_the_cpu() {
     assert_eq!((cpu["lands_on"].clone(), cpu["renderer"].clone()), (json!("cpu"), json!("cpu")), "{cpu}");
 }
 
+/// Whether this Linux machine has an EGL library, which OpenGL without a window goes through: one
+/// the loader's cache lists or a directory of `LD_LIBRARY_PATH` holds. Yes where the cache cannot
+/// be read, so that a fault is not taken for a missing library.
+fn egl_installed() -> bool {
+    let library = |name: &str| name.starts_with("libEGL.so");
+    let on_path = std::env::var_os("LD_LIBRARY_PATH").is_some_and(|paths| {
+        let mut files = std::env::split_paths(&paths).filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten();
+        files.any(|file| file.file_name().to_str().is_some_and(library))
+    });
+    // A user's PATH need not hold ldconfig's directory.
+    let cache = ["ldconfig", "/sbin/ldconfig"].into_iter().find_map(|program| {
+        let output = std::process::Command::new(program).arg("-p").output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    });
+    on_path || cache.is_none_or(|listed| listed.lines().any(|line| library(line.trim_start())))
+}
+
 /// Linux machines without a Vulkan ICD still find llvmpipe over OpenGL under the software policy (#22109).
 #[test]
 fn linux_software_policy_finds_opengl_llvmpipe_without_vulkan_icd() {
@@ -531,7 +617,7 @@ fn linux_software_policy_finds_opengl_llvmpipe_without_vulkan_icd() {
     let o = command.output().unwrap();
     if !o.status.success() {
         let stderr = String::from_utf8_lossy(&o.stderr);
-        if stderr.contains("No OpenGL context") || stderr.contains("libGL.so") || stderr.contains("libEGL.so") {
+        if stderr.contains("No OpenGL context") || stderr.contains("libGL.so") || stderr.contains("libEGL.so") || !egl_installed() {
             // Environment lacks OpenGL runtime libraries entirely (e.g. minimal container).
             return;
         }

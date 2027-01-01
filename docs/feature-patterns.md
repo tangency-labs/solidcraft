@@ -86,7 +86,9 @@ dormant. Saved selectors can be sent back unchanged through the command API.
 Circular feature patterns have Quantity, Total angle, Flip and Center controls.
 Six instances over 90 degrees use 18-degree steps, including both ends of the
 arc. A full circle divides 360 degrees by the quantity without duplicating the
-source at 360 degrees.
+source at 360 degrees. A drag of the grip at the end of the arc sets the total
+angle, and in Pattern on Path a drag of the mark on the path sets the spacing or
+the distance.
 
 Quantities include the original. Center keeps the original fixed and alternates
 copies on its two sides. For four instances the slots are `0, +1, -1, +2`;

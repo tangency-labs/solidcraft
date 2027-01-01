@@ -112,10 +112,6 @@ pub fn from_parameters(
         if !(finite(&[u[0], u[1], v[0], v[1]]) && u[0] < u[1] && v[0] < v[1]) {
             return Err(bad("the box is not finite and increasing"));
         }
-        let at = |s: f64, t: f64| {
-            let p = o + du * s + dv * t;
-            [p.x, p.y, p.z, 1.0]
-        };
         // the net spans the box grown by an eighth of its width on each side: a face's pcurves
         // may run a hair past its box (by its edges' tolerance), and a reader clamps a point
         // past the net to its edge, off the plane continued; the plane is exact anywhere, so
@@ -124,17 +120,13 @@ pub fn from_parameters(
             let pad = 0.125 * (r[1] - r[0]);
             [r[0] - pad, r[1] + pad]
         };
-        let (nu, nv) = (grown(u), grown(v));
-        let rows = vec![
-            vec![at(nu[0], nv[0]), at(nu[0], nv[1])],
-            vec![at(nu[1], nv[0]), at(nu[1], nv[1])],
-        ];
-        let s = spline(
-            &[nu[0], nu[0], nu[1], nu[1]],
-            &[nv[0], nv[0], nv[1], nv[1]],
-            &rows,
-            false,
-        )?;
+        // the plane's one spline builder (`eval::form::bilinear`)
+        let (ku, kv, [[a, b], [c, d]]) = crate::eval::form::bilinear(grown(u), grown(v), |s, t| {
+            let p = o + du * s + dv * t;
+            Some([p.x, p.y, p.z, 1.0])
+        })
+        .ok_or_else(|| bad("the box is not finite and increasing"))?;
+        let s = spline(&ku, &kv, &[vec![a, b], vec![c, d]], false)?;
         return Ok((s, given(u, v)));
     }
     let (surface, implicit) = match record {

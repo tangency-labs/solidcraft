@@ -63,7 +63,10 @@ impl std::fmt::Display for TraceError {
             Self::InvalidInput(reason) => write!(f, "invalid ray tracing input: {reason}"),
             Self::MemoryLimit => f.write_str("ray tracing memory admission exceeded"),
             Self::AllocationFailed => f.write_str("ray tracing allocation failed"),
-            Self::WorkLimit => f.write_str("ray tracing work budget exhausted"),
+            Self::WorkLimit => f.write_str(
+                "ray tracing work budget exhausted: the image needs more work than the CPU resource profile allows; \
+                 choose the Studio CPU resource profile (if the job is on Compact), fewer samples, cheaper lighting or a smaller image",
+            ),
             Self::Cancelled => f.write_str("ray tracing cancelled"),
             Self::BuildIncomplete => f.write_str("ray tracing BVH build is incomplete"),
             Self::Internal(reason) => write!(f, "invalid ray tracing internal state: {reason}"),

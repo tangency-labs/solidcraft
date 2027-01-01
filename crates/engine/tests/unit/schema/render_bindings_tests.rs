@@ -1,7 +1,10 @@
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{OpticsBindParams, OpticsBindingSaved, OpticsUnbindParams, OpticsUnbound, SurfaceBindParams, SurfaceBindingSaved, SurfaceUnbindParams};
+use super::{
+    OpticsBindParams, OpticsBindingSaved, OpticsUnbindParams, OpticsUnbound, SurfaceBindParams, SurfaceBindingRemoved, SurfaceBindingSaved,
+    SurfaceUnbindParams,
+};
 use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -142,8 +145,12 @@ fn strict_keeps_todays_errors() {
 /// handlers, warn and strict refuse a misspelt key.
 #[test]
 fn binding_commands_reply_with_their_schemas() {
-    let (optics_saved, unbound, surface_saved) =
-        (output_schema_for::<OpticsBindingSaved>(), output_schema_for::<OpticsUnbound>(), output_schema_for::<SurfaceBindingSaved>());
+    let (optics_saved, unbound, surface_saved, surface_unbound) = (
+        output_schema_for::<OpticsBindingSaved>(),
+        output_schema_for::<OpticsUnbound>(),
+        output_schema_for::<SurfaceBindingSaved>(),
+        output_schema_for::<SurfaceBindingRemoved>(),
+    );
     let mut s = with_a_studio(ParamCheck::Warn);
     let run = |s: &mut Session, schema: &schemars::Schema, id: &str, p: Value| {
         let r = s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
@@ -161,12 +168,14 @@ fn binding_commands_reply_with_their_schemas() {
     let p = json!({"name": "Studio", "target": target, "expected_revision": s.revision});
     assert_eq!(run(&mut s, &unbound, "render.optics.unbind", p)["removed"], false, "nothing left to remove");
     // Removing a surface binding the body doesn't have saves the setup as it is.
-    run(&mut s, &surface_saved, "render.library.surface.unbind", json!({"name": "Studio", "target": target, "set": {}}));
+    let r = run(&mut s, &surface_unbound, "render.library.surface.unbind", json!({"name": "Studio", "target": target, "set": {}}));
+    assert_eq!(r["removed"], false, "{r}");
     if cfg!(feature = "bundled-render-library") {
         let surface = json!({"id": "SURF-001", "body_index": 0, "body_name": "Lens", "plane": "xy", "scale": 2, "origin": [0, 0, 0]});
         let r = run(&mut s, &surface_saved, "render.library.surface.bind", json!({"name": "Studio", "surface": surface, "replace": false}));
         assert_eq!(r["mapping_space"], "definition_local_mm", "{r}");
-        run(&mut s, &surface_saved, "render.library.surface.unbind", json!({"name": "Studio", "target": target}));
+        let r = run(&mut s, &surface_unbound, "render.library.surface.unbind", json!({"name": "Studio", "target": target}));
+        assert_eq!(r["removed"], true, "{r}");
     }
     for level in [ParamCheck::Warn, ParamCheck::Strict] {
         let mut s = with_a_studio(level);

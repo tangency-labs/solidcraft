@@ -233,6 +233,83 @@ fn coincident_takes_an_origin_axis_reference() {
     assert!(pt(&sketch(&s), "u").y.abs() < 1e-7, "still on X after a drag");
 }
 
+/// The lines projected from origin axis `name`: whether each is construction.
+fn origin_axis_lines(sk: &Sketch, name: &str) -> Vec<bool> {
+    sk.links
+        .iter()
+        .filter(|l| matches!(&l.source, LinkSource::Axis { name: n } if n == name))
+        .flat_map(|l| sk.link_curves(&l.id))
+        .map(|c| sk.curves[c].construction)
+        .collect()
+}
+
+/// A 22 x 13 outline around the Z axis, in a sketch 14 mm off XZ, which the axis does not lie in.
+fn outline_off_the_z_axis() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 14}));
+    let corners = json!([[-9, -4], [13, -4], [13, 9], [-9, 9]]);
+    run(&mut s, "sketch.line", json!({"points": corners, "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]}));
+    s
+}
+
+fn profile_areas(s: &mut Session) -> Vec<f64> {
+    let si = run(s, "sketch.inspect", json!({}));
+    si["profiles"].as_array().unwrap().iter().map(|p| p["area_mm2"].as_f64().unwrap()).collect()
+}
+
+/// #45719: Symmetry about an origin axis outside the sketch's plane leaves the axis's projection
+/// as a construction line, as Mirror does. It was a normal line and split the outline in two. The
+/// left corners stay at x = -9, so the outline is 18 x 13 = 234 mm², also after the design is
+/// opened again.
+#[test]
+fn symmetry_about_an_origin_axis_outside_the_sketch_plane_keeps_one_profile() {
+    let mut s = outline_off_the_z_axis();
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": "bottom.start", "b": "bottom.end", "line": {"axis": "Z"}}));
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": "top.end", "b": "top.start", "line": {"axis": "Z"}}));
+    let sk = sketch(&s);
+    for (id, want) in [("bottom.start", [-9.0, -4.0]), ("bottom.end", [9.0, -4.0]), ("top.start", [9.0, 9.0]), ("top.end", [-9.0, 9.0])] {
+        assert!(pt(&sk, id).dist(Vec2::new(want[0], want[1])) < 1e-7, "{id}: {:?}, want {want:?}", pt(&sk, id));
+    }
+    let lines = origin_axis_lines(&sk, "Z");
+    assert!(!lines.is_empty() && lines.iter().all(|construction| *construction), "construction: {lines:?}");
+    let areas = profile_areas(&mut s);
+    assert!(areas.len() == 1 && (areas[0] - 234.0).abs() < 1e-6, "one 18 x 13 profile: {areas:?}");
+
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let mut reopened = crate::unit::session_with_doc(solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into());
+    reopened.refresh();
+    run(&mut reopened, "sketch.edit", json!({ "sketch": id }));
+    assert_eq!(origin_axis_lines(&sketch(&reopened), "Z"), lines, "reopened");
+    let areas = profile_areas(&mut reopened);
+    assert!(areas.len() == 1 && (areas[0] - 234.0).abs() < 1e-6, "reopened, one 18 x 13 profile: {areas:?}");
+}
+
+/// The same with whole lines mirrored (`mode` lines), which leaves their ends free (#45719).
+#[test]
+fn mirroring_two_lines_about_an_origin_axis_outside_the_sketch_plane_keeps_one_profile() {
+    let mut s = outline_off_the_z_axis();
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": "left", "b": "right", "line": {"axis": "Z"}, "mode": "lines"}));
+    let sk = sketch(&s);
+    assert!((pt(&sk, "right.start").x - 9.0).abs() < 1e-7 && (pt(&sk, "right.end").x - 9.0).abs() < 1e-7, "right is mirrored to x = 9");
+    assert_eq!(origin_axis_lines(&sk, "Z"), [true]);
+    assert_eq!(profile_areas(&mut s).len(), 1);
+}
+
+/// Only Symmetry's mirror line is construction. The line Coincident brings an origin axis in as can
+/// be a side of the outline: here it closes an open U of 20 x 10 whose ends are put on the axis.
+#[test]
+fn an_origin_axis_line_from_coincident_still_closes_an_outline() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 14}));
+    run(&mut s, "sketch.line", json!({"points": [[2, 0], [20, 0], [20, 10], [2, 10]], "infer": false, "ids": ["low", "side", "high"]}));
+    for end in ["low.start", "high.end"] {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": end, "b": {"axis": "Z"}}));
+    }
+    let areas = profile_areas(&mut s);
+    assert!(areas.len() == 1 && (areas[0] - 200.0).abs() < 1e-6, "one 20 x 10 profile: {areas:?}");
+}
+
 /// A line dimensioned to an origin axis is their distance, not the line's length, and the
 /// line stays parallel to the axis.
 #[test]

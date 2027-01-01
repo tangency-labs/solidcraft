@@ -315,12 +315,15 @@ fn shifted_shelf_join_succeeds_across_coincidence_tolerance_window() {
 }
 
 /// A `2 n` x `2 n` x 1 plate less one tool of `n` x `n` separate cylinders of radius 0.5, 2
-/// apart, whose ends lie on the plate's faces: checked valid at Level 2 and of the exact
+/// apart, whose ends lie on the plate's faces, and with `ball` a ball of radius 0.7 between
+/// four of them, centred halfway up the plate: checked valid at Level 2 and of the exact
 /// volume. The definitions the imprint looked at after the splits of the plate's two faces
-/// ([`solidcore::kernel::WorkCounters::split_face_definitions`]).
-fn holed_plate_split_definitions(n: u32) -> u64 {
+/// ([`solidcore::kernel::WorkCounters::split_face_definitions`]), and the pairs of faces the
+/// check for hairline strips compared
+/// ([`solidcore::kernel::WorkCounters::strip_face_pairs`]).
+fn holed_plate_work(n: u32, ball: bool) -> (u64, u64) {
     use solidcore::boolean::api_brep::{boolean_difference, combine_disjoint_breps};
-    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::primitive::api_primitives::{create_cylinder, create_sphere};
 
     let mut k = Kernel::default();
     let side = 2.0 * f64::from(n);
@@ -332,23 +335,35 @@ fn holed_plate_split_definitions(n: u32) -> u64 {
             pins.push(create_cylinder(&mut k, at, 0.5, 1.0).unwrap());
         }
     }
+    if ball {
+        pins.push(create_sphere(&mut k, Point3::new(2.0, 2.0, 0.5), 0.7).unwrap());
+    }
     let tool = combine_disjoint_breps(&mut k, pins).unwrap();
     k.work_counters.reset();
     let mut cut = boolean_difference(&mut k, plate, tool).unwrap();
     let looked_at = k.work_counters.split_face_definitions();
+    let compared = k.work_counters.strip_face_pairs();
     let lines = check_brep(&mut k, &mut cut, CheckLevel::Level2)
         .unwrap()
         .lines();
     assert!(lines.is_empty(), "{n} x {n}: {lines:?}");
-    assert_eq!(get_faces(&cut).unwrap().len(), 6 + (n * n) as usize);
+    let faces = 6 + (n * n) as usize + usize::from(ball);
+    assert_eq!(get_faces(&cut).unwrap().len(), faces);
     let volume = brep_volume_default(&k, &mut cut, 1e-9).unwrap();
-    let exact = side * side - f64::from(n * n) * std::f64::consts::FRAC_PI_4;
+    let mut exact = side * side - f64::from(n * n) * std::f64::consts::FRAC_PI_4;
+    if ball {
+        // the ball between two planes 0.5 either side of its centre
+        exact -= std::f64::consts::PI * (0.7 * 0.7 - 1.0 / 12.0);
+    }
     assert!(
         (volume - exact).abs() <= 1e-9 * exact,
         "{n} x {n}: volume {volume}, exact {exact}"
     );
-    println!("{n} x {n} holes: {looked_at} definitions looked at after face splits");
-    looked_at
+    println!(
+        "{n} x {n} holes: {looked_at} definitions looked at after face splits, {compared} \
+         pairs of faces compared for strips"
+    );
+    (looked_at, compared)
 }
 
 /// tangency-labs/solidcraft#35333: each rim of a hole splits a face of the plate, and no
@@ -357,6 +372,23 @@ fn holed_plate_split_definitions(n: u32) -> u64 {
 /// 2 N definitions but the edge it imprints, 2 N (2 N - 1) in all.
 #[test]
 fn a_rim_looks_only_at_the_definitions_its_split_can_move() {
-    let looked_at = [4, 8].map(holed_plate_split_definitions);
+    let looked_at = [4, 8].map(|n| holed_plate_work(n, false).0);
     assert_eq!(looked_at, [2 * 16, 2 * 64]);
+}
+
+/// tangency-labs/solidcraft#35333: no face of a square plate can be a hairline strip of a wall
+/// of a pin that stands square on it, nor the other way round, which the kinds and directions of
+/// the surfaces tell. Each face that was classified compared itself with every face of the other
+/// body, so the pairs grew with the square of the holes.
+#[test]
+fn pins_square_to_a_plate_are_not_compared_with_it_for_strips() {
+    let compared = [4, 8].map(|n| holed_plate_work(n, false).1);
+    assert_eq!(compared, [0, 0]);
+    // the control: with a ball among the pins, which no kind or direction rules out against
+    // the plate, each piece the rims cut from the plate's two faces is compared with the ball
+    for n in [4, 8] {
+        let (_, compared) = holed_plate_work(n, true);
+        let pieces = u64::from(2 * n * n);
+        assert!(compared >= pieces, "{n} x {n}: {compared} pairs compared");
+    }
 }

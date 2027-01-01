@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.extrude_extent_tip": "Determines where the extrusion ends.",
+    "ui.extrude_location_tip": "Positions the wall relative to the selected curves.",
+    "ui.extrude_outside_tip": "Sets how far the wall extends outside the profile.",
+    "ui.extrude_reverse_tip": "Reverses the extrusion direction or swaps the two sides.",
+    "ui.extrude_taper_tip": "Sets the slope of the side walls in degrees.",
+    "ui.extrude_thin_tip": "Creates a wall along the selected curves or profile boundaries.",
+    "ui.extrude_wall_tip": "Sets the wall thickness, or the inside thickness when the two sides have separate values."
+  },
+  "de": {
+    "ui.extrude_extent_tip": "Legt fest, wo die Extrusion endet.",
+    "ui.extrude_location_tip": "Positioniert die Wand relativ zu den gewählten Kurven.",
+    "ui.extrude_outside_tip": "Legt fest, wie weit die Wand über das Profil hinausragt.",
+    "ui.extrude_reverse_tip": "Kehrt die Extrusionsrichtung um oder vertauscht beide Seiten.",
+    "ui.extrude_taper_tip": "Legt die Neigung der Seitenwände in Grad fest.",
+    "ui.extrude_thin_tip": "Erzeugt eine Wand entlang der gewählten Kurven oder Profilgrenzen.",
+    "ui.extrude_wall_tip": "Legt die Wandstärke fest. Bei getrennten Werten für beide Seiten gilt dieser Wert für die Innenseite."
+  },
+  "ar": {
+    "ui.extrude_extent_tip": "يحدد أين ينتهي البثق.",
+    "ui.extrude_location_tip": "يحدد موضع الجدار بالنسبة إلى المنحنيات المحددة.",
+    "ui.extrude_outside_tip": "يحدد مقدار امتداد الجدار خارج المقطع.",
+    "ui.extrude_reverse_tip": "يعكس اتجاه البثق أو يبدّل الجانبين.",
+    "ui.extrude_taper_tip": "يضبط ميل الجدران الجانبية بالدرجات.",
+    "ui.extrude_thin_tip": "ينشئ جدارًا على طول المنحنيات المحددة أو حدود المقطع.",
+    "ui.extrude_wall_tip": "يحدد سُمك الجدار أو السُمك الداخلي إذا كان لكل جانب قيمة مستقلة."
+  },
+  "he": {
+    "ui.extrude_extent_tip": "קובע היכן מסתיימת ההבלטה.",
+    "ui.extrude_location_tip": "ממקם את הדופן ביחס לעקומות שנבחרו.",
+    "ui.extrude_outside_tip": "קובע כמה הדופן בולטת מחוץ לפרופיל.",
+    "ui.extrude_reverse_tip": "הופך את כיוון ההבלטה או מחליף בין הצדדים.",
+    "ui.extrude_taper_tip": "קובע את שיפוע הדפנות במעלות.",
+    "ui.extrude_thin_tip": "יוצר דופן לאורך העקומות שנבחרו או גבולות הפרופיל.",
+    "ui.extrude_wall_tip": "קובע את עובי הדופן או את העובי הפנימי כשיש ערך נפרד לכל צד."
+  },
+  "ja": {
+    "ui.extrude_extent_tip": "押し出しの終了位置を指定します。",
+    "ui.extrude_location_tip": "選択した曲線に対する壁の位置を指定します。",
+    "ui.extrude_outside_tip": "プロファイルの外側に壁を延ばす距離を指定します。",
+    "ui.extrude_reverse_tip": "押し出し方向を反転するか、両側を入れ替えます。",
+    "ui.extrude_taper_tip": "側壁の傾きを度単位で指定します。",
+    "ui.extrude_thin_tip": "選択した曲線またはプロファイルの境界に沿って壁を作成します。",
+    "ui.extrude_wall_tip": "壁の厚さを指定します。両側を個別に指定する場合は内側の厚さです。"
+  },
+  "ko": {
+    "ui.extrude_extent_tip": "돌출이 끝나는 위치를 지정합니다.",
+    "ui.extrude_location_tip": "선택한 곡선을 기준으로 벽의 위치를 지정합니다.",
+    "ui.extrude_outside_tip": "프로파일 바깥쪽으로 벽이 확장되는 거리를 지정합니다.",
+    "ui.extrude_reverse_tip": "돌출 방향을 반전하거나 양쪽을 서로 바꿉니다.",
+    "ui.extrude_taper_tip": "측벽의 기울기를 도 단위로 지정합니다.",
+    "ui.extrude_thin_tip": "선택한 곡선이나 프로파일 경계를 따라 벽을 만듭니다.",
+    "ui.extrude_wall_tip": "벽 두께를 지정합니다. 양쪽 값을 따로 지정할 때는 안쪽 두께입니다."
+  },
+  "vi": {
+    "ui.extrude_extent_tip": "Xác định vị trí kết thúc đùn.",
+    "ui.extrude_location_tip": "Định vị thành so với các đường cong đã chọn.",
+    "ui.extrude_outside_tip": "Đặt khoảng cách thành nhô ra ngoài biên dạng.",
+    "ui.extrude_reverse_tip": "Đảo hướng đùn hoặc hoán đổi hai phía.",
+    "ui.extrude_taper_tip": "Đặt độ nghiêng của thành bên theo độ.",
+    "ui.extrude_thin_tip": "Tạo thành dọc theo các đường cong đã chọn hoặc đường biên của biên dạng.",
+    "ui.extrude_wall_tip": "Đặt độ dày thành hoặc độ dày phía trong khi hai phía có giá trị riêng."
+  },
+  "zh": {
+    "ui.extrude_extent_tip": "确定拉伸的终止位置。",
+    "ui.extrude_location_tip": "设置壁相对于所选曲线的位置。",
+    "ui.extrude_outside_tip": "设置壁向轮廓外侧延伸的距离。",
+    "ui.extrude_reverse_tip": "反转拉伸方向或交换两侧。",
+    "ui.extrude_taper_tip": "以度为单位设置侧壁的倾斜角。",
+    "ui.extrude_thin_tip": "沿所选曲线或轮廓边界创建薄壁。",
+    "ui.extrude_wall_tip": "设置壁厚。两侧分别设置时，此值为内侧厚度。"
+  }
+}

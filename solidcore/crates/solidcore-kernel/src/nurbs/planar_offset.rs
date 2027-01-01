@@ -712,7 +712,13 @@ pub fn split_profile_at(pieces: &[ProfilePiece], breaks: &[f64]) -> Option<Vec<P
 
 /// The blossom of a B-spline of degree `p` (`knots` full, `points`) on the span starting at
 /// knot index `l` (`knots[l] <= x < knots[l + 1]`) at the `p` arguments `u`.
-fn blossom(knots: &[f64], points: &[Point2], p: usize, l: usize, u: &[f64]) -> Option<Point2> {
+pub(crate) fn blossom(
+    knots: &[f64],
+    points: &[Point2],
+    p: usize,
+    l: usize,
+    u: &[f64],
+) -> Option<Point2> {
     let mut d: Vec<Point2> = (0..=p)
         .map(|j| points.get((l + j).checked_sub(p)?).copied())
         .collect::<Option<_>>()?;

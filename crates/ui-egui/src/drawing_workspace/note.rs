@@ -45,15 +45,17 @@ pub(super) struct Draft {
     fields: bool,
     /// The width its lines wrap to, in millimetres, as typed: empty for lines as long as the text (#25829).
     wrap: String,
+    /// How far its text is turned about its place, in degrees, as typed: empty for level (#34834).
+    angle: String,
     /// Last record displayed, so only locally edited fields are written when the card closes.
     saved: Option<Arc<Note>>,
     /// The preview last drawn: for this text, with the pointer here, on this sheet, aligned so, wrapped
-    /// to this width. Drawn again only when one of them changes.
-    shown: Option<(String, Vec2, u64, Option<HAlign>, Option<f64>, Option<crate::drawing_sheet_page::Marks>)>,
+    /// to this width, turned this far. Drawn again only when one of them changes.
+    shown: Option<(String, Vec2, u64, Option<HAlign>, Option<f64>, f64, Option<crate::drawing_sheet_page::Marks>)>,
 }
 
 /// The wrap width typed in the Wrap width field: None when it is empty (lines as long as the text),
-/// else a number of millimetres, with or without its unit, in [`WRAP_MM`]; Err for anything else,
+/// else a number of millimetres, with a decimal point or comma and with or without its unit, in [`WRAP_MM`]; Err for anything else,
 /// the unit alone (`mm`) or twice (`10mmmm`) among it: only an empty field takes the width away.
 fn wrap_mm(typed: &str) -> Result<Option<f64>, ()> {
     let typed = typed.trim();
@@ -61,7 +63,13 @@ fn wrap_mm(typed: &str) -> Result<Option<f64>, ()> {
         return Ok(None);
     }
     let number = typed.strip_suffix("mm").unwrap_or(typed).trim();
-    crate::ui_kit::parse_number(number).filter(|width| WRAP_MM.contains(width)).map(Some).ok_or(())
+    ui_kit::parse_number(number).filter(|width| WRAP_MM.contains(width)).map(Some).ok_or(())
+}
+
+/// The turn typed in the Angle field, as a view's is read ([`super::placement::parse_angle_deg`]): 0 when it is empty,
+/// Err for anything that isn't a number of degrees.
+fn rotation(typed: &str) -> Result<f64, ()> {
+    if typed.trim().is_empty() { Ok(0.0) } else { super::placement::parse_angle_deg(typed).ok_or(()) }
 }
 
 /// How finely a preview's letters are flattened, on paper.
@@ -91,6 +99,9 @@ impl Draft {
         let last = self.saved.as_deref().filter(|last| last.id == note.id);
         if last.is_none_or(|last| wrap_mm(&self.wrap) == Ok(last.wrap_mm)) {
             self.wrap = note.wrap_mm.map(|width| format!("{width} mm")).unwrap_or_default();
+        }
+        if last.is_none_or(|last| rotation(&self.angle) == Ok(last.rotation)) {
+            self.angle = if note.rotation == 0.0 { String::new() } else { format!("{}°", super::placement::format_angle_deg(note.rotation)) };
         }
         if last.is_none_or(|last| self.align == last.align) {
             self.align = note.align;
@@ -153,6 +164,12 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
                 ui_kit::text(ui, tr!("ui.drawing_note.wrap_range"), ui_kit::Text::Error("drawing_note_wrap_range"));
             }
             valid &= wrap.is_ok();
+            // Empty: level. An angle turns the text about its place, to run along an edge or a fold line.
+            ui_kit::text_row(ui, tr!("ui.drawing_panel.angle"), &mut draft.angle, "0°");
+            if rotation(&draft.angle).is_err() {
+                ui_kit::text(ui, tr!("ui.drawing_panel.angle_invalid"), ui_kit::Text::Error("drawing_note_angle_invalid"));
+                valid = false;
+            }
             if selected.is_none() {
                 ui_kit::text(ui, tr!("ui.drawing_note.place"), ui_kit::Text::Note("drawing_note_place"));
             }
@@ -184,12 +201,17 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64
         {
             set["wrap_mm"] = json!(width);
         }
+        if let Ok(degrees) = rotation(&draft.angle)
+            && degrees != saved.rotation
+        {
+            set["rotation"] = json!(degrees);
+        }
         let params = json!({"note": ids::encode(id), "set": set});
         match app.run("drawing.note.edit", params) {
             Ok(_) => {
                 close_panel(app);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, "drawing.note.edit", &error),
         }
     }
 }
@@ -198,22 +220,26 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: crate::d
     if !app.drawing_workspace.note.as_ref().is_some_and(|draft| ready(&draft.text) && wrap_mm(&draft.wrap).is_ok()) {
         return;
     }
+    let Some(Ok(turned)) = app.drawing_workspace.note.as_ref().map(|draft| rotation(&draft.angle)) else { return };
     let Some(mut draft) = app.drawing_workspace.note.take() else { return };
     let wrap = wrap_mm(&draft.wrap).ok().flatten();
     let mut params = json!({"anchor":{"sheet":ids::encode(sheet)}, "at":[point.x, point.y], "content":draft.text, "align": draft.align.map(word)});
     if let Some(width) = wrap {
         params["wrap_mm"] = json!(width);
     }
+    if turned != 0.0 {
+        params["rotation"] = json!(turned);
+    }
     // The note as the sheet will draw it once placed: its own group, in the drawing's lettering, at
     // its paper size, in the accent colour as every preview on the sheet is.
-    let fresh = draft.shown.as_ref().is_some_and(|(text, at, on, align, width, _)| {
-        *text == draft.text && *at == point && *on == sheet && *align == draft.align && *width == wrap
+    let fresh = draft.shown.as_ref().is_some_and(|(text, at, on, align, width, degrees, _)| {
+        *text == draft.text && *at == point && *on == sheet && *align == draft.align && *width == wrap && *degrees == turned
     });
     if !fresh {
         let marks = solidcraft_engine::drawing_scene::note_preview_scene(&app.session, &params)
             .ok()
             .map(|scene| crate::drawing_sheet_page::Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM));
-        draft.shown = Some((draft.text.clone(), point, sheet, draft.align, wrap, marks));
+        draft.shown = Some((draft.text.clone(), point, sheet, draft.align, wrap, turned, marks));
     }
     if let Some((.., Some(marks))) = &draft.shown {
         at.paint_preview(painter, marks, Vec2::ZERO, Tokens::get().accent);
@@ -224,9 +250,15 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: crate::d
             Ok(_) => {
                 close_panel(app);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, "drawing.note.add", &error),
         }
     }
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    vec![("wrap width", wrap_mm(typed).ok().flatten())]
 }
 
 #[cfg(test)]

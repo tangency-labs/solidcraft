@@ -3,7 +3,7 @@
     "prefs.browser_scroll_wheel.help_desktop": "Automatic pans with two-finger scrolling, as trackpads expect, and zooms with notched mouse wheels. Always zoom makes vertical scrolling zoom, including smooth-scrolling mouse wheels; hold Shift or the navigation modifiers to pan."
   },
   "ar": {
-    "prefs.browser_scroll_wheel.help_desktop": "يقوم الوضع التلقائي بالتحريك عند التمرير بإصبعين كما تتوقع لوحات اللمس، والتكبير بعجلات الماوس المسننة. يجعل «التكبير دائمًا» التمرير الرأسي للتكبير بما في ذلك عجلات الماوس السلسة؛ اضغط على Shift أو مفاتيح التنقل للتحريك."
+    "prefs.browser_scroll_wheel.help_desktop": "يُزيح «تلقائي» العرض عند التمرير بإصبعين كما تتوقع لوحات اللمس، ويكبّره بعجلات الفأرة المسننة. يجعل «التكبير دائمًا» التمرير الرأسي يكبّر، بما في ذلك عجلات الفأرة ذات التمرير السلس؛ اضغط Shift أو مفاتيح التنقل للإزاحة."
   },
   "de": {
     "prefs.browser_scroll_wheel.help_desktop": "Automatisch schwenkt beim Scrollen mit zwei Fingern (wie bei Trackpads üblich) und zoomt mit gerasterten Mausrädern. Immer zoomen zoomt bei vertikalem Scrollen, auch mit sanft scrollenden Mausrädern; halte Umschalt oder die Navigationsmodifikatoren gedrückt, um zu schwenken."

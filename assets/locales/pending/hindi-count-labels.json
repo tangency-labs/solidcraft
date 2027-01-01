@@ -1,0 +1,9 @@
+{
+  "hi": {
+    "contact.components_count": "{count} कॉम्पोनेंट",
+    "ui.ai_tool_sum_features_one": "{count} फ़ीचर",
+    "ui.ai_tool_sum_features_other": "{count} फ़ीचर",
+    "ui.browser_bodies_one": "{count} बॉडी",
+    "ui.browser_bodies_other": "{count} बॉडी"
+  }
+}
