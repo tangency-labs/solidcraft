@@ -1203,6 +1203,8 @@ impl<'a> SketchPointVisibility<'a> {
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         }
+        // A lead-in round's helper points lie off it, beside and at the corner it rounds.
+        hidden.extend(sk.lead_in_own_points().into_iter().filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         // The points of a projected curve that pieces were cut from (#8979), where no other curve
         // uses them: the trimmed-away end of a projected edge is not there to snap to.
         let sources = sk.cut_sources();
@@ -2265,7 +2267,6 @@ pub fn open_sketch_drawn_at(s: &Session, id: u64, path: &[u64]) -> bool {
 }
 
 fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
-    let v = &s.visibility;
     let placement_hidden = match path {
         None => !s.feature_placement_visible(id) || s.feature_folder_hidden(id, "sketches"),
         Some(path) => !s.occurrence_visible(path) || s.feature_folder_hidden_at(id, path, "sketches"),
@@ -2274,9 +2275,12 @@ fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
-    if placement_hidden || s.sketch_hidden(id, path) {
-        return false;
-    }
+    !placement_hidden && !s.sketch_hidden(id, path) && sketch_drawn_unless_hidden(s, id)
+}
+
+/// Is a sketch drawn where nothing hides it: shown on its own, used by no feature, or just before
+/// the history marker?
+pub(crate) fn sketch_drawn_unless_hidden(s: &Session, id: u64) -> bool {
     if s.doc
         .marker
         .and_then(|position| position.checked_sub(1))
@@ -2285,7 +2289,7 @@ fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
     {
         return true;
     }
-    v.shown_sketches.contains(&id) || !sketch_consumed(s, id)
+    s.visibility.shown_sketches.contains(&id) || !sketch_consumed(s, id)
 }
 
 /// Is a sketch used by a later feature? A sheet metal base or contour flange, or a perforation's
@@ -2418,9 +2422,11 @@ fn plane_face_anchor<'a>(
     use solidcraft_doc::PlaneRef;
     match plane {
         PlaneRef::Face { anchor, .. } => anchor.as_deref(),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            plane_face_anchor(doc, base, depth + 1)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => plane_face_anchor(doc, base, depth + 1),
         PlaneRef::Construction { feature, .. } if depth < 32 => match &doc.feature(feature.0)?.kind {
             solidcraft_doc::FeatureKind::ConstructionPlane { plane } => plane_face_anchor(doc, plane, depth + 1),
             _ => None,

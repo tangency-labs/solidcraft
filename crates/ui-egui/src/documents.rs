@@ -45,6 +45,8 @@ pub struct DocSlot {
     forms: Option<Box<crate::forms_prototype::State>>,
     pub(crate) pending_feature_edit: Option<crate::feature_edit::PendingFeatureEdit>,
     pre_sketch_cam: Option<crate::PreSketchView>,
+    /// The view its open Extrude turns back to when it closes (#9176).
+    pre_extrude_cam: Option<Camera>,
     pub(crate) sketch_last_views: crate::SketchLastViews,
     pre_sketch_component: Option<crate::PreSketchComponent>,
     pre_edit_component: Option<crate::PreEditComponent>,
@@ -220,7 +222,9 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
         }
         None => {
             app.ui.ribbon_context = None;
-            app.ui.tab = "MODEL".into();
+            // A design that comes back on a sheet is in its drawing, not in the model (#44004).
+            let drawing = app.preferences.workspace_follows_view && crate::workspace::sheet_scope(app);
+            app.ui.tab = if drawing { "DRAWING LAYOUT" } else { "MODEL" }.into();
         }
     }
     crate::workspace::sync_context(app);
@@ -261,6 +265,7 @@ impl DocSlot {
             forms: None,
             pending_feature_edit: None,
             pre_sketch_cam: None,
+            pre_extrude_cam: None,
             sketch_last_views: Default::default(),
             pre_sketch_component: None,
             pre_edit_component: None,
@@ -745,6 +750,11 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
+    // A playing filter stops with its tab, unwritten: on the way back it would jump on by the
+    // whole time away.
+    if !presenting && let Some(card) = app.tree.cloud_panel.as_mut() {
+        card.play = None;
+    }
     let picks = crate::browser::take_picks(app);
     let stand_up = crate::stand_up::take_offer(app, presenting);
     let mut shared_follow_held = Vec::new();
@@ -873,6 +883,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         forms: Some(std::mem::take(&mut app.forms_prototype)),
         pending_feature_edit: std::mem::replace(&mut app.pending_feature_edit, slot.pending_feature_edit),
         pre_sketch_cam: std::mem::replace(&mut app.pre_sketch_cam, slot.pre_sketch_cam),
+        pre_extrude_cam: std::mem::replace(&mut app.pre_extrude_cam, slot.pre_extrude_cam),
         sketch_last_views: std::mem::replace(&mut app.sketch_last_views, slot.sketch_last_views),
         pre_sketch_component: std::mem::replace(&mut app.pre_sketch_component, slot.pre_sketch_component),
         pre_edit_component: std::mem::replace(&mut app.pre_edit_component, slot.pre_edit_component),
@@ -2486,6 +2497,11 @@ pub(crate) fn session_at_mut<'a>(app: &'a mut SolveApp, path: &str) -> Option<&'
     app.docs.slots.iter_mut().flatten().map(|s| &mut s.session).find(|s| saved_at(s))
 }
 
+/// The design `uid` behind another tab.
+pub(crate) fn session_behind_mut(app: &mut SolveApp, uid: u64) -> Option<&mut Session> {
+    app.docs.slots.iter_mut().flatten().map(|s| &mut s.session).find(|s| s.uid == uid)
+}
+
 /// The background `DocSlot` saved at `path` (if open in a non-active tab).
 pub(crate) fn slot_for_path<'a>(app: &'a SolveApp, path: &str) -> Option<&'a DocSlot> {
     app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path)))
@@ -2722,7 +2738,7 @@ pub(crate) fn open_beside(app: &mut SolveApp, id: &str) -> Result<Beside, String
     let left = tab_id_mut(app, app.docs.active);
     let kept = left_open(app);
     let level = app.session.param_check;
-    open_tab(app, Session::default())?;
+    open_tab(app, Session::new_design("Untitled"))?;
     crate::prefs::apply_new_design(app);
     app.session.param_check = level;
     Ok(Beside { opened: tab_id_mut(app, app.docs.active), left, kept, held: None })
@@ -3367,7 +3383,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
     if from_assistant && !app.preferences.agent_follow_opened_tabs {
-        open_tab_behind(app, Session::default())?;
+        open_tab_behind(app, Session::new_design("Untitled"))?;
         let at = app.docs.active + 1;
         let app_only = app.docs.app_only_caller;
         let result = {
@@ -3407,7 +3423,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         };
     }
     let before = app.docs.active;
-    open_tab(app, Session::default())?;
+    open_tab(app, Session::new_design("Untitled"))?;
     crate::prefs::apply_new_design(app);
     let at = app.docs.active;
     match app.run(id, params) {
@@ -3594,7 +3610,7 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     if left.is_some() {
         room_beside(app)?;
     }
-    let session = Session::opened_validating(doc, None, app.session.validation());
+    let session = Session::opened_from_text(doc, app.session.validation());
     open_tab(app, session)?;
     if left.is_none() {
         close(app, replaced, true);
@@ -3634,7 +3650,7 @@ pub fn new_design(app: &mut SolveApp) {
         app.session.save_extension = None;
         return;
     }
-    if let Err(e) = open_tab(app, Session::default()) {
+    if let Err(e) = open_tab(app, Session::new_design("Untitled")) {
         app.set_status(e, true);
     } else {
         crate::prefs::apply_new_design(app);
@@ -3652,7 +3668,7 @@ pub fn new_tab(app: &mut SolveApp) {
         return;
     }
     app.home.open = false;
-    if let Err(e) = open_tab(app, Session::default()) {
+    if let Err(e) = open_tab(app, Session::new_design("Untitled")) {
         app.set_status(e, true);
     } else {
         crate::prefs::apply_new_design(app);
@@ -3667,7 +3683,7 @@ pub fn prepare_open(app: &mut SolveApp) {
         crate::prefs::apply_new_design(app);
         return;
     }
-    if let Err(e) = open_tab(app, Session::default()) {
+    if let Err(e) = open_tab(app, Session::new_design("Untitled")) {
         app.set_status(e, true);
     } else {
         crate::prefs::apply_new_design(app);
@@ -4013,7 +4029,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         app.tool = None;
         app.bom = None;
         crate::stand_up::clear_offer(app);
-        let mut old = app.session.replace_design_keeping_old(Session::default());
+        let mut old = app.session.replace_design_keeping_old(Session::new_design("Untitled"));
         old.release_for_close();
         *app.forms_prototype = Default::default();
         forget_sketch_views(app);
@@ -4126,6 +4142,7 @@ pub(crate) fn release_panels(app: &mut SolveApp) {
 pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
     app.sketch_last_views = Default::default();
     app.pre_sketch_cam = None;
+    app.pre_extrude_cam = None;
     app.pre_sketch_component = None;
 }
 
@@ -4732,6 +4749,28 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
         return Err(format!("design `{name}` has unsaved changes; save it first or use force: true to discard them"));
     }
     Ok(())
+}
+
+/// Refuse a `new` or `switch` of [`control`] that would do nothing, which its reply (the list of
+/// tabs, as after any call) does not tell apart from one that worked.
+pub(crate) fn check_new_or_switch(app: &SolveApp, action: &str, index: Option<&Value>) -> Result<(), String> {
+    if !matches!(action, "new" | "switch") {
+        return Ok(());
+    }
+    if app.file_picker_busy() {
+        return Err("a file dialog is open: try again".into());
+    }
+    if action == "new" {
+        // A blank design shown is kept as the new one, so it needs no room for another tab.
+        return if active_is_blank(app) { Ok(()) } else { tab_room(app) };
+    }
+    let index = index.and_then(Value::as_u64).ok_or("`switch` needs `index`, a nonnegative tab index")?;
+    let count = app.docs.count();
+    if usize::try_from(index).is_ok_and(|i| i < count) {
+        Ok(())
+    } else {
+        Err(format!("no design tab at index {index}: {count} open (indices start at 0)"))
+    }
 }
 
 /// Refuse a noninteractive quit before changing the active tab or creating a save prompt.
@@ -5961,6 +6000,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The diagnostics and a report name the kernel of the design that is shown, not
+    /// the program's: a design on the probe beside one on the program's own.
+    #[test]
+    fn the_reports_name_the_shown_designs_kernel() {
+        use solidcraft_engine::doc::kernel_stamp::RunsOn;
+        use solidcraft_engine::kernel::held_kernel::WorkKernel;
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.home.open = false;
+        let says_probe = |app: &SolveApp| {
+            let ticket = crate::issue_report::ticket::system(app, None).1;
+            let diagnostics = crate::help::diagnostics(app);
+            [ticket.contains("Kernel: all probe ("), diagnostics.contains("Kernel: all probe (")]
+        };
+        assert_eq!(says_probe(&app), [false; 2]);
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::only(probe);
+        assert_eq!(says_probe(&app), [true; 2]);
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::default();
+        assert_eq!(says_probe(&app), [false; 2]);
     }
 
     #[test]
@@ -10257,6 +10317,30 @@ mod tests {
         switch(&mut a, 1);
         assert_eq!(active_sheet(&a), Some(other));
         assert!((zoom_percent(&a, &ctx) - 50.0).abs() < 1.0, "at 50 %: {}", zoom_percent(&a, &ctx));
+    }
+
+    /// #44004: a design left on its sheet comes back in its drawing: the ribbon's tab is one of the
+    /// drawing's, also when no tab was kept for it. A design left in the model comes back there.
+    #[test]
+    fn a_design_left_on_its_sheet_comes_back_in_its_drawing() {
+        for keep in [false, true] {
+            let mut a = app();
+            assert!(a.preferences.workspace_follows_view, "on by default");
+            a.preferences.keep_work_on_tab_switch = keep;
+            let [sheet, _] = two_sheet_drawing(&mut a);
+            crate::drawing_sheet_page::select_sheet(&mut a, sheet);
+            assert!(crate::drawing_workspace::active(&a), "on the sheet, keep = {keep}");
+            a.ui.tab = "DRAWING ANNOTATE".into();
+            new_design(&mut a);
+            assert_eq!(a.ui.tab, "MODEL");
+            switch(&mut a, 0);
+            assert!(crate::workspace::sheet_scope(&a), "the sheet is back, keep = {keep}");
+            let expected = if keep { "DRAWING ANNOTATE" } else { "DRAWING LAYOUT" };
+            assert_eq!(a.ui.tab, expected, "the kept tab, or Layout, keep = {keep}");
+            assert!(crate::workspace::visible_tabs(&a).contains(&a.ui.tab.as_str()));
+            switch(&mut a, 1);
+            assert_eq!(a.ui.tab, "MODEL", "the other design was in its model, keep = {keep}");
+        }
     }
 
     /// K10 (#3890): `ui.documents` says which drawing each tab has open, and the entries follow

@@ -1,1 +1,0 @@
-offset: without #42701, a round over the fold of a drafted wall and a round at an outlet between unlike foot chamfers build as in 0.76.0 (#43883, #43921)

@@ -1,1 +1,0 @@
-blend: a chamfer that adds material past a short side, where the next side bends from it into the material by less than 10 degrees, keeps its flat through its two points and runs on to the next side, instead of rolling onto it set back too little (#42206)

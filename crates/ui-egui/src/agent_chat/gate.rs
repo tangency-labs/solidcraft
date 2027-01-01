@@ -262,10 +262,16 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "inspect.section.curves"
+                | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"
                 | "motion.load_case"
+                | "motion.motor_check"
                 | "canvas.check_dimensions"
+                | "view.camera"
+                | "tolerance.study.evaluate"
+                | "tolerance.study.simulate"
         )
 }
 
@@ -554,6 +560,12 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
             |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
         return Verdict::Ask(format!("{id}: update and save the designs under {} that link {}", shown("root"), shown("path")));
     }
+    if id == "inspect.parameter_variants"
+        && let Some(export) = params.get("export").filter(|v| !v.is_null())
+    {
+        let files = names_a_file("file.export", export).unwrap_or_else(|| "export the selected variant".into());
+        return Verdict::Ask(format!("{id}: {files}"));
+    }
     if let Some(p) = names_a_file(id, params) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));
     }
@@ -784,6 +796,11 @@ mod tests {
         assert_eq!(tool_key("engine.execute", &json!({"command": "document.close", "params": {}})), "document.close");
         let close_batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": "document.close", "params": {}}]});
         assert!(matches!(request("engine.batch", &close_batch, 0), Verdict::Ask(a) if a.contains("document.close")));
+        assert!(matches!(
+            exec("inspect.parameter_variants", json!({"export": {"variant": "Wide", "paths": ["wide.stl", "wide.3mf"]}})),
+            Verdict::Ask(a) if a.contains("wide.stl") && a.contains("wide.3mf")
+        ));
+        assert_eq!(exec("inspect.parameter_variants", json!({"variants": []})), Verdict::Run { change: false });
         // Any command given a file, whatever its area.
         assert!(matches!(exec("sketch.create", json!({"file": "a.dxf"})), Verdict::Ask(_)));
         let batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": "file.save", "params": {"path": "/etc/x"}}]});
@@ -1117,6 +1134,9 @@ mod tests {
         assert_eq!(exec("motion.load_case", p.clone()), Verdict::Run { change: false });
         let own = request_as("engine.execute", &json!({"command": "motion.load_case", "params": p}), 5, Reach::OwnFiles);
         assert_eq!(own, Verdict::Run { change: false });
+        // The same goes for a motor check (#44185).
+        assert_eq!(exec("motion.motor_check", json!({"simulation": {"duration": 1}})), Verdict::Run { change: false });
+        assert!(matches!(exec("motion.motor_check", json!({"output_path": "check.csv"})), Verdict::Ask(_)));
     }
 
     /// A change to a library place names its folder, so it asks first; listing only reads, and
@@ -1404,14 +1424,18 @@ mod tests {
             "select.all",
             "select.boundary",
             "select.clear",
+            "select.components",
             "select.edge_loop",
             "select.filter",
             "select.invert",
             "select.mode",
             "select.parallel_edges",
+            "select.region",
             "select.same_look",
+            "select.same_surface",
             "select.set",
             "select.sharp_edges",
+            "select.tangent_faces",
             "tab.view.activate",
             "tab.view.beside",
             "tab.view.close",
@@ -1444,6 +1468,7 @@ mod tests {
             "ui.toggle_visibility",
             "view.apply",
             "view.back",
+            "view.body_styles",
             "view.bottom",
             "view.browser",
             "view.fit",
@@ -1474,6 +1499,8 @@ mod tests {
             "view.render_stage",
             "view.review",
             "view.right",
+            "view.roll_left",
+            "view.roll_right",
             "view.set_compass",
             "view.shots_strip",
             "view.spin",
