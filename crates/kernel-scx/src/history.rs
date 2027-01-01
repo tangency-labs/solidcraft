@@ -191,9 +191,9 @@ fn edge(e: EdgeId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody], fac
 }
 
 /// Whether face `new` of `after` bounds what face `old` of the operand `before` did: on the same
-/// surface, with every corner it had, and each of its edges along one it had. An edge cut in two by
-/// a new corner on it, or replaced by another along it, changes no region. scx has no question for
-/// this yet.
+/// surface, with every corner it had, by its name or at its place, and each of its edges along one it
+/// had. An edge cut in two by a new corner on it, or replaced by another along it, changes no region.
+/// scx has no question for this yet.
 fn same_region((operand, before): (usize, &Brep), old: FaceId, after: &Brep, new: FaceId, changes: &Changes, stop: &Stop) -> bool {
     let (Some(old), Some(new)) = (before.face(old), after.face(new)) else { return false };
     if old.surface() != new.surface() {
@@ -203,8 +203,22 @@ fn same_region((operand, before): (usize, &Brep), old: FaceId, after: &Brep, new
     let (old_edges, new_edges) = (edges(old), edges(new));
     let corners =
         |body: &Brep, edges: &BTreeSet<EdgeId>| edges.iter().filter_map(|&e| body.edge(e)).flat_map(|e| e.ends()).collect::<BTreeSet<VertexId>>();
-    let held: BTreeSet<(usize, Entity)> = corners(after, &new_edges).into_iter().flat_map(|v| sources(v, &changes.vertices)).collect();
-    if !corners(before, &old_edges).into_iter().all(|v| held.contains(&(operand, Entity::Vertex(v)))) {
+    let had = corners(before, &old_edges);
+    let (mut held, mut others) = (BTreeSet::new(), Vec::new());
+    for v in corners(after, &new_edges) {
+        let own = |(of, whence)| match whence {
+            Entity::Vertex(was) if of == operand && had.contains(&was) => Some(was),
+            _ => None,
+        };
+        let names: Vec<VertexId> = sources(v, &changes.vertices).filter_map(own).collect();
+        if names.is_empty() {
+            others.extend(after.vertex(v).map(|v| v.point()));
+        }
+        held.extend(names);
+    }
+    // scx can make a corner anew where it was and name another for it, as where two chamfers meet.
+    let lost = had.difference(&held).filter_map(|&v| before.vertex(v)).map(|v| v.point()).collect();
+    if !at_their_places(lost, others, stop) {
         return false;
     }
     let c = &changes.edges;
@@ -230,4 +244,14 @@ fn same_region((operand, before): (usize, &Brep), old: FaceId, after: &Brep, new
         });
         from.any(&mut along) || old_edges.iter().copied().any(along)
     })
+}
+
+/// Whether each of `lost` has a corner of its own among `others` at its place. One is not enough for
+/// two: where a hole touched the border of its face, the border's corner would hide that the hole is gone.
+pub(crate) fn at_their_places(lost: Vec<Point3>, mut others: Vec<Point3>, stop: &Stop) -> bool {
+    for p in lost {
+        let Some(at) = others.iter().position(|q| q.closer_than(ALONG, p)).filter(|_| !stop.is_set()) else { return false };
+        others.swap_remove(at);
+    }
+    true
 }

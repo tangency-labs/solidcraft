@@ -1,6 +1,8 @@
 //! Where a new body's faces come from, as scx's changes tell it.
 
 use scx_brep::{Changes, EdgeId, Entity, FaceId, Operand, Origin, Origins, Touch, VertexId};
+use scx_num::vector3d::Point3;
+use solidcraft_kernel_api::history::FaceProv;
 use solidcraft_kernel_api::{Loop2, Region2, Vec2};
 
 use super::*;
@@ -86,7 +88,15 @@ fn many_sided(radius: f64) -> (ScxBody, FaceId) {
         let turn = f64::from(i) / f64::from(SIDES) * std::f64::consts::TAU;
         Vec2::new(radius * turn.det_cos(), radius * turn.det_sin())
     };
-    let region = Region2 { outer: Loop2::polygon(&(0..SIDES).map(corner).collect::<Vec<_>>()), holes: Vec::new() };
+    prism(&(0..SIDES).map(corner).collect::<Vec<_>>(), &[])
+}
+
+/// A prism 10 high on the polygon `outer`, with a hole through it on the polygon `hole` if that has
+/// corners, and its lower cap.
+fn prism(outer: &[Vec2], hole: &[Vec2]) -> (ScxBody, FaceId) {
+    let holes = if hole.is_empty() { Vec::new() } else { vec![Loop2::polygon(hole)] };
+    let region = Region2 { outer: Loop2::polygon(outer), holes };
+    let sides = outer.len() + hole.len();
     let profile = Profile::read("extrude", &numbered(&region).unwrap().oriented()).unwrap();
     let mm = scx_num::units::Length::from_mm;
     let made = with_cx("extrude", &Document::default(), |cx| {
@@ -95,7 +105,7 @@ fn many_sided(radius: f64) -> (ScxBody, FaceId) {
     });
     let body = ScxBody::hold(made.unwrap());
     let brep = body.brep();
-    let low = |f: &scx_brep::Face<'_>| f.uses().count() == SIDES as usize && f.uses().all(|u| u.edge().start().point().z == 0.0);
+    let low = |f: &scx_brep::Face<'_>| f.uses().count() == sides && f.uses().all(|u| u.edge().start().point().z == 0.0);
     let cap = brep.faces().find(low).unwrap().id();
     (body, cap)
 }
@@ -123,6 +133,50 @@ fn a_face_of_many_edges_keeps_its_region() {
     assert_eq!(change_of(cap, &body, &changes, &[&body]), Ok(Change::Kept));
     changes.edges.created = edges_and_corners(&body, cap).0.into_iter().map(|e| (e, Origins::new(vec![Origin::Edge(e)]))).collect();
     assert_eq!(change_of(cap, &body, &changes, &[&body]), Ok(Change::Kept));
+}
+
+/// What is told of the lower cap of `made` if it comes from the one of `old`, and its edges and corners name
+/// nothing of `old` but, each corner, `corner`.
+fn cap_of_new_edges((old, was): &(ScxBody, FaceId), (made, cap): &(ScxBody, FaceId), corner: Origin) -> Change {
+    let surface = |body: &ScxBody, face: FaceId| body.brep().face(face).unwrap().surface().clone();
+    assert_eq!(surface(old, *was), surface(made, *cap));
+    let mut changes = Changes::default();
+    changes.faces.created = vec![(*cap, Origins::new(vec![Origin::Face(*was)]))];
+    changes.edges.created = made.brep().edges().map(|e| (e.id(), Origins::new(vec![Origin::Free]))).collect();
+    changes.vertices.created = made.brep().vertices().map(|v| (v.id(), Origins::new(vec![corner]))).collect();
+    let beside = |f| (f != *cap).then(|| FaceProv { origins: Vec::new(), change: Change::Generated });
+    let told = history::of(made, &changes, &[old], beside).unwrap();
+    told.faces[made.ids().face(*cap).unwrap() as usize].1.change
+}
+
+/// scx can make a corner anew where it was and name another corner for it: two chamfers that meet do. A
+/// corner at its place holds it then. A face that lost the corners of a hole, or whose border moved, is
+/// still not the one it was, and one corner does not stand for two.
+#[test]
+fn a_corner_made_anew_at_its_place_is_held() {
+    let square = |half: f64| [(-half, -half), (half, -half), (half, half), (-half, half)].map(|(x, y)| Vec2::new(x, y));
+    let whole = prism(&square(20.0), &[]);
+    let (_, on_the_cap) = edges_and_corners(&whole.0, whole.1);
+    let above = whole.0.brep().vertices().map(|v| v.id()).find(|v| !on_the_cap.contains(v)).unwrap();
+    for named in [Origin::Vertex(above), Origin::Free] {
+        assert_eq!(cap_of_new_edges(&whole, &whole, named), Change::Kept, "{named:?}");
+    }
+    let bored = prism(&square(20.0), &square(5.0));
+    assert_eq!(cap_of_new_edges(&bored, &bored, Origin::Free), Change::Kept);
+    assert_eq!(cap_of_new_edges(&bored, &whole, Origin::Free), Change::Modified);
+    assert_eq!(cap_of_new_edges(&whole, &bored, Origin::Free), Change::Modified);
+    for half in [19.999, 20.001] {
+        assert_eq!(cap_of_new_edges(&whole, &prism(&square(half), &[]), Origin::Free), Change::Modified, "{half}");
+    }
+
+    let at = |x| Point3::new(x, 0.0, 0.0);
+    let stop = scx_num::budget::Stop::new();
+    let held = |lost: &[f64], others: &[f64]| {
+        let places = |all: &[f64]| all.iter().copied().map(at).collect::<Vec<_>>();
+        history::at_their_places(places(lost), places(others), &stop)
+    };
+    assert!(held(&[1.0, 1.0], &[2.0, 1.0, 1.0]));
+    assert!(!held(&[1.0, 1.0], &[2.0, 1.0]));
 }
 
 /// Only the first operand's ids live on in the result. A face that comes from the second, with every
