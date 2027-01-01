@@ -666,7 +666,7 @@ fn holding_still_opens_the_list_while_a_navigation_mode_is_lit() {
 /// list of what lies behind it, and no "Nothing to select here" (#45946). The pull works after it.
 #[test]
 fn a_press_held_still_on_a_tools_handle_lists_nothing() {
-    for handle in ["arrow", "taper"] {
+    for (handle, pull) in [("arrow", egui::vec2(0.0, -60.0)), ("taper", egui::vec2(60.0, 0.0))] {
         let mut h = Harness::new();
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [8, 6]})).unwrap();
@@ -685,7 +685,7 @@ fn a_press_held_still_on_a_tools_handle_lists_nothing() {
         assert_eq!(h.app.status, status, "{handle}: no message");
         let values = |h: &Harness| format!("{:?}", h.app.dialog.as_ref().unwrap().kind);
         let before = values(&h);
-        let to = at + egui::vec2(0.0, -60.0);
+        let to = at + pull;
         h.app.synthetic.push(egui::Event::PointerMoved(to));
         h.frames(3);
         h.app.synthetic.push(button(to, false));
