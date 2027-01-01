@@ -1767,6 +1767,10 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         Body::from_record(record).map(Traced::made)
     }
 
+    fn stands_over(&self, b: &Traced, plane: &solidcore_record::Plane) -> Result<f64> {
+        crate::measure::reach_past(&b.body, plane.origin, plane.normal())
+    }
+
     fn cylinder(&self, base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Traced> {
         crate::build::cylinder(base, axis, radius, height).map(Traced::made)
     }

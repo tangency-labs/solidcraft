@@ -57862,6 +57862,10 @@ impl solidcore_ops::CarryOnOps for RimRecipeOps {
         Err(Error::Argument)
     }
 
+    fn stands_over(&self, _: &Body, _: &RecordPlane) -> solidcore_ops::Result<f64> {
+        Err(Error::Argument)
+    }
+
     fn cylinder(&self, _: RecordVec, _: RecordVec, _: f64, _: f64) -> solidcore_ops::Result<Body> {
         Err(Error::Argument)
     }

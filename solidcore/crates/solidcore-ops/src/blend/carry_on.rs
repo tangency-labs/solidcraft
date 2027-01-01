@@ -75,6 +75,11 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn between(&self, ends: &[(Plane, Region2); 2]) -> Result<Self::Body, Self::Error>;
+    /// How far `b` stands over `plane`, along its normal, at most; 0 where it does not.
+    ///
+    /// # Errors
+    /// The application's.
+    fn stands_over(&self, b: &Self::Body, plane: &Plane) -> Result<f64, Self::Error>;
     /// The cylinder of `radius` on the circle at `base` square to `axis`, `height` along it.
     ///
     /// # Errors
@@ -1040,8 +1045,10 @@ pub fn carry_on<O: CarryOnOps>(
         let bounds = ops
             .exact_bounds(&fill)
             .map_err(failed("measuring the added material's box"))?;
-        // the holes whose walls lean are carried on as high as this blend stands
-        let [_, high] = span_along(&plane, &bounds, 0.0);
+        // the holes whose walls lean are carried on as high as this blend stands, however the part lies
+        let high = ops
+            .stands_over(&fill, &plane)
+            .map_err(failed("measuring how high the added material stands"))?;
         let (sheet, raised) = ops
             .face_sheet(&CarriedFace { high, ..*c })
             .map_err(failed("taking the flat face's sheet"))?;

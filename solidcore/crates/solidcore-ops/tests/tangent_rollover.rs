@@ -594,6 +594,11 @@ impl CarryOnOps for Steps {
         Err(Error::Argument)
     }
 
+    fn stands_over(&self, b: &Body, plane: &Plane) -> Result<f64, Error> {
+        let [_, high] = b.levels_along(plane.origin.into(), plane.x.into(), plane.y.into())?;
+        Ok(high.max(0.0))
+    }
+
     fn cylinder(&self, _: Vec3, _: Vec3, _: f64, _: f64) -> Result<Body, Error> {
         Err(Error::Argument)
     }
