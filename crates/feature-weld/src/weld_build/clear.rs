@@ -10,6 +10,8 @@
 use std::sync::OnceLock;
 
 use cad_geom::UnitVec3;
+use cad_geom::about_line::radii_in_plane;
+use cad_geom::axis_geom::is_square_to;
 use cad_geom::det::DetMath;
 use solidcraft_geom::bspline::CurveN;
 use solidcraft_kernel::api::Vec3;
@@ -73,7 +75,7 @@ impl Rim {
             return [most, self.points.iter().map(|&p| line.off(p)).fold(f64::INFINITY, f64::min)];
         }
         // (an arc in a plane along the axis, as a convex or concave face ends in from toe to toe)
-        if let Some(arc) = self.arc.as_ref().filter(|arc| dot(arc.axis, line.way).abs() < 1e-12) {
+        if let Some(arc) = self.arc.as_ref().filter(|arc| is_square_to(arc.axis.into(), line.way.into(), 1e-12)) {
             return line.radii_in_plane(arc.axis, arc.center, |way| self.reach(way));
         }
         let nearest = |p: P3, q: P3| {
@@ -109,10 +111,7 @@ impl Line {
     /// How far off the axis what lies in the plane through `at` with the normal `n` reaches at most and at least, the plane running
     /// along the axis: by how far it reaches each way across the axis (`reach`, a unit vector's), and how far off that the plane is.
     fn radii_in_plane(&self, n: P3, at: P3, reach: impl Fn(P3) -> f64) -> [f64; 2] {
-        let (off, aside) = (dot(vsub(at, self.at), n), cross(n, self.way));
-        let [far, back] = [aside, vscale(aside, -1.0)].map(|way| reach(way) - dot(self.at, way));
-        let (most, least) = (far.max(back), (-far).max(-back).max(0.0));
-        [most, least].map(|by| (off * off + by * by).sqrt())
+        radii_in_plane((self.at.into(), self.way.into()), (at.into(), n.into()), |way| reach(arr(way)))
     }
 
     /// The way out from the axis to where `points` come nearest it: to those within `near` of the
