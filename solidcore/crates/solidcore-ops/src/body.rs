@@ -24,7 +24,10 @@ use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::topology::brep::validation::{check_brep, BrepCheck, CheckLevel};
-use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
+use solidcore::topology::brep::{
+    is_outward_solid, valid_and_outward_allowing_kinks_failure, valid_and_outward_failure,
+    SolidTest,
+};
 use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
 use solidcore::topology::edgeuse::p1 as edgeuse_p1;
 use solidcore::topology::face::p2 as face_p2;
@@ -1368,14 +1371,22 @@ pub enum Contract {
 }
 
 /// What an operation's result must be ([`finish`]), as its input says: a solid input must give
-/// a solid. Made from the input ([`Expect::of`]), never chosen by a caller; the two exceptions
-/// are an operation's own contract, stated by the operation: [`Expect::FACES`] for one with no
-/// solid input, [`Expect::SOLID`] for one that makes a solid from a sheet.
+/// a solid. Made from the input ([`Expect::of`]), never chosen by a caller; the exceptions are
+/// an operation's own contract, stated by the operation: [`Expect::FACES`] for one with no
+/// solid input, [`Expect::SOLID`] for one that makes a solid from a sheet, and
+/// [`Expect::allowing_kinks`] for one whose construction is kinked at its knots by definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent rules of the result contract"
+)]
 pub struct Expect {
     solid: bool,
     /// A solid result may be solids touching along edges or at vertices (a boolean's).
     touching: bool,
+    /// A solid result may be kinked at a knot of a face's surface or an edge's curve
+    /// ([`Expect::allowing_kinks`]).
+    kinks: bool,
     /// The input is a solid that passes the validity check at level 2, so the result must
     /// too ([`Expect::with_valid`]).
     valid: bool,
@@ -1419,6 +1430,7 @@ impl Expect {
             return Ok(Expect {
                 solid,
                 touching: false,
+                kinks: false,
                 valid: false,
                 judge: None,
             });
@@ -1431,6 +1443,7 @@ impl Expect {
         Ok(Expect {
             solid,
             touching: false,
+            kinks: false,
             valid: false,
             judge: None,
         })
@@ -1465,6 +1478,7 @@ impl Expect {
         Ok(Expect {
             solid,
             touching: false,
+            kinks: false,
             valid: false,
             judge: None,
         })
@@ -1486,6 +1500,7 @@ impl Expect {
             Contract::Closed => Ok(Expect {
                 solid: is_manifold_solid(input)?,
                 touching: false,
+                kinks: false,
                 valid: false,
                 judge: None,
             }),
@@ -1516,6 +1531,7 @@ impl Expect {
                 Ok(Expect {
                     solid,
                     touching: false,
+                    kinks: false,
                     valid: false,
                     judge: None,
                 })
@@ -1528,6 +1544,20 @@ impl Expect {
     pub(crate) fn touching(self) -> Expect {
         Expect {
             touching: true,
+            ..self
+        }
+    }
+
+    /// `self`, a solid result allowed to be kinked at a knot of a face's surface or an edge's
+    /// curve: `AssertValid`'s kink findings do not refuse it, and every other test refuses as
+    /// before (`solidcore::topology::brep::valid_and_outward_allowing_kinks_failure`, by the
+    /// checks' typed codes). An operation's own contract, for a construction that is only C0
+    /// at its knots by definition (a T-spline sheet on a linear cage, whose squares meet at
+    /// kinks). Such a result holds no proof: an [`Outward`] stands for the tests with no kink
+    /// allowed.
+    pub(crate) fn allowing_kinks(self) -> Expect {
+        Expect {
+            kinks: true,
             ..self
         }
     }
@@ -1585,6 +1615,7 @@ impl Expect {
     pub const SOLID: Expect = Expect {
         solid: true,
         touching: false,
+        kinks: false,
         valid: false,
         judge: None,
     };
@@ -1593,6 +1624,7 @@ impl Expect {
     pub(crate) const FACES: Expect = Expect {
         solid: false,
         touching: false,
+        kinks: false,
         valid: false,
         judge: None,
     };
@@ -1630,8 +1662,8 @@ pub(crate) fn finish_closed(
 }
 
 /// As [`finish`], with the proof its solid test made on the result, if it made one (a solid
-/// result: the topology test, then [`prove_naming`]), for the result's [`Body`] to keep
-/// ([`Body::held`]).
+/// result: the topology test, then [`prove_naming`]; none where kinks are allowed,
+/// [`Expect::allowing_kinks`]), for the result's [`Body`] to keep ([`Body::held`]).
 ///
 /// # Errors
 /// The kernel's error from the solid test.
@@ -1670,9 +1702,16 @@ fn finish_proved_or_keep(
     } else {
         is_manifold_solid(&b)?
     };
-    let outward = if closed {
+    let outward = if closed && expect.kinks {
+        // the trims first, as a proof gives them, so the body is the one a proof leaves
+        give_missing_trims(k, &mut b)?;
+        if let Some(test) = valid_and_outward_allowing_kinks_failure(k, &mut b)? {
+            return Ok(Err((Error::NotSolidBecause(test), b)));
+        }
+        None
+    } else if closed {
         match prove_naming(k, &mut b)? {
-            Ok(outward) => outward,
+            Ok(outward) => Some(outward),
             Err(test) => return Ok(Err((Error::NotSolidBecause(test), b))),
         }
     } else {
@@ -1689,7 +1728,7 @@ fn finish_proved_or_keep(
     if let Some(test) = invalid_as_held(k, &mut b, expect)? {
         return Ok(Err((Error::NotSolidBecause(test), b)));
     }
-    Ok(Ok((b, Some(outward))))
+    Ok(Ok((b, outward)))
 }
 
 /// The validity check of `b` at level 2, or `None` where it cannot be run: `b` records no

@@ -45,7 +45,11 @@
 //!    result edge takes the target edges its rim pieces and other target edges came from through
 //!    the split (each piece from its edge), and an edge of the sheet alone is new.
 //! 6. **Finish**: a proved solid where the target is a manifold solid or the sewing closed one,
-//!    else faces.
+//!    else faces. On a linear cage the solid's kinks at the knots of its faces and edges are
+//!    allowed, and it holds no proof (`Expect::allowing_kinks`): its squares meet at kinks across
+//!    every knot line, so an edge along a cage line that bends, or a face more than one square
+//!    across that is not flat, is kinked by construction. Every other test of the solid holds as
+//!    on a cubic cage.
 //!
 //! The history is always read: `recorded_into` fails rather than leave it out, so a missing one
 //! is an error, never "glued" or "not glued" (`stitch_recorded`, here in ops).
@@ -867,10 +871,13 @@ fn sewn(
             "the new surface could not be sewn back into the solid closed: the stitch left an edge of the face's loops open: try other spans or another smoothness on the face's edges, or keep the face".into(),
         ));
     }
-    let expect = if solid || closed {
-        Expect::SOLID
-    } else {
-        Expect::FACES
+    // a cage linear along s or t is C0 across each of its knot lines there: its squares meet at
+    // kinks, its shape and not a defect
+    let linear = filled.cage.degree().contains(&1);
+    let expect = match (solid || closed, linear) {
+        (true, true) => Expect::SOLID.allowing_kinks(),
+        (true, false) => Expect::SOLID,
+        (false, _) => Expect::FACES,
     };
     Ok(FillBody {
         filled,
