@@ -4156,15 +4156,14 @@ fn used_together(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool)
 /// bodies of one name the one made first keeps it: what uses the one made later finds the first. Two
 /// bodies that no row of the configuration table has together can share a name.
 ///
-/// A feature may store a name it gives to no body, as a box turned into a join does. So where a name is
-/// found, the whole design is built once on a scratch copy. Only a name counts that a body has there while
-/// the other body is there too, or one of a feature that fails there as well.
+/// Read from the names the features store: nothing is built for it. A name counts as used up where a
+/// Combine between the two features takes the earlier body as a tool.
 fn mistaken_once_back(s: &Session, sources: &[String], wanted: impl Fn(&str) -> bool) -> Vec<(UsedTogether, String)> {
     let st = s.model.state();
-    let unbuilt = |s: &Session, id: u64| s.model.result(id).is_none_or(|r| r.skipped || r.error.is_some());
+    let unbuilt = |id: u64| s.model.result(id).is_none_or(|r| r.skipped || r.error.is_some());
     let gone: Vec<(usize, &solidcraft_doc::Feature, BTreeSet<&str>)> = (s.doc.features.iter().enumerate())
-        .filter(|(_, f)| unbuilt(s, f.id))
-        .map(|(made, f)| (made, f, stored_names(f).filter(|name| wanted(name) && st.body(name).is_none()).collect::<BTreeSet<_>>()))
+        .filter(|(_, f)| unbuilt(f.id))
+        .map(|(made, f)| (made, f, names_it_makes(f).filter(|name| wanted(name) && st.body(name).is_none()).collect::<BTreeSet<_>>()))
         .filter(|(_, _, names)| !names.is_empty())
         .collect();
     if gone.is_empty() {
@@ -4174,6 +4173,16 @@ fn mistaken_once_back(s: &Session, sources: &[String], wanted: impl Fn(&str) -> 
     // The first feature from `from` on that uses the body `name` by its name.
     let user =
         |name: &str, from: usize| s.doc.features.iter().zip(&used).skip(from).find(|(_, used)| used.contains(name)).map(|(f, _)| f.name.clone());
+    // Whether a Combine after the feature at `from` and before the one at `to` takes the body `name`.
+    let used_up = |name: &str, from: usize, to: usize| {
+        let maker = s.doc.features.get(from).map(|f| f.id);
+        s.doc.features.iter().take(to).skip(from + 1).any(|f| match &f.kind {
+            FeatureKind::Combine { tools, tool_features, keep_tools: false, .. } if !f.suppressed => {
+                tools.iter().any(|tool| tool.0 == name) || tool_features.iter().any(|id| Some(id.0) == maker)
+            }
+            _ => false,
+        })
+    };
     let mut found = Vec::new();
     for source in sources {
         let Some(maker) = st.body(source).map(|b| b.feature) else { continue };
@@ -4182,34 +4191,15 @@ fn mistaken_once_back(s: &Session, sources: &[String], wanted: impl Fn(&str) -> 
         let of_source = user(source, first_reference(s, Some(at), source, &split_pieces(s, holder)).max(at + 1));
         for (made, f, names) in gone.iter().filter(|(_, f, _)| f.id != holder && !s.configuration_alternatives(holder, f.id)) {
             for name in names.iter().filter(|name| ***name != **source) {
-                let feature = if *made < at { of_source.clone() } else { user(name, made + 1) };
-                if let Some(feature) = feature {
-                    found.push((
-                        UsedTogether { source: source.clone(), name: name.to_string(), feature },
-                        f.id,
-                        if *made < at { holder } else { f.id },
-                    ));
+                let (feature, used_up) =
+                    if *made < at { (of_source.clone(), used_up(name, *made, at)) } else { (user(name, made + 1), used_up(source, at, *made)) };
+                if let Some(feature) = feature.filter(|_| !used_up) {
+                    found.push((UsedTogether { source: source.clone(), name: name.to_string(), feature }, f.name.clone()));
                 }
             }
         }
     }
-    if found.is_empty() {
-        return Vec::new();
-    }
-    let mut whole = s.scratch();
-    let doc = whole.doc_mut();
-    doc.marker = None;
-    for f in &mut doc.features {
-        f.suppressed = false;
-    }
-    whole.refresh();
-    // Up to the feature that makes the later of the two, the earlier one must still be there.
-    found.retain(|(both, maker, later)| {
-        let made = whole.model.result(*maker).is_some_and(|r| r.state.body(&both.name).is_some());
-        let earlier = if later == maker { &both.source } else { &both.name };
-        unbuilt(&whole, *maker) || made && whole.model.state_before(*later).body(earlier).is_some()
-    });
-    found.into_iter().filter_map(|(both, maker, _)| Some((both, s.doc.feature(maker)?.name.clone()))).collect()
+    found
 }
 
 /// Whether a feature that uses two bodies would take one for the other if both were called `name`: the
@@ -4239,6 +4229,17 @@ fn stored_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &str> {
         _ => None,
     };
     f.stored_body_names().chain(members.into_iter().flatten()).map(String::as_str).filter(|name| !name.is_empty())
+}
+
+/// Those of [`stored_names`] that `f` has for bodies it makes as it is now: a join stores names of its own
+/// from before it was turned into one, and a cut those of what it kept before.
+fn names_it_makes(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &str> {
+    let joins = solidcraft_doc::feature_operation(f) == Some(solidcraft_doc::Operation::Join);
+    let unused = move |name: &str| {
+        let has = |names: &[String]| names.iter().any(|n| n == name);
+        !has(&f.split_names) && (joins && has(&f.body_names) || !f.keep_removed && has(&f.kept_names) && !has(&f.body_names))
+    };
+    stored_names(f).filter(move |name| !unused(name))
 }
 
 /// The features `f` picks for their bodies, those that these pick, and so on.
@@ -8538,6 +8539,29 @@ mod tests {
                 assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}");
                 let volumes = sorted_volumes(&mut s);
                 assert!(volumes.len() == 2 && volumes.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{case}: {volumes:?}");
+            }
+        }
+    }
+
+    /// A Combine used up P before D was made, and a Move uses D by its name. With P suppressed the Combine
+    /// fails, but the two are never there together: D can have the name (#40709).
+    #[test]
+    fn a_suppressed_body_used_up_before_the_renamed_one_was_made_leaves_its_name_free() {
+        for tools in [json!({"tools": ["peg"]}), json!({"tool_features": ["Boxpeg"]})] {
+            for rename in [json!({"body": "D", "name": "peg"}), json!({"bodies": ["D"], "name": "peg"})] {
+                let mut s = overlapping_a_and_peg(["A", "peg"]);
+                let mut combine = json!({"target": "A", "operation": "join", "name": "Joined"});
+                combine.as_object_mut().unwrap().extend(tools.as_object().unwrap().clone());
+                run(&mut s, "solid.combine", combine);
+                let d = json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "operation": "new", "body_name": "D"});
+                run(&mut s, "solid.box", d);
+                run(&mut s, "solid.move", json!({"bodies": ["D"], "translate": [0, 0, 0]}));
+                suppress_peg(&mut s, true);
+                assert_eq!(run(&mut s, "body.rename", rename)["name"], "peg", "{tools}");
+                suppress_peg(&mut s, false);
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{tools}");
+                assert_eq!(names(&s), ["A", "peg"], "{tools}");
+                assert!((volume_of(&mut s, "peg") - 1000.0).abs() < 1e-6, "{tools}");
             }
         }
     }
