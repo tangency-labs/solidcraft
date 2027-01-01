@@ -52,6 +52,8 @@ pub(crate) fn far_points(near: &[Vec3], far: &[Vec3]) -> FarPoints {
 /// swept ([`solidcraft_kernel_api::SplitTool`] over solidcore's body).
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
 
+/// A cut by a curve in space that runs where the curve is not ([`curves3d_strays`]).
+pub use solidcraft_kernel_api::CutStray;
 use solidcraft_kernel_api::SpaceSeg;
 /// A curve in space as a split tool ([`curves3d_tool`] makes them).
 pub use solidcraft_kernel_api::SweptCurve;
@@ -285,6 +287,43 @@ fn span_on_faces(body: &Body, faces: &[usize], w: &SweptCurve) -> Result<Option<
         }
     }
     Ok(span)
+}
+
+/// The curves of `tool` whose cut also runs across the faces where no curve is, each with a point of
+/// such a cut ([`solidcore_ops::Body::stray_cuts`]). `split` is what `tool` made of the faces
+/// `faces` of `body`, its history over it. None for any other tool, and for bodies solidcore does
+/// not hold.
+pub fn curves3d_strays(body: &Body, faces: &[usize], tool: &SplitTool, split: &Body) -> Result<Vec<CutStray>> {
+    use solidcore_ops::curve_sweep::{Cut, SplitCurve};
+    let SplitTool::Curves3d { wires } = tool else { return Ok(Vec::new()) };
+    let what = "cut along a 3D curve";
+    // A body solidcore does not take has nothing to look at; stopped work is passed on.
+    let form = |b: &Body| match b.ops_body_result(what, || KernelError::Invalid(format!("{what}: a mesh body has no exact edges"))) {
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        form => Ok(form.ok()),
+    };
+    let (Some(history), Some(before), Some(after)) = (split.history(), form(body)?, form(split)?) else { return Ok(Vec::new()) };
+    let curve = |w: &SweptCurve| -> Result<SplitCurve> {
+        let segs = path_segs(w)?;
+        let length: f64 = segs.iter().filter_map(PathSeg::length).sum();
+        let chord = (length * 3e-5).max(1e-9);
+        Ok(SplitCurve { points: chain_points(&segs, chord).into_iter().map(a3).collect(), chord, along: a3(w.along) })
+    };
+    let curves = wires.iter().map(curve).collect::<Result<Vec<_>>>()?;
+    let from = |f: &usize| history.faces.get(*f).into_iter().flat_map(|p| &p.origins);
+    let cuts: Vec<Cut> = history
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|(_, made)| !made.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })))
+        .map(|(edge, made)| Cut {
+            edge,
+            faces: made.faces.iter().flat_map(from).filter_map(|o| if let FaceOrigin::Face { face, .. } = o { Some(*face) } else { None }).collect(),
+        })
+        .collect();
+    let found = before.0.stray_cuts(&before.1, faces, &curves, (&after.0, &after.1), &cuts);
+    let found = found.map_err(|e| crate::body::ops_failure(what, e))?;
+    Ok(found.into_iter().map(|s| CutStray { wire: s.curve, closed: s.closed, turned: s.turned, at: v3(s.at) }).collect())
 }
 
 /// The furthest short of the faces' edge (mm) an open 3D curve's end may stop and still be taken

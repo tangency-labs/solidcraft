@@ -9522,7 +9522,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     let body = picked.as_ref().and_then(|picked| picked.body.clone()).map(BodyName);
     let face_bodies: Vec<_> = face_bodies.into_iter().map(BodyName).collect();
     let xy = || solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
-    let kind = if let Some(t) = p.get("tool").filter(|t| !t.is_null()) {
+    let mut kind = if let Some(t) = p.get("tool").filter(|t| !t.is_null()) {
         let tb = t.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`tool.body` must name a body"))?.to_string();
         let point = t.get("point").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, "`tool.point` must be [x, y, z] on the tool face"))?;
         FeatureKind::SplitFace {
@@ -9538,6 +9538,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
             whole_curves: false,
             swept_through: false,
+            cuts_off_curve: false,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
         let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
@@ -9578,6 +9579,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
             whole_curves: true,
             swept_through: false,
+            cuts_off_curve: false,
         }
     } else {
         let plane = plane_param(s, p.get("plane"), cmd)?;
@@ -9594,11 +9596,29 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
             whole_curves: false,
             swept_through: false,
+            cuts_off_curve: false,
         }
     };
+    if let Some(edited) = s.redefining.and_then(|id| s.doc.feature(id)) {
+        keep_cut_off_its_curve(&s.doc, &edited.kind, &mut kind);
+    }
     match picked {
         Some(picked) => add_face_feature(&picked, s, p, kind),
         None => add_feature(s, p, kind),
+    }
+}
+
+/// A split saved before a cut that leaves its closed 3D curve was refused keeps its cut through an
+/// edit from `was` to `now`, by the sketch it has, until an edit gives it another tool or a
+/// direction, or splits by the sketch's planar curves, as opening the design has it too. This
+/// alone decides it, whatever the edit asks for: any other split is as a new one.
+pub(super) fn keep_cut_off_its_curve(doc: &solidcraft_doc::Document, was: &FeatureKind, now: &mut FeatureKind) {
+    let planar = doc.splits_by_planar_curves(was) || doc.splits_by_planar_curves(now);
+    if let FeatureKind::SplitFace { tool, sketch, direction, cuts_off_curve, .. } = now {
+        *cuts_off_curve = !planar
+            && tool.is_none()
+            && direction.is_none()
+            && matches!(was, FeatureKind::SplitFace { sketch: old @ Some(_), cuts_off_curve: true, .. } if old == sketch);
     }
 }
 

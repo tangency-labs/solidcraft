@@ -3564,7 +3564,7 @@ pub(crate) fn derive_feature_bodies(f: &Feature, before: &ModelState, after: &Mo
 /// no planar curves to split with (construction geometry aside) and has 3D curves. A sketch
 /// with planar curves splits with them, as it always has.
 fn sketch_splits_with_wires(st: &ModelState, id: u64) -> bool {
-    st.sketch(id).is_some_and(|ss| !ss.sketch.wires.is_empty() && ss.sketch.curves.iter().all(|c| c.construction))
+    st.sketch(id).is_some_and(|ss| ss.sketch.splits_with_wires())
 }
 
 /// The 3D sketch curve `w` as its exact segments end to end: a drawn arc as its arc, a drawn
@@ -3595,6 +3595,16 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
         }
         _ => return Ok(None),
     }))
+}
+
+/// What to do with a closed 3D curve one cut can't follow.
+const SPLIT_IN_PARTS: &str = "First split the faces along one or more planes that cut the curve into parts, each going no more than about a \
+     quarter turn round, then split along each part as a 3D curve of its own";
+
+/// What a split by 3D curve `id` does away from the curve, in words; `p` is where it does.
+fn split_stray_note(id: &str, stray: &kernel::api::CutStray, p: Vec3) -> String {
+    let why = if stray.turned { "goes too far round the faces to be cut in one direction" } else { "is swept through the faces in one direction" };
+    format!("3D curve `{id}` {why}: the cut also runs where the curve is not, at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
 }
 
 /// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
@@ -40167,8 +40177,8 @@ fn replay_planned(
                             None => None,
                         };
                         let tool_at = tool_at.as_ref().map(|(tb, p)| (tb, *p));
-                        let (nb, note) = split_faces_by(doc, vals, &found, st, &mb, &moved, tool_at, Some((world, &m)))?;
-                        if let Some(note) = note {
+                        let (nb, notes) = split_faces_by(doc, vals, &found, st, &mb, &moved, tool_at, Some((world, &m)))?;
+                        for note in notes {
                             append_warning(warning, note);
                         }
                         if results.iter().any(|(at, _)| *at == i) {
@@ -45888,8 +45898,8 @@ fn eval_feature_kind(
                     Some(t) => Some(split_tool_of(doc, st, t, &mb, !face_bodies.is_empty())?),
                     None => None,
                 };
-                let (nb, note) = split_faces_by(doc, vals, f, st, &mb, &at, tool.as_ref().map(|(tb, p)| (tb.as_ref(), *p)), None)?;
-                partial_splits.extend(note);
+                let (nb, notes) = split_faces_by(doc, vals, f, st, &mb, &at, tool.as_ref().map(|(tb, p)| (tb.as_ref(), *p)), None)?;
+                partial_splits.extend(notes);
                 results.push((i, mb.remade(nb)));
             }
             for (i, body) in results {
@@ -48216,7 +48226,7 @@ fn split_tool_of<'a>(
 /// `mb`'s frame, and a point on its face), else its sketch, else its plane. `place` is for a copy
 /// of `f` by a pattern or mirror (#31010): where the frame `f`'s picks are kept in is placed, and
 /// the copy's transform from that frame into `mb`'s, which the sketch or the plane is moved by.
-/// With what to say when the tool misses some of the faces.
+/// With what to say when the tool misses some of the faces, or cuts where its 3D curve is not.
 #[allow(clippy::too_many_arguments)]
 fn split_faces_by(
     doc: &Document,
@@ -48227,8 +48237,20 @@ fn split_faces_by(
     at: &[Vec3],
     tool: Option<(&ModelBody, Vec3)>,
     place: Option<(&Mat, &Mat)>,
-) -> Result<(Traced, Option<String>)> {
-    let FeatureKind::SplitFace { face_bodies, plane, sketch, loops, wires, direction, drawn_polylines, whole_curves, swept_through, .. } = &f.kind
+) -> Result<(Traced, Vec<String>)> {
+    let FeatureKind::SplitFace {
+        face_bodies,
+        plane,
+        sketch,
+        loops,
+        wires,
+        direction,
+        drawn_polylines,
+        whole_curves,
+        swept_through,
+        cuts_off_curve,
+        ..
+    } = &f.kind
     else {
         return Err(DocError::Invalid(format!("{} is not a Split Face", f.name)));
     };
@@ -48248,6 +48270,8 @@ fn split_faces_by(
         Ok::<Mat, DocError>(place.map_or(inverse, |(_, m)| crate::mat_mul(m, &inverse)))
     };
     let mut on_faces = None;
+    // The ids of the 3D curves that cut in a direction of the faces' own.
+    let mut undirected: Vec<String> = Vec::new();
     let split_tool = match (tool, sketch) {
         (Some((tb, point)), _) => {
             let face = crate::appearance::face_index_at(tb, point)
@@ -48270,6 +48294,9 @@ fn split_faces_by(
             // only; a given direction sweeps it through all of them.
             if unit.is_none() && !*swept_through {
                 on_faces = kernel::curves3d_on_faces(&mb.body, &picked, &swept)?;
+            }
+            if unit.is_none() {
+                undirected = if wires.is_empty() { ss.sketch.wires.iter().map(|w| w.id.clone()).collect() } else { wires.clone() };
             }
             swept
         }
@@ -48334,17 +48361,42 @@ fn split_faces_by(
             (split_tool, split)
         }
     };
-    let note = (!missed.is_empty()).then(|| {
+    let mut notes = Vec::new();
+    if !missed.is_empty() {
         let at: Vec<String> = picked
             .iter()
             .zip(&picked_at)
             .filter(|(fi, _)| missed.contains(fi))
             .map(|(_, p)| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z))
             .collect();
-        format!("the tool does not cross {} of the {} picked faces, left whole: at {}", missed.len(), picked.len(), at.join(", "))
-    });
+        notes.push(format!("the tool does not cross {} of the {} picked faces, left whole: at {}", missed.len(), picked.len(), at.join(", ")));
+    }
+    if !undirected.is_empty() {
+        let strays = match kernel::curves3d_strays(&mb.body, &picked, &split_tool, &nb) {
+            Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+            // The split is made: a look at it that fails takes nothing away.
+            other => other.unwrap_or_default(),
+        };
+        for stray in strays {
+            // Saved to cut wherever its sweep meets the faces: only a curve that turns
+            // too far round them does anything else.
+            if *swept_through && !stray.turned {
+                continue;
+            }
+            let id = undirected.get(stray.wire).map_or("", String::as_str);
+            // Where the body is shown, not in the frame it is stored in.
+            let at = crate::apply_point(&body_world(doc, mb), stray.at);
+            let note = split_stray_note(id, &stray, at);
+            // Where the faces face the sweep all along the curve, they are cut along
+            // it and elsewhere, which can be what the picks ask for.
+            if stray.closed && stray.turned && !*cuts_off_curve {
+                return Err(DocError::Invalid(format!("Split Face: {note}. {SPLIT_IN_PARTS}")));
+            }
+            notes.push(note);
+        }
+    }
     let (pieces, parted) = split_piece_roles(&nb, &from, &picked, &split_tool);
-    Ok((Traced::step(nb, &[&mb.traced()]).with_pieces(pieces).with_parted(parted), note))
+    Ok((Traced::step(nb, &[&mb.traced()]).with_pieces(pieces).with_parted(parted), notes))
 }
 
 /// What Delete Face leaves of `mb` once the faces at `at` go, with every face on the same surface
@@ -54118,6 +54170,7 @@ mod blend_failing_edge_diagnostic_tests {
                     drawn_polylines: false,
                     whole_curves: false,
                     swept_through: false,
+                    cuts_off_curve: false,
                 },
                 Some("SplitFace1"),
             )

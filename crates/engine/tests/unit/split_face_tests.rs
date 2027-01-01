@@ -1210,6 +1210,550 @@ fn a_projected_circle_splits_only_the_side_of_a_cylinder_it_lies_on() {
     assert_eq!(patches(&mut s).len(), 1, "a new split stays on its side");
 }
 
+/// A 3D sketch `name` with a spline through the points `curve` of [`loops_on_a_wall`]. A loop `half`
+/// degrees to each side is an ellipse of area π · 20 · (half in radians) · 12 where the wall is
+/// unrolled.
+fn spline_on_the_wall(s: &mut Session, name: &str, curve: &str) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    run(s, "sketch.spline3d", json!({"points": loops_on_a_wall()[curve]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The curves and points on [`round_wall`]'s wall and a few others, as the fixture's `about` describes them.
+fn loops_on_a_wall() -> Value {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-face-loops-on-a-wall.json");
+    serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+}
+
+/// Body `B`: a cylinder of radius 20 about z, 60 high; its wall is 2π · 20 · 60 = 7539.82 mm².
+fn round_wall() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 60, "body_name": "B"}));
+    s
+}
+
+/// The areas of `B`'s faces but its two ends of 400π mm², smallest first.
+fn wall_pieces(s: &mut Session) -> Vec<f64> {
+    let end = 400.0 * std::f64::consts::PI;
+    body_faces(s, "B").into_iter().filter(|a| (a - end).abs() > 1e-3).collect()
+}
+
+/// A closed 3D curve past about a quarter turn to each side of a round wall can't be cut along in
+/// one direction: the sheet meets the wall a second time and cut it in four or more pieces, with no
+/// word (#43373). It is refused, with where the cut would also run and what to do. Up to 80° the
+/// patch is the loop's, π · 20 · (80° in radians) · 12 = 1052.76 mm², with no warning, also with
+/// the loop over the wall's seam and on a hole's wall.
+#[test]
+fn a_loop_too_far_round_a_wall_is_refused() {
+    let area = |half: f64| std::f64::consts::PI * 240.0 * half.to_radians();
+    for (middle, close, wide) in [(0, "80 round 0", "100 round 0"), (90, "80 round 90", "100 round 90"), (180, "80 round 180", "wide")] {
+        let mut s = round_wall();
+        spline_on_the_wall(&mut s, "W", close);
+        let at = on_wall(middle);
+        let r = run(&mut s, "solid.split_face", json!({"faces": [at], "body": "B", "sketch": "W"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let a = wall_pieces(&mut s);
+        let rest = 2400.0 * std::f64::consts::PI - area(80.0);
+        assert!(a.iter().any(|x| (x - rest).abs() < 1.0), "{middle}: {a:?}");
+        assert!((a.iter().sum::<f64>() - 2400.0 * std::f64::consts::PI).abs() < 0.01, "{middle}: {a:?}");
+
+        let mut s = round_wall();
+        spline_on_the_wall(&mut s, "W", wide);
+        let n = s.doc.features.len();
+        let r = s.execute("solid.split_face", &json!({"faces": [at], "body": "B", "sketch": "W"}));
+        let said = r.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        assert!(said.contains("too far round the faces") && said.contains("First split the faces along"), "{middle}: {r:?}");
+        // Only a saved split has the mark that lets it through: a command can't ask for it.
+        let asked = s.execute("solid.split_face", &json!({"faces": [at], "body": "B", "sketch": "W", "cuts_off_curve": true}));
+        assert!(asked.is_err(), "{middle}: {asked:?}");
+        assert_eq!(s.doc.features.len(), n);
+        assert_eq!(wall_pieces(&mut s).len(), 1, "nothing was split");
+    }
+
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 40, "height": 60, "body_name": "B"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 60, "operation": "cut", "targets": ["B"]}));
+    spline_on_the_wall(&mut s, "Wide", "wide");
+    let wide = s.execute("solid.split_face", &json!({"faces": [on_wall(180)], "body": "B", "sketch": "Wide"}));
+    assert!(wide.as_ref().is_err_and(|e| e.to_string().contains("too far round the faces")), "{wide:?}");
+    spline_on_the_wall(&mut s, "W", "80 round 180");
+    run(&mut s, "solid.split_face", json!({"faces": [on_wall(180)], "body": "B", "sketch": "W"}));
+    let a = body_faces(&mut s, "B");
+    assert!(a.iter().any(|x| (x - area(80.0)).abs() < 1.0), "{a:?}");
+}
+
+/// The point of [`round_wall`] at `degrees`, half way up: one of the fixture's.
+fn on_wall(degrees: u32) -> Value {
+    let at = loops_on_a_wall()["at"][degrees.to_string()].clone();
+    assert!(at.is_array(), "no point at {degrees} degrees in the fixture");
+    at
+}
+
+/// What the refusal says to do works: a loop 100° to each side of -x, the wall first split by the
+/// plane y = 0, then each half along its own half of the loop. The two patches are half of
+/// π · 20 · (100° in radians) · 12 = 1315.95 each.
+#[test]
+fn a_wide_loop_is_cut_in_two_parts() {
+    let mut s = round_wall();
+    run(&mut s, "solid.split_face", json!({"faces": [on_wall(180)], "body": "B", "plane": "XZ"}));
+    for (name, curve, at) in [("Left", "left", 210), ("Right", "right", 150)] {
+        spline_on_the_wall(&mut s, name, curve);
+        run(&mut s, "solid.split_face", json!({"faces": [on_wall(at)], "body": "B", "sketch": name}));
+    }
+    let half = std::f64::consts::PI * 120.0 * 100f64.to_radians();
+    let a = body_faces(&mut s, "B");
+    assert_eq!(a.iter().filter(|x| (**x - half).abs() < 0.5).count(), 2, "{a:?} {half}");
+}
+
+/// A flat circle right round the wall goes further than any loop above and is cut rightly, into
+/// two halves of 1200π mm²: it is not refused and says nothing.
+#[test]
+fn a_ring_round_a_wall_still_splits_it() {
+    let mut s = round_wall();
+    spline_on_the_wall(&mut s, "W", "ring");
+    let r = run(&mut s, "solid.split_face", json!({"faces": [[20, 0, 58]], "body": "B", "sketch": "W"}));
+    assert!(r["warning"].is_null(), "{r}");
+    let a = wall_pieces(&mut s);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!(a.iter().all(|x| (x - 1200.0 * std::f64::consts::PI).abs() < 0.1), "{a:?}");
+}
+
+/// An open curve that turns away from the sweep, a helix of one turn, splits as before with a
+/// warning; a straight line along the wall has none, though it cuts the far side too.
+#[test]
+fn a_helix_round_a_wall_is_split_with_a_warning() {
+    let mut s = round_wall();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+    run(&mut s, "sketch.helix", json!({"face": [20, 0, 30], "body": "B", "turns": 1, "start": {"angle": 10}, "end": {"angle": 370}}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.split_face", json!({"faces": [[20, 0, 30]], "body": "B", "sketch": "H"}));
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("too far round the faces")), "{r}");
+
+    let mut s = round_wall();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [0, 20, 60]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.split_face", json!({"faces": [on_wall(45)], "body": "B", "sketch": "L"}));
+    assert!(r["warning"].is_null(), "{r}");
+}
+
+/// A 3D curve along the foot of a round boss, or the rim of a round pocket, with the flat face it is
+/// on and the one behind both picked, divides the one behind: a disc of 64π = 201.06 mm² there. Flat
+/// faces never turn away from the sweep, so it isn't refused; it says the cut is off the curve.
+#[test]
+fn an_edge_of_a_boss_or_pocket_still_splits_the_face_behind() {
+    for (corner, height, base, operation, back) in [([-30, -30, -10], 10, [0, 0, 0], "join", -10.0), ([-30, -30, -20], 20, [0, 0, -10], "cut", -20.0)]
+    {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 60, "width": 60, "height": height, "body_name": "B"}));
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": 8, "height": 10, "operation": operation, "targets": ["B"]}));
+        spline_on_the_wall(&mut s, "W", "circle");
+        let r = run(&mut s, "solid.split_face", json!({"faces": [[25, 25, 0], [25, 25, back]], "body": "B", "sketch": "W"}));
+        let said = r["warning"].as_str().unwrap_or_default();
+        assert!(said.contains("does not cross 1 of the 2") && said.contains("also runs where the curve is not"), "{operation}: {said}");
+        assert!(!said.contains("too far round"), "{operation}: {said}");
+        let a = body_faces(&mut s, "B");
+        let discs = a.iter().filter(|x| (**x - 64.0 * std::f64::consts::PI).abs() < 0.01).count();
+        assert_eq!(discs, 2, "{operation}: the boss's top or pocket's floor, and the new one: {a:?}");
+    }
+}
+
+/// The loop 100° to each side, moved up so that it runs over the wall's top edge: what is left of
+/// it on the wall can't be cut in one direction either, so it is refused, not cut wrongly without a word.
+#[test]
+fn a_wide_loop_over_the_edge_of_the_wall_is_refused() {
+    let mut s = round_wall();
+    spline_on_the_wall(&mut s, "W", "over the edge");
+    let r = s.execute("solid.split_face", &json!({"faces": [[-20, 0, 10]], "body": "B", "sketch": "W"}));
+    assert!(r.as_ref().is_err_and(|e| e.to_string().contains("too far round the faces")), "{r:?}");
+}
+
+/// What counts as off the curve goes by the curve and the wall, not by the body: a wide loop on a pin
+/// of diameter 10 is refused on a plate of 2000 × 2000 as on a small one, and a 70° loop still cuts
+/// its π · 5 · (70° in radians) · 4 = 76.76 mm² without a word.
+#[test]
+fn a_loop_on_a_small_pin_on_a_large_plate_is_looked_at() {
+    for (size, curve, refused) in [(60.0, "pin 100", true), (2000.0, "pin 100", true), (2000.0, "pin 70", false)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-size / 2.0, -size / 2.0, -10], "length": size, "width": size, "height": 10, "body_name": "B"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 5, "height": 20, "operation": "join", "targets": ["B"]}));
+        spline_on_the_wall(&mut s, "W", curve);
+        let r = s.execute("solid.split_face", &json!({"faces": [[-5, 0, 18]], "body": "B", "sketch": "W"}));
+        if refused {
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("too far round the faces")), "{size}: {r:?}");
+        } else {
+            assert!(r.as_ref().is_ok_and(|r| r["warning"].is_null()), "{r:?}");
+            let a = body_faces(&mut s, "B");
+            assert!(a.iter().any(|x| (x - 76.76).abs() < 0.05), "{a:?}");
+        }
+    }
+}
+
+/// A split by planar curves saved before is marked as an old one by the format step, which sees no
+/// sketch; opened, it is not, so an edit to a wide 3D curve is refused as a new split is. One by a
+/// 3D curve keeps the mark with its own sketch and loses it with another.
+#[test]
+fn an_old_split_by_planar_curves_does_not_take_a_wide_loop() {
+    let mark = |s: &Session| {
+        let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for f in doc["features"].as_array_mut().unwrap().iter_mut().filter(|f| f["type"] == "split_face") {
+            f["cuts_off_curve"] = Value::Bool(true);
+        }
+        crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+    };
+    let marked = |s: &Session| s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { cuts_off_curve: true, .. }));
+    for planar in [true, false] {
+        let mut s = round_wall();
+        if planar {
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "First"}));
+            // The y axis of a sketch on XZ points down: z = 50.
+            run(&mut s, "sketch.line", json!({"points": [[-30, -50], [30, -50]]}));
+            run(&mut s, "sketch.finish", json!({}));
+        } else {
+            spline_on_the_wall(&mut s, "First", "small");
+        }
+        spline_on_the_wall(&mut s, "Wide", "wide");
+        run(&mut s, "solid.split_face", json!({"faces": [on_wall(180)], "body": "B", "sketch": "First"}));
+        let mut s = mark(&s);
+        assert_eq!(marked(&s), !planar);
+        // Replayed from a script, whose steps are read one by one, it is as it is opened.
+        let mut script = run(&mut s, "timeline.export_script", json!({}))["script"].clone();
+        for step in script["commands"].as_array_mut().unwrap().iter_mut().filter(|step| step["params"]["feature"]["type"] == "split_face") {
+            step["params"]["feature"]["cuts_off_curve"] = Value::Bool(true);
+        }
+        let mut replayed = crate::session();
+        for step in script["commands"].as_array().unwrap() {
+            let params = solidcraft_engine::script_step_params(&script, step).unwrap();
+            run(&mut replayed, step["command"].as_str().unwrap(), params);
+        }
+        assert_eq!(marked(&replayed), !planar);
+        let id = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let params = json!({"faces": [on_wall(180)], "body": "B", "sketch": "Wide"});
+        let r = s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.split_face", "params": params}));
+        assert!(r.is_err() || s.model.result(id).unwrap().error.is_some(), "planar {planar}: {r:?}");
+    }
+}
+
+/// The loop 100° to each side of -x as the 0.75.0 and 0.76.0 releases split and saved it, the wall
+/// in four pieces of 2.512, 385.385, 1995.182 and 5156.743 mm². It opens, rebuilds and is edited
+/// with those pieces, now with a warning; a direction given and taken away again makes it a new
+/// split, which is refused, and Undo brings the saved one back.
+#[test]
+fn a_loop_too_far_round_saved_by_a_release_keeps_its_pieces() {
+    let saved = [2.512, 385.385, 1995.182, 5156.743];
+    let kept = |s: &mut Session| {
+        let a = wall_pieces(s);
+        a.len() == 4 && a.iter().zip(saved).all(|(a, b)| (a - b).abs() < 0.01)
+    };
+    for version in ["0.75.0", "0.76.0"] {
+        let file = format!("src/tests/fixtures/split-face-loop-past-a-quarter-turn-{version}.sc");
+        let mut opened = crate::session();
+        run(&mut opened, "doc.open", json!({"path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)}));
+        assert!(kept(&mut opened), "{version}: opened, {:?}", wall_pieces(&mut opened));
+        let mut s = crate::session_new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+        let id = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let warned = |s: &Session| {
+            let r = s.model.result(id).unwrap();
+            r.error.is_none() && r.warning.as_deref().is_some_and(|w| w.contains("too far round the faces"))
+        };
+        assert!(kept(&mut s) && warned(&s), "{version}: rebuilt, {:?} {:?}", wall_pieces(&mut s), s.model.result(id).unwrap().warning);
+        let redefine = |s: &mut Session, direction: Value| {
+            let params = json!({"faces": [[-20, 0, 30]], "body": "B", "sketch": "W", "direction": direction});
+            s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.split_face", "params": params}))
+        };
+        redefine(&mut s, Value::Null).unwrap();
+        assert!(kept(&mut s) && warned(&s), "{version}: edited, {:?}", wall_pieces(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(kept(&mut s) && warned(&s), "{version}: undone");
+        redefine(&mut s, json!([1, 0, 0])).unwrap();
+        assert_eq!(s.model.result(id).unwrap().warning, None, "a direction given sweeps as asked");
+        let again = redefine(&mut s, Value::Null);
+        let refused = again.is_err() || s.model.result(id).unwrap().error.is_some();
+        assert!(refused, "{version}: a new split of this kind is refused: {again:?}");
+        while !kept(&mut s) && s.execute("edit.undo", &json!({})).is_ok() {}
+        assert!(kept(&mut s) && warned(&s), "{version}: undone to the saved split");
+    }
+}
+
+/// The saved split changed field by field (`timeline.edit`) goes by the same rule: it keeps its
+/// pieces while it keeps its sketch and has no direction. Another sketch, or a direction given and
+/// taken away again, makes it a new split, which is refused, also when the edit asks for the mark.
+#[test]
+fn a_loop_too_far_round_edited_field_by_field_is_an_old_split_only_by_its_own_sketch() {
+    let split = |s: &Session| s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().clone();
+    let marked = |s: &Session| matches!(split(s).kind, solidcraft_doc::FeatureKind::SplitFace { cuts_off_curve: true, .. });
+    let open = || {
+        let mut s = crate::session();
+        let file = "src/tests/fixtures/split-face-loop-past-a-quarter-turn-0.76.0.sc";
+        run(&mut s, "doc.open", json!({"path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)}));
+        assert!(marked(&s));
+        s
+    };
+    let edit = |s: &mut Session, set: Value| s.execute("timeline.edit", &json!({"feature": split(s).id, "set": set}));
+    let refused = |s: &Session, r: &solidcraft_engine::Result<Value>| {
+        let said = match r {
+            Err(e) => e.to_string(),
+            Ok(_) => s.model.result(split(s).id).unwrap().error.clone().unwrap_or_default(),
+        };
+        said.contains("too far round the faces")
+    };
+
+    let mut s = open();
+    let saved = wall_pieces(&mut s);
+    edit(&mut s, json!({"faces": [[-20, 0, 29]]})).unwrap();
+    assert!(marked(&s) && wall_pieces(&mut s) == saved, "{:?} {saved:?}", wall_pieces(&mut s));
+    edit(&mut s, json!({"direction": [1, 0, 0]})).unwrap();
+    assert!(!marked(&s));
+    for set in [json!({"direction": null}), json!({"direction": null, "cuts_off_curve": true})] {
+        let r = edit(&mut s, set);
+        assert!(refused(&s, &r) && !marked(&s), "{r:?}");
+    }
+
+    // The same loop in a sketch of its own before the split.
+    let s = open();
+    let first = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().clone();
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut second = serde_json::to_value(&first).unwrap();
+    (second["id"], second["name"]) = (json!(900), json!("W2"));
+    doc["features"].as_array_mut().unwrap().insert(0, second);
+    doc["next_id"] = json!(901);
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    assert!(marked(&s));
+    let r = edit(&mut s, json!({"sketch": 900}));
+    assert!(refused(&s, &r), "{r:?}");
+}
+
+/// An old split by one 3D curve of a sketch that has planar curves too, edited to split by those
+/// (`wires: []`), is a new split from then on: picking the sketch's wide loop after it is refused in
+/// the session that edited it as in one that saved and opened it between, by either edit command.
+#[test]
+fn an_old_split_edited_to_planar_curves_is_new_before_and_after_it_is_saved() {
+    let loops = loops_on_a_wall();
+    let split = |s: &Session| s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().clone();
+    let marked = |s: &Session| matches!(split(s).kind, solidcraft_doc::FeatureKind::SplitFace { cuts_off_curve: true, .. });
+    let reopened = |json: &str| crate::session_new(solidcraft_doc::Document::from_json(json).unwrap());
+    for redefine in [true, false] {
+        let edit = |s: &mut Session, wires: Value| {
+            let id = split(s).id;
+            if redefine {
+                let params = json!({"faces": [on_wall(180)], "body": "B", "sketch": "Both", "wires": wires});
+                s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.split_face", "params": params}))
+            } else {
+                s.execute("timeline.edit", &json!({"feature": id, "set": {"wires": wires}}))
+            }
+        };
+        let mut s = round_wall();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Both"}));
+        run(&mut s, "sketch.line", json!({"points": [[-30, -50], [30, -50]]}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        run(&mut s, "sketch.spline3d", json!({"points": loops["small"]}));
+        run(&mut s, "sketch.spline3d", json!({"points": loops["wide"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let ids: Vec<String> = s
+            .doc
+            .features
+            .iter()
+            .find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch.wires.iter().map(|w| w.id.clone()).collect()),
+                _ => None,
+            })
+            .unwrap();
+        let [small, wide] = &ids[..] else { panic!("{ids:?}") };
+        run(&mut s, "solid.split_face", json!({"faces": [on_wall(180)], "body": "B", "sketch": "Both", "wires": [small]}));
+        let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["type"] == "split_face").unwrap()["cuts_off_curve"] = Value::Bool(true);
+        let mut s = reopened(&doc.to_string());
+        assert!(marked(&s), "an old split by a 3D curve it names");
+        edit(&mut s, json!([small])).unwrap();
+        assert!(marked(&s), "redefine {redefine}: the same curve");
+        // The line at z = 50 cuts the wall into 2π · 20 · 50 and 2π · 20 · 10.
+        edit(&mut s, json!([])).unwrap();
+        let pieces = wall_pieces(&mut s);
+        assert!(pieces.iter().any(|a| (a - 2000.0 * std::f64::consts::PI).abs() < 1e-3), "{pieces:?}");
+        let mut opened = reopened(&s.doc.to_json());
+        for (from, s) in [("edited", &mut s), ("reopened", &mut opened)] {
+            assert!(!marked(s), "redefine {redefine}, {from}");
+            let said = match edit(s, json!([wide])) {
+                Err(e) => e.to_string(),
+                Ok(_) => s.model.result(split(s).id).unwrap().error.clone().unwrap_or_default(),
+            };
+            assert!(said.contains("too far round the faces"), "redefine {redefine}, {from}: {said}");
+        }
+    }
+}
+
+/// A planar curve drawn into an old split's sketch makes it split by that curve, a new split from
+/// then on: with the line taken out again its wide loop is refused, whether or not the design is
+/// saved and opened while the line is there. Undo brings the old split back with the sketch. An edit
+/// that draws no planar curve that cuts leaves it an old split: a construction line, or the loop
+/// deleted and drawn anew.
+#[test]
+fn an_old_split_whose_sketch_gets_a_planar_curve_is_new_before_and_after_it_is_saved() {
+    let split = |s: &Session| s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().clone();
+    let marked = |s: &Session| matches!(split(s).kind, solidcraft_doc::FeatureKind::SplitFace { cuts_off_curve: true, .. });
+    let reopened = |s: &Session| crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let edit = |s: &mut Session, command: &str, params: Value| {
+        run(s, "sketch.edit", json!({"sketch": "W"}));
+        let made = run(s, command, params);
+        // The split is after the sketch being edited, and its mark goes with the drawing of the curve.
+        let new = !marked(s);
+        run(s, "sketch.finish", json!({}));
+        assert_eq!(!marked(s), new, "{command}: finishing the sketch changes nothing more");
+        made["curves"][0].clone()
+    };
+    let line = |construction: bool| json!({"points": [[-30, 5], [30, 5]], "construction": construction});
+    let state = |s: &Session| {
+        let r = s.model.result(split(s).id).unwrap();
+        (r.error.clone().unwrap_or_default(), r.warning.clone().unwrap_or_default())
+    };
+    let turned = "too far round the faces";
+    let open = || {
+        let mut s = crate::session();
+        let file = "src/tests/fixtures/split-face-loop-past-a-quarter-turn-0.76.0.sc";
+        run(&mut s, "doc.open", json!({"path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)}));
+        assert!(marked(&s));
+        s
+    };
+    let mut s = open();
+    let saved = wall_pieces(&mut s);
+    assert_eq!(saved.len(), 4, "{saved:?}");
+    let old = |s: &mut Session, when: &str| {
+        let pieces = wall_pieces(s);
+        let same = pieces.len() == 4 && pieces.iter().zip(&saved).all(|(a, b)| (a - b).abs() < 0.01);
+        let (error, warning) = state(s);
+        assert!(marked(s) && same && error.is_empty() && warning.contains(turned), "{when}: {pieces:?} {error} {warning}");
+    };
+
+    // The line cuts the wall at y = 5 on both sides.
+    let drawn = edit(&mut s, "sketch.line", line(false));
+    assert!(!marked(&s), "the line splits now");
+    assert_eq!(wall_pieces(&mut s).len(), 3, "{:?}", wall_pieces(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    old(&mut s, "the line undone");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(!marked(&s), "the line redone");
+    let mut opened = reopened(&s);
+    for (from, s) in [("edited", &mut s), ("reopened", &mut opened)] {
+        edit(s, "sketch.delete", json!({"entities": [drawn]}));
+        let (error, _) = state(s);
+        assert!(!marked(s) && error.contains(turned), "{from}: {error}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    old(&mut s, "both edits undone");
+
+    // A construction line splits nothing.
+    edit(&mut s, "sketch.line", line(true));
+    old(&mut s, "a construction line");
+    old(&mut reopened(&s), "a construction line, reopened");
+
+    // The loop deleted and drawn anew: a sketch with no curves has no planar ones to split by.
+    let mut s = open();
+    let loop_id = s
+        .doc
+        .features
+        .iter()
+        .find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } => sketch.wires.first().map(|w| w.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    edit(&mut s, "sketch.delete", json!({"entities": [loop_id]}));
+    let mut opened = reopened(&s);
+    for (from, s) in [("edited", &mut s), ("reopened", &mut opened)] {
+        assert!(marked(s), "{from}");
+        edit(s, "sketch.spline3d", json!({"points": loops_on_a_wall()["wide"]}));
+        old(s, from);
+    }
+}
+
+/// A pattern or mirror copies an old split with its cut and warns: the copy cuts the second post's
+/// wall into the pieces 0.76.0 and 0.77.0 make of it with the moved loop drawn there (they copy no
+/// Split Face). Two of the pieces, 2380.567 mm² together, meet along the wall's seam, which lies the
+/// same way round on either post. A pattern's copy lies to the seam as its source does, so its
+/// pieces are the source's. A mirror moves the loop but not the seam of the wall it lands on, so
+/// there the seam parts the same 2380.567 mm² elsewhere.
+#[test]
+fn a_copy_of_an_old_split_cuts_as_the_moved_loop_does_and_warns() {
+    let source = [2.512, 385.385, 1995.182, 5156.743];
+    let mirror = |origin: Value, normal: Value| json!({"features": ["Cut"], "plane": {"origin": origin, "normal": normal}});
+    let cases = [
+        ([80, 0, 0], "solid.pattern.rectangular", json!({"features": ["Cut"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 80}), source),
+        ([80, 0, 0], "solid.mirror", mirror(json!([40, 0, 0]), json!([1, 0, 0])), [2.512, 246.780, 2133.787, 5156.743]),
+        ([80, 80, 0], "solid.mirror", mirror(json!([40, 40, 0]), json!([1, 1, 0])), [2.512, 970.350, 1410.217, 5156.743]),
+    ];
+    for (post, command, params, copy) in cases {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-60, -60, -10], "length": 200, "width": 200, "height": 10, "body_name": "B"}));
+        for base in [[0, 0, 0], post] {
+            run(&mut s, "solid.cylinder", json!({"base": base, "radius": 20, "height": 60, "operation": "join", "targets": ["B"]}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        run(&mut s, "sketch.spline3d", json!({"points": loops_on_a_wall()["wide"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let split = json!({"faces": [[-20, 0, 30]], "body": "B", "sketch": "W", "direction": [1, 0, 0], "name": "Cut"});
+        run(&mut s, "solid.split_face", split);
+        // As a release before the refusal saved it, with no direction.
+        let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let cut = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["type"] == "split_face").unwrap();
+        cut.as_object_mut().unwrap().remove("direction");
+        cut["cuts_off_curve"] = Value::Bool(true);
+        let mut s = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+        // Every face of the body, smallest first: the pieces of the walls, the posts' two tops of
+        // 400π, and the plate's four sides, its bottom and what the posts leave of its top.
+        let check = |s: &mut Session, walls: &[f64], when: &str| {
+            let top = 400.0 * std::f64::consts::PI;
+            let mut want = [walls, &[top, top, 2000.0, 2000.0, 2000.0, 2000.0, 40000.0, 40000.0 - 2.0 * top]].concat();
+            want.sort_by(f64::total_cmp);
+            let areas = body_faces(s, "B");
+            let same = areas.len() == want.len() && areas.iter().zip(&want).all(|(a, w)| (a - w).abs() < 0.01);
+            assert!(same, "{command} {params}, {when}: {areas:?}, not {want:?}");
+        };
+        check(&mut s, &[&source[..], &[7539.822]].concat(), "before");
+        let r = run(&mut s, command, params.clone());
+        assert!(r["error"].is_null() && r["warning"].as_str().is_some_and(|w| w.contains("too far round the faces")), "{r}");
+        check(&mut s, &[source, copy].concat(), "copied");
+    }
+}
+
+/// The same saved split, exported as a script and replayed: each step is read as a design with that
+/// one feature, and the split keeps its four pieces and the warning. So does a script the 0.76.0
+/// release exported, whose steps don't have the mark and whose `about` names that release's format.
+#[test]
+fn a_loop_too_far_round_replayed_from_a_script_keeps_its_pieces() {
+    let mut opened = crate::session();
+    let file = "src/tests/fixtures/split-face-loop-past-a-quarter-turn-0.76.0.sc";
+    run(&mut opened, "doc.open", json!({"path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)}));
+    let saved = wall_pieces(&mut opened);
+    assert_eq!(saved.len(), 4, "{saved:?}");
+    let exported = run(&mut opened, "timeline.export_script", json!({}))["script"].clone();
+    let mut released = exported.clone();
+    released["about"]["format"] = json!("solidcraft/105");
+    released["about"].as_object_mut().unwrap().remove("format_pending");
+    let mut unmarked = 0;
+    for step in released["commands"].as_array_mut().unwrap() {
+        let mark = step["params"]["feature"].as_object_mut().and_then(|f| f.remove("cuts_off_curve"));
+        unmarked += usize::from(mark == Some(Value::Bool(true)));
+    }
+    assert_eq!(unmarked, 1, "the exported split has the mark");
+    for (from, script) in [("this build", exported), ("0.76.0", released)] {
+        let mut s = crate::session();
+        for step in script["commands"].as_array().unwrap() {
+            let params = solidcraft_engine::script_step_params(&script, step).unwrap();
+            let r = run(&mut s, step["command"].as_str().unwrap(), params);
+            assert!(r["error"].is_null(), "{from}: {r}");
+        }
+        let pieces = wall_pieces(&mut s);
+        assert!(pieces.len() == 4 && pieces.iter().zip(&saved).all(|(a, b)| (a - b).abs() < 0.01), "{from}: {pieces:?}");
+        let id = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let warning = s.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        assert!(warning.contains("too far round the faces"), "{from}: {warning}");
+    }
+}
+
 /// A point on the side of [`split_twice`]'s cylinder, `degrees` round it, on the copy mirrored
 /// over YZ where `x` is negative.
 fn on_side(x: f64, degrees: f64) -> [f64; 3] {
