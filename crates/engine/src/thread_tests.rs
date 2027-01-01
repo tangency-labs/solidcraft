@@ -7786,6 +7786,43 @@ fn offset_face_moves_a_flank_whose_last_edge_is_half_a_turn() {
     }
 }
 
+/// A flank of a threaded M6x1 hole, 5.805 deep, offset and then carried along the axis, where its corner
+/// slides past a point that only splits the rim of the hole's end. The move was refused, as the corner has no
+/// place on the piece of the rim it bounds; the pieces are joined first now, as Offset Face joins them.
+///
+/// By hand, as in [`offset_face_moves_a_threads_flanks_a_second_time`] for one flank and
+/// [`move_face_carries_a_flank_that_offset_face_moved`] for the move: the 11.6 x 11.6 block less the hole's thread is
+/// 647.854 231, the offset of 0.0314 adds 1.956 178, and a millimetre along the axis is worth
+/// `pi (R^2 - R1^2) h / P = 53.883 362`.
+#[test]
+fn move_face_carries_an_offset_flank_past_a_split_of_the_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 11.6, "width": 11.6, "height": 5.805, "corner": [-5.8, -5.8, 0], "body_name": "Nut"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, -1], "radius": 2.458_734_122_634_726, "height": 7.805, "axis": [0, 0, 1], "operation": "cut", "targets": ["Nut"]}),
+    );
+    run(&mut s, "solid.thread", json!({"face": [2.458_734_122_634_726, 0, 2.9025], "designation": "M6x1", "modeled": true}));
+    let made = exact_volume(&s, "Nut");
+    assert!((made - 647.854_231).abs() < 1e-8 * made, "{made}");
+    let flank = |s: &Session| {
+        let state = s.model.state();
+        let nut = state.body("Nut").unwrap();
+        let i = nut.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+        solidcraft_doc::naming::face_names(nut)[i].clone()
+    };
+    let picked = flank(&s);
+    run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [picked], "distance": 0.0314}));
+    let got = exact_volume(&s, "Nut");
+    assert!((got - 649.810_409).abs() < 1e-7 * got, "offset: {got}");
+    let picked = flank(&s);
+    run(&mut s, "solid.transform_face", json!({"body": "Nut", "face": picked, "translate": [0, 0, 0.0416]}));
+    let got = exact_volume(&s, "Nut");
+    assert!((got - 647.568_862).abs() < 1e-7 * got, "moved: {got}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+}
+
 /// A flank of a rod's thread of few turns, M64x6 and 31.306 long, offset and then carried along the
 /// axis twice, there and part of the way back. A flank winds several turns and meets the rod's end on
 /// each; the second move was refused, as the search for its edge there went from one turn to another.
