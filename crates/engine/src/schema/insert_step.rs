@@ -231,8 +231,8 @@ pub struct InsertStepKeys {
     #[serde(default)]
     pub body_index: Option<usize>,
     /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
-    /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
-    /// new annotation plane of each component whose bodies have some), as `file.export_step` with
+    /// model annotations (datums, geometric tolerances and sizes on one cylinder on new
+    /// annotation planes of their components), as `file.export_step` with
     /// `pmi: true` writes it. Table records appear separately in the reply. Default: false.
     #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
@@ -524,22 +524,29 @@ impl StepTask {
 #[derive(Debug, Default, Serialize, serde::Deserialize, JsonSchema)]
 pub struct PmiRead {
     /// The annotation plane they were put on, on the component of the bodies they are on (the first
-    /// of `planes` when several components have some); none when nothing came in.
+    /// of `planes` when there are several); none when nothing came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
-    /// Every annotation plane made, one on each component that has some. Only when there are several.
+    /// Every annotation plane made. Only when there are several.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub planes: Vec<u64>,
     /// Datums added, each on its datum feature's faces or edges.
     pub datums: usize,
     /// Feature control frames added.
     pub tolerances: usize,
+    /// Driven diameters and radii added.
+    #[serde(default, skip_serializing_if = "no_dimensions")]
+    pub dimensions: usize,
     /// Source records of STEP tables, without applying defaults or adding annotations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub table_sources: Vec<PmiTableSource>,
     /// Each datum, tolerance or dimension of the file not brought in, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_read: Vec<String>,
+}
+
+fn no_dimensions(count: &usize) -> bool {
+    *count == 0
 }
 
 /// One instance of the source file. IDs are local to this file, not model IDs.

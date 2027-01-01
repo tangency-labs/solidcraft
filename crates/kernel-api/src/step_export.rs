@@ -275,6 +275,14 @@ impl StepPmi {
     }
 }
 
+/// A dimension in this exchange. Keep track of a datum feature even if the
+/// datum itself cannot be read. Importing that size alone would weaken it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmiDimensionSource {
+    pub record: u64,
+    pub with_datum: bool,
+}
+
 /// The file's own `DATUM` (its entity id) behind each letter of a [`ReadPmi`]: two parts of an
 /// assembly may each have a datum A, so the letters alone don't say which one a tolerance names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -284,6 +292,9 @@ pub struct PmiDatumIds {
     pub datums: Vec<Option<u64>>,
     /// The datum each of [`StepPmi::dimensions`] establishes, in their order; none for most.
     pub dimensions: Vec<Option<u64>>,
+    /// The dimension records themselves, in the same order. File-local, for reporting a
+    /// size whose target cannot be represented after mapping onto the imported part.
+    pub dimension_sources: Vec<PmiDimensionSource>,
     /// The datums each of [`StepPmi::tolerances`] names, in their order and that of its `datums`.
     pub tolerances: Vec<Vec<u64>>,
     /// Every datum the file ties to a shape aspect of any kind, also one that was left out of

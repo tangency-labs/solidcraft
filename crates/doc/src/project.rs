@@ -3398,6 +3398,14 @@ fn edge_wire_points(body: &crate::ModelBody, index: usize) -> Option<Vec<Vec3>> 
     body.body.edge_polyline(index, &shown).ok()
 }
 
+/// Project an exact edge whose index is already known, as when a STEP size names
+/// its face. Use the same projection as a refresh by name, without a point pick.
+pub fn project_edge_by_index(st: &ModelState, plane: &Plane, body: &str, index: usize) -> Result<Resolved> {
+    let target = st.body(body).filter(|b| !b.body.is_mesh()).ok_or_else(|| lost("named projection body"))?;
+    let near = solidcraft_kernel::edge_middle(&target.body, index)?.ok_or_else(|| lost("named projection edge"))?;
+    resolve_named_edge(st, plane, LinkKind::Project, body, index, near, false)
+}
+
 /// An edge found by its persistent name: edge `index` of `body`, with the link's point `near`
 /// moved onto it. A solid's edge is its exact curve; a mesh body's is a line of its mesh.
 #[allow(clippy::too_many_arguments)]
