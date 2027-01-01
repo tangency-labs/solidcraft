@@ -1858,6 +1858,9 @@ fn build_to(
         if let Some(&color) = source.identification.features.get(old) {
             scratch.doc_mut().identification.features.insert(*new, color);
         }
+        if let Some(look) = source.appearances.features.get(old) {
+            scratch.doc_mut().appearances.features.insert(*new, look.clone());
+        }
     }
     for (old, new) in &bodies {
         if let Some(tint) = source.identification_body(old) {
@@ -1935,6 +1938,26 @@ fn build_to(
         new_ids.push(id);
     }
     let mut left_out_face_appearances = BTreeSet::new();
+    // A body copied without its history keeps the looks its features gave its faces as looks of the
+    // faces themselves, over those carried to them.
+    let mut from_features: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    if !source.appearances.features.is_empty() {
+        for (old, new) in bodies.iter().filter(|(old, _)| frozen.contains(old)) {
+            let Some(body) = state.body(old) else { continue };
+            for (face, point, look) in source.feature_looks_on_faces(body, |id| !features.contains_key(&id)) {
+                from_features.entry(old).or_default().insert(face);
+                scratch.doc_mut().appearances.faces.push(solidcraft_doc::appearance::FaceLook {
+                    body: new.clone(),
+                    point: solidcraft_doc::apply_point(source.model_body_offset(body).unwrap_or(&solidcraft_doc::IDENTITY), point),
+                    look,
+                    name: None,
+                    strict_name: false,
+                    name_only: false,
+                    certificate: None,
+                });
+            }
+        }
+    }
     for face in &source.appearances.faces {
         if let Some(new) = bodies.get(&face.body) {
             if frozen.contains(&face.body) && state.body(&face.body).is_none() {
@@ -1957,6 +1980,9 @@ fn build_to(
                         left_out_face_appearances.insert(face.body.clone());
                         continue;
                     };
+                    if face.name_only && from_features.get(face.body.as_str()).is_some_and(|shown| shown.contains(&hit.face)) {
+                        continue;
+                    }
                     face.point = hit.point;
                 } else if solidcraft_doc::appearance::face_index_at(source_body, face.point).is_none() {
                     left_out_face_appearances.insert(face.body.clone());

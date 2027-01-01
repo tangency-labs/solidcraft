@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.apply", "Apply Local Library Entry", crate::checked!("library.apply", apply)).icon("import").enabled(super::not_in_sketch)
         .contract(&APPLY_CONTRACT)
         .output(output_schema_for::<LibraryApplied>)
-        .params("path, entry: qualified ID, revision: exact content SHA-256; targets?: {bodies?, faces?: [{body,point}], components?}; name?: physical material name on import. Copies values in one undo step; material conflicts are explicit"),
+        .params("path, entry: qualified ID, revision: exact content SHA-256; targets?: {bodies?, faces?: [{body,point}], components?, features?: [id]}; name?: physical material name on import. Copies values in one undo step; material conflicts are explicit"),
     CommandSpec::new("library.places.list", "List Library Places", crate::checked!("library.places.list", places_list)).icon("list").noundo().doc_only()
         .contract(&PLACES_LIST_CONTRACT)
         .output(output_schema_for::<LibraryPlacesListed>)
@@ -116,7 +116,8 @@ pub static COMMANDS: &[CommandSpec] = &[
 impl LibraryTargets {
     fn validate(&self) -> Result<()> {
         let cmd = "library.apply";
-        if self.bodies.len().saturating_add(self.faces.len()).saturating_add(self.components.len()) > 1024 {
+        let targets = [self.bodies.len(), self.faces.len(), self.components.len(), self.features.len()];
+        if targets.into_iter().fold(0, usize::saturating_add) > 1024 {
             return Err(bad(cmd, "at most 1024 library application targets"));
         }
         for name in self.bodies.iter().chain(&self.components).chain(self.faces.iter().map(|f| &f.body)) {
@@ -130,7 +131,7 @@ impl LibraryTargets {
         Ok(())
     }
     fn empty(&self) -> bool {
-        self.bodies.is_empty() && self.faces.is_empty() && self.components.is_empty()
+        self.bodies.is_empty() && self.faces.is_empty() && self.components.is_empty() && self.features.is_empty()
     }
 }
 fn path(cmd: &str, value: &str) -> Result<()> {
@@ -207,7 +208,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             nested(s, "appearance.assign", &target)?
         }
         Definition::Material(material) => {
-            if !request.targets.faces.is_empty() || !request.targets.components.is_empty() {
+            if !(request.targets.faces.is_empty() && request.targets.components.is_empty() && request.targets.features.is_empty()) {
                 return Err(bad(cmd, "physical material assignment takes body targets only"));
             }
             if request.targets.bodies.iter().any(|body| s.model.state().body(body).is_none()) {

@@ -1526,6 +1526,10 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         let kept: BTreeSet<_> = part.features.iter().map(|f| f.id).collect();
         part.identification.features.retain(|id, _| kept.contains(id));
     }
+    if !part.appearances.features.is_empty() {
+        let kept: BTreeSet<_> = part.features.iter().map(|f| f.id).collect();
+        part.appearances.features.retain(|id, _| kept.contains(id));
+    }
     // A later body can reuse the name and have its own look. Discard that override before
     // giving the removed body the look it inherited from the component being extracted.
     keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
@@ -2942,6 +2946,8 @@ fn history_brought_in(
             index += 1;
             index <= ours || !names.contains(f.body.as_str())
         });
+        // The looks of the history's features are on the faces already, as the link gave them.
+        d.appearances.features.retain(|id, _| !ids.contains(id));
         // Nothing stays recorded for the names of the further placements: no body has them.
         if !further.is_empty() {
             d.forget_bodies(&further.iter().map(|(old, _)| old.name.clone()).filter(|name| !firsts.contains_key(name.as_str())).collect());
@@ -2960,6 +2966,20 @@ fn history_brought_in(
     let now: Vec<&ModelBody> = now.iter().collect();
     drop(state);
     let mut faces = next.doc.appearances.faces.clone();
+    // The link's own feature goes, so its look stays on the faces that show it.
+    for (old, _) in firsts.values() {
+        let shown = s.doc.feature_looks_on_faces(old, |id| next.doc.feature(id).is_none());
+        let names = if shown.is_empty() { Default::default() } else { solidcraft_doc::naming::face_names(old) };
+        faces.extend(shown.into_iter().map(|(face, point, look)| solidcraft_doc::appearance::FaceLook {
+            body: old.name.clone(),
+            point,
+            look,
+            name: names.get(face).filter(|name| !name.is_empty()).cloned(),
+            strict_name: false,
+            name_only: false,
+            certificate: None,
+        }));
+    }
     for f in &mut faces {
         let Some((old, p)) = firsts.get(f.body.as_str()) else { continue };
         if let Some(name) = f.name.as_mut()

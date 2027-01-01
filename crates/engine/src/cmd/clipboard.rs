@@ -1240,6 +1240,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A pasted Endplate Connector is a type of its own: a mark another has goes to the next free one.
     solidcraft_doc::end_plate::fresh_marks(s.doc_mut(), &made.iter().map(|m| m.id).collect::<Vec<_>>());
+    // A pasted feature has the look of the one it is a copy of, as its bodies have those of its.
+    for (from, pasted) in &sketches {
+        if let Some(look) = s.doc.appearances.features.get(from).cloned() {
+            s.doc_mut().appearances.features.insert(*pasted, look);
+        }
+    }
     for pasted in &made {
         let frame =
             s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind, &s.model.state()));

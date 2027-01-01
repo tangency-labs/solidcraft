@@ -90,6 +90,9 @@ pub struct LibraryTargets {
     /// Components, by name.
     #[serde(default)]
     pub components: Vec<String>,
+    /// Features that create or change a body, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<u64>,
 }
 
 /// A face, by its body and a point on it.

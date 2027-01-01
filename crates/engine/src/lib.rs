@@ -982,8 +982,32 @@ fn copied_body_properties(session: &Session, names: &[String]) -> Document {
         if let Some(look) = look {
             doc.appearances.bodies.insert(name.clone(), look.clone());
         }
+        if let Some(body) = state.body(name) {
+            doc.appearances.faces.extend(copied_face_looks(&session.doc, body));
+        }
     }
     doc
+}
+
+/// The looks of the faces of `body` where the features that made them have some: all its faces
+/// show, as they show them, as looks of the faces. Empty for a body whose features have none.
+fn copied_face_looks(doc: &Document, body: &solidcraft_doc::ModelBody) -> Vec<solidcraft_doc::appearance::FaceLook> {
+    if doc.shown_feature_faces(body).is_empty() {
+        return Vec::new();
+    }
+    let spots = solidcraft_doc::naming::face_spots(body);
+    let look = |(face, look): (usize, _)| {
+        Some(solidcraft_doc::appearance::FaceLook {
+            body: body.name.clone(),
+            point: spots.get(face).copied().flatten()?.point,
+            look,
+            name: None,
+            strict_name: false,
+            name_only: false,
+            certificate: None,
+        })
+    };
+    doc.authored_face_colors(body).into_iter().filter_map(look).collect()
 }
 
 /// Bodies, component placements or timeline features copied in one design, for pasting into another:

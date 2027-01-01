@@ -2135,6 +2135,7 @@ pub(crate) fn transfer_appearance(s: &mut Session, id: u64, new_copies: Option<&
     } else {
         None
     };
+    let by_hand = solidcraft_doc::appearance::HandLooks::of(&s.doc, &s.model.state_before(id));
     let mut faces = Vec::new();
     for body in &result.state.bodies {
         let colors = if let Some(copies) = new_copies {
@@ -2171,10 +2172,10 @@ pub(crate) fn transfer_appearance(s: &mut Session, id: u64, new_copies: Option<&
             faces.push(solidcraft_doc::appearance::FaceLook {
                 body: body.definition_name().to_owned(),
                 point: solidcraft_doc::apply_point(&inverse, point),
+                name_only: !by_hand.gave(name, &look),
                 look,
                 name: Some(name.clone()),
                 strict_name: false,
-                name_only: true,
                 certificate: None,
             });
         }
@@ -2646,6 +2647,7 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
         return Ok(());
     }
     let painted_bodies: std::collections::HashSet<String> = s.doc.appearances.faces.iter().map(|f| f.body.clone()).collect();
+    let by_hand = solidcraft_doc::appearance::HandLooks::of(&s.doc, before);
     let state = s.model.state();
     // A piece of a face that Split Face cut is named by its own name; any other face by its name
     // without the qualifier that tells apart the parts a later step cut it into.
@@ -2665,7 +2667,7 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
         // A name stands for a colour only where every face that has it shows that colour: two caps
         // of one extrude share a name, and painting one says nothing of the other.
         let source_names = solidcraft_doc::naming::face_names(source);
-        let shown: std::collections::HashMap<usize, _> = s.doc.authored_face_colors(source).into_iter().collect();
+        let shown: std::collections::HashMap<usize, _> = s.doc.own_face_colors(source).into_iter().collect();
         let mut by_name = std::collections::HashMap::new();
         let mut by_key = std::collections::HashMap::new();
         let mut parts = Vec::new();
@@ -2739,7 +2741,7 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
             }
         });
         for target in targets {
-            let mut painted: std::collections::HashSet<usize> = s.doc.authored_face_colors(target).into_iter().map(|(index, _)| index).collect();
+            let mut painted: std::collections::HashSet<usize> = s.doc.own_face_colors(target).into_iter().map(|(index, _)| index).collect();
             let target_names = solidcraft_doc::naming::face_names(target);
             for (f, held) in picked.iter().filter(|_| target.name != source.name) {
                 let Some(index) = on(target, f.point) else { continue };
@@ -2764,7 +2766,7 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
                     look: look.clone(),
                     name: Some(name.clone()),
                     strict_name: false,
-                    name_only: false,
+                    name_only: !by_hand.gave(name, look),
                     certificate: None,
                 });
             }
@@ -8560,10 +8562,11 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
     for (source, copy) in sources.iter().zip(copies) {
         let Some(source) = state.body(source) else { continue };
         pairs.push((copy.definition_name().to_string(), source.definition_name().to_string()));
-        let looks = s.doc.authored_face_colors(source);
+        let looks = s.doc.own_face_colors(source);
         if looks.is_empty() {
             continue;
         }
+        let by_hand: std::collections::HashSet<usize> = s.doc.hand_face_colors(source).into_iter().map(|(index, _)| index).collect();
         let source_names = solidcraft_doc::naming::face_names(source);
         let painted_at: std::collections::BTreeMap<usize, Vec3> = s.doc.face_look_pieces(source).into_iter().flatten().collect();
         let copy_names = solidcraft_doc::naming::face_names(copy);
@@ -8573,7 +8576,7 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
                 indices.entry(name.as_str()).and_modify(|found| *found = None).or_insert(Some(index));
             }
         }
-        let assigned: std::collections::BTreeSet<_> = s.doc.authored_face_colors(copy).into_iter().map(|(index, _)| index).collect();
+        let assigned: std::collections::BTreeSet<_> = s.doc.own_face_colors(copy).into_iter().map(|(index, _)| index).collect();
         for (source_index, look) in looks {
             if !solidcraft_doc::naming::face_name_exact(source, source_index) {
                 continue;
@@ -8600,7 +8603,7 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
                 look,
                 name: Some(name),
                 strict_name: false,
-                name_only: false,
+                name_only: !by_hand.contains(&source_index),
                 certificate: None,
             });
         }

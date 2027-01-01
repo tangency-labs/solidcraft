@@ -14,14 +14,14 @@ use crate::schema::{ParamCheck, input_schema_for, issues, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<AppearanceAssignParams>(),
-        &["appearance", "bodies", "body", "color", "components", "emissive", "entry", "faces", "name", "opacity", "pbr"],
+        &["appearance", "bodies", "body", "color", "components", "emissive", "entry", "faces", "features", "name", "opacity", "pbr"],
     );
     assert_keys(input_schema_for::<AppearanceChainParams>(), &["target"]);
     assert_keys(input_schema_for::<AppearanceLibraryParams>(), &[]);
     assert_keys(input_schema_for::<AppearanceFavoriteParams>(), &["favorite", "look"]);
-    assert_keys(input_schema_for::<AppearanceListParams>(), &["active_only", "body"]);
+    assert_keys(input_schema_for::<AppearanceListParams>(), &["active_only", "body", "features"]);
     assert_keys(input_schema_for::<AppearancePaintParams>(), &["appearance", "color", "done", "emissive", "name", "opacity", "pbr"]);
-    assert_keys(input_schema_for::<AppearancePasteParams>(), &["bodies", "body", "components", "faces"]);
+    assert_keys(input_schema_for::<AppearancePasteParams>(), &["bodies", "body", "components", "faces", "features"]);
     assert_keys(input_schema_for::<AppearancePickUpParams>(), &["target"]);
     assert_keys(input_schema_for::<AppearanceReplaceParams>(), &["from", "scope", "to"]);
 }
@@ -508,6 +508,7 @@ fn the_replace_look_and_scope_are_read_as_the_handler_reads_them() {
         json!({"from": "Copper", "to": "ABS - Blue", "scope": {"bodies": ["Box1"]}}),
         json!({"from": "Copper", "to": "ABS - Blue", "scope": {"components": ["K:2", 7]}}),
         json!({"from": "Copper", "to": "ABS - Blue", "scope": {"bodies": ["Box1"], "components": ["K"]}}),
+        json!({"from": "Copper", "to": "ABS - Blue", "scope": {"features": ["Pocket", 7]}}),
     ] {
         assert!(issues("appearance.replace", &p).is_empty(), "{p}");
     }
@@ -518,10 +519,10 @@ fn the_replace_look_and_scope_are_read_as_the_handler_reads_them() {
         (json!({"from": 5, "to": "ABS - Blue"}), "from and to must be library names or look objects"),
         (json!({"from": [], "to": "ABS - Blue"}), "from and to must be library names or look objects"),
         (json!({"from": "", "to": "ABS - Blue"}), "target name must have 1..4096 bytes"),
-        (json!({"from": "Copper", "to": "ABS - Blue", "scope": {}}), "scope must contain bodies and/or components lists"),
-        (json!({"from": "Copper", "to": "ABS - Blue", "scope": null}), "scope must contain bodies and/or components lists"),
-        (json!({"from": "Copper", "to": "ABS - Blue", "scope": "all"}), "scope must contain bodies and/or components lists"),
-        (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"faces": ["Box1"]}}), "scope must contain bodies and/or components lists"),
+        (json!({"from": "Copper", "to": "ABS - Blue", "scope": {}}), "scope must contain bodies, components and/or features lists"),
+        (json!({"from": "Copper", "to": "ABS - Blue", "scope": null}), "scope must contain bodies, components and/or features lists"),
+        (json!({"from": "Copper", "to": "ABS - Blue", "scope": "all"}), "scope must contain bodies, components and/or features lists"),
+        (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"faces": ["Box1"]}}), "scope must contain bodies, components and/or features lists"),
         (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"bodies": "Box1"}}), "scope targets must be lists"),
         (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"bodies": ["Box1"], "components": 3}}), "scope targets must be lists"),
         (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"bodies": [""]}}), "target name must have 1..4096 bytes"),
@@ -529,6 +530,8 @@ fn the_replace_look_and_scope_are_read_as_the_handler_reads_them() {
         (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"components": [null]}}), "unknown component in scope"),
         (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"components": [-1]}}), "unknown component in scope"),
         (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"components": [1.5]}}), "unknown component in scope"),
+        (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"features": [1.5]}}), "unknown feature in scope"),
+        (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"features": 3}}), "scope targets must be lists"),
         (json!({"from": "Copper", "to": "ABS - Blue", "scope": {"bodies": vec!["Box1"; 10_001]}}), "scope has more than 10000 targets"),
     ] {
         assert_eq!(refused(p.clone()), [message], "{p}");

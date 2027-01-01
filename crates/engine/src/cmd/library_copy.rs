@@ -200,11 +200,16 @@ fn listed(kind: &str, name: &str, targets: Option<usize>, origin: &LibraryOrigin
     }
 }
 
-/// Every look in `appearances` copied from a library, once each, with how many bodies, faces and
-/// components show it. Grouped by the look's saved form, so a hostile design's many overrides cost
+/// Every look in `appearances` copied from a library, once each, with how many bodies, faces,
+/// components and features it is given to. Grouped by the look's saved form, so a hostile design's many overrides cost
 /// a sort, not a comparison of every pair.
 fn copied_looks(appearances: &Appearances) -> Vec<(Look, usize)> {
-    let looks = appearances.bodies.values().chain(appearances.faces.iter().map(|f| &f.look)).chain(appearances.components.values());
+    let looks = appearances
+        .bodies
+        .values()
+        .chain(appearances.faces.iter().map(|f| &f.look))
+        .chain(appearances.components.values())
+        .chain(appearances.features.values());
     let mut groups: BTreeMap<String, (Look, usize)> = BTreeMap::new();
     for look in looks.filter(|l| l.origin.is_some()) {
         let key = serde_json::to_string(look).unwrap_or_default();

@@ -108,6 +108,10 @@ fn library_commands_reply_with_their_schemas() {
     let r = run(&mut s, "library.apply", json!({"path": file.0, "entry": look, "revision": look_revision, "targets": targets}));
     matches(&applied, &r);
     assert!(r["result"]["appearance"].is_object(), "{r}");
+    let targets = json!({"features": [s.doc.features[0].id]});
+    let r = run(&mut s, "library.apply", json!({"path": file.0, "entry": look, "revision": look_revision, "targets": targets}));
+    matches(&applied, &r);
+    assert_eq!(s.doc.appearances.features.len(), 1, "a feature takes the entry's look: {r}");
     let (material, material_revision) = entry("material");
     let r = run(
         &mut s,

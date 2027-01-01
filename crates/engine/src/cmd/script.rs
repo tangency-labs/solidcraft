@@ -760,7 +760,7 @@ fn timeline_steps(
     }
     let mut omitted = Vec::new();
     for (empty, what) in [
-        (doc.appearances.is_empty(), "appearances (colours of bodies and faces)"),
+        (doc.appearances.is_empty(), "appearances (colours of bodies, features and faces)"),
         (doc.identification.is_empty(), "identification colours (appearance.identification_color)"),
         (doc.canvases.is_empty(), "canvases (reference images)"),
         (doc.point_clouds.is_empty(), "point clouds"),
