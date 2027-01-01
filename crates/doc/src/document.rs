@@ -9416,7 +9416,7 @@ pub struct Document {
     /// is evaluated again after a rename hands the freed name to the next body, and a script
     /// that names a body finds another one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub reserved_body_names: std::collections::BTreeSet<String>,
+    pub reserved_body_names: crate::ReservedBodyNames,
     /// Features that keep taking the first body whose box holds a pick that names no body
     /// (`format/pending/box-pick-first-body.rs`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
