@@ -6507,6 +6507,7 @@ fn closed_by_silhouettes(
     let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
     let mut runs = Vec::new();
+    let mut unclear = false;
     for s in silhouettes {
         // The kernel names it after the first face on the surface, maybe the other half of this one.
         if s.face != face && (cut || !patch.contains(&s.face)) {
@@ -6522,16 +6523,22 @@ fn closed_by_silhouettes(
         if s.face == face && closes(first[0]) && closes(last[1]) {
             sides.extend(pieces.iter().cloned());
         }
-        // One along an edge (a round's top circle, on its rim) closes nothing.
-        let on_edge = |p: Vec2| geom.iter().any(|g| solidcraft_kernel::projection::near(&outline_piece(g.clone()), p, tol));
-        if let [LinkGeom::Line(a, b)] = pieces.as_slice()
-            && [*a, (*a + *b) * 0.5, *b].into_iter().all(on_edge)
-        {
-            continue;
+        // One that edges cover from end to end (a round's top circle, on its rim) closes nothing. Where
+        // they cover a stretch of it (a notch in a cylinder's side), what closes is not clear.
+        if let [LinkGeom::Line(a, b)] = pieces.as_slice() {
+            let on = |g: &LinkGeom, p: Vec2| solidcraft_kernel::projection::near(&outline_piece(g.clone()), p, tol);
+            let mut stops: Vec<Vec2> = ends.iter().copied().filter(|p| on(&pieces[0], *p)).chain([*a, *b]).collect();
+            stops.sort_by(|p, q| p.dist(*a).total_cmp(&q.dist(*a)));
+            stops.dedup_by(|p, q| p.dist(*q) <= tol);
+            let (along, free): (Vec<_>, Vec<_>) = stops.windows(2).partition(|part| geom.iter().any(|g| part.iter().all(|p| on(g, *p))));
+            if free.is_empty() {
+                continue;
+            }
+            unclear |= !along.is_empty();
         }
         runs.push((pieces, [first[0], last[1]]));
     }
-    if sides.is_empty() {
+    if sides.is_empty() && !unclear {
         sides = joined_sides(runs, edge_on, reach);
     }
     if sides.is_empty() {

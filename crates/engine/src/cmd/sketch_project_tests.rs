@@ -8941,6 +8941,31 @@ fn a_round_end_and_a_cone_seen_from_any_side_are_their_outlines() {
     let axis = json!({"origin": [900, 0, 0], "dir": [0, 0, 1]});
     run(&mut s, "solid.revolve", json!({"sketch": "Round", "axis": axis, "angle": 180, "body_name": "Rounded"}));
     run(&mut s, "solid.revolve", json!({"sketch": "Round", "axis": axis, "angle": -180, "operation": "join", "targets": ["Rounded"]}));
+    // Two cylinders of two half turns, each with a notch in the far half's side.
+    for (body, x, z, height) in [("Notched", 1000, 10, 10), ("High", 1100, 20, 5)] {
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": body}));
+        run(&mut s, "sketch.line", json!({"points": [[x, 0], [x + 10, 0], [x + 10, -30], [x, -30], [x, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let axis = json!({"origin": [x, 0, 0], "dir": [0, 0, 1]});
+        run(&mut s, "solid.revolve", json!({"sketch": body, "axis": axis, "angle": 180, "body_name": body}));
+        run(&mut s, "solid.revolve", json!({"sketch": body, "axis": axis, "angle": -180, "operation": "join", "targets": [body]}));
+        let notch = json!({"corner": [x + 5, 0, z], "length": 15, "width": 20, "height": height, "operation": "cut", "targets": [body]});
+        run(&mut s, "solid.box", notch);
+    }
+    // Two half rings of two half turns, filled up to their top circle but for a slot.
+    for (body, x, slot, width) in [("Slot", 1200, 5, 5), ("Middle", 1300, -5, 10)] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 0, -4], "radius": 15, "height": 4, "body_name": body}));
+        let cut = json!({"corner": [x + slot, -30, -10], "length": width, "width": 60, "height": 8, "operation": "cut", "targets": [body]});
+        run(&mut s, "solid.box", cut);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": body}));
+        run(&mut s, "sketch.line", json!({"points": [[x + 11, 0], [x + 19, 0]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x + 15, 0], "start": [x + 19, 0], "sweep": 180}));
+        run(&mut s, "sketch.finish", json!({}));
+        for angle in [180, -180] {
+            let axis = json!({"origin": [x, 0, 0], "dir": [0, 0, 1]});
+            run(&mut s, "solid.revolve", json!({"sketch": body, "axis": axis, "angle": angle, "operation": "join", "targets": [body]}));
+        }
+    }
     // A ball's outline over a flat at height h is twice the arc whose cosine is h / 20.
     let over = |h: f64| 40.0 * (h / 20.0).det_acos();
     let half_turn = over(0.0);
@@ -8959,11 +8984,17 @@ fn a_round_end_and_a_cone_seen_from_any_side_are_their_outlines() {
         ("Turns", [800.0, -15.0, -4.0], 1, 38.0, 0.0, 0),
         ("Cut", [612.0, 0.0, 4.0], 1, 30.0, 0.0, 0),
         ("Halved", [719.6, 0.0, -4.0], 1, 32.0, -12.0, 0),
+        // An edge lies on part of a side: the edges alone, no half outline and no line over the slot.
+        ("Notched", [992.929, -7.071, 15.0], 6, 70.0, 30.0, 1),
+        ("High", [1092.929, -7.071, 15.0], 6, 60.0, 30.0, 1),
+        ("Slot", [1212.608, -12.608, -2.828], 8, 77.0, 0.0, 0),
+        ("Middle", [1312.608, -12.608, -2.828], 8, 82.0, 0.0, 0),
     ];
     for (body, face, count, length, top, profiles) in cases {
         for (plane, flip) in [("XZ", false), ("XZ", true), ("YZ", false), ("YZ", true)] {
-            // One of its two sides closes alone from there, and the other is not looked for.
-            if body == "Rounded" && plane == "YZ" {
+            // One of Rounded's two sides closes alone from there, and the other is not looked for.
+            // The notches and slots have another outline from there.
+            if ["Rounded", "Notched", "High", "Slot", "Middle"].contains(&body) && plane == "YZ" {
                 continue;
             }
             let id = run(&mut s, "sketch.create", json!({"plane": plane, "flip": flip}))["sketch"].as_u64().unwrap();
@@ -8983,8 +9014,9 @@ fn a_round_end_and_a_cone_seen_from_any_side_are_their_outlines() {
                 curves.len()
             );
             assert!(curves.len() == count && (long - length).abs() < 1e-3 && (high - top).abs() < 1e-3, "{case}");
-            // The half ring's arcs end inside the line its two rims fall on: its link is lost, as before #46138.
-            assert!((!lost || body == "Ring") && closed == profiles, "{case}");
+            // The half ring's arcs end inside the line its two rims fall on, and the notches and slots keep
+            // their edges alone: these links are lost, as before #46138.
+            assert!(lost == ["Ring", "Notched", "High", "Slot", "Middle"].contains(&body) && closed == profiles, "{case}");
         }
     }
 }
