@@ -2027,6 +2027,23 @@ fn the_text_of_a_frame_is_in_the_designs_unit() {
     assert_eq!(texts(&shown["uses"]), ["⌖ | ⌀0.0039 | A", "∥ | 0.0039 | B"], "{shown}");
 }
 
+/// #46383: tolerances of 0.14 and 0.15 mm read apart in a design in metres, where a sheet's four decimals
+/// write 0.0001 for both.
+#[test]
+fn close_tolerances_read_apart_in_a_design_in_metres() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "document.units", json!({"units": "m"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].clone();
+    for (x, mm) in [(20, 0.14), (60, 0.15)] {
+        let flatness = json!({"plane": plane, "controls": {"face": [x, 0, 15]}, "at": [x, 50], "characteristic": "flatness", "tolerance_mm": mm});
+        run(&mut s, "annotation.frame.add", flatness);
+    }
+    let asked = run(&mut s, "annotation.query", json!({}));
+    let texts: Vec<Value> = asked["items"].as_array().unwrap().iter().map(|i| i["text"].clone()).collect();
+    assert_eq!(texts, ["⏥ | 0.00014", "⏥ | 0.00015"]);
+}
+
 /// #36556: a datum on the size goes with it. The bore's size is datum B, and a parallelism on that size
 /// that names B names its own feature: on the new bore as on the old one.
 #[test]

@@ -51,7 +51,7 @@ pub fn tolerance_text(value: f64) -> gdt::Result<(String, f64)> {
 
 /// The decimals a tolerance is written with.
 const DECIMALS: u8 = 4;
-/// The most decimals a small length on the model gets for its first digit to show: enough for the
+/// The last decimal looked at for the first digit of a small length on the model: enough for the
 /// smallest tolerance a frame takes (1e-9 mm) in feet.
 const MOST_DECIMALS: u8 = 12;
 
@@ -63,14 +63,15 @@ fn written(value: f64, decimals: u8) -> gdt::Result<(String, f64)> {
 }
 
 /// A tolerance or a projected height of `mm` as the model writes it in `units`, the design's length
-/// unit, and the value it reads as: to the decimals of [`tolerance_text`], as a sheet in `units` does.
-/// One too small for them (0.001 mm is 0.00004 in) gets the decimals its first digit needs, where a
-/// sheet leaves the frame out and its check says so: the model has no such check.
+/// unit, and the value it reads as. In millimetres, and from 0.001 up in any other unit, it reads as on
+/// a sheet ([`tolerance_text`]). A smaller one gets the decimals its first two digits need, so 0.14 and
+/// 0.15 mm read apart in metres. A sheet rounds it, and leaves out a frame where it rounds to 0: the
+/// sheet's check says so, and the model has no such check.
 pub fn length_text(mm: f64, units: &str) -> gdt::Result<(String, f64)> {
     let (per_mm, name) = unit_scale(units);
     let value = mm * per_mm;
-    let decimals = if name == "mm" { DECIMALS } else { first_digit_decimals(value, DECIMALS, MOST_DECIMALS).unwrap_or(DECIMALS) };
-    written(value, decimals)
+    let first = if name == "mm" { None } else { first_digit_decimals(value, DECIMALS - 1, MOST_DECIMALS) };
+    written(value, first.map_or(DECIMALS, |place| place + 1))
 }
 
 /// A frame on the model as #7362 draws it, at its paper size with its lower-left corner at the
@@ -321,14 +322,16 @@ mod tests {
         assert_eq!(tolerance_text(0.00001).unwrap().1, 0.0, "below the fourth decimal it reads as 0, which the frame refuses");
     }
 
-    /// #46383: on the model a length reads as on a sheet in the same unit, and one too small for a
-    /// sheet's four decimals shows its first digit, so its frame is drawn. Millimetres stay as they were.
+    /// #46383: on the model a length reads as on a sheet in the same unit, and one under 0.001 shows its
+    /// first two digits, where a sheet's four decimals round it. Millimetres stay as they were.
     #[test]
     fn a_length_on_the_model_reads_in_the_designs_unit() {
         let text = |mm: f64, units: &str| length_text(mm, units).unwrap().0;
         assert_eq!([text(0.254, "in"), text(0.1, "in"), text(12.7, "in"), text(0.0, "in")], ["0.01", "0.0039", "0.5", "0"]);
-        assert_eq!([text(0.1, "cm"), text(0.1, "m"), text(0.1, "ft")], ["0.01", "0.0001", "0.0003"]);
-        assert_eq!([text(0.001, "in"), text(1e-9, "ft")], ["0.00004", "0.000000000003"]);
+        assert_eq!([text(0.1, "cm"), text(0.1, "m"), text(0.1, "ft")], ["0.01", "0.0001", "0.00033"]);
+        assert_eq!([text(0.14, "m"), text(0.15, "m"), text(0.25, "m")], ["0.00014", "0.00015", "0.00025"]);
+        assert_eq!([text(0.00635, "in"), text(0.002, "in"), text(0.001, "in")], ["0.00025", "0.000079", "0.000039"]);
+        assert_eq!(text(1e-9, "ft"), "0.0000000000033");
         for mm in [0.1, 0.05, 0.12345, 0.00001] {
             assert_eq!(length_text(mm, "mm").unwrap(), tolerance_text(mm).unwrap());
         }
