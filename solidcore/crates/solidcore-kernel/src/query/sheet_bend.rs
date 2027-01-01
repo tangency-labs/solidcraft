@@ -7,6 +7,7 @@ use crate::error::{Result, SolidError};
 use crate::geom::tol::{is_degenerate_vec3, ANG_TOL_RAD};
 use crate::kernel::Kernel;
 use crate::math::{det, Vec3};
+use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::Surface;
@@ -429,6 +430,58 @@ pub fn turned_over(
         }
     }
     Ok(None)
+}
+
+/// How many steps [`net_folds`] takes over each span of a net: for a section blend's, along the run,
+/// where one span is all between two sections, and along the sections, where one is all between two
+/// stations.
+const FOLD_STEPS: [usize; 2] = [32, 8];
+
+/// Whether a surface's net, a section blend's ([`crate::sweep::section_blend::section_blend`]), runs
+/// over itself: its normals at two neighbouring points of a grid point against each other
+/// ([`turned_over`]), [`FOLD_STEPS`] of them to each of its spans, or the check of a body refuses it
+/// for a net that doubles back ([`refused_by_the_check`]), so nothing could be made of it. A blend
+/// left almost across its support face does where the leaving directions of neighbouring stations
+/// cross. Between two stations the net is one polynomial, so a grid in step with them finds a fold
+/// as narrow as one station's.
+///
+/// # Errors
+/// `InvalidInput` for a surface without a net; those of the evaluation.
+pub fn net_folds(net: &BSplineSurface) -> Result<bool> {
+    let (net, whole, stations) = fold_grid(net)?;
+    Ok(turned_over(net, whole, stations)?.is_some()
+        || refused_by_the_check(std::slice::from_ref(net))?)
+}
+
+/// The least radius a surface's net bends to ([`least_radius`]), at the places [`net_folds`] looks
+/// at; `None` for a flat one.
+///
+/// # Errors
+/// `InvalidInput` for a surface without a net; those of the evaluation.
+pub fn net_least_radius(net: &BSplineSurface) -> Result<Option<f64>> {
+    let (net, whole, stations) = fold_grid(net)?;
+    least_radius(net, whole, stations)
+}
+
+/// A net with all of its parameters and the grid of [`FOLD_STEPS`] on it.
+#[allow(clippy::type_complexity)]
+fn fold_grid(net: &BSplineSurface) -> Result<(&Surface, [[f64; 2]; 2], [usize; 2])> {
+    let net = net
+        .gw_nurb()
+        .ok_or_else(|| invalid("query::sheet_bend::fold_grid", "a blend without a net"))?;
+    let steps = |knots: &[f64], per: usize| {
+        let spans = knots
+            .windows(2)
+            .filter(|w| matches!(w, [a, b] if a < b))
+            .count();
+        spans.max(1) * per + 1
+    };
+    let stations = [
+        steps(net.u_knots(), FOLD_STEPS[0]),
+        steps(net.v_knots(), FOLD_STEPS[1]),
+    ];
+    let r = net.parameter_bounds();
+    Ok((net, [[r.ul, r.ur], [r.vb, r.vt]], stations))
 }
 
 #[cfg(test)]

@@ -1293,22 +1293,22 @@ pub fn face_breaks_ordered(
 }
 
 /// Whether a face of `sheet`, a blend's ([`loft_blend`]), runs over itself
-/// ([`solidcore::sweep::section_blend::folds`]).
+/// ([`solidcore::query::sheet_bend::net_folds`]).
 ///
 /// # Errors
 /// The kernel's, from the faces' surfaces and their evaluation.
 pub fn blend_folds(sheet: &Body) -> Result<bool> {
-    let folds = |net: &_| solidcore::sweep::section_blend::folds(net);
+    let folds = |net: &_| solidcore::query::sheet_bend::net_folds(net);
     Ok(of_blend_nets("blend_folds", sheet, folds)?.contains(&true))
 }
 
 /// The least radius the faces of `sheet`, a blend's ([`loft_blend`]), bend to, read at stations
-/// ([`solidcore::sweep::section_blend::least_radius`]); `None` where they are flat.
+/// ([`solidcore::query::sheet_bend::net_least_radius`]); `None` where they are flat.
 ///
 /// # Errors
 /// The kernel's, from the faces' surfaces and their evaluation.
 pub fn blend_least_radius(sheet: &Body) -> Result<Option<f64>> {
-    let least = |net: &_| solidcore::sweep::section_blend::least_radius(net);
+    let least = |net: &_| solidcore::query::sheet_bend::net_least_radius(net);
     let radii = of_blend_nets("blend_least_radius", sheet, least)?;
     Ok(radii.into_iter().flatten().reduce(f64::min))
 }
