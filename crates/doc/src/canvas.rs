@@ -345,6 +345,9 @@ impl crate::Document {
             let owner = self.model_body_component(body);
             let path = if owner == author { author_path.clone() } else { self.first_path(owner) };
             for (face, _) in crate::naming::face_names(body).iter().enumerate().filter(|(_, n)| **n == name) {
+                if crate::merged_side_names::target_on_a_line(self, state, body, face).is_err() {
+                    continue;
+                }
                 let Ok(mut anchor) = self.capture_face_anchor(body, face, &picked, &path, author, &author_path) else { continue };
                 Self::hold_to_bend(&mut anchor, state, body, face);
                 let at = anchor.source_to_author(self, author, body).ok().and_then(|m| crate::mat_inverse(&m)).map(|m| crate::apply_point(&m, on.at));
@@ -372,12 +375,34 @@ impl crate::Document {
         self.feature_index(anchor.sketch).is_some_and(|i| i >= marker)
     }
 
+    /// The names of the canvases that take their size and place from a sketch of this design that
+    /// `next`, the design after a change, no longer has (#24348).
+    pub fn canvases_losing_sketch(&self, next: &crate::Document) -> Vec<String> {
+        let follows_lost = |c: &&Canvas| c.anchor.as_ref().is_some_and(|a| self.feature(a.sketch).is_some() && next.feature(a.sketch).is_none());
+        next.canvases.iter().filter(follows_lost).map(|c| c.name.clone()).collect()
+    }
+
+    /// [`Self::canvases_losing_sketch`] for deleting `features` one after another, as
+    /// `timeline.delete` does: a sketch that only several of them use goes with the last one, so
+    /// the canvas that follows it shows in none of the checks of one feature.
+    pub fn canvases_lost_by_deleting(&self, features: &[u64]) -> Vec<String> {
+        if self.canvases.iter().all(|c| c.anchor.is_none()) {
+            return Vec::new();
+        }
+        let mut next = self.clone();
+        for id in features {
+            // One an earlier delete took with it is gone already.
+            let _ = next.delete_feature(*id);
+        }
+        self.canvases_losing_sketch(&next)
+    }
+
     /// The face canvas `c` is placed on (its plane is the face, turned over or not), with the
     /// map from that body's own coordinates into `c`'s component frame: the face found as the
     /// plane resolves it, by its exact attachment ([`Document::anchored_face_indices`], every
     /// piece of it) or, on an older design, by its name at the picked point. `None` for a canvas
     /// on any other plane, or when the face is gone.
-    fn canvas_face<'a>(&self, c: &Canvas, state: &'a crate::ModelState) -> Option<(&'a crate::ModelBody, Vec<usize>, crate::Mat)> {
+    pub fn canvas_face<'a>(&self, c: &Canvas, state: &'a crate::ModelState) -> Option<(&'a crate::ModelBody, Vec<usize>, crate::Mat)> {
         if !c.on_face() {
             return None;
         }

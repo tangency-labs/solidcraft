@@ -57,6 +57,10 @@ pub enum DatumFailure {
     /// A reference direction is parallel to the surface's axis: it picks out no direction
     /// round the axis.
     ReferenceAlongAxis,
+    /// The axes of two cylinders are not parallel: no one rule picks a plane that touches both.
+    AxesNotParallel,
+    /// No plane touches both cylinders: one lies inside the other, or they share an axis.
+    NoSharedTangent,
     /// A point lies behind a cone's apex, on the axis's far side from the cone: the cone has no
     /// surface at its height.
     BehindApex,
@@ -121,6 +125,8 @@ impl DatumFailure {
             | Self::PointOnAxis
             | Self::NotCoplanar
             | Self::ReferenceAlongAxis
+            | Self::AxesNotParallel
+            | Self::NoSharedTangent
             | Self::BehindApex
             | Self::ArcLengthNotSolved
             | Self::LengthBelowFloor { .. }
@@ -130,6 +136,8 @@ impl DatumFailure {
 }
 
 impl core::fmt::Display for DatumFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ParallelPlanes => f.write_str("the planes are parallel"),
@@ -154,6 +162,10 @@ impl core::fmt::Display for DatumFailure {
             Self::ReferenceAlongAxis => {
                 f.write_str("the reference direction is parallel to the axis")
             }
+            Self::AxesNotParallel => f.write_str("the cylinders' axes are not parallel"),
+            Self::NoSharedTangent => {
+                f.write_str("no plane touches both cylinders: one lies inside the other")
+            }
             Self::BehindApex => f.write_str("the point is behind the cone's apex"),
             Self::ArcLengthNotSolved => f.write_str("the arc-length solve did not converge"),
             Self::LengthBelowFloor { asked, floor } => write!(
@@ -173,6 +185,8 @@ impl core::fmt::Display for DatumFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a datum construction that refuses with `failure`.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub fn datum(operation: &'static str, failure: DatumFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -214,6 +228,8 @@ mod tests {
         for failure in [
             DatumFailure::ReferenceAlongAxis,
             DatumFailure::BehindApex,
+            DatumFailure::AxesNotParallel,
+            DatumFailure::NoSharedTangent,
             DatumFailure::ArcLengthNotSolved,
         ] {
             let e = SolidError::datum("geom::datum::test", failure);

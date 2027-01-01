@@ -970,6 +970,41 @@ fn a_side_face_of_a_thickened_surface_takes_an_extrude() {
     }
 }
 
+/// Extruding a surface's face with Join to the side the face points to lost that face without a
+/// word, and left an open body with no volume (#11296); to the other side it gave the solid. Both
+/// give the same block now, 30 x 20 x 11. On a surface with a second wall, square to the first, the
+/// block keeps its own faces too: 2300 mm² of block, and of the wall what the block doesn't cover,
+/// all 25 x 20 of it on one side and 14 x 20 on the other.
+#[test]
+fn a_surface_face_extruded_with_join_keeps_its_wall_on_either_side() {
+    let extruded = |points: serde_json::Value, curves: serde_json::Value, distance: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points, "ids": curves}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": 1, "curves": curves, "distance": 20}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"face": [15, 0, 10], "face_body": "Body1", "distance": distance, "direction": "positive", "operation": "join"}),
+        );
+        assert!(timeline_errors(&s).is_empty(), "{distance}: {:?}", timeline_errors(&s));
+        let r = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(r["bodies"].as_array().unwrap().len(), 1, "{distance}: {r}");
+        r["bodies"][0].clone()
+    };
+    for distance in ["11 mm", "-11 mm"] {
+        let block = extruded(json!([[0, 0], [30, 0]]), json!(["l1"]), distance);
+        assert_eq!(block["faces"], 6, "{distance}: {block}");
+        assert_eq!(block["closed"], true, "{distance}: {block}");
+        assert!((block["volume_mm3"].as_f64().unwrap() - 6600.0).abs() < 1e-6, "{distance}: {block}");
+    }
+    for (distance, area) in [("11 mm", 2300.0 + 500.0), ("-11 mm", 2300.0 + 280.0)] {
+        let bent = extruded(json!([[0, 0], [30, 0], [30, 25]]), json!(["l1", "l2"]), distance);
+        assert!((bent["area_mm2"].as_f64().unwrap() - area).abs() < 1e-6, "{distance}: {bent}");
+    }
+}
+
 /// Attaching a sketch to a flat face of a large imported body with many B-spline faces meshed
 /// the whole body twice, at a tenth of the chord the model meshes it at, to find where the point
 /// lies: tens of seconds a click. The capture reads the model's own mesh of the body, which a
@@ -1260,6 +1295,91 @@ fn a_flat_face_of_a_surface_body_holds_a_sketch_that_follows_it() {
         };
         let want = 16.0 * std::f64::consts::PI * 6.0;
         // The loop of edges is picked by points at the box's first height: that patch stays where it is.
+        let heights: &[(Option<&str>, f64)] = if moves { &[(None, 5.0), (Some("12 mm"), 12.0)] } else { &[(None, 5.0)] };
+        let last = heights.last().map_or(5.0, |(_, at)| *at);
+        for &(h, at) in heights {
+            if let Some(h) = h {
+                run(&mut s, "parameters.change", json!({"name": "h", "expression": h}));
+            }
+            assert_eq!(s.model.result(id).unwrap().error, None, "{kind} at {at}");
+            let sketch = s.model.state().sketch(id).unwrap().plane;
+            assert!((sketch.origin.z - at).abs() < 1e-6 && sketch.normal().z.abs() > 1. - 1e-9, "{kind} at {at}: {sketch:?}");
+            let (volume, low, high) = boss(&mut s);
+            assert!((volume - want).abs() < 1e-3 * want, "{kind} at {at}: {volume} vs {want}");
+            let (below, above) = if sketch.normal().z > 0. { (at, at + 6.) } else { (at - 6., at) };
+            assert!((low - below).abs() < 1e-6 && (high - above).abs() < 1e-6, "{kind} at {at}: {low}..{high}");
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.model.result(id).unwrap().error.is_none(), "{kind}: reopened");
+        let (volume, low, high) = boss(&mut reopened);
+        assert!(
+            (volume - want).abs() < 1e-3 * want && ((low - last).abs() < 1e-6 || (high - last).abs() < 1e-6),
+            "{kind}: reopened {volume} {low}..{high}"
+        );
+    }
+}
+
+/// A flat face of a Boundary Surface through a curve network holds a sketch as a Patch's does. Its
+/// face was named from geometry, so Create Sketch refused it ("its history can't tell it apart from
+/// other faces"). Three networks lie at height `h` over the square 0..20: four lines of a loop
+/// (two each way), two parallel lines the same way (the surface between them), and the four
+/// edges round a box's open top. Each face keeps the name it had, `F<feature>:face:0`, now exact; a
+/// sketch picked by a point on it attaches to it, an extrude of a circle of radius 4 from it is a
+/// cylinder of 16π × 6 mm³ standing on the face, and when `h` moves from 5 to 12 mm the sketch
+/// and the cylinder follow the face, after a reopen too. The box's edges are picked by points at
+/// its first height, so that network is checked where it is.
+#[test]
+fn a_flat_face_of_a_boundary_surface_through_a_curve_network_holds_a_sketch_that_follows_it() {
+    type Build = fn(&mut Session) -> Value;
+    fn loop_of_four(s: &mut Session) {
+        for [a, b] in [[[0, 0], [20, 0]], [[20, 0], [20, 20]], [[20, 20], [0, 20]], [[0, 20], [0, 0]]] {
+            run(s, "sketch.line", json!({"points": [a, b]}));
+        }
+        run(s, "sketch.finish", json!({}));
+    }
+    let four: Build = |s| {
+        loop_of_four(s);
+        run(s, "surface.boundary", json!({"sketch": "Loop", "u": ["l1", "l3"], "v": ["l2", "l4"], "body_name": "Sheet"}))
+    };
+    let two: Build = |s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        run(s, "sketch.line", json!({"points": [[0, 20], [20, 20]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.boundary", json!({"sketch": "Loop", "u": ["l1", "l2"], "body_name": "Sheet"}))
+    };
+    let edges: Build = |s| {
+        run(s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "body_name": "Box"}));
+        run(s, "face.delete", json!({"faces": [[10, 10, 5]], "heal": false}));
+        let side = |at: [i32; 3]| json!({"body": "Box", "edges": [at]});
+        let (u, v) = ([side([10, 0, 5]), side([10, 20, 5])], [side([0, 10, 5]), side([20, 10, 5])]);
+        run(s, "surface.boundary", json!({"u": u, "v": v, "body_name": "Sheet"}))
+    };
+    for (kind, build, moves) in [("four curves", four, true), ("two curves", two, true), ("box edges", edges, false)] {
+        let mut s = Session::default();
+        if moves {
+            run(&mut s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "h", "name": "P"}));
+            run(&mut s, "sketch.create", json!({"plane": "P", "name": "Loop"}));
+        }
+        let network = build(&mut s)["feature"].as_u64().unwrap();
+        let faces = run(&mut s, "model.faces", json!({"body": "Sheet"}));
+        assert_eq!(faces["faces"][0]["name"], json!(format!("F{network}:face:0")), "{kind}: {faces}");
+        assert_eq!(faces["faces"][0]["exact"], json!(true), "{kind}: {faces}");
+        let made =
+            s.execute("sketch.create", &json!({"plane": {"face": [10, 10, 5]}, "name": "OnSheet"})).unwrap_or_else(|error| panic!("{kind}: {error}"));
+        assert_eq!(made["attachment"], json!("exact_face"), "{kind}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(id).unwrap().kind else { panic!("not a sketch") };
+        assert!(super::anchor(plane).is_some(), "{kind}: a durable attachment");
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 6, "operation": "new", "body_name": "Boss"}));
+        let boss = |s: &mut Session| {
+            let volume = run(s, "inspect.measure", json!({"bodies": ["Boss"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+            let bounds = s.world_state().unwrap().body("Boss").unwrap().mesh().bounds();
+            (volume, bounds.min.z, bounds.max.z)
+        };
+        let want = 16.0 * std::f64::consts::PI * 6.0;
         let heights: &[(Option<&str>, f64)] = if moves { &[(None, 5.0), (Some("12 mm"), 12.0)] } else { &[(None, 5.0)] };
         let last = heights.last().map_or(5.0, |(_, at)| *at);
         for &(h, at) in heights {

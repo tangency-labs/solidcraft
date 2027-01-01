@@ -52,6 +52,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         | FeatureKind::SheetFlange { .. }
         | FeatureKind::Stitch { form_seam: None, .. }
         | FeatureKind::Remove { .. }
+        | FeatureKind::SplitFace { .. }
         | FeatureKind::TransformFace { .. } => Ok(vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))]),
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => Ok(body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
@@ -95,7 +96,7 @@ pub(super) fn combine_keys(doc: &Document, st: &ModelState, src: &Feature) -> Re
     // The bodies of a feature picked as a tool, by the names it recorded, without repeats, as
     // `resolve_body_inputs` takes them.
     for id in tool_features.iter().filter(|id| doc.feature(id.0).is_some_and(|feature| !feature.suppressed)) {
-        names.extend(st.feature_bodies.get(&id.0).into_iter().flatten().map(String::as_str));
+        names.extend(st.feature_bodies.get(&id.0).into_iter().flat_map(|list| list.iter()).map(String::as_str));
     }
     Ok(vec![None; names.len()])
 }
@@ -194,7 +195,8 @@ pub fn pattern_member_catalogue_at(
     copier: Option<usize>,
 ) -> Result<crate::PatternCatalogue> {
     let vals = doc.evaluation_values();
-    let sources = super::PatternSources { features, bodies, placements, seed: None, copier, closed_path: None };
+    let path_names = super::pattern_path_names(copier.and_then(|i| doc.features.get(i)), pattern);
+    let sources = super::PatternSources { features, bodies, placements, seed: None, path_names, copier, closed_path: None };
     let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();

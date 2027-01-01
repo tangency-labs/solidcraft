@@ -1488,10 +1488,11 @@ fn smooth_fitted(raw: &Raw, mode: Fit, held: &[CurveKind]) -> Result<Vec<Fitted>
 
 /// A fingerprint of everything a chain offset's rebuild reads ([`Sketch::rebuild_fit`]): the
 /// plain offset, bit for bit (the source's exact pieces, the distance, the corners between them),
-/// how many sources it runs over, the forms of the curves it holds, and the tolerance and work
+/// how many sources it runs over, the forms of the curves it holds, whether they hold a short piece
+/// (`short`, [`Sketch::holds_short_piece`]), and the tolerance and work
 /// budget the fit is certified with. Two 64-bit hashes, seeded apart, as the profile cache keys
 /// its islands.
-fn rebuild_key(raw: &Raw, sources: usize, held: &[CurveKind]) -> u128 {
+fn rebuild_key(raw: &Raw, sources: usize, held: &[CurveKind], short: bool) -> u128 {
     use std::hash::{Hash, Hasher};
     let mut h = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
     1u8.hash(&mut h[1]);
@@ -1514,7 +1515,7 @@ fn rebuild_key(raw: &Raw, sources: usize, held: &[CurveKind]) -> u128 {
                 Kind::Circle { center, radius, ccw } => (2u8, bits(*center), radius.to_bits(), *ccw).hash(x),
             }
         }
-        held.len().hash(x);
+        (held.len(), short).hash(x);
         for kind in held {
             std::mem::discriminant(kind).hash(x);
             if let CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } = kind {
@@ -1970,32 +1971,59 @@ impl Sketch {
         // The rebuild that follows (the solve after the command) fits the curve in the form it
         // was made in, which is this very fit: it finds it here instead of certifying it again.
         let held = curves.iter().filter_map(|c| self.curves.get(*c)).map(|c| c.kind.clone()).collect::<Vec<_>>();
-        rebuilt::put(rebuild_key(&raw, 1, &held), &std::sync::Arc::new(fitted));
+        rebuilt::put(rebuild_key(&raw, 1, &held, self.holds_short_piece(&held)), &std::sync::Arc::new(fitted));
         Ok(curves)
     }
 
     /// Offset a chain of curves (oriented, in order) that includes free-form curves: every
     /// piece's normal offset, joined round the chain's corners by arcs and trimmed where it
     /// folds or crosses. The result is ordinary curves, not linked to the chain.
+    ///
+    /// Pieces too short to offset are left out ([`Sketch::offset_joined`]) where the chain cannot be
+    /// offset with them, or where that gives the same curves. They depend on the distance, so an
+    /// offset that got other curves without them could not follow a larger one.
     pub fn offset_freeform_chain(&mut self, order: &[(usize, bool)], distance: f64) -> Result<Vec<usize>> {
-        let raw = match Raw::chain(self, order, distance) {
-            Ok(raw) => raw,
-            Err(error) => return self.offset_joined(order, distance).ok_or(error),
+        let mut without = self.clone();
+        let Some(joined) = without.offset_joined(order, distance) else {
+            return self.offset_whole_chain(order, distance);
         };
+        let mut with = self.clone();
+        let other = match with.offset_whole_chain(order, distance) {
+            Ok(whole) => {
+                let kinds = |sk: &Sketch, curves: &[usize]| {
+                    curves.iter().map(|c| sk.curves.get(*c).map(|c| std::mem::discriminant(&c.kind))).collect::<Vec<_>>()
+                };
+                if kinds(&with, &whole) == kinds(&without, &joined) { None } else { Some(whole) }
+            }
+            Err(_) => None,
+        };
+        match other {
+            Some(whole) => {
+                *self = with;
+                Ok(whole)
+            }
+            None => {
+                *self = without;
+                Ok(joined)
+            }
+        }
+    }
+
+    /// [`Sketch::offset_freeform_chain`] with every piece of the chain, however short.
+    fn offset_whole_chain(&mut self, order: &[(usize, bool)], distance: f64) -> Result<Vec<usize>> {
+        let raw = Raw::chain(self, order, distance)?;
         let us = samples(&raw);
         match self.add_trimmed_offset(&raw, &us, false, None) {
             Ok(curves) => Ok(curves),
             Err(Trim::NothingToTrim) => Err(bad("offset chain produced nothing")),
-            Err(Trim::Failed(error)) => match self.offset_joined(order, distance) {
-                Some(curves) => Ok(curves),
-                None => Err(explain(self, order, &raw, &us, distance, error)),
-            },
+            Err(Trim::Failed(error)) => Err(explain(self, order, &raw, &us, distance, error)),
         }
     }
 
-    /// The offset of a chain that cannot be offset as it is, with the pieces too short to offset
-    /// joined to their neighbours ([`join_short_pieces`]). Only tried then, so every offset that is
-    /// made without it stays as it is.
+    /// The offset of a chain with the pieces too short to offset joined to their neighbours
+    /// ([`join_short_pieces`]); `None` where it has none. Kept, such a piece gives the offset nodes
+    /// that nearly coincide and a kink there, and a body made from it an edge as short that no
+    /// Fillet can follow (tangency-labs/solidcraft#44426).
     fn offset_joined(&mut self, order: &[(usize, bool)], distance: f64) -> Option<Vec<usize>> {
         let raw = Raw::joined(self, order, distance)?;
         self.add_trimmed_offset(&raw, &samples(&raw), false, None).ok()
@@ -2153,7 +2181,7 @@ impl Sketch {
         // A rebuild reads nothing but the plain offset and the forms of the curves it holds: a
         // solve that changed neither (every solve of a sketch that holds the offset runs this)
         // looks the fit up instead of certifying it again.
-        let key = rebuild_key(&raw, order.len(), &held);
+        let key = rebuild_key(&raw, order.len(), &held, self.holds_short_piece(&held));
         if let Some(fitted) = rebuilt::get(key) {
             return self.move_chain_outputs(record, &fitted);
         }
@@ -2174,7 +2202,7 @@ impl Sketch {
                     self.curve_index(id).and_then(|c| self.curves.get(c)).map(|c| c.kind.clone()).ok_or_else(|| bad("an offset output vanished"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let moved = rebuild_key(&raw, order.len(), &now);
+            let moved = rebuild_key(&raw, order.len(), &now, self.holds_short_piece(&now));
             if moved != key {
                 rebuilt::put(moved, &fitted);
             }
@@ -2232,6 +2260,13 @@ impl Sketch {
             Ok(found) => found,
             Err(error) => return joined().map(|fitted| (fitted, false)).ok_or(error),
         };
+        // An offset made without its short pieces stays without them. One that holds them, from a
+        // design saved before they were left out, keeps them, and with them its points and edges.
+        if !self.holds_short_piece(held)
+            && let Some(fitted) = joined()
+        {
+            return Ok((fitted, false));
+        }
         let exact = self.kept_curves(raw, &us, &crossings, Fit::Exact, held);
         let fitted = match exact {
             Ok(fitted) if matches(&fitted, true) => fitted,
@@ -2250,6 +2285,18 @@ impl Sketch {
             }
         };
         Ok((fitted, false))
+    }
+
+    /// Whether one of the curves an offset holds has two neighbouring points as near to each other
+    /// as the ends of a piece too short to offset.
+    fn holds_short_piece(&self, held: &[CurveKind]) -> bool {
+        held.iter().any(|kind| {
+            let CurveKind::Spline { pts, .. } = kind else { return false };
+            pts.windows(2).any(|pair| {
+                let [Some(p), Some(q)] = [pair.first(), pair.get(1)].map(|i| i.and_then(|i| self.points.get(*i))) else { return false };
+                p.pos.dist(q.pos) <= SHORT
+            })
+        })
     }
 
     /// Move the curves of a chain offset to its rebuilt `fitted` curves, in order.
@@ -2373,9 +2420,21 @@ impl Sketch {
         }
         let mut unused = unused.into_inner();
         if !unused.is_empty() {
-            // Patterns, groups, links and the 3D constraints name their points by id.
-            let named = format!("{:?}{:?}{:?}{:?}", self.patterns, self.groups, self.links, self.wire_constraints);
-            unused.retain(|p| self.points.get(*p).is_some_and(|point| !named.contains(&format!("{:?}", point.id))));
+            // Patterns, groups and the 3D constraints name this sketch's points by id; a link's own
+            // points carry the link. A link's source may name a point of another sketch.
+            let mut named = std::collections::BTreeSet::new();
+            for pattern in &self.patterns {
+                named.extend(pattern.entities.iter().map(String::as_str));
+                if let crate::pattern::SketchPatternKind::Circular { center, .. } = &pattern.kind {
+                    named.insert(center);
+                }
+                named.extend(pattern.instances.iter().flat_map(|i| &i.points).flat_map(|(from, to)| [from.as_str(), to.as_str()]));
+            }
+            for group in &self.groups {
+                named.extend(group.points.iter().map(|(point, _)| point.as_str()).chain(group.loose.iter().map(String::as_str)));
+            }
+            named.extend(self.wire_constraints.iter().flat_map(|c| c.kind.wires()));
+            unused.retain(|p| self.points.get(*p).is_some_and(|point| point.link.is_none() && !named.contains(point.id.as_str())));
         }
         let unused: Vec<usize> = unused.into_iter().collect();
         self.remove_points(&unused);
@@ -2724,9 +2783,9 @@ mod tests {
             CurveKind::Spline { pts, .. } => pts.clone(),
             _ => panic!("the offset is a spline"),
         };
-        // Two nodes more than the fit needs, as after a shape that needed them.
+        // Three nodes more than the fit needs, as after a shape that needed them.
         let at = sk.points[nodes(&sk)[1]].pos;
-        let extra = [sk.add_point(at, None).unwrap(), sk.add_point(at, None).unwrap()];
+        let extra = [(); 3].map(|()| sk.add_point(at, None).unwrap());
         let ids = extra.map(|p| sk.points[p].id.clone());
         let mut longer = nodes(&sk);
         let last = longer.pop().unwrap();
@@ -2738,13 +2797,29 @@ mod tests {
         let count = sk.points.len();
         sk.refresh_freeform_chain_offsets().unwrap();
         assert_eq!(sk.points.len(), count, "a rebuild renumbers no point");
-        assert!(extra.iter().all(|p| !nodes(&sk).contains(p)), "the fit needs neither");
+        assert!(extra.iter().all(|p| !nodes(&sk).contains(p)), "the fit needs none of them");
         sk.add_constraint(crate::ConstraintKind::Distance { p: 0, q: extra[1], value: 5.0 }, None).unwrap();
-        let (kept, drawn, constraints) = (sk.points[extra[1]].clone(), shape(&sk, output), sk.constraints.len());
+        // A 3D constraint names the third. A link to a point of another sketch, which has the first
+        // one's id there, does not use it.
+        let held = crate::wire_solve::WirePoint { wire: ids[2].clone(), index: 0 };
+        sk.wire_constraints.push(crate::wire_solve::WireConstraint {
+            id: "w1".into(),
+            kind: crate::wire_solve::WireConstraintKind::Fix { p: held, at: cad_values::Vec3::ZERO, exprs: None },
+            param: None,
+            driven: false,
+            driven_param: None,
+        });
+        sk.links.push(crate::link::Link::new(
+            "k1".into(),
+            crate::link::LinkKind::Project,
+            crate::link::LinkSource::SketchPoint { sketch: 1, point: ids[0].clone() },
+        ));
+        let kept = [1, 2].map(|i| sk.points[extra[i]].clone());
+        let (drawn, constraints) = (shape(&sk, output), sk.constraints.len());
         assert_eq!(sk.drop_offset_leftovers(), [extra[0]]);
         assert_eq!(sk.points.len(), count - 1);
         assert!(sk.points.iter().all(|p| p.id != ids[0]));
-        assert!(sk.points.contains(&kept), "the point with a dimension stays");
+        assert!(kept.iter().all(|p| sk.points.contains(p)), "the points with a dimension and a 3D constraint stay");
         assert_eq!(sk.constraints.len(), constraints);
         assert_eq!(shape(&sk, output), drawn, "the offset stays as it is");
         assert!(sk.drop_offset_leftovers().is_empty());
@@ -3011,6 +3086,74 @@ mod tests {
                 check(&sk, 0.9 * d);
             }
         }
+    }
+
+    /// tangency-labs/solidcraft#44426: the offset of that outline has no piece as short as the
+    /// outline's, at 0.8 mm either, where one that keeps them can be made. That stays so when a solve
+    /// changes nothing and at another distance. An offset saved with its short pieces keeps them, so
+    /// a design that uses its points and edges stays as it is.
+    #[test]
+    fn an_offset_leaves_out_the_pieces_too_short_to_offset() {
+        let shortest =
+            |sk: &Sketch, curve: usize| sk.exact_pieces(curve).iter().map(|s| s.point_at(0.0).dist(s.point_at(1.0))).fold(f64::INFINITY, f64::min);
+        let (outline, chain, _) = outline_with_short_pieces(1e-10);
+        for d in [0.3, 0.8, -0.8, 2.0] {
+            let mut sk = outline.clone();
+            let curves = sk.offset_freeform_chain(&chain, d).unwrap();
+            assert!(shortest(&sk, curves[0]) > 0.01, "{d}: {}", shortest(&sk, curves[0]));
+            sk.record_freeform_chain_offset(&chain, &curves, d).unwrap();
+            let before = shape(&sk, curves[0]);
+            sk.refresh_freeform_chain_offsets().unwrap();
+            assert_eq!(shape(&sk, curves[0]), before, "{d}");
+            for k in [1.01, 0.9, 1.0] {
+                sk.freeform_chain_offsets[0].distance = k * d;
+                sk.refresh_freeform_chain_offsets().unwrap();
+                assert!(shortest(&sk, curves[0]) > 0.01, "{k} * {d}: {}", shortest(&sk, curves[0]));
+            }
+        }
+        for d in [0.8, -0.8] {
+            let mut sk = outline.clone();
+            let raw = Raw::chain(&sk, &chain, d).unwrap();
+            let Ok(curves) = sk.add_trimmed_offset(&raw, &samples(&raw), false, None) else { panic!("{d}") };
+            assert!(shortest(&sk, curves[0]) < 1e-4, "{d}: {}", shortest(&sk, curves[0]));
+            sk.record_freeform_chain_offset(&chain, &curves, d).unwrap();
+            let before = shape(&sk, curves[0]);
+            sk.refresh_freeform_chain_offsets().unwrap();
+            assert_eq!(shape(&sk, curves[0]), before, "{d}");
+            for k in [1.01, 0.9] {
+                sk.freeform_chain_offsets[0].distance = k * d;
+                sk.refresh_freeform_chain_offsets().unwrap();
+                assert!(shortest(&sk, curves[0]) < 1e-4, "{k} * {d}: {}", shortest(&sk, curves[0]));
+            }
+        }
+    }
+
+    /// A piece of 0.0002 mm that stands at an angle between two smooth ones. How far it may be left
+    /// out depends on the distance, and with it the offset has other curves than without: it is made
+    /// with it, so that it follows a larger distance.
+    #[test]
+    fn an_offset_with_a_short_piece_at_an_angle_follows_a_larger_distance() {
+        let (t, x) = (2e-4, 10.0);
+        let (sk, mut order) = chain_of(&[
+            [(0.0, 0.0), (3.0, 1.0), (7.0, 1.0), (x, 1.0)],
+            [(x, 1.0), (x + 0.3 * t, 1.0 + 0.2 * t), (x + 0.6 * t, 1.0 + 0.4 * t), (x + 0.9 * t, 1.0 + 0.6 * t)],
+            [(x + 0.9 * t, 1.0 + 0.6 * t), (13.0, 1.0 + 0.6 * t), (17.0, 1.0), (20.0, 0.0)],
+            [(20.0, 0.0), (20.0, -9.0), (0.0, -9.0), (0.0, 0.0)],
+        ]);
+        order.pop();
+        assert!(Raw::joined(&sk, &order, 1.0).is_some() && Raw::joined(&sk, &order, 12.0).is_none());
+        let mut followed = 0;
+        for d in [6.0, 9.0, 12.0, -6.0, -9.0, -12.0_f64] {
+            let made = sk.clone().offset_whole_chain(&order, d).is_ok();
+            let mut sk = sk.clone();
+            let curves = sk.offset_freeform_chain(&order, d.signum()).unwrap();
+            sk.record_freeform_chain_offset(&order, &curves, d.signum()).unwrap();
+            sk.freeform_chain_offsets[0].distance = d;
+            let moved = sk.refresh_freeform_chain_offsets();
+            assert!(moved.is_ok() || !made, "{d}: {moved:?}");
+            followed += usize::from(moved.is_ok());
+        }
+        assert!(followed >= 3, "{followed}");
     }
 
     /// A piece of 0.00007 mm that runs backwards between two smooth ones: the chain cannot even be
