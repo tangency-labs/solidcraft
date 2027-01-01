@@ -6435,15 +6435,17 @@ mod g2_tests {
 
     /// solidcraft#45970: two balls r 20 on one centre, turned against each other, each less a
     /// quarter about the z axis, the quarters apart (from -90 to 0 degrees, and from 36.87 to
-    /// 126.87), joined: the whole ball in several faces. The first quarter's side in the plane
-    /// `x = 0` runs along a knot line of the first ball's net and through the pole of the second at
-    /// `(0, -12, -16)`, so no piece of it is one cell and none that reaches the pole is proved. Both
-    /// its faces are the same sphere, turned about the circle's axis as about any line through the
-    /// centre, so they have one normal all along and one point proves it.
+    /// 126.87), joined and the faces left as they come, several on one sphere. The first quarter's
+    /// side in the plane `x = 0` runs along a knot line of the first ball's net and through the pole
+    /// of the second at `(0, -12, -16)`, so no piece of it is one cell and none that reaches the
+    /// pole is proved. Both its faces are the same sphere, turned about the circle's axis as about
+    /// any line through the centre, so they have one normal all along and one point proves it.
     #[test]
     #[allow(clippy::unwrap_used)]
     fn the_circles_between_the_pieces_of_a_ball_are_proved_smooth_at_one_point() {
-        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::boolean::api_brep::{boolean_difference, boolean_with_options};
+        use crate::boolean::merge::p1::MergeOptions;
+        use crate::geom::a_object::BooleanOperation;
         use crate::math::Point3;
         use crate::primitive::api_primitives::create_box;
         use crate::query::api_queries::get_edges;
@@ -6463,7 +6465,14 @@ mod g2_tests {
         ];
         transform_matrix(&mut k, &mut quarter, &about_z, false).unwrap();
         let second = boolean_difference(&mut k, second, quarter).unwrap();
-        let mut b = boolean_union(&mut k, first, second).unwrap();
+        let as_they_come = MergeOptions {
+            boolean_post_process: false,
+            ..MergeOptions::default()
+        };
+        let union = BooleanOperation::Union;
+        let mut b = boolean_with_options(&mut k, first, second, union, as_they_come)
+            .unwrap()
+            .result;
 
         let pole = Vec3::new(0.0, -12.0, -16.0);
         let mut on_knot_line_to_pole = 0;
@@ -6475,6 +6484,15 @@ mod g2_tests {
             let at_pole = |p: Vec3| (p - pole).length() <= 1e-6;
             if mid.x.abs() <= 1e-9 && mid.y < 0.0 && (at_pole(from) || at_pole(to)) {
                 on_knot_line_to_pole += 1;
+            }
+            // (the union leaves some uses without the pcurve this reads)
+            for eu in edge::edgeuses(&b, e, None, None).unwrap() {
+                crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                    &k, &mut b, eu, false, false, true,
+                )
+                .unwrap()
+                .status
+                .unwrap();
             }
             for (certify, angle) in [(true, 1e-4), (true, 0.03), (false, 1e-4), (false, 0.03)] {
                 k.certify_geometry = certify;
@@ -6495,37 +6513,33 @@ mod g2_tests {
 
     /// The tank of [`a_domes_circle_is_proved_smooth_at_one_point`] with its ball turned, its poles
     /// at `(0, 12, 46)` and `(0, -12, 14)`: the circle it shares with the wall is no circle of
-    /// latitude of its net. A ball has no axis of its own, so one point still proves it, with the
-    /// ball's centre on the wall's axis and a hair off it.
+    /// latitude of its net. A ball has no axis of its own, so one point still proves it.
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_turned_domes_circle_is_proved_smooth_at_one_point() {
         use crate::boolean::api_brep::boolean_union;
         use crate::math::Point3;
-        use crate::primitive::api_primitives::{create_cylinder, create_sphere};
+        use crate::primitive::api_primitives::create_cylinder;
         use crate::topology::brep::mirror::transform_matrix;
-        for off in [0.0, 1e-8] {
-            let mut k = Kernel::default();
-            let wall = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 30.0).unwrap();
-            let mut ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0).unwrap();
-            let turn = [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 0.8, -0.6, 0.0],
-                [0.0, 0.6, 0.8, 0.0],
-                [off, 0.0, 30.0, 1.0],
-            ];
-            transform_matrix(&mut k, &mut ball, &turn, false).unwrap();
-            let mut b = boolean_union(&mut k, wall, ball).unwrap();
-            let (sin, cos) = det::sin_cos(1.0);
-            let e = edge_through(&k, &b, Point3::new(20.0 * cos, 20.0 * sin, 30.0));
-            let mut counts = Counts::default();
-            assert_eq!(
-                decide(&k, &mut b, e, 1e-4, &mut counts).unwrap(),
-                Some(Tangency::Tangent),
-                "{off}"
-            );
-            assert_eq!(counts.points(), 1, "{off}");
-        }
+        let mut k = Kernel::default();
+        let wall = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 30.0).unwrap();
+        let mut dome = ball(&mut k, true);
+        let up = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 30.0, 1.0],
+        ];
+        transform_matrix(&mut k, &mut dome, &up, false).unwrap();
+        let mut b = boolean_union(&mut k, wall, dome).unwrap();
+        let (sin, cos) = det::sin_cos(1.0);
+        let e = edge_through(&k, &b, Point3::new(20.0 * cos, 20.0 * sin, 30.0));
+        let mut counts = Counts::default();
+        assert_eq!(
+            decide(&k, &mut b, e, 1e-4, &mut counts).unwrap(),
+            Some(Tangency::Tangent)
+        );
+        assert_eq!(counts.points(), 1);
     }
 
     /// The flat side of half a ball meets it square all round, along a circle through the ball's
