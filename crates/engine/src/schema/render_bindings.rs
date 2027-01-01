@@ -20,28 +20,7 @@ fn no_change() -> Value {
     serde_json::json!({})
 }
 
-/// `set`: changes to the setup, as `render.settings.set` takes them. `patched_settings` in
-/// `cmd/render.rs` refuses anything but an object of at most 13 fields, with its own message.
-/// The fields of a render setup, as `render.settings.get` gives them. A `set` patch may give up
-/// to 13 of them; `patched_settings` reads the patched setup as a `RenderSetup`, which refuses any
-/// other key.
-#[doc(hidden)]
-pub const SETUP_FIELDS: &[&str] = &[
-    "backend",
-    "mode",
-    "camera",
-    "width",
-    "height",
-    "format",
-    "exposure_ev",
-    "environment_rotation",
-    "environment_intensity",
-    "background",
-    "job",
-    "surfaces",
-    "optics",
-    "stage",
-];
+pub use super::render_settings::SETUP_FIELDS;
 
 /// Each setup field, without its own schema: `patched_settings` checks the values.
 fn setup_properties() -> serde_json::Map<String, Value> {
@@ -50,11 +29,11 @@ fn setup_properties() -> serde_json::Map<String, Value> {
 
 fn set_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Changes to the setup made with the binding, as `render.settings.set` takes them: at most 13 of the setup's fields. Default: none.",
+        "description": "Changes to the setup made with the binding, as `render.settings.set` takes them: only saved setup fields. Default: none.",
         "type": "object",
         "properties": setup_properties(),
         "additionalProperties": false,
-        "maxProperties": 13,
+        "maxProperties": SETUP_FIELDS.len(),
         "default": {}
     })
 }

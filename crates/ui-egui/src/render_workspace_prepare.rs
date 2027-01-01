@@ -4,6 +4,36 @@ use crate::SolveApp;
 use egui::Context;
 use serde_json::{Value, json};
 use solidcraft_engine::render_preparation::Kind;
+use std::collections::BTreeMap;
+
+// A study can change the displayed frame without editing the document or moving
+// an occurrence in the design. Keep the same checks for live, deferred and queued stills.
+#[derive(Clone)]
+pub(super) struct Pose {
+    moves: BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    exploded: BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    drag: BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    flexible: Option<Vec<solidcraft_engine::doc::joints::PlacedPose>>,
+}
+
+impl Pose {
+    pub(super) fn of(s: &solidcraft_engine::Session) -> Self {
+        Self { moves: s.pending_moves.clone(), exploded: s.exploded.clone(), drag: s.drag_moves().clone(), flexible: s.pending_poses.clone() }
+    }
+
+    pub(super) fn current(&self, s: &solidcraft_engine::Session) -> bool {
+        fn same_moves(a: &BTreeMap<u64, solidcraft_engine::doc::Mat>, b: &BTreeMap<u64, solidcraft_engine::doc::Mat>) -> bool {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((ka, a), (kb, b))| ka == kb && a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()))
+        }
+        same_moves(&self.moves, &s.pending_moves)
+            && same_moves(&self.exploded, &s.exploded)
+            && same_moves(&self.drag, s.drag_moves())
+            && self.flexible == s.pending_poses
+    }
+}
 
 pub(crate) fn enabled(app: &SolveApp) -> bool {
     !cfg!(target_arch = "wasm32") && app.apply_off_thread.is_some()
@@ -16,7 +46,6 @@ mod native {
     use solidcraft_engine::render::job::CancelToken;
     use solidcraft_engine::render_preparation::{Prepared, finish_retained, prepare};
     use solidcraft_engine::schema::ParamCheck;
-    use std::collections::BTreeMap;
     use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
     use std::sync::{Arc, Weak};
 
@@ -55,8 +84,7 @@ mod native {
         model: Weak<solidcraft_engine::doc::ModelState>,
         revision: u64,
         camera: (solidcraft_viewport::UpAxis, [u64; 8]),
-        moves: BTreeMap<u64, solidcraft_engine::doc::Mat>,
-        exploded: BTreeMap<u64, solidcraft_engine::doc::Mat>,
+        pose: Pose,
         visibility: Value,
         shot: String,
         visual: Value,
@@ -66,12 +94,6 @@ mod native {
         let c = app.cam;
         (c.up, [c.target.x, c.target.y, c.target.z, c.yaw, c.pitch, c.roll, c.distance, c.fov].map(f64::to_bits))
     }
-    fn same_moves(a: &BTreeMap<u64, solidcraft_engine::doc::Mat>, b: &BTreeMap<u64, solidcraft_engine::doc::Mat>) -> bool {
-        a.len() == b.len()
-            && a.iter()
-                .zip(b)
-                .all(|((ka, a), (kb, b))| ka == kb && a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()))
-    }
     impl Guard {
         fn new(app: &SolveApp) -> Self {
             Self {
@@ -80,8 +102,7 @@ mod native {
                 model: Arc::downgrade(&app.session.model.state()),
                 revision: app.session.revision,
                 camera: camera(app),
-                moves: app.session.pending_moves.clone(),
-                exploded: app.session.exploded.clone(),
+                pose: Pose::of(&app.session),
                 visibility: json!(app.session.visibility),
                 shot: app.render_workspace.view.name.clone(),
                 visual: super::super::ribbon::final_visual(app),
@@ -94,8 +115,7 @@ mod native {
                 && self.revision == app.session.revision
                 && !app.session.model.is_stale()
                 && self.camera == camera(app)
-                && same_moves(&self.moves, &app.session.pending_moves)
-                && same_moves(&self.exploded, &app.session.exploded)
+                && self.pose.current(&app.session)
                 && self.visibility == json!(app.session.visibility)
                 && self.shot == app.render_workspace.view.name
                 && self.visual == super::super::ribbon::final_visual(app)
@@ -370,7 +390,7 @@ mod native {
             .map_err(|error| error.to_string())?;
         // Only create the heavy source after a worker exists. Failed OS thread
         // creation therefore drops no scratch Session on the window.
-        let mut snapshot = app.session.scratch();
+        let mut snapshot = app.session.drawn_copy();
         snapshot.param_check = pending.level;
         let input = PreparationInput {
             snapshot,
@@ -638,8 +658,7 @@ mod native {
             document: Weak<solidcraft_engine::doc::Document>,
             model: Weak<solidcraft_engine::doc::ModelState>,
             revision: u64,
-            moves: BTreeMap<u64, solidcraft_engine::doc::Mat>,
-            exploded: BTreeMap<u64, solidcraft_engine::doc::Mat>,
+            pose: Pose,
             context: Value,
         }
         impl Source {
@@ -659,8 +678,7 @@ mod native {
                     document: Arc::downgrade(&s.doc),
                     model: Arc::downgrade(&s.model.state()),
                     revision: s.revision,
-                    moves: s.pending_moves.clone(),
-                    exploded: s.exploded.clone(),
+                    pose: Pose::of(s),
                     context: Self::context(s),
                 }
             }
@@ -670,8 +688,7 @@ mod native {
                     && self.model.ptr_eq(&Arc::downgrade(&s.model.state()))
                     && self.revision == s.revision
                     && !s.model.is_stale()
-                    && same_moves(&self.moves, &s.pending_moves)
-                    && same_moves(&self.exploded, &s.exploded)
+                    && self.pose.current(s)
                     && self.context == Self::context(s)
             }
         }

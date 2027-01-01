@@ -604,7 +604,7 @@ pub struct EnvironmentApplyParams {
     #[schemars(with = "String")]
     pub name: Option<String>,
     /// Changes to the setup before the HDR is added, as `render.settings.set` takes them: an
-    /// object of at most 15 of the setup's fields. The setup must render with the CPU raytracer
+    /// object of at most 16 of the setup's fields. The setup must render with the CPU raytracer
     /// or the GPU path tracer. Default: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "set_schema")]
@@ -1024,7 +1024,7 @@ pub struct StudioPrepareParams {
     #[schemars(schema_with = "optional_name_schema")]
     pub name: Option<String>,
     /// Changes to the setup before the rig is projected, as `render.settings.set` takes them: an
-    /// object of at most 15 of the setup's fields. Only with `name`; the setup must render with
+    /// object of at most 16 of the setup's fields. Only with `name`; the setup must render with
     /// the CPU raytracer. Default: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "set_schema")]
@@ -1198,7 +1198,7 @@ pub struct StudioApplyParams {
     #[schemars(with = "String")]
     pub name: Option<String>,
     /// Changes to the setup before the rig is added, as `render.settings.set` takes them: an
-    /// object of at most 15 of the setup's fields. The setup must render with the CPU raytracer
+    /// object of at most 16 of the setup's fields. The setup must render with the CPU raytracer
     /// or the GPU path tracer. Default: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "set_schema")]

@@ -12,7 +12,7 @@ fn patch() -> Value {
 }
 
 fn set_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type": "object", "maxProperties": 13, "default": {}})
+    json_schema!({"type": "object", "maxProperties": super::render_settings::SETUP_FIELDS.len(), "default": {}})
 }
 
 fn margin() -> f64 {
@@ -36,7 +36,7 @@ pub struct GroundParams {
     /// The render setup, saved or new.
     pub name: String,
     /// Changes to the setup before the ground is fitted, as `render.settings.set` takes them:
-    /// an object of at most 13 setup fields. Default: none.
+    /// an object of at most 16 setup fields. Default: none.
     #[serde(default = "patch")]
     #[schemars(schema_with = "set_schema")]
     pub set: Value,
@@ -69,7 +69,7 @@ pub struct BackdropParams {
     /// The render setup, saved or new.
     pub name: String,
     /// Changes to the setup before the backdrop is fitted, as `render.settings.set` takes them:
-    /// an object of at most 13 setup fields. Default: none.
+    /// an object of at most 16 setup fields. Default: none.
     #[serde(default = "patch")]
     #[schemars(schema_with = "set_schema")]
     pub set: Value,
@@ -104,7 +104,7 @@ pub struct ClearParams {
     /// The saved render setup. A name that no setup has is refused.
     pub name: String,
     /// Changes to the setup made with the removal, as `render.settings.set` takes them:
-    /// an object of at most 13 setup fields. Default: none.
+    /// an object of at most 16 setup fields. Default: none.
     #[serde(default = "patch")]
     #[schemars(schema_with = "set_schema")]
     pub set: Value,

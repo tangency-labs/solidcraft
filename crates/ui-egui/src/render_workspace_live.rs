@@ -28,20 +28,19 @@ struct Identity {
     document: Weak<Document>,
     revision: u64,
     model: Weak<solidcraft_engine::doc::ModelState>,
-    moves: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    pose: super::prepare::Pose,
     visibility: u64,
     shot: String,
     request: Value,
 }
 impl Identity {
-    fn same(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.document, &other.document)
-            && self.revision == other.revision
-            && Weak::ptr_eq(&self.model, &other.model)
-            && self.moves == other.moves
-            && self.visibility == other.visibility
-            && self.shot == other.shot
-            && self.request == other.request
+    fn current_scene(&self, app: &SolveApp) -> bool {
+        Weak::ptr_eq(&self.document, &Arc::downgrade(&app.session.doc))
+            && self.revision == app.session.revision
+            && Weak::ptr_eq(&self.model, &Arc::downgrade(&app.session.model.state()))
+            && self.pose.current(&app.session)
+            && self.visibility == visibility(app)
+            && self.shot == app.render_workspace.view.name
     }
 }
 
@@ -124,13 +123,21 @@ impl State {
         self.picture = None;
         self.error = None;
     }
-    fn observe(&mut self, identity: Identity, now: f64) {
-        if self.identity.as_ref().is_some_and(|old| old.same(&identity)) {
+    fn observe(&mut self, app: &SolveApp, request: Value, now: f64) {
+        if self.identity.as_ref().is_some_and(|old| old.current_scene(app) && old.request == request) {
             return;
         }
         self.cancel_work();
         self.generation = self.generation.saturating_add(1);
-        self.identity = Some(identity);
+        self.identity = Some(Identity {
+            document: Arc::downgrade(&app.session.doc),
+            revision: app.session.revision,
+            model: Arc::downgrade(&app.session.model.state()),
+            pose: super::prepare::Pose::of(&app.session),
+            visibility: visibility(app),
+            shot: app.render_workspace.view.name.clone(),
+            request,
+        });
         self.due = now + EDIT_DELAY_SECONDS;
         self.attempted = false;
         self.error = None;
@@ -375,7 +382,7 @@ fn target(request: &Value) -> u32 {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn capture(app: &SolveApp, identity: &Identity, generation: u64) -> Result<Pending, String> {
-    let mut owner = app.session.scratch();
+    let mut owner = app.session.drawn_copy();
     let request = identity.request.clone();
     let revision = identity.revision;
     let target = target(&request);
@@ -449,16 +456,7 @@ fn tick_at(app: &mut SolveApp, ctx: &Context, now: f64) {
     }
     let request = request(app);
     app.render_workspace.beads = super::shown_beads(app);
-    let identity = Identity {
-        document: Arc::downgrade(&app.session.doc),
-        revision: app.session.revision,
-        model: Arc::downgrade(&app.session.model.state()),
-        moves: app.session.pending_moves.clone(),
-        visibility: visibility(app),
-        shot: app.render_workspace.view.name.clone(),
-        request: request.as_ref().cloned().unwrap_or_else(|error| json!({"error":error})),
-    };
-    state.observe(identity, now);
+    state.observe(app, request.as_ref().cloned().unwrap_or_else(|error| json!({"error":error})), now);
     let suspended = app.render_workspace.view.live_paused
         || ribbon::busy(app)
         || app.render_workspace.view.result
@@ -579,11 +577,7 @@ fn picture_current(app: &SolveApp) -> bool {
     enabled(app)
         && state.picture.as_ref().is_some_and(|picture| picture.generation == state.generation)
         && state.error.is_none()
-        && Weak::ptr_eq(&identity.document, &Arc::downgrade(&app.session.doc))
-        && identity.revision == app.session.revision
-        && Weak::ptr_eq(&identity.model, &Arc::downgrade(&app.session.model.state()))
-        && identity.moves == app.session.pending_moves
-        && identity.visibility == visibility(app)
+        && identity.current_scene(app)
         && identity.request.pointer("/settings/camera") == Some(&json!(app.cam))
         && identity.request.pointer("/settings/width").and_then(Value::as_u64) == Some(u64::from(width))
         && identity.request.pointer("/settings/height").and_then(Value::as_u64) == Some(u64::from(height))

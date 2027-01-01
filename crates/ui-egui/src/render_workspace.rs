@@ -68,6 +68,9 @@ fn is_gpu_image_executor(id: &str) -> bool {
     id == "gpu-path" || id == solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID
 }
 
+#[path = "render_workspace_poses.rs"]
+pub(crate) mod poses;
+
 #[path = "render_workspace_prepare.rs"]
 pub(crate) mod prepare;
 
@@ -476,6 +479,7 @@ pub struct ViewState {
     seed: u32,
     studio: studio::View,
     materials: materials::View,
+    poses: poses::View,
     library: library::View,
     pub(crate) library_focus_pending: bool,
     pub(crate) inspector_visibility_request: Option<bool>,
@@ -607,6 +611,7 @@ impl Default for ViewState {
             seed: 0,
             studio: studio::View::default(),
             materials: materials::View::default(),
+            poses: poses::View::default(),
             library: library::View::default(),
             library_focus_pending: false,
             inspector_visibility_request: None,
@@ -3057,7 +3062,9 @@ fn tell_welds_left_out(app: &mut SolveApp, left_out: bool) {
 
 /// The product scene as the window thread asks for it: with [`shown_beads`].
 pub(crate) fn product_scene(app: &SolveApp) -> solidcraft_engine::Result<ProductScene> {
-    solidcraft_engine::product_scene::extract_with(&app.session, &shown_beads(app))
+    let mut scene = solidcraft_engine::product_scene::extract_with(&app.session, &shown_beads(app))?;
+    solidcraft_engine::product_scene::arrange(&app.session, &mut scene, &app.render_workspace.view.draft.poses)?;
+    Ok(scene)
 }
 
 /// What the product scene is extracted from: the document (appearances, the history marker),
@@ -3073,6 +3080,7 @@ fn preview_signature(app: &mut SolveApp) -> (u64, usize, u64) {
     let (doc, world) = (app.session.doc.clone(), crate::open_meshing::session_world(&app.session));
     let beads = shown_beads(app);
     beads.hash(&mut visibility);
+    poses::hash(&app.render_workspace.view.draft.poses, &mut visibility);
     app.render_workspace.beads = beads.clone();
     let signature = (Arc::as_ptr(&doc) as usize as u64, Arc::as_ptr(&world) as usize, visibility.finish());
     app.render_workspace.scene_sources = Some((doc, world, beads));
@@ -3096,12 +3104,12 @@ impl State {
     fn prepare_preview(
         &mut self,
         signature: (u64, usize, u64, u64),
-        capture: impl FnOnce() -> Result<(ProductScene, Vec<Option<Placement>>), String>,
+        capture: impl FnOnce(&ViewState) -> Result<(ProductScene, Vec<Option<Placement>>), String>,
     ) -> Result<(), String> {
         if self.scene_signature != Some(signature) {
             let beads = self.scene_sources.as_ref().map(|(_, _, beads)| beads.clone()).unwrap_or_default();
             let cache = &mut self.product_cache;
-            let prepared = capture().and_then(|(mut scene, placements)| {
+            let prepared = capture(&self.view).and_then(|(mut scene, placements)| {
                 let mut built = gpu_scene_cached(&scene, &placements, signature.3, cache);
                 if built.is_err() && beads.take_out(&mut scene) {
                     built = gpu_scene_cached(&scene, &placements, signature.3, cache);
@@ -4024,9 +4032,10 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         let preview = assign::preview(app);
         let beads = app.render_workspace.scene_sources.as_ref().map(|(_, _, beads)| beads.clone()).unwrap_or_default();
         let previous_key = app.render_workspace.key;
-        app.render_workspace.prepare_preview(signature, || {
+        app.render_workspace.prepare_preview(signature, |view| {
             let mut scene = solidcraft_engine::product_scene::extract_with(&app.session, &beads).map_err(|error| error.to_string())?;
             assign::preview_scene(&mut scene, preview.as_ref())?;
+            solidcraft_engine::product_scene::arrange(&app.session, &mut scene, &view.draft.poses).map_err(|e| e.to_string())?;
             let placements = solidcraft_engine::product_scene::placements(&app.session, &scene);
             Ok((scene, placements))
         })?;

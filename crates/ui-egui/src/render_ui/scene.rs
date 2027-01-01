@@ -277,6 +277,25 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
                     super::switch_shot(app, name.clone());
                 }
             }
+            if let Some(shot) = app.session.doc.render.setups.get(&name) {
+                let mut picked = false;
+                for (index, pose) in shot.poses.iter().enumerate() {
+                    let key = format!("render_pose:{name}:{index}");
+                    let label = super::poses::label(app, pose);
+                    let child = node_row(
+                        rows,
+                        Spec { key: &key, item: true, class: browser::class::RENDER, ..Default::default() },
+                        Row { depth: 2, label: &label, name: true, icon: if pose.copy == 0 { "box" } else { "camera" }, ..Default::default() },
+                    );
+                    if let Some(rect) = child.rect {
+                        crate::scenario::publish_target(&key, rect);
+                    }
+                    picked |= child.clicked;
+                }
+                if picked {
+                    select(app, "shot", Some(&name));
+                }
+            }
             if let Some(response) = row.resp {
                 let items: Vec<_> = [
                     ("render.settings.apply", "render.tree_switch"),

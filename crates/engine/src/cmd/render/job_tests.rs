@@ -3423,6 +3423,89 @@ mod native_camera_queue_preparation {
     }
 
     #[test]
+    fn native_batch_keeps_each_saved_presentation_pose_with_shared_image_settings() {
+        let (mut s, host) = super::session();
+        s.execute("solid.box", &json!({"length":10,"width":8,"height":3})).unwrap();
+        let target = s.execute("render.scene", &json!({})).unwrap()["bodies"][0]["stable_target"].clone();
+        let camera = s.execute("render.camera.fit", &json!({})).unwrap()["camera"].clone();
+        let offset = json!({"target":target,"translation_mm":[50,0,0],"pivot_mm":[0,0,0],"axis":[0,0,1],"angle_deg":90});
+        for (name, poses) in [("A", json!([offset])), ("B", json!([]))] {
+            s.execute(
+                "render.settings.set",
+                &json!({"name":name,"set":{"camera":camera,"poses":poses,"width":32,"height":32,"job":{"method":"raster"}}}),
+            )
+            .unwrap();
+        }
+        let direct = |s: &mut Session, name: &str| {
+            let reply = s.execute("render.start", &json!({"setup":name})).unwrap();
+            let job = s.render_job_handle(serde_json::from_value(reply["job"].clone()).unwrap()).unwrap();
+            complete(&host);
+            job.frame().unwrap().unwrap().png().to_vec()
+        };
+        let images = [direct(&mut s, "A"), direct(&mut s, "B")];
+        assert_ne!(images[0], images[1]);
+        let (mut first, worker) = initial(&mut s, json!({}));
+        batch::finish_retained(&mut s, &mut first).unwrap();
+        let mut plan = batch::take_plan(&mut first).unwrap();
+        worker.retire(first);
+        let image = |s: &Session| {
+            let job = s.render_job_handle(s.render_queue_state().job.unwrap()).unwrap();
+            complete(&host);
+            job.frame().unwrap().unwrap().png().to_vec()
+        };
+        assert_eq!(image(&s), images[0]);
+        let claim = batch::claim_next(&mut s, &mut plan, CancelToken::default()).unwrap().unwrap();
+        let (mut next, worker) = Worker::prepare(claim);
+        batch::finish_retained(&mut s, &mut next).unwrap();
+        worker.retire(next);
+        assert_eq!(image(&s), images[1]);
+    }
+
+    #[test]
+    fn native_batch_renders_the_displayed_pose_in_the_first_and_next_still() {
+        let (mut s, host) = super::session();
+        let id = s.execute("component.create", &json!({"name":"Cover"})).unwrap()["occurrence"].as_u64().unwrap();
+        s.execute("solid.box", &json!({"length":10,"width":8,"height":3})).unwrap();
+        s.execute("component.activate", &json!({"component":"root"})).unwrap();
+        let camera = s.execute("render.camera.fit", &json!({})).unwrap()["camera"].clone();
+        for name in ["A", "B"] {
+            s.execute("render.settings.set", &json!({"name":name,"set":{"camera":camera,"width":32,"height":32,"job":{"method":"raster"}}})).unwrap();
+        }
+        let direct = |s: &mut Session| {
+            let reply = s.execute("render.start", &json!({"setup":"A"})).unwrap();
+            let job = s.render_job_handle(serde_json::from_value(reply["job"].clone()).unwrap()).unwrap();
+            complete(&host);
+            job.frame().unwrap().unwrap().png().to_vec()
+        };
+        let original = direct(&mut s);
+        let design = s.doc.clone();
+        let history = (s.revision, s.undo.len(), s.redo.len());
+        let mut moved = crate::doc::IDENTITY;
+        moved[3][0] = 50.0;
+        s.drag_preview = Some(crate::DragPreview { design: design.clone(), moves: [(id, moved)].into() });
+        let displayed = direct(&mut s);
+        assert_ne!(original, displayed, "the cover moved out of the fitted frame");
+
+        let (mut first, worker) = initial(&mut s, json!({}));
+        batch::finish_retained(&mut s, &mut first).unwrap();
+        let mut plan = batch::take_plan(&mut first).unwrap();
+        worker.retire(first);
+        let image = |s: &Session| {
+            let job = s.render_job_handle(s.render_queue_state().job.unwrap()).unwrap();
+            complete(&host);
+            job.frame().unwrap().unwrap().png().to_vec()
+        };
+        assert_eq!(image(&s), displayed);
+        let claim = batch::claim_next(&mut s, &mut plan, CancelToken::default()).unwrap().unwrap();
+        let (mut next, worker) = Worker::prepare(claim);
+        batch::finish_retained(&mut s, &mut next).unwrap();
+        worker.retire(next);
+        assert_eq!(image(&s), displayed);
+        assert!(Arc::ptr_eq(&s.doc, &design));
+        assert_eq!((s.revision, s.undo.len(), s.redo.len()), history);
+    }
+
+    #[test]
     fn native_batch_32_camera_semantics_real_ids_and_status_advancement_stay_metadata_only() {
         let (mut s, host) = fixture(32);
         let doc = s.doc.clone();

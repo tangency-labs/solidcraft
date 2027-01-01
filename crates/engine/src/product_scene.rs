@@ -248,6 +248,103 @@ fn add(s: &Session, scene: &mut ProductScene, body: &ModelBody, original: Option
     Ok(())
 }
 
+/// Exact design anchors, including the complete placement path. Visibility
+/// changes independently of the document and is checked at the point of use.
+pub fn pose_sources(s: &Session) -> Result<std::collections::BTreeMap<solidcraft_doc::render_surface::RenderBodyTarget, String>> {
+    crate::cmd::presentation_targets(s, "render.scene")
+}
+
+/// Use the same evaluated picks as Measure. A floor leaves the clearance
+/// required by the passive stage. Without a floor panel, use the XY plane.
+pub fn align_pose(s: &Session, pose: &mut solidcraft_doc::render_settings::PresentationPose, pick: &crate::Sel, floor: Option<f64>) -> bool {
+    use crate::{Sel, cmd::Shape};
+    use cad_geom::vector;
+    let Some((shape, _, _)) = crate::cmd::shape_of(s, pick) else { return false };
+    let (pivot, from, to) = match (pick, shape) {
+        (Sel::Face { point, .. }, Shape::Plane { normal, .. }) => (*point, normal.vec().into(), [0., 0., -1.]),
+        (Sel::Edge { point, .. }, Shape::Line { a, b }) => {
+            let Some(direction) = vector::direction_between(a.into(), b.into()) else { return false };
+            (*point, direction, [1., 0., 0.])
+        }
+        _ => return false,
+    };
+    let Some(angle) = vector::angle_between(from, to, 0.) else { return false };
+    let Ok([_, _, axis]) = vector::unit_ortho_vectors(from, Some(to)) else { return false };
+    pose.axis = axis;
+    pose.angle_deg = angle.to_degrees();
+    pose.pivot_mm = pivot.into();
+    if matches!(pick, Sel::Face { .. }) {
+        let height = floor.map_or(0., |z| z + 0.001);
+        pose.translation_mm[2] = vector::distance_along([0., 0., height], pivot.into(), [0., 0., 1.]);
+    }
+    true
+}
+
+/// Apply a shot's adjustments to a private, already evaluated capture. Copies
+/// always start from the original mesh, even when its own row also moves.
+pub fn arrange(s: &Session, scene: &mut ProductScene, poses: &[solidcraft_doc::render_settings::PresentationPose]) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+    if poses.is_empty() {
+        return Ok(());
+    }
+    solidcraft_doc::render_settings::validate_poses(poses).map_err(|e| EngineError::Other(e.to_string()))?;
+    let targets = crate::cmd::presentation_targets(s, "render.scene")?;
+    let visible: BTreeMap<_, _> = scene.meshes.iter().enumerate().map(|(i, m)| (m.name.as_str(), i)).collect();
+    if visible.len() != scene.meshes.len() {
+        return Err(EngineError::Other("ambiguous presentation source".into()));
+    }
+    let mut names = BTreeSet::new();
+    let mut plan = Vec::new();
+    // Bound the extra mesh storage before allocating any transformed copies.
+    let mut remaining = 512usize * 1024 * 1024;
+    for pose in poses {
+        let target = &pose.target;
+        if !targets.get(target).is_some_and(|name| visible.contains_key(name.as_str())) {
+            return Err(EngineError::Other(format!(
+                "Missing or hidden presentation source {} at {:?}. Relink or reset its pose.",
+                target.definition, target.occurrence_path
+            )));
+        }
+        let matrix = pose.matrix();
+        for (body, name) in &targets {
+            if !pose.includes(body) {
+                continue;
+            }
+            let Some(&index) = visible.get(name.as_str()) else { continue };
+            let source = &scene.meshes[index];
+            remaining =
+                remaining.checked_sub(source.mesh.heap_bytes()).ok_or_else(|| EngineError::Other("presentation geometry exceeds 512 MiB".into()))?;
+            let copy = if pose.copy == 0 {
+                None
+            } else {
+                let label = format!("{} · copy {}", name, pose.copy);
+                if label.len() > solidcraft_render::job::MAX_BODY_NAME_BYTES
+                    || visible.contains_key(label.as_str())
+                    || !names.insert(label.clone())
+                    || scene.meshes.len() + names.len() > MAX_PRODUCT_BODIES
+                {
+                    return Err(EngineError::Other("display copy exceeds the scene limit or conflicts with another name".into()));
+                }
+                Some(label)
+            };
+            plan.push((index, matrix, copy));
+        }
+    }
+    scene.meshes.try_reserve(names.len()).map_err(|_| EngineError::Other("could not reserve display copies".into()))?;
+    plan.sort_unstable_by_key(|(_, _, name)| name.is_none());
+    for (index, matrix, copy) in plan {
+        let source = &scene.meshes[index];
+        let mesh = Arc::new(solidcraft_doc::moved_mesh(&source.mesh, &matrix));
+        if let Some(name) = copy {
+            scene.meshes.push(ProductMesh { name, mesh, ..source.clone() });
+        } else {
+            scene.meshes[index].mesh = mesh;
+        }
+    }
+    scene.bounds = scene.meshes.iter().fold(Aabb3::EMPTY, |bounds, m| bounds.union(&m.mesh.bounds()));
+    Ok(())
+}
+
 /// For each of `scene`'s meshes, the shared mesh it is drawn from and the placement that moves
 /// it there (column-major, as the document's placements): a part placed by several occurrences
 /// is the same definition mesh moved, and any other body is its own mesh, unmoved. A renderer

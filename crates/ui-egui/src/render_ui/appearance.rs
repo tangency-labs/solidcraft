@@ -395,6 +395,8 @@ pub(in crate::render_workspace) fn controls(app: &mut SolveApp, ui: &mut egui::U
     } else {
         None
     };
+    let shot = app.render_workspace.view.name.clone();
+    crate::render_workspace::poses::controls(app, ui, &shot);
     ui_kit::settings_form(ui, t.form_label_width + t.space_8, |ui| super::materials::selection_controls(app, ui, body));
     // Resource forms keep their existing explicit prepare/review/apply flow until
     // the Surfaces and references editor owns them. They never duplicate optics.

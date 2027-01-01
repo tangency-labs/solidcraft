@@ -456,7 +456,16 @@ fn set_settings(s: &mut Session, params: &Value) -> Result<Value> {
     let mut settings = (*s.doc.render).clone();
     settings.setups.insert(request.name, setup);
     settings.validate().map_err(|e| bad(cmd, e.to_string()))?;
+    // A presentation adjustment leaves the evaluated frame intact. Only carry
+    // an active preview forward, never revive one from a different design.
+    let keep_frame = request.set.get("poses").is_some()
+        && s.drag_preview.as_ref().is_some_and(|frame| Arc::ptr_eq(&frame.design, &s.doc))
+        && s.play_preview.as_ref().is_some_and(|play| Arc::ptr_eq(&play.design, &s.doc) && play.pending == s.pending_moves);
     s.doc_mut().render = Arc::new(settings);
+    if keep_frame && let (Some(frame), Some(play)) = (&mut s.drag_preview, &mut s.play_preview) {
+        frame.design = s.doc.clone();
+        play.design = s.doc.clone();
+    }
     typed_reply(cmd, reply)
 }
 

@@ -36,7 +36,7 @@ fn the_setup_fields_are_render_setups_fields() {
 /// is in `a_key_left_out_is_refused_by_the_check`.)
 #[test]
 fn strict_keeps_todays_errors() {
-    let too_many: serde_json::Map<String, Value> = (0..16).map(|i| (format!("field{i}"), json!(1))).collect();
+    let too_many: serde_json::Map<String, Value> = (0..=SETUP_FIELDS.len()).map(|i| (format!("field{i}"), json!(1))).collect();
     assert_strict_keeps_todays_errors(&[
         ("render.settings.get", json!({"name": 5})),
         ("render.settings.get", json!({"name": ""})),

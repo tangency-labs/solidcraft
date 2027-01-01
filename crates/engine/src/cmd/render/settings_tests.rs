@@ -9,6 +9,100 @@ fn save(s: &mut Session, patch: Value) {
 }
 
 #[test]
+fn presentation_poses_align_a_picked_plane_and_edge_only_in_the_capture() {
+    use crate::{
+        Sel,
+        cmd::{Shape, shape_of},
+        product_scene::{align_pose, pose_sources},
+    };
+    use solidcraft_doc::{apply_point, apply_vector, render_settings::PresentationPose};
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":10,"width":8,"height":3,"corner":[1,2,6]})).unwrap();
+    let (target, body) = pose_sources(&s).unwrap().into_iter().next().unwrap();
+    let mut pose = PresentationPose { target, copy: 0, translation_mm: [0.; 3], pivot_mm: [0.; 3], axis: [0., 0., 1.], angle_deg: 0. };
+    let before = s.doc.clone();
+    let face = Sel::Face { body: body.clone(), index: 0, point: [0., 0., 0.].into() };
+    let (Shape::Plane { normal, .. }, _, triangles) = shape_of(&s, &face).unwrap() else { panic!("expected a box face") };
+    let point = triangles[0][0];
+    let face = Sel::Face { body: body.clone(), index: 0, point };
+    assert!(align_pose(&s, &mut pose, &face, Some(-2.)));
+    assert!((apply_point(&pose.matrix(), point).z + 1.999).abs() < 1e-8);
+    assert!((apply_vector(&pose.matrix(), normal.vec()).z + 1.).abs() < 1e-8);
+    let mesh = crate::product_scene::extract(&s).unwrap().meshes[0].mesh.clone();
+    let edge = Sel::Edge { body, index: 0, point: mesh.edges[0][0] };
+    let (Shape::Line { a, b }, _, _) = shape_of(&s, &edge).unwrap() else { panic!("expected a straight edge") };
+    assert!(align_pose(&s, &mut pose, &edge, None));
+    let span = apply_vector(&pose.matrix(), b - a);
+    assert!(span.x > 0. && span.y.abs() < 1e-8 && span.z.abs() < 1e-8);
+    assert!(Arc::ptr_eq(&before, &s.doc));
+}
+
+#[test]
+fn presentation_poses_follow_one_cover_through_duplicate_reopen_and_undo() {
+    let mut s = Session::default();
+    let first = s.execute("component.create", &json!({"name":"Cover"})).unwrap()["occurrence"].clone();
+    s.execute("solid.box", &json!({"length":10,"width":8,"height":3})).unwrap();
+    s.execute("component.activate", &json!({"component":"root"})).unwrap();
+    s.execute("occurrence.copy", &json!({"occurrence":first,"translate":[0,30,0]})).unwrap();
+    save(&mut s, json!({"width":32,"height":32,"job":{"method":"raster"}}));
+    s.execute("render.shot.duplicate", &json!({"name":"Studio","new_name":"Catalog","expected_revision":s.revision})).unwrap();
+    let before = s.doc.clone();
+    let model = s.model.state();
+    let undo = s.undo.len();
+    let base = crate::product_scene::extract(&s).unwrap();
+    assert_eq!(base.meshes.len(), 2);
+    let sources = crate::product_scene::pose_sources(&s).unwrap();
+    let (target, name) = sources.iter().find(|(t, _)| json!(t.occurrence_path) == json!([first])).unwrap();
+    let pose = json!({"target":target,"translation_mm":[50,0,0],"pivot_mm":[0,0,0],"axis":[0,0,1],"angle_deg":90});
+    let mut copy = pose.clone();
+    copy["copy"] = json!(1);
+    copy["translation_mm"] = json!([0, 50, 0]);
+    s.execute("render.settings.set", &json!({"name":"Catalog","set":{"poses":[pose,copy]}})).unwrap();
+    assert_eq!(s.undo.len(), undo + 1);
+    assert!(Arc::ptr_eq(&model, &s.model.state()));
+    assert_eq!(s.doc.features, before.features);
+    assert_eq!(s.doc.assembly, before.assembly);
+    assert_eq!(s.doc.render.setups["Studio"], before.render.setups["Studio"]);
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
+    let rows = &reopened.render.setups["Catalog"].poses;
+    assert_eq!(rows, &s.doc.render.setups["Catalog"].poses);
+    let mut scene = base.clone();
+    crate::product_scene::arrange(&s, &mut scene, rows).unwrap();
+    assert_eq!(scene.meshes.len(), 3);
+    let i = base.meshes.iter().position(|m| &m.name == name).unwrap();
+    assert!(Arc::ptr_eq(&base.meshes[1 - i].mesh, &scene.meshes[1 - i].mesh));
+    assert!((scene.meshes[i].mesh.bounds().min.x - 42.).abs() < 1e-8);
+    assert!((scene.meshes[2].mesh.bounds().min.y - 50.).abs() < 1e-8);
+    assert_eq!(crate::product_scene::extract(&s).unwrap().meshes.len(), 2);
+    let mut restored = Session::new(reopened.clone());
+    restored.execute("config.configure", &json!({"occurrences":[first]})).unwrap();
+    let key = format!("suppress_occurrence:{first}");
+    restored.execute("config.row", &json!({"name":"Hidden","values":{&key:true}})).unwrap();
+    restored.execute("config.activate", &json!({"row":"Hidden"})).unwrap();
+    let mut remaining = crate::product_scene::extract(&restored).unwrap();
+    assert_eq!(remaining.meshes.len(), 1);
+    assert!(crate::product_scene::arrange(&restored, &mut remaining, rows).is_err());
+    assert_eq!(remaining.meshes.len(), 1);
+    let sources = crate::product_scene::pose_sources(&restored).unwrap();
+    let next = sources.keys().find(|t| t.occurrence_path != target.occurrence_path).unwrap();
+    let mut linked = rows.clone();
+    for row in &mut linked {
+        row.target = next.clone();
+    }
+    restored.execute("render.settings.set", &json!({"name":"Catalog","set":{"poses":linked}})).unwrap();
+    crate::product_scene::arrange(&restored, &mut remaining, &restored.doc.render.setups["Catalog"].poses).unwrap();
+    assert_eq!(remaining.meshes.len(), 2);
+    restored.execute("render.settings.set", &json!({"name":"Catalog","set":{"poses":[]}})).unwrap();
+    assert!(restored.doc.render.setups["Catalog"].poses.is_empty());
+    assert_eq!(crate::product_scene::extract(&restored).unwrap().meshes.len(), 1);
+    let mut stale = rows.clone();
+    stale[0].target.feature += 100;
+    assert!(crate::product_scene::arrange(&s, &mut scene, &stale).is_err());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, before);
+}
+
+#[test]
 fn complete_shot_patch_accepts_all_known_fields_and_refuses_unknowns_without_mutation() {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
@@ -25,10 +119,10 @@ fn complete_shot_patch_accepts_all_known_fields_and_refuses_unknowns_without_mut
     complete["job"] = json!({"method":"cpu_raytrace","options":{"path":{"max_depth":4},
         "progressive":{"samples_per_pixel":4,"seed":17},"lens":{"aperture_radius_mm":0.02,"focus_distance_mm":80.0},
         "output":{"linear_exr":true}}});
-    for field in ["surfaces", "optics", "coats", "stage"] {
+    for field in ["surfaces", "optics", "coats", "stage", "poses"] {
         complete[field] = json!([]);
     }
-    assert_eq!(complete.as_object().unwrap().len(), 15);
+    assert_eq!(complete.as_object().unwrap().len(), SETUP_FIELDS.len());
     let expected: RenderSetup = serde_json::from_value(complete.clone()).unwrap();
     expected.validate().unwrap();
     let input = json!({"name":"Studio","set":complete});

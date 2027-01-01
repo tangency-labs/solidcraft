@@ -704,6 +704,64 @@ fn render_workspace_scene_render_shot_captures_current_size_and_live_camera_with
 }
 
 #[test]
+fn presentation_poses_pick_only_the_displayed_position_of_the_moved_body() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::CpuRaytrace, false);
+    let sources = solidcraft_engine::product_scene::pose_sources(&h.app.session).unwrap();
+    let (target, _) = sources.iter().find(|(_, body)| body.as_str() == "Glass B").unwrap();
+    h.app.cam.target = cad_values::Vec3::new(17.5, 2.5, 2.5);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 800.));
+    let proj = crate::viewport::projection(&h.app, rect);
+    let before = proj.to_screen(h.app.cam.target).unwrap();
+    let after = proj.to_screen(cad_values::Vec3::new(17.5, 2.5, 17.5)).unwrap();
+    let hit = |app: &mut SolveApp, at| {
+        crate::viewport::pick_cached(app, &proj, at).iter().any(|hit| matches!(hit, crate::viewport::Hit::Face { body, .. } if body == "Glass B"))
+    };
+    assert!(hit(&mut h.app, before));
+    assert!(!hit(&mut h.app, after));
+    let pose = json!({"target":target,"translation_mm":[0,0,15],"pivot_mm":[0,0,0],"axis":[0,0,1],"angle_deg":0});
+    shot::edit_settings(&mut h.app, "Studio", json!({"poses":[pose]})).unwrap();
+    assert!(hit(&mut h.app, after));
+    assert!(!hit(&mut h.app, before));
+}
+
+#[test]
+fn presentation_poses_edit_a_shot_only_after_apply_and_reset_in_one_step() {
+    let mut h = stable_glass_draft_fixture(ImageMethod::CpuRaytrace, false);
+    h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body{name:"Glass B".into()}]})).unwrap();
+    let selected = object_selection(&h.app);
+    selection_editor(&mut h.app, &selected);
+    h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
+    h.frames(3);
+    let doc = h.app.session.doc.clone();
+    let history = h.app.session.undo.len();
+    stable_glass_draft_click(&mut h, &format!("dialog:section:{}", solidcraft_ui_text::tr_by_id("render.pose.title")));
+    stable_glass_draft_click(&mut h, "render.pose.copy");
+    assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+    stable_glass_draft_click(&mut h, "render:pose:apply");
+    let saved = &h.app.session.doc.render.setups["Studio"];
+    assert_eq!(saved.poses.len(), 1);
+    assert_eq!(saved.poses[0].copy, 1);
+    assert_eq!(saved.poses[0].target.definition, "Glass B");
+    assert_eq!(saved.poses, h.app.render_workspace.view.draft.poses);
+    assert_eq!(h.app.session.undo.len(), history + 1);
+    assert_eq!(h.app.session.doc.features, doc.features);
+    assert_eq!(h.app.session.doc.materials, doc.materials);
+    assert_eq!(h.app.session.doc.assembly, doc.assembly);
+    assert_eq!(product_scene(&h.app).unwrap().meshes.len(), 5);
+    assert!(poses::pick_frames(&h.app).is_none());
+    stable_glass_draft_click(&mut h, "render:pose:reset:0");
+    assert_eq!(h.app.session.undo.len(), history + 2);
+    assert_eq!(h.app.session.doc, doc);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.render_workspace.view.draft.poses.len(), 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc, doc);
+    assert!(h.app.render_workspace.view.draft.poses.is_empty());
+}
+
+#[test]
 fn render_workspace_frame_aspect_click_edits_only_selected_shot_size_once_and_undoes() {
     let mut h = frame_editor_fixture();
     h.frames(4);
@@ -2293,7 +2351,7 @@ fn preview_upload_bytes_include_instanced_geometry() {
     assert!(instanced > 0, "the placed copies of the part are instanced");
     let blocks = gpu.blocks.iter().map(|b| b.bytes.vertices.len()).sum::<usize>();
     let mut state = State::default();
-    state.prepare_preview((7, 123, 99, MAX_GEOMETRY_BYTES as u64), || Ok((scene.clone(), placements.clone()))).unwrap();
+    state.prepare_preview((7, 123, 99, MAX_GEOMETRY_BYTES as u64), |_| Ok((scene.clone(), placements.clone()))).unwrap();
     assert_eq!(
         state.preview_upload_bytes,
         Some(gpu.pbr.len() + gpu.tris.len() + gpu.glass.len() + blocks + instanced),
@@ -5399,11 +5457,11 @@ fn product_preview_leaves_out_welds_its_budget_does_not_take() {
     assert!(shown_beads(&h.app).take_out(&mut parts));
     let need = |scene: &ProductScene| preview_upload_plan(scene, usize::MAX).unwrap().bytes().unwrap() as u64;
     let state = &mut h.app.render_workspace;
-    state.prepare_preview((1, 1, 1, need(&all)), || Ok((all.clone(), Vec::new()))).unwrap();
+    state.prepare_preview((1, 1, 1, need(&all)), |_| Ok((all.clone(), Vec::new()))).unwrap();
     assert_eq!((state.scene.as_ref().unwrap().meshes.len(), state.preview_left_out), (all.meshes.len(), Some(false)));
-    state.prepare_preview((1, 1, 1, need(&parts)), || Ok((all.clone(), Vec::new()))).unwrap();
+    state.prepare_preview((1, 1, 1, need(&parts)), |_| Ok((all.clone(), Vec::new()))).unwrap();
     assert_eq!((state.scene.as_ref().unwrap().meshes.len(), state.preview_left_out), (2, Some(true)));
-    assert!(state.prepare_preview((1, 1, 1, need(&parts) - 1), || Ok((all.clone(), Vec::new()))).is_err());
+    assert!(state.prepare_preview((1, 1, 1, need(&parts) - 1), |_| Ok((all.clone(), Vec::new()))).is_err());
 }
 
 #[test]
@@ -5415,7 +5473,7 @@ fn refused_product_capture_is_cached_until_identity_changes_or_explicit_retry() 
         assert_eq!(
             h.app
                 .render_workspace
-                .prepare_preview(signature, || {
+                .prepare_preview(signature, |_| {
                     calls.set(calls.get() + 1);
                     Err("original bounded refusal".into())
                 })
@@ -5429,7 +5487,7 @@ fn refused_product_capture_is_cached_until_identity_changes_or_explicit_retry() 
     assert!(
         h.app
             .render_workspace
-            .prepare_preview((8, 123, 99, MAX_GEOMETRY_BYTES as u64), || {
+            .prepare_preview((8, 123, 99, MAX_GEOMETRY_BYTES as u64), |_| {
                 calls.set(calls.get() + 1);
                 Err("new revision".into())
             })
@@ -5442,7 +5500,7 @@ fn refused_product_capture_is_cached_until_identity_changes_or_explicit_retry() 
     session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
     h.app
         .render_workspace
-        .prepare_preview(signature, || solidcraft_engine::product_scene::extract(&session).map(|s| (s, Vec::new())).map_err(|e| e.to_string()))
+        .prepare_preview(signature, |_| solidcraft_engine::product_scene::extract(&session).map(|s| (s, Vec::new())).map_err(|e| e.to_string()))
         .unwrap();
     assert!(h.app.render_workspace.scene_error.is_none());
     assert!(h.app.render_workspace.preview_upload_bytes.unwrap() > 0);
@@ -8838,8 +8896,8 @@ fn geometry_budget_change_retries_cached_admission_without_document_changes() {
     let scene = solidcraft_engine::product_scene::extract(&session).unwrap();
     let bytes = preview_upload_plan(&scene, usize::MAX).unwrap().bytes().unwrap() as u64;
     let mut state = State::default();
-    assert!(state.prepare_preview((7, 123, 99, bytes - 1), || Ok((scene.clone(), Vec::new()))).is_err());
-    state.prepare_preview((7, 123, 99, bytes), || Ok((scene, Vec::new()))).unwrap();
+    assert!(state.prepare_preview((7, 123, 99, bytes - 1), |_| Ok((scene.clone(), Vec::new()))).is_err());
+    state.prepare_preview((7, 123, 99, bytes), |_| Ok((scene, Vec::new()))).unwrap();
     assert_eq!(state.preview_upload_bytes, Some(bytes as usize));
     assert!(state.scene_error.is_none());
 }
@@ -9325,6 +9383,36 @@ fn automatic_live_cpu_pixels_refresh_without_replacing_final_export_or_saved_set
     assert_ne!(third["generation"], second["generation"]);
     assert_ne!(third["hash"], second["hash"], "camera movement must refresh real live pixels");
     assert_eq!(h.app.session.render_retained_results().unwrap().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn preview_cover(s: &mut Session) -> solidcraft_engine::DragPreview {
+    let part = s.execute("component.create", &json!({"name":"Cover","grounded":false})).unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":8,"height":3,"corner":[0,0,6],"body_name":"CoverPlate"})).unwrap();
+    s.execute("component.activate", &json!({"component":0})).unwrap();
+    let mut moved = solidcraft_engine::doc::IDENTITY;
+    moved[3][0] = 50.0;
+    solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(part["occurrence"].as_u64().unwrap(), moved)].into() }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_still_rejects_an_old_pose_before_the_next_tick_and_refreshes_without_an_edit() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    let preview = preview_cover(&mut h.app.session);
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    let before = wait_live_complete(&mut h, 1.3);
+    let revision = h.app.session.revision;
+    h.app.session.drag_preview = Some(preview);
+    assert!(!live::picking_current(&h.app));
+    assert_eq!(live::inspect(&h.app)["stale"], true);
+    live::advance(&mut h.app, &h.ctx, 1.4);
+    let after = live::inspect(&h.app);
+    assert_ne!(after["generation"], before["generation"]);
+    assert_eq!(after["is_current"], false);
+    wait_live_complete(&mut h, 1.7);
+    assert!(live::picking_current(&h.app));
+    assert_eq!(h.app.session.revision, revision);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13751,6 +13839,8 @@ fn native_check_defers_original_control_reply_until_worker_releases_real_capture
 fn native_render_commits_only_real_registry_identity_and_retirement_does_not_cancel_it() {
     use solidcraft_engine::render::job::Phase;
     let (mut h, host, gate, ready, retired) = native_preparation_fixture(false);
+    let preview = preview_cover(&mut h.app.session);
+    h.app.session.drag_preview = Some(preview);
     let document = h.app.session.doc.clone();
     let model = h.app.session.model.state();
     let camera = h.app.cam;
@@ -13793,6 +13883,7 @@ fn native_preparation_rejects_changed_sources_and_keeps_capture_until_worker_ack
     enum Change {
         Camera,
         Draft,
+        Pose,
         Visibility,
         Host,
         Document,
@@ -13800,11 +13891,13 @@ fn native_preparation_rejects_changed_sources_and_keeps_capture_until_worker_ack
     for (changed, change) in [
         ("camera", Change::Camera),
         ("draft", Change::Draft),
+        ("pose", Change::Pose),
         ("visibility", Change::Visibility),
         ("host", Change::Host),
         ("document", Change::Document),
     ] {
         let (mut h, host, gate, ready, retired) = native_preparation_fixture(false);
+        let preview = matches!(change, Change::Pose).then(|| preview_cover(&mut h.app.session));
         let request = image_params(&h.app).unwrap();
         let (control, reply) = ControlRequest::new("engine.execute", json!({"command":"render.start","params":request}));
         h.app.run_control(&h.ctx, control);
@@ -13814,6 +13907,7 @@ fn native_preparation_rejects_changed_sources_and_keeps_capture_until_worker_ack
         match change {
             Change::Camera => h.app.cam.yaw += 0.3,
             Change::Draft => h.app.render_workspace.view.draft.width = 4,
+            Change::Pose => h.app.session.drag_preview = preview,
             Change::Visibility => h.app.session.visibility.hidden_bodies.push("Body1".into()),
             Change::Host => h.app.session.set_render_job_host(Some(solidcraft_engine::render::job::CpuHost::cooperative())).unwrap(),
             Change::Document => {

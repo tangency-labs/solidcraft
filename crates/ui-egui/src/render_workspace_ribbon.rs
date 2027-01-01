@@ -241,7 +241,7 @@ fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> 
         document: std::sync::Arc::downgrade(&app.session.doc),
         revision: app.session.revision,
         model: std::sync::Arc::downgrade(&app.session.model.state()),
-        moves: app.session.pending_moves.clone(),
+        pose: super::prepare::Pose::of(&app.session),
         shot: app.render_workspace.view.name.clone(),
         visual: final_visual(app),
     };
@@ -258,7 +258,7 @@ pub(super) struct PendingFinal {
     document: std::sync::Weak<solidcraft_engine::doc::Document>,
     revision: u64,
     model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
-    moves: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    pose: super::prepare::Pose,
     shot: String,
     visual: serde_json::Value,
 }
@@ -277,7 +277,7 @@ pub(super) fn submit_deferred(app: &mut SolveApp, pending: PendingFinal) -> Resu
     if !std::sync::Weak::ptr_eq(&pending.document, &std::sync::Arc::downgrade(&app.session.doc))
         || pending.revision != app.session.revision
         || !std::sync::Weak::ptr_eq(&pending.model, &std::sync::Arc::downgrade(&app.session.model.state()))
-        || pending.moves != app.session.pending_moves
+        || !pending.pose.current(&app.session)
         || pending.shot != app.render_workspace.view.name
         || pending.visual != final_visual(app)
     {

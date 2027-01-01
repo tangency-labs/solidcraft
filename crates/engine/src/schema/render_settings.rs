@@ -38,6 +38,7 @@ pub const SETUP_FIELDS: &[&str] = &[
     "optics",
     "coats",
     "stage",
+    "poses",
 ];
 
 /// `patched_settings`' message for a `set` that isn't an object of at most [`SETUP_FIELDS`] keys.

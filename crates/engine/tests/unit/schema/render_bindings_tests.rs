@@ -205,5 +205,6 @@ fn the_set_schema_names_the_setup_fields() {
         assert_eq!(conforms(root, set, &patch), takes, "{patch}");
     }
     // `conforms` doesn't read `maxProperties`, so the limit is pinned here.
-    assert_eq!((set["maxProperties"].as_u64(), set["properties"].as_object().map(|p| p.len())), (Some(13), Some(super::SETUP_FIELDS.len())), "{set}");
+    assert!(set["properties"].get("poses").is_some());
+    assert_eq!((set["maxProperties"].as_u64(), set["properties"].as_object().map(|p| p.len())), (Some(16), Some(super::SETUP_FIELDS.len())), "{set}");
 }

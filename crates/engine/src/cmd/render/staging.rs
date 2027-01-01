@@ -64,6 +64,7 @@ pub(super) fn ground(s: &mut Session, params: &Value) -> Result<Value> {
         return Err(bad(command, "existing stage requires replace_stage: true"));
     }
     let mut scene = crate::product_scene::extract(s)?;
+    crate::product_scene::arrange(s, &mut scene, &setup.poses)?;
     if scene.bounds.is_empty() {
         return Err(bad(command, "ground fit requires a nonempty visible product"));
     }
@@ -113,6 +114,7 @@ pub(super) fn backdrop(s: &mut Session, params: &Value) -> Result<Value> {
         return Err(bad(command, "existing stage requires replace_stage: true"));
     }
     let mut scene = crate::product_scene::extract(s)?;
+    crate::product_scene::arrange(s, &mut scene, &setup.poses)?;
     if scene.bounds.is_empty() {
         return Err(bad(command, "physical background needs a nonempty visible subject"));
     }
