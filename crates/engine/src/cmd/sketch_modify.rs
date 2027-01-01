@@ -5008,6 +5008,7 @@ fn lead_in_corner(
     }
     let (ta, tb, _, kept) = cut_corner(sk, la, lb, c, fa, fb, start, start, true, cmd)?;
     let round = sk.add_lead_in(c, ta, tb, reach)?;
+    keep_guide_corner(sk, round, [la, lb]);
     let holds = |k: &ConstraintKind| matches!(k, ConstraintKind::PointOnCurve { p, c: on } if *p == c && (*on == la || *on == lb));
     let cons = sk.constraints.iter().filter(|k| holds(&k.kind)).map(|k| k.id.clone()).collect();
     Ok((round, cons, kept))

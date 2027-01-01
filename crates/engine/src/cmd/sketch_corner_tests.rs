@@ -2614,6 +2614,7 @@ fn a_fillet_or_chamfer_between_guide_curves_is_construction() {
     };
     for (command, size) in [
         ("sketch.fillet", json!({"radius": 2})),
+        ("sketch.fillet", json!({"radius": 2, "type": "curvature"})),
         ("sketch.chamfer.equal_distance", json!({"distance": 2})),
         ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": 3})),
         ("sketch.chamfer.distance_angle", json!({"distance": 2, "angle": 30})),
