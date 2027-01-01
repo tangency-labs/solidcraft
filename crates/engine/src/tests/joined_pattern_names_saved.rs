@@ -925,11 +925,16 @@ fn renaming_a_rolled_back_seed_remaps_saved_inactive_pattern_pieces() {
 fn joined_grid(along: u32) -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "name": "Post"}));
-    let grid = json!({"features": ["Post"], "dir1": [1, 0, 0], "count1": 2, "spacing1": along, "dir2": [0, 1, 0], "count2": 2, "spacing2": 30, "name": "Grid"});
-    run(&mut s, "solid.pattern.rectangular", grid);
-    let row = json!({"features": ["Post", "Grid"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 200, "join": true, "name": "Row"});
-    run(&mut s, "solid.pattern.rectangular", row);
+    add_grid_and_row(&mut s, along);
     s
+}
+
+/// The Grid and the Row of [`joined_grid`], of the feature Post.
+fn add_grid_and_row(s: &mut Session, along: u32) {
+    let grid = json!({"features": ["Post"], "dir1": [1, 0, 0], "count1": 2, "spacing1": along, "dir2": [0, 1, 0], "count2": 2, "spacing2": 30, "name": "Grid"});
+    run(s, "solid.pattern.rectangular", grid);
+    let row = json!({"features": ["Post", "Grid"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 200, "join": true, "name": "Row"});
+    run(s, "solid.pattern.rectangular", row);
 }
 
 fn lay_out_grid(s: &mut Session, count1: u32, count2: u32) {
@@ -945,6 +950,15 @@ fn corners(s: &mut Session) -> std::collections::BTreeMap<String, (i64, i64, i64
         (b["name"].as_str().unwrap().to_string(), (x, y, volume.round() as i64))
     });
     bodies.collect()
+}
+
+/// The bodies more than 4 mm above the lowest one: those a Move by 5 mm up is on.
+fn raised(s: &mut Session) -> Vec<String> {
+    let m = run(s, "inspect.measure", json!({}));
+    let bottoms: Vec<(String, f64)> =
+        m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().to_string(), b["bbox"]["min"][2].as_f64().unwrap())).collect();
+    let lowest = bottoms.iter().map(|(_, z)| *z).fold(f64::INFINITY, f64::min);
+    bottoms.into_iter().filter(|(_, z)| z - lowest > 4.0).map(|(name, _)| name).collect()
 }
 
 /// The pieces of [`joined_grid`] 40 mm apart with 2 by 2: their names and corners.
@@ -1039,8 +1053,30 @@ fn touching_pieces_of_a_joined_pattern_of_a_pattern_keep_their_names_when_a_coun
         }
     }
     // The Move is still on the piece at (200, 30).
-    let m = run(&mut s, "inspect.measure", json!({}));
-    let raised: Vec<_> =
-        m["bodies"].as_array().unwrap().iter().filter(|b| b["bbox"]["min"][2].as_f64().unwrap() > 4.0).map(|b| b["name"].clone()).collect();
-    assert_eq!(raised, ["Body1 (4)"]);
+    assert_eq!(raised(&mut s), ["Body1 (4)"]);
+}
+
+/// Post is a ring turned all the way round, so only the lines of its profile name its faces, and each
+/// of them is new once the profile is drawn anew. The copies are the same, so the names stay, and so
+/// does the Move on the piece at 240 - 5 = 235 mm. The ring is π x (5² - 2²) x 10 = 659.7 mm³, and
+/// π x (6² - 2²) x 10 = 1005.3 mm³ once it is 6 mm in radius.
+#[test]
+fn pieces_of_a_joined_pattern_of_a_pattern_keep_their_names_when_the_profile_is_drawn_anew() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 0], "p1": [5, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "y", "name": "Post"}));
+    add_grid_and_row(&mut s, 40);
+    run(&mut s, "solid.move", json!({"bodies": ["Body1 (7)"], "translate": [0, 0, 5], "name": "Lift"}));
+    let rings = |radius: i64, volume: i64| GRID_OF_FOUR.map(|(name, x, y)| (name.to_string(), (x - radius, y - radius, volume)));
+    assert_eq!(corners(&mut s).into_iter().collect::<Vec<_>>(), rings(5, 660));
+
+    run(&mut s, "sketch.edit", json!({"sketch": "Profile"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 0], "p1": [6, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(corners(&mut s).into_iter().collect::<Vec<_>>(), rings(6, 1005));
+    assert_eq!(raised(&mut s), ["Body1 (7)"]);
 }

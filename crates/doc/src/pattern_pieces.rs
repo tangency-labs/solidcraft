@@ -150,10 +150,16 @@ fn exact_faces(b: &ModelBody) -> Option<BTreeSet<String>> {
         .filter(|(_, info)| info.verified)
         .flat_map(|(name, info)| std::iter::once(name).chain(&info.aliases))
         // A face's number on its body has the body's name in it, which is what is asked for here.
-        .filter(|name| !crate::naming::is_number(name))
+        .filter(|name| !crate::naming::is_number(name) && !has_place_number(name))
         .cloned()
         .collect();
     (!faces.is_empty()).then_some(faces)
+}
+
+/// Whether a number in `name` tells apart faces that nothing else does (`F2:top#2`). It counts them
+/// by where they lie, so after an edit another piece's face can have it.
+fn has_place_number(name: &str) -> bool {
+    name.match_indices('#').any(|(at, _)| name.get(at.saturating_add(1)..).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())))
 }
 
 /// For each piece of `now`, the piece of `was` whose name it takes: the first with a face of its own
@@ -196,6 +202,11 @@ fn followed_by_face_names(
         return None;
     }
     let from = followed_by_faces(was_faces, now_faces);
+    // Every face is new, as after the source's profile was drawn anew: with the same copies and as
+    // many pieces, the names stay in order.
+    if from.iter().all(Option::is_none) && was.same_copies(now) {
+        return None;
+    }
     let highest = was.names.iter().chain(&old.body_names).filter_map(|name| numbered_after(name, &now.source)).max().unwrap_or(1);
     let mut highest_ever = highest.max(now.others).max(highest_number_asked(doc, f.id, &now.source));
     let names: Vec<String> = from
@@ -419,5 +430,15 @@ mod tests {
         // A name on two pieces, before or after, says nothing.
         assert_eq!(followed_by_faces(&was, &faces(&[&["b"], &["b"], &["c"]])), [None, None, Some(2)]);
         assert_eq!(followed_by_faces(&faces(&[&["x"], &["x", "y"]]), &faces(&[&["x"], &["y"]])), [None, Some(1)]);
+    }
+
+    #[test]
+    fn a_number_that_counts_faces_by_place_is_seen_anywhere_in_a_name() {
+        for name in ["F2:top#1", "F2:top#2@F4.3", "F2:top#[F3:side]#2", "F9:offset(F2:top#3)", "F2:top#[F4:end#2]"] {
+            assert!(has_place_number(name), "{name}");
+        }
+        for name in ["F2:top", "F2:side:l4@F4.3", "F2:top#[F3:side]", "F2:top#", ""] {
+            assert!(!has_place_number(name), "{name}");
+        }
     }
 }
