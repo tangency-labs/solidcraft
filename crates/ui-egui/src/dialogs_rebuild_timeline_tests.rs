@@ -577,6 +577,99 @@ fn rebuild_as_timeline_tries_an_edit_of_a_step() {
     assert_eq!(h.app.session.doc, design, "nothing is made or changed");
 }
 
+/// #46294's housing in inches: 60 x 40 x 20 mm with a draft of 3°, a wall of 2 mm open at the top
+/// and a rib of 2 mm from wall to wall, its top at 12 mm.
+fn housing(h: &mut Harness) -> String {
+    h.app.home.open = false;
+    let at = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    for (command, params) in [
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new"})),
+        (
+            "solid.draft",
+            json!({"faces": [[0, 20, 10], [60, 20, 10], [30, 0, 10], [30, 40, 10]], "angle": "3 deg", "neutral": "XY", "pull": [0, 0, 1]}),
+        ),
+        ("solid.shell", json!({"faces": [[30, 20, 20]], "thickness": 2})),
+        ("sketch.create", json!({"name": "Across", "plane": at(12.0)})),
+        ("sketch.line", json!({"points": [[30, 1], [30, 39]]})),
+        ("sketch.finish", json!({})),
+        ("solid.rib", json!({"sketch": "Across", "curves": ["l1"], "thickness": 2, "direction": "normal"})),
+        ("document.units", json!({"units": "in"})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.frames(3);
+    h.app.session.world_state().unwrap().bodies[0].name.clone()
+}
+
+/// The values on the card of a step, each with its name.
+fn field_texts(h: &Harness, step: &str) -> Vec<String> {
+    form(h).rows.iter().filter(|r| r.step.as_deref() == Some(step)).map(|r| format!("{}: {}", label(r), r.text)).collect()
+}
+
+/// A housing's cards: an angle is in degrees and a thickness in the design's unit, and where the
+/// walls of the draft keep their sizes is chosen on its card.
+#[test]
+fn rebuild_as_timeline_has_cards_for_a_draft_a_shell_and_a_rib() {
+    let mut h = Harness::new();
+    let body = housing(&mut h);
+    opened(&mut h, &body);
+    assert!(form(&h).ready(&h.app), "{:?}", form(&h).proposal().map(|p| &p.why));
+    assert_eq!(titles(&h), ["Stock", "Draft 1", "Shell 1", "Rib 1"]);
+    assert_eq!(field_texts(&h, "draft_1"), ["Draft 1: Angle: 3°"]);
+    let inch = |mm: f64| length(&h.app, mm);
+    assert!(inch(2.0).contains("in"), "{}", inch(2.0));
+    assert_eq!(field_texts(&h, "shell_1"), [format!("Shell 1: Thickness: {}", inch(2.0))]);
+    assert!(field_texts(&h, "rib_1").contains(&format!("Rib 1: Thickness: {}", inch(2.0))), "{:?}", field_texts(&h, "rib_1"));
+    let draft = form(&h).steps()[1].clone();
+    let card = steps::Card::of(&h.app, form(&h), None, &draft);
+    assert_eq!((card.leans.as_deref(), card.neutral), (Some("+Z"), 0));
+    assert_eq!(card.neutrals, [inch(0.0), inch(20.0)]);
+    let shell = steps::Card::of(&h.app, form(&h), None, &form(&h).steps()[2]);
+    assert_eq!(shell.open.as_deref(), Some("1"));
+    // The sizes of the steps are not drawn on the stock.
+    let planes = planes(form(&h).proposal().unwrap());
+    let drawn = form(&h).proposal().unwrap().dimensions.iter().filter(|d| span(d, &planes).is_some()).count();
+    assert_eq!(drawn, 3);
+
+    // The sizes meant at the top: 60 - 2 · 20 tan 3° = 57.90 mm there.
+    h.step(&json!({"widget": "Draft 1"})).unwrap();
+    // In inches both are too long to stand side by side: a list.
+    for at in [0.0, 20.0] {
+        h.step(&json!({"widget": length(&h.app, at), "near": "Neutral plane"})).unwrap();
+        h.frames(1);
+    }
+    read_through(&mut h);
+    assert!(form(&h).ready(&h.app));
+    assert_eq!(form(&h).steps()[1].neutral.as_ref(), draft.neutrals.get(1));
+    assert!((row(&h, "width").measured - 57.903).abs() < 1e-3, "{:?}", row(&h, "width"));
+    h.step(&json!({"widget": "As proposed"})).unwrap();
+    h.frames(1);
+    read_through(&mut h);
+    assert!((row(&h, "width").measured - 60.0).abs() < 1e-6);
+}
+
+/// Another angle, typed with and without its sign, is tried in degrees and sent in degrees.
+#[test]
+fn rebuild_as_timeline_tries_an_angle_in_degrees() {
+    let mut h = Harness::new();
+    let body = housing(&mut h);
+    opened(&mut h, &body);
+    for text in ["5°", "5 deg", "5"] {
+        edit_form(&mut h, |f| {
+            f.trying = Some("draft_1".into());
+            f.try_text = text.into();
+        });
+        let edit = tried_through(&mut h);
+        assert!((edit.volume_mm3.unwrap()[1] - 12_119.359).abs() < 1e-3, "{text}: {edit:?}");
+    }
+    edit_form(&mut h, |f| f.rows.iter_mut().filter(|r| r.id == "draft_1").for_each(|r| r.text = "2.9°".into()));
+    read_through(&mut h);
+    assert_eq!(form(&h).shown.as_ref().unwrap().params["values"], json!({"draft_1": 2.9}));
+    assert!(!form(&h).ready(&h.app), "the body leans by 3°");
+    let wrong = typed(&h.app, row(&h, "draft_1"), "0");
+    assert_eq!(wrong, Err("Enter an angle greater than 0 for Draft 1: Angle".into()));
+}
+
 /// Goes on from an earlier body of the design: its features are kept, and the result is a design
 /// of its own.
 #[test]

@@ -281,13 +281,21 @@ fn flat_and_round(
             {
                 round = Some((n, s));
             }
+            s @ Shape::Cone {
+                apex: o, axis: d, ..
+            } if round.is_none()
+                && d.cross(axis).len() <= slack(tol)
+                && (o - origin).cross(axis).len() <= tol.length =>
+            {
+                round = Some((n, s));
+            }
             _ => {}
         }
     }
     Some([flat?, round?])
 }
 
-/// Part of a torus between a flat face and a cylinder about its axis.
+/// Part of a torus between a flat face and a cylinder or cone about its axis.
 fn ring_round(shell: &Shell, patch: &[usize], tol: &Tolerance) -> Option<Piece> {
     let f = *patch.first()?;
     let Shape::Torus {
@@ -301,11 +309,15 @@ fn ring_round(shell: &Shell, patch: &[usize], tol: &Tolerance) -> Option<Piece> 
         return None;
     };
     let [(_, flat), (_, round)] = flat_and_round(shell, patch, centre, axis, tol)?;
-    let (Shape::Plane { point, .. }, Shape::Cylinder { radius, .. }) = (flat, round) else {
+    let Shape::Plane { point, .. } = flat else {
         return None;
     };
-    let touches = ((point - centre).dot(axis).abs() - minor).abs() <= tol.length
-        && ((radius - major).abs() - minor).abs() <= tol.length;
+    // The middle of its tube is as far from both.
+    let tube = centre + axis.any_perp() * major;
+    let touches = [flat, round]
+        .iter()
+        .all(|s| s.off(tube).is_some_and(|o| (o - minor).abs() <= tol.length));
+    let radius = round.radius_at(axis, point.dot(axis), tol)?;
     if !touches {
         return None;
     }

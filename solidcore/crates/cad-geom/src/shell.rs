@@ -234,12 +234,14 @@ pub enum Place {
         /// Added to its place, as a radius for the far side of a round one.
         out: f64,
     },
+    /// Halfway between two faces.
+    Midway([usize; 2]),
     /// A place that stays.
     Fixed(f64),
 }
 
 /// What a dimension measures on a part.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Gauge {
     /// A round face's diameter.
     Diameter(usize),
@@ -263,6 +265,20 @@ pub enum Gauge {
         /// The other face beside it.
         other: usize,
     },
+    /// How far a wall leans from square to a flat face, in degrees.
+    Lean {
+        /// The wall.
+        face: usize,
+        /// The flat face.
+        on: usize,
+    },
+    /// Another with walls that lean, each taken as upright from where it crosses a flat face.
+    Upright {
+        /// What is measured.
+        of: Box<Gauge>,
+        /// Each wall with the flat face it crosses.
+        at: Vec<[usize; 2]>,
+    },
 }
 
 impl Gauge {
@@ -270,29 +286,33 @@ impl Gauge {
     #[must_use]
     pub fn faces(&self) -> Vec<usize> {
         let of = |p: &Place| match p {
-            Place::Face { face, .. } => Some(*face),
-            Place::Fixed(_) => None,
+            Place::Face { face, .. } => vec![*face],
+            Place::Midway(faces) => faces.to_vec(),
+            Place::Fixed(_) => Vec::new(),
         };
         match self {
             Gauge::Diameter(f) | Gauge::Radius(f) => vec![*f],
             Gauge::Between { from, to, .. } => of(from).into_iter().chain(of(to)).collect(),
             Gauge::Setback { bevel, .. } => vec![*bevel],
+            Gauge::Lean { face, .. } => vec![*face],
+            Gauge::Upright { of, .. } => of.faces(),
         }
     }
 
     /// It with every face numbered by `new`; `None` where one has no number there.
     #[must_use]
-    pub fn renumbered(self, new: &dyn Fn(usize) -> Option<usize>) -> Option<Gauge> {
+    pub fn renumbered(&self, new: &dyn Fn(usize) -> Option<usize>) -> Option<Gauge> {
         let place = |p: Place| {
             Some(match p {
                 Place::Face { face, out } => Place::Face {
                     face: new(face)?,
                     out,
                 },
+                Place::Midway([a, b]) => Place::Midway([new(a)?, new(b)?]),
                 fixed @ Place::Fixed(_) => fixed,
             })
         };
-        Some(match self {
+        Some(match *self {
             Gauge::Diameter(f) => Gauge::Diameter(new(f)?),
             Gauge::Radius(f) => Gauge::Radius(new(f)?),
             Gauge::Between { from, to, along } => Gauge::Between {
@@ -304,6 +324,17 @@ impl Gauge {
                 bevel: new(bevel)?,
                 on: new(on)?,
                 other: new(other)?,
+            },
+            Gauge::Lean { face, on } => Gauge::Lean {
+                face: new(face)?,
+                on: new(on)?,
+            },
+            Gauge::Upright { ref of, ref at } => Gauge::Upright {
+                of: Box::new(of.renumbered(new)?),
+                at: at
+                    .iter()
+                    .map(|[wall, level]| Some([new(*wall)?, new(*level)?]))
+                    .collect::<Option<_>>()?,
             },
         })
     }
@@ -417,6 +448,45 @@ impl Shell {
         let beside = self.shape(step.beside?).normal_at(a.lerp(*b, 0.5))?;
         let up = way.cross(beside).dot(normal);
         (up.abs() > slack(tol)).then_some(up > 0.0)
+    }
+
+    /// A point of a flat or straight round face, as far from its edges as a few lines each way find
+    /// one.
+    #[must_use]
+    pub fn inside(&self, f: usize) -> Option<Vec3> {
+        const LINES: u32 = 9;
+        let rim = self.rim(&[f]);
+        let shares = || (1..=LINES).map(|k| f64::from(k) / f64::from(LINES + 1));
+        let tried: Vec<Vec3> = match self.shape(f) {
+            Shape::Plane { point, normal } => {
+                let x = normal.any_perp();
+                let y = normal.cross(x);
+                let [a, b] = reach(rim.iter().map(|p| p.dot(x)))?;
+                let [c, d] = reach(rim.iter().map(|p| p.dot(y)))?;
+                let foot = normal * point.dot(normal);
+                shares()
+                    .flat_map(|u| shares().map(move |v| (u, v)))
+                    .map(|(u, v)| foot + x * (a + u * (b - a)) + y * (c + v * (d - c)))
+                    .collect()
+            }
+            Shape::Cylinder { axis, .. } => {
+                let [a, b] = reach(rim.iter().map(|p| p.dot(axis)))?;
+                let step = (rim.len() / 48).max(1);
+                let on = rim.iter().step_by(step);
+                on.flat_map(|p| shares().map(move |u| *p + axis * (a + u * (b - a) - p.dot(axis))))
+                    .collect()
+            }
+            _ => return None,
+        };
+        let room = |p: &Vec3| {
+            let lines = self.steps(f).map(|s| polyline_distance(*p, &s.points));
+            lines.fold(f64::INFINITY, f64::min)
+        };
+        let held = tried.into_iter().filter(|p| self.holds(f, *p, 1e-6));
+        // The first of those as far in as any, whatever the last bits say.
+        held.map(|p| (room(&p), p))
+            .reduce(|a, b| if b.0 > a.0 * (1.0 + 1e-9) { b } else { a })
+            .map(|(_, p)| p)
     }
 
     /// Whether `p`, on the surface of face `f`, lies within its edges or no further than `near` out.
@@ -687,7 +757,17 @@ impl Shell {
     /// What `gauge` measures here; `None` where a face is of another kind or stands otherwise.
     #[must_use]
     pub fn measure(&self, gauge: &Gauge, tol: &Tolerance) -> Option<f64> {
-        let radius = |f: usize| match self.shape(f) {
+        self.measured(gauge, &|f| Some(self.shape(f)), tol)
+    }
+
+    /// What `gauge` measures with the faces as `shape` has them.
+    fn measured(
+        &self,
+        gauge: &Gauge,
+        shape: &dyn Fn(usize) -> Option<Shape>,
+        tol: &Tolerance,
+    ) -> Option<f64> {
+        let radius = |f: usize| match shape(f)? {
             Shape::Cylinder { radius, .. } | Shape::Sphere { radius, .. } => Some(radius),
             Shape::Torus { minor, .. } => Some(minor),
             _ => None,
@@ -696,25 +776,48 @@ impl Shell {
             Gauge::Diameter(f) => radius(f).map(|r| 2.0 * r),
             Gauge::Radius(f) => radius(f),
             Gauge::Between { from, to, along } => {
+                let face = |face: usize, out: f64| match shape(face)? {
+                    Shape::Plane { point, normal } => {
+                        (normal.cross(along).len() <= slack(tol)).then(|| point.dot(along))
+                    }
+                    Shape::Cylinder {
+                        origin,
+                        axis,
+                        radius,
+                        ..
+                    } => (axis.dot(along).abs() <= slack(tol))
+                        .then(|| origin.dot(along) + out * radius),
+                    _ => None,
+                };
                 let at = |p: Place| match p {
                     Place::Fixed(at) => Some(at),
-                    Place::Face { face, out } => match self.shape(face) {
-                        Shape::Plane { point, normal } => {
-                            (normal.cross(along).len() <= slack(tol)).then(|| point.dot(along))
-                        }
-                        Shape::Cylinder {
-                            origin,
-                            axis,
-                            radius,
-                            ..
-                        } => (axis.dot(along).abs() <= slack(tol))
-                            .then(|| origin.dot(along) + out * radius),
-                        _ => None,
-                    },
+                    Place::Face { face: f, out } => face(f, out),
+                    Place::Midway([a, b]) => Some(0.5 * (face(a, 0.0)? + face(b, 0.0)?)),
                 };
                 Some(at(to)? - at(from)?)
             }
             Gauge::Setback { bevel, on, other } => self.setback(bevel, on, other, tol),
+            Gauge::Lean { face, on } => {
+                let Shape::Plane { normal, .. } = shape(on)? else {
+                    return None;
+                };
+                let lean = shape(face)?.lean(normal, tol)?;
+                Some(lean.abs().min(1.0).det_asin().to_degrees())
+            }
+            Gauge::Upright { ref of, ref at } => {
+                let upright = |f: usize| {
+                    let Some([_, level]) = at.iter().find(|[wall, _]| *wall == f) else {
+                        return shape(f);
+                    };
+                    match shape(*level)? {
+                        Shape::Plane { point, normal } => {
+                            shape(f)?.upright(normal, point.dot(normal), tol)
+                        }
+                        _ => None,
+                    }
+                };
+                self.measured(of, &upright, tol)
+            }
         }
     }
 

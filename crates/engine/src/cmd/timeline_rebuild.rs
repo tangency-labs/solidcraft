@@ -65,9 +65,10 @@ macro_rules! source_params {
         "body?: name (default: the selected body, or the design's only one); kinds?: [\"turned\", \"straight\", \"features\"] (default: the first of \
          them that explains the body); faces?: [[x, y, z]…] points on coaxial faces that say which axis is meant, or on a straight part's end faces or holes; axis?: X | Y | Z \
          | a construction axis's name | {origin, dir} | {edge: [x, y, z]} | {face: [x, y, z]}, used instead of the axis or direction suggested; \
-         tolerance?: mm, 0.0001 to 1 (default 0.01, for a mesh 0.05); values?: {dimension id: mm}; keep?: [dimension ids] to leave exactly as \
+         tolerance?: mm, 0.0001 to 1 (default 0.01, for a mesh 0.05); values?: {dimension id: mm, deg for an angle}; keep?: [dimension ids] to leave exactly as \
          measured; drive?: [dimension ids] of a straight part that drive before the others, such as height_straight in place of height; choices?: \
          {stock?: \"outline\" | \"box\", leave?: [faces], ends?: [{face, end: \"through_all\" | \"distance\"}], directions?: [{face, out: [x, y, z]}], \
+         neutral?: [{face, at: the face where a draft keeps the sizes}], \
          first?: [faces], repeats?: \"separate\" | \"pattern\"} where features can be read more than one way, each step by the number of one of its \
          faces; partial?: bool, true: what cannot be read stays as a base feature; onto?: name of a body with features that is an earlier state of \
          this one: they are kept, and only the rest is made"
@@ -88,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .read_only()
         .contract(&CHECK_CONTRACT)
         .output(output_schema_for::<CheckedTimeline>)
-        .params(concat!(source_params!(), "; plan?: the `plan` of a proposal, as it is or changed, to play instead; digest?: of the body the proposal was made from (`record.digest`): refused where it has changed since; trials?: [{set: {dimension id: mm}, keep?: [dimension ids]}] edits to try on the result")),
+        .params(concat!(source_params!(), "; plan?: the `plan` of a proposal, as it is or changed, to play instead; digest?: of the body the proposal was made from (`record.digest`): refused where it has changed since; trials?: [{set: {dimension id: mm, deg for an angle}, keep?: [dimension ids]}] edits to try on the result")),
     CommandSpec::new("import.rebuild_timeline", "Rebuild as Timeline", crate::checked!("import.rebuild_timeline", rebuild))
         .icon("revolve")
         .contract(&REBUILD_CONTRACT)
@@ -707,8 +708,14 @@ fn driven<'a>(dimensions: &'a mut [ProposedDimension], id: &str, cmd: &str) -> R
     if d.drives { Ok(d) } else { Err(bad(cmd, format!("`{id}` follows from the other dimensions: name it in `drive` to set it"))) }
 }
 
-fn mm(id: &str, value: f64, cmd: &str) -> Result<f64> {
-    if value > 0.0 && value < 1e6 { Ok(value) } else { Err(bad(cmd, format!("`{id}` must be more than 0 and less than 1000000 mm"))) }
+/// The unit of the values of this kind, and what they must be less than.
+fn unit(kind: DimensionKind) -> (&'static str, f64) {
+    if kind.is_angle() { ("deg", 60.0) } else { ("mm", 1e6) }
+}
+
+fn within(id: &str, kind: DimensionKind, value: f64, cmd: &str) -> Result<f64> {
+    let (unit, most) = unit(kind);
+    if value > 0.0 && value < most { Ok(value) } else { Err(bad(cmd, format!("`{id}` must be more than 0 and less than {most} {unit}"))) }
 }
 
 fn set_values(dimensions: &mut [ProposedDimension], values: BTreeMap<String, f64>, keep: &[String], cmd: &str) -> Result<()> {
@@ -722,7 +729,7 @@ fn set_values(dimensions: &mut [ProposedDimension], values: BTreeMap<String, f64
         if d.kept {
             return Err(bad(cmd, format!("`{id}` is in both `keep` and `values`")));
         }
-        d.value = Some(mm(&id, value, cmd)?);
+        d.value = Some(within(&id, d.kind, value, cmd)?);
     }
     Ok(())
 }
@@ -854,8 +861,8 @@ impl Made {
         let mut own = self.dimensions.clone();
         let mut changes = serde_json::Map::new();
         for (id, value) in &trial.set {
-            driven(&mut own, id, CHECK)?;
-            changes.insert(self.names.of(id), json!(format!("{} mm", mm(id, *value, CHECK)?)));
+            let kind = driven(&mut own, id, CHECK)?.kind;
+            changes.insert(self.names.of(id), json!(format!("{} {}", within(id, kind, *value, CHECK)?, unit(kind).0)));
         }
         let keep = trial.keep.as_deref().unwrap_or_default();
         let whole = matches!(self.source, Shaped::Steps(_));
@@ -1052,8 +1059,9 @@ fn build(
 ) -> Result<String> {
     for d in driving(proposal) {
         let kept = if d.kept { ", kept" } else { "" };
-        let comment = format!("Measured {} mm on {}{kept}", d.measured, proposal.body);
-        let value = format!("{} mm", d.value.unwrap_or(d.measured));
+        let (unit, _) = unit(d.kind);
+        let comment = format!("Measured {} {unit} on {}{kept}", d.measured, proposal.body);
+        let value = format!("{} {unit}", d.value.unwrap_or(d.measured));
         made.execute("parameters.add", &json!({"name": names.of(&d.id), "expression": value, "comment": comment}))?;
     }
     if let Shaped::Steps(steps) = shaped {

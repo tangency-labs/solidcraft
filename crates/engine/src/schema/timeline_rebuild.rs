@@ -19,7 +19,7 @@ pub enum TimelineKind {
     /// all the way from one to the other.
     Straight,
     /// A blank, straight or turned, and what was done to it, a feature each: pockets, openings and
-    /// steps, holes, fillets and chamfers.
+    /// steps, holes, fillets and chamfers, drafts, a shell, ribs and webs.
     Features,
 }
 
@@ -72,6 +72,24 @@ pub struct DirectionChoice {
     pub out: [f64; 3],
 }
 
+/// A flat face at which the walls of a draft can keep their sizes.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NeutralFace {
+    pub face: usize,
+    /// How far along the step's `out` it is from where the walls start, in mm.
+    pub at_mm: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NeutralChoice {
+    /// A face of the step, by its number in the step's `faces`.
+    pub face: usize,
+    /// The `face` of one of the step's `neutrals`: at which its walls keep their sizes.
+    pub at: usize,
+}
+
 /// What to decide otherwise where a body can be read more than one way. Steps are named by one of
 /// their faces, whose number stays while the body does.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -90,6 +108,10 @@ pub struct TimelineChoices {
     /// From which side a step or notch is cut. Default: square to its largest face.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directions: Option<Vec<DirectionChoice>>,
+    /// At which of its two ends the walls of a draft keep their sizes. Default: where more of them
+    /// are round values, else where an outer wall starts and a cavity opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral: Option<Vec<NeutralChoice>>,
     /// Steps to make as early as what they stand on allows, in this order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<Vec<usize>>,
@@ -122,6 +144,14 @@ pub enum StepKind {
     Mirror,
     Fillet,
     Chamfer,
+    /// Walls that lean by one angle.
+    Draft,
+    /// A cavity whose walls are all of one thickness.
+    Shell,
+    /// A thin wall between others, or from one to a floor.
+    Rib,
+    /// Several thin walls of one thickness with their tops at one height.
+    Web,
     /// Any other, as a plan from elsewhere may have.
     Other,
 }
@@ -160,6 +190,8 @@ pub enum PlanPlace {
     Past(usize),
     /// A round face's near side.
     Before(usize),
+    /// Halfway between two faces.
+    Midway([usize; 2]),
     /// A place that stays, in mm from the design's origin along the direction.
     At(f64),
 }
@@ -176,6 +208,11 @@ pub enum PlanMeasure {
     Between { from: PlanPlace, to: PlanPlace, along: [f64; 3] },
     /// How far a bevel is set back on one face beside it from where that would meet the other.
     Setback { bevel: usize, on: usize, other: usize },
+    /// How far a wall leans from standing square on a flat face, in degrees.
+    Lean { face: usize, on: usize },
+    /// Another measure of walls that lean, each taken as upright from where it crosses a flat face:
+    /// the wall and that face.
+    Upright { of: Box<PlanMeasure>, at: Vec<[usize; 2]> },
 }
 
 /// A parameter of a plan.
@@ -186,9 +223,9 @@ pub struct PlanDimension {
     pub id: String,
     #[serde(default)]
     pub kind: DimensionKind,
-    /// What it is on the body.
+    /// What it is on the body: in mm, and in degrees for an angle.
     pub measured_mm: f64,
-    /// What it will be.
+    /// What it will be, in the same unit.
     pub value_mm: f64,
     pub status: ValueStatus,
     /// What it measures; without it an edit's effect on it is not known.
@@ -232,7 +269,7 @@ pub struct PlanStep {
     /// Where else it may end: the body does not say which was meant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ends: Vec<TimelineEnd>,
-    /// The way out of the part it is cut from.
+    /// The way out of the part it is cut from, or that the walls of a draft lean along.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<[f64; 3]>,
     /// The other sides it may have been cut from.
@@ -242,6 +279,15 @@ pub struct PlanStep {
     /// what is on both sides of the middle a mirror.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repeats: Vec<TimelineRepeats>,
+    /// The flat face at which the walls of a draft keep their sizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral: Option<NeutralFace>,
+    /// The faces it may be: two where the body does not say at which height the sizes were meant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neutrals: Vec<NeutralFace>,
+    /// The faces a shell is open at.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<usize>,
 }
 
 /// The body a plan is for.
@@ -333,7 +379,7 @@ pub struct SourceRecord {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TimelineTrial {
-    /// Values in mm to set, by dimension `id`: of those that drive only.
+    /// Values in mm to set, in degrees for an angle, by dimension `id`: of those that drive only.
     pub set: BTreeMap<String, f64>,
     /// Dimensions that must stay as they are, by `id`; any that does not is named in `broken`.
     /// `envelope` is the box about the body, for a body read as features.
@@ -373,7 +419,8 @@ pub struct AxisFace {
 
 /// Propose the features an imported body, exact or mesh, can be rebuilt from, without changing the
 /// design: its axis and half-section or its direction and profile, or a blank and the cuts, holes,
-/// fillets and chamfers that shape it, their dimensions, and every face they do not explain.
+/// fillets, chamfers, drafts, shells and ribs that shape it, their dimensions, and every face they
+/// do not explain.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeTimelineParams {
@@ -395,8 +442,8 @@ pub struct ProposeTimelineParams {
     #[serde(default)]
     #[schemars(range(min = 0.0001, max = 1.0))]
     pub tolerance: Option<f64>,
-    /// Values in mm to use for dimensions, by their `id` in the proposal. Default: the roundest
-    /// value within the tolerance of the measured one.
+    /// Values in mm to use for dimensions, in degrees for an angle, by their `id` in the proposal.
+    /// Default: the roundest value within the tolerance of the measured one.
     #[serde(default)]
     pub values: Option<BTreeMap<String, f64>>,
     /// Dimensions to keep exactly as measured, by `id`.
@@ -622,9 +669,33 @@ pub enum DimensionKind {
     Fillet,
     /// How far a chamfer is set back.
     Chamfer,
+    /// How far the walls of a draft lean, in degrees.
+    DraftAngle,
+    /// How thick the walls of a shell are.
+    ShellThickness,
+    /// How thick a rib is at its top.
+    RibThickness,
+    /// A rib's middle from its sketch's y axis.
+    RibX,
+    /// A rib's middle from its sketch's x axis.
+    RibY,
+    /// How far a rib's top, or the plane its edge is drawn on, is from the blank's first face.
+    RibLevel,
+    /// How far along its line a rib starts or ends.
+    RibEnd,
+    /// How far each side of a rib leans, in degrees.
+    RibDraft,
     /// Any other, of a plan from elsewhere.
     #[default]
     Other,
+}
+
+impl DimensionKind {
+    /// Whether its values are degrees.
+    #[must_use]
+    pub fn is_angle(self) -> bool {
+        matches!(self, DimensionKind::DraftAngle | DimensionKind::RibDraft)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -632,9 +703,9 @@ pub struct ProposedDimension {
     /// Its name in `values` and `keep`, and the parameter's in the new design.
     pub id: String,
     pub kind: DimensionKind,
-    /// What it is on the body, in mm.
+    /// What it is on the body: in mm, and in degrees for an angle.
     pub measured: f64,
-    /// What it will be, in mm. For one that follows, what it comes to: given once the body has been
+    /// What it will be, in the same unit. For one that follows, what it comes to: given once the body has been
     /// rebuilt, by `inspect.check_timeline` and `import.rebuild_timeline`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
@@ -891,9 +962,9 @@ pub struct TriedEnvelope {
 pub struct TriedDimension {
     /// The dimension, by `id`.
     pub id: String,
-    /// What it is without the edit, in mm.
+    /// What it is without the edit: in mm, and in degrees for an angle.
     pub before: f64,
-    /// What it would be, in mm.
+    /// What it would be, in the same unit.
     pub after: f64,
 }
 

@@ -8078,7 +8078,7 @@ pub(crate) fn refused_advice(group: &solidcraft_engine::doc::RefusedGroup, head:
         // a later Fillet's faces that can't be checked: the advice its rounds get
         (W::Unproved, _) if !features.is_empty() => tr!("refused_faces.too_little_advice_before", features = &features).to_string(),
         (W::DraftedLess, H::Draft { degrees }) => {
-            let angle = refused_angle(*degrees);
+            let angle = degrees_to_three_places(*degrees);
             tr!("refused_faces.drafted_less_advice", angle = &angle).to_string()
         }
         (W::DraftedLess, _) => solidcraft_ui_text::tr_by_id("refused_faces.other_advice").to_string(),
@@ -8135,8 +8135,8 @@ fn refused_feature_list(names: &[String]) -> String {
     }
 }
 
-/// `degrees` as the list says an angle: "20°", "2.5°", to three places at most.
-fn refused_angle(degrees: f64) -> String {
+/// `degrees` as a person reads an angle: "20°", "2.5°", to three places at most.
+pub(crate) fn degrees_to_three_places(degrees: f64) -> String {
     let d = format!("{degrees:.3}");
     format!("{}°", d.trim_end_matches('0').trim_end_matches('.'))
 }
@@ -8193,7 +8193,7 @@ pub(crate) fn refused_group_text(
         _ if group.why == solidcraft_engine::doc::RefusedWhy::KeptTangent => RefusedHead::Keep,
         RefusedHead::Parting { positive_groups, positive, negative } => {
             let degrees = if index < positive_groups { positive } else { negative };
-            reason = format!("{} · {reason}", refused_angle(degrees));
+            reason = format!("{} · {reason}", degrees_to_three_places(degrees));
             RefusedHead::Draft { degrees }
         }
         other => other,
@@ -8282,7 +8282,7 @@ pub(crate) fn refused_head(head: &solidcraft_engine::doc::RefusedHead, count: us
     use solidcraft_engine::doc::RefusedHead as H;
     match head {
         H::Draft { degrees } => {
-            let angle = refused_angle(*degrees);
+            let angle = degrees_to_three_places(*degrees);
             if count == 1 {
                 tr!("refused_faces.head_draft_one", angle = &angle).to_string()
             } else {
@@ -8291,7 +8291,7 @@ pub(crate) fn refused_head(head: &solidcraft_engine::doc::RefusedHead, count: us
             }
         }
         H::Enlarge { degrees } => {
-            let angle = refused_angle(*degrees);
+            let angle = degrees_to_three_places(*degrees);
             tr!("refused_faces.head_enlarge", angle = &angle).to_string()
         }
         H::Keep if count == 1 => tr!("refused_faces.head_keep_one").to_string(),

@@ -1,0 +1,82 @@
+{
+  "ar": {
+    "rebuild_timeline.angle_invalid": "أدخل زاوية أكبر من 0 لـ {name}",
+    "rebuild_timeline.neutral_help": "الوجه المستوي الذي تحتفظ عنده الجدران بأبعادها، بحسب بعده على طول الاتجاه. لا تبيّن القطعة وحدها أيهما كان مقصودًا.",
+    "rebuild_timeline.open_faces": "الوجوه المفتوحة",
+    "rebuild_timeline.own_end": "النهاية",
+    "rebuild_timeline.step_draft": "ميل السحب {n}",
+    "rebuild_timeline.step_rib": "ضلع تقوية {n}",
+    "rebuild_timeline.step_shell": "قشرة {n}",
+    "rebuild_timeline.step_web": "جسر تقوية {n}"
+  },
+  "de": {
+    "rebuild_timeline.angle_invalid": "Für {name} einen Winkel größer als 0 eingeben",
+    "rebuild_timeline.neutral_help": "Die ebene Fläche, an der die Wände ihre Maße behalten, nach ihrem Abstand entlang der Richtung. Das Teil allein sagt nicht, welche gemeint war.",
+    "rebuild_timeline.open_faces": "Offene Flächen",
+    "rebuild_timeline.own_end": "Ende",
+    "rebuild_timeline.step_draft": "Formschräge {n}",
+    "rebuild_timeline.step_rib": "Rippe {n}",
+    "rebuild_timeline.step_shell": "Wandung {n}",
+    "rebuild_timeline.step_web": "Steg {n}"
+  },
+  "en": {
+    "rebuild_timeline.angle_invalid": "Enter an angle greater than 0 for {name}",
+    "rebuild_timeline.neutral_help": "The flat face at which the walls keep their sizes, by how far along the direction it is. The part alone does not say which one was meant.",
+    "rebuild_timeline.open_faces": "Open faces",
+    "rebuild_timeline.own_end": "End",
+    "rebuild_timeline.step_draft": "Draft {n}",
+    "rebuild_timeline.step_rib": "Rib {n}",
+    "rebuild_timeline.step_shell": "Shell {n}",
+    "rebuild_timeline.step_web": "Web {n}"
+  },
+  "he": {
+    "rebuild_timeline.angle_invalid": "הזינו זווית גדולה מ-0 עבור {name}",
+    "rebuild_timeline.neutral_help": "הפאה השטוחה שבה הדפנות שומרות על מידותיהן, לפי מרחקה לאורך הכיוון. החלק לבדו אינו מראה לאיזו מהן התכוונו.",
+    "rebuild_timeline.open_faces": "פאות פתוחות",
+    "rebuild_timeline.own_end": "סוף",
+    "rebuild_timeline.step_draft": "שיפוע יציקה {n}",
+    "rebuild_timeline.step_rib": "צלע {n}",
+    "rebuild_timeline.step_shell": "קליפה {n}",
+    "rebuild_timeline.step_web": "רשת {n}"
+  },
+  "ja": {
+    "rebuild_timeline.angle_invalid": "{name} に 0 より大きい角度を入力してください",
+    "rebuild_timeline.neutral_help": "壁の寸法が保たれる平らな面を、方向に沿った距離で示します。どちらが意図されたかは部品だけでは分かりません。",
+    "rebuild_timeline.open_faces": "開いた面",
+    "rebuild_timeline.own_end": "終端",
+    "rebuild_timeline.step_draft": "抜き勾配 {n}",
+    "rebuild_timeline.step_rib": "リブ {n}",
+    "rebuild_timeline.step_shell": "シェル {n}",
+    "rebuild_timeline.step_web": "ウェブ {n}"
+  },
+  "ko": {
+    "rebuild_timeline.angle_invalid": "{name}에 0보다 큰 각도를 입력하세요",
+    "rebuild_timeline.neutral_help": "벽의 치수가 유지되는 평평한 면을 방향을 따라 잰 거리로 나타냅니다. 어느 쪽이 의도된 것인지는 부품만으로 알 수 없습니다.",
+    "rebuild_timeline.open_faces": "열린 면",
+    "rebuild_timeline.own_end": "끝",
+    "rebuild_timeline.step_draft": "구배 {n}",
+    "rebuild_timeline.step_rib": "리브 {n}",
+    "rebuild_timeline.step_shell": "쉘 {n}",
+    "rebuild_timeline.step_web": "웹 {n}"
+  },
+  "vi": {
+    "rebuild_timeline.angle_invalid": "Nhập góc lớn hơn 0 cho {name}",
+    "rebuild_timeline.neutral_help": "Mặt phẳng mà tại đó các thành giữ nguyên kích thước, tính theo khoảng cách dọc theo hướng. Chỉ riêng chi tiết không cho biết mặt nào là mặt được chọn ban đầu.",
+    "rebuild_timeline.open_faces": "Mặt để hở",
+    "rebuild_timeline.own_end": "Đầu cuối",
+    "rebuild_timeline.step_draft": "Góc thoát khuôn {n}",
+    "rebuild_timeline.step_rib": "Gân tăng cứng {n}",
+    "rebuild_timeline.step_shell": "Vỏ mỏng {n}",
+    "rebuild_timeline.step_web": "Mạng lưới gân {n}"
+  },
+  "zh": {
+    "rebuild_timeline.angle_invalid": "请为 {name} 输入大于 0 的角度",
+    "rebuild_timeline.neutral_help": "壁在此平面处保持其尺寸，以沿该方向的距离表示。仅凭零件无法判断原本指的是哪一个。",
+    "rebuild_timeline.open_faces": "开放面",
+    "rebuild_timeline.own_end": "末端",
+    "rebuild_timeline.step_draft": "拔模 {n}",
+    "rebuild_timeline.step_rib": "筋板 {n}",
+    "rebuild_timeline.step_shell": "抽壳 {n}",
+    "rebuild_timeline.step_web": "网格筋 {n}"
+  }
+}

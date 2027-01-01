@@ -10,7 +10,7 @@ use solidcraft_doc::{Document, ModelBody};
 
 use super::{REBUILD, build, cancelled, driving, faces_of, matching, names_in};
 use crate::params::bad;
-use crate::schema::timeline_rebuild::RebuiltTimeline;
+use crate::schema::timeline_rebuild::{PlanCommand, RebuiltTimeline};
 use crate::{Result, Session};
 
 /// The features in a new component of the design, once they have matched the body in one of their
@@ -37,11 +37,20 @@ pub(super) fn rebuilt(s: &mut Session, p: &Value) -> Result<RebuiltTimeline> {
     let faces = faces_of(&new.body, REBUILD).map_err(|why| bad(REBUILD, why))?;
     let same = made.source.again(&new.body, &faces).is_some_and(|again| made.source.unlike(&again, &check.proposal, made.near).is_empty());
     if !same {
-        return Err(no("it came out otherwise in this design"));
+        let met = check.proposal.plan.iter().flat_map(|p| &p.steps).find(|s| s.commands.iter().any(runs_on));
+        return Err(no(&met.map_or_else(
+            || "it came out otherwise in this design".to_owned(),
+            |s| format!("`{}` runs on to the next body, which is another one in this design: make a design of its own", s.label),
+        )));
     }
     let parameters = driving(&check.proposal).map(|d| names.of(&d.id)).collect();
     check.trials.clear();
     Ok(RebuiltTimeline { path: None, body, component, parameters, check })
+}
+
+/// Whether a command makes a wall that ends at the next face there is, whichever body that is of.
+fn runs_on(c: &PlanCommand) -> bool {
+    matches!(c.command.as_str(), "solid.rib" | "solid.web") && c.params.get("depth").is_none()
 }
 
 /// `make` in a new grounded component called `title`, with the component that was active active

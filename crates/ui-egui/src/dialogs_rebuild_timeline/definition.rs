@@ -126,6 +126,8 @@ fn section(boundary: &NodeId) -> Result<Mode, String> {
         system("choices.ends[].end", OF_STEPS),
         system("choices.directions[].face", OF_STEPS),
         system("choices.directions[].out[]", OF_STEPS),
+        system("choices.neutral[].face", OF_STEPS),
+        system("choices.neutral[].at", OF_STEPS),
         system("partial", "A section explains the whole body"),
     ];
     mode(boundary, "section", own, routes)
@@ -150,10 +152,21 @@ fn features(boundary: &NodeId) -> Result<Mode, String> {
         Field::toggle("rebuild_step_early_hole_1", "", early),
         Field::toggle("rebuild_step_leave_hole_1", "", leave),
     ];
+    // What only the card of a draft and that of a shell have.
+    let (draft, shell) = ("rebuild_step_draft_1", "rebuild_step_shell_1");
+    let (mut angle, mut neutral) = (String::new(), 0);
+    let of_the_draft = vec![
+        Field::positive("rebuild_draft_1", "", &mut angle, ""),
+        Field::value("rebuild_step_direction_draft_1", "", ""),
+        Field::segments("rebuild_step_neutral_draft_1", "", &mut neutral, &[], &[]),
+    ];
+    let of_the_shell = vec![Field::value("rebuild_step_open_shell_1", "", "")];
     let own = vec![
         Field::segments("rebuild_stock", "", &mut stock, &[], &[]),
         Field::segments("rebuild_repeats", "", &mut repeats, &[], &[]),
         Field::reference_card("rebuild_step_hole_1", "hole_1", "hole", false, of_the_hole),
+        Field::reference_card(draft, "draft_1", "draft", false, of_the_draft),
+        Field::reference_card(shell, "shell_1", "shell", false, of_the_shell),
         Field::toggle("rebuild_partial", "", partial),
     ];
     let mut routes = vec![
@@ -165,6 +178,7 @@ fn features(boundary: &NodeId) -> Result<Mode, String> {
         system("drive[]", "Only a straight part has two sizes of which one drives"),
         system("choices.ends[].face", THE_STEP),
         system("choices.directions[].face", THE_STEP),
+        system("choices.neutral[].face", THE_STEP),
     ];
     for name in ["rebuild_step_made_hole_1", "rebuild_step_needs_hole_1"] {
         routes.push(Input { parameter: None, route: Route::Derived(on(name)?) });
@@ -179,5 +193,12 @@ fn features(boundary: &NodeId) -> Result<Mode, String> {
     for (name, parameter) in ticked {
         routes.push(Input { parameter, route: Route::Panel(on(&format!("rebuild_step_{name}_hole_1"))?) });
     }
+    let of = |card: &str, name: &str| at(card).and_then(|card| card.child(name).map_err(|e| format!("{name}: {e}")));
+    routes.extend([
+        Input { parameter: None, route: Route::NonSpatial { field: of(draft, "rebuild_draft_1")?, reason: A_VALUE } },
+        Input { parameter: None, route: Route::Derived(of(draft, "rebuild_step_direction_draft_1")?) },
+        Input { parameter: Some("choices.neutral[].at"), route: Route::Panel(of(draft, "rebuild_step_neutral_draft_1")?) },
+        Input { parameter: None, route: Route::Derived(of(shell, "rebuild_step_open_shell_1")?) },
+    ]);
     mode(boundary, "features", own, routes)
 }

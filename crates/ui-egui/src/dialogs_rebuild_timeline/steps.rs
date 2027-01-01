@@ -3,8 +3,8 @@
 //! it is shown, and the edges of what it made drawn over them.
 
 use solidcraft_engine::schema::timeline_rebuild::{
-    DimensionKind, DirectionChoice, EndChoice, PlanStep, ProposedTimeline, StepKind, StepStatus, TimelineChoices, TimelineEnd, TimelineRepeats,
-    TimelineStock, TriedEdit,
+    DimensionKind, DirectionChoice, EndChoice, NeutralChoice, NeutralFace, PlanStep, ProposedTimeline, StepKind, StepStatus, TimelineChoices,
+    TimelineEnd, TimelineRepeats, TimelineStock, TriedEdit,
 };
 use solidcraft_theme::Tokens;
 
@@ -38,6 +38,10 @@ pub(super) fn title(id: &str) -> String {
         "chamfer" => tr!("rebuild_timeline.step_chamfer", n = n),
         "pattern" => tr!("rebuild_timeline.step_pattern", n = n),
         "mirror" => tr!("rebuild_timeline.step_mirror", n = n),
+        "draft" => tr!("rebuild_timeline.step_draft", n = n),
+        "shell" => tr!("rebuild_timeline.step_shell", n = n),
+        "rib" => tr!("rebuild_timeline.step_rib", n = n),
+        "web" => tr!("rebuild_timeline.step_web", n = n),
         _ => id.to_owned(),
     }
 }
@@ -51,14 +55,18 @@ pub(super) fn own_label(row: &Row) -> String {
         DimensionKind::Width => tr!("rebuild_timeline.own_width"),
         DimensionKind::Height | DimensionKind::BossHeight => tr!("rebuild_timeline.own_height"),
         DimensionKind::Corner | DimensionKind::Fillet => tr!("rebuild_timeline.own_radius"),
-        DimensionKind::CutX | DimensionKind::BossX | DimensionKind::HoleX | DimensionKind::CornerX | DimensionKind::PointX => {
+        DimensionKind::CutX | DimensionKind::BossX | DimensionKind::HoleX | DimensionKind::CornerX | DimensionKind::PointX | DimensionKind::RibX => {
             tr!("rebuild_timeline.own_x")
         }
-        DimensionKind::CutY | DimensionKind::BossY | DimensionKind::HoleY | DimensionKind::CornerY | DimensionKind::PointY => {
+        DimensionKind::CutY | DimensionKind::BossY | DimensionKind::HoleY | DimensionKind::CornerY | DimensionKind::PointY | DimensionKind::RibY => {
             tr!("rebuild_timeline.own_y")
         }
         DimensionKind::Depth | DimensionKind::CutDepth | DimensionKind::HoleDepth => tr!("rebuild_timeline.depth"),
-        DimensionKind::CutLevel => tr!("rebuild_timeline.own_level"),
+        DimensionKind::CutLevel | DimensionKind::RibLevel => tr!("rebuild_timeline.own_level"),
+        DimensionKind::DraftAngle => tr!("ui.angle"),
+        DimensionKind::RibDraft => tr!("ui.rib.draft_angle"),
+        DimensionKind::ShellThickness | DimensionKind::RibThickness => tr!("ui.thickness"),
+        DimensionKind::RibEnd => tr!("rebuild_timeline.own_end"),
         DimensionKind::SeatDiameter => tr!("rebuild_timeline.own_seat"),
         DimensionKind::SeatDepth => tr!("rebuild_timeline.own_seat_depth"),
         DimensionKind::Chamfer => tr!("rebuild_timeline.own_setback"),
@@ -103,7 +111,7 @@ fn chosen<T>(list: &mut Option<Vec<T>>, step: &PlanStep, face: impl Fn(&T) -> us
 }
 
 /// A step's card while it is shown.
-struct Card {
+pub(super) struct Card {
     id: String,
     title: String,
     /// What makes it, or that nothing does.
@@ -111,19 +119,26 @@ struct Card {
     needs: Option<String>,
     problem: Option<String>,
     sides: Vec<String>,
+    /// Which way the walls of a draft lean.
+    pub(super) leans: Option<String>,
+    /// Where they can keep their sizes, or do where that is one place.
+    pub(super) neutrals: Vec<String>,
+    /// How many faces a shell is open at.
+    pub(super) open: Option<String>,
     /// The fields' ids: the card, what makes it, what it stands on, what is wrong with it, Show in
-    /// the view, Ends, From, Early and Leave.
-    ids: [String; 9],
+    /// the view, Ends, From, Early, Leave, Direction, Neutral plane and Open faces.
+    ids: [String; 12],
     over: bool,
     shown: bool,
     end: usize,
     side: usize,
+    pub(super) neutral: usize,
     early: bool,
     leave: bool,
 }
 
 impl Card {
-    fn of(form: &RebuildForm, answer: Option<&Answer>, step: &PlanStep) -> Card {
+    pub(super) fn of(app: &SolveApp, form: &RebuildForm, answer: Option<&Answer>, step: &PlanStep) -> Card {
         let made = match step.status {
             StepStatus::Base => tr!("rebuild_timeline.status_base").to_string(),
             StepStatus::Read => tr!("rebuild_timeline.status_read").to_string(),
@@ -134,6 +149,7 @@ impl Card {
         };
         let needs = (!step.needs.is_empty()).then(|| step.needs.iter().map(|n| title(n)).collect::<Vec<_>>().join(", "));
         let ways = sides(step);
+        let may_be = if step.neutrals.is_empty() { step.neutral.as_slice() } else { &step.neutrals };
         Card {
             id: step.id.clone(),
             title: title(&step.id),
@@ -142,8 +158,12 @@ impl Card {
             problem: answer.and_then(|a| problem(a, step)),
             side: step.out.and_then(|out| ways.iter().position(|w| *w == out)).unwrap_or(0),
             sides: ways.into_iter().map(side).collect(),
-            ids: ["step", "step_made", "step_needs", "step_problem", "step_show", "step_ends", "step_from", "step_early", "step_leave"]
-                .map(|what| format!("rebuild_{what}_{}", step.id)),
+            leans: step.out.filter(|_| step.kind == StepKind::Draft).map(side),
+            neutral: may_be.iter().position(|n| step.neutral.as_ref() == Some(n)).unwrap_or(0),
+            neutrals: may_be.iter().map(|n| length(app, n.at_mm)).collect(),
+            open: (!step.open.is_empty()).then(|| step.open.len().to_string()),
+            ids: ["", "_made", "_needs", "_problem", "_show", "_ends", "_from", "_early", "_leave", "_direction", "_neutral", "_open"]
+                .map(|what| format!("rebuild_step{what}_{}", step.id)),
             over: false,
             shown: form.step.as_ref() == Some(&step.id),
             end: usize::from(step.end == Some(TimelineEnd::Distance)),
@@ -156,7 +176,8 @@ impl Card {
         let texts: Vec<RowTexts> = rows.iter().map(|r| RowTexts::of(app, r)).collect();
         let ends = [tr!("rebuild_timeline.end_through"), tr!("rebuild_timeline.end_distance")];
         let sides: Vec<&str> = self.sides.iter().map(String::as_str).collect();
-        let [card, made, needs, wrong, show, end, from, early, leave] = &self.ids;
+        let places: Vec<&str> = self.neutrals.iter().map(String::as_str).collect();
+        let [card, made, needs, wrong, show, end, from, early, leave, leans, neutral, open] = &self.ids;
         let icon = match step.kind {
             StepKind::Hole => "hole",
             StepKind::Fillet => "fillet",
@@ -164,6 +185,10 @@ impl Card {
             StepKind::Mirror => "mirror",
             StepKind::Pattern if step.commands.iter().any(|c| c.command == "solid.pattern.circular") => "pattern_circ",
             StepKind::Pattern => "pattern_rect",
+            StepKind::Draft => "draft",
+            StepKind::Shell => "shell",
+            StepKind::Rib => "rib",
+            StepKind::Web => "web",
             StepKind::Base | StepKind::Other => "component",
             StepKind::Stock | StepKind::Pocket | StepKind::Step | StepKind::Opening | StepKind::Boss => "extrude",
         };
@@ -175,6 +200,14 @@ impl Card {
         for (row, text) in rows.iter_mut().zip(&texts) {
             children.extend(text.fields(row));
         }
+        children.extend(self.leans.as_ref().map(|way| Field::value(leans, tr!("ui.direction"), way)));
+        let help = tr!("rebuild_timeline.neutral_help");
+        match places.as_slice() {
+            [] => {}
+            [only] => children.push(Field::value(neutral, tr!("Neutral plane"), only).with_help(help)),
+            _ => children.push(Field::segments(neutral, tr!("Neutral plane"), &mut self.neutral, &places, &[]).with_help(help)),
+        }
+        children.extend(self.open.as_ref().map(|n| Field::value(open, tr!("rebuild_timeline.open_faces"), n)));
         if step.ends.len() > 1 {
             let field = Field::segments(end, tr!("rebuild_timeline.ends"), &mut self.end, &ends, &[]);
             children.push(field.with_help(tr!("rebuild_timeline.ends_help")));
@@ -188,8 +221,8 @@ impl Card {
             children.push(Field::toggle(early, tr!("rebuild_timeline.early"), &mut self.early).with_help(tr!("rebuild_timeline.early_help")));
             children.push(Field::toggle(leave, tr!("rebuild_timeline.leave"), &mut self.leave).with_help(tr!("rebuild_timeline.leave_help")));
         }
-        let open = self.problem.is_some();
-        let enter = host.show([Field::reference_card(card, &self.title, icon, open, children).with_card_hover(&mut self.over)]);
+        let wrong = self.problem.is_some();
+        let enter = host.show([Field::reference_card(card, &self.title, icon, wrong, children).with_card_hover(&mut self.over)]);
         for (row, text) in rows.iter_mut().zip(&texts) {
             text.settle(app, row);
         }
@@ -211,6 +244,11 @@ impl Card {
             && let Some(&out) = sides(step).get(self.side)
         {
             chosen(&mut choices.directions, step, |c: &DirectionChoice| c.face, Some(DirectionChoice { face, out }));
+        }
+        if self.neutral != was.neutral
+            && let Some(NeutralFace { face: at, .. }) = step.neutrals.get(self.neutral)
+        {
+            chosen(&mut choices.neutral, step, |c: &NeutralChoice| c.face, Some(NeutralChoice { face, at: *at }));
         }
         if self.early != was.early {
             chosen(&mut choices.first, step, |f| *f, self.early.then_some(face));
@@ -261,13 +299,13 @@ pub(super) fn cards(host: &mut impl ToolBody, app: &SolveApp, form: &mut Rebuild
     host.show([Field::hint("rebuild_inferred", tr!("rebuild_timeline.inferred"))]);
     let mut rows = std::mem::take(&mut form.rows);
     for step in &plan.steps {
-        let mut card = Card::of(form, Some(&answer), step);
+        let mut card = Card::of(app, form, Some(&answer), step);
         let mut own: Vec<&mut Row> = rows.iter_mut().filter(|r| r.step.as_ref() == Some(&step.id)).collect();
         enter |= card.show(host, app, step, &mut own);
         if card.over {
             form.over = Some(step.id.clone());
         }
-        card.settle(&Card::of(form, None, step), step, form);
+        card.settle(&Card::of(app, form, None, step), step, form);
     }
     form.rows = rows;
     if form.choices != TimelineChoices::default() {

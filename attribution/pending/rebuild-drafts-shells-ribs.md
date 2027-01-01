@@ -1,0 +1,1 @@
+| assets/locales/pending/rebuild-drafts-shells-ribs.json | SolidCraft contributors | Original Rebuild as Timeline strings for drafts, shells, ribs and webs and their translations; no commercial CAD text used | MIT OR Apache-2.0 |

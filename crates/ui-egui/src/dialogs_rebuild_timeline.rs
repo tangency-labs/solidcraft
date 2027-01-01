@@ -347,6 +347,11 @@ fn length(app: &SolveApp, mm: f64) -> String {
     crate::length_input::model_drag(&app.session.doc, mm, 0.001, 3)
 }
 
+/// A dimension's value as it is shown: a length in the design's unit, or an angle.
+fn shown(app: &SolveApp, kind: DimensionKind, value: f64) -> String {
+    if kind.is_angle() { crate::dialogs::degrees_to_three_places(value) } else { length(app, value) }
+}
+
 fn rows_of(app: &SolveApp, dimensions: &[ProposedDimension]) -> Vec<Row> {
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut row = |d: &ProposedDimension| {
@@ -354,7 +359,7 @@ fn rows_of(app: &SolveApp, dimensions: &[ProposedDimension]) -> Vec<Row> {
         *nth += 1;
         // A hole's or a corner's place has the number of the hole or the corner.
         let nth = d.id.split('_').find_map(|part| part.parse().ok()).unwrap_or(*nth);
-        let text = length(app, d.value.unwrap_or(d.measured));
+        let text = shown(app, d.kind, d.value.unwrap_or(d.measured));
         let (kind, measured, proposed, instead) = (d.kind, d.measured, text.clone(), d.instead.clone());
         let step = d.step.clone().filter(|s| s != steps::STOCK);
         Row { id: d.id.clone(), kind, nth, step, drives: d.drives, instead, measured, text, proposed, keep: false }
@@ -373,8 +378,8 @@ fn renewed(app: &SolveApp, rows: &[Row], dimensions: &[ProposedDimension]) -> Ve
             continue;
         }
         // What came back for it is what was asked for, not what is proposed.
-        let measured = length(app, row.measured);
-        row.proposed = if length(app, old.measured) == measured { old.proposed.clone() } else { measured.clone() };
+        let measured = shown(app, row.kind, row.measured);
+        row.proposed = if shown(app, row.kind, old.measured) == measured { old.proposed.clone() } else { measured.clone() };
         row.keep = old.keep;
         row.text = if old.keep { measured } else { old.text.clone() };
     }
@@ -423,10 +428,16 @@ fn names<'a>(rows: &[Row], ids: impl Iterator<Item = &'a String>) -> String {
     ids.filter_map(name).collect::<Vec<_>>().join(", ")
 }
 
-/// A length greater than 0, in mm.
-fn typed(app: &SolveApp, text: &str) -> Option<f64> {
-    let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
-    crate::prefs::parse_length_mm(text, scale).filter(|v| *v > 0.0)
+/// What was typed for `row`: a length in mm, or an angle in degrees, greater than 0.
+fn typed(app: &SolveApp, row: &Row, text: &str) -> Result<f64, String> {
+    let (value, wrong) = if row.kind.is_angle() {
+        let number = text.trim().trim_end_matches('°').trim_end_matches("deg").trim();
+        (ui_kit::parse_number(number), tr!("rebuild_timeline.angle_invalid", name = &label(row)))
+    } else {
+        let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
+        (crate::prefs::parse_length_mm(text, scale), tr!("rebuild_timeline.value_invalid", name = &label(row)))
+    };
+    value.filter(|v| *v > 0.0).ok_or(wrong)
 }
 
 /// The parameters with what the rows ask for, or which row has no length.
@@ -437,7 +448,7 @@ fn asked(app: &SolveApp, mut p: Value, form: &RebuildForm) -> Result<Value, Stri
         if row.keep {
             keep.insert(row.id.clone());
         } else if row.text.trim() != row.proposed {
-            values.insert(row.id.clone(), typed(app, &row.text).ok_or_else(|| tr!("rebuild_timeline.value_invalid", name = &label(row)))?);
+            values.insert(row.id.clone(), typed(app, row, &row.text)?);
         }
     }
     if !values.is_empty() {
@@ -599,7 +610,7 @@ impl RowTexts {
     fn of(app: &SolveApp, row: &Row) -> RowTexts {
         let label = own_label(row);
         RowTexts {
-            measured: tr!("rebuild_timeline.measured", value = &length(app, row.measured)),
+            measured: tr!("rebuild_timeline.measured", value = &shown(app, row.kind, row.measured)),
             follows: tr!("rebuild_timeline.follows", value = &row.text),
             keep: tr!("rebuild_timeline.keep", name = &label),
             ids: ["rebuild", "rebuild_measured", "rebuild_keep"].map(|what| format!("{what}_{}", row.id)),
@@ -623,7 +634,7 @@ impl RowTexts {
     /// Keep ticked puts the measured value back, and unticked the proposed one.
     fn settle(&self, app: &SolveApp, row: &mut Row) {
         if row.keep && !self.kept {
-            row.text = length(app, row.measured);
+            row.text = shown(app, row.kind, row.measured);
         } else if self.kept && !row.keep {
             row.text.clone_from(&row.proposed);
         }
@@ -649,10 +660,14 @@ fn try_an_edit(host: &mut impl ToolBody, app: &SolveApp, form: &mut RebuildForm,
         return false;
     };
     let enter = host.show([Field::positive("rebuild_try_value", name, &mut form.try_text, "").with_help(tr!("rebuild_timeline.try_help"))]);
-    let Some(mm) = typed(app, &form.try_text) else {
-        (form.trial, form.tried) = (None, None);
-        host.show([Field::warning("rebuild_try_invalid", &tr!("rebuild_timeline.value_invalid", name = name))]);
-        return enter;
+    let Some(row) = form.rows.iter().find(|r| r.id == *id) else { return enter };
+    let value = match typed(app, row, &form.try_text) {
+        Ok(value) => value,
+        Err(wrong) => {
+            (form.trial, form.tried) = (None, None);
+            host.show([Field::warning("rebuild_try_invalid", &wrong)]);
+            return enter;
+        }
     };
     let mut keep: Vec<String> = form.rows.iter().filter(|r| r.keep && r.id != *id).map(|r| r.id.clone()).collect();
     if answer.check.proposal.plan.is_some() {
@@ -661,7 +676,7 @@ fn try_an_edit(host: &mut impl ToolBody, app: &SolveApp, form: &mut RebuildForm,
         ]);
         keep.extend(form.hold_box.then(|| steps::ENVELOPE.to_owned()));
     }
-    let asked = TimelineTrial { set: [(id.clone(), mm)].into(), keep: Some(keep) };
+    let asked = TimelineTrial { set: [(id.clone(), value)].into(), keep: Some(keep) };
     // Another edit, or another result.
     if form.trial.as_ref().is_some_and(|t| t.asked != asked || !Arc::ptr_eq(&t.answer, answer)) {
         form.trial = None;
@@ -705,8 +720,11 @@ fn outcome(host: &mut impl ToolBody, app: &SolveApp, rows: &[Row], id: &str, tri
     }
     let mut stays = true;
     for d in edit.dimensions.iter().filter(|d| d.id != id) {
-        let (before, after) = (length(app, d.before), length(app, d.after));
-        let Some(row) = rows.iter().find(|r| r.id == d.id).filter(|_| before != after) else { continue };
+        let Some(row) = rows.iter().find(|r| r.id == d.id) else { continue };
+        let (before, after) = (shown(app, row.kind, d.before), shown(app, row.kind, d.after));
+        if before == after {
+            continue;
+        }
         stays = false;
         let change = tr!("rebuild_timeline.try_change", before = &before, after = &after);
         host.show([Field::value(&format!("rebuild_try_{}", d.id), &label(row), &change)]);
