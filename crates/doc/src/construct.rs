@@ -20,7 +20,7 @@ use solidcraft_kernel::{self as kernel, FaceSurface};
 
 use crate::eval::{ModelBody, ModelState};
 use crate::expr::{Kind, Value};
-use crate::{DocError, Document, PlaneRef, Result};
+use crate::{DocError, Document, PlaneRef, Result, TangentSides};
 
 /// Something picked to build construction geometry from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -502,6 +502,12 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         (Asked::BestFit, DatumRefusal::CollinearPoints | DatumRefusal::CoincidentPoints) => "the points are on one line: pick one off it",
         (Asked::Tangent, DatumRefusal::ReferenceAlongAxis) => {
             "the reference is square to the face's axis: every plane tangent to the face meets it at a right angle"
+        }
+        (Asked::Tangent, DatumRefusal::AxesNotParallel) => {
+            "the two cylinders are not parallel: a plane touches both only when their axes run the same way"
+        }
+        (Asked::Tangent, DatumRefusal::NoSharedTangent) => {
+            "no plane touches both cylinders on the picked sides: they overlap, lie inside one another or share an axis"
         }
         (Asked::Tangent, DatumRefusal::NoAxis { .. }) => "a sphere has no axis to turn the plane about: leave the angle out",
         (Asked::Tangent, DatumRefusal::PointOnAxis) => "the point is on the face's axis",
@@ -2355,6 +2361,40 @@ fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     Ok(touched_face(b, f))
 }
 
+/// The cylinder a tangent plane's reference lies on and where it was picked, found as the plane's
+/// own face is; `None` for any other reference, a flat face among them.
+fn reference_cylinder(ctx: &Ctx, g: &GeoRef) -> Option<(FaceSurface, Vec3)> {
+    let GeoRef::Face { at, .. } = g else { return None };
+    match touched_surface(ctx, g).ok()? {
+        Touched::Surface(s @ FaceSurface::Cylinder { .. }) => Some((s, *at)),
+        _ => None,
+    }
+}
+
+/// The plane at `at` on `face` that touches a second cylinder, `reference`, as the two are found in
+/// `st`: each cylinder's body, face and touching point, and the plane's sides. With `sides`, the
+/// plane on those; with none, the one nearest the two picks. `None` where they are not two
+/// cylinders that such a plane touches. The sides are saved with the plane, so it keeps them when a
+/// cylinder moves past the place it was picked at.
+pub fn two_cylinder_tangent<'a>(
+    st: &'a ModelState,
+    (face, at): (&GeoRef, Vec3),
+    reference: &GeoRef,
+    sides: Option<TangentSides>,
+) -> Option<([(&'a ModelBody, usize, Vec3); 2], TangentSides)> {
+    let cylinder = |g: &GeoRef| {
+        let GeoRef::Face { at, name, body } = g else { return None };
+        let (b, f) = tangent_face(st, *at, name, body).ok()?;
+        match touched_face(b, f) {
+            Touched::Surface(s @ FaceSurface::Cylinder { .. }) => Some((b, f, s, *at)),
+            _ => None,
+        }
+    };
+    let ((body_a, face_a, a, _), (body_b, face_b, b, picked)) = (cylinder(face)?, cylinder(reference)?);
+    let ([on_a, on_b], [between, left]) = kernel::datum::shared_tangent(a, at, b, picked, sides.map(|s| [s.between, s.left])).ok()?;
+    Some(([(body_a, face_a, on_a), (body_b, face_b, on_b)], TangentSides { between, left }))
+}
+
 /// What a tangent plane says when its face was found as the one face its stem names now
 /// ([`tangent_face`]): the saved piece is gone and the saved point lies off the face. A
 /// tangent under an offset, a flip or an angle is read from that base. `None` for any other
@@ -2814,7 +2854,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             Err(bad("a point places the plane where it touches, and a reference turns it: give one or the other"))
         }
         PlaneRef::Tangent { face, point: Some(at), .. } => tangent_at_point(ctx, face, at),
-        PlaneRef::Tangent { face, at, reference, angle, point: None } => {
+        PlaneRef::Tangent { face, at, reference, angle, point: None, sides } => {
             let s = match touched_surface(ctx, face)? {
                 Touched::Surface(s) => s,
                 // Any other curved face: where it is nearest the point, with its normal there.
@@ -2830,12 +2870,22 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             };
             let at = match reference {
                 Some(r) => {
-                    let towards = plane(ctx, r)?.normal();
                     let angle = angle.as_ref().map(|a| Document::eval_in(ctx.vals, a, Kind::Angle)).transpose()?.unwrap_or(0.0);
                     if !angle.is_finite() {
                         return Err(bad("the angle is not a number"));
                     }
-                    kernel::datum::facing_point(s, *at, towards, angle).map_err(|e| worded(Asked::Tangent, e))?
+                    match (s, reference_cylinder(ctx, r)) {
+                        // Another cylinder: the plane touches both, on the sides they were picked.
+                        (FaceSurface::Cylinder { .. }, Some((other, picked))) => {
+                            if angle != 0.0 {
+                                return Err(bad("a plane that touches two cylinders can't be turned: leave the angle at 0"));
+                            }
+                            let sides = sides.map(|s| [s.between, s.left]);
+                            kernel::datum::shared_tangent(s, *at, other, picked, sides).map(|([at, _], _)| at)
+                        }
+                        _ => kernel::datum::facing_point(s, *at, plane(ctx, r)?.normal(), angle),
+                    }
+                    .map_err(|e| worded(Asked::Tangent, e))?
                 }
                 None => *at,
             };
@@ -3266,7 +3316,7 @@ mod words_tests {
     /// construct, or one with no words of its own, reads as ops says it).
     #[test]
     fn every_refusal_reads_as_its_construct_words() {
-        let rows: [(Asked, R, &str); 22] = [
+        let rows: [(Asked, R, &str); 24] = [
             (Asked::AxisEdge, R::NotStraight { edge: None }, "the edge is not straight"),
             (Asked::ModelLine, R::NotStraight { edge: None }, "the edge is neither straight nor circular"),
             (Asked::ModelLine, R::NotCircular { edge: None }, "the edge is neither straight nor circular"),
@@ -3299,6 +3349,12 @@ mod words_tests {
                 Asked::Tangent,
                 R::ReferenceAlongAxis,
                 "the reference is square to the face's axis: every plane tangent to the face meets it at a right angle",
+            ),
+            (Asked::Tangent, R::AxesNotParallel, "the two cylinders are not parallel: a plane touches both only when their axes run the same way"),
+            (
+                Asked::Tangent,
+                R::NoSharedTangent,
+                "no plane touches both cylinders on the picked sides: they overlap, lie inside one another or share an axis",
             ),
             (
                 Asked::Perpendicular,

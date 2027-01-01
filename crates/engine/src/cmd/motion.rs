@@ -1740,6 +1740,48 @@ pub(crate) fn keyed(m: &MotionStudy) -> BTreeSet<(u64, usize)> {
     m.keys.iter().map(|k| (k.joint, k.index)).collect()
 }
 
+/// Whether driving joint `id` (DOF `index`) away from `from` (radians for an angle DOF, mm for
+/// a linear DOF) by a fraction of `step` moves any occurrence. Used when a drive to a sample
+/// value moves nothing and gives no `reason` (e.g. a motion link on ungrounded chains vs a
+/// full-turn wrap-around): if probing further moves a part, the position is real and counts as
+/// reached; otherwise the joint moves nothing.
+pub(crate) fn drive_can_move_anything(s: &Session, id: u64, index: usize, from: f64, step: f64, free: bool) -> bool {
+    let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == id) else { return false };
+    let dofs = joint.kind.dofs().len();
+    let angle = joint.kind.is_angle(index);
+    let min_probe = if angle { 1.0_f64.to_radians() } else { 1e-3 };
+    let base = if step.is_finite() && step.abs() > 1e-9 {
+        (step.abs() / 3.0).max(min_probe)
+    } else if angle {
+        5.0_f64.to_radians()
+    } else {
+        1.0
+    };
+    let given = BTreeSet::from([(id, index)]);
+    let probes: &[f64] = if angle { &[base, -base, base * (3.0 / 7.0), -base * (3.0 / 7.0)] } else { &[base, -base] };
+    for &delta in probes {
+        let mut t = s.scratch();
+        t.clear_pending_moves();
+        t.doc_mut().assembly.contact_enabled = false;
+        if free && let Some(limit) = t.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id).and_then(|j| j.limits.get_mut(index)) {
+            *limit = None;
+        }
+        let before = positions(&t);
+        let mut q = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.values.clone()).unwrap_or_default();
+        q.resize(q.len().max(dofs), 0.0);
+        if let Some(x) = q.get_mut(index) {
+            *x = from + delta;
+        }
+        if drive_with_contact(&mut t, &[(id, q)], &given).is_ok() {
+            let after = positions(&t);
+            if moved(&before, &after).next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Where each occurrence is ([`positions`]): names and world transforms, side by side. The names are held in one
 /// text, as a drive makes two of these at each step and reads the names only where it lists what moved.
 #[derive(Default)]

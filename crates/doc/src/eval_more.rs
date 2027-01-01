@@ -1409,6 +1409,19 @@ fn rib_inside(probes: &[RibBodyProbe<'_>], q: Vec3) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether `q` is in the material of one of the bodies, and not only on a face. A body that can't
+/// tell doesn't count.
+fn rib_in_material(probes: &[RibBodyProbe<'_>], q: Vec3) -> Result<bool> {
+    for probe in probes {
+        match probe.exact.borrow_mut().classify_point(q) {
+            Ok(kernel::PointClass::Inside) => return Ok(true),
+            Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 /// Draft the sides of each wall before trimming it to the part and joining the other walls.
 /// Use the extrusion's face roles so neither its ends nor the supporting part can taper.
 #[derive(Clone, Copy)]
@@ -1603,6 +1616,8 @@ fn rib_tool(
         let w = ss.plane.to_world(q) + normal * off;
         rib_inside(&probes, w)
     };
+    // The same, but not where it is only on a face of a body.
+    let in_material = |q: Vec2, off: f64| rib_in_material(&probes, ss.plane.to_world(q) + normal * off);
     // Where the body begins and ends again from `q` along `d` (a unit direction in the plane),
     // up to `limit`: the ray's crossings of the bodies' surfaces, with the first beyond `limit`,
     // each span between two tested at its middle. Fixed steps passed over thin walls or landed
@@ -1667,15 +1682,24 @@ fn rib_tool(
     // beyond where the nearest leaves it again; where no flat end can do both (a thin curved wall),
     // it is found on the sketch plane as before.
     let across = |q: Vec2, n: Vec2| -> Result<f64> {
+        let ray = |k: f64| entry(q, n, limit, t_lo + k * t);
         let centre = entry(q, n, limit, t_mid)?;
-        let hits: Vec<(f64, f64)> = [0.0, 0.25, 0.75, 1.0]
-            .iter()
-            .map(|k| entry(q, n, limit, t_lo + k * t))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .chain(centre)
-            .collect();
+        let [mut low, lower, upper, mut high] = [ray(0.0)?, ray(0.25)?, ray(0.75)?, ray(1.0)?];
+        // The wall can stand against a flat face of a body, a back plate, that has nothing in the
+        // wall's thickness. The ray on that side then runs in the face, which counts as inside, from
+        // the curve on: that is no body ahead, and took the place of a requested depth. Where only
+        // such a ray meets a body, a ray a hair within the thickness tells whether one is there.
+        if centre.or(lower).or(upper).is_none() {
+            for (hit, k, within) in [(&mut low, 0.0, 0.01), (&mut high, 1.0, 0.99)] {
+                if let Some((h, out)) = *hit
+                    && (h <= tol || depth.is_some())
+                    && !in_material(q + n * (0.5 * (h + out)), t_lo + k * t)?
+                {
+                    *hit = ray(within)?;
+                }
+            }
+        }
+        let hits: Vec<(f64, f64)> = [low, lower, upper, high, centre].into_iter().flatten().collect();
         let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else {
             return depth.ok_or_else(|| DocError::Invalid("the rib curves do not face a body (give a depth)".into()));
         };

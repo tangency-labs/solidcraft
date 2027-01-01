@@ -2018,6 +2018,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let lacks_rim_anchors = s.model.lacks_rim_anchors();
+    let edited_fill = s.redefining.and_then(|id| s.doc.feature(id)).filter(|f| matches!(f.kind, FeatureKind::BoundaryFill { .. })).cloned();
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
@@ -2051,6 +2052,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     {
         return Err(EngineError::Other(format!("{plane} is after the history marker: roll the history forward past it first")));
     }
+    if let Some(cells) = super::features_more::picked_fill_cells(s, &s.doc, &before, id, edited_fill.as_ref()) {
+        super::features_more::keep_fill_cells(s.doc_mut().feature_mut(id), cells);
+    }
     s.doc_mut().name_feature_inputs(id);
     let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
     if let Some(b) = str_(p, "body_name") {
@@ -2083,6 +2087,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !numbered(n)).cloned().collect();
         for n in names.iter_mut().filter(|n| !n.is_empty() && numbered(n)) {
             let free = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            if free.chars().count() > super::browser::MAX_BODY_NAME {
+                return Err(EngineError::Other(format!(
+                    "body name `{n}` is kept for another body of the history, and with a number it is longer than {} characters; choose a shorter name",
+                    super::browser::MAX_BODY_NAME
+                )));
+            }
             if gone.contains(n) {
                 renumbered
                     .push(format!("`{n}` still keeps the material or other settings of a body that is gone, so the new body is called `{free}`"));

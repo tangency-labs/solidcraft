@@ -118,7 +118,7 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
             let project = slicer_project(r.preset, r.cmd, Some(path))?;
             let how = ForPrint { side_by_side: r.side_by_side, ..ForPrint::SLICER };
             let layout = solidcraft_io::ThreeMfLayout { parts_as: solidcraft_io::PartsAs::Components, project: project.as_ref() };
-            with_bed_note(export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how, layout, r.preset)?, project.as_ref())
+            with_bed_note(export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how, layout, r.preset, None)?, project.as_ref())
         }
         Dest::Folder => {
             let project = slicer_project(r.preset, r.cmd, None)?;

@@ -326,8 +326,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             through_axis: bool = false => *through_axis,
         } => json!({"angle": angle, "direction_only": direction_only});
         // With a reference plane, the plane touches where the face turns towards it (#8822); with
+        // a second cylinder there, it touches both (#12563); with
         // a point, where the point is, following it round a smooth side (#26900).
-        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), (SelInput::plane("Reference plane")), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
+        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), (SelInput::plane_or_cylinder("ui.tangent_plane.reference").tip("ui.tangent_plane.reference_tip")), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, .. } }) {
             angle: String = "0 deg".into() => angle.as_ref().map_or_else(|| "0 deg".to_string(), ToString::to_string),
         } => json!({"angle": angle});
@@ -2630,6 +2631,7 @@ impl Dialog {
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (!i.is_axis() || axis_input_takes(s, i, sel))
+                    && takes_as_plane_or_cylinder(s, i, sel)
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
@@ -3708,6 +3710,16 @@ impl Dialog {
             return None;
         }
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
+        if !takes_as_plane_or_cylinder(s, inp, &sel) {
+            return None;
+        }
+        // The cylinder a Tangent Plane is made on is not a second one beside it.
+        if matches!(self.kind, Kind::TangentPlane { .. })
+            && self.active == 1
+            && self.inputs.first().is_some_and(|face| face.items.iter().any(|picked| same_face(picked, &sel)))
+        {
+            return None;
+        }
         (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { axis_input_takes(s, inp, &sel) })
             .then_some(sel)
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
@@ -5730,6 +5742,8 @@ mod face_snap_tests {
         }
         let refused = put_path(&h.app, &[edge.clone(), line("l2")], &mut json!({})).unwrap_err();
         assert!(refused.contains("either the curves of a sketch"), "{refused}");
+        // The refusal names the pick that doesn't fit, as its chip does.
+        assert!(refused.contains("Sketch1 · curve l2 is a sketch curve among body edges"), "{refused}");
         // Only close to the edge: 0.2 mm beside it, or meeting it at its ends and middle and
         // bulging away in between. Either is meant as itself.
         h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
@@ -5741,6 +5755,34 @@ mod face_snap_tests {
             let refused = put_path(&h.app, &[edge.clone(), line(id)], &mut json!({})).unwrap_err();
             assert!(refused.contains("either the curves of a sketch"), "{id}: {refused}");
         }
+    }
+
+    /// A refused path names the pick of the fewer kind, or the odd body's edge (#39616).
+    #[test]
+    fn a_refused_path_names_the_odd_pick() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, y) in [("Box", 0), ("Other", 100)] {
+            h.app
+                .run("solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, y, 0], "body_name": name, "operation": "new"}))
+                .unwrap();
+        }
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 60], [60, 60]]})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 70], [60, 70]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        let edge = |body: &str, index: usize, y: f64| Sel::Edge { body: body.into(), index, point: Vec3::new(60.0, y, 0.0) };
+        let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+        let refused = |picks: &[Sel]| put_path(&h.app, picks, &mut json!({})).unwrap_err();
+        // Two curves and one edge: the edge is the odd one.
+        let e = refused(&[line("l1"), edge("Box", 3, 20.0), line("l2")]);
+        assert!(e.contains("Box · edge 3 is a body edge among sketch curves"), "{e}");
+        // As many of each: the curve is named, in the order picked or not.
+        let e = refused(&[line("l1"), edge("Box", 3, 20.0)]);
+        assert!(e.contains("Sketch1 · curve l1 is a sketch curve among body edges"), "{e}");
+        // Edges of two bodies: the body with fewer of them, wherever it was picked.
+        let e = refused(&[edge("Other", 5, 120.0), edge("Box", 1, 20.0), edge("Box", 2, 20.0)]);
+        assert!(e.contains("must be of one body: Other · edge 5 is on another body"), "{e}");
     }
 
     /// An arc drawn on a round edge is still taken as that edge (#39616).
@@ -6251,6 +6293,8 @@ pub(crate) fn hint(inp: &SelInput) -> &'static str {
         "click profiles in the view"
     } else if inp.is_axis() {
         "click an axis, a sketch line, a straight or circular edge, or a cylinder face"
+    } else if inp.purpose == selection::Purpose::PlaneOrCylinder {
+        "ui.tangent_plane.reference_hint"
     } else if a & EDGES != 0 {
         "click edges or faces"
     } else if a & PLANES != 0 && a & CURVES != 0 {
@@ -8953,14 +8997,14 @@ fn fill_signature(indexes: &[solidcraft_engine::geom::InsideIndex<'_>], planes: 
     planes.iter().enumerate().fold(held, |acc, (t, (_, pl))| if pl.height(p) > 0.0 { acc | (1 << (16 + t)) } else { acc })
 }
 
-/// The label of the found cell each stored point lies in: the cell with the point's own signature
-/// (the tools that hold it and its side of each plane), the nearest of those to the point. A point
-/// in no found cell takes the nearest cell.
+/// The label of the found cell each stored point picked: the cell on the sides kept with it (the tools
+/// it is in and its side of each plane), else on the point's own, the nearest of those to the point. A
+/// point in no found cell takes the nearest cell. One whose kept cell is gone takes none.
 pub(crate) fn fill_cells_holding(
     st: &solidcraft_engine::doc::ModelState,
     tools: &[String],
     planes: &[(String, cad_values::Plane)],
-    stored: &[Vec3],
+    stored: &[(Vec3, Option<solidcraft_engine::doc::FillCell>)],
     found: &[(Vec3, String)],
 ) -> Vec<String> {
     let bodies: Vec<_> = tools.iter().filter_map(|n| st.body(n).map(|b| b.mesh())).take(16).collect();
@@ -8968,8 +9012,16 @@ pub(crate) fn fill_cells_holding(
     let reps: Vec<u32> = found.iter().map(|(p, _)| fill_signature(&indexes, planes, *p)).collect();
     stored
         .iter()
-        .filter_map(|c| {
-            let sig = fill_signature(&indexes, planes, *c);
+        .filter_map(|(c, kept)| {
+            let mut sig = fill_signature(&indexes, planes, *c);
+            if let Some(kept) = kept {
+                let named = tools.iter().filter(|n| st.body(n).is_some()).take(16).map(|n| kept.is_inside(n));
+                let sides = planes.iter().enumerate().map(|(i, (_, pl))| kept.is_above(i, pl));
+                let bits = named.enumerate().chain(sides.enumerate().map(|(i, side)| (16 + i, side)));
+                for (bit, side) in bits.filter_map(|(bit, side)| Some((bit, side?))) {
+                    sig = if side { sig | (1 << bit) } else { sig & !(1 << bit) };
+                }
+            }
             let nearest = |same: bool| {
                 found
                     .iter()
@@ -8978,7 +9030,7 @@ pub(crate) fn fill_cells_holding(
                     .min_by(|a, b| a.0.0.dist(*c).total_cmp(&b.0.0.dist(*c)))
                     .map(|(x, _)| x.1.clone())
             };
-            nearest(true).or_else(|| nearest(false))
+            nearest(true).or_else(|| nearest(false).filter(|_| kept.is_none()))
         })
         .collect()
 }
@@ -10877,8 +10929,13 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *direction = *fresh;
             *face_normal = *fresh_normal;
         }
-        (Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, .. }), Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own: fresh, .. })) => {
+        // Each edge's own angle and height, and the stretches it was split into, belonged to that edge.
+        (
+            Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, segments, .. }),
+            Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own: fresh, segments: fresh_segments, .. }),
+        ) => {
             *own = fresh.clone();
+            *segments = fresh_segments.clone();
         }
         (Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook, .. }), Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook: fresh, .. })) => {
             *hook = *fresh;
@@ -13450,7 +13507,7 @@ fn scale_base_sel(s: &Session, f: &solidcraft_engine::doc::Feature) -> Option<Se
 /// A Pipe's or a Pattern on Path's path into its command's parameters (#16084): a chain of a
 /// body's edges (`path_body`, `path_edges`), or the curves of one sketch (`path_sketch`, `path`).
 fn put_path(app: &SolveApp, picks: &[Sel], p: &mut Value) -> Result<(), String> {
-    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, picks))? {
+    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &path_picks(&app.session, picks))? {
         p["path_body"] = json!(body);
         p["path_edges"] = json!(edges);
     } else {
@@ -14178,7 +14235,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => json!({"sketch": sketch, "profiles": idx, "operation": OPS.get(*operation).copied().unwrap_or("new")}),
             };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
-            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, sels(d, 1)))? {
+            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &path_picks(&app.session, sels(d, 1)))? {
                 p["path_body"] = json!(body);
                 p["path_edges"] = json!(edges);
             } else {
@@ -14411,9 +14468,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(0, "a curved face")?;
             let face = construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?;
             let mut p = match sels(d, 1).first() {
+                Some(Sel::Face { body, index, point }) if planar_face(&app.session, body, *index).is_none() => {
+                    json!({"face": face, "reference": clicked_face_ref(app, body, *index, *point)})
+                }
                 Some(reference) => json!({"face": face, "reference": plane_arg(app, Some(reference))?}),
-                // A null `angle` keeps the descriptor's angle out: it turns the plane from a reference.
-                None => json!({"face": face, "angle": null}),
+                None => match d.extra.get("reference") {
+                    Some(saved) => json!({"face": face, "reference": saved}),
+                    // A null `angle` keeps the descriptor's angle out: it turns the plane from a reference.
+                    None => json!({"face": face, "angle": null}),
+                },
             };
             // A reopened plane keeps its saved point until another is picked.
             match (d.extra.get("point"), sels(d, 2).first()) {
@@ -16063,6 +16126,21 @@ pub(crate) fn axis_input_takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
         || (inp.purpose == selection::Purpose::AxisOrFace && matches!(sel, Sel::Face { body, index, .. } if planar_face(s, body, *index).is_some()))
 }
 
+/// What a field for a plane or a cylinder takes of the picks its kinds let in: a curved face only
+/// where it is a cylinder. True for every other field.
+pub(crate) fn takes_as_plane_or_cylinder(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
+    use solidcraft_engine::kernel::{self, FaceSurface};
+    let Sel::Face { body, index, .. } = sel else { return true };
+    if inp.purpose != selection::Purpose::PlaneOrCylinder || planar_face(s, body, *index).is_some() {
+        return true;
+    }
+    let st = crate::open_meshing::session_world(s);
+    st.body(body).is_some_and(|b| {
+        let surface = kernel::guard("cylinder picked as a reference", || Ok(kernel::face_surface(&b.body, *index)));
+        matches!(surface, Ok(Some(FaceSurface::Cylinder { .. })))
+    })
+}
+
 /// What the Coil's Axis takes: any axis, and a flat end face, which starts the coil at the face's
 /// centre along its outward normal (`construct::coil_end_face`).
 pub(crate) fn coil_takes_as_axis(s: &Session, sel: &Sel) -> bool {
@@ -16534,6 +16612,28 @@ pub(crate) fn moved_face_refill(s: &Session, body: &str, name: &str, shown: Vec3
     let body = placed.map_or_else(|| source.name.clone(), |(world, ..)| world);
     crate::open_meshing::session_world(s).body(&body)?;
     Some(Sel::Face { body, index, point })
+}
+
+/// Convert to Sheet Metal and Recognize find their saved faces by name, but their windows look them
+/// up by point: `kind` with each named face's point as it is now, which an earlier change may have
+/// moved.
+fn sheet_picks_now(s: &Session, kind: &FeatureKind, names: &[String]) -> FeatureKind {
+    let mut kind = kind.clone();
+    let (body, picks): (_, Vec<_>) = match &mut kind {
+        FeatureKind::SheetConvert { body, face, faces, engrave, .. } => (body, std::iter::once(face).chain(faces).chain(engrave).collect()),
+        FeatureKind::SheetSurfaceConvert { body, skip, engrave, .. } => (body, skip.iter_mut().chain(engrave).collect()),
+        FeatureKind::SheetRecognize { body, face, skip, .. } => (body, face.iter_mut().chain(skip).collect()),
+        _ => return kind,
+    };
+    let st = s.model.state();
+    for (pick, name) in picks.into_iter().zip(names) {
+        if !name.is_empty()
+            && let Some((_, found)) = solidcraft_engine::doc::naming::face_pick_on_body(&st, body.as_ref(), name, pick.0)
+        {
+            pick.0 = found;
+        }
+    }
+    kind
 }
 
 /// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),
@@ -18613,7 +18713,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             stand_on_face(app, &mut d, &f, base, axis, references);
             d
         }
-        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, operation, remove_tools } => {
+        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, cell_sides, operation, remove_tools } => {
             let mut d = start("solid.boundary_fill")?;
             // The cells again, ticked where a stored cell point lies in the same cell. Cells are
             // picked where the tools are shown; the feature keeps them in its component's frame.
@@ -18636,7 +18736,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     .find_map(|id| placed.feature_body_names(id.0).into_iter().next())
             });
             let shown = first_tool.and_then(|t| placed.body(t)).and_then(|b| s.doc.body_frame_at(b, &[]).ok());
-            let stored: Vec<Vec3> = cells.iter().map(|c| shown.map_or(c.0, |m| solidcraft_engine::doc::apply_point(&m, c.0))).collect();
+            let stored: Vec<(Vec3, Option<solidcraft_engine::doc::FillCell>)> = cells
+                .iter()
+                .map(|c| {
+                    let mut kept = cell_sides.iter().find(|k| k.at == *c).cloned();
+                    if let (Some(m), Some(kept)) = (&shown, &mut kept) {
+                        kept.toward.iter_mut().for_each(|way| way.0 = solidcraft_engine::doc::apply_vector(m, way.0));
+                    }
+                    (shown.map_or(c.0, |m| solidcraft_engine::doc::apply_point(&m, c.0)), kept)
+                })
+                .collect();
             let filled: Vec<String> = fill_cells_holding(&before, &tool_names, &fill_on, &stored, &found);
             d.kind = Kind::BoundaryFill {
                 operation: op_index(operation),
@@ -19265,14 +19374,22 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, reference, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, at, reference, sides, .. } } => {
             let mut d = start("construct.plane.tangent")?;
             d.kind = Kind::simple_restore(&f.kind)?;
+            // Two cylinders come back where the plane touches them now, so a cylinder that moved is
+            // still picked, and the plane keeps its sides.
+            let st = s.model.state();
+            let two = reference.as_deref().and_then(|r| solidcraft_engine::doc::construct::two_cylinder_tangent(&st, (face, *at), r, *sides));
+            let (on_face, on_reference) = match two {
+                Some(([a, b], _)) => (world_sel(s, &st, a.0, a.1, a.2, false), world_sel(s, &st, b.0, b.1, b.2, false)),
+                None => (None, None),
+            };
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = geo_sel(s, face).into_iter().collect();
+                inp.items = on_face.or_else(|| geo_sel(s, face)).into_iter().collect();
             }
             if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = reference.as_deref().and_then(|r| geo_sel(s, r)).into_iter().collect();
+                inp.items = on_reference.or_else(|| reference.as_deref().and_then(|r| geo_sel(s, r))).into_iter().collect();
             }
             // The saved point, placed in the world as the command reads it, is what is sent until
             // another is picked; its pick shows it. What is selected fills none in.
@@ -19281,6 +19398,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
+            // A reference that isn't found now is kept as it was saved until another is picked, so
+            // OK never makes the plane without it.
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { reference: Some(reference), .. } } = &world
+                && selection::items(&d.inputs, 1).is_empty()
+                && let Ok(saved) = serde_json::to_value(reference)
+            {
+                d.extra.insert("reference".into(), saved);
+            }
             if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), .. } } = &world
                 && let Ok(saved) = serde_json::to_value(point)
                 && let Some(inp) = d.inputs.get_mut(2)
@@ -19724,6 +19849,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         other => {
+            let other = &sheet_picks_now(s, other, &f.face_names);
             let (kind, inputs, extra) = crate::dialogs_sheet::for_feature(app, other)
                 .or_else(|| crate::dialogs_plastic::for_feature(app, other))
                 .or_else(|| crate::dialogs_frame::for_feature(app, &f))
@@ -22340,7 +22466,7 @@ mod construct_ask_tests {
         h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
         h.frames(2);
         let d = h.app.dialog.as_mut().expect("the dialog opens");
-        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "Reference plane", "At point"]);
+        assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", "ui.tangent_plane.reference", "At point"]);
         d.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         if let Kind::TangentPlane { angle } = &mut d.kind {
             *angle = "30 deg".into();
@@ -22357,6 +22483,68 @@ mod construct_ask_tests {
         assert!(matches!(&reopened.kind, Kind::TangentPlane { angle } if angle == "30 deg"), "{:?}", reopened.kind);
         assert_eq!(reopened.inputs[1].items, vec![Sel::Plane { name: "XZ".into(), feature: None }]);
         assert_eq!(reopened.inputs[0].items.len(), 1, "the face is picked again");
+    }
+
+    /// #12563: a second cylinder in Reference makes the plane that touches both, on the sides that
+    /// were clicked. A cone, or the first cylinder again, is not taken there.
+    #[test]
+    fn tangent_plane_touches_two_cylinders() {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "y", "expression": "0 mm"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "body_name": "Big"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "r", "expression": "4 mm"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius": "r", "height": 20, "base": [30, "y", 0], "body_name": "Small"})).unwrap();
+        h.app.run("solid.cone", json!({"radius": 5, "top_radius": 2, "height": 20, "base": [0, 60, 0], "body_name": "Cone"})).unwrap();
+        // The curved face of `body` near `at`.
+        let side = |app: &SolveApp, body: &str, at: Vec3| {
+            let st = crate::open_meshing::session_world(&app.session);
+            let b = &st.body(body).unwrap().body;
+            let index = (0..b.face_count()).find(|f| planar_face(&app.session, body, *f).is_none()).unwrap();
+            Hit::Face { body: body.into(), index, point: at }
+        };
+        h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
+        h.frames(2);
+        let big = side(&h.app, "Big", Vec3::new(0.0, 10.0, 10.0));
+        let small = side(&h.app, "Small", Vec3::new(30.0, 4.0, 10.0));
+        let cone = side(&h.app, "Cone", Vec3::new(3.5, 60.0, 10.0));
+        let d = h.app.dialog.as_mut().expect("the dialog opens");
+        d.active = 0;
+        let face = d.candidate(&h.app.session, &big).expect("Face takes a cylinder");
+        d.pick(&h.app.session, face);
+        assert_eq!(d.active, 1, "Reference is next");
+        assert_eq!(d.candidate(&h.app.session, &cone), None);
+        assert_eq!(d.candidate(&h.app.session, &big), None);
+        let reference = d.candidate(&h.app.session, &small).expect("Reference takes a second cylinder");
+        d.pick(&h.app.session, reference);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "Create closes the dialog: {:?}", status_error(&h.app));
+        let planes = solidcraft_engine::view::construction_planes(&h.app.session);
+        let (id, _, pl) = planes.last().expect("the tangent plane is created");
+        // Both cylinders on one side: the normal leans (10 - 4) / 30 = 0.2 towards the small one.
+        let n = Vec3::new(0.2, 0.96f64.sqrt(), 0.0);
+        assert!(pl.normal().cross(n).len() < 1e-9, "{pl:?}");
+        assert!((pl.origin.dot(n) - 10.0).abs() < 1e-9 && ((pl.origin - Vec3::new(30.0, 0.0, 0.0)).dot(n) - 4.0).abs() < 1e-9, "{pl:?}");
+        let reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
+        assert!(matches!(reopened.inputs[1].items.as_slice(), [Sel::Face { body, .. }] if body == "Small"), "{:?}", reopened.inputs[1].items);
+        // The small cylinder grows and moves past its pick: OK keeps it, and the plane's side.
+        let id = *id;
+        h.app.run("parameters.change", json!({"name": "r", "expression": "7 mm"})).unwrap();
+        h.app.run("parameters.change", json!({"name": "y", "expression": "15 mm"})).unwrap();
+        let origin = |app: &SolveApp| {
+            let planes = solidcraft_engine::view::construction_planes(&app.session);
+            planes.iter().find(|(i, ..)| *i == id).map(|(_, _, pl)| (pl.origin, pl.normal())).unwrap()
+        };
+        let before = origin(&h.app);
+        h.app.edit_feature(id);
+        assert!(matches!(h.app.dialog.as_ref().unwrap().inputs[1].items.as_slice(), [Sel::Face { body, .. }] if body == "Small"));
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "OK closes the dialog: {:?}", status_error(&h.app));
+        let after = origin(&h.app);
+        assert!(after.0.dist(before.0) < 1e-9 && after.1.cross(before.1).len() < 1e-9, "{before:?} {after:?}");
+        // 10 from the big axis and 7 from the small one, both on one side: n . (30, 15) = 10 - 7.
+        assert!((after.0.x * 30.0 + after.0.y * 15.0 - 30.0).abs() < 1e-6, "{after:?}");
     }
 
     /// #26900: a construction point in At point places the tangent plane where the point is, and
