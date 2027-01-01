@@ -496,8 +496,10 @@ fn a_step_export_names_the_general_tolerance_it_leaves_out() {
     let without = run(&mut s, "file.export_step", json!({"path": path}));
     assert!(!without.to_string().contains("general tolerance"), "{without}");
     general(&mut s, SET, json!({"sizes": company_table()}));
-    let plain = run(&mut s, "file.export_step", json!({"path": path}));
-    assert!(plain["warnings"].to_string().contains("the general tolerance general/"), "{plain}");
+    for command in ["file.export_step", "file.export"] {
+        let plain = run(&mut s, command, json!({"path": path}));
+        assert!(plain["warnings"].to_string().contains("the general tolerance general/"), "{command}: {plain}");
+    }
     for params in [json!({"path": path, "pmi": true}), json!({"pmi": true, "dry_run": true})] {
         let reply = run(&mut s, "file.export_step", params);
         assert!(reply["pmi"]["not_written"].to_string().contains("the general tolerance general/"), "{reply}");

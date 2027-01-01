@@ -6877,7 +6877,11 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let curves = curves_asked(p, cmd, sketch_curves, &bodies)?;
     let written = Written { bodies: &bodies, only_curves, curves };
     let glb = GlbTree { hierarchy: hierarchy(p, cmd, format)?, face_ids };
-    export_to_stamped(s, cmd, path, format, &written, &parts, quality, glb, stamp, instance_suffix)
+    let mut reply = export_to_stamped(s, cmd, path, format, &written, &parts, quality, glb, stamp, instance_suffix)?;
+    if format == Format::STEP {
+        warn_of_general(s, &mut reply);
+    }
+    Ok(reply)
 }
 
 /// The sketches whose curves an export writes: `asked`, and beside the bodies given by name
@@ -6987,13 +6991,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let asked = crate::schema::file::step_edition(p.get("ap242_edition")).map_err(|e| bad(cmd, e))?;
     let mut reply = export_step_edition(s, cmd, p, asked.unwrap_or_default())?;
-    // With `pmi` the reply's `pmi.not_written` says so.
-    let left = if reply.get("pmi").is_none() { general_not_written(s) } else { Vec::new() };
-    if !left.is_empty()
-        && let Some(warnings) = reply.as_object_mut().and_then(|reply| reply.entry("warnings").or_insert_with(|| json!([])).as_array_mut())
-    {
-        warnings.extend(left.into_iter().map(Value::from));
-    }
+    warn_of_general(s, &mut reply);
     if let Some(edition) = asked {
         reply["ap242_edition"] = json!(edition.number());
     }
@@ -7170,6 +7168,17 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
 fn general_not_written(s: &Session) -> Vec<String> {
     let general = super::annotation_general::summaries(s, None);
     general.into_iter().map(|general| format!("the general tolerance {} ({}): it is not written to STEP", general.id, general.text)).collect()
+}
+
+/// Adds the general tolerances to the warnings of a STEP export's `reply`, unless it has `pmi`, whose
+/// `not_written` names them.
+fn warn_of_general(s: &Session, reply: &mut Value) {
+    let left = if reply.get("pmi").is_none() { general_not_written(s) } else { Vec::new() };
+    if !left.is_empty()
+        && let Some(warnings) = reply.as_object_mut().and_then(|reply| reply.entry("warnings").or_insert_with(|| json!([])).as_array_mut())
+    {
+        warnings.extend(left.into_iter().map(Value::from));
+    }
 }
 
 /// What a STEP export and its dry run say of the PMI: `report`, the dimensions whose geometry is
