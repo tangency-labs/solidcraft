@@ -2987,6 +2987,39 @@ fn a_fixed_plane_goes_by_the_named_placement_of_a_nested_part() {
     assert_eq!(kind["plane"]["plane"]["origin"], json!([20.0, 5.0, 10.0]), "{kind}");
 }
 
+/// The same part in an assembly placed twice, edited in the second, turned placement: the body's name
+/// and a plane given by name are both read there, so the part's own XY splits it as in the first one
+/// (#46106). The block is 40 x 30 x 20 mm from 5 mm below XY: 6000 and 18000 mm³, and 8400 and 15600
+/// by the part's own plane 2 mm higher.
+#[test]
+fn a_named_plane_goes_with_the_named_body_in_the_active_placement_of_a_nested_part() {
+    for second in [false, true] {
+        for (plane, halves) in [("XY", [6_000.0, 18_000.0]), ("Mid", [8_400.0, 15_600.0])] {
+            let case = format!("{plane}, second placement active: {second}");
+            let mut s = Session::default();
+            let sub = run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}))["component"].clone();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, -5], "body_name": "Block"}));
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 2, "name": "Mid"}));
+            let inner = s.doc.occurrences.iter().find(|o| o.component == part).unwrap().id;
+            let first = s.doc.occurrences.iter().find(|o| json!(o.component) == sub).unwrap().id;
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let copy = run(&mut s, "occurrence.copy", json!({"component": sub, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"}));
+            let path = [if second { copy } else { first }, inner];
+            run(&mut s, "component.activate", json!({"component": part, "occurrence": inner, "path": path}));
+            run(&mut s, "solid.split_body", json!({"body": "Block", "plane": plane}));
+            let st = s.model.state();
+            let mut volumes: Vec<f64> = st.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+            volumes.sort_by(f64::total_cmp);
+            assert!(volumes.len() == 2 && volumes.iter().zip(halves).all(|(a, b)| (a - b).abs() < 1e-3), "{case}: {volumes:?}");
+            // The split keeps the plane itself, not a copy of where it was.
+            let kind = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
+            assert!(kind["plane"]["plane"].is_null(), "{case}: {kind}");
+        }
+    }
+}
+
 #[test]
 fn multi_body_split_face_refuses_the_whole_feature_if_it_misses_one_body() {
     let mut s = Session::default();

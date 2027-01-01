@@ -3943,6 +3943,38 @@ fn editors_keep_a_fixed_plane_on_a_body_with_its_own_placement() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// #46106: a part in an assembly placed twice, split by its own XY. Edit Feature in either placement
+/// and OK without a change keep the plane and both halves, 6000 and 18000 mm³.
+#[test]
+fn split_editor_keeps_a_named_plane_in_either_placement_of_a_nested_part() {
+    for second in [false, true] {
+        let mut h = Harness::new();
+        let sub = h.app.run("component.create", json!({"name": "Sub", "grounded": false})).unwrap()["component"].as_u64().unwrap();
+        let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, -5], "body_name": "Block"})).unwrap();
+        let id = h.app.run("solid.split_body", json!({"body": "Block", "plane": "XY"})).unwrap()["feature"].as_u64().unwrap();
+        let occurrence = |h: &Harness, component: u64| h.app.session.doc.occurrences.iter().find(|o| o.component == component).unwrap().id;
+        let (first, inner) = (occurrence(&h, sub), occurrence(&h, part));
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"component": sub, "translate": [100, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+        let path = [if second { copy } else { first }, inner];
+        h.app.run("component.activate", json!({"component": part, "occurrence": inner, "path": path})).unwrap();
+        let state = |h: &Harness| {
+            let st = h.app.session.model.state();
+            let mut volumes: Vec<f64> = st.bodies.iter().map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume.round()).collect();
+            volumes.sort_by(f64::total_cmp);
+            (serde_json::to_value(&h.app.session.doc.feature(id).unwrap().kind).unwrap(), volumes)
+        };
+        let before = state(&h);
+        assert_eq!(before.1, [6_000.0, 18_000.0], "second placement active: {second}");
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap();
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("second placement active: {second}: {e}"));
+        assert_eq!(state(&h), before, "second placement active: {second}");
+    }
+}
+
 /// A Split Face across several bodies keeps its fixed plane in its own component, not in the frame of
 /// the first body, which is in a part moved by 20 mm here: Edit Feature shows the plane where it was
 /// given, and OK without a change keeps it.
