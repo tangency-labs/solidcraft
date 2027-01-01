@@ -838,6 +838,26 @@ const FOLD_STEPS: [usize; 2] = [32, 8];
 /// `InvalidInput` for a surface without a net; those of the evaluation.
 pub fn folds(net: &BSplineSurface) -> Result<bool> {
     use crate::query::sheet_bend::{refused_by_the_check, turned_over};
+    let (net, whole, stations) = fold_grid(net)?;
+    Ok(turned_over(net, whole, stations)?.is_some()
+        || refused_by_the_check(std::slice::from_ref(net))?)
+}
+
+/// The least radius a blend's net bends to ([`crate::query::sheet_bend::least_radius`]), at the
+/// places [`folds`] looks at; `None` for a flat one.
+///
+/// # Errors
+/// `InvalidInput` for a surface without a net; those of the evaluation.
+pub fn least_radius(net: &BSplineSurface) -> Result<Option<f64>> {
+    let (net, whole, stations) = fold_grid(net)?;
+    crate::query::sheet_bend::least_radius(net, whole, stations)
+}
+
+/// The net of a blend with all of its parameters and the grid of [`FOLD_STEPS`] on it.
+#[allow(clippy::type_complexity)]
+fn fold_grid(
+    net: &BSplineSurface,
+) -> Result<(&crate::nurbs::srf_basic::Surface, [[f64; 2]; 2], [usize; 2])> {
     let net = net
         .gw_nurb()
         .ok_or_else(|| invalid("a blend without a net"))?;
@@ -848,9 +868,7 @@ pub fn folds(net: &BSplineSurface) -> Result<bool> {
         steps(net.v_knots(), FOLD_STEPS[1]),
     ];
     let r = net.parameter_bounds();
-    let whole = [[r.ul, r.ur], [r.vb, r.vt]];
-    Ok(turned_over(net, whole, stations)?.is_some()
-        || refused_by_the_check(std::slice::from_ref(net))?)
+    Ok((net, [[r.ul, r.ur], [r.vb, r.vt]], stations))
 }
 
 /// The share of the direction `leave` that the support face keeps at the middle one of `frames`,

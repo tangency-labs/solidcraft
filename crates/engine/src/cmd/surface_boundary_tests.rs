@@ -1450,6 +1450,33 @@ fn a_shallow_loft_that_would_fold_at_its_middle_is_refused() {
     }
 }
 
+/// #41939: lofts from the middle of the lower edge of a round wall of radius 20 to a wider arc a
+/// little lower. Straight on they would fold or crease beside the edge, or bend too tightly there to
+/// be thickened by 0.05 both ways. They leave the edge more steeply and say so.
+#[test]
+fn a_shallow_loft_that_would_fold_straight_on_leaves_more_steeply() {
+    for (degrees, below, g, r) in [(170.0_f64, 0.8, "g2", 36.0), (190.0, 0.4, "g1", 36.0), (175.0, 0.6, "g2", 34.0), (150.0, 2.4, "g1", 34.0)] {
+        let mut s = Session::default();
+        for (name, z, r) in [("Top", 0.0, 20.0), ("Below", -below, r)] {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0.0], "sweep": degrees}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["a1"], "distance": 20, "body_name": "Wall"}));
+        let (sin, cos) = (degrees / 2.0).to_radians().sin_cos();
+        let sections = json!([{"body": "Wall", "edges": [[20.0 * cos, 20.0 * sin, 0.0]]}, {"sketch": "Below", "curves": ["a1"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "continuity": [g, "g0"], "body_name": "Loft", "name": "Loft"}));
+        let loft = s.doc.find_feature("Loft").unwrap().id;
+        let says = s.model.result(loft).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(says.contains("leaves its edge more steeply"), "{degrees}: {says}");
+        if degrees == 150.0 {
+            for thickness in [0.05, -0.05] {
+                run(&mut s, "surface.thicken", json!({"bodies": ["Loft"], "thickness": thickness, "operation": "new_body"}));
+            }
+        }
+    }
+}
+
 /// #41717: a wall of two flat faces that meet at a right angle, and the same chain 30 below it. The
 /// loft goes on in both planes and has the wall's corner: 2 faces of 30 x 30, which stitch to the
 /// wall as 4 faces of 4 edges with 4 seams, 12 edges. Moved out by 5 the two faces would leave the

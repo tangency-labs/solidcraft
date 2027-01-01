@@ -74,6 +74,16 @@ const MIN_IN_PLANE: f64 = 0.05;
 /// itself there while a narrow one is smooth: no single share tells the two apart.
 const CLEAR_IN_PLANE: f64 = 0.2;
 
+/// The share of the leave direction from which a blend is taken as it is ([`straight_on_is_clear`]).
+/// Of 672 blends from a round wall to arcs from half to 2.5 times as wide, none with a larger share
+/// folded or bent to less than half the radius of the one left from the middle of the edge; the
+/// largest share of one that did was 0.59.
+const STRAIGHT_IN_PLANE: f64 = 0.7;
+
+/// How much tighter a blend straight on may bend than the one left from the middle of the edge
+/// before that one is taken ([`bends_much_tighter`]).
+const MUCH_TIGHTER: f64 = 0.5;
+
 /// What an end held past G0 is told where the blend cannot leave through its face.
 const LIES_IN_NO_FACE: &str =
     "the direction towards the next section lies in no face at the picked edges: set that end to G0, or move the next section";
@@ -129,15 +139,44 @@ pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], cr
 /// less than [`CLEAR_IN_PLANE`] of its direction in the face's plane. `ends` are the frames of
 /// [`section_frames_in_parts`] for each end held past G0, with the direction they were read along.
 pub fn refuse_folded(body: &Body, ends: &[(Vec<Frame>, Vec3)]) -> Result<()> {
-    let shallow = |(frames, leave): &(Vec<Frame>, Vec3)| railed::share_in_face(&ops_frames(frames), [leave.x, leave.y, leave.z]) < CLEAR_IN_PLANE;
-    if !ends.iter().any(shallow) {
+    if keeps_in_face(ends, CLEAR_IN_PLANE) || tightest_bend(body)?.is_some() {
         return Ok(());
     }
+    Err(KernelError::Invalid(LIES_IN_NO_FACE.into()))
+}
+
+/// Whether every one of `ends` (as [`refuse_folded`] takes them) leaves so far along its face that
+/// the blend neither folds nor bends much more tightly than a steeper one would.
+pub fn straight_on_is_clear(ends: &[(Vec<Frame>, Vec3)]) -> bool {
+    keeps_in_face(ends, STRAIGHT_IN_PLANE)
+}
+
+/// Whether the blend `straight` runs over itself, or bends to less than half the least radius of
+/// `steeper`, which does not run over itself.
+pub fn bends_much_tighter(straight: &Body, steeper: &Body) -> Result<bool> {
+    let Some(steeper) = tightest_bend(steeper)? else { return Ok(false) };
+    Ok(tightest_bend(straight)?.is_none_or(|least| least < steeper * MUCH_TIGHTER))
+}
+
+/// Whether the blend `body` runs over itself.
+pub fn folds(body: &Body) -> Result<bool> {
+    Ok(tightest_bend(body)?.is_none())
+}
+
+/// Whether each of `ends` keeps at least `share` of its direction in its face's plane.
+fn keeps_in_face(ends: &[(Vec<Frame>, Vec3)], share: f64) -> bool {
+    ends.iter().all(|(frames, leave)| railed::share_in_face(&ops_frames(frames), [leave.x, leave.y, leave.z]) >= share)
+}
+
+/// The least radius the blend `body` bends to, infinite for a flat one; `None` where it runs over
+/// itself.
+fn tightest_bend(body: &Body) -> Result<Option<f64>> {
     let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no blend to look at".into()))?;
-    if railed::blend_folds(&form.0).map_err(|e| crate::body::ops_failure("loft blend", e))? {
-        return Err(KernelError::Invalid(LIES_IN_NO_FACE.into()));
+    let failed = |e| crate::body::ops_failure("loft blend", e);
+    if railed::blend_folds(&form.0).map_err(failed)? {
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some(railed::blend_least_radius(&form.0).map_err(failed)?.unwrap_or(f64::INFINITY)))
 }
 
 /// Frames as solidcore's.

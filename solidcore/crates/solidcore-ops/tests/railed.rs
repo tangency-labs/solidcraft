@@ -13,9 +13,9 @@ mod common;
 use common::edge_at;
 use solidcore_ops::make_cylinder;
 use solidcore_ops::sweep::railed::{
-    blend_folds, loft_blend, loft_rails, open_section_turns, point_frames, polyline_rail,
-    section_frames, section_positions, share_in_face, BlendFrame, Continuity, RailFit, RailLoft,
-    RailSection,
+    blend_folds, blend_least_radius, loft_blend, loft_rails, open_section_turns, point_frames,
+    polyline_rail, section_frames, section_positions, share_in_face, BlendFrame, Continuity,
+    RailFit, RailLoft, RailSection,
 };
 use solidcore_ops::sweep::Curve;
 use solidcore_ops::{Error, PointClass};
@@ -529,6 +529,14 @@ fn four_bent_rails_hold_the_curved_walls_between_the_flat_ones() {
     }
 }
 
+/// Where the way to the next section starts: at the middle of the points of the wall's edge, or at
+/// the middle of the edge.
+#[derive(Clone, Copy)]
+enum From {
+    Points,
+    Edge,
+}
+
 /// A blend at 41 stations from the lower edge of a wall over an arc of radius `r` and `degrees`,
 /// down the wall, to the arc of radius `to` that lies `below`: its frames at the wall, the way
 /// from the middle of the one arc's length to the other's that they are left along, and the
@@ -536,11 +544,16 @@ fn four_bent_rails_hold_the_curved_walls_between_the_flat_ones() {
 #[allow(clippy::disallowed_methods)] // the closed form the test compares with
 fn below_an_arc_wall(
     (r, to, below, degrees): (f64, f64, f64, f64),
+    from: From,
     order: Continuity,
 ) -> (Vec<BlendFrame>, [f64; 3], solidcore_ops::Body) {
     let half = degrees.to_radians() / 2.0;
     // How far out the middle of an arc's length lies, as a share of its radius.
-    let out = (to - r) * half.sin() / half;
+    let middle = half.sin() / half;
+    let out = match from {
+        From::Points => (to - r) * middle,
+        From::Edge => to * middle - r,
+    };
     let way = out.hypot(below);
     let at = |i: usize| (half * (i as f64 / 20.0 - 1.0)).sin_cos();
     let wall: Vec<BlendFrame> = (0..41)
@@ -586,10 +599,44 @@ fn a_wide_shallow_blend_folds_at_its_middle() {
             ((20.0, 40.0, 10.0, 90.0), false, 0.485_513),
             ((20.0, 20.0, 5.0, 90.0), false, 1.0),
         ] {
-            let (wall, leave, sheet) = below_an_arc_wall(which, order);
+            let (wall, leave, sheet) = below_an_arc_wall(which, From::Points, order);
             assert_eq!(blend_folds(&sheet).unwrap(), over, "{which:?} at {order:?}");
             let kept = share_in_face(&wall, leave);
             assert!((kept - share).abs() < 1e-6, "{which:?}: {kept}");
         }
     }
+}
+
+/// Left straight on, from the middle of the points of its edge, a blend from a round wall to a wider
+/// arc a little lower folds at its middle or bends too tightly there for a wall of 0.05. Left from
+/// the middle of the edge itself, which lies further out, it is steeper and does neither.
+#[test]
+fn a_wide_shallow_blend_left_from_the_middle_of_its_edge_bends_less() {
+    for (which, order) in [
+        ((20.0, 36.0, 0.8, 170.0), Continuity::G2),
+        ((20.0, 36.0, 0.4, 190.0), Continuity::G2),
+        ((20.0, 34.0, 0.6, 175.0), Continuity::G2),
+        ((20.0, 34.0, 2.4, 150.0), Continuity::G1),
+    ] {
+        let sheet = |from| below_an_arc_wall(which, from, order).2;
+        let (straight, steeper) = (sheet(From::Points), sheet(From::Edge));
+        let least = |sheet| blend_least_radius(sheet).unwrap().unwrap();
+        assert!(
+            blend_folds(&straight).unwrap() || least(&straight) < 0.05,
+            "{which:?}: {}",
+            least(&straight)
+        );
+        assert!(
+            !blend_folds(&steeper).unwrap() && least(&steeper) > 0.1,
+            "{which:?}: {}",
+            least(&steeper)
+        );
+    }
+    // Below a round wall to the same arc the blend is the next part of the wall: radius 20. The
+    // curve through its 41 stations bends more tightly than the arc by less than the square of the
+    // angle between two of them, as a share: a quarter of that with twice the stations.
+    let on = below_an_arc_wall((20.0, 20.0, 5.0, 90.0), From::Points, Continuity::G2).2;
+    let radius = blend_least_radius(&on).unwrap().unwrap();
+    let step = std::f64::consts::FRAC_PI_2 / 40.0;
+    assert!((1.0 - radius / 20.0).abs() < step * step, "{radius}");
 }

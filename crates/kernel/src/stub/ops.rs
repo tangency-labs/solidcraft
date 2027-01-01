@@ -2739,6 +2739,27 @@ pub mod loft_blend {
         refused("loft blend folded")
     }
 
+    /// Whether a blend leaves far enough along its faces: always, in the stub build.
+    pub fn straight_on_is_clear(_ends: &[(Vec<Frame>, Vec3)]) -> bool {
+        true
+    }
+
+    /// Whether one blend bends much more tightly than another.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn bends_much_tighter(_straight: &Body, _steeper: &Body) -> Result<bool> {
+        refused("loft blend bends")
+    }
+
+    /// Whether a blend runs over itself.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn folds(_body: &Body) -> Result<bool> {
+        refused("loft blend folds")
+    }
+
     /// Where to cut the sections of a loft into strips: nowhere, in the stub build.
     pub fn strip_parts(_breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
         turned.iter().map(|_| vec![[0.0, 1.0]]).collect()

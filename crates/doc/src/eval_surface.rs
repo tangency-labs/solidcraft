@@ -1881,7 +1881,7 @@ pub(super) fn eval(
                     Err(e) => {
                         let note = space_loft_blend_note(e)?;
                         blended(&note)?;
-                        loft_blend(st, f, sections, *continuity, *crown, doc, *omit_construction)?;
+                        loft_blend(st, f, sections, *continuity, *crown, doc, *omit_construction, warning)?;
                         append_warning(
                             warning,
                             format!(
@@ -1917,7 +1917,7 @@ pub(super) fn eval(
                     stays_a_surface(st, *stays_surface);
                     return Ok(());
                 }
-                loft_blend(st, f, sections, *continuity, *crown, doc, *omit_construction)?;
+                loft_blend(st, f, sections, *continuity, *crown, doc, *omit_construction, warning)?;
                 if let Some(note) = mixed {
                     append_warning(warning, note);
                 }
@@ -1941,7 +1941,7 @@ pub(super) fn eval(
                     // Open sections still use the frame construction. A closed pair,
                     // on the other hand, must never be rebuilt from sampled points.
                     blended("its sections are blended through points sampled along them")?;
-                    loft_blend(st, f, sections, *continuity, *crown, doc, *omit_construction)?;
+                    loft_blend(st, f, sections, *continuity, *crown, doc, *omit_construction, warning)?;
                     stays_a_surface(st, *stays_surface);
                     return Ok(());
                 }
@@ -5142,6 +5142,7 @@ fn loft_blend(
     crown: [f64; 2],
     doc: &Document,
     omit_construction: bool,
+    warning: &mut Option<String>,
 ) -> Result<()> {
     /// One section: a chain of sketch curves (in its plane, or of a 3D sketch) in space, or a
     /// body's edge chain.
@@ -5208,16 +5209,16 @@ fn loft_blend(
     let (first_breaks, last_breaks) = (breaks(0)?, breaks(last)?);
     let in_strips = !(first_breaks.is_empty() && last_breaks.is_empty());
     // Where the sections lie: which way they are left is known only from all of them.
-    let mut frames: Vec<Vec<kernel::Frame>> =
+    let frames: Vec<Vec<kernel::Frame>> =
         (0..pieces.len()).map(|i| Ok(section(i, Vec3::Z, false, &[WHOLE])?.pop().unwrap_or_default())).collect::<Result<_>>()?;
     // The way from one section to the next, between the middles of their evenly spaced stations:
     // the middle of a section's picks or of a curve's points lies towards where there are more of
     // them, and a loft straight on from a face would leave at a slant (#41939). Each section leaves
     // towards the one after it; the last one leaves back into the blend.
     let centres: Vec<Vec3> = frames.iter().map(|s| cad_geom::vector::mean_point(s.iter().map(|f| f.p.into())).into()).collect();
-    let leave = |i: usize| {
+    let way = |between: &[Vec3], i: usize| {
         let (from, to) = if i < last { (i, i + 1) } else { (last, last.saturating_sub(1)) };
-        match (centres.get(from), centres.get(to)) {
+        match (between.get(from), between.get(to)) {
             (Some(a), Some(b)) => *b - *a,
             _ => Vec3::ZERO,
         }
@@ -5238,19 +5239,19 @@ fn loft_blend(
         }
         Err(e) => return Err(DocError::Invalid(e.to_string())),
     };
-    // The frames each end held past G0 leaves its body's face by, and the way they were read along.
-    let mut left: Vec<(Vec<kernel::Frame>, Vec3)> = Vec::new();
     let through_face = |i: usize| held(i) && matches!(pieces.get(i), Some(Piece::Body(..)));
     let body = if in_strips {
         let turned: Vec<bool> = (0..pieces.len()).map(|i| turns.get(i).copied().unwrap_or(false)).collect();
         let mut strips: Vec<Vec<Vec<kernel::Frame>>> = Vec::new();
+        // The frames each end held past G0 leaves its body's face by, and the way they were read along.
+        let mut left: LeftBy = Vec::new();
         for (i, (parts, turn)) in kernel::loft_blend::strip_parts([&first_breaks, &last_breaks], &turned).iter().zip(&turned).enumerate() {
-            for (j, mut part) in section(i, leave(i), held(i), parts)?.into_iter().enumerate() {
+            for (j, mut part) in section(i, way(&centres, i), held(i), parts)?.into_iter().enumerate() {
                 if *turn {
                     part.reverse();
                 }
                 if through_face(i) {
-                    left.push((part.clone(), leave(i)));
+                    left.push((part.clone(), way(&centres, i)));
                 }
                 match strips.get_mut(j) {
                     Some(strip) => strip.push(part),
@@ -5258,28 +5259,79 @@ fn loft_blend(
                 }
             }
         }
-        kernel::loft_blend_strips(&strips, continuity, crown, stations)?
+        let body = kernel::loft_blend_strips(&strips, continuity, crown, stations)?;
+        // A loft left almost across the face can run over itself beside the edge (#41939).
+        kernel::loft_blend::refuse_folded(&body, &left)?;
+        body
     } else {
-        for (i, these) in frames.iter_mut().enumerate() {
-            if held(i) {
-                *these = section(i, leave(i), true, &[WHOLE])?.pop().unwrap_or_default();
-                if through_face(i) {
-                    left.push((these.clone(), leave(i)));
+        let blend = |between: &[Vec3]| -> Result<(Body, LeftBy)> {
+            let (mut frames, mut left) = (frames.clone(), LeftBy::new());
+            for (i, these) in frames.iter_mut().enumerate() {
+                let leave = way(between, i);
+                if held(i) {
+                    *these = section(i, leave, true, &[WHOLE])?.pop().unwrap_or_default();
+                    if through_face(i) {
+                        left.push((these.clone(), leave));
+                    }
+                } else {
+                    these.iter_mut().for_each(|f| f.leave = leave);
                 }
-            } else {
-                these.iter_mut().for_each(|f| f.leave = leave(i));
+                if turns.get(i).copied().unwrap_or(false) {
+                    these.reverse();
+                }
             }
-            if turns.get(i).copied().unwrap_or(false) {
-                these.reverse();
-            }
+            Ok((kernel::loft_blend(&frames, continuity, crown, stations)?, left))
+        };
+        // From the middle of a body's edge, not from the middle of its points: below a round wall
+        // that lies further out, so the way to a wider section is steeper.
+        let middles: Vec<Vec3> = (pieces.iter().zip(&frames).zip(&centres))
+            .map(|((piece, frames), centre)| match piece {
+                Piece::Body(..) => frames.get(frames.len() / 2).map_or(*centre, |f| f.p),
+                Piece::Curves(_) => *centre,
+            })
+            .collect();
+        let (body, steeper) = straight_on_or_steeper(blend(&centres), || Ok(blend(&middles)?.0))?;
+        if steeper {
+            crate::eval::append_warning(
+                warning,
+                "the loft leaves its edge more steeply than straight towards the next section: straight on, it would fold or bend very tightly beside the edge. For a loft straight on, move the next section further along the wall".into(),
+            );
         }
-        kernel::loft_blend(&frames, continuity, crown, stations)?
+        body
     };
-    // A loft left almost across the face can run over itself beside the edge (#41939).
-    kernel::loft_blend::refuse_folded(&body, &left)?;
     let name = new_name(st, f, 0);
     st.bodies.push(ModelBody::new(name, body, f.id));
     Ok(())
+}
+
+/// The frames each end of a loft leaves its body's face by, and the way they were read along.
+type LeftBy = Vec<(Vec<kernel::Frame>, Vec3)>;
+
+/// The loft `straight` on, or the one `steeper` makes and `true`: where a loft leaves its face
+/// almost sideways it can be refused, run over itself beside the edge or bend far more tightly
+/// there than a steeper one (#41939). `steeper` is asked only then.
+///
+/// # Errors
+/// The refusal of the loft straight on where no steeper one builds; work that was [`stopped`].
+fn straight_on_or_steeper(straight: Result<(Body, LeftBy)>, steeper: impl FnOnce() -> Result<Body>) -> Result<(Body, bool)> {
+    let straight = match straight {
+        Err(e) if halted(&e) => return Err(e),
+        Ok((body, left)) if kernel::loft_blend::straight_on_is_clear(&left) => return Ok((body, false)),
+        straight => straight,
+    };
+    let steeper = match steeper() {
+        Err(e) if halted(&e) => return Err(e),
+        steeper => steeper.ok(),
+    };
+    match (straight, steeper) {
+        (Ok((body, _)), Some(steeper)) if kernel::loft_blend::bends_much_tighter(&body, &steeper)? => Ok((steeper, true)),
+        (Ok((body, left)), _) => {
+            kernel::loft_blend::refuse_folded(&body, &left)?;
+            Ok((body, false))
+        }
+        (Err(_), Some(steeper)) if !kernel::loft_blend::folds(&steeper)? => Ok((steeper, true)),
+        (Err(e), _) => Err(e),
+    }
 }
 
 /// The surface through sections that all close, one of them at least a body's edges, and whether

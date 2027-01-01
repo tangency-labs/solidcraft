@@ -1157,20 +1157,41 @@ pub fn face_breaks_ordered(
 /// # Errors
 /// The kernel's, from the faces' surfaces and their evaluation.
 pub fn blend_folds(sheet: &Body) -> Result<bool> {
+    let folds = |net: &_| solidcore::sweep::section_blend::folds(net);
+    Ok(of_blend_nets("blend_folds", sheet, folds)?.contains(&true))
+}
+
+/// The least radius the faces of `sheet`, a blend's ([`loft_blend`]), bend to, read at stations
+/// ([`solidcore::sweep::section_blend::least_radius`]); `None` where they are flat.
+///
+/// # Errors
+/// The kernel's, from the faces' surfaces and their evaluation.
+pub fn blend_least_radius(sheet: &Body) -> Result<Option<f64>> {
+    let least = |net: &_| solidcore::sweep::section_blend::least_radius(net);
+    let radii = of_blend_nets("blend_least_radius", sheet, least)?;
+    Ok(radii.into_iter().flatten().reduce(f64::min))
+}
+
+/// What `read` gives for the net of each face of `sheet` that has one.
+fn of_blend_nets<T>(
+    op: &'static str,
+    sheet: &Body,
+    read: impl Fn(&solidcore::nurbs::b_spline_surface::BSplineSurface) -> solidcore::error::Result<T>,
+) -> Result<Vec<T>> {
     use solidcore::blend::fillet_section::station::as_b_spline;
-    crate::session::read_body("blend_folds", sheet, |k, b| {
+    let found = crate::session::read_body(op, sheet, |k, b| {
+        let mut found = Vec::new();
         for &f in b.face_list() {
             let Some(surface) = solidcore::topology::face::p2::surface(b, f)? else {
                 continue;
             };
             if let Some(net) = as_b_spline(k, surface)? {
-                if solidcore::sweep::section_blend::folds(&net)? {
-                    return Ok(true);
-                }
+                found.push(read(&net)?);
             }
         }
-        Ok(false)
-    })
+        Ok(Some(found))
+    })?;
+    Ok(found.unwrap_or_default())
 }
 
 /// The share of the direction `leave` that the support face keeps at the middle one of `frames`,
