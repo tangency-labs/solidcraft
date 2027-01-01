@@ -8060,6 +8060,7 @@ mod split_face_past_a_sharp_corner_saved;
 mod split_openings_shelled_saved;
 mod split_part_passed_by_saved;
 mod split_picks;
+mod split_sides;
 mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;

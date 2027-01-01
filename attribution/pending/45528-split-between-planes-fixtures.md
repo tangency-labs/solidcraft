@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/split-between-planes-two-pieces-0.78.0.sc` | SolidCraft | made for the test, not from anyone's model: a bar cut by two planes at once of which one reaches it, the largest piece lifted, saved with SolidCraft 0.78.0 (#45528) | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/split-between-planes-three-pieces-0.78.0.sc` | SolidCraft | made for the test, not from anyone's model: a bar cut by two planes at once into three pieces, the one between them lifted, saved with SolidCraft 0.78.0 (#45528) | MIT OR Apache-2.0 |

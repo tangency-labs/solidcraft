@@ -464,7 +464,7 @@ pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use features::Features;
-pub use lineage::{SplitBody, forget_split_pick, split_pick_unrecorded};
+pub use lineage::{SplitBody, forget_split_pick, forget_split_sides, split_side_unrecorded};
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
