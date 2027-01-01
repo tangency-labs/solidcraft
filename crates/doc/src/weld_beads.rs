@@ -1,207 +1,190 @@
-//! Weld beads in the Welds folder (#15131): each weld of the design is built where its picks'
-//! names find its parts ([`crate::weld_follow::follow_weld`], through the one builder,
-//! [`crate::weld_build::build_weld`]), on the model's final state after every feature.
+//! Weld beads (#15131): display only, for the Welds folder, built and drawn by the engine
+//! (`solidcraft_engine::weld_beads`) where each weld's picks' names find its parts, through the
+//! one builder ([`crate::weld_build::build_weld`]). The model's state never holds them, so mass
+//! properties, assembly mass and exports leave them out; they become bodies of the model only
+//! through "Convert to Bodies" (`weld.to_bodies`, #24180 W78), when the user asks for it.
 //!
-//! A bead is display only, for the Welds folder: it is not listed under Bodies and the model's
-//! state does not hold it, so mass properties, assembly mass and exports leave it out.
-//! Most of the time a weld needs no real body. Beads become bodies of the model only through
-//! "Convert welds to bodies" (not built yet, #24180 W78), when the user asks for it.
-//!
-//! - A bead is named after its weld: `W1 bead`, or the weld's label (`Rail weld bead`); a weld
-//!   built as several bodies gives `W1 bead`, `W1 bead (2)`… A name a body of the design already
-//!   has is never taken: the bead gets the next number, so a bead can keep its name as a body.
-//! - Its `feature` is the weld's id, which no feature has (welds and features draw their ids from
-//!   the one counter).
-//! - It is shown in [`BEAD_COLOR`].
-//! - A weld that built and then does not (refused, lost, ambiguous, its part suppressed) keeps its
-//!   last good shape until it builds again (#24180 W67). The bead is the one it last built; what
-//!   draws the Welds folder shows it in the theme's error colour, asking
-//!   [`crate::Model::weld_shows_last_good`] with the bead's `feature` (the weld's id). `weld.status`
-//!   says why, and that its bead is that last good shape. Only for the session: a weld that does
-//!   not build when the design is opened has no bead.
-//! - A built weld's notices are kept with its beads ([`Beads::notices`]), so the weld panel reads
-//!   them without building the weld again (#24180 W19).
-//! - A weld is built again only when its settings or one of the parts its picks name change; a
-//!   weld with a pick that names no part (a fixed point) is built again when any part changes.
+//! What the design itself knows of them: the
+//! rigid motion that carries a weld's beads along with its parts moved as one, a weldment moved
+//! with no build ([`carried_motion`]), and the finished beads its file keeps beside the model, as
+//! exact B-rep, so that opening it builds no weld again ([`SavedBeads`]).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
+use crate::weld::WeldSettings;
+use crate::weld_build::WeldNotice;
+use cad_values::Vec3;
+use serde::{Deserialize, Serialize};
+use solidcraft_geom::Aabb3;
 use solidcraft_kernel::Body;
 
-use crate::weld::WeldRecord;
-use crate::weld_build::WeldNotice;
-use crate::weld_follow::{WeldStatus, follow_weld};
-use crate::{Document, ModelBody, ModelState};
+use crate::{Mat, ModelBody, ModelState, SavedModel};
 
-/// The colour a weld bead is shown in (sRGB, 0–1): a dark bronze, apart from the default grey of
-/// the parts.
-pub const BEAD_COLOR: [f32; 3] = [0.70, 0.45, 0.22];
-
-/// The beads built on a model's final state, and each weld's beads as last built.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Beads {
-    /// The final state they were built on, the welds they were built for, and the beads.
-    laid: Option<Laid>,
-    /// Each weld's beads by its id, with what they were built from.
-    built: BTreeMap<u64, Built>,
+/// The finished beads of weld `weld` as the design's file keeps them (W206): the solids, and what telling
+/// whether they still stand, and what the user is told of them, would take a build for.
+pub struct SavedBeads {
+    pub weld: u64,
+    pub bodies: Vec<Body>,
+    /// What the builder told of them: the weld's symbol and status follow it.
+    pub notices: Vec<WeldNotice>,
+    /// The boxes of the weld's parts, its fixed points and its beads.
+    pub region: Vec<Aabb3>,
+    /// The parts the beads touch besides the picked ones.
+    pub touches: BTreeSet<String>,
 }
 
-#[derive(Clone, Debug)]
-struct Laid {
-    base: Arc<ModelState>,
-    welds: Vec<WeldRecord>,
-    beads: Arc<[ModelBody]>,
-    /// `base` with the beads after its bodies, for drawing only; `base` itself when there are none.
-    drawn: Arc<ModelState>,
+/// [`SavedBeads`] among a saved model's records: its solids by their place in [`SavedModel::bodies`].
+#[derive(Serialize, Deserialize)]
+struct BeadRecord {
+    weld: u64,
+    bodies: Vec<usize>,
+    notices: Vec<WeldNotice>,
+    region: Vec<Aabb3>,
+    touches: BTreeSet<String>,
 }
 
-/// One weld's beads, none when it does not build, and the inputs they were built from: its
-/// settings and the parts it reads. The parts are held, so their identities stay theirs.
-#[derive(Clone, Debug)]
-struct Built {
-    settings: crate::weld::WeldSettings,
-    parts: Vec<Body>,
-    beads: Arc<[Body]>,
-    /// What the weld's builder said of it; none when it does not build.
-    notices: Option<Arc<[WeldNotice]>>,
-    /// When it does not build: its beads as it last built, in [`BEAD_COLOR`], if it ever did.
-    last_good: Option<Arc<[Body]>>,
-}
+/// The records' list of [`BeadRecord`]s. No state holds these solids, so a model thinned to fit its file
+/// ([`SavedModel::thinned`]) keeps neither: beads are the first thing a file without room leaves out.
+pub(crate) const RECORDS: &str = "weld_beads";
 
-impl Beads {
-    /// The notices of weld `id` as last built, when its beads are built on `base` and it built.
-    pub(crate) fn notices_on(&self, base: &Arc<ModelState>, id: u64) -> Option<&[WeldNotice]> {
-        self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base))?;
-        self.built.get(&id).and_then(|b| b.notices.as_deref())
+/// The whole numbers in `told` (counts, places in a list), all added up.
+fn counts(told: &serde_json::Value) -> u64 {
+    match told {
+        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+        serde_json::Value::Array(list) => list.iter().map(counts).fold(0, u64::saturating_add),
+        serde_json::Value::Object(fields) => fields.values().map(counts).fold(0, u64::saturating_add),
+        _ => 0,
     }
+}
 
-    /// `base` with the beads of its welds after its bodies, to draw them; `None` when they were
-    /// not built on it.
-    pub(crate) fn drawn_on(&self, base: &Arc<ModelState>) -> Option<Arc<ModelState>> {
-        self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.drawn.clone())
-    }
-
-    /// Takes the kernel forms of the beads and of the parts each weld was built from, for a
-    /// design in a background tab ([`crate::Model::release_background_forms`]): the beads are not
-    /// in the model's state, so its release does not reach them. They are built again when used.
-    pub(crate) fn take_kernel_forms(&self, out: &mut Vec<solidcraft_kernel::LetGoForm>) {
-        for built in self.built.values() {
-            for body in built.beads.iter().chain(&built.parts) {
-                body.take_kernel_form(out);
+impl SavedModel {
+    /// This model with the finished beads of the design's welds, after its own bodies.
+    #[must_use]
+    pub fn with_weld_beads(mut self, beads: Vec<SavedBeads>) -> SavedModel {
+        let mut list = Vec::new();
+        for SavedBeads { weld, bodies, notices, region, touches } in beads {
+            let first = self.bodies.len();
+            let record = BeadRecord { weld, bodies: (first..first + bodies.len()).collect(), notices, region, touches };
+            if let Ok(record) = serde_json::to_value(record) {
+                self.bodies.extend(bodies);
+                list.push(record);
             }
         }
-        if let Some(laid) = &self.laid {
-            for bead in laid.beads.iter() {
-                bead.body.take_kernel_form(out);
-            }
+        if !list.is_empty()
+            && let Some(records) = self.records.as_object_mut()
+        {
+            records.insert(RECORDS.into(), list.into());
         }
+        self
     }
 
-    /// The beads of the welds on `base`, when they were built on it.
-    pub(crate) fn on(&self, base: &Arc<ModelState>) -> Option<Arc<[ModelBody]>> {
-        self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.beads.clone())
+    /// The finished beads this model keeps. A weld whose record cannot be read is left out: it is built.
+    pub fn weld_beads(&self) -> Vec<SavedBeads> {
+        self.bead_records().filter_map(|r| self.beads_of(r)).collect()
     }
 
-    /// Whether the weld `id` does not build and shows its last good shape instead (W67).
-    pub(crate) fn shows_last_good(&self, id: u64) -> bool {
-        self.built.get(&id).is_some_and(|b| b.beads.is_empty() && b.last_good.is_some())
+    /// This model without the beads of the welds that hold a solid marked in `unusable` (by its place in
+    /// [`SavedModel::bodies`]): one that cannot be stored exactly costs its own weld a build, never the
+    /// model a state. With it, the places its solids have in this one. `None` when no weld holds one.
+    pub fn without_weld_beads(&self, unusable: &[bool]) -> Option<(SavedModel, Vec<usize>)> {
+        let lost = |r: &BeadRecord| r.bodies.iter().any(|i| unusable.get(*i) == Some(&true));
+        let (lost, stay): (Vec<BeadRecord>, Vec<BeadRecord>) = self.bead_records().partition(lost);
+        if lost.is_empty() {
+            return None;
+        }
+        let first = lost.iter().chain(&stay).flat_map(|r| r.bodies.iter().copied()).min()?;
+        let kept = (0..first).chain(stay.iter().flat_map(|r| r.bodies.iter().copied())).collect();
+        let mut records = self.records.clone();
+        records.as_object_mut()?.remove(RECORDS);
+        let bodies = self.bodies.get(..first)?.to_vec();
+        let beads = stay.into_iter().filter_map(|r| self.beads_of(r)).collect();
+        Some((SavedModel { records, bodies }.with_weld_beads(beads), kept))
     }
 
-    /// Builds the beads of `doc`'s welds on `base`, the model's final state. Nothing is built when
-    /// the welds and the state are those of the last call; a weld whose settings and parts are
-    /// unchanged keeps its beads.
-    pub(crate) fn lay(&mut self, doc: &Document, base: &Arc<ModelState>) {
-        if doc.welds.is_empty() {
-            *self = Beads::default();
-            return;
-        }
-        if self.laid.as_ref().is_some_and(|l| Arc::ptr_eq(&l.base, base) && l.welds == doc.welds) {
-            return;
-        }
-        let _span = solidcraft_profile::span("doc", "weld beads");
-        let parts: Vec<&ModelBody> = base.bodies.iter().collect();
-        let mut taken: BTreeSet<String> = base.bodies.iter().map(|b| b.name.clone()).chain(base.reserved_body_names.iter().cloned()).collect();
-        let mut shown = Vec::new();
-        let mut built = BTreeMap::new();
-        for record in &doc.welds {
-            let read = parts_read(record, base);
-            // a notice naming a part the weld found itself (a spot's upper sheet) is kept only
-            // while that part keeps its name (CodeRabbit on #29090)
-            let named = |b: &Built| {
-                b.notices.iter().flat_map(|n| n.iter()).all(|n| match n {
-                    WeldNotice::FitUp { part, .. } => base.bodies.iter().any(|x| &x.name == part),
-                    _ => true,
-                })
-            };
-            let before = self.built.remove(&record.id);
-            let (beads, notices, last_good) = match before {
-                Some(b) if b.settings == record.settings && same_parts(&b.parts, &read) && named(&b) => (b.beads, b.notices, b.last_good),
-                before => {
-                    let (beads, notices) = build(record, &parts);
-                    // a weld that does not build keeps the beads it last built (W67)
-                    let last_good = match before {
-                        _ if !beads.is_empty() => None,
-                        Some(b) if !b.beads.is_empty() => Some(b.beads),
-                        Some(b) => b.last_good,
-                        None => None,
-                    };
-                    (beads, notices, last_good)
-                }
-            };
-            let stem = format!("{} bead", record.label.clone().unwrap_or_else(|| format!("W{}", record.number)));
-            let on_show: &[Body] = match &last_good {
-                Some(good) if beads.is_empty() => good,
-                _ => &beads,
-            };
-            for bead in on_show {
-                let name = free_name(&stem, &taken);
-                taken.insert(name.clone());
-                shown.push(ModelBody::new(name, bead.clone(), record.id));
-            }
-            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, notices, last_good });
-        }
-        self.built = built;
-        // Made once per lay, so a viewport that keys its meshes on the state's identity meshes
-        // the beads once, not at every frame.
-        let drawn = if shown.is_empty() {
-            base.clone()
-        } else {
-            Arc::new(base.with_bodies(base.bodies.iter().cloned().chain(shown.iter().cloned()).collect()))
-        };
-        self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), beads: shown.into(), drawn });
+    /// The records of beads that can be read, of a file nothing vouches for. Each solid is one weld's bead,
+    /// once: a record that repeats one, or names one that is not there, is refused. So is one whose counts
+    /// added up are past a `u32`: what is told of a weld adds some of them, or one to them, in a `u32` or a
+    /// `usize`, which is no wider in the browser.
+    fn bead_records(&self) -> impl Iterator<Item = BeadRecord> + '_ {
+        crate::weld_build::start_reading();
+        let mut free = vec![true; self.bodies.len()];
+        let list = self.records.get(RECORDS).and_then(serde_json::Value::as_array);
+        list.into_iter()
+            .flatten()
+            .filter(|r| r.get("notices").is_some_and(|told| counts(told) < u64::from(u32::MAX)))
+            .filter_map(|r| BeadRecord::deserialize(r).ok())
+            .filter(move |r| r.bodies.iter().all(|i| free.get_mut(*i).is_some_and(std::mem::take)))
+    }
+
+    fn beads_of(&self, record: BeadRecord) -> Option<SavedBeads> {
+        let BeadRecord { weld, bodies, notices, region, touches } = record;
+        let bodies: Vec<Body> = bodies.into_iter().map(|i| self.bodies.get(i).cloned()).collect::<Option<_>>()?;
+        (!bodies.is_empty()).then_some(SavedBeads { weld, bodies, notices, region, touches })
     }
 }
 
-/// The weld `record` built on `parts`, its beads in [`BEAD_COLOR`] and its notices; no beads and
-/// no notices when it does not build.
-fn build(record: &WeldRecord, parts: &[&ModelBody]) -> (Arc<[Body]>, Option<Arc<[WeldNotice]>>) {
-    let followed = follow_weld(&record.settings, parts);
-    match (followed.status, followed.built) {
-        (WeldStatus::Built, Some(built)) => (built.bodies.into_iter().map(|b| b.with_color(Some(BEAD_COLOR))).collect(), Some(built.notices.into())),
-        _ => (Arc::from([]), None),
+/// The one rigid motion that took every part weld `settings` names from `was` to `now`, each the
+/// same part moved and its shape as it was: the weld's beads moved by it are its beads on `now`,
+/// with no build (#24180: a weldment moved as one). `None` when a pick names no part, a part is
+/// missing or changed, or the parts moved apart.
+pub fn carried_motion(settings: &WeldSettings, was: &ModelState, now: &ModelState) -> Option<Mat> {
+    let names: BTreeSet<&str> = settings.picks.values().flatten().map(|p| p.body.as_deref()).collect::<Option<_>>()?;
+    let mut motion: Option<Mat> = None;
+    for name in names {
+        let m = moved_from(now.body(name)?, was.body(name)?)?;
+        match &motion {
+            None => motion = Some(m),
+            Some(first) if same_motion(first, &m) => {}
+            Some(_) => return None,
+        }
     }
+    motion
 }
 
-/// The parts of `base` the weld `record` reads: those its picks name, or every part when a pick
-/// names none (its sheets are found under a fixed point).
-fn parts_read(record: &WeldRecord, base: &ModelState) -> Vec<Body> {
-    let picks = || record.settings.picks.values().flatten();
-    if picks().any(|p| p.body.is_none()) {
-        return base.bodies.iter().map(|b| b.body.clone()).collect();
+/// The rigid motion that takes part `was` to `now` when `now` is `was` moved and nothing else: a
+/// placement of the same solid elsewhere ([`ModelBody::display_moved_from`]), or a body a Move
+/// moved in place (the Move carries its support frame), every vertex checked to lie where the
+/// motion takes `was`'s and its faces to be the same shape: the same volume, area and centre
+/// (moved), so an edit of a face's surface alone (a spline's inner point, its ends kept) is not
+/// taken for a move.
+fn moved_from(now: &ModelBody, was: &ModelBody) -> Option<Mat> {
+    if let Some(m) = now.display_moved_from(was) {
+        return Some(m);
     }
-    let names: BTreeSet<&str> = picks().filter_map(|p| p.body.as_deref()).collect();
-    base.bodies.iter().filter(|b| names.contains(b.name.as_str())).map(|b| b.body.clone()).collect()
+    let m = crate::mat_mul(&now.support_frame(), &crate::mat_inverse(&was.support_frame())?);
+    let (a, b) = (&was.body, &now.body);
+    let n = a.vertex_count();
+    if n == 0 || n != b.vertex_count() || a.face_count() != b.face_count() {
+        return None;
+    }
+    let lies_at = |p: Vec3, q: Vec3| {
+        let p = crate::apply_point(&m, p);
+        [(p.x, q.x), (p.y, q.y), (p.z, q.z)].iter().all(|(u, v)| (u - v).abs() <= SAME * (1.0 + v.abs()))
+    };
+    if !(0..n).all(|i| a.vertex_point(i).zip(b.vertex_point(i)).is_some_and(|(p, q)| lies_at(p, q))) {
+        return None;
+    }
+    // the very record moved: nothing to integrate (a mass took 60 ms a part of a frame)
+    if b.is_moved_from(a, &m) {
+        return Some(m);
+    }
+    let (Ok(before), Ok(after)) = (solidcraft_kernel::measure_mass(a), solidcraft_kernel::measure_mass(b)) else { return None };
+    let size = before.bbox.diagonal().max(1.0);
+    let same = |u: f64, v: f64, unit: f64| (u - v).abs() <= SAME_SHAPE * unit;
+    let centre = crate::apply_point(&m, before.centroid);
+    let centred = [(centre.x, after.centroid.x), (centre.y, after.centroid.y), (centre.z, after.centroid.z)].iter().all(|(u, v)| same(*u, *v, size));
+    (centred && same(before.volume, after.volume, size * size * size) && same(before.area, after.area, size * size)).then_some(m)
 }
 
-fn same_parts(a: &[Body], b: &[Body]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.solid_id() == b.solid_id())
-}
+/// How near a moved part's volume, area and centre count as the same as before, relative to its
+/// size (its box's diagonal, cubed and squared): numerical integration of the same solid in
+/// another place, far below a changed surface's difference.
+const SAME_SHAPE: f64 = 1e-7;
 
-/// `stem`, or `stem (2)`, `stem (3)`… : the first that no body has.
-fn free_name(stem: &str, taken: &BTreeSet<String>) -> String {
-    if !taken.contains(stem) {
-        return stem.to_owned();
-    }
-    (2..).map(|n| format!("{stem} ({n})")).find(|name| !taken.contains(name)).unwrap_or_else(|| stem.to_owned())
+/// How near two coordinates or matrix entries count as the same, relative to their size: rounding
+/// of one rigid motion worked out two ways, far below any bead's accuracy.
+const SAME: f64 = 1e-9;
+
+fn same_motion(a: &Mat, b: &Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= SAME * (1.0 + x.abs()))
 }

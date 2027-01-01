@@ -96,6 +96,15 @@
 //!   reads a point on an edge only within the edge's own: a curve that leaves the vertex along
 //!   an edge to a high order, and that lies on its surfaces only to its own larger tolerance (a
 //!   curvature round's end rib), was classified by the side its fit's error took (#21178).
+//! - **Nested circles that touch at a vertex.** `SectorClassifyCurveOn` reads the secants of the
+//!   second edge use and of the curve from the first edge use's end at the vertex. Where either
+//!   one's circle and the first edge use's lie one inside the other and touch by the contact rule
+//!   (two such circles in one plane that overlap past touching by up to the contact tolerance
+//!   touch at one point, as the boolean reads them), its ends lie up to that tolerance off the
+//!   other's, and its secants are read from its own end. From the other end the offset leans a
+//!   secant to the side of the overlap, against the touch, and two nested circles part so slowly
+//!   that the steps never see past it. Circles touching from outside part fast and keep upstream's
+//!   reading.
 //! - **The turn round a sliver's tip (#10564).** `SectorClassifyCurveOn` reads a sector whose
 //!   bounding tangents lie under 1e-3 rad apart as too small to hold the curve. Upstream takes
 //!   the unsigned angle between them, so the sector that is all the turn but a sliver (the
@@ -118,6 +127,8 @@
 //! - **Loops.** The trimmed-face search (WR-588) takes its cells from an explicit
 //!   stack, not recursion, bounded at `FACE_EXTREME_MAX_DEPTH` (16 halvings) and
 //!   `FACE_EXTREME_MAX_CELLS` (4096 cells); a cell past either counts with its own bound.
+//!   Not the fork's (#37200): a B-spline face's cells left at the cell limit are searched on,
+//!   the one with the greatest bound first, up to as many again ([`greatest_first`]).
 //!   Not the fork's (#21660): on a surface open both ways the search starts from the box of
 //!   the face's UV trims, not the surface's whole domain; a cell no trim box meets whose
 //!   middle is outside the face is set aside; a surface without a subpatch (an offset) is
@@ -157,6 +168,8 @@
 //!   derivative vanishes and the step-off never clamps). The bisector tries at most 6
 //!   angles per edge use. No recursion.
 
+mod greatest_first;
+
 use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -175,7 +188,9 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::point_set::PointContainment;
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::OperandObject;
-use crate::geom::tol::{is_degenerate_vec3, scaled_zero2, xsect_tol_3d_from_zones, zone_tol3d};
+use crate::geom::tol::{
+    contact_tol_3d, is_degenerate_vec3, scaled_zero2, xsect_tol_3d_from_zones, zone_tol3d,
+};
 use crate::geom::vector2d::Vec2;
 use crate::heal::face_props::{ClassifyLoopIo, ContainmentType, FaceProps, LoopObject, SS_NONE};
 use crate::heal::face_props::{SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
@@ -452,6 +467,44 @@ pub fn check_face_coordinates(
     f: FaceId,
     operation: &'static str,
 ) -> Result<()> {
+    // (not upstream) the kept outline of a face with many edges has the answer for them
+    if super::outline_memo::outline(k, b, f).is_some_and(|o| o.within_bound()) {
+        return check_face_coordinates_checked(k, b, f, true, operation);
+    }
+    let refuse = || {
+        Err(SolidError::invalid_input(
+            operation,
+            "face geometry coordinate above 1e150 (HANG-29)",
+        ))
+    };
+    let Ok(face) = b.face(f) else {
+        return Ok(());
+    };
+    let vertices = face_vertices(b, f, false, None).unwrap_or_default();
+    let edges = face_edges(b, f).unwrap_or_default();
+    if outline_within_coordinate_bound(k, b, &vertices, &edges) == Some(false) {
+        return refuse();
+    }
+    if let Some(s) = face.surface.as_ref() {
+        let uv_domain = face.uv_domain;
+        if surface_bounding_box(k, b, f, s, &uv_domain)
+            .is_ok_and(|e| box_exceeds_coordinate_bound(&e))
+        {
+            return refuse();
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a single loop use whose vertices or loose edge boxes reach a coordinate beyond
+/// [`crate::limits::MAX_COORDINATE_MAGNITUDE`] (`1e150`, HANG-29), matching the per-entity
+/// checks of [`check_face_coordinates`] for incremental face caches.
+pub(crate) fn check_loopuse_coordinates(
+    k: &Kernel,
+    b: &Brep,
+    lu: crate::topology::LoopuseId,
+    operation: &'static str,
+) -> Result<()> {
     use crate::limits::exceeds_coordinate_bound as beyond;
     let point_beyond = |p: Point3| beyond(p.x) || beyond(p.y) || beyond(p.z);
     let box_beyond = |e: &Extent3d| {
@@ -466,28 +519,57 @@ pub fn check_face_coordinates(
             "face geometry coordinate above 1e150 (HANG-29)",
         ))
     };
-    let Ok(face) = b.face(f) else {
-        return Ok(());
-    };
-    for v in face_vertices(b, f, false, None).unwrap_or_default() {
+    for v in loopuse::vertices(b, lu, None)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+    {
         if b.vertex(v).is_ok_and(|v| point_beyond(v.point)) {
             return refuse();
         }
     }
-    for e in face_edges(b, f).unwrap_or_default() {
+    for e in loopuse::edges(b, lu, None)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+    {
         if let Ok(boxes) = qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false) {
             if boxes.normal.as_ref().is_some_and(box_beyond) {
                 return refuse();
             }
         }
     }
-    if let Some(s) = face.surface.as_ref() {
-        let uv_domain = face.uv_domain;
-        if surface_bounding_box(k, b, f, s, &uv_domain).is_ok_and(|e| box_beyond(&e)) {
-            return refuse();
+    Ok(())
+}
+
+/// Whether the points of `vertices` and the loose boxes of `edges` are within the bound of
+/// [`check_face_coordinates`]. `None` where none is beyond it but one could not be read or boxed
+/// (a cancelled box too): that is left to the query itself, and proves nothing to keep.
+pub(crate) fn outline_within_coordinate_bound(
+    k: &Kernel,
+    b: &Brep,
+    vertices: &[crate::topology::VertexId],
+    edges: &[EdgeId],
+) -> Option<bool> {
+    use crate::limits::exceeds_coordinate_bound as beyond;
+    let mut all_read = true;
+    for &v in vertices {
+        match b.vertex(v).map(|v| v.point) {
+            Ok(p) if beyond(p.x) || beyond(p.y) || beyond(p.z) => return Some(false),
+            Ok(_) => {}
+            Err(_) => all_read = false,
         }
     }
-    Ok(())
+    for &e in edges {
+        match qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false) {
+            Ok(b) if b.normal.as_ref().is_some_and(box_exceeds_coordinate_bound) => {
+                return Some(false)
+            }
+            Ok(_) => {}
+            Err(_) => all_read = false,
+        }
+    }
+    all_read.then_some(true)
 }
 
 pub(crate) fn box_exceeds_coordinate_bound(e: &Extent3d) -> bool {
@@ -1672,6 +1754,9 @@ struct MonotoneNet<'a> {
     weights: &'a [f64],
     rational: bool,
     dir: Vec3,
+    /// How far a control point may lie from its exact place ([`sub_patch_rounding`]);
+    /// `None` where that is not told.
+    rounding: Option<f64>,
 }
 
 impl MonotoneNet<'_> {
@@ -1695,6 +1780,13 @@ impl MonotoneNet<'_> {
 /// along v when `along_v`, else along u. A rational net's coefficients are the Bezier of
 /// the sign of the isocurve's difference, computed exactly from `B_i B_k`. `None` when a
 /// control value is missing.
+///
+/// Not the fork's (#43949): the values rise as well when each row but the last lies no more
+/// than [`level_slack`] below the one before it, and the last lies clearly above. Where the
+/// surface touches a plane across `dir` along the side the values rise from (the highest
+/// circle of a ring, seen downward), its partial there is 0, and at any size of the cell the
+/// first two rows are level. An isocurve's last control value is then still its greatest, and
+/// on the way there it falls by no more than those rows' slack.
 fn rises(net: &MonotoneNet<'_>, along_v: bool, sign: f64) -> Option<bool> {
     let (along, across) = if along_v {
         (net.nv, net.nu)
@@ -1716,33 +1808,54 @@ fn rises(net: &MonotoneNet<'_>, along_v: bool, sign: f64) -> Option<bool> {
             net.weight(t, a)
         }
     };
-    for t in 0..along.saturating_sub(1) {
-        if !net.rational {
-            for a in 0..across {
-                let d = sign * (c(a, t + 1)? - c(a, t)?);
-                if !is_positive(d) {
-                    return Some(false);
+    let steps = along.saturating_sub(1);
+    let slack = level_slack(net.rounding, steps);
+    let (mut strict, mut level) = (true, slack.is_some());
+    for step in 0..steps {
+        // (from the side the values rise from)
+        let t = if sign > 0.0 { step } else { steps - 1 - step };
+        // More than the rows before can have fallen, and than the rounding of them all.
+        let clear = if step + 1 == steps {
+            2.0 * steps as f64
+        } else {
+            -1.0
+        };
+        let mut row = |d: f64, weight: f64| {
+            strict = strict && is_positive(d);
+            level = level && slack.is_some_and(|slack| d >= clear * slack * weight);
+        };
+        if net.rational {
+            let p = across.saturating_sub(1);
+            for m in 0..=2 * p {
+                let (mut coefficient, mut weight) = (0.0, 0.0);
+                for i in m.saturating_sub(p)..=m.min(p) {
+                    let k = m - i;
+                    let ww = binomial(p, i) * binomial(p, k) * w(i, t + 1)? * w(k, t)?;
+                    coefficient += ww * (c(i, t + 1)? - c(k, t)?);
+                    weight += ww;
                 }
+                row(sign * coefficient, weight);
             }
-            continue;
+        } else {
+            for a in 0..across {
+                row(sign * (c(a, t + 1)? - c(a, t)?), 1.0);
+            }
         }
-        let p = across.saturating_sub(1);
-        for m in 0..=2 * p {
-            let mut coefficient = 0.0;
-            for i in m.saturating_sub(p)..=m.min(p) {
-                let k = m - i;
-                coefficient += binomial(p, i)
-                    * binomial(p, k)
-                    * w(i, t + 1)?
-                    * w(k, t)?
-                    * (c(i, t + 1)? - c(k, t)?);
-            }
-            if !is_positive(sign * coefficient) {
-                return Some(false);
-            }
+        if !strict && !level {
+            return Some(false);
         }
     }
     Some(true)
+}
+
+/// How far a row of control values may lie below the one before it and be level with it
+/// ([`rises`]), of a net whose control points lie within `rounding` of their exact places:
+/// that of the two rows, and as much again for the sum of their products. `None` where
+/// `steps` such rows could fall by more than [`EFF_ZERO_SQRT`], as far as the search leaves
+/// a cell above the best value (its 1.).
+fn level_slack(rounding: Option<f64>, steps: usize) -> Option<f64> {
+    let slack = 4.0 * rounding?;
+    (slack * steps as f64 <= EFF_ZERO_SQRT).then_some(slack)
 }
 
 /// The ways (#16356: [`Rise`]) `S . dir` is monotone along u, or along v, over all of `cell`
@@ -1755,9 +1868,17 @@ fn rises(net: &MonotoneNet<'_>, along_v: bool, sign: f64) -> Option<bool> {
 /// spans are not decided here): the isocurve's control values rise, the sign of their
 /// differences being a Bezier in the other parameter. Empty when it cannot be told (a
 /// surface kind with no B-spline base, a subpatch short of the cell, a weight not positive).
-fn cell_rises(k: &Kernel, surface: &Surface, cell: &Extent2d, dir: Vec3) -> Result<Vec<Rise>> {
+///
+/// `rounding` is the base's [`sub_patch_rounding`], `None` where it has none.
+fn cell_rises(
+    k: &Kernel,
+    surface: &Surface,
+    cell: &Extent2d,
+    dir: Vec3,
+    rounding: Option<f64>,
+) -> Result<Vec<Rise>> {
     match cell_patch(k, surface, cell)? {
-        Some(patch) => Ok(patch_rises(&patch, dir)),
+        Some(patch) => Ok(patch_rises(&patch, dir, rounding)),
         None => Ok(Vec::new()),
     }
 }
@@ -1887,7 +2008,7 @@ struct Rise {
 /// [`cell_rises`] of the subpatch over the cell ([`cell_patch`]): every way its control
 /// values rise ([`rises`]), none when they rise no way or it cannot be told (no net, a weight
 /// not positive, a rational patch of several spans).
-fn patch_rises(patch: &BSplineSurface, dir: Vec3) -> Vec<Rise> {
+fn patch_rises(patch: &BSplineSurface, dir: Vec3, rounding: Option<f64>) -> Vec<Rise> {
     let Ok(control) = patch.control_point_net() else {
         return Vec::new();
     };
@@ -1922,6 +2043,7 @@ fn patch_rises(patch: &BSplineSurface, dir: Vec3) -> Vec<Rise> {
         weights: &control.weights,
         rational,
         dir,
+        rounding,
     };
     [(true, true), (true, false), (false, true), (false, false)]
         .into_iter()
@@ -2188,7 +2310,7 @@ fn clear_of_trims(trims: &[[f64; 4]], cell: &Extent2d) -> bool {
 /// How the point at `uv` of the face's surface classifies against the face
 /// (`PointClassType::Unknown` outside it), as [`cell_directed_max`] classifies its
 /// solutions; `None` when the classification fails, which decides nothing.
-fn classify_uv(
+pub(crate) fn classify_uv(
     k: &Kernel,
     lb: &mut LazyBrep<'_>,
     f: FaceId,
@@ -2268,8 +2390,8 @@ const SIDE_MAX_DEPTH: u32 = 64;
 /// any other. That leaves two cases, searched here after the cells, so that `best` is as high
 /// as they make it:
 /// - Head on: the neighbour rises toward the side as well. The side is a ridge, the surface's
-///   partial across it changing sign (a C0 knot: a strictly rising patch has a partial of
-///   that sign at its end), and nothing holds it. Its part shared with the neighbour is
+///   partial across it changing sign (a C0 knot: a rising patch has a partial of that sign at
+///   its end), and nothing holds it. Its part shared with the neighbour is
 ///   searched ([`side_directed_max`]).
 /// - Across: the neighbour rises only along the side, so it passes the side on to its own
 ///   rising side across the first one. Passes that come back round to the first cell close
@@ -2681,7 +2803,8 @@ fn net_cell(net: &NetSurface, cell: &Extent2d, dir: Vec3) -> Result<Option<NetCe
 ///
 /// otherwise the cell is divided ([`cell_division`]: at the knots inside it, a way within
 /// one span left whole while the other has a knot inside, else at its middles; WR-651).
-/// A cell left at [`FACE_EXTREME_MAX_DEPTH`] or past [`FACE_EXTREME_MAX_CELLS`] counts
+/// A B-spline face's cells left at [`FACE_EXTREME_MAX_CELLS`] go to [`greatest_first::settle`]
+/// (#37200). Any other cell left at [`FACE_EXTREME_MAX_DEPTH`] or past that limit counts
 /// with its own bound (its enclosure's, else [`unsolved_cell_top`]). The cells are an explicit stack (no recursion), taken last
 /// first, as the fork's.
 ///
@@ -2820,12 +2943,8 @@ fn face_directed_max_with<'b>(
     } else {
         None
     };
-    // How far a subpatch's control points may lie from their exact values (3. below).
-    let rounding = if by_patch {
-        patch_base(k, surface)?.and_then(sub_patch_rounding)
-    } else {
-        None
-    };
+    // How far a subpatch's control points may lie from their exact values (3. and 4. below).
+    let rounding = patch_base(k, surface)?.and_then(sub_patch_rounding);
     let blend_margin = match surface.kind() {
         SurfaceKind::ProceduralBlend(pb) if pb.bound().is_finite() && pb.bound() >= 0.0 => {
             sub_patch_rounding(pb.net())
@@ -2949,9 +3068,9 @@ fn face_directed_max_with<'b>(
         // ([`hold_set_aside_sides`], #16356). An offset's enclosure tells only that it is
         // monotone, not which way, and its sides are left to its neighbours.
         let rises = match &patch {
-            Some((patch, _)) => patch_rises(patch, dir),
+            Some((patch, _)) => patch_rises(patch, dir, rounding),
             None if enclosed.is_some_and(|c| c.monotone) => continue,
-            None => cell_rises(k, surface, &cell, dir)?,
+            None => cell_rises(k, surface, &cell, dir, rounding)?,
         };
         if !rises.is_empty() {
             set_aside.cells.push((cell, rises));
@@ -2961,6 +3080,24 @@ fn face_directed_max_with<'b>(
             divided += 1;
             divided > limits.max_cells
         };
+        // Not the fork's (#37200): at the cell limit the cells left, this one among them, are
+        // still to be cut finer where it matters most.
+        if let (true, Some(rounding), true) =
+            (divided > limits.max_cells, rounding, patch.is_some())
+        {
+            cells.push((cell, depth));
+            let search = greatest_first::Search {
+                face: f,
+                surface,
+                dir,
+                zone_tol,
+                rounding,
+                limits,
+            };
+            let left = std::mem::take(&mut cells);
+            best = greatest_first::settle(k, lb, &search, left, best, &mut set_aside, solve)?;
+            break;
+        }
         if exhausted {
             // The cell's own bound, never below `best`: no point of the cell lies above it
             // (#16249: its `-BIG_DOUBLE` threw away the box so far). Not the solver's
@@ -3243,6 +3380,16 @@ impl<O: LoopObject + PartialEq> CurveOnClassifyObjects<O> for LoopObjectCurves<'
 
     fn loop_id(&self, tgt_loop: O) -> Option<LoopId> {
         tgt_loop.as_loop()
+    }
+
+    fn direct_brep_boundary(&self) -> bool {
+        let v0 = EntityRef::Vertex(crate::topology::VertexId::from_index(0));
+        let e0 = EdgeId::from_index(0);
+        let v_ok =
+            O::from_topology(v0).is_some_and(|h| h != self.face && h.as_topology() == Some(v0));
+        let e_ok =
+            O::from_edge_curve(e0).is_some_and(|h| h != self.face && h.as_edge_curve() == Some(e0));
+        v_ok && e_ok
     }
 }
 
@@ -3594,7 +3741,7 @@ pub(crate) fn find_and_classify_loop_bisector_cached<O: LoopObject + PartialEq>(
         let half1 = ends[1].distance(sp[0]);
         let this_length = max2(half0, half1);
         // (IsSeam may attach missing UV trim curves: on the classifications' snapshot)
-        let edge_is_seam = topo_edge::is_seam(k, cache.snapshot(b), e)?;
+        let edge_is_seam = topo_edge::is_seam(k, cache.snapshot(k, b), e)?;
         if longest_eu.is_none()
             || (this_length > max_edge_length && (!longest_is_seam || edge_is_seam))
         {
@@ -4166,6 +4313,54 @@ fn lies_on(
     Ok(ignored(drop)?.is_some_and(|d| d.success))
 }
 
+/// Not upstream (#29866): whether `curve` has a corner at `t`, its directions from the left
+/// and from the right apart by more than rounding. A direction that cannot be read counts as
+/// a corner, as it says nothing sure.
+///
+/// # Errors
+///
+/// The kernel's cancellation and unported evaluators.
+fn turns_at(k: &Kernel, curve: &Curve, t: f64) -> Result<bool> {
+    let mut directions = [Vec3::UNDEF; 2];
+    for (direction, from_left) in directions.iter_mut().zip([true, false]) {
+        let read = curve
+            .evaluate(k, t, 1, from_left, true)
+            .and_then(|e| pv(&e, OP_SECTOR))
+            .and_then(|at| at[1].unitize());
+        *direction = match read {
+            Ok(d) => d,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(true),
+        };
+    }
+    let [left, right] = directions;
+    Ok(left.distance(right) > EFF_ZERO_SQRT)
+}
+
+/// Not upstream: whether `a` and `b` are circles in one plane, one inside the other, that the
+/// contact rule takes for touching ([`Ellipse::touch_of_circles`] with the near-miss band `tol` and
+/// [`contact_tol_3d`], as the boolean reads two edges' circles). One lies inside the other where
+/// their centres are nearer than the larger radius: the contact rule's inside case. A pair whose
+/// touch cannot be read is no touch.
+///
+/// # Errors
+///
+/// An unported or cancelled call, which the circles' intersection makes none of.
+///
+/// [`Ellipse::touch_of_circles`]: crate::curve::ellipse::Ellipse::touch_of_circles
+fn nested_circles_touch(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
+    let (CurveKind::Ellipse(a), CurveKind::Ellipse(b)) = (a.kind(), b.kind()) else {
+        return Ok(false);
+    };
+    let nested =
+        a.position().origin().distance(b.position().origin()) < a.x_radius().max(b.x_radius());
+    Ok(nested
+        && matches!(
+            ignored(a.touch_of_circles(b, tol, contact_tol_3d(k)))?,
+            Some(Some(_))
+        ))
+}
+
 /// `SmFace::SectorClassifyCurveOn`: classifies the interval of a curve on face `f`
 /// that crosses the face boundary at an edge (both edge uses the same) or a vertex
 /// (two neighbouring edge uses of a loop) as inside or outside the face sector the
@@ -4329,7 +4524,12 @@ pub fn sector_classify_curve_on(
     let mut min_dist = crate::math::BIG_DOUBLE;
     let mut first_max_dist = crate::math::BIG_DOUBLE;
     let mut inside_last = false;
+    // where the later rounds' secants start: the first edge use's end (`sFirstPnt1`), and for
+    // the second edge use and the curve their own ends where those touch it inside or round it
+    // ([`nested_circles_touch`])
     let mut first_pnt1 = Vec3::UNDEF;
+    let mut first_pnt2 = Vec3::UNDEF;
+    let mut first_curve_pnt = Vec3::UNDEF;
 
     // until the classification is complete
     while !done {
@@ -4412,6 +4612,35 @@ pub fn sector_classify_curve_on(
             if all_lines && first_max_dist > curve_zone_tol_3d / 1000.0 {
                 all_lines = false;
             }
+
+            // Not upstream: at a vertex, the second edge use's secants and the curve's run from
+            // their own ends where their circles and the first edge use's are nested and touch by
+            // the contact rule. The rule takes two such circles that overlap past touching by up
+            // to the contact tolerance for touching at one point, and on either side of it they
+            // stay within that tolerance of each other over a long arc, so their ends at a vertex
+            // there lie up to that tolerance apart. Read from the first end, as upstream reads all
+            // three, that offset leans a secant to the side the overlap is on, and two nested
+            // circles part too slowly for the steps to get past it: a hole a hair wider than a
+            // pocket and 4e-5 beside it was read inside the pocket's rim at the vertex, the rim
+            // stayed outside the hole's circle in the face the circle split, and the cut kept the
+            // pocket's wall and floor (tangency-labs/solidcraft#42187). Two circles touching from
+            // outside part as fast as their curvatures add and keep the first end: read from their
+            // own ends, two equal cylinders a hair from tangent, with a seam just beside the
+            // touch, found a sector for a rim that has none, and the cut lost its body
+            // (tangency-labs/solidcraft#37969's test).
+            let at_vertex = cp_eu1 != cp_eu2;
+            first_pnt2 = if at_vertex && nested_circles_touch(k, &eu1_curve, &eu2_curve, xsect_tol)?
+            {
+                eu2_pv[0]
+            } else {
+                first_pnt1
+            };
+            first_curve_pnt =
+                if at_vertex && nested_circles_touch(k, &eu1_curve, cp_curve, xsect_tol)? {
+                    curve_pv[0]
+                } else {
+                    first_pnt1
+                };
         } // end large endPoint tolerance check
 
         // when asked - project binormal and all tangents vectors onto single projection
@@ -4431,14 +4660,14 @@ pub fn sector_classify_curve_on(
         // after the first iteration - compute tangents with position differences.
         if count > 0 {
             // get EU1 tangent   = sPnt1      - sFirstPnt1
-            // get EU2 tangent   = sPnt2      - sFirstPnt1
-            // get Curve tangent = CurvePoint - sFirstPnt1
+            // get EU2 tangent   = sPnt2      - sFirstPnt1 (or its own end, above)
+            // get Curve tangent = CurvePoint - sFirstPnt1 (or its own end, above)
             tan1 = pnt1 - first_pnt1;
-            eu2_pv[1] = eu2_pv[0] - first_pnt1;
+            eu2_pv[1] = eu2_pv[0] - first_pnt2;
 
             // let CurveTangent = ( sCurvePV[0] - sFirstPnt1 ) unless that vector opposes
             // the computed CurveTangent direction.
-            let tmp_v = curve_pv[0] - first_pnt1;
+            let tmp_v = curve_pv[0] - first_curve_pnt;
             if tmp_v.dot(curve_pv[1]) > 0.0 {
                 curve_pv[1] = tmp_v;
             }
@@ -4484,8 +4713,24 @@ pub fn sector_classify_curve_on(
             min_dist = min3(diff1, diff2, diff3);
         } // end after first iteration check
 
+        // The curve has to leave along the face to be placed in a sector: the face's normal is
+        // `tan1 x bin1`, and a tangent with a part in the face has a direction there. A tangent
+        // square to the face has none, and rounding in an edge's tangent can read it as inside
+        // either way (#40957, #41101: a chamfer 1e-4 larger than the step beside its edge, whose
+        // short end runs square to the step's face from its corner).
+        let ten_deg = 10.0 * PI / 180.0;
+        let angle_tol = crate::geom::tol::ANG_TOL_RAD;
+        let (along_face, square_to_face) = match (tan1.cross(bin1).unitize(), curve_pv[1].unitize())
+        {
+            (Ok(normal), Ok(t)) => {
+                let approach = normal.dot(t).abs();
+                (approach < det::sin(ten_deg), approach > det::cos(angle_tol))
+            }
+            _ => (false, false),
+        };
+
         // classify curve's tangent as in (or on) sector defined by EU1 and EU2 tangents
-        inside = curve_pv[1].is_inside_sector(tan1, bin1, eu2_pv[1]);
+        inside = !square_to_face && curve_pv[1].is_inside_sector(tan1, bin1, eu2_pv[1]);
 
         // when forced to high iteration classifications and they toggle - note a
         // possible problem
@@ -4536,12 +4781,33 @@ pub fn sector_classify_curve_on(
             inside = false;
         }
 
-        // were mostly done - unless on the first pass, or if any of the angles between
-        // tangents are less than 10 degrees, or if the dMinDist is less than tolerance
+        // were mostly done - unless on the first pass (away from a common point), or if any
+        // of the angles between tangents are less than 10 degrees, or if the dMinDist is
+        // less than tolerance
         let tol_factor = 20.0; // 2.0 is too small [B606 x-hatch] (But 50 is too big: prog_test)
-        let ten_deg = 10.0 * PI / 180.0;
         let two_deg = 2.0 * PI / 180.0;
-        if count == 0
+        // Not upstream (#29866): where the edge uses and the curve leave one point, their
+        // tangents there bound the sector and place the curve in it exactly. Upstream
+        // stepped on from that first reading whatever the angles, up to samples 20
+        // tolerances apart: past a small circle's half turn, or off the end of a short
+        // edge onto a cone's apex, where the samples say nothing about the crossing. A
+        // block's underside cut a cone 1.05e-4 under its apex in a circle 1.575e-4 wide;
+        // the step of 1.6e-4 put the circle's end in the other sector, and the tip lost its
+        // seam. One point is judged at the default tolerance where the curve's is looser: a
+        // tolerance as wide as the face calls points across the whole face one, and the
+        // tangents at them bound no sector.
+        let one_point = curve_zone_tol_3d.min(crate::geom::tol::ZONE_TOL_3D) / 1000.0;
+        // A curve that turns there has two tangents, and the one read may be that of the
+        // span past the crossing (for a use that ends there): such a reading is stepped off,
+        // as upstream.
+        let at_crossing = count == 0
+            && !input.on_singularity
+            && first_max_dist < one_point
+            && along_face
+            && !turns_at(k, cp_curve, curve_param)?
+            && !turns_at(k, &eu1_curve, eu1_in.param)?
+            && !turns_at(k, &eu2_curve, eu2_in.param)?;
+        if (count == 0 && !at_crossing)
             || ang_eu1_eu2 < ten_deg
             || ang_eu1_curve < ten_deg
             || ang_eu2_curve < ten_deg
@@ -5163,6 +5429,83 @@ mod tests {
         calculate_tight_bounding_box(&k, &b, f).unwrap().max().z
     }
 
+    /// #37200: a face that touches a plane along slanted trims is boxed to that plane. Over the
+    /// triangle with barycentric coordinates `a, b, c` the height field is
+    /// `27 (27 a b c)^2`: 27 at the triangle's centre, where `a b c` is greatest (1/27), and zero
+    /// with its slope along every side, never below. Its control points pass the plane in
+    /// every cell on a side, so the search reaches its cell limit, and the cells it had left
+    /// counted with bounds far below the plane.
+    #[test]
+    fn a_face_that_touches_a_plane_along_slanted_trims_is_boxed_to_it() {
+        const N: usize = 6;
+        // Polynomials in u and v, `[i][j]` the factor of `u^i v^j`.
+        type Poly = [[f64; N + 1]; N + 1];
+        let corners = [(0.1, 0.1), (0.9, 0.2), (0.4, 0.9)];
+        let times = |a: &Poly, b: &Poly| {
+            let mut out: Poly = [[0.0; N + 1]; N + 1];
+            for (i, j, k, l) in
+                (0..=N)
+                    .flat_map(|i| (0..=N).map(move |j| (i, j)))
+                    .flat_map(|(i, j)| {
+                        (0..=N - i).flat_map(move |k| (0..=N - j).map(move |l| (i, j, k, l)))
+                    })
+            {
+                out[i + k][j + l] += a[i][j] * b[k][l];
+            }
+            out
+        };
+        let mut root: Poly = [[0.0; N + 1]; N + 1];
+        root[0][0] = 27.0;
+        for i in 0..3 {
+            let ((x0, y0), (x1, y1), (x2, y2)) =
+                (corners[i], corners[(i + 1) % 3], corners[(i + 2) % 3]);
+            // zero along the side from corner 0 to corner 1, one at corner 2
+            let at = |x: f64, y: f64| (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0);
+            let mut side: Poly = [[0.0; N + 1]; N + 1];
+            side[0][0] = at(0.0, 0.0) / at(x2, y2);
+            side[1][0] = -(y1 - y0) / at(x2, y2);
+            side[0][1] = (x1 - x0) / at(x2, y2);
+            root = times(&root, &side);
+        }
+        let height = times(&root, &root);
+        // Bernstein's coefficients of `u^a` over degree N are `C(i, a) / C(N, a)`.
+        let choose = |n: usize, k: usize| {
+            (0..k).fold(1.0, |c, t| c * (n as f64 - t as f64) / (t as f64 + 1.0))
+        };
+        let net: Vec<Vec<CPoint>> = (0..=N)
+            .map(|i| {
+                (0..=N)
+                    .map(|j| {
+                        let mut z = 0.0;
+                        for (a, row) in height.iter().enumerate() {
+                            for (b, c) in row.iter().enumerate() {
+                                z += c * choose(i, a) / choose(N, a) * choose(j, b) / choose(N, b);
+                            }
+                        }
+                        let (x, y) = (20.0 * i as f64 / N as f64, 20.0 * j as f64 / N as f64);
+                        CPoint::new(x, y, 27.0 * z, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots: Vec<f64> = [0.0, 1.0].into_iter().flat_map(|t| [t; N + 1]).collect();
+        let nurb = NurbSurface::new(net, N, N, knots.clone(), knots).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let mut k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let (b, f) = face_from_uv_polygon(&mut k, surface, &dom, &corners);
+        let bx = calculate_tight_bounding_box(&k, &b, f).unwrap();
+        // The search ends within the zone tolerance.
+        let tol = zone_tol3d(&k, b.face(f).unwrap().tolerance);
+        assert!(tol <= 1e-4, "the face's tolerance {tol}");
+        assert!(
+            bx.min().z <= 1e-9 && bx.min().z >= -tol - 1e-6,
+            "z min {}",
+            bx.min().z
+        );
+        assert!((bx.max().z - 27.0).abs() <= 1e-6, "z max {}", bx.max().z);
+    }
+
     /// #16356's ridge: `g` rises to 1.2791354208441552 at v = 0.20863 (exact in rationals),
     /// dips and rises to 1.45 near v = 0.89.
     const RIDGE: [f64; 6] = [0.2, 2.8, 0.2, 0.2, 2.2, 1.2];
@@ -5321,9 +5664,11 @@ mod tests {
         let k = Kernel::default();
         let patch = quarter_cylinder_patch(1.0, 1.0);
         let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        assert!(!cell_rises(&k, &patch, &cell, Vec3::new(0.0, 0.0, 1.0))
-            .unwrap()
-            .is_empty());
+        assert!(
+            !cell_rises(&k, &patch, &cell, Vec3::new(0.0, 0.0, 1.0), None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// With the middle control point raised to `(2, 2)`, `S . x` rises then falls along u
@@ -5333,9 +5678,95 @@ mod tests {
         let k = Kernel::default();
         let patch = quarter_cylinder_patch(2.0, 2.0);
         let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        assert!(cell_rises(&k, &patch, &cell, Vec3::new(1.0, 0.0, 0.0))
-            .unwrap()
-            .is_empty());
+        assert!(
+            cell_rises(&k, &patch, &cell, Vec3::new(1.0, 0.0, 0.0), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// #43949: a patch rises from a side where it is level (its first two rows of control
+    /// values the same, to within their rounding), not toward one, where a neighbour's points
+    /// across the side may be as high: the quarter cylinder's `x` (control values 1, 1, 0) and
+    /// `y` (0, 1, 1), each way along `u`.
+    #[test]
+    fn a_patch_rises_from_a_side_it_is_level_at_not_toward_one() {
+        let k = Kernel::default();
+        let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let along_u = |up: bool| vec![Rise { along_v: false, up }];
+        let rounding = {
+            let patch = quarter_cylinder_patch(1.0, 1.0);
+            let SurfaceKind::BSpline(bs) = patch.kind() else {
+                panic!("a B-spline");
+            };
+            sub_patch_rounding(bs)
+        };
+        let noise = rounding.unwrap();
+        let ways = |mid_x: f64, dir: Vec3, rounding: Option<f64>| {
+            let patch = quarter_cylinder_patch(mid_x, 1.0);
+            cell_rises(&k, &patch, &cell, dir, rounding).unwrap()
+        };
+        assert_eq!(ways(1.0, -Vec3::X, rounding), along_u(true));
+        assert_eq!(ways(1.0, -Vec3::Y, rounding), along_u(false));
+        assert_eq!(ways(1.0, Vec3::X, rounding), vec![]);
+        assert_eq!(ways(1.0, Vec3::Y, rounding), vec![]);
+        // level to within the rounding, and not
+        assert_eq!(ways(1.0 + noise, -Vec3::X, rounding), along_u(true));
+        assert_eq!(ways(1.0 + 1e3 * noise, -Vec3::X, rounding), vec![]);
+        // no rise beyond the rounding: round a closed way every cell could show one
+        assert_eq!(ways(1.0, -Vec3::X * noise, rounding), vec![]);
+        assert_eq!(ways(1.0, -Vec3::X * (1e3 * noise), rounding), along_u(true));
+        // a rounding that is not told, or too great for the search's own margin
+        assert_eq!(ways(1.0, -Vec3::X, None), vec![]);
+        assert_eq!(ways(1.0, -Vec3::X, Some(EFF_ZERO_SQRT)), vec![]);
+    }
+
+    /// #43949: a sliver of a ring beside its highest circle is boxed downward to its own
+    /// points in a few cells. The ring falls away from that circle all the way round, and no
+    /// cell on it was seen to rise: the search divided them to its cell limit, 4,096 of them.
+    #[test]
+    fn a_sliver_at_a_rings_highest_circle_is_boxed_in_a_few_cells() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::torus::{Torus, TorusOptions};
+        let (major, minor) = (88.0, 1.7);
+        // the ring from its highest circle inward, and from its outer circle up to the highest
+        let read = [(90.0, 180.0), (0.0, 90.0)].map(|(from, to)| {
+            let mut k = Kernel::default();
+            let angles = Extent2d::from_bounds(0.0, from, 360.0, to);
+            let ring = Surface::from(
+                Torus::create_canonical(
+                    &k,
+                    &Axis2Placement::IDENTITY,
+                    major,
+                    minor,
+                    TorusOptions::default(),
+                    Some(&angles),
+                )
+                .unwrap(),
+            );
+            let dom = ring.natural_uv_domain_with_nurb(&k).unwrap();
+            let at = |u: f64, v: f64| {
+                let p = dom.evaluate(u, v);
+                (p.x, p.y)
+            };
+            let corners = if from > 0.0 {
+                [at(0.6, 0.0), at(0.602, 0.0), at(0.601, 1e-4)]
+            } else {
+                [at(0.601, 1.0 - 1e-4), at(0.602, 1.0), at(0.6, 1.0)]
+            };
+            let (b, f) = face_from_uv_polygon(&mut k, ring, &dom, &corners);
+            let before = k.work_counters.face_extreme_control_points();
+            let bx = calculate_tight_bounding_box(&k, &b, f).unwrap();
+            let (lo, hi) = (bx.min().z, bx.max().z);
+            assert!(
+                lo > minor - 1e-6 && hi < minor + 1e-6,
+                "{from}: z {lo} to {hi}"
+            );
+            k.work_counters.face_extreme_control_points() - before
+        });
+        // (each solve reads the ring's 27 control points)
+        let most = 27 * 256;
+        assert!(read.iter().all(|&read| read <= most), "{read:?} read");
     }
 
     /// The face of the offset by `0.5` of [`quarter_cylinder_patch`] (an offset surface: a
@@ -5572,7 +6003,7 @@ mod tests {
         let face = brep.face(side).unwrap();
         let surface = face.surface.as_ref().unwrap();
         assert!(
-            !cell_rises(&k, surface, &face.uv_domain, Vec3::new(0.0, 0.0, 1.0))
+            !cell_rises(&k, surface, &face.uv_domain, Vec3::new(0.0, 0.0, 1.0), None)
                 .unwrap()
                 .is_empty()
         );
@@ -6582,6 +7013,130 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// [`sector_classify_curve_on`] at the corner (1, 0) of the square for a curve of the
+    /// default tolerance over `interval`, the square's bottom and right
+    /// edges, the ones that meet there, on `edges` where given, over their intervals.
+    fn classify_at_corner(
+        curve: &Curve,
+        interval: Extent1d,
+        orientation: OrientType,
+        edges: Option<[(Curve, Extent1d); 2]>,
+    ) -> SectorClass {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = square_with_vertexuses(&mut b);
+        let (mut bottom_param, mut right_param) = (1.0, 0.0);
+        if let Some(edges) = edges {
+            (bottom_param, right_param) = (edges[0].1.max(), edges[1].1.min());
+            for (i, (edge_curve, interval)) in (0..).zip(edges) {
+                let edge = eu_edge(&b, EdgeuseId::from_index(i), OP_SECTOR).unwrap();
+                let edge = b.edge_mut(edge).unwrap();
+                edge.curve = Some(edge_curve);
+                edge.interval = interval;
+            }
+        }
+        let input = SectorClassifyInput {
+            eu1: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(1),
+                param: right_param,
+                zone_tol_3d: 1e-5,
+                orientation: OrientType::Same,
+            },
+            eu2: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(0),
+                param: bottom_param,
+                zone_tol_3d: 1e-5,
+                orientation: OrientType::Opposite,
+            },
+            curve,
+            curve_interval: interval,
+            curve_orientation: orientation,
+            curve_zone_tol_3d: 1e-5,
+            on_singularity: false,
+            singularity_uv: Point2::new(0.0, 0.0),
+            uv_space_okay: true,
+        };
+        sector_classify_curve_on(&k, &mut b, f, &input).unwrap()
+    }
+
+    /// #29866: a curve with a corner at the crossing has two directions there, and the span
+    /// that counts is the one its interval runs along. The curve goes through the square's
+    /// corner (1, 0): one leg runs up and left into the square (3, 4 and 5 long), the other
+    /// comes from below left, so that its direction runs up and right, out of the square.
+    #[test]
+    fn a_curve_that_turns_at_the_crossing_is_classified_by_its_own_span() {
+        let (into, away, at) = ((0.7, 0.4), (0.7, -0.4), (1.0, 0.0));
+        // (points, whether the leg into the square is the first span)
+        for (points, first) in [([away, at, into], false), ([into, at, away], true)] {
+            let curve = polyline(&points);
+            for (span, inside) in [(first, true), (!first, false)] {
+                let (interval, orientation) = if span {
+                    (Extent1d::from_raw(0.0, 0.5), OrientType::Opposite)
+                } else {
+                    (Extent1d::from_raw(0.5, 1.0), OrientType::Same)
+                };
+                let r = classify_at_corner(&curve, interval, orientation, None);
+                assert_eq!(r.inside, inside, "{points:?}, first span: {span}");
+            }
+        }
+    }
+
+    /// The same for an edge that turns at the crossing. The face's corner at (1, 0) opens
+    /// 233 degrees, from the second edge, down and right, to the first, which comes along the
+    /// bottom; the first edge's curve goes on straight down. Read from there, that edge would
+    /// leave the corner straight up, and the curve, at 127 degrees, would lie past it.
+    #[test]
+    fn an_edge_that_turns_at_the_crossing_bounds_the_sector_by_its_own_span() {
+        let first = polyline(&[(0.0, 0.0), (1.0, 0.0), (1.0, -1.0)]);
+        let second = polyline(&[(1.0, 0.0), (1.6, -0.8)]);
+        let curve = polyline(&[(1.0, 0.0), (0.4, 0.8)]);
+        let unit = Extent1d::from_raw(0.0, 1.0);
+        let edges = [(first, unit), (second, unit)];
+        let r = classify_at_corner(
+            &curve,
+            curve.natural_interval(),
+            OrientType::Same,
+            Some(edges),
+        );
+        assert!(r.inside, "{r:?}");
+    }
+
+    /// #40957: a short curve that leaves the corner (1, 0) square to the face, a hair longer than
+    /// the tolerances. Its tangent has no part in the face, so the tangents at the corner do not
+    /// settle where it lies: it is stepped along, runs out, and is marked as doubtful.
+    #[test]
+    fn a_short_curve_that_leaves_across_the_face_is_not_settled_at_the_corner() {
+        for up in [1.0, -1.0] {
+            // (a spline, as a cut's curve is: a line among lines is read at the corner alone)
+            let long = 1.1e-4;
+            let points = vec![
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, up * long, NOW),
+            ];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, long, long]).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+            let r = classify_at_corner(&curve, curve.natural_interval(), OrientType::Same, None);
+            assert!(r.possible_problem, "up {up}: {r:?}");
+        }
+    }
+
+    /// #41101: the same short curve across the face is not inside the corner's sector, whichever
+    /// side of the face it leaves from. Rounding in a spline edge's tangent must not put it inside.
+    #[test]
+    fn a_short_curve_that_leaves_across_the_face_is_not_inside_the_sector() {
+        for up in [1.0, -1.0] {
+            let long = 1.1e-4;
+            let points = vec![
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, up * long, NOW),
+            ];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, long, long]).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+            let r = classify_at_corner(&curve, curve.natural_interval(), OrientType::Same, None);
+            assert!(!r.inside, "up {up}: {r:?}");
+        }
     }
 
     /// A curve that runs 2.5e-5 inside the bottom edge and then leaves the face: outside, with no

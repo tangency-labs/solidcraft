@@ -80,7 +80,8 @@ pub struct BendNoteItem {
     /// Why, when it isn't ok.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    /// The bend's note, read from the bend now (`B1 UP 90° R1`); left out unless ok.
+    /// The bend's note, read from the bend now (`B1 UP 90° R1`, its radius in the design's length
+    /// unit, none written); left out unless ok.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Where it points: the middle of the bend on its face, `[x, y, z]` mm; left out unless ok.

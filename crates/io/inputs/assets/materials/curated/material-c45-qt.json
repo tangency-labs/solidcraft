@@ -1,0 +1,102 @@
+{
+  "id": "material-c45-qt",
+  "look": "appearance-steel-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "C45 +QT",
+    "family": "metal",
+    "description": "Ovako variants 5081 (\"20 < 40\") and 5155 (\"25 < 40\"), \"+QT\", \"Round bar\". \"**\" values are ReL by the page legend. The card keeps the first printed size band (\"20 < 40\" / \"25 < 40\"). 1.0503 +QT is on the page's similar list.\nOvako's page says its data are general guidance only, with no warranty.",
+    "similar_to": [
+      "1.0503 +QT"
+    ],
+    "sources": [
+      {
+        "id": "S41",
+        "title": "Ovako AB, Steel Navigator, \"C45\", live page",
+        "kind": "public_reference",
+        "license": "Facts cited from Ovako AB's public page; the page is not copied or redistributed.",
+        "reference": "https://steelnavigator.ovako.com/steel-grades/c45"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 430000000
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"430**\" (** = ReL); \"Yield strength min\"; +QT, Round bar; band \"20 < 40\" (5081) / \"25 < 40\" (5155)"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.16
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; A5; +QT, Round bar; \"20 < 40\" / \"25 < 40\""
+        }
+      },
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7800
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Other properties (typical values)\"; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 210000000000,
+            "poisson_ratio": 0.3
+          }
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Other properties (typical values)\"; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000012,
+            0.000012,
+            0.000012
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S41",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Average CTE 20-300°C\""
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

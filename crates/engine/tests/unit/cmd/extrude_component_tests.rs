@@ -185,6 +185,34 @@ fn leaving_a_moved_component_is_refused() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// The refusal says which Operation keeps a Box in its moved component, and that edit applies (#33755).
+#[test]
+fn leaving_a_moved_component_names_the_operation_that_keeps_a_box_in_it() {
+    let mut s = crate::session();
+    let shape = |length: f64, extra: Value| {
+        let mut p = json!({"length": length, "width": 20, "height": 5, "corner": [40, 0, 0]});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "new_component": true}));
+    let component =
+        run(&mut s, "solid.box", shape(20.0, json!({"new_component": true, "name": "Second", "body_name": "Part"})))["component"].as_u64().unwrap();
+    let occurrence = s.doc.occurrence_of(component).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let before = s.doc.to_json();
+    let error =
+        redefine_with(&mut s, "solid.box", "Second", shape(20.0, json!({"operation": "new", "new_component": false}))).unwrap_err().to_string();
+    assert!(error.contains("choose New Component as the Operation"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+
+    redefine_with(&mut s, "solid.box", "Second", shape(30.0, json!({"operation": "new_component"}))).unwrap();
+    assert_eq!(component_of(&s, "Part"), component);
+    assert!(close(volume(&s, "Part"), 30.0 * 20.0 * 5.0));
+    let bbox = solidcraft_kernel::measure(&s.world_state().unwrap().body("Part").unwrap().body).unwrap().bbox;
+    assert!(close(bbox.min.x, 90.0) && close(bbox.max.x, 120.0), "{bbox:?}");
+}
+
 #[test]
 fn editing_new_component_to_join_joins_in_the_parent() {
     let mut s = crate::session();

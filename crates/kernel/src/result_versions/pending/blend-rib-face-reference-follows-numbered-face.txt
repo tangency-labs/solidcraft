@@ -1,1 +1,0 @@
-blend: a saved feature naming a patterned or mirrored rib's face or edge takes the face its saved point lies on exactly, not the one a sliver now holds by number; the numbered-edge recovery that serves Fillet and Chamfer follows it too (#33935)

@@ -17,6 +17,8 @@
 //! | [`section_frames_outward`] | (none; the frames leaving each edge outward, for a blend between edges) |
 //! | [`point_frames`]   | (none; SolidCraft's `chain_frames`, a section with no face behind it) |
 //! | [`open_section_turns`] | (none; SolidCraft's `open_sections`, the turn of each open section) |
+//! | [`closed_section_blend`], [`closed_section_blend_surface`] | (none; sections that close smoothly on themselves) |
+//! | [`Leg`], [`Stop`], [`leg_lengths`], [`stop_at`], [`stop_frame`] | (none; stations at any arc length of a run of curves) |
 //!
 //! **The surface.** The sections run along u, each sampled at the same stations along v. Section
 //! `i` sits at `u = i / (n - 1)` and the surface passes through every station of it: each
@@ -29,6 +31,13 @@
 //! `c + c' - 1` over the spans (`c`, `c'` the conditions at its two ends); a span with fewer is
 //! degree-elevated exactly (by its own row elevation: the rows are vectors of points before any
 //! surface exists, so the kernel's surface and single-curve elevations do not fit them).
+//!
+//! **Closed sections** ([`closed_section_blend`]). Sections that close smoothly on themselves run
+//! once round, the last station the first again. Each row along v is then the periodic cubic
+//! through its stations ([`solidcore_nurbs::interpolation::closed_curve`]): the surface runs over
+//! its seam as over any other station, tangent and curvature along v included. The open fit leaves
+//! each end free, so the same stations give a crease at the seam. Sections with a corner at the
+//! seam take the open fit, which keeps the corner.
 //!
 //! **What each section holds (the definition, SolidCraft's).**
 //! - The first and the last section hold what their [`EndOrder`] asks (G0 to G3) from the
@@ -92,6 +101,7 @@ use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::KnotVector;
 use crate::nurbs::math::NOW;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::Brep;
 
 const OP: &str = "sweep::section_blend";
 
@@ -276,11 +286,35 @@ fn elevate(rows: &[Vec<Point3>]) -> Vec<Vec<Point3>> {
 /// # Errors
 /// `InvalidInput` for the refusals the module names; those of the interpolation and the surface's
 /// construction.
-#[allow(clippy::too_many_lines)] // one construction, step by step
 pub fn section_blend(
     sections: &[Vec<SectionFrame>],
     orders: [EndOrder; 2],
     crown: [f64; 2],
+) -> Result<BSplineSurface> {
+    blend(sections, orders, crown, false)
+}
+
+/// [`section_blend`] through sections that close smoothly on themselves: the last station of each
+/// is its first again, and the surface runs on over that seam with its tangent and curvature along
+/// v (the module's notes).
+///
+/// # Errors
+/// As [`section_blend`]; `InvalidInput` for fewer than four stations or a section whose last
+/// frame is not its first.
+pub fn closed_section_blend(
+    sections: &[Vec<SectionFrame>],
+    orders: [EndOrder; 2],
+    crown: [f64; 2],
+) -> Result<BSplineSurface> {
+    blend(sections, orders, crown, true)
+}
+
+#[allow(clippy::too_many_lines)] // one construction, step by step
+fn blend(
+    sections: &[Vec<SectionFrame>],
+    orders: [EndOrder; 2],
+    crown: [f64; 2],
+    closed: bool,
 ) -> Result<BSplineSurface> {
     let run = sections.len();
     if !(2..=MAX_SECTIONS).contains(&run) {
@@ -307,6 +341,11 @@ pub fn section_blend(
             .any(|f| !(finite(f.p) && finite(f.leave) && finite(f.bend) && finite(f.bend_change)))
         {
             return Err(invalid("a blend's frame is not finite"));
+        }
+        if closed && (samples < 4 || section.first() != section.last()) {
+            return Err(invalid(
+                "a closed cross-section takes at least four stations, the last its first again",
+            ));
         }
     }
     let point = |i: usize, s: usize| -> Result<Point3> {
@@ -503,26 +542,31 @@ pub fn section_blend(
         .map(|s| s as f64 / (samples - 1) as f64)
         .collect();
     let degree_v = 3.min(samples - 1);
-    let knots_v = interp_knot_vector(&params, degree_v)?;
-    let kv = KnotVector::from_slice(&knots_v)?;
-    let count_u = rows.len();
-    let mut net = vec![Point3::ZERO; count_u * samples];
-    for (i, row) in rows.iter().enumerate() {
-        let curve = interp_given_params(row, &params, &kv, degree_v)?;
-        for (s, c) in curve.cpts().iter().take(samples).enumerate() {
-            // (exact tests: NOW is the stored "no weight" mark of a polynomial row, assigned,
-            // never computed, and 1.0 an assigned unit weight; any other weight is a weighted
-            // point)
-            let q = if c.w == NOW || c.w == 1.0 {
-                Point3::new(c.x, c.y, c.z)
-            } else {
-                Point3::new(c.x / c.w, c.y / c.w, c.z / c.w)
-            };
-            if let Some(slot) = net.get_mut(i * samples + s) {
-                *slot = q;
+    let (knots_v, net) = if closed {
+        closed_rows(&rows, &params, degree_v)?
+    } else {
+        let knots_v = interp_knot_vector(&params, degree_v)?;
+        let kv = KnotVector::from_slice(&knots_v)?;
+        let count_u = rows.len();
+        let mut net = vec![Point3::ZERO; count_u * samples];
+        for (i, row) in rows.iter().enumerate() {
+            let curve = interp_given_params(row, &params, &kv, degree_v)?;
+            for (s, c) in curve.cpts().iter().take(samples).enumerate() {
+                // (exact tests: NOW is the stored "no weight" mark of a polynomial row, assigned,
+                // never computed, and 1.0 an assigned unit weight; any other weight is a weighted
+                // point)
+                let q = if c.w == NOW || c.w == 1.0 {
+                    Point3::new(c.x, c.y, c.z)
+                } else {
+                    Point3::new(c.x / c.w, c.y / c.w, c.z / c.w)
+                };
+                if let Some(slot) = net.get_mut(i * samples + s) {
+                    *slot = q;
+                }
             }
         }
-    }
+        (knots_v, net)
+    };
 
     // the run's knots: clamped, every interior section `degree` times
     let mut u_knots = vec![0.0];
@@ -548,6 +592,216 @@ pub fn section_blend(
         weights: None,
         uv_domain: None,
     })
+}
+
+/// The knots along v and the net of control rows that run once round: each row the periodic curve
+/// through its stations, whose last is its first again.
+fn closed_rows(
+    rows: &[Vec<Point3>],
+    params: &[f64],
+    degree_v: usize,
+) -> Result<(Vec<f64>, Vec<Point3>)> {
+    let mut knots = Vec::new();
+    let mut net = Vec::new();
+    for row in rows {
+        let round: Vec<[f64; 3]> = row
+            .iter()
+            .take(params.len().saturating_sub(1))
+            .map(|p| p.to_array())
+            .collect();
+        let fit = solidcore_nurbs::interpolation::closed_curve(params, &round, degree_v)
+            .map_err(|_| invalid("no closed curve runs through a cross-section's stations"))?;
+        net.extend(fit.controls.into_iter().map(Point3::from_array));
+        knots = fit.knots;
+    }
+    Ok((knots, net))
+}
+
+/// The reason [`share_corners`] refuses strips that leave in different directions where they meet.
+pub const STRIPS_LEAVE_APART: &str =
+    "the faces beside the chain leave in different directions where they meet";
+/// The reason [`share_corners`] refuses strips that bend differently where they meet.
+pub const STRIPS_BEND_APART: &str = "the faces beside the chain bend differently where they meet";
+/// The reason [`share_corners`] refuses strips whose bend changes differently where they meet.
+pub const STRIPS_BEND_CHANGE_APART: &str =
+    "the bend of the faces beside the chain changes differently where they meet";
+
+/// The furthest apart (mm) two strips may put the corner they share, which both read off the same
+/// chain at the same share of its length.
+const SAME_CORNER: f64 = 1e-6;
+
+/// Rounding in a share of a length, as that of `1 - (1 - s)`.
+const SHARE_ROUNDING: f64 = 1e-12;
+
+/// Shares of a length this close are one place: the same break worked out from two chains.
+const SAME_SHARE: f64 = 1e-6;
+
+/// Where to cut the cross-sections of a blend into strips side by side, given the shares at which
+/// the first and the last section's chain passes from one face to the next (`breaks`, each in its
+/// chain's own direction, as [`face_breaks`] gives them) and which sections run the other way
+/// than the first (`turned`, one for each section): for each section its parts, in strip order,
+/// as shares of its own length in its own direction.
+///
+/// Ends with as many breaks are cut break by break. Otherwise both are cut at every break of
+/// either, and a break at one place on both is one cut. Each end is cut at its own breaks
+/// exactly, and the sections between them in proportion.
+#[allow(clippy::cast_precision_loss)] // a count of sections
+pub fn strip_parts(breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
+    let last = turned.len().saturating_sub(1);
+    // the breaks in strip order
+    let ordered = |shares: &[f64], section: usize| -> Vec<f64> {
+        if turned.get(section).copied().unwrap_or(false) {
+            shares.iter().rev().map(|s| 1.0 - s).collect()
+        } else {
+            shares.to_vec()
+        }
+    };
+    let (first, end) = (ordered(breaks[0], 0), ordered(breaks[1], last));
+    // both ends' breaks in order, those within `same` of one another as one cut
+    let merged = |same: f64| -> Vec<[f64; 2]> {
+        let mut cuts = Vec::new();
+        let (mut a, mut b) = (first.iter().peekable(), end.iter().peekable());
+        loop {
+            cuts.push(match (a.peek().copied(), b.peek().copied()) {
+                (Some(&x), Some(&y)) if (x - y).abs() <= same => {
+                    a.next();
+                    b.next();
+                    [x, y]
+                }
+                (Some(&x), y) if y.is_none_or(|&y| x < y) => {
+                    a.next();
+                    [x, x]
+                }
+                (_, Some(&y)) => {
+                    b.next();
+                    [y, y]
+                }
+                _ => return cuts,
+            });
+        }
+    };
+    let increasing = |cuts: &[[f64; 2]]| {
+        let pairs = cuts.iter().zip(cuts.iter().skip(1));
+        pairs.into_iter().all(|(p, q)| p[0] < q[0] && p[1] < q[1])
+    };
+    let mut cuts: Vec<[f64; 2]> = vec![[0.0, 0.0]];
+    if first.len() == end.len() {
+        cuts.extend(first.iter().zip(&end).map(|(&a, &b)| [a, b]));
+    } else {
+        let near = merged(SAME_SHARE);
+        // (a face shorter than that share: every break is a cut of its own)
+        cuts.extend(if increasing(&near) { near } else { merged(0.0) });
+    }
+    cuts.push([1.0, 1.0]);
+    turned
+        .iter()
+        .enumerate()
+        .map(|(i, &turn)| {
+            let at = |[a, b]: [f64; 2]| {
+                if i == 0 {
+                    a
+                } else if i == last {
+                    b
+                } else {
+                    a + (b - a) * (i as f64) / last as f64
+                }
+            };
+            cuts.iter()
+                .zip(cuts.iter().skip(1))
+                .map(|(&from, &to)| {
+                    if turn {
+                        [1.0 - at(to), 1.0 - at(from)]
+                    } else {
+                        [at(from), at(to)]
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Gives the strips of one blend, side by side along its cross-sections, the same frame where
+/// they meet, so that neighbours have the same side curve: `strips[j][i]` is section `i` of strip
+/// `j`, and the first station of each strip takes the frame of the last station of the strip
+/// before it. The two lie at one place, and at the first and the last section they agree in what
+/// that end's order holds ([`EndOrder`]): directions by `angle` degrees at most, and bends
+/// and their changes by as much (in radians) over the length `l` to the next section (`|b - b'| l` and
+/// `|c - c'| l^2`).
+///
+/// # Errors
+/// `InvalidInput` for strips that do not have the same sections, or that do not carry on from
+/// one another where they meet.
+pub fn share_corners(
+    strips: &mut [Vec<Vec<SectionFrame>>],
+    orders: [EndOrder; 2],
+    angle: f64,
+) -> Result<()> {
+    let angle = angle.to_radians();
+    let sections = strips.first().map_or(0, Vec::len);
+    if sections < 2 || strips.iter().any(|s| s.len() != sections) {
+        return Err(invalid(
+            "the strips of a blend have the same cross-sections",
+        ));
+    }
+    for j in 1..strips.len() {
+        let Some((before, here)) = strips.split_at_mut_checked(j) else {
+            continue;
+        };
+        let (Some(before), Some(here)) = (before.last(), here.first_mut()) else {
+            continue;
+        };
+        for i in 0..sections {
+            let end = |i: usize| before.get(i).and_then(|s| s.last()).copied();
+            let next = if i + 1 < sections { i + 1 } else { i - 1 };
+            let (Some(kept), Some(beyond)) = (end(i), end(next)) else {
+                return Err(invalid("a cross-section is missing a station"));
+            };
+            let Some(corner) = here.get_mut(i).and_then(|s| s.first_mut()) else {
+                return Err(invalid("a cross-section is missing a station"));
+            };
+            let order = if i == 0 {
+                orders[0]
+            } else if i + 1 == sections {
+                orders[1]
+            } else {
+                EndOrder::G0
+            };
+            let l = kept.p.distance(beyond.p);
+            let holds = order.conditions();
+            // written so that a value that is not a number is refused
+            let met = kept.p.distance(corner.p) <= SAME_CORNER;
+            if !met {
+                return Err(invalid("two strips of a blend do not meet at a corner"));
+            }
+            let lengths = kept.leave.length() * corner.leave.length();
+            let apart = [
+                (2, kept.leave.cross(corner.leave).length() / lengths),
+                (
+                    2,
+                    if kept.leave.dot(corner.leave) > 0.0 {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                ),
+                (3, kept.bend.distance(corner.bend) * l),
+                (4, kept.bend_change.distance(corner.bend_change) * l * l),
+            ];
+            for (at, by) in apart {
+                // written so that a value that is not a number is refused
+                if at > holds || by <= angle {
+                    continue;
+                }
+                return Err(invalid(match at {
+                    3 => STRIPS_BEND_APART,
+                    4 => STRIPS_BEND_CHANGE_APART,
+                    _ => STRIPS_LEAVE_APART,
+                }));
+            }
+            *corner = kept;
+        }
+    }
+    Ok(())
 }
 
 /// A knot vector as its distinct knots and their multiplicities.
@@ -586,6 +840,23 @@ pub fn section_blend_surface(
     Ok(surface)
 }
 
+/// [`section_blend_surface`] through sections that close smoothly on themselves
+/// ([`closed_section_blend`]).
+///
+/// # Errors
+///
+/// Those of [`closed_section_blend`].
+pub fn closed_section_blend_surface(
+    sections: Vec<Vec<SectionFrame>>,
+    orders: [EndOrder; 2],
+    crown: [f64; 2],
+) -> Result<Surface> {
+    let (definition, net) = SectionBlendDefinition::create_closed(sections, orders, crown)?;
+    let mut surface = Surface::from(net);
+    surface.set_section_blend_definition(definition);
+    Ok(surface)
+}
+
 /// One motion a blend's net took after it was made: the arguments of the
 /// [`BSplineSurface::transform`] it took.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -607,6 +878,7 @@ pub struct SectionBlendDefinition {
     orders: [EndOrder; 2],
     crown: [f64; 2],
     motions: Vec<Motion>,
+    closed: bool,
 }
 
 impl SectionBlendDefinition {
@@ -621,15 +893,23 @@ impl SectionBlendDefinition {
         crown: [f64; 2],
     ) -> Result<(Self, BSplineSurface)> {
         let net = section_blend(&sections, orders, crown)?;
-        Ok((
-            Self {
-                sections,
-                orders,
-                crown,
-                motions: Vec::new(),
-            },
-            net,
-        ))
+        Ok((Self::from_parts(sections, orders, crown, Vec::new()), net))
+    }
+
+    /// [`SectionBlendDefinition::create`] through sections that close smoothly on themselves
+    /// ([`closed_section_blend`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`closed_section_blend`].
+    pub fn create_closed(
+        sections: Vec<Vec<SectionFrame>>,
+        orders: [EndOrder; 2],
+        crown: [f64; 2],
+    ) -> Result<(Self, BSplineSurface)> {
+        let net = closed_section_blend(&sections, orders, crown)?;
+        let definition = Self::from_parts(sections, orders, crown, Vec::new()).closing(true);
+        Ok((definition, net))
     }
 
     /// A definition from its parts, as a record holds them; not checked here: the rebuild
@@ -647,7 +927,21 @@ impl SectionBlendDefinition {
             orders,
             crown,
             motions,
+            closed: false,
         }
+    }
+
+    /// The same definition, its sections closing smoothly on themselves
+    /// ([`closed_section_blend`]) or not.
+    #[must_use]
+    pub fn closing(self, closed: bool) -> Self {
+        Self { closed, ..self }
+    }
+
+    /// Whether the sections close smoothly on themselves ([`closed_section_blend`]).
+    #[must_use]
+    pub const fn closed(&self) -> bool {
+        self.closed
     }
 
     /// The cross-sections, as the blend was made through them (before any motion).
@@ -680,13 +974,14 @@ impl SectionBlendDefinition {
         0.0
     }
 
-    /// The net the definition gives: [`section_blend`] of the sections, then each motion.
+    /// The net the definition gives: [`section_blend`] of the sections (or
+    /// [`closed_section_blend`]), then each motion.
     ///
     /// # Errors
     ///
     /// Those of [`section_blend`] and of the transforms.
     pub fn rebuild(&self) -> Result<BSplineSurface> {
-        let mut net = section_blend(&self.sections, self.orders, self.crown)?;
+        let mut net = blend(&self.sections, self.orders, self.crown, self.closed)?;
         for m in &self.motions {
             net.transform(&m.rotate_n_move, m.scale)?;
         }
@@ -774,12 +1069,70 @@ pub struct FrameOptions {
 /// evaluations.
 pub fn section_frames(
     k: &crate::kernel::Kernel,
-    b: &crate::topology::Brep,
+    b: &Brep,
     chain: &[crate::topology::EdgeId],
     leave: Vec3,
     opts: &FrameOptions,
 ) -> Result<Vec<SectionFrame>> {
-    use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    one_part(section_frames_in_parts(k, b, chain, leave, opts, &[WHOLE])?)
+}
+
+/// The whole of a chain, as the shares of its length a part lies between.
+pub const WHOLE: [f64; 2] = [0.0, 1.0];
+
+/// The frames of the one part asked for.
+fn one_part(parts: Vec<Vec<SectionFrame>>) -> Result<Vec<SectionFrame>> {
+    parts
+        .into_iter()
+        .next()
+        .ok_or_else(|| frames_invalid("a chain of no length"))
+}
+
+/// Refuses a part of a chain that does not run from one share of its length on to a later one.
+fn check_part(between: [f64; 2]) -> Result<()> {
+    let [from, to] = between;
+    if (0.0..=1.0).contains(&from) && (0.0..=1.0).contains(&to) && from < to {
+        Ok(())
+    } else {
+        Err(frames_invalid(
+            "a part of a chain runs from one share of its length on to a later one, 0 to 1",
+        ))
+    }
+}
+
+/// The share of the length `total` that station `i` of `last + 1` stands at, as a length, on the
+/// part `between` of a chain. Two parts that meet at a share have the same station there.
+#[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
+fn station_length(total: f64, between: [f64; 2], i: usize, last: usize) -> f64 {
+    let [from, to] = between;
+    if between == WHOLE {
+        total * (i as f64) / last as f64
+    } else if i == 0 {
+        total * from
+    } else if i == last {
+        total * to
+    } else {
+        total * (from + (to - from) * (i as f64) / last as f64)
+    }
+}
+
+/// [`section_frames`] on each of the `parts` of the chain, a part running between two shares of
+/// its length (0 its start, 1 its end), the stations at even arc length along the part. A chain
+/// that one face bounds has that face for its support in every part. Otherwise a part's support
+/// is a face bounding the whole of the run it lies in, between two of the chain's
+/// [`face_breaks`], so that all parts in one run have the same.
+///
+/// # Errors
+/// Those of [`section_frames`]; `InvalidInput` for a part that is not in the chain, has no length
+/// or passes over a break.
+pub fn section_frames_in_parts(
+    k: &crate::kernel::Kernel,
+    b: &Brep,
+    chain: &[crate::topology::EdgeId],
+    leave: Vec3,
+    opts: &FrameOptions,
+    parts: &[[f64; 2]],
+) -> Result<Vec<Vec<SectionFrame>>> {
     if !(MIN_STATIONS..=MAX_STATIONS).contains(&opts.stations) {
         return Err(frames_invalid("a section's frames take 2 to 257 stations"));
     }
@@ -795,14 +1148,56 @@ pub fn section_frames(
         .unitize()
         .map_err(|_| frames_invalid("a leave direction of no length"))?;
     let walk = walk_chain(k, b, chain)?;
-    // the support face: every chain edge bounds it, and its plane keeps most of `leave`
+    // one face bounding the whole chain needs no lengths before it is picked
+    let lengths = if walk.faces.is_empty() {
+        Some(leg_lengths(k, &walk.legs)?)
+    } else {
+        None
+    };
+    let face_runs = lengths.as_ref().map(|lengths| walk.face_runs(lengths));
+    let mut supports = Vec::new();
+    for &part in parts {
+        check_part(part)?;
+        let (faces, middle) = match &face_runs {
+            None => (walk.faces.clone(), walk.middle),
+            Some(runs) => walk.support_of(k, runs, part)?,
+        };
+        supports.push(support_face(k, b, &faces, middle, leave, opts)?);
+    }
+    let lengths = match lengths {
+        Some(lengths) => lengths,
+        None => leg_lengths(k, &walk.legs)?,
+    };
+    let mut out = Vec::new();
+    for (&part, face) in parts.iter().zip(supports) {
+        let surf = crate::topology::face::p2::surface(b, face)?
+            .ok_or_else(|| frames_invalid("the support face has no surface"))?;
+        let mut frames = Vec::new();
+        for s in walk.stations(k, &lengths, opts.stations, part)? {
+            frames.push(frame_at(k, surf, s.p, leave, SpanSide::Outgoing)?);
+        }
+        out.push(frames);
+    }
+    Ok(out)
+}
+
+/// The face of `faces`, all bounding the same edges, that a section leaving along `leave` runs
+/// in: the one whose plane at `middle` keeps most of it.
+fn support_face(
+    k: &crate::kernel::Kernel,
+    b: &Brep,
+    faces: &[crate::topology::FaceId],
+    middle: Point3,
+    leave: Vec3,
+    opts: &FrameOptions,
+) -> Result<crate::topology::FaceId> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
     let mut best: Option<(f64, crate::topology::FaceId)> = None;
-    for &f in &walk.faces {
+    for &f in faces {
         let Some(surf) = crate::topology::face::p2::surface(b, f)? else {
             continue;
         };
-        let Ok(foot) = crate::query::api_queries::surface_closest_point(k, surf, walk.middle)
-        else {
+        let Ok(foot) = crate::query::api_queries::surface_closest_point(k, surf, middle) else {
             continue;
         };
         let Some(&uv) = foot.uvs.first() else {
@@ -838,13 +1233,28 @@ pub fn section_frames(
             "the leave direction lies in no face at the chain: its tangent plane keeps less than the least asked",
         ));
     }
-    let surf = crate::topology::face::p2::surface(b, face)?
-        .ok_or_else(|| frames_invalid("the support face has no surface"))?;
-    let mut out = Vec::new();
-    for s in walk.stations(k, opts.stations)? {
-        out.push(frame_at(k, surf, s.p, leave)?);
+    Ok(face)
+}
+
+/// Where an edge chain passes from one support face to the next: the shares of its length, in
+/// order and strictly between 0 and 1, that part it into the fewest runs of edges bounding one
+/// face each. Empty when one face bounds the whole chain. Each run takes as many edges as share a
+/// face, from the chain's start on.
+///
+/// # Errors
+/// Those of the chain's walk and lengths.
+pub fn face_breaks(
+    k: &crate::kernel::Kernel,
+    b: &Brep,
+    chain: &[crate::topology::EdgeId],
+) -> Result<Vec<f64>> {
+    let walk = walk_chain(k, b, chain)?;
+    if !walk.faces.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(out)
+    let lengths = leg_lengths(k, &walk.legs)?;
+    let runs = walk.face_runs(&lengths);
+    Ok(runs.iter().skip(1).map(|run| run.from).collect())
 }
 
 /// The frames of a cross-section that is an edge chain of a body, leaving it outward: at each
@@ -868,7 +1278,7 @@ pub fn section_frames(
 /// of the lengths, binormals, projections and evaluations.
 pub fn section_frames_outward(
     k: &crate::kernel::Kernel,
-    b: &mut crate::topology::Brep,
+    b: &mut Brep,
     chain: &[crate::topology::EdgeId],
     toward: Vec3,
     stations: usize,
@@ -885,7 +1295,7 @@ pub fn section_frames_outward(
         .unitize()
         .map_err(|_| frames_invalid("a direction towards the blend of no length"))?;
     let walk = walk_chain(k, b, chain)?;
-    let at = walk.stations(k, stations)?;
+    let at = walk.stations(k, &leg_lengths(k, &walk.legs)?, stations, WHOLE)?;
     let (first, middle) = walk.first_middle;
     let faces = walk.faces;
     // the support face: the one leaving furthest along `toward` where several bound the chain
@@ -905,7 +1315,17 @@ pub fn section_frames_outward(
         .ok_or_else(|| frames_invalid("the support face has no surface"))?;
     at.iter()
         .zip(leaves)
-        .map(|(s, w)| frame_at(k, surf, s.p, w))
+        .map(|(s, w)| {
+            frame_at(
+                k,
+                surf,
+                s.p,
+                w,
+                SpanSide::Material {
+                    along_in_edge: s.along_in_edge,
+                },
+            )
+        })
         .collect()
 }
 
@@ -922,6 +1342,21 @@ const OP_POINTS: &str = "sweep::section_blend::point_frames";
 /// length is not positive and finite (fewer than two points, all of them at one place, or a
 /// length past the largest float).
 pub fn point_frames(points: &[Point3], leave: Vec3, stations: usize) -> Result<Vec<SectionFrame>> {
+    point_frames_between(points, leave, stations, WHOLE)
+}
+
+/// [`point_frames`] on the part of the polyline `between` two shares of its length (0 its first
+/// point, 1 its last), the stations at even arc length along that part.
+///
+/// # Errors
+/// Those of [`point_frames`]; `InvalidInput` for a part that is not in the chain or has no length.
+pub fn point_frames_between(
+    points: &[Point3],
+    leave: Vec3,
+    stations: usize,
+    between: [f64; 2],
+) -> Result<Vec<SectionFrame>> {
+    check_part(between)?;
     let invalid = |reason| SolidError::invalid_input(OP_POINTS, reason);
     if !(MIN_STATIONS..=MAX_STATIONS).contains(&stations) {
         return Err(invalid("a section's frames take 2 to 257 stations"));
@@ -944,18 +1379,15 @@ pub fn point_frames(points: &[Point3], leave: Vec3, stations: usize) -> Result<V
     if !(total.is_finite() && total > 0.0) {
         return Err(invalid("a chain of no length"));
     }
-    #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
-    let last = (stations - 1) as f64;
     let (mut walked, mut seg) = (0.0, 0);
     let mut out = Vec::new();
     for i in 0..stations {
-        let p = if i == 0 {
+        let p = if i == 0 && between[0] <= 0.0 {
             first
-        } else if i + 1 == stations {
+        } else if i + 1 == stations && between[1] >= 1.0 {
             end
         } else {
-            #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
-            let want = total * (i as f64) / last;
+            let want = station_length(total, between, i, stations - 1);
             // past every segment that ends short of the station
             while let Some(&l) = lengths.get(seg) {
                 if walked + l < want && seg + 1 < lengths.len() {
@@ -1028,7 +1460,7 @@ pub fn open_section_turns(k: &crate::kernel::Kernel, ends: &[[Point3; 2]]) -> Re
 /// first use of `e`, reversed.
 fn outward(
     k: &crate::kernel::Kernel,
-    b: &mut crate::topology::Brep,
+    b: &mut Brep,
     e: crate::topology::EdgeId,
     f: crate::topology::FaceId,
     t: f64,
@@ -1052,21 +1484,53 @@ struct Station {
     edge: crate::topology::EdgeId,
     t: f64,
     p: Point3,
+    along_in_edge: Option<Vec3>,
 }
 
-/// One edge of a walked chain: the edge, its curve and interval, and whether it runs backwards
-/// in the chain.
-struct Run {
-    edge: crate::topology::EdgeId,
-    curve: crate::curve::curve::Curve,
-    ivl: crate::geom::extent1d::Extent1d,
-    backwards: bool,
+/// One curve of a run of curves joined end to end: the curve, its interval, and whether the run
+/// goes backwards along it.
+#[derive(Clone, Debug)]
+pub struct Leg {
+    /// The curve.
+    pub curve: crate::curve::curve::Curve,
+    /// The part of it the run takes.
+    pub ivl: crate::geom::extent1d::Extent1d,
+    /// Whether the run goes from the interval's end to its start.
+    pub backwards: bool,
+}
+
+/// A place on a run of curves ([`stop_at`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Stop {
+    /// The leg it is on, by its place in the run.
+    pub leg: usize,
+    /// The leg's curve parameter there.
+    pub t: f64,
+    /// Its point.
+    pub p: Point3,
+    /// At an end of the leg's curve, the unit direction along the curve into its interval.
+    pub along_in_edge: Option<Vec3>,
+}
+
+/// Edges in a row along a chain that one face bounds.
+struct FaceRun {
+    /// The share of the chain's length it starts at.
+    from: f64,
+    /// The faces bounding each of its edges.
+    faces: Vec<crate::topology::FaceId>,
+    /// Its first edge, as an index into [`Walk::legs`].
+    first: usize,
 }
 
 /// An edge chain walked for its frames: what [`walk_chain`] returns, and what
 /// [`Walk::station_points`] reads.
 pub struct Walk {
-    runs: Vec<Run>,
+    /// The chain's edges, in order.
+    edges: Vec<crate::topology::EdgeId>,
+    /// Each edge's curve, as the chain runs along it.
+    legs: Vec<Leg>,
+    /// The faces each edge bounds.
+    edge_faces: Vec<Vec<crate::topology::FaceId>>,
     /// The faces bounding every edge of the chain.
     faces: Vec<crate::topology::FaceId>,
     /// The first edge and the parameter of its middle.
@@ -1083,7 +1547,7 @@ pub struct Walk {
 /// a curve; those of the topology and the evaluation.
 pub fn walk_chain(
     k: &crate::kernel::Kernel,
-    b: &crate::topology::Brep,
+    b: &Brep,
     chain: &[crate::topology::EdgeId],
 ) -> Result<Walk> {
     use crate::topology::{edge, edgeuse::p1 as eu};
@@ -1095,7 +1559,19 @@ pub fn walk_chain(
         Option<crate::topology::VertexId>,
         Option<crate::topology::VertexId>,
     )> { Ok((edge::start_vertex(b, e)?, edge::end_vertex(b, e)?)) };
-    let mut runs = Vec::new();
+    let faces_of = |e| -> Result<Vec<crate::topology::FaceId>> {
+        let mut out = Vec::new();
+        for u in edge::edgeuses(b, e, None, None)? {
+            if let Some(f) = eu::face(b, u)? {
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+        Ok(out)
+    };
+    let mut legs = Vec::new();
+    let mut edge_faces = Vec::new();
     let mut at: Option<crate::topology::VertexId> = None;
     for (i, &e) in chain.iter().enumerate() {
         let (s, t) = ends(e)?;
@@ -1120,143 +1596,324 @@ pub fn walk_chain(
         let curve = edge::evaluation_curve(b, e)?
             .ok_or_else(|| frames_invalid("a chain edge without a curve"))?;
         let ivl = edge::interval(b, e)?;
-        runs.push(Run {
-            edge: e,
+        legs.push(Leg {
             curve,
             ivl,
             backwards,
         });
+        edge_faces.push(faces_of(e)?);
     }
-    // the faces every chain edge bounds
-    let faces_of = |e| -> Result<Vec<crate::topology::FaceId>> {
-        let mut out = Vec::new();
-        for u in edge::edgeuses(b, e, None, None)? {
-            if let Some(f) = eu::face(b, u)? {
-                if !out.contains(&f) {
-                    out.push(f);
-                }
-            }
-        }
-        Ok(out)
+    let (Some(first), Some(&first_edge)) = (legs.first(), chain.first()) else {
+        return Err(frames_invalid("an empty chain"));
     };
-    let first = runs
-        .first()
-        .ok_or_else(|| frames_invalid("an empty chain"))?;
     let middle_t = first.ivl.evaluate(0.5);
     let middle = first.curve.evaluate_point(k, middle_t)?;
-    let mut faces = faces_of(first.edge)?;
-    for run in runs.iter().skip(1) {
-        let theirs = faces_of(run.edge)?;
+    // the faces every chain edge bounds
+    let mut faces = edge_faces.first().cloned().unwrap_or_default();
+    for theirs in edge_faces.iter().skip(1) {
         faces.retain(|f| theirs.contains(f));
     }
-    let first_middle = (first.edge, middle_t);
+    let first_middle = (first_edge, middle_t);
     Ok(Walk {
-        runs,
+        edges: chain.to_vec(),
+        legs,
+        edge_faces,
         faces,
         first_middle,
         middle,
     })
 }
 
+/// The length of each leg of a run of curves, and of the whole run.
+///
+/// # Errors
+/// `InvalidInput` for a leg whose length is not finite or a run of no length; those of the
+/// lengths and evaluations.
+pub fn leg_lengths(k: &crate::kernel::Kernel, legs: &[Leg]) -> Result<(Vec<f64>, f64)> {
+    let mut lengths = Vec::new();
+    for run in legs {
+        let chord = run
+            .curve
+            .evaluate_point(k, run.ivl.min())?
+            .distance(run.curve.evaluate_point(k, run.ivl.max())?);
+        let len = run.curve.length(k, &run.ivl, 1e-9 * (1.0 + chord))?;
+        if !(len.is_finite() && len >= 0.0) {
+            return Err(frames_invalid("a chain edge whose length is not finite"));
+        }
+        lengths.push(len);
+    }
+    let total: f64 = lengths.iter().sum();
+    if !(total.is_finite() && total > 0.0) {
+        return Err(frames_invalid("a chain of no length"));
+    }
+    Ok((lengths, total))
+}
+
+/// The place at the arc length `s` along a run of curves whose legs have `lengths`
+/// ([`leg_lengths`]). One nearer than `snap` to an end of its leg is that end, exactly.
+///
+/// # Errors
+/// `InvalidInput` for a run without legs; those of the arc lengths and evaluations.
+pub fn stop_at(
+    k: &crate::kernel::Kernel,
+    legs: &[Leg],
+    lengths: &[f64],
+    s: f64,
+    snap: f64,
+) -> Result<Stop> {
+    // the leg the station is on, and how far along it
+    let mut left = s;
+    let mut pick = 0;
+    for (j, &l) in lengths.iter().enumerate() {
+        pick = j;
+        if left <= l || j + 1 == lengths.len() {
+            break;
+        }
+        left -= l;
+    }
+    let (run, &len) = (
+        legs.get(pick)
+            .ok_or_else(|| frames_invalid("a chain's run"))?,
+        lengths
+            .get(pick)
+            .ok_or_else(|| frames_invalid("a chain's run"))?,
+    );
+    let (curve, ivl) = (&run.curve, &run.ivl);
+    // `clamp(0.0, len)` without its panic
+    let left = if left < 0.0 {
+        0.0
+    } else if left > len {
+        len
+    } else {
+        left
+    };
+    let (start, end) = if run.backwards {
+        (ivl.max(), ivl.min())
+    } else {
+        (ivl.min(), ivl.max())
+    };
+    let t = if left >= len || len - left < snap {
+        end
+    } else if left < snap {
+        start
+    } else {
+        let along = if run.backwards { -left } else { left };
+        curve
+            .find_parameter_at_arc_length(k, start, along)?
+            .end_param
+    };
+    // `clamp(ivl.min(), ivl.max())` without its panic on a reversed or NaN interval
+    let t = if t < ivl.min() {
+        ivl.min()
+    } else if t > ivl.max() {
+        ivl.max()
+    } else {
+        t
+    };
+    let span = (ivl.max() - ivl.min()).abs();
+    let end_tol = 1e-12 * span.max(1.0);
+    let along_in_edge = if t <= ivl.min() + end_tol {
+        curve
+            .evaluate(k, ivl.min(), 1, true, true)
+            .ok()
+            .and_then(|d| d.get(1).copied())
+            .and_then(|v| v.unitize().ok())
+    } else if t >= ivl.max() - end_tol {
+        curve
+            .evaluate(k, ivl.max(), 1, false, true)
+            .ok()
+            .and_then(|d| d.get(1).copied())
+            .and_then(|v| (-v).unitize().ok())
+    } else {
+        None
+    };
+    Ok(Stop {
+        leg: pick,
+        t,
+        p: curve.evaluate_point(k, t)?,
+        along_in_edge,
+    })
+}
+
 impl Walk {
-    /// `count` stations at even arc length along the chain, its ends included.
+    /// Each edge's curve, as the chain runs along it.
+    #[must_use]
+    pub fn legs(&self) -> &[Leg] {
+        &self.legs
+    }
+
+    /// The chain in the fewest runs of edges that one face bounds, each taking as many edges as
+    /// share a face, from the chain's start on. `lengths` are the chain's ([`leg_lengths`]).
+    fn face_runs(&self, (lengths, total): &(Vec<f64>, f64)) -> Vec<FaceRun> {
+        let mut out: Vec<FaceRun> = Vec::new();
+        let mut before = 0.0;
+        for (first, (faces, len)) in self.edge_faces.iter().zip(lengths).enumerate() {
+            // an edge of no length parts nothing
+            if *len > 0.0 {
+                let shared: Vec<_> = out.last().map_or_else(Vec::new, |r| {
+                    let both = r.faces.iter().filter(|f| faces.contains(f));
+                    both.copied().collect()
+                });
+                match out.last_mut() {
+                    Some(r) if !shared.is_empty() => r.faces = shared,
+                    _ => out.push(FaceRun {
+                        from: before / total,
+                        faces: faces.clone(),
+                        first,
+                    }),
+                }
+            }
+            before += len;
+        }
+        out
+    }
+
+    /// The faces bounding the run of `runs` that a part of the chain lies in, and the middle
+    /// point of that run's first edge. No faces for a part that passes from one run to the next.
     ///
     /// # Errors
-    /// `InvalidInput` for an edge whose length is not finite or a chain of no length; those of
-    /// the lengths and evaluations.
-    fn stations(&self, k: &crate::kernel::Kernel, count: usize) -> Result<Vec<Station>> {
-        let mut lengths = Vec::new();
-        for run in &self.runs {
-            let chord = run
-                .curve
-                .evaluate_point(k, run.ivl.min())?
-                .distance(run.curve.evaluate_point(k, run.ivl.max())?);
-            let len = run.curve.length(k, &run.ivl, 1e-9 * (1.0 + chord))?;
-            if !(len.is_finite() && len >= 0.0) {
-                return Err(frames_invalid("a chain edge whose length is not finite"));
-            }
-            lengths.push(len);
-        }
-        let total: f64 = lengths.iter().sum();
-        if !(total.is_finite() && total > 0.0) {
-            return Err(frames_invalid("a chain of no length"));
-        }
+    /// Those of the evaluation.
+    fn support_of(
+        &self,
+        k: &crate::kernel::Kernel,
+        runs: &[FaceRun],
+        [from, to]: [f64; 2],
+    ) -> Result<(Vec<crate::topology::FaceId>, Point3)> {
+        let middle = f64::midpoint(from, to);
+        let next = runs.partition_point(|r| r.from <= middle);
+        let run = next.checked_sub(1).and_then(|at| runs.get(at));
+        let run = run.ok_or_else(|| frames_invalid("a chain of no length"))?;
+        let end = runs.get(next).map_or(1.0, |r| r.from);
+        let within = from >= run.from - SHARE_ROUNDING && to <= end + SHARE_ROUNDING;
+        let first = self.legs.get(run.first);
+        let first = first.ok_or_else(|| frames_invalid("a chain's run"))?;
+        let middle = first.curve.evaluate_point(k, first.ivl.evaluate(0.5))?;
+        let faces = if within {
+            run.faces.clone()
+        } else {
+            Vec::new()
+        };
+        Ok((faces, middle))
+    }
+
+    /// `count` stations at even arc length along the part `between` two shares of the chain's
+    /// length, its ends included. `lengths` are the chain's ([`leg_lengths`]).
+    ///
+    /// # Errors
+    /// Those of the evaluations.
+    fn stations(
+        &self,
+        k: &crate::kernel::Kernel,
+        (lengths, total): &(Vec<f64>, f64),
+        count: usize,
+        between: [f64; 2],
+    ) -> Result<Vec<Station>> {
         let mut out = Vec::new();
-        #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
-        let last = (count - 1) as f64;
         for i in 0..count {
-            #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
-            let s = total * (i as f64) / last;
-            // the run the station is on, and how far along it
-            let mut left = s;
-            let mut pick = 0;
-            for (j, &l) in lengths.iter().enumerate() {
-                pick = j;
-                if left <= l || j + 1 == lengths.len() {
-                    break;
-                }
-                left -= l;
-            }
-            let (run, &len) = (
-                self.runs
-                    .get(pick)
-                    .ok_or_else(|| frames_invalid("a chain's run"))?,
-                lengths
-                    .get(pick)
-                    .ok_or_else(|| frames_invalid("a chain's run"))?,
-            );
-            let (curve, ivl) = (&run.curve, &run.ivl);
-            // `clamp(0.0, len)` without its panic
-            let left = if left < 0.0 {
-                0.0
-            } else if left > len {
-                len
-            } else {
-                left
-            };
-            let t = if run.backwards {
-                if left >= len {
-                    ivl.min()
-                } else {
-                    curve
-                        .find_parameter_at_arc_length(k, ivl.max(), -left)?
-                        .end_param
-                }
-            } else if left >= len {
-                ivl.max()
-            } else {
-                curve
-                    .find_parameter_at_arc_length(k, ivl.min(), left)?
-                    .end_param
-            };
-            // `clamp(ivl.min(), ivl.max())` without its panic on a reversed or NaN interval
-            let t = if t < ivl.min() {
-                ivl.min()
-            } else if t > ivl.max() {
-                ivl.max()
-            } else {
-                t
-            };
+            let s = station_length(*total, between, i, count - 1);
+            let at = stop_at(k, &self.legs, lengths, s, 0.0)?;
             out.push(Station {
-                edge: run.edge,
-                t,
-                p: curve.evaluate_point(k, t)?,
+                edge: *self
+                    .edges
+                    .get(at.leg)
+                    .ok_or_else(|| frames_invalid("a chain's run"))?,
+                t: at.t,
+                p: at.p,
+                along_in_edge: at.along_in_edge,
             });
         }
         Ok(out)
     }
 
-    /// The points of `count` stations at even arc length along the chain, its ends included:
-    /// the stations [`section_frames`] reads its frames at.
+    /// The points of `count` stations at even arc length along each of the `parts` of the chain,
+    /// its ends included: the stations [`section_frames_in_parts`] reads its frames at.
     ///
     /// # Errors
-    /// `InvalidInput` for a count outside [`MIN_STATIONS`] ..= [`MAX_STATIONS`]; those of the
-    /// lengths and evaluations.
-    pub fn station_points(&self, k: &crate::kernel::Kernel, count: usize) -> Result<Vec<Point3>> {
+    /// `InvalidInput` for a count outside [`MIN_STATIONS`] ..= [`MAX_STATIONS`] or a part not in
+    /// the chain; those of the lengths and evaluations.
+    pub fn station_points(
+        &self,
+        k: &crate::kernel::Kernel,
+        count: usize,
+        parts: &[[f64; 2]],
+    ) -> Result<Vec<Vec<Point3>>> {
         if !(MIN_STATIONS..=MAX_STATIONS).contains(&count) {
             return Err(frames_invalid("a section's frames take 2 to 257 stations"));
         }
-        Ok(self.stations(k, count)?.into_iter().map(|s| s.p).collect())
+        let lengths = leg_lengths(k, &self.legs)?;
+        let mut out = Vec::new();
+        for &part in parts {
+            check_part(part)?;
+            let stations = self.stations(k, &lengths, count, part)?;
+            out.push(stations.into_iter().map(|s| s.p).collect());
+        }
+        Ok(out)
+    }
+}
+
+/// The share of a unit direction across a knot line up to which it runs along that line, when the
+/// two spans beside the line each point to the other. The direction, and with it the frame, is the
+/// same on both to within this share, so it bounds what taking either one changes; it is no
+/// estimate of the rounding. The rounding itself is a few units in the last place of the surface's
+/// largest coordinate over its size, so it stays below this for a wall up to a million times its
+/// own radius from the origin (walls of radius 5 to 40 mm: none refused 7.6 km out, some 76 km out).
+const ALONG_KNOT: f64 = 1e-9;
+
+#[derive(Clone, Copy, PartialEq)]
+enum SpanSide {
+    /// Evaluate derivatives on the span `leave` enters (`section_frames`).
+    Outgoing,
+    /// Evaluate derivatives on the support face's material span (`section_frames_outward`):
+    /// opposite `leave` along the inward binormal, and at a chain-edge endpoint guided
+    /// lexicographically by `along_in_edge` first so a sheared corner does not cross
+    /// the adjacent trim boundary into a discarded span.
+    Material { along_in_edge: Option<Vec3> },
+}
+
+/// The frame at the place `at` of an edge of a face with the surface `surf`, leaving the face
+/// outward along `leave`'s part in the tangent plane, with the shape of the face's own side of
+/// the edge.
+///
+/// # Errors
+/// `InvalidInput` for a `leave` square to the face or a surface singular there; those of the
+/// projection and the evaluations.
+pub fn stop_frame(
+    k: &crate::kernel::Kernel,
+    surf: &Surface,
+    at: &Stop,
+    leave: Vec3,
+) -> Result<SectionFrame> {
+    let along_in_edge = at.along_in_edge;
+    frame_at(k, surf, at.p, leave, SpanSide::Material { along_in_edge })
+}
+
+/// The span beside a knot line that [`frame_at`] has left for the other one: the share of the
+/// direction that ran across the line there, and the side of the other parameter it was read on.
+#[derive(Clone, Copy, Default)]
+struct LeftSpan(Option<(f64, crate::nurbs::knots::Side)>);
+
+impl LeftSpan {
+    /// The side to go on with from `now`, whose span points to the side `to` with the share
+    /// `across` of the direction. It is `to`, but for a span left before: the two spans point to
+    /// each other then, which at a smooth knot is only rounding in their own derivatives, and
+    /// `now` stays where both shares are within [`ALONG_KNOT`]. At a crease one of them is not.
+    /// Where knot lines of both parameters meet, the two are compared on one side `other` of the
+    /// other parameter: only one of the two shares of a direction can be rounding, so that side
+    /// settles first.
+    fn next(
+        &mut self,
+        now: crate::nurbs::knots::Side,
+        to: crate::nurbs::knots::Side,
+        across: f64,
+        other: crate::nurbs::knots::Side,
+    ) -> crate::nurbs::knots::Side {
+        if to == now {
+            return now;
+        }
+        match self.0.replace((across, other)) {
+            Some((before, on)) if on == other && before.max(across) <= ALONG_KNOT => now,
+            _ => to,
+        }
     }
 }
 
@@ -1267,6 +1924,7 @@ fn frame_at(
     surf: &Surface,
     p: Point3,
     leave: Vec3,
+    span_side: SpanSide,
 ) -> Result<SectionFrame> {
     use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
     use crate::nurbs::knots::Side;
@@ -1278,6 +1936,7 @@ fn frame_at(
     // A geometrically smooth knot may change parameter speed. Choose the outgoing span
     // with its own Jacobian, then use that same span for all three derivatives.
     let mut sides = (Side::Left, Side::Left);
+    let mut left = [LeftSpan::default(); 2];
     for _ in 0..4 {
         let d = surf.evaluate(
             k,
@@ -1323,9 +1982,34 @@ fn frame_at(
                 current
             }
         };
-        let outgoing = (side(du, sides.0), side(dv, sides.1));
-        if outgoing != sides {
-            sides = outgoing;
+        let target = match span_side {
+            SpanSide::Outgoing => (
+                left[0].next(sides.0, side(du, sides.0), du.abs() * su.length(), sides.1),
+                left[1].next(sides.1, side(dv, sides.1), dv.abs() * sv.length(), sides.0),
+            ),
+            SpanSide::Material { along_in_edge } => {
+                let (du_in, dv_in) = (-du, -dv);
+                if let Some(along) = along_in_edge {
+                    let t_proj = along - n * along.dot(n);
+                    let du_a = (c * t_proj.dot(su) - bb * t_proj.dot(sv)) / det;
+                    let dv_a = (a * t_proj.dot(sv) - bb * t_proj.dot(su)) / det;
+                    let scale = det::hypot(du_a, dv_a);
+                    let pick = |d_a: f64, d_in: f64, cur| {
+                        let d = if scale > 1e-12 && d_a.abs() > 1e-9 * scale {
+                            d_a
+                        } else {
+                            d_in
+                        };
+                        side(d, cur)
+                    };
+                    (pick(du_a, du_in, sides.0), pick(dv_a, dv_in, sides.1))
+                } else {
+                    (side(du_in, sides.0), side(dv_in, sides.1))
+                }
+            }
+        };
+        if target != sides {
+            sides = target;
             continue;
         }
         let c1 = at(1, 0)? * du + at(0, 1)? * dv;
@@ -1345,9 +2029,11 @@ fn frame_at(
             bend_change,
         });
     }
-    Err(frames_invalid(
-        "no consistent outgoing span for the support frame",
-    ))
+    let msg = match span_side {
+        SpanSide::Outgoing => "no consistent outgoing span for the support frame",
+        SpanSide::Material { .. } => "no consistent material span for the support frame",
+    };
+    Err(frames_invalid(msg))
 }
 
 /// The curvature vector of a curve with derivatives `c1`, `c2`, `c3`, and its arc-length

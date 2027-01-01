@@ -49,6 +49,10 @@ pub struct MassMeasure {
     pub area: f64,
     pub centroid: Vec3,
     pub bbox: Aabb3,
+    /// The body's [`Measures::measure_inertia`], where the integration that gave the volume gave
+    /// it too. `None` says nothing: ask that.
+    #[serde(skip)]
+    pub inertia: Option<Box<[[f64; 3]; 3]>>,
     /// As [`BodyMeasure::measured_by`].
     pub measured_by: &'static str,
     /// As [`BodyMeasure::notes`].
@@ -84,6 +88,18 @@ pub trait Measures: Backend {
     /// The faces of `body` in the plane `pull` starts from, by the way each faces; refused for a
     /// pull with no direction, as [`Measures::pull_side_facts`] refuses it.
     fn faces_on_pull_plane(&self, body: &Self::Form, pull: &crate::pull_side::Pull) -> Result<crate::pull_side::PlaneFaces, Self::Error>;
+    /// Whether each face of `body` in `faces` (its face order) has an outward normal that turns
+    /// more than `angle` (radians) from `pull`'s direction anywhere on it, in order
+    /// ([`crate::pull_side::NormalsPast`]). Exact, from the faces' surfaces; never a mesh.
+    /// Refused for a pull with no direction, an angle outside a half turn and a face the body
+    /// doesn't have.
+    fn normals_past(
+        &self,
+        body: &Self::Form,
+        faces: &[usize],
+        pull: &crate::pull_side::Pull,
+        angle: f64,
+    ) -> Result<Vec<crate::pull_side::NormalsPast>, Self::Error>;
 }
 
 /// Why a turn about an axis cannot make a side parallel to a line (`turn_to_parallel`).

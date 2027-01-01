@@ -1,0 +1,58 @@
+{
+  "en": {
+    "Size up to": "Size up to",
+    "Weld picks": "Weld picks",
+    "ui.weld.skip_instance": "Skip instance {number}",
+    "ui.weld.section_next": "Next",
+    "ui.weld.section_previous": "Previous"
+  },
+  "ar": {
+    "Size up to": "المقاس حتى",
+    "Weld picks": "اختيارات اللحام",
+    "ui.weld.skip_instance": "تخطي النسخة {number}",
+    "ui.weld.section_next": "التالي",
+    "ui.weld.section_previous": "السابق"
+  },
+  "de": {
+    "Size up to": "Größe bis",
+    "Weld picks": "Schweißauswahl",
+    "ui.weld.skip_instance": "Instanz {number} auslassen",
+    "ui.weld.section_next": "Weiter",
+    "ui.weld.section_previous": "Zurück"
+  },
+  "he": {
+    "Size up to": "מידה עד",
+    "Weld picks": "בחירות ריתוך",
+    "ui.weld.skip_instance": "דלג על מופע {number}",
+    "ui.weld.section_next": "הבא",
+    "ui.weld.section_previous": "הקודם"
+  },
+  "ja": {
+    "Size up to": "サイズの到達先",
+    "Weld picks": "溶接の選択",
+    "ui.weld.skip_instance": "インスタンス {number} をスキップ",
+    "ui.weld.section_next": "次へ",
+    "ui.weld.section_previous": "前へ"
+  },
+  "ko": {
+    "Size up to": "크기 기준",
+    "Weld picks": "용접 선택",
+    "ui.weld.skip_instance": "인스턴스 {number} 건너뛰기",
+    "ui.weld.section_next": "다음",
+    "ui.weld.section_previous": "이전"
+  },
+  "vi": {
+    "Size up to": "Kích thước đến",
+    "Weld picks": "Các lựa chọn hàn",
+    "ui.weld.skip_instance": "Bỏ qua phiên bản {number}",
+    "ui.weld.section_next": "Tiếp",
+    "ui.weld.section_previous": "Trước"
+  },
+  "zh": {
+    "Size up to": "尺寸至",
+    "Weld picks": "焊接拾取",
+    "ui.weld.skip_instance": "跳过实例 {number}",
+    "ui.weld.section_next": "下一个",
+    "ui.weld.section_previous": "上一个"
+  }
+}

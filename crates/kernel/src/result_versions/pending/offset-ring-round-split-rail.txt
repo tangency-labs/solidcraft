@@ -1,1 +1,0 @@
-offset: Delete Face of a ring round whose rail its tangent face's seam split in two (a pipe wall whose seam a fillet at its other end moved) joins the two arcs and closes the round to its sharp edge, where it was refused as not a ring (T-7756)

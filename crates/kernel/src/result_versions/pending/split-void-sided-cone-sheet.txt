@@ -1,1 +1,0 @@
-split: remove only geometrically proved void-sided cone sheets from the boolean merge a closed-tool split or slice runs (#2963).

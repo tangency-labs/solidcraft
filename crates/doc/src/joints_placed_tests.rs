@@ -155,7 +155,9 @@ fn two_flexible() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut doc = Document {
         occurrences: vec![
@@ -338,7 +340,9 @@ fn two_hinges_in_a_unit() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut doc = Document {
         occurrences: vec![
@@ -464,7 +468,9 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut doc = Document {
         occurrences: vec![
@@ -587,6 +593,8 @@ thread_local! {
     pub(super) static PASSES: Cell<usize> = const { Cell::new(0) };
     /// How many lookups the walks of `occurrence_worlds` made in them, without poses.
     pub(super) static PROBES: Cell<usize> = const { Cell::new(0) };
+    /// How many occurrences were put in lists made to look occurrences up by id or component.
+    pub(super) static INDEXED: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Rng(u64);
@@ -730,8 +738,8 @@ fn old_comparisons(doc: &Document) -> usize {
     old
 }
 
-/// The steps `occurrence_worlds` takes for `doc`, counted as it runs: one for each occurrence it
-/// puts in its lookups, then one for each lookup its walks make.
+/// The steps `occurrence_worlds` takes for `doc`, counted as it runs: one for each occurrence its
+/// lookups are made of, then one for each lookup its walks make.
 fn new_steps(doc: &Document) -> usize {
     PASSES.with(|passes| passes.set(0));
     PROBES.with(|probes| probes.set(0));
@@ -760,7 +768,7 @@ fn the_design_is_searched_once_and_the_steps_drop_by_a_large_factor() {
     let doc = three_levels(1000);
     worlds_same_as_old(&doc);
     let (old, new) = (old_comparisons(&doc), new_steps(&doc));
-    // One step for each occurrence put in the lookups, then one lookup for each of its 1, 2 or 3
+    // One step for each occurrence the lookups are made of, then one lookup for each of its 1, 2 or 3
     // levels.
     assert_eq!(new, 1000 + 20 + 2 * 100 + 3 * 880);
     assert!(old > 100 * new, "{old} steps before, {new} after");
@@ -779,15 +787,9 @@ fn bench_three_levels() {
     }
 }
 
-/// A solve places the grounded parts, and holds one part of each group of joined parts nothing
-/// grounded reaches, where the design has them: each was found by a search of the design, so a
-/// solve of 100,000 placements, 80,000 of them grounded and the rest joined in pairs, took
-/// seconds on every change to the design.
-/// The time is the thread's CPU time: beside 80 busy processes the solve's wall-clock time passed
-/// the bound in 2 runs of 3, with the work unchanged.
-#[test]
-fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look() {
-    let pair = |id: u64, a: u64, b: u64| Joint {
+/// A revolute joint about Z at the origins of occurrences `a` and `b`.
+fn revolute(id: u64, a: u64, b: u64) -> Joint {
+    Joint {
         id,
         name: format!("J{id}"),
         kind: crate::joints::JointKind::Revolute,
@@ -806,8 +808,20 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
-    };
+        reverse: false,
+    }
+}
+
+/// A solve places the grounded parts, and holds one part of each group of joined parts nothing
+/// grounded reaches, where the design has them: each was found by a search of the design, so a
+/// solve of 100,000 placements, 80,000 of them grounded and the rest joined in pairs, took
+/// seconds on every change to the design.
+/// The time is the thread's CPU time: beside 80 busy processes the solve's wall-clock time passed
+/// the bound in 2 runs of 3, with the work unchanged.
+#[test]
+fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look() {
     let n = crate::assembly::MAX_OCCURRENCES as u64;
     let pairs = crate::joints::MAX_JOINTS as u64;
     // The pairs are the last placements, so a search for one goes through the whole design.
@@ -815,7 +829,7 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
         occurrences: (1..=n).map(|id| Occurrence { grounded: id <= n - 2 * pairs, ..occurrence(id, 1, 0, id as f64) }).collect(),
         ..Document::default()
     };
-    doc.assembly.joints = (0..pairs).map(|k| pair(n + 1 + k, n - 2 * k, n - 2 * k - 1)).collect();
+    doc.assembly.joints = (0..pairs).map(|k| revolute(n + 1 + k, n - 2 * k, n - 2 * k - 1)).collect();
     let started = solidcraft_testkit::CpuClock::start();
     let sol = crate::joints::solve_holding_with_analysis(&doc, &ModelState::default(), &BTreeMap::new(), crate::joints::Analysis::Placement);
     let took = started.elapsed();
@@ -849,4 +863,182 @@ fn a_subassembly_reach_inside_a_flexible_linked_subassembly_moves_its_joint() {
     let within = reach(&doc, &st, &ask(ReachScope::Subassembly)).expect("so does the subassembly's own joint");
     assert!(!chain.values.is_empty());
     assert_eq!(within.values, chain.values);
+}
+
+#[test]
+fn sides_as_solved_with_reason_separates_elsewhere_from_not_found() {
+    let doc = two_flexible();
+    let st = ModelState::default();
+    let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
+    let bad = JointOrigin::new(10, Snap::Frame { origin: Vec3::ZERO, z: Vec3::ZERO, x: None });
+    let on_base = JointOrigin { occurrence: 10, inside: vec![20], snap: frame() };
+    let on_second = JointOrigin { occurrence: 10, inside: vec![31, 40], snap: frame() };
+    let got = doc.sides_as_solved_with_reason(&st, &[&on_base, &on_second, &bad]);
+    assert!(matches!(got[0], SolvedSide::Resolved(ref o) if o.occurrence == 10 && o.inside.is_empty()), "{got:?}");
+    assert_eq!(got[1], SolvedSide::Elsewhere);
+    assert_eq!(got[2], SolvedSide::NotFound);
+}
+
+/// A bar (2) hinged on a grounded base (1), beside `idle` parts that nothing joins or moves.
+fn hinge_beside(idle: u64) -> Document {
+    let mut doc = Document { occurrences: (1..=2 + idle).map(|id| occurrence(id, id, 0, id as f64)).collect(), ..Document::default() };
+    doc.occurrences[0].grounded = true;
+    doc.assembly.joints = vec![revolute(1, 1, 2)];
+    doc
+}
+
+/// One step of a drag of the hinge of [`hinge_beside`]: the solve with the hinge held at `angle`.
+fn drive_step(doc: &mut Document, angle: f64) -> Solution {
+    let from = std::mem::replace(&mut doc.assembly.joints[0].values, vec![angle])[0];
+    let held = crate::joints::Held::from([((1, 0), from)]);
+    let sol = crate::joints::solve_holding_with_analysis(doc, &ModelState::default(), &held, crate::joints::Analysis::Placement);
+    assert!(sol.errors.is_empty(), "{:?}", sol.errors);
+    assert!((sol.world[&2][0][0] - cad_geom::det::cos(angle)).abs() < 1e-12, "the bar turned to {angle}");
+    sol
+}
+
+/// The sources of pattern copies are asked at every solve: in a design where no pattern placed a
+/// copy, no occurrence is looked at for them, however many parts stand beside the moving ones.
+#[test]
+fn a_drive_step_without_pattern_copies_looks_at_no_occurrence_for_their_sources() {
+    use crate::assembly::VISITED;
+    let looked = |idle: u64| {
+        let mut doc = hinge_beside(idle);
+        VISITED.with(|v| v.set(0));
+        drive_step(&mut doc, 0.25);
+        VISITED.with(Cell::get)
+    };
+    assert_eq!([10, 1000].map(looked), [0, 0]);
+}
+
+/// A solve and the list of where every part is look up the occurrences they need in the design's
+/// own list: they put none in a list of their own, however many parts stand beside the moving ones.
+#[test]
+fn a_drive_step_makes_no_list_of_the_parts_that_do_not_move() {
+    let indexed = |idle: u64| {
+        let mut doc = hinge_beside(idle);
+        INDEXED.with(|indexed| indexed.set(0));
+        drive_step(&mut doc, 0.25);
+        occurrence_worlds(&doc);
+        INDEXED.with(Cell::get)
+    };
+    assert_eq!([10, 1000].map(indexed), [0, 0]);
+}
+
+/// The lookups find what a search of the design finds: the first occurrence with an id, the first
+/// of a component, or none, in designs in order of id and in any other, with ids and components
+/// that come twice.
+#[test]
+fn the_lookups_find_the_first_a_search_of_the_design_finds() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut in_order = 0;
+    for round in 0..600 {
+        let mut doc = random_design(&mut rng, true, false);
+        match round % 3 {
+            0 => doc.occurrences.sort_by_key(|o| o.id),
+            1 => (1..doc.occurrences.len()).for_each(|i| doc.occurrences.swap(i, rng.below(i as u64 + 1) as usize)),
+            _ => {}
+        }
+        let index = Index::of(&doc);
+        in_order += usize::from(index.ids.sorted.is_none());
+        let same = |found: Option<&Occurrence>, searched: Option<&Occurrence>| match (found, searched) {
+            (Some(found), Some(searched)) => std::ptr::eq(found, searched),
+            (found, searched) => found.is_none() && searched.is_none(),
+        };
+        for key in (0..=45).chain([100, u64::MAX]) {
+            assert!(same(index.at(key), doc.occurrences.iter().find(|o| o.id == key)), "round {round}, id {key}");
+            assert!(same(index.first(key), doc.occurrence_of(key)), "round {round}, component {key}");
+        }
+        worlds_same_as_old(&doc);
+    }
+    assert!((200..600).contains(&in_order), "{in_order} of 600 in order of id");
+}
+
+/// Writing a step's solution looks up only the occurrences it places: it makes no list of the
+/// others, at the top of the design or inside another part.
+#[test]
+fn writing_a_drive_step_makes_no_list_of_the_parts_that_do_not_move() {
+    let indexed = |idle: u64| {
+        let mut doc = hinge_beside(idle);
+        for o in doc.occurrences.iter_mut().skip(5) {
+            o.parent = 3;
+        }
+        let sol = drive_step(&mut doc, 0.25);
+        INDEXED.with(|indexed| indexed.set(0));
+        assert!(doc.with_joint_solution(&sol).is_some(), "the bar moved");
+        INDEXED.with(Cell::get)
+    };
+    assert_eq!([10, 1000].map(indexed), [0, 0]);
+}
+
+/// The placements `sol` writes, with the lookups made of the whole design in maps, as
+/// `write_joint_solution` made them: the last parent of an id, the first occurrence of an id, and
+/// the first active one of a component.
+fn placed_with_maps(doc: &Document, sol: &Solution) -> Vec<Occurrence> {
+    let parents: BTreeMap<u64, u64> = doc.occurrences.iter().map(|o| (o.id, o.parent)).collect();
+    let inactive = doc.inactive_pattern_occurrences();
+    let (mut occurrence_at, mut first_of) = (HashMap::new(), HashMap::new());
+    for (i, o) in doc.occurrences.iter().enumerate() {
+        occurrence_at.entry(o.id).or_insert(i);
+        if !inactive.contains(&o.id) {
+            first_of.entry(o.component).or_insert(i);
+        }
+    }
+    let depth = |occ: u64| {
+        let (mut c, mut d) = (parents.get(&occ).copied().unwrap_or(0), 0usize);
+        while c != 0 && d < 1000 {
+            d += 1;
+            c = first_of.get(&c).map_or(0, |&i: &usize| doc.occurrences[i].parent);
+        }
+        d
+    };
+    let mut order: Vec<(usize, u64, &Mat)> = sol.world.iter().map(|(occ, world)| (depth(*occ), *occ, world)).collect();
+    order.sort_by_key(|&(d, occ, _)| (d, occ));
+    let mut out = doc.occurrences.clone();
+    for (_, occ, world) in order {
+        let parent = parents.get(&occ).copied().unwrap_or(0);
+        let above = crate::assembly::transform_through(parent, |c| first_of.get(&c).map(|&i| &out[i]));
+        let Some(local) = mat_inverse(&above).map(|inverse| mat_mul(&inverse, world)) else { continue };
+        if let Some(&i) = occurrence_at.get(&occ)
+            && placement_moved(&out[i].transform, &local)
+        {
+            out[i].transform = crate::exact_placement(&local).unwrap_or(local);
+        }
+    }
+    out
+}
+
+/// The same placements to the bit as with the lookups made of the whole design: nested parts,
+/// components placed twice, ids that come twice, lists out of order of id, occurrences a
+/// configuration suppresses, and solutions that place occurrences the design has not got.
+#[test]
+fn a_solution_is_written_as_with_maps_of_the_whole_design() {
+    let mut rng = Rng(0x9E6C_63D0_876A_68EE);
+    let (mut nested, mut moved) = (0, 0);
+    for round in 0..600 {
+        let mut doc = random_design(&mut rng, round % 2 == 0, false);
+        // Rigid placements, as a design has: the products of a deep nesting stay invertible.
+        let turned = |rng: &mut Rng| rigid(Vec3::new(rng.unit(), rng.unit(), rng.unit()), Vec3::ZERO, Vec3::Z, rng.unit());
+        for o in &mut doc.occurrences {
+            o.transform = turned(&mut rng);
+        }
+        if round % 3 == 0 {
+            doc.occurrences.sort_by_key(|o| o.id);
+        }
+        if round % 5 == 0 {
+            let id = doc.occurrences[rng.below(doc.occurrences.len() as u64) as usize].id;
+            doc.configs.columns.push(crate::config::Column::SuppressOccurrence(id));
+            doc.configs.suppressed_occurrences.insert(id);
+        }
+        let mut sol = Solution::default();
+        for _ in 0..1 + rng.below(6) {
+            sol.world.insert(1 + rng.below(44), turned(&mut rng));
+        }
+        nested += usize::from(doc.occurrences.iter().any(|o| o.parent != 0 && sol.world.contains_key(&o.id)));
+        let expected = placed_with_maps(&doc, &sol);
+        let got = doc.with_joint_solution(&sol);
+        moved += usize::from(got.is_some());
+        assert_eq!(format!("{:?}", got.as_ref().unwrap_or(&doc).occurrences), format!("{expected:?}"), "round {round}");
+    }
+    assert!(nested > 200 && moved > 200, "{nested} with nested parts placed, {moved} that moved something");
 }

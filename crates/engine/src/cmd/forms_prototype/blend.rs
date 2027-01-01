@@ -41,7 +41,7 @@ fn definition(object: &Object, file: &str) -> Definition {
     }
     let size = max - min;
     Definition {
-        imported: Some(Box::new(crate::doc::forms::Imported { file: file.into(), object: object.name.clone() })),
+        imported: Some(Box::new(crate::doc::forms::Imported::new(file, &object.name))),
         cage,
         placement: Placement { origin: center, ..Default::default() },
         parameters: Parameters {
@@ -55,6 +55,7 @@ fn definition(object: &Object, file: &str) -> Definition {
         profile: None,
         pipe: None,
         frozen: Default::default(),
+        result: None,
     }
 }
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {

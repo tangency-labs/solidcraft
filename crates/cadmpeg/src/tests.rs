@@ -2,10 +2,54 @@
 #![cfg(feature = "cadir")]
 use super::*;
 
+#[test]
+fn only_a_retained_byte_budget_refusal_identifies_the_import_memory_limit() {
+    use cadmpeg_core::decode::{ResourceDimension, ResourceFailure, ResourceLimit};
+    let bytes = vec![0; 1024 * 1024];
+    let policy = decode::policy(DEFAULT_MAX_BYTES);
+    let failure = |dimension, reason| {
+        let limit = ResourceLimit::new(dimension, reason, 536_870_912, 259_805_351, 360_854_798, "read");
+        decode::decode_error("part.FCStd", "fcstd", cadmpeg_core::CodecError::ResourceLimit(limit), &bytes, &policy)
+    };
+    let error = failure(ResourceDimension::RetainedBytes, ResourceFailure::BudgetExceeded);
+    assert!(matches!(error, ExchangeError::ImportMemory { required: 620_660_149, .. }));
+    assert!(error.to_string().contains("RetainedBytes: BudgetExceeded"));
+    assert!(matches!(failure(ResourceDimension::RetainedBytes, ResourceFailure::AllocationFailed), ExchangeError::Unreadable(_)));
+    assert!(matches!(failure(ResourceDimension::RecursionDepth, ResourceFailure::BudgetExceeded), ExchangeError::Unreadable(_)));
+}
+
+#[test]
+fn raising_the_import_limit_must_cover_the_request_within_the_input_allowance() {
+    use cadmpeg_core::decode::{DecodeArena, DecodeContext};
+    let policy = decode::policy(DEFAULT_MAX_BYTES);
+    let refuse = |input, required| {
+        let bytes = vec![0; input];
+        let arena = DecodeArena::new();
+        let (ctx, _) = DecodeContext::from_root_bytes(&bytes, &arena, &policy).unwrap();
+        // Charge the real budget without allocating the requested output.
+        let error = ctx.retain_bytes(required, "read").unwrap_err();
+        decode::decode_error("part.FCStd", "fcstd", error, &bytes, &policy)
+    };
+    // A 256 KiB input permits 16 MiB + 1000 times its length, below the 512 MiB policy.
+    assert!(matches!(refuse(256 << 10, (266 << 20) + 1), ExchangeError::Unreadable(_)));
+    // A 512 KiB input permits 516 MiB. Raising the policy helps only up to that boundary.
+    assert!(matches!(refuse(512 << 10, 516 << 20), ExchangeError::ImportMemory { .. }));
+    assert!(matches!(refuse(512 << 10, (516 << 20) + 1), ExchangeError::Unreadable(_)));
+}
+
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
 /// The same box as a Rhino 7 file, its object named "Block" (`fixtures/make_block_3dm.py`).
 const BLOCK_3DM: &[u8] = include_bytes!("fixtures/block.3dm");
+/// cadmpeg's Creo test files (Apache-2.0, synthetic: made byte by byte for cadmpeg's Creo codec
+/// tests, `crates/cadmpeg-codec-creo/tests/golden/fixtures` at v0.7.3). A solid tetrahedron of
+/// four planes, its corners at the origin, (1, 0, 0), (0, 0.5, 0) and (0, 0, 0.5) mm.
+const TETRA_PRT: &[u8] = include_bytes!("fixtures/creo/closed_plane_intersection_brep.prt");
+/// An assembly placing the part `BRACKET` twice and the subassembly `SUBASM` once, each a file of
+/// its own that the assembly names.
+const MEMBERS_ASM: &[u8] = include_bytes!("fixtures/creo/assembly_member_table.prt");
+/// A Creo part with no geometry.
+const EMPTY_PRT: &[u8] = include_bytes!("fixtures/creo/empty_part.prt");
 
 /// cadmpeg's example model, a 10 mm cube from the origin to (10, 10, 10), written by cadmpeg's
 /// writer for `codec` at `target`.
@@ -104,7 +148,13 @@ fn formats_name_their_extensions() {
     let names: Vec<(&str, &[&str])> = formats().iter().map(|f| (f.name, f.extensions)).collect();
     assert_eq!(
         names,
-        [("FreeCAD", &["fcstd"][..]), ("Rhino", &["3dm"][..]), ("OpenUSD", &["usd", "usda", "usdc", "usdz"][..]), ("IGES", &["igs", "iges"][..])]
+        [
+            ("FreeCAD", &["fcstd"][..]),
+            ("Rhino", &["3dm"][..]),
+            ("OpenUSD", &["usd", "usda", "usdc", "usdz"][..]),
+            ("IGES", &["igs", "iges"][..]),
+            ("Creo", &["prt", "asm"][..])
+        ]
     );
     for f in formats() {
         assert_eq!(f.format.info(), f);
@@ -118,6 +168,8 @@ fn detects_each_format_from_its_contents() {
     assert_eq!(detect(BLOCK_3DM), Some(Format::Rhino));
     assert_eq!(detect(&box_iges()), Some(Format::Iges));
     assert_eq!(detect(&cube_usda()), Some(Format::Usd));
+    assert_eq!(detect(TETRA_PRT), Some(Format::Creo));
+    assert_eq!(detect(MEMBERS_ASM), Some(Format::Creo));
     let step = cube_written(cadmpeg_registry::Format::Step, "ap242e1");
     assert_eq!(detect(&step), None, "STEP is read by our own reader");
     assert_eq!(detect(b"not a CAD file"), None);
@@ -134,6 +186,60 @@ fn a_freecad_box_reads_as_one_solid() {
     assert_eq!(imported.records.tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["block"]);
     assert!(imported.refused.is_empty() && !imported.y_up);
     assert_one_box(&imported, 6000.0, "block.FCStd");
+}
+
+/// [`BLOCK_FCSTD`] with a preview picture whose bytes don't match the checksum stored for them.
+fn block_with_damaged_picture() -> Vec<u8> {
+    let (name, picture) = (b"thumbnails/Thumbnail.png", b"not the picture that was saved");
+    // From the version needed to the length of the extra field: stored as it is, its checksum 1.
+    let mut entry = [20u16, 0, 0, 0, 0x21].map(u16::to_le_bytes).concat();
+    entry.extend([1, picture.len() as u32, picture.len() as u32].map(u32::to_le_bytes).concat());
+    entry.extend([name.len() as u16, 0].map(u16::to_le_bytes).concat());
+    let end = BLOCK_FCSTD.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+    let number = |at: usize| u32::from_le_bytes(BLOCK_FCSTD[at..at + 4].try_into().unwrap());
+    let (listed, list) = (number(end + 12), number(end + 16));
+    // The picture goes between the file's own entries and the list of them, and last in the list.
+    let local = [&b"PK\x03\x04"[..], &entry, name, picture].concat();
+    let central = [&b"PK\x01\x02\x14\0"[..], &entry, &[0; 10], &list.to_le_bytes(), name].concat();
+    let mut out = [&BLOCK_FCSTD[..list as usize], &local, &BLOCK_FCSTD[list as usize..end], &central, &BLOCK_FCSTD[end..]].concat();
+    let end = end + local.len() + central.len();
+    out[end + 8] += 1;
+    out[end + 10] += 1;
+    out[end + 12..end + 16].copy_from_slice(&(listed + central.len() as u32).to_le_bytes());
+    out[end + 16..end + 20].copy_from_slice(&(list + local.len() as u32).to_le_bytes());
+    out
+}
+
+/// A damaged preview picture costs a FreeCAD file its picture, with a warning, not its solids.
+#[test]
+fn a_freecad_file_with_a_damaged_picture_still_opens() {
+    let imported = import(&block_with_damaged_picture(), Format::FreeCad, &ImportOptions::new("block.FCStd")).unwrap();
+    assert_one_box(&imported, 6000.0, "block.FCStd");
+    assert!(imported.warnings.iter().any(|w| w.contains("thumbnails/Thumbnail.png")), "{:?}", imported.warnings);
+}
+
+/// An entry that could not be read is linked to the document when its span of the archive, which
+/// cadmpeg 0.7.12 links it to, is not listed. A link to anything else that is missing is refused.
+#[test]
+fn an_unread_freecad_entry_is_linked_to_the_document() {
+    let bytes = block_with_damaged_picture();
+    let unread = |ir: &cadmpeg_ir::document::CadIr| {
+        let records = &ir.native.namespace("fcstd").unwrap().arenas()["unknowns"];
+        records.iter().map(|r| (r.id().to_string(), r.field("links").unwrap())).collect::<Vec<_>>()
+    };
+    let checked = |link: &str| {
+        let mut ir = neutral(&bytes, "block.FCStd");
+        let [(id, _)] = unread(&ir).try_into().unwrap();
+        let link = cadmpeg_ir::ids::Identity::new(link).unwrap();
+        assert!(cadmpeg_ir::unknown::part::link_committed(&mut ir, "fcstd", &id, link).unwrap());
+        let result = decode::validated("block.FCStd", "fcstd", &mut ir, &bytes, DEFAULT_MAX_BYTES, &mut Vec::new());
+        let document = ir.native.namespace("fcstd").unwrap().arenas()["document"][0].id().to_string();
+        let [(_, links)] = unread(&ir).try_into().unwrap();
+        (result, links == serde_json::json!([document]))
+    };
+    assert_eq!(checked("fcstd:native:archive-span#999"), (Ok(()), true));
+    let (refused, relinked) = checked("fcstd:native:object#999");
+    assert!(refused.is_err() && !relinked, "{refused:?}");
 }
 
 /// A Rhino file's box: one solid of 6000 mm³ that keeps its object's name.
@@ -188,7 +294,7 @@ fn an_openusd_cube_reads_as_one_solid() {
 fn other_contents_and_large_files_are_refused() {
     let e = import(BLOCK_3DM, Format::FreeCad, &ImportOptions::new("block.FCStd")).unwrap_err();
     assert!(matches!(&e, ExchangeError::WrongFormat(m) if m == "block.FCStd: rhino files are not supported here"), "{e:?}");
-    for format in [Format::FreeCad, Format::Rhino, Format::Usd, Format::Iges] {
+    for format in [Format::FreeCad, Format::Rhino, Format::Usd, Format::Iges, Format::Creo] {
         let e = import(b"not a CAD file", format, &ImportOptions::new("x")).unwrap_err();
         assert!(matches!(e, ExchangeError::WrongFormat(_) | ExchangeError::Unreadable(_)), "{format:?}: {e:?}");
     }
@@ -196,11 +302,428 @@ fn other_contents_and_large_files_are_refused() {
     assert!(matches!(import(BLOCK_3DM, Format::Rhino, &small), Err(ExchangeError::TooLarge(_))));
 }
 
+/// The tetrahedron's volume, 1 × 0.5 × 0.5 / 6 mm³, from its corners.
+const TETRA_VOLUME: f64 = 1.0 * 0.5 * 0.5 / 6.0;
+
+/// A Creo part's solid: the tetrahedron, four faces, six edges and four corners, its volume the
+/// closed form's, under a root named after the file.
+#[test]
+fn a_creo_part_reads_as_one_solid() {
+    let imported = import(TETRA_PRT, Format::Creo, &ImportOptions::new("dir/tetra.prt")).unwrap();
+    assert_eq!(imported.format, Format::Creo);
+    assert_eq!(imported.records.system, "Creo");
+    assert_eq!(imported.records.tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["tetra"]);
+    let bodies = imported_bodies(&imported);
+    assert_eq!(bodies.len(), 1, "{:?} {:?}", imported.records.warnings, imported.warnings);
+    let (v, counts) = bodies[0];
+    assert!((v - TETRA_VOLUME).abs() < 1e-9, "volume {v}, want {TETRA_VOLUME}");
+    assert_eq!(counts, [4, 6, 4], "faces, edges, vertices");
+}
+
+/// A Creo file whose length unit cadmpeg does not know (the tetrahedron states none), and a part
+/// that is an open surface: the import says each as an issue of its own kind, before cadmpeg's
+/// many notes, and names the body as one that is no solid. The solid has no such note.
+#[test]
+fn a_creo_import_says_an_assumed_unit_and_an_open_part_first() {
+    use solidcraft_kernel::IssueKind;
+    let chain = crate::creo::Chain::default();
+    let read = || crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &chain).unwrap();
+    let kinds = |imported: &Imported| {
+        let made = solidcraft_kernel::records_import(&imported.records).unwrap();
+        let kinds: Vec<IssueKind> = made.report.issues.iter().map(|i| i.kind).filter(|k| *k != IssueKind::File).collect();
+        (kinds, made)
+    };
+
+    let (whole, made) = kinds(&import(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt")).unwrap());
+    assert_eq!(whole, [IssueKind::UnitAssumed], "{:?}", made.warnings);
+    assert!(made.warnings[0].contains("taken as millimeters") && made.warnings[0].contains("25.4"), "{:?}", made.warnings);
+    assert!(made.bodies[0].closed && made.bodies[0].refused.is_none());
+
+    let (mut open, sources) = read();
+    open.records.bodies[0].sheet = true;
+    crate::creo::say_first(&mut open, "tetra.prt", &sources, &chain);
+    let (found, made) = kinds(&open);
+    assert_eq!(found, [IssueKind::UnitAssumed, IssueKind::ImportedAsSurfaces], "{:?}", made.warnings);
+    assert!(
+        made.warnings[1].contains("tetra: came in as an open surface, not a solid: all 4 faces found in the file were read, but they do not close"),
+        "{:?}",
+        made.warnings
+    );
+    assert_eq!(made.bodies[0].refused.as_ref(), Some(&made.warnings[1]));
+    assert!(!made.bodies[0].closed);
+}
+
+/// A part that came in without some of its faces: the note says how many of the faces in the file
+/// were read. The tetrahedron has four by its shape, and one is taken from what was read. A part
+/// placed twice counts once, and a face read as two pieces is one face.
+#[test]
+fn an_open_creo_part_says_how_many_of_its_file_s_faces_were_read() {
+    let chain = crate::creo::Chain::default();
+    let read = || crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &chain).unwrap();
+    let said = |imported: &Imported| imported.records.warnings.iter().find(|w| w.contains("open surface")).cloned().unwrap();
+
+    let (mut open, mut sources) = read();
+    open.records.bodies[0].sheet = true;
+    open.records.bodies[0].face_origin.pop();
+    let mut twice = open.clone();
+    crate::creo::say_first(&mut open, "tetra.prt", &sources, &chain);
+    let note = said(&open);
+    assert!(note.contains("not a solid: only 3 of the 4 faces found in the file could be read"), "{note}");
+
+    let again = twice.records.bodies[0].clone();
+    twice.records.bodies.push(again);
+    sources.push(sources[0].clone());
+    let piece = twice.records.bodies[0].face_origin[0];
+    twice.records.bodies[0].face_origin.push(piece);
+    crate::creo::say_first(&mut twice, "tetra.prt", &sources, &chain);
+    assert!(said(&twice).contains("only 3 of the 4 faces"), "{}", said(&twice));
+}
+
+/// A body said to be an open surface that the kernel then does not take (its placement is not
+/// finite) is said to be not imported, and no longer to have come in as a surface.
+#[test]
+fn a_creo_part_that_is_not_imported_is_not_said_to_be_a_surface() {
+    use solidcraft_kernel::IssueKind;
+    let chain = crate::creo::Chain::default();
+    let (mut open, sources) = crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &chain).unwrap();
+    open.records.bodies[0].sheet = true;
+    open.records.bodies[0].name = "kept".into();
+    let mut lost = open.records.bodies[0].clone();
+    lost.name = "lost".into();
+    let mut placement = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    placement[3][0] = f64::NAN;
+    lost.placement = Some(placement);
+    open.records.bodies.push(lost);
+    crate::creo::say_first(&mut open, "tetra.prt", &sources, &chain);
+    let made = solidcraft_kernel::records_import(&open.records).unwrap();
+    let of = |kind: IssueKind| made.report.issues.iter().filter(|i| i.kind == kind).map(|i| i.part.as_str()).collect::<Vec<_>>();
+    assert_eq!(made.bodies.len(), 1);
+    assert_eq!((of(IssueKind::ImportedAsSurfaces), of(IssueKind::NotImported)), (vec!["kept"], vec!["lost"]), "{:?}", made.warnings);
+    assert!(!made.warnings.iter().any(|w| w.starts_with("lost: came in")), "{:?}", made.warnings);
+    assert_eq!(made.warnings.len(), made.report.issues.len());
+}
+
+/// The files beside an assembly, by name: `BRACKET` is the tetrahedron, saved as version 2;
+/// `SUBASM` is not there.
+fn beside_members() -> Siblings {
+    Siblings(std::sync::Arc::new(|object: &str, ext: &str| {
+        (object == "BRACKET" && ext == "prt").then(|| ("BRACKET.prt.2".to_string(), TETRA_PRT.to_vec()))
+    }))
+}
+
+/// A Creo assembly's part, a file of its own, comes in at each of its two placements: the first
+/// keeps the part's record and the second is a copy of it, each placed as the assembly says, both
+/// the tetrahedron's volume. The subassembly whose file is not there is left out, saying so.
+#[test]
+fn a_creo_assembly_places_its_parts_from_their_files() {
+    let options = ImportOptions { siblings: Some(beside_members()), ..ImportOptions::new("top.asm") };
+    let imported = import(MEMBERS_ASM, Format::Creo, &options).unwrap();
+    let r = &imported.records;
+    assert_eq!(r.bodies.len(), 2, "{:?}", r.warnings);
+    assert!(r.bodies[0].brep.is_some() && r.bodies[0].copy_of.is_none());
+    assert_eq!(r.bodies[1].copy_of, Some(0));
+    // Column-major: the last column is where each placement puts the part's origin.
+    let origin = |k: usize| r.bodies[k].placement.unwrap()[3];
+    assert_eq!(origin(0), [340.0, 408.0, 0.0, 1.0]);
+    assert_eq!(origin(1), [-355.0, 2.5, 619.0, 1.0]);
+    // The assembly's own model name is the root, its components under it.
+    assert_eq!(r.bodies[0].path, ["TOP_ASSY", "BRACKET"]);
+    assert_eq!(r.tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["TOP_ASSY"]);
+    let components = &r.tree[0].children;
+    assert_eq!(components.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["SUBASM", "BRACKET", "BRACKET"]);
+    assert!(components[0].bodies.is_empty());
+    assert_eq!((components[1].bodies.as_slice(), components[2].bodies.as_slice()), (&[0][..], &[1][..]));
+    assert_eq!(components[1].transform[3], [340.0, 408.0, 0.0, 1.0]);
+    assert!(r.warnings.iter().any(|w| w.contains("SUBASM.asm") && w.contains("not found")), "{:?}", r.warnings);
+    // cadmpeg does not open the files; the import does.
+    assert!(!r.warnings.iter().chain(&imported.warnings).any(|w| w.contains("not opened")), "{:?} {:?}", r.warnings, imported.warnings);
+    let bodies = imported_bodies(&imported);
+    assert_eq!(bodies.len(), 2);
+    for (v, counts) in bodies {
+        assert!((v - TETRA_VOLUME).abs() < 1e-9, "volume {v}");
+        assert_eq!(counts, [4, 6, 4]);
+    }
+}
+
+/// [`MEMBERS_ASM`] with its three components renamed: each name as long as the one it replaces,
+/// and an `asm` one a subassembly. In the file a component is its kind (1 an assembly, 2 a part)
+/// followed by its name twice.
+fn members(subasm: &str, brackets: [(&str, &str); 2]) -> Vec<u8> {
+    let mut out = MEMBERS_ASM.to_vec();
+    let find = |out: &[u8], from: usize, what: &[u8]| from + out[from..].windows(what.len()).position(|w| w == what).unwrap();
+    for _ in 0..2 {
+        let at = find(&out, 0, b"SUBASM\0");
+        out[at..at + 6].copy_from_slice(subasm.as_bytes());
+    }
+    let mut from = 0;
+    for (name, ext) in brackets {
+        let at = find(&out, from, b"BRACKET\0BRACKET\0");
+        assert_eq!(out[at - 1], 2, "a part");
+        out[at - 1] = if ext == "asm" { 1 } else { 2 };
+        out[at..at + 7].copy_from_slice(name.as_bytes());
+        out[at + 8..at + 15].copy_from_slice(name.as_bytes());
+        from = at + 16;
+    }
+    out
+}
+
+/// The files given, and every name asked for, in order.
+fn beside(files: Vec<(String, Vec<u8>)>) -> (Siblings, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let siblings = Siblings(std::sync::Arc::new(move |object: &str, ext: &str| {
+        let name = format!("{object}.{ext}");
+        log.lock().unwrap().push(name.clone());
+        files.iter().find(|(n, _)| *n == name).cloned()
+    }));
+    (siblings, asked)
+}
+
+/// `file` with inches stated as its length unit, before the section that starts with `before`.
+fn in_inches(file: &[u8], section: &[u8], before: &[u8]) -> Vec<u8> {
+    let at = file.windows(before.len()).position(|w| w == before).unwrap();
+    [&file[..at], section, b"_principal_sys_units_id\0\x36", &file[at..]].concat()
+}
+
+/// In an assembly the note about an assumed unit is about the file it names: a part of unknown unit
+/// beside an inch part, which came in at its own size, or the assembly file, whose unit is that of
+/// its parts' positions alone. Only a part's note says to scale, and only that part.
+#[test]
+fn a_creo_assembly_names_the_files_whose_unit_is_assumed() {
+    use solidcraft_kernel::IssueKind::{PositionUnitAssumed, UnitAssumed};
+    let inch_part = in_inches(TETRA_PRT, b"#\n#BasicData\n", b"#\n#VisibGeom");
+    let unknown_top = members("ABSENT", [("BRACKET", "prt"), ("BRACKEU", "prt")]);
+    let inch_top = in_inches(&unknown_top, b"", b"#\n#NeuAsmSld");
+    let read = |top: &[u8], second: &[u8]| {
+        let (siblings, _) = beside(vec![("BRACKET.prt".into(), inch_part.clone()), ("BRACKEU.prt".into(), second.to_vec())]);
+        let imported = import(top, Format::Creo, &ImportOptions { siblings: Some(siblings), ..ImportOptions::new("dir/top.asm") }).unwrap();
+        let volumes: Vec<f64> = imported_bodies(&imported).into_iter().map(|(v, _)| v / TETRA_VOLUME).collect();
+        let made = solidcraft_kernel::records_import(&imported.records).unwrap();
+        let units: Vec<_> = made.report.issues.iter().filter(|i| matches!(i.kind, UnitAssumed | PositionUnitAssumed)).cloned().collect();
+        (volumes, units)
+    };
+    // How many times as large as in mm, by volume.
+    let inch = 25.4f64 * 25.4 * 25.4;
+    let sizes = |found: &[f64], want: [f64; 2]| {
+        let mut found = found.to_vec();
+        found.sort_by(f64::total_cmp);
+        assert!(found.len() == 2 && found.iter().zip(want).all(|(f, w)| (f / w - 1.0).abs() < 1e-9), "{found:?} not {want:?}");
+    };
+
+    let (found, units) = read(&inch_top, &inch_part);
+    sizes(&found, [inch, inch]);
+    assert!(units.is_empty(), "{units:?}");
+
+    let (found, units) = read(&inch_top, TETRA_PRT);
+    sizes(&found, [1.0, inch]);
+    assert_eq!(units.iter().map(|i| (i.kind, i.part.as_str())).collect::<Vec<_>>(), [(UnitAssumed, "BRACKEU.prt")]);
+    assert!(units[0].detail.starts_with("BRACKEU.prt: ") && units[0].detail.contains("scale only this part by 25.4"), "{units:?}");
+
+    let (found, units) = read(&unknown_top, &inch_part);
+    sizes(&found, [inch, inch]);
+    assert_eq!(units.iter().map(|i| (i.kind, i.part.as_str())).collect::<Vec<_>>(), [(PositionUnitAssumed, "top.asm")]);
+    assert!(units[0].detail.contains("positions of its parts") && !units[0].detail.contains("25.4"), "{units:?}");
+
+    let (_, units) = read(&unknown_top, TETRA_PRT);
+    assert_eq!(units.iter().map(|i| (i.kind, i.part.as_str())).collect::<Vec<_>>(), [(PositionUnitAssumed, "top.asm"), (UnitAssumed, "BRACKEU.prt")]);
+}
+
+/// Two subassemblies and the assembly itself place the same part: it is looked up and read once,
+/// and comes in as one part placed five times, the first with its records and the rest copies.
+#[test]
+fn a_part_two_creo_subassemblies_share_is_one_part() {
+    let part = [("BRACKET", "prt"); 2];
+    let top = members("SUBASM", [("SUBASMB", "asm"), ("BRACKET", "prt")]);
+    let (siblings, asked) = beside(vec![
+        ("SUBASM.asm".into(), members("ABSENT", part)),
+        ("SUBASMB.asm".into(), members("ABSENT", part)),
+        ("BRACKET.prt".into(), TETRA_PRT.to_vec()),
+    ]);
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let imported = import(&top, Format::Creo, &options).unwrap();
+    let r = &imported.records;
+    assert_eq!(r.bodies.iter().map(|b| b.copy_of).collect::<Vec<_>>(), [None, Some(0), Some(0), Some(0), Some(0)], "{:?}", r.warnings);
+    assert!(r.bodies[0].brep.is_some() && r.bodies[1..].iter().all(|b| b.brep.is_none()));
+    assert_eq!(*asked.lock().unwrap(), ["SUBASM.asm", "ABSENT.asm", "BRACKET.prt", "SUBASMB.asm"]);
+    assert_eq!(r.warnings.iter().filter(|w| w.starts_with("BRACKET.prt")).count(), {
+        let alone = import(TETRA_PRT, Format::Creo, &ImportOptions::new("BRACKET.prt")).unwrap();
+        alone.warnings.iter().collect::<std::collections::HashSet<_>>().len()
+    });
+    // Each placement stands where its own subassembly puts it.
+    let origin = |k: usize| r.bodies[k].placement.unwrap()[3];
+    assert_eq!(origin(4), [-355.0, 2.5, 619.0, 1.0]);
+    assert_ne!(origin(0), origin(2));
+    for (v, counts) in imported_bodies(&imported) {
+        assert!((v - TETRA_VOLUME).abs() < 1e-9, "volume {v}");
+        assert_eq!(counts, [4, 6, 4]);
+    }
+}
+
+/// Subassemblies that each place the next one twice: every file is read once, however many
+/// placements they come to, and a structure with more instances than an import takes ends with a
+/// warning.
+#[test]
+fn creo_subassemblies_shared_at_every_level_are_read_once() {
+    let level = |k: usize| format!("LEVEL{k:02}");
+    let read = |levels: usize| {
+        let mut files: Vec<_> = (1..levels).map(|k| (format!("{}.asm", level(k)), members("ABSENT", [(&*level(k + 1), "asm"); 2]))).collect();
+        files.push((format!("{}.asm", level(levels)), members("ABSENT", [("BRACKET", "prt"); 2])));
+        files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
+        let (siblings, asked) = beside(files);
+        let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+        let imported = import(&members("ABSENT", [(&*level(1), "asm"); 2]), Format::Creo, &options).unwrap();
+        // The levels, the part and the missing file.
+        assert_eq!(asked.lock().unwrap().len(), levels + 2);
+        imported.records
+    };
+    let r = read(7);
+    assert_eq!(r.bodies.len(), 1 << 8);
+    assert_eq!(r.bodies.iter().filter(|b| b.copy_of.is_none()).count(), 1);
+    let r = read(18);
+    assert!(r.warnings.iter().any(|w| w.contains("component instances")), "{:?}", r.warnings.iter().take(5).collect::<Vec<_>>());
+}
+
+/// An assembly first read 32 levels down, where its part is nested too deeply to read, and placed
+/// again at the top: the part comes in there. Every level places the next one twice, and each is
+/// still read once.
+#[test]
+fn a_creo_subassembly_first_read_too_deep_is_whole_higher_up() {
+    let last = solidcraft_kernel::IMPORT_MAX_DEPTH - 2;
+    let level = |k: usize| format!("LEVEL{k:02}");
+    let mut files: Vec<_> = (2..last).map(|k| (format!("{}.asm", level(k)), members("ABSENT", [(&*level(k + 1), "asm"); 2]))).collect();
+    files.push(("SUBASM.asm".into(), members("ABSENT", [(&*level(2), "asm"); 2])));
+    files.push((format!("{}.asm", level(last)), members("ABSENT", [("SHAREDX", "asm"); 2])));
+    files.push(("SHAREDX.asm".into(), members("ABSENT", [("BRACKET", "prt"); 2])));
+    files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
+    let (siblings, asked) = beside(files);
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let imported = import(&members("SUBASM", [("SHAREDX", "asm"); 2]), Format::Creo, &options).unwrap();
+    let r = &imported.records;
+    // Two placements of SHAREDX at the top, with two of the part in each.
+    assert_eq!(r.bodies.iter().map(|b| b.copy_of).collect::<Vec<_>>(), [None, Some(0), Some(0), Some(0)], "{:?}", r.warnings);
+    // The one 32 levels down has no parts, and the import says so and why.
+    let why = "sharedx.asm is nested too deeply";
+    assert_eq!(r.warnings.iter().chain(&imported.warnings).filter(|w| w.contains(why)).count(), 1, "{:?} {:?}", r.warnings, imported.warnings);
+    let asked = asked.lock().unwrap();
+    let count = |name: &str| asked.iter().filter(|n| *n == name).count();
+    assert_eq!((count("SHAREDX.asm"), count("BRACKET.prt"), count("LEVEL20.asm")), (2, 1, 1), "{asked:?}");
+}
+
+/// An assembly with a part at every one of forty levels opens as deep as an import's tree goes,
+/// 32 levels with the root's, and says what is left out. A subassembly read whole at the top does
+/// not go past that either where it is placed again further down.
+#[test]
+fn a_creo_assembly_nested_past_the_limit_opens_what_fits() {
+    let level = |k: usize| format!("LEVEL{k:02}");
+    let part = ("BRACKET", "prt");
+    let read = |top: Vec<u8>, last: usize, end: (&str, &str)| {
+        let mut files: Vec<_> = (1..last).map(|k| (format!("{}.asm", level(k)), members("ABSENT", [(&*level(k + 1), "asm"), part]))).collect();
+        files.push((format!("{}.asm", level(last)), members("ABSENT", [end, part])));
+        files.push(("SHAREDX.asm".into(), members("ABSENT", [part; 2])));
+        files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
+        let options = ImportOptions { siblings: Some(beside(files).0), ..ImportOptions::new("top.asm") };
+        import(&top, Format::Creo, &options).unwrap()
+    };
+    let said = |imported: &Imported, why: &str| imported.records.warnings.iter().chain(&imported.warnings).any(|w| w.contains(why));
+    // The root's part, and one of each of the levels 1 to 30, whose part is the 32nd.
+    let imported = read(members("ABSENT", [(&*level(1), "asm"), part]), 40, part);
+    assert_eq!(imported_bodies(&imported).len(), 1 + 30);
+    assert!(said(&imported, "level31.asm is nested too deeply"), "{:?} {:?}", imported.records.warnings, imported.warnings);
+    // SHAREDX's two at the top, and none of them under level 30.
+    let imported = read(members("ABSENT", [("SHAREDX", "asm"), (&*level(1), "asm")]), 30, ("SHAREDX", "asm"));
+    assert_eq!(imported_bodies(&imported).len(), 2 + 30);
+    assert!(said(&imported, "sharedx.asm is nested too deeply"), "{:?} {:?}", imported.records.warnings, imported.warnings);
+}
+
+/// A Creo file's product is named without the version number or the extension.
+#[test]
+fn a_creo_files_name_leaves_its_version_out() {
+    for (file, want) in [("plate.prt.3", "plate"), ("top.ASM.12", "top"), ("plate.prt", "plate"), ("a.b.prt", "a.b"), ("scan.3", "scan")] {
+        assert_eq!(crate::creo::stem(file).as_deref(), Some(want), "{file}");
+    }
+}
+
+/// Two subassemblies that place each other, both placed at the top: each holds the other there,
+/// whichever is read first, and only the one inside itself is left out.
+#[test]
+fn creo_subassemblies_that_place_each_other_keep_their_parts() {
+    let (siblings, _) = beside(vec![
+        ("SUBASM.asm".into(), members("ABSENT", [("SHAREDX", "asm"), ("BRACKET", "prt")])),
+        ("SHAREDX.asm".into(), members("SUBASM", [("BRACKET", "prt"); 2])),
+        ("BRACKET.prt".into(), TETRA_PRT.to_vec()),
+    ]);
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let r = import(&members("SUBASM", [("SHAREDX", "asm"), ("BRACKET", "prt")]), Format::Creo, &options).unwrap().records;
+    // SUBASM: SHAREDX's two and its own. SHAREDX: SUBASM's own and its two. And the top's own.
+    assert_eq!(r.bodies.len(), 3 + 3 + 1, "{:?}", r.warnings);
+    for name in ["subasm.asm places itself", "sharedx.asm places itself"] {
+        assert!(r.warnings.iter().any(|w| w.contains(name)), "{name}: {:?}", r.warnings);
+    }
+}
+
+/// Twenty-four assemblies in a ring, each placing the next two, are reached along tens of
+/// thousands of paths: the import ends, having read each once and at most 256 again.
+#[test]
+fn creo_assemblies_that_all_place_each_other_end() {
+    let ring = |k: usize| format!("RING_{:02}", k % 24);
+    let mut files: Vec<_> =
+        (0..24).map(|k| (format!("{}.asm", ring(k)), members("ABSENT", [(&*ring(k + 1), "asm"), (&*ring(k + 2), "asm")]))).collect();
+    files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
+    let (siblings, asked) = beside(files);
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let imported = import(&members("ABSENT", [(&*ring(0), "asm"), ("BRACKET", "prt")]), Format::Creo, &options).unwrap();
+    assert_eq!(imported.records.bodies.len(), 1, "{:?}", imported.records.warnings);
+    assert!(imported.warnings.iter().chain(&imported.records.warnings).any(|w| w.contains("places itself")), "{:?}", imported.warnings);
+    // The ring, the part and the missing file, and the reads again.
+    let asked = asked.lock().unwrap().len();
+    assert!(asked > 26 && asked <= 26 + 256, "{asked}");
+}
+
+/// With no files beside it to read (the browser), an assembly has nothing to import and says why;
+/// a part with no geometry is refused too.
+#[test]
+fn a_creo_file_with_nothing_to_read_is_refused() {
+    let e = import(MEMBERS_ASM, Format::Creo, &ImportOptions::new("top.asm")).unwrap_err();
+    assert!(matches!(&e, ExchangeError::NothingToImport(_)), "{e:?}");
+    let e = import(EMPTY_PRT, Format::Creo, &ImportOptions::new("empty.prt")).unwrap_err();
+    assert!(matches!(&e, ExchangeError::NothingToImport(_)), "{e:?}");
+}
+
+/// A part that places itself (an assembly named as its own component) is left out, not read
+/// forever.
+#[test]
+fn a_creo_assembly_that_places_itself_ends() {
+    let siblings = Siblings(std::sync::Arc::new(|_: &str, _: &str| Some(("top.asm".to_string(), MEMBERS_ASM.to_vec()))));
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let e = import(MEMBERS_ASM, Format::Creo, &options).unwrap_err();
+    assert!(matches!(&e, ExchangeError::NothingToImport(m) if m.contains("places itself")), "{e:?}");
+}
+
+/// A Creo file cut short or with its sections overwritten is refused or read, never a panic.
+#[test]
+fn a_corrupt_creo_file_is_refused() {
+    let cut = &TETRA_PRT[..TETRA_PRT.len() / 2];
+    let e = import(cut, Format::Creo, &ImportOptions::new("cut.prt")).unwrap_err();
+    assert!(matches!(e, ExchangeError::Unreadable(_) | ExchangeError::NothingToImport(_)), "{e:?}");
+    let mut garbled = TETRA_PRT.to_vec();
+    for b in garbled.iter_mut().skip(40) {
+        *b = 0xff;
+    }
+    let e = import(&garbled, Format::Creo, &ImportOptions::new("garbled.prt")).unwrap_err();
+    assert!(matches!(e, ExchangeError::Unreadable(_) | ExchangeError::NothingToImport(_)), "{e:?}");
+}
+
 /// Cut, flipped and empty files of each format are refused or read, never a panic.
 #[test]
 fn hostile_files_never_panic() {
-    let files =
-        [(Format::FreeCad, BLOCK_FCSTD.to_vec()), (Format::Rhino, BLOCK_3DM.to_vec()), (Format::Iges, box_iges()), (Format::Usd, cube_usda())];
+    let files = [
+        (Format::FreeCad, BLOCK_FCSTD.to_vec()),
+        (Format::Rhino, BLOCK_3DM.to_vec()),
+        (Format::Iges, box_iges()),
+        (Format::Usd, cube_usda()),
+        (Format::Creo, TETRA_PRT.to_vec()),
+        (Format::Creo, MEMBERS_ASM.to_vec()),
+    ];
     for (format, bytes) in files {
         let mut cases = vec![Vec::new(), bytes.iter().map(|b| !b).collect::<Vec<u8>>()];
         for cut in [1, 2, 3, 5, 8] {
@@ -325,6 +848,366 @@ fn same_bodies(a: &[(bool, usize, f64, [f64; 6])], b: &[(bool, usize, f64, [f64;
         })
 }
 
+/// `entries` as a zip archive, each stored as it is.
+fn stored_zip(entries: &[(&str, &str)]) -> Vec<u8> {
+    let crc =
+        |bytes: &[u8]| !bytes.iter().fold(!0u32, |crc, b| (0..8).fold(crc ^ u32::from(*b), |c, _| (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg())));
+    let (mut files, mut list) = (Vec::new(), Vec::new());
+    for (name, text) in entries {
+        let size = text.len() as u32;
+        // From the version needed to the length of the extra field.
+        let mut entry = [20u16, 0, 0, 0, 0x21].map(u16::to_le_bytes).concat();
+        entry.extend([crc(text.as_bytes()), size, size].map(u32::to_le_bytes).concat());
+        entry.extend([name.len() as u16, 0].map(u16::to_le_bytes).concat());
+        list.extend([&b"PK\x01\x02\x14\0"[..], &entry, &[0; 10], &(files.len() as u32).to_le_bytes(), name.as_bytes()].concat());
+        files.extend([&b"PK\x03\x04"[..], &entry, name.as_bytes(), text.as_bytes()].concat());
+    }
+    let count = (entries.len() as u16).to_le_bytes();
+    let end = [&b"PK\x05\x06\0\0\0\0"[..], &count, &count, &(list.len() as u32).to_le_bytes(), &(files.len() as u32).to_le_bytes(), &[0; 2]];
+    [files, list, end.concat()].concat()
+}
+
+/// A FreeCAD part written by hand: the cylinder of radius 5 mm about z from z = 0 up to the plane
+/// z = 10 + x, so 5√2 by 5 mm in the ellipse at its top. That ellipse is trimmed to a whole turn
+/// from the angle `start`, where the cylinder's seam and vertices are; the solid stands `up` mm
+/// higher by a placement of its own in the shape.
+fn slanted_cylinder(start: f64, up: f64) -> Vec<u8> {
+    use std::f64::consts::{FRAC_1_SQRT_2 as S, SQRT_2, TAU};
+    let (n, c) = cad_geom::det::sin_cos(start);
+    let (x, y, height, turned) = (5.0 * c, 5.0 * n, 10.0 + 5.0 * c, start + TAU);
+    let round = format!("2 0 0 0 0 0 1 {c:?} {n:?} 0 {:?} {c:?} 0 5", -n);
+    let slant = format!("{:?} 0 {S:?} {S:?} 0 {S:?} 0 1 0", -S);
+    let vertex = |z: f64| format!("Ve\n1e-07\n{x:?} {y:?} {z:?}\n0 0\n\n0101101\n*");
+    let edge = |curve: u8, from: f64, to: f64, ends: &str| format!("Ed\n 1e-07 1 1 0\n1  {curve} 0 {from:?} {to:?}\n0\n\n0101000\n{ends} *");
+    let wire = |edges: &str| format!("Wi\n\n0101100\n{edges} *");
+    let face = |surface: u8, flags: &str, wire: &str| format!("Fa\n0  1e-07 {surface} 0\n\n{flags}\n{wire} *");
+    // Each shape names those before it by their place from the end of the list, 14 to 1.
+    let shapes = [
+        vertex(0.0),
+        vertex(height),
+        edge(1, 0.0, TAU, "+14 0 -14 0"),
+        edge(2, start, turned, "+13 0 -13 0"),
+        edge(3, 0.0, height, "+14 0 -13 0"),
+        wire("+12 0"),
+        wire("+11 0"),
+        wire("+12 0 +10 0 -11 0 -10 0"),
+        face(1, "0111000", "+9 0"),
+        face(2, "0111000", "+8 0"),
+        face(3, "0101000", "+7 0"),
+        "Sh\n\n0101100\n-6 0 +5 0 +4 0 *".to_string(),
+        "So\n\n0100000\n+3 0 *".to_string(),
+        "Co\n\n1100000\n+2 1 *".to_string(),
+    ];
+    let curves = [round.clone(), format!("8 {start:?} {turned:?}\n3 0 0 10 {slant} {:?} 5", 5.0 * SQRT_2), format!("1 {x:?} {y:?} 0 0 0 1")];
+    let surfaces = ["1 0 0 0 0 0 1 1 0 0 0 1 0".to_string(), format!("1 0 0 10 {slant}"), round];
+    freecad_part(&format!("Locations 1\n1\n1 0 0 0\n0 1 0 0\n0 0 1 {up:?}"), &curves, &surfaces, &shapes)
+}
+
+/// A FreeCAD part of one stored shape, the last of `shapes`, on `curves` and `surfaces`.
+fn freecad_part(locations: &str, curves: &[String], surfaces: &[String], shapes: &[String]) -> Vec<u8> {
+    let brep = [
+        format!("\nCASCADE Topology V1, (c) Matra-Datavision\n{locations}\nCurve2ds 0\nCurves {}\n{}", curves.len(), curves.join("\n")),
+        format!("Polygon3D 0\nPolygonOnTriangulations 0\nSurfaces {}\n{}", surfaces.len(), surfaces.join("\n")),
+        format!("Triangulations 0\n\nTShapes {}\n{}\n\n+1 0 \n", shapes.len(), shapes.join("\n")),
+    ]
+    .join("\n");
+    let document = r#"<?xml version='1.0' encoding='utf-8'?>
+<Document SchemaVersion="4" ProgramVersion="0.21" FileVersion="1">
+ <Properties Count="0"></Properties>
+ <Objects Count="1"><Object type="Part::Feature" name="Cut" id="1"/></Objects>
+ <ObjectData Count="1"><Object name="Cut"><Properties Count="2">
+  <Property name="Label" type="App::PropertyString"><String value="Cut"/></Property>
+  <Property name="Shape" type="Part::PropertyPartShape"><Part file="PartShape.brp"/></Property>
+ </Properties></Object></ObjectData>
+</Document>"#;
+    stored_zip(&[("Document.xml", document), ("PartShape.brp", &brep)])
+}
+
+/// The part of [`slanted_cylinder`] with its side in two faces that meet at the angles `from` and
+/// `to`, so the ellipse at its top is in two edges, each on a part of it trimmed to run from one
+/// angle to the other. `up` places the solid that far up; `None` gives it no placement.
+fn split_slanted_cylinder(from: f64, to: f64, up: Option<f64>) -> Vec<u8> {
+    use std::f64::consts::{FRAC_1_SQRT_2 as S, SQRT_2, TAU};
+    let slant = format!("{:?} 0 {S:?} {S:?} 0 {S:?} 0 1 0", -S);
+    let round = "2 0 0 0 0 0 1 1 0 0 0 1 0 5".to_string();
+    let arcs = [[from, to], [to, from + TAU]];
+    let at = [from, to].map(|t| {
+        let (n, c) = cad_geom::det::sin_cos(t);
+        [5.0 * c, 5.0 * n, 10.0 + 5.0 * c]
+    });
+    let arc = |[a, b]: [f64; 2]| format!("8 {a:?} {b:?}\n3 0 0 10 {slant} {:?} 5", 5.0 * SQRT_2);
+    let rise = |[x, y, _]: [f64; 3]| format!("1 {x:?} {y:?} 0 0 0 1");
+    let curves = [round.clone(), arc(arcs[0]), arc(arcs[1]), rise(at[0]), rise(at[1])];
+    let surfaces = ["1 0 0 0 0 0 1 1 0 0 0 1 0".to_string(), format!("1 0 0 10 {slant}"), round];
+    let count = if up.is_some() { 21 } else { 20 };
+    // The shapes used, each with its side, by their places in the list from 0: a shape names
+    // another by its place from the end.
+    let uses = |of: &[(char, usize)]| of.iter().map(|(side, i)| format!("{side}{} 0 ", count - i)).collect::<String>() + "*";
+    let vertex = |[x, y, _]: [f64; 3], z: f64| format!("Ve\n1e-07\n{x:?} {y:?} {z:?}\n0 0\n\n0101101\n*");
+    let edge = |curve: u8, [a, b]: [f64; 2], start, end| {
+        format!("Ed\n 1e-07 1 1 0\n1  {curve} 0 {a:?} {b:?}\n0\n\n0101000\n{}", uses(&[('+', start), ('-', end)]))
+    };
+    let wire = |of: &[(char, usize)]| format!("Wi\n\n0101100\n{}", uses(of));
+    let face = |surface: u8, wire| format!("Fa\n0  1e-07 {surface} 0\n\n0101000\n{}", uses(&[('+', wire)]));
+    let mut shapes = vec![
+        // 0 to 3: the vertices at `from` and `to`, below and above.
+        vertex(at[0], 0.0),
+        vertex(at[1], 0.0),
+        vertex(at[0], at[0][2]),
+        vertex(at[1], at[1][2]),
+        // 4 to 9: the two arcs below, the two above, the rises at `from` and `to`.
+        edge(1, arcs[0], 0, 1),
+        edge(1, arcs[1], 1, 0),
+        edge(2, arcs[0], 2, 3),
+        edge(3, arcs[1], 3, 2),
+        edge(4, [0.0, at[0][2]], 0, 2),
+        edge(5, [0.0, at[1][2]], 1, 3),
+        // 10 to 17: the wires of the bottom, the top and the two sides, then their faces.
+        wire(&[('+', 4), ('+', 5)]),
+        wire(&[('+', 6), ('+', 7)]),
+        wire(&[('+', 4), ('+', 9), ('-', 6), ('-', 8)]),
+        wire(&[('+', 5), ('+', 8), ('-', 7), ('-', 9)]),
+        face(1, 10),
+        face(2, 11),
+        face(3, 12),
+        face(3, 13),
+        format!("Sh\n\n0101100\n{}", uses(&[('-', 14), ('+', 15), ('+', 16), ('+', 17)])),
+        format!("So\n\n0100000\n{}", uses(&[('+', 18)])),
+    ];
+    let Some(up) = up else { return freecad_part("Locations 0", &curves, &surfaces, &shapes) };
+    shapes.push("Co\n\n1100000\n+2 1 *".to_string());
+    freecad_part(&format!("Locations 1\n1\n1 0 0 0\n0 1 0 0\n0 0 1 {up:?}"), &curves, &surfaces, &shapes)
+}
+
+/// A solid with an edge on an ellipse trimmed to start anywhere comes in whole by both routes
+/// (#43878): three faces and 250π mm³ (the plane at its top is 10 mm up on average), from z = 0 to
+/// 15, moved up with the solid's own placement. The trims start on the ellipse's axes, one ulp
+/// off them (where cadmpeg no longer states the ellipse as one) and between them.
+#[test]
+fn a_freecad_solid_with_a_trimmed_ellipse_edge_is_whole() {
+    use std::f64::consts::PI;
+    for start in [0.0, PI, PI.next_up(), 0.5, PI / 2.0, 2.5] {
+        for up in [0.0, 20.0] {
+            let what = format!("trimmed from {start:?}, {up} mm up");
+            let file = slanted_cylinder(start, up);
+            assert_slanted_cylinder(&file, 3, up, &what);
+        }
+    }
+}
+
+/// `file`, the slanted cylinder `up` mm up, comes in as one closed solid by both routes: `faces`
+/// faces and 250π mm³ (the plane at its top is 10 mm up on average), from z = `up` to 15 above it.
+fn assert_slanted_cylinder(file: &[u8], faces: usize, up: f64, what: &str) {
+    use std::f64::consts::PI;
+    let (step, losses) = staged::restate_as_step("cut.FCStd", file, DEFAULT_MAX_BYTES).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let (records, warnings) = by_records(&neutral(file, "cut.FCStd"));
+    let routes = [("STEP", solidcraft_kernel::step_import(&step).map_err(|e| e.to_string()), losses), ("records", records, warnings)];
+    for (route, imported, notes) in routes {
+        let bodies = built(&imported.unwrap_or_else(|e| panic!("{what}, {route}: {e} {notes:?}")));
+        let [(true, count, volume, bbox)] = bodies.as_slice() else { panic!("{what}, {route}: {bodies:?} {notes:?}") };
+        assert_eq!(*count, faces, "{what}, {route}: {notes:?}");
+        assert!((volume - 250.0 * PI).abs() < 1e-6 * 250.0 * PI, "{what}, {route}: {volume}");
+        assert!((bbox[2] - up).abs() < 1e-6 && (bbox[5] - up - 15.0).abs() < 1e-3, "{what}, {route}: {bbox:?}");
+        assert!(!notes.iter().any(|n| n.contains("unsupported") || n.contains("ellipse")), "{what}, {route}: {notes:?}");
+    }
+}
+
+/// So does one whose ellipse is in two edges, each a part of a turn, placed or not. cadmpeg takes
+/// an edge of less than a turn on an ellipse only when it starts within the first turn from the
+/// major axis, and refuses the file otherwise. The first arcs start in each quarter turn, and on
+/// each axis, where rounding may put the start a little before it.
+#[test]
+fn a_freecad_solid_with_part_of_an_ellipse_for_an_edge_is_whole() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    for [from, to] in [[0.5, 2.0], [2.0, 3.5], [4.0, 5.0], [5.0, 6.5], [0.0, 1.0], [FRAC_PI_2, PI], [PI.next_up(), 4.0], [3.0 * FRAC_PI_2, 6.0]] {
+        for up in [None, Some(0.0), Some(20.0)] {
+            let file = split_slanted_cylinder(from, to, up);
+            assert_slanted_cylinder(&file, 4, up.unwrap_or(0.0), &format!("in two at {from:?} and {to:?}, placed {up:?}"));
+        }
+    }
+}
+
+/// A box in a hand-written FreeCAD file: its size (mm) along x, y and z, and where its least corner is.
+type PlacedBox = ([f64; 3], [f64; 3]);
+
+/// An object of a hand-written FreeCAD file: its name and type, the objects in its `Group`,
+/// whether FreeCAD shows it, and the boxes its shape holds.
+type StoredObject<'a> = (&'a str, &'a str, &'a [&'a str], bool, &'a [PlacedBox]);
+
+/// `boxes` as the shape text FreeCAD stores: each a solid at the origin with a placement of its
+/// own, one alone or all in a compound (`together`), as a storey keeps its members' shapes.
+fn stored_boxes(boxes: &[PlacedBox], together: bool) -> String {
+    let count = 34 * boxes.len() + usize::from(together);
+    // The shapes used, each with its side, by their places in the list from 0: a shape names
+    // another by its place from the end.
+    let uses = |of: &[(char, usize)]| of.iter().map(|(side, i)| format!("{side}{} 0 ", count - i)).collect::<String>() + "*";
+    let along = |axis: usize| ["1 0 0", "0 1 0", "0 0 1"][axis % 3];
+    let (mut locations, mut curves, mut surfaces, mut shapes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (n, (size, at)) in boxes.iter().enumerate() {
+        locations.push(format!("1\n1 0 0 {:?}\n0 1 0 {:?}\n0 0 1 {:?}", at[0], at[1], at[2]));
+        // The box's 8 corners, 12 edges (4 along each axis), 6 wires, 6 faces, shell and solid.
+        let (corner, edge, wire, face, shell) = (34 * n, 34 * n + 8, 34 * n + 20, 34 * n + 26, 34 * n + 32);
+        let point = |i: usize| std::array::from_fn::<f64, 3, _>(|axis| if (i >> axis) & 1 == 1 { size[axis] } else { 0.0 });
+        for i in 0..8 {
+            let [x, y, z] = point(i);
+            shapes.push(format!("Ve\n1e-07\n{x:?} {y:?} {z:?}\n0 0\n\n0101101\n*"));
+        }
+        for (axis, length) in size.iter().enumerate() {
+            for i in 0..4 {
+                let from = ((i & 1) << ((axis + 1) % 3)) | ((i >> 1) << ((axis + 2) % 3));
+                let [x, y, z] = point(from);
+                curves.push(format!("1 {x:?} {y:?} {z:?} {}", along(axis)));
+                let ends = uses(&[('+', corner + from), ('-', corner + (from | (1 << axis)))]);
+                shapes.push(format!("Ed\n 1e-07 1 1 0\n1  {} 0 0 {length:?}\n0\n\n0101000\n{ends}", curves.len()));
+            }
+        }
+        // The two faces across each axis, their wires turning about it.
+        let sides = (0..3).flat_map(|axis| [(axis, 0), (axis, 1)]);
+        for (axis, side) in sides.clone() {
+            let (u, v) = (edge + (axis + 1) % 3 * 4, edge + (axis + 2) % 3 * 4);
+            shapes.push(format!("Wi\n\n0101100\n{}", uses(&[('+', u + 2 * side), ('+', v + side + 2), ('-', u + 1 + 2 * side), ('-', v + side)])));
+        }
+        for (i, (axis, side)) in sides.enumerate() {
+            let [x, y, z] = point(side << axis);
+            surfaces.push(format!("1 {x:?} {y:?} {z:?} {} {} {}", along(axis), along(axis + 1), along(axis + 2)));
+            shapes.push(format!("Fa\n0  1e-07 {} 0\n\n0101000\n{}", surfaces.len(), uses(&[('+', wire + i)])));
+        }
+        let faces: Vec<(char, usize)> = (0..6).map(|i| (if i % 2 == 0 { '-' } else { '+' }, face + i)).collect();
+        shapes.push(format!("Sh\n\n0101100\n{}", uses(&faces)));
+        shapes.push(format!("So\n\n0100000\n{}", uses(&[('+', shell)])));
+    }
+    if together {
+        let solids: String = (0..boxes.len()).map(|n| format!("+{} {} ", count - (34 * n + 33), n + 1)).collect();
+        shapes.push(format!("Co\n\n1100000\n{solids}*"));
+    }
+    [
+        format!("\nCASCADE Topology V1, (c) Matra-Datavision\nLocations {}\n{}", locations.len(), locations.join("\n")),
+        format!("Curve2ds 0\nCurves {}\n{}\nPolygon3D 0\nPolygonOnTriangulations 0", curves.len(), curves.join("\n")),
+        format!("Surfaces {}\n{}\nTriangulations 0\n", surfaces.len(), surfaces.join("\n")),
+        format!("TShapes {count}\n{}\n\n+1 {} \n", shapes.join("\n"), usize::from(!together)),
+    ]
+    .join("\n")
+}
+
+/// A FreeCAD file of `objects`, saved with its window open, so it says which are shown.
+fn freecad_file(objects: &[StoredObject<'_>]) -> Vec<u8> {
+    let (mut list, mut data, mut views, mut shapes) = (String::new(), String::new(), String::new(), Vec::new());
+    for (name, kind, holds, shown, boxes) in objects {
+        list += &format!("<Object type=\"{kind}\" name=\"{name}\"/>");
+        let links: String = holds.iter().map(|held| format!("<Link value=\"{held}\"/>")).collect();
+        let mut properties = vec![format!(
+            "<Property name=\"Group\" type=\"App::PropertyLinkList\"><LinkList count=\"{}\">{links}</LinkList></Property>",
+            holds.len()
+        )];
+        if !boxes.is_empty() {
+            let entry = format!("Shape{}.brp", shapes.len());
+            properties.push(format!("<Property name=\"Shape\" type=\"Part::PropertyPartShape\"><Part file=\"{entry}\"/></Property>"));
+            shapes.push((entry, stored_boxes(boxes, *kind == "App::GeometryPython")));
+        }
+        data += &format!("<Object name=\"{name}\"><Properties Count=\"{}\">{}</Properties></Object>", properties.len(), properties.concat());
+        views += &format!(
+            "<ViewProvider name=\"{name}\"><Properties Count=\"1\"><Property name=\"Visibility\" type=\"App::PropertyBool\"><Bool value=\"{shown}\"/></Property></Properties></ViewProvider>"
+        );
+    }
+    let count = objects.len();
+    let document = format!(
+        "<Document SchemaVersion=\"4\" ProgramVersion=\"0.21\" FileVersion=\"1\"><Properties Count=\"0\"></Properties><Objects Count=\"{count}\">{list}</Objects><ObjectData Count=\"{count}\">{data}</ObjectData></Document>"
+    );
+    let gui =
+        format!("<Document SchemaVersion=\"1\"><ViewProviderData Count=\"{count}\">{views}</ViewProviderData><Camera settings=\"\"/></Document>");
+    let mut entries = vec![("Document.xml", document.as_str()), ("GuiDocument.xml", gui.as_str())];
+    entries.extend(shapes.iter().map(|(name, text)| (name.as_str(), text.as_str())));
+    stored_zip(&entries)
+}
+
+/// `file` comes in by both routes with the boxes `expected` shown and no other body, each whole.
+fn assert_shown_boxes(file: &[u8], expected: &[PlacedBox], what: &str) {
+    let (step, _) = staged::restate_as_step("house.FCStd", file, DEFAULT_MAX_BYTES).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let imported = import(file, Format::FreeCad, &ImportOptions::new("house.FCStd")).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let mut boxes: Vec<(f64, [f64; 6])> = expected
+        .iter()
+        .map(|(size, at)| (size.iter().product(), std::array::from_fn(|i| if i < 3 { at[i] } else { at[i - 3] + size[i - 3] })))
+        .collect();
+    boxes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.partial_cmp(&b.1).unwrap()));
+    let expected: Vec<(bool, usize, f64, [f64; 6])> = boxes.into_iter().map(|(volume, bbox)| (true, 6, volume, bbox)).collect();
+    for (route, read) in [("STEP", solidcraft_kernel::step_import(&step)), ("records", solidcraft_kernel::records_import(&imported.records))] {
+        let mut read = read.unwrap_or_else(|e| panic!("{what}, {route}: {e}"));
+        read.bodies.retain(|b| !b.hidden);
+        let shown = built(&read);
+        assert!(same_bodies(&shown, &expected), "{what}, {route}: {shown:?}, not {expected:?}");
+    }
+}
+
+const WALL: PlacedBox = ([40.0, 2.0, 25.0], [100.0, 0.0, 0.0]);
+const SIDE: PlacedBox = ([2.0, 30.0, 25.0], [100.0, 2.0, 0.0]);
+
+/// A FreeCAD storey keeps a shape of all its members' together, and a building one of its storeys',
+/// both shown beside the members' own (#45427). Each wall comes in once, whether its storey holds
+/// it or a plain group in the storey does, and what the user hid, a wall in a shown storey and a
+/// whole storey, stays hidden.
+#[test]
+fn a_freecad_building_brings_each_wall_in_once() {
+    const PARTITION: PlacedBox = ([20.0, 2.0, 25.0], [102.0, 15.0, 0.0]);
+    const CRATE: PlacedBox = ([5.0, 5.0, 5.0], [110.0, 5.0, 25.0]);
+    const SHED: PlacedBox = ([10.0, 10.0, 10.0], [200.0, 0.0, 0.0]);
+    let file = freecad_file(&[
+        ("Wall", "Part::FeaturePython", &[], true, &[WALL]),
+        ("Side", "Part::FeaturePython", &[], true, &[SIDE]),
+        ("Partition", "Part::FeaturePython", &[], false, &[PARTITION]),
+        ("Crate", "Part::FeaturePython", &[], false, &[CRATE]),
+        ("Shed", "Part::FeaturePython", &[], true, &[SHED]),
+        ("Sides", "App::DocumentObjectGroup", &["Side"], true, &[]),
+        ("Floor", "App::GeometryPython", &["Wall", "Sides", "Partition"], true, &[WALL, SIDE, PARTITION]),
+        ("Attic", "App::GeometryPython", &["Crate"], false, &[CRATE]),
+        ("House", "App::GeometryPython", &["Floor", "Attic"], true, &[WALL, SIDE, PARTITION, CRATE]),
+    ]);
+    assert_shown_boxes(&file, &[WALL, SIDE, SHED], "a building");
+}
+
+/// A solid of a storey's shape that no member has comes in, once, and only that one: where the
+/// members are not in the file (its building's shape repeats the storey's then), where a wall moved
+/// or grew since the storey was brought up to date, and where a member stores no shape itself, as
+/// an array of beams does in FreeCAD's own BIM example.
+#[test]
+fn a_freecad_storey_keeps_the_solids_only_it_has() {
+    let part = "Part::FeaturePython";
+    let storey = "App::GeometryPython";
+    let alone = freecad_file(&[("Floor", storey, &[], true, &[WALL, SIDE]), ("House", storey, &["Floor"], true, &[WALL, SIDE])]);
+    assert_shown_boxes(&alone, &[WALL, SIDE], "a storey without its members");
+    let (size, at) = WALL;
+    let moved = (size, [at[0], at[1] + 0.001, at[2]]);
+    let grown = ([size[0], size[1], size[2] + 0.001], at);
+    for (before, what) in [(moved, "a wall moved"), (grown, "a wall grown")] {
+        // The storey's shape is of before the change; the building's is of the wall as it is.
+        let file = freecad_file(&[
+            ("Wall", part, &[], true, &[WALL]),
+            ("Side", part, &[], true, &[SIDE]),
+            ("Floor", storey, &["Wall", "Side"], true, &[before, SIDE]),
+            ("House", storey, &["Floor"], true, &[WALL, SIDE]),
+        ]);
+        assert_shown_boxes(&file, &[WALL, SIDE, before], what);
+    }
+    const BEAM: PlacedBox = ([2.0, 2.0, 40.0], [150.0, 0.0, 0.0]);
+    let array = freecad_file(&[
+        ("Wall", part, &[], true, &[WALL]),
+        ("Side", part, &[], false, &[SIDE]),
+        ("Beams", part, &[], true, &[]),
+        ("Roof", storey, &["Wall", "Side", "Beams"], true, &[WALL, BEAM, SIDE]),
+        ("House", storey, &["Roof"], true, &[WALL, BEAM, SIDE]),
+    ]);
+    assert_shown_boxes(&array, &[WALL, BEAM], "beams only the storey has, beside a hidden wall");
+}
+
+/// A member is found by its name whatever letters that has, and storeys that hold each other, as in
+/// a damaged file, are not taken for copies of each other, which would leave nothing.
+#[test]
+fn a_freecad_storeys_members_are_found_by_name() {
+    let named = freecad_file(&[("Mür", "Part::FeaturePython", &[], true, &[WALL]), ("Étage", "App::GeometryPython", &["Mür"], true, &[WALL])]);
+    assert_shown_boxes(&named, &[WALL], "names outside ASCII");
+    let circle = freecad_file(&[("A", "App::GeometryPython", &["B"], true, &[WALL]), ("B", "App::GeometryPython", &["A"], true, &[WALL])]);
+    assert_shown_boxes(&circle, &[WALL, WALL], "two storeys that hold each other");
+}
+
 /// The parts compared between the two routes: every FreeCAD and Rhino fixture, and every
 /// step-conformance part decoded by cadmpeg's STEP decoder (as the cadmpeg STEP reader reads it),
 /// and the import kernel cases whose surfaces the records once read differently
@@ -440,10 +1323,11 @@ fn kernel_cases_read_into_records_build_their_expected_bodies() {
 
 /// What the STEP route does with what the records leave out, each with the reason. A body placed
 /// by a mirror: cadmpeg 0.7.1's STEP writer writes the reflected placement, so that route places
-/// it, while the records leave it out. An elliptical cone: the writer writes a circular cone, its
-/// ratio dropped, so the body comes in as if the cone were round.
+/// it, while the records leave it out. An elliptical cone: cadmpeg 0.7.12's STEP writer writes it
+/// exactly, as a rational B-spline surface (0.7.3's wrote a circular cone, its ratio dropped),
+/// while the records leave out its face.
 #[test]
-fn what_the_records_leave_out_the_step_route_imported_wrongly() {
+fn what_the_records_leave_out_by_the_step_route() {
     // The 10 × 20 × 30 mm block, mirrored in x and moved 100 mm along it: it belongs at x 90..100.
     let mut ir = neutral(BLOCK_FCSTD, "block.FCStd");
     for b in &mut ir.geometry.bodies {
@@ -478,7 +1362,10 @@ fn what_the_records_leave_out_the_step_route_imported_wrongly() {
     assert!(halve_ratio(&mut json) > 0, "a cone in the model");
     let ir: cadmpeg_ir::document::CadIr = serde_json::from_value(json).unwrap();
     let (old, _) = by_step_text(&ir);
-    assert!(same_bodies(&built(&old.unwrap()), &round), "the STEP route imported the elliptical cone as the round one");
+    // Its edges are still the round cone's circles, which the elliptical cone does not hold: the
+    // body is not whole. Read as the round knob, as before cadmpeg 0.7.12, it was.
+    let old = built(&old.unwrap());
+    assert!(round.iter().all(|b| b.0) && old.iter().all(|b| !b.0), "the elliptical cone is not read as the round one: {old:?} vs {round:?}");
     let (_, warnings) = by_records(&ir);
     assert!(warnings.iter().any(|w| w.contains("an elliptical cone")), "{warnings:?}");
 }

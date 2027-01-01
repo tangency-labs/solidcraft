@@ -136,6 +136,7 @@ impl Tokens {
             sketch_palette_alpha: 0.96,
             sketch_mode_tint: 0.12,
             sketch_footer_icon_size: 15.0,
+            weight_ring_radius: 24.0,
             font_section_tracking: 0.04,
             app_bar: Color32::from_rgb(52, 56, 64),
             app_bar_separator: Color32::from_rgb(136, 145, 160),
@@ -192,6 +193,7 @@ impl Tokens {
             sel_profile_edge: Color32::from_rgb(47, 109, 198),
             hover_profile: Color32::from_rgba_unmultiplied_const(75, 129, 253, 48),
             hover_profile_edge: Color32::from_rgb(75, 129, 253),
+            weld_lit: Color32::from_rgba_unmultiplied_const(255, 214, 10, 150),
             sel_vertex: Color32::from_rgb(70, 110, 170),
             origin_plane: Color32::from_rgba_unmultiplied_const(249, 184, 134, 94),
             origin_plane_edge: Color32::from_rgba_unmultiplied_const(214, 140, 84, 200),
@@ -376,6 +378,7 @@ impl Tokens {
         t.sketch_palette_alpha = 0.96;
         t.sketch_mode_tint = 0.12;
         t.sketch_footer_icon_size = 15.0;
+        t.weight_ring_radius = 24.0;
         t.font_section_tracking = 0.04;
         t.file_dim = Color32::from_rgb(180, 187, 200);
         t.file_recovery_well = Color32::from_rgb(92, 68, 32);
@@ -476,10 +479,10 @@ impl Tokens {
         t.viewport_bottom = Color32::from_rgb(46, 52, 64);
         t.grid = Color32::from_rgb(59, 65, 76);
         t.grid_major = Color32::from_rgb(73, 79, 90);
-        t.body = Color32::from_rgb(152, 156, 162);
+        t.body = Color32::from_rgb(170, 174, 181);
         t.body_edge = Color32::from_rgb(16, 16, 18);
         t.isoparm = Color32::from_rgb(84, 86, 90);
-        t.sketch = Color32::from_rgb(92, 150, 255);
+        t.sketch = Color32::from_rgb(64, 130, 255);
         t.sketch_fixed = Color32::from_rgb(232, 234, 238);
         t.sketch_halo = Color32::from_rgb(28, 32, 40);
         t.sketch_point = Color32::from_rgb(232, 234, 238);
@@ -490,7 +493,7 @@ impl Tokens {
         // grey-violet), apart from the blue and white curves for every colour vision mode (#7861).
         t.dimension = Color32::from_rgb(174, 162, 199);
         t.dimension_driven = Color32::from_rgb(137, 127, 156);
-        t.sketch_point_free = Color32::from_rgb(92, 150, 255);
+        t.sketch_point_free = Color32::from_rgb(64, 130, 255);
         t.profile_fill = Color32::from_rgba_unmultiplied_const(120, 150, 200, 40);
         t.dialog_bg = Color32::from_rgb(39, 43, 52);
         t.dialog_border = Color32::from_rgb(63, 69, 82);

@@ -45,7 +45,16 @@ fn failed(rows: &[PointRow], st: &ModelState, welds: &[WeldRecord]) -> Vec<Strin
 }
 
 fn record(number: u32, settings: &WeldSettings) -> WeldRecord {
-    WeldRecord { id: u64::from(number) + 100, number, label: None, settings: settings.clone(), symbol: None, symbol_place: None }
+    WeldRecord {
+        id: u64::from(number) + 100,
+        number,
+        label: None,
+        settings: settings.clone(),
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    }
 }
 
 #[test]
@@ -105,9 +114,9 @@ fn a_point_or_a_sheet_that_does_not_fit_is_the_rows_error() {
     // under the block the point is on two bodies: the file has to say which is the top sheet
     let both = with(None, &[], [80.0, 30.0, 3.0]);
     assert!(both[0].starts_with("row 7, `top_sheet`: the point is on 2 bodies") && both[0].contains(&block), "{both:?}");
-    // the bottom sheet's outer face has nothing under it along its own way in... but the stack above
+    // weld playground: a spot on a sheet with none under it is its mark on that sheet, not refused
     let lone = with(Some(&far), &[], [350.0, 30.0, 1.0]);
-    assert!(lone[0].contains("no sheet found under the spot"), "the builder's own words: {lone:?}");
+    assert!(lone.is_empty(), "{lone:?}");
 }
 
 #[test]

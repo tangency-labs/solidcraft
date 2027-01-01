@@ -127,16 +127,53 @@ fn each_export_replaces_the_file_atomically() {
     let mut s = plate();
     save(&mut s, "file.save_as", json!({"path": design}));
     // A writer `file.export` refuses: the export fails before anything replaces the file.
-    let failed = super::export_beside(&mut s, &design, &["step"], Some("no-such-writer"));
+    let failed = super::export_beside(&mut s, &design, &["step"], Some("no-such-writer"), None);
     assert_eq!(failed.len(), 1);
     assert!(failed[0].error.is_some(), "{failed:?}");
     assert_eq!(std::fs::read(&step).unwrap_or_default(), b"a good STEP file from before");
     assert_eq!(names(&dir), ["part.sc", "part.step"]);
-    let written = super::export_beside(&mut s, &design, &["step"], None);
+    let written = super::export_beside(&mut s, &design, &["step"], None, None);
     assert_eq!(written[0].error, None);
     let text = std::fs::read_to_string(&step).unwrap_or_default();
     assert!(text.starts_with("ISO-10303-21;") && text.trim_end().ends_with("END-ISO-10303-21;"), "{text}");
     assert_eq!(names(&dir), ["part.sc", "part.step"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The triangle count in a binary STL's header.
+fn stl_triangles(path: &Path) -> u32 {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{e}"));
+    bytes.get(80..84).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).unwrap_or_default()
+}
+
+/// The triangles of a 3MF, read back as a mesh.
+fn triangles_3mf(path: &Path) -> usize {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{e}"));
+    let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    objects.iter().map(|o| o.triangles.len()).sum()
+}
+
+/// `compact` flat faces reach the STL and the 3MF, a box as 12 triangles in each; left out, both
+/// are shaped, as `file.export` writes them. STEP has no such choice and is written either way.
+#[test]
+fn compact_flat_faces_reach_the_meshes_and_not_step() {
+    let dir = folder("flat-faces");
+    let design = dir.join("part.sc").to_string_lossy().into_owned();
+    let mut s = plate();
+    save(&mut s, "file.save_as", json!({"path": design}));
+    let mut write = |flat_faces: Option<&str>| {
+        let written = super::export_beside(&mut s, &design, &["stl", "3mf", "step"], None, flat_faces);
+        assert_eq!(written.len(), 3, "{written:?}");
+        assert!(written.iter().all(|w| w.error.is_none()), "{written:?}");
+        let step = std::fs::read_to_string(dir.join("part.step")).unwrap_or_default();
+        assert!(step.starts_with("ISO-10303-21;"), "{flat_faces:?}");
+        (stl_triangles(&dir.join("part.stl")), triangles_3mf(&dir.join("part.3mf")))
+    };
+    let shaped = write(None);
+    assert!(shaped.0 > 12 && shaped.1 > 12, "{shaped:?}");
+    assert_eq!(write(Some("shaped")), shaped, "shaped is the default");
+    // Six rectangles, two triangles each.
+    assert_eq!(write(Some("compact")), (12, 12));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -232,4 +269,68 @@ fn a_design_name_with_a_dot_keeps_it_in_the_export_names() {
     }
     assert_eq!(names(&dir), ["rev 1.2", "rev 1.2.stl", "rev 1.3", "rev 1.3.stl"]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design saved on a network share gets its exports in that same folder, and only there: a
+/// plain file name, never another folder or share, a device name or an alternate data stream.
+#[test]
+fn beside_a_design_on_a_share_only_its_own_folder_is_written() {
+    let refused = |design: &str, path: &str| super::destination_refusal(design, path).is_some();
+    for design in [
+        r"\\STORAGE\NAS-CAD-Files\Solid Craft\Test\Test.sc",
+        "//storage/share/Test.sc",
+        r"\\?\UNC\storage\share\Test.sc",
+        r"Z:\Test\Test.sc",
+        r"\\?\C:\Test\Test.sc",
+    ] {
+        for format in ["stl", "3mf", "step"] {
+            let path = super::sibling_path(design, format);
+            assert!(!refused(design, &path), "{design} -> {path}");
+        }
+    }
+    let design = r"\\storage\share\job\part.sc";
+    for path in [
+        r"\\storage\share\part.step",
+        r"\\storage\share\job\sub\part.step",
+        r"\\storage\share\job\..\part.step",
+        r"\\storage\share\job\..",
+        r"\\storage\share\job\",
+        r"\\storage\other\job\part.step",
+        r"\\elsewhere\share\job\part.step",
+        r"\\?\UNC\elsewhere\share\job\part.step",
+        r"\\storage\share\job\NUL.step",
+        r"\\storage\share\job\con.stl",
+        r"\\storage\share\job\part.sc:stream.step",
+        r"\\.\pipe\part.step",
+        r"C:\job\part.step",
+    ] {
+        assert!(refused(design, path), "{path}");
+    }
+    // A design on this computer never has an export sent out, and a device name is never written.
+    assert!(refused(r"C:\job\part.sc", r"\\storage\share\job\part.step"));
+    assert!(refused(r"C:\job\NUL.sc", r"C:\job\NUL.step"));
+    assert!(refused(r"\\.\pipe\part.sc", r"\\.\pipe\part.step"));
+}
+
+/// The whole save on a share (on Unix `//folder/...` reads as one and is a local folder): the
+/// exports are written, and a link at an export's name is left alone with its target.
+#[cfg(unix)]
+#[test]
+fn a_save_to_a_share_writes_its_exports_and_follows_no_link_there() {
+    let dir = folder("share");
+    let away = folder("share-away");
+    let target = away.join("kept.stl");
+    std::fs::write(&target, b"someone else's file").unwrap_or_else(|e| panic!("{e}"));
+    std::os::unix::fs::symlink(&target, dir.join("part.stl")).unwrap_or_else(|e| panic!("{e}"));
+    let design = format!("/{}", dir.join("part.sc").to_string_lossy());
+    let mut s = plate();
+    let reply = save(&mut s, "file.save_as", json!({"path": design, "also_export": ["stl", "step"]}));
+    let error = reply["also_exported"][0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("a link on the network location"), "{reply}");
+    assert!(reply["also_exported"][1].get("error").is_none(), "{reply}");
+    assert!(dir.join("part.step").is_file(), "{reply}");
+    assert_eq!(std::fs::read(&target).unwrap_or_default(), b"someone else's file");
+    assert_eq!(names(&dir), ["part.sc", "part.step", "part.stl"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&away);
 }
