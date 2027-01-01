@@ -512,6 +512,15 @@ fn bored_out(q: f64, c: f64, beside: f64) -> f64 {
     (0..steps).map(strip).sum()
 }
 
+/// The names of the faces on a ball, each once.
+fn dome_names(s: &Session) -> std::collections::BTreeSet<String> {
+    use solidcraft_doc::kernel::{FaceSurface, FaceSurfaceKind, face_surface_kind};
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(&state.bodies[0]);
+    let on_ball = |f: &usize| matches!(face_surface_kind(&state.bodies[0].body, *f), FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }));
+    (0..names.len()).filter(on_ball).map(|f| names[f].clone()).collect()
+}
+
 /// Pins of radius 4 closed by a half ball, with a hole across their side and the dome split beside
 /// its middle, open at both parts of the dome (#46240). The first six were refused
 /// though 0.79.0 builds them; the last three came out without the rim of the dome, with no message.
@@ -521,7 +530,6 @@ fn bored_out(q: f64, c: f64, beside: f64) -> f64 {
 /// dome; less the hole in the pin, and with what the hole grown by the wall keeps of the hollow.
 #[test]
 fn a_pin_with_a_hole_across_and_its_dome_split_beside_the_middle_is_shelled() {
-    use solidcraft_doc::kernel::{FaceSurface, FaceSurfaceKind, face_surface_kind};
     // height, the hole's start, direction and radius, across the split, its distance, the wall
     for (height, base, along, hole, across, off, wall) in [
         (
@@ -603,17 +611,16 @@ fn a_pin_with_a_hole_across_and_its_dome_split_beside_the_middle_is_shelled() {
         run(&mut s, "solid.cylinder", json!({"base": base, "axis": [along[0], along[1], 0.0], "radius": hole, "height": 38, "operation": "cut"}));
         let plane = json!({"origin": [off * across[0], off * across[1], 0.0], "normal": [across[0], across[1], 0.0]});
         run(&mut s, "solid.split_face", json!({"faces": [one], "body": "P", "plane": plane}));
+        let halves = dome_names(&s);
+        assert_eq!(halves.len(), 2, "the dome in two halves");
         run(&mut s, "solid.shell", json!({"faces": [one, other], "thickness": wall, "body": "P"}));
         let (pi, inner) = (std::f64::consts::PI, 4.0_f64 - wall);
         let h = (16.0 - inner * inner).sqrt();
         let beside = along[0] * base[1] - along[1] * base[0];
         let whole = pi * (16.0 * height - inner * inner * (height - wall)) + 2.0 * pi * h * h * h / 3.0;
         check(&s, whole - bored_out(hole, 4.0, beside) + bored_out(hole + wall, inner, beside));
-        // the split stays: what is left of the dome is no single face
-        let b = &s.model.state().bodies[0].body;
-        let dome = (0..b.face_count()).filter(|&f| matches!(face_surface_kind(b, f), FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. })));
-        let left = dome.count();
-        assert!(left >= 2, "{left} faces left of the dome, split at {off}, wall {wall}");
+        // the split stays, and what is left of each half keeps its name
+        assert_eq!(dome_names(&s), halves, "split at {off}, wall {wall}");
     }
 }
 
