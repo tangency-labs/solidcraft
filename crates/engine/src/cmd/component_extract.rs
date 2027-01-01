@@ -273,6 +273,7 @@ fn prune_params(doc: &mut Document) {
                 false => references(&key.value),
             });
         }
+        used.extend(doc.measurements.iter().filter_map(|m| m.cut.as_ref()).flat_map(|cut| references(&cut.offset)));
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
         // A quantity and a built part number name parameters too.
         for m in std::iter::once(&doc.metadata).chain(doc.components.iter().map(|c| &c.metadata)) {
@@ -7188,6 +7189,89 @@ mod tests {
             run(&mut s, "component.break_link", json!({"component": unit}));
             check(&mut s, "the link broken");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The block is at the design's root and the face or edge its cut follows is of a post in the
+    /// component: the plane follows the post into a linked design, whether its components are kept or not, and out of
+    /// it. The block is 20 × 10 mm up to z = 40 and 10 × 10 mm above; the top of the post is at z = 35,
+    /// and at z = 45 once the unit is 10 mm higher.
+    #[test]
+    fn a_kept_cut_follows_a_face_into_a_link_and_back() {
+        fn check(s: &mut Session, want: [f64; 3], when: &str) {
+            let rows = run(s, "measurement.list", json!({}))["measurements"].as_array().cloned().unwrap();
+            let same = |(row, want): (&Value, f64)| row["mm2"].as_f64().is_some_and(|v| (v - want).abs() < 1e-6);
+            assert!(rows.len() == 3 && rows.iter().zip(want).all(same), "{when}: {rows:?}");
+        }
+        let dir = folder("kept-cut-on-a-face-in-a-link");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 50, 0], "length": 20, "width": 10, "height": 40, "body_name": "Block"}));
+        let top = json!({"corner": [0, 50, 40], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Block"]});
+        run(&mut s, "solid.box", top);
+        let unit = run(&mut s, "component.create", json!({"name": "Unit", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "Base"}));
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new_body", "body_name": "Post"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 30], "capture": true}));
+        let (face, upright) = {
+            let body = s.model.state().body("Post").unwrap().body.clone();
+            let top = |i: &usize| body.face_plane(*i).is_some_and(|p| p.normal().z > 0.5);
+            let upright = |e: &usize| solidcraft_kernel::edge_middle(&body, *e).unwrap().is_some_and(|p| (p.z - 2.5).abs() < 1e-9);
+            ((0..6).find(top).unwrap(), (0..12).find(upright).unwrap())
+        };
+        // One plane is the top itself, the other is across an upright edge at the same height.
+        let across = json!({"plane": {"origin": [0, 0, 35], "normal": [0, 0, 1]}, "follow": {"body": "Post", "edge": upright}, "save": "Across"});
+        // The third is at z = 35 − 0.75 · (x − 10): in the block from x = 0 to 20, 20 / 0.8 mm long.
+        let tilted = json!({"plane": {"origin": [10, 50, 35], "normal": [0.6, 0, 0.8]}, "follow": {"body": "Post", "face": face}, "save": "Tilted"});
+        for plane in [json!({"follow": {"body": "Post", "face": face}, "save": "At the post"}), across, tilted] {
+            run(&mut s, "inspect.section", plane);
+            run(&mut s, "measurement.add", json!({"value": "cut_area", "items": [{"type": "body", "body": "Block"}], "cut": {"section": 1}}));
+        }
+        // 10 mm higher the tilted one is above the block up to x = 10/3 and from 10 to 50/3.
+        let (before, higher) = ([200.0, 200.0, 250.0], [100.0, 100.0, 125.0]);
+        check(&mut s, before, "before");
+        let (unit, placed) = (&unit["component"], &unit["occurrence"]);
+        for structure in [false, true] {
+            let mut s = s.scratch();
+            run(&mut s, "component.extract", json!({"component": unit, "path": dir.join(format!("unit-{structure}.sc")), "structure": structure}));
+            check(&mut s, before, if structure { "in a link with its components" } else { "in a link" });
+            for structure in [!structure, structure] {
+                run(&mut s, "component.link_mode", json!({"component": unit, "structure": structure}));
+                check(&mut s, before, if structure { "its components kept from now on" } else { "its components kept no more" });
+            }
+            run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [0, 0, 10], "capture": true}));
+            check(&mut s, higher, "the unit moved up");
+            run(&mut s, "component.break_link", json!({"component": unit}));
+            check(&mut s, higher, "the link broken");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The parameters the distance of a kept cut reads go into the component's own design, and those
+    /// they read, though no step there uses them: 20 · 10 mm² at 2 + 3 mm, and the rule is 200 / 10 mm
+    /// long. One nothing there uses stays behind.
+    #[test]
+    fn the_distance_of_a_kept_cut_takes_its_parameters_along() {
+        let dir = folder("kept-cut-parameters");
+        let mut s = Session::default();
+        for (name, expression) in [("Base", "2 mm"), ("SliceZ", "Base + 3 mm"), ("Other", "7 mm")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+        }
+        let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].clone();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
+        let cut = json!({"plane": "XY", "at": "SliceZ"});
+        run(&mut s, "measurement.add", json!({"name": "CutArea", "value": "cut_area", "items": [{"type": "body", "body": "Block"}], "cut": cut}));
+        let rule = json!({"corner": [0, 40, 0], "length": "CutArea / 10 mm", "width": 5, "height": 5, "operation": "new_body", "body_name": "Rule"});
+        run(&mut s, "solid.box", rule);
+        let file = dir.join("part.sc");
+        run(&mut s, "component.extract", json!({"component": part, "path": file}));
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert_eq!(part.doc.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Base", "SliceZ"]);
+        let long = |s: &Session| s.model.state().body("Rule").unwrap().body.exact_bounds().unwrap().size().x;
+        assert!((long(&part) - 20.0).abs() < 1e-9, "{}", long(&part));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

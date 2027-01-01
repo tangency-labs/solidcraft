@@ -17,7 +17,7 @@ use crate::marked::{self, Found, MAX_COORD, Marked, Words};
 use crate::measure_sel::{self, Between, Item, MeasureError, OnMesh, Pick};
 use crate::measured_body::Timeline;
 use crate::measurements::{CUT_AREA, Gauged, KeptMeasurement, MAX_MEASUREMENTS, MeasuredCut, MeasuredItem};
-use crate::saved_sections::{SectionGeometry, SectionSupport, support_frame};
+use crate::saved_sections::{SectionGeometry, SectionSupport, frame_as_made};
 use crate::{Document, FeatureKind, IDENTITY, Mat, ModelBody, ModelState, map_plane, mat_inverse, mat_mul};
 
 /// How what a measurement measures is looked for, and how a reason speaks of it.
@@ -112,6 +112,13 @@ impl Scene {
     /// Where the placement of `component` at `path` stands: its own coordinates to the world's.
     pub fn placement_of(&self, component: u64, path: &[u64]) -> Option<&Mat> {
         self.placements.iter().find(|(c, p, _)| *c == component && p == path).map(|(.., frame)| frame)
+    }
+
+    /// The frame of what the plane of a cut is `on`, whose component stands at `placement`. A step that
+    /// turns its body, in place or into another component, turns that with it.
+    pub fn followed_frame(&self, doc: &Document, on: &SectionSupport, placement: &Mat) -> Option<Mat> {
+        let made = on.output.as_ref().map(|body| self.timeline.now(body, on.feature).frame);
+        frame_as_made(doc, &self.own, on, made.as_ref().filter(|made| !crate::is_identity(made)), placement)
     }
 
     /// The placement of `body` that `item` was picked in, or where that stands now.
@@ -292,11 +299,11 @@ fn cut_plane(doc: &Document, scene: &Scene, item: &MeasuredItem, stand: &Stand, 
     let apart = || (Standing::Unchecked, format!("`{}` and the plane that cuts it are in different components there", item.body));
     let frame = match &cut.support {
         Some(on) => {
-            let on = support_now(scene, there, on);
+            let on = support_now(doc, scene, there, cut, on);
             if scene.step && there.component != on.component {
                 return Err(apart());
             }
-            support_frame(doc, &scene.own, &on, &place(on.component, &on.path)?).ok_or_else(|| no_support(doc, scene, &on))?
+            scene.followed_frame(doc, &on, &place(on.component, &on.path)?).ok_or_else(|| no_support(doc, scene, &on))?
         }
         // It is where it was beside the body, which a step can have taken to another component.
         None => match scene.own.body(&there.body).and_then(|body| taken_along(doc, scene.features, body, item.component, there.component)) {
@@ -313,14 +320,12 @@ fn cut_plane(doc: &Document, scene: &Scene, item: &MeasuredItem, stand: &Stand, 
     if plane.origin.is_finite() && plane.x.is_finite() && plane.y.is_finite() { Ok(plane) } else { Err(unclear()) }
 }
 
-/// What a cut's plane is `on` where it is now: a step that takes the body of a face or an edge to
-/// another component takes that along. `there` is the body cut.
-fn support_now(scene: &Scene, there: &Placed, on: &SectionSupport) -> SectionSupport {
+/// What the plane of `cut` is `on` where it is now: a step that takes the body of a face or an edge
+/// to another component takes that along, whether it is the body cut, which is `there`, or another.
+fn support_now(doc: &Document, scene: &Scene, there: &Placed, cut: &MeasuredCut, on: &SectionSupport) -> SectionSupport {
     let mut now = on.clone();
-    let datum = matches!(on.geometry, SectionGeometry::Plane | SectionGeometry::Axis);
-    let Some(body) = on.output.as_ref().filter(|_| !datum) else { return now };
-    let of = |p: &&Placed| p.body == *body;
-    let found = Some(there).filter(of).or_else(|| scene.placed.iter().filter(|_| scene.step).find(of));
+    let Some(of) = cut.support_body() else { return now };
+    let found = Some(there).filter(|p| p.body == of.body).or_else(|| scene.placement(doc, &of, &of.body).ok());
     if let Some(found) = found.filter(|p| p.component != on.component) {
         (now.component, now.path) = (found.component, found.path.clone());
     }

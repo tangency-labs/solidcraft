@@ -139,11 +139,45 @@ fn named_face(names: &[String], name: &str) -> Option<usize> {
     (!name.is_empty() && names.get(i)? == name).then_some(i)
 }
 
-fn topology(body: &crate::ModelBody, geometry: &SectionGeometry) -> Option<Plane> {
-    let axis = |(origin, dir)| Plane::from_normal(origin, construct::canonical_dir(dir));
+impl SectionGeometry {
+    /// Which face or edge of `body` this is, by its index, when only one can be meant.
+    pub fn index_on(&self, body: &crate::ModelBody) -> Option<usize> {
+        match self {
+            SectionGeometry::Face(name) | SectionGeometry::Bore(name) => {
+                named_face(&naming::face_names(body), name).filter(|&i| naming::face_name_exact(body, i))
+            }
+            SectionGeometry::Edge(name) => {
+                let names = naming::edge_names(body);
+                let stem = naming::strip_edge_piece(name);
+                let i = unique(names.iter().enumerate().filter(|(_, n)| naming::strip_edge_piece(n) == stem))?.0;
+                (!name.is_empty() && names.get(i)? == name).then_some(i)
+            }
+            SectionGeometry::Plane | SectionGeometry::Axis => None,
+        }
+    }
+
+    /// What this is on face or edge `index` of `body`, which another body had before.
+    pub fn renamed_on(&self, body: &crate::ModelBody, index: usize) -> Option<Self> {
+        let now = match self {
+            SectionGeometry::Face(_) => SectionGeometry::Face(naming::face_names(body).get(index)?.clone()),
+            SectionGeometry::Bore(_) => SectionGeometry::Bore(naming::face_names(body).get(index)?.clone()),
+            SectionGeometry::Edge(_) => SectionGeometry::Edge(naming::edge_names(body).get(index)?.clone()),
+            SectionGeometry::Plane | SectionGeometry::Axis => return None,
+        };
+        (now.index_on(body) == Some(index)).then_some(now)
+    }
+}
+
+fn topology(body: &crate::ModelBody, geometry: &SectionGeometry, made: Option<&Mat>) -> Option<Plane> {
+    let axis = |(origin, dir)| {
+        let Some(made) = made else { return Plane::from_normal(origin, construct::canonical_dir(dir)) };
+        let back = crate::mat_inverse(made)?;
+        let dir = crate::apply_point(&back, origin + dir) - crate::apply_point(&back, origin);
+        map_plane(made, &Plane::from_normal(crate::apply_point(&back, origin), construct::canonical_dir(dir))?)
+    };
+    let i = geometry.index_on(body)?;
     match geometry {
-        SectionGeometry::Face(name) | SectionGeometry::Bore(name) => {
-            let i = named_face(&naming::face_names(body), name).filter(|&i| naming::face_name_exact(body, i))?;
+        SectionGeometry::Face(_) | SectionGeometry::Bore(_) => {
             if matches!(geometry, SectionGeometry::Face(_)) {
                 return body.body.face_plane(i);
             }
@@ -158,13 +192,7 @@ fn topology(body: &crate::ModelBody, geometry: &SectionGeometry) -> Option<Plane
                 _ => None,
             }
         }
-        SectionGeometry::Edge(name) => {
-            let names = naming::edge_names(body);
-            let stem = naming::strip_edge_piece(name);
-            let i = unique(names.iter().enumerate().filter(|(_, n)| naming::strip_edge_piece(n) == stem))?.0;
-            if name.is_empty() || names.get(i)? != name {
-                return None;
-            }
+        SectionGeometry::Edge(_) => {
             let faces = body.body.topology().edge_faces(i);
             if faces.is_empty() || faces.iter().any(|&face| !naming::face_name_exact(body, face)) {
                 return None;
@@ -178,6 +206,12 @@ fn topology(body: &crate::ModelBody, geometry: &SectionGeometry) -> Option<Plane
 /// The frame of `support` in the model `st` of `doc`, whose component stands at `placement`.
 /// `None`: it is not there, or more than one could be meant.
 pub fn support_frame(doc: &Document, st: &ModelState, support: &SectionSupport, placement: &Mat) -> Option<Mat> {
+    frame_as_made(doc, st, support, None, placement)
+}
+
+/// [`support_frame`], where an axis points the way it did before steps of the timeline moved its body
+/// by `made`: of a line, which way that is depends on the coordinates it is in.
+pub(crate) fn frame_as_made(doc: &Document, st: &ModelState, support: &SectionSupport, made: Option<&Mat>, placement: &Mat) -> Option<Mat> {
     let base = match &support.geometry {
         SectionGeometry::Plane | SectionGeometry::Axis => {
             let f = doc.feature(support.feature)?;
@@ -198,7 +232,7 @@ pub fn support_frame(doc: &Document, st: &ModelState, support: &SectionSupport, 
                     && doc.model_body_component(b) == support.component
                     && support.output.as_ref().is_none_or(|key| key == &b.name)
             }))?;
-            map_plane(&doc.placed_body_frame(body, placement), &topology(body, geometry)?)?
+            map_plane(&doc.placed_body_frame(body, placement), &topology(body, geometry, made)?)?
         }
     };
     joints::frame_of(base.origin, base.normal(), Some(base.x))

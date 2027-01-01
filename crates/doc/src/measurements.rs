@@ -19,7 +19,7 @@ use cad_values::Plane;
 use crate::Document;
 use crate::expr::{self, Kind, Value};
 use crate::ids::ObjectId;
-use crate::saved_sections::SectionSupport;
+use crate::saved_sections::{SectionGeometry, SectionSupport};
 
 /// Most measurements a design keeps.
 pub const MAX_MEASUREMENTS: usize = 1000;
@@ -71,6 +71,14 @@ pub struct MeasuredCut {
 }
 
 impl MeasuredCut {
+    /// The body of the face or edge the plane follows, as an item measured of it is kept (`None`: it
+    /// follows none).
+    pub fn support_body(&self) -> Option<MeasuredItem> {
+        let on = self.support.as_ref().filter(|on| !matches!(on.geometry, SectionGeometry::Plane | SectionGeometry::Axis))?;
+        let (body, maker) = (on.output.clone()?, on.feature);
+        Some(MeasuredItem { kind: "body".into(), body, maker, component: on.component, path: on.path.clone(), ..Default::default() })
+    }
+
     /// Take a plane that follows nothing along `by`, where its component's coordinates are others.
     pub fn take_along(&mut self, by: &crate::Mat) {
         if self.support.is_none()

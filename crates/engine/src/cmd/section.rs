@@ -14,7 +14,7 @@ use crate::view::MAX_SECTION_PLANES;
 use crate::{Result, SectionPlane, SectionState, Session};
 use solidcraft_doc::measured_at::Scene;
 use solidcraft_doc::measurements::{MeasuredCut, MeasuredItem};
-use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane, SectionAttachment};
+use solidcraft_doc::saved_sections::{MAX_SAVED_SECTIONS, SavedSection, SavedSectionPlane, SectionAttachment, support_frame};
 const SECTION: TypedContract<contract::SectionParams> = TypedContract::new();
 const SAVE: TypedContract<contract::SectionSaveParams> = TypedContract::new();
 const SHOW: TypedContract<contract::SectionShowParams> = TypedContract::new();
@@ -518,7 +518,15 @@ pub(super) fn kept_cut(s: &Session, scene: &Scene, item: &MeasuredItem, cut: &Va
         if let Some(((a, (base, _)), shown)) = follows.and_then(|a| Some((a, a.placed(&a.last_support)?))).zip(shown) {
             // The wall of a slice is half its thickness beside the plane.
             let beside = solidcraft_kernel::affine::distance_along(arr(shown.origin), arr(base.normal()), arr(wall.origin));
-            return Ok(MeasuredCut { support: Some(a.support.clone()), plane: a.local.offset(beside), offset: a.offset.clone() });
+            // (kept by the frame of the support that turns with its body)
+            let frame = support_frame(&s.doc, &scene.own, &a.support, &solidcraft_doc::IDENTITY).ok_or_else(unclear)?;
+            let turned = scene.followed_frame(&s.doc, &a.support, &solidcraft_doc::IDENTITY).ok_or_else(unclear)?;
+            let mut plane = a.local.offset(beside);
+            if turned != frame {
+                let by = solidcraft_doc::mat_inverse(&turned).map(|back| solidcraft_doc::mat_mul(&back, &frame));
+                plane = by.and_then(|by| solidcraft_doc::map_plane(&by, &plane)).ok_or_else(unclear)?;
+            }
+            return Ok(MeasuredCut { support: Some(a.support.clone()), plane, offset: a.offset.clone() });
         }
         (Plane::from_normal(wall.origin, wall.normal).ok_or_else(unclear)?, "0 mm".to_string())
     } else {

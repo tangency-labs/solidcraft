@@ -23,7 +23,7 @@ use solidcraft_doc::measure_sel::MeasureError;
 use solidcraft_doc::measured_at::{NOT_EXACT, Scene, Stand, Standing, find, gauge_one, measure_changed, no_parameter, stand, stands};
 use solidcraft_doc::measured_body::Timeline;
 use solidcraft_doc::measurements::{CUT_AREA, Gauged, KeptMeasurement, MAX_MEASUREMENT_NAME_CHARS, MAX_MEASUREMENTS, MeasuredCut, MeasuredItem};
-use solidcraft_doc::saved_sections::support_frame;
+use solidcraft_doc::saved_sections::{SectionGeometry, support_frame};
 use solidcraft_doc::{IDENTITY, Mat, ModelBody, ModelState, marked, mat_inverse, mat_mul};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -107,21 +107,22 @@ pub(super) struct Stood {
     pub(super) edge: Option<usize>,
     pub(super) at: Option<Vec3>,
     pub(super) path: Vec<u64>,
-    /// Where the component the item is kept in was placed.
+    /// Where the component the item is kept in was placed, or what the plane of a cut follows.
     place: Option<Mat>,
     /// The body as the design showed it there, and its own coordinates to the world's.
     pub(super) shown: ModelBody,
     pub(super) frame: Mat,
 }
 
-/// Where each item of the kept measurements stands, in their order (`None`: it does not now).
+/// Where each item of the kept measurements stands, in their order, after those of a cut the body of
+/// the face or edge its plane follows (`None`: it does not now).
 pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
     if s.doc.measurements.is_empty() {
         return Vec::new();
     }
     let Ok(scene) = scene_of(s) else { return Vec::new() };
-    let stood = |item: &MeasuredItem| {
-        let spot = find(&s.doc, &scene, item).ok()?;
+    let stood = |item: MeasuredItem| {
+        let spot = find(&s.doc, &scene, &item).ok()?;
         let names = match item.kind.as_str() {
             "face" => solidcraft_doc::naming::face_names(spot.body).to_vec(),
             "edge" => marked::edge_face_names(spot.body),
@@ -138,11 +139,40 @@ pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
             frame: spot.placed.frame,
         })
     };
-    s.doc.measurements.iter().flat_map(|m| &m.items).map(stood).collect()
+    let support = |cut: &MeasuredCut| {
+        let on = cut.support.as_ref()?;
+        let place = scene.placement_of(on.component, &on.path).and_then(|placed| scene.followed_frame(&s.doc, on, placed));
+        Some(Stood { place, ..stood(followed(s, &scene, cut)?)? })
+    };
+    let all = |m: &KeptMeasurement| -> Vec<Option<Stood>> {
+        let on = m.cut.as_deref().filter(|cut| cut.support_body().is_some()).map(support);
+        m.items.iter().cloned().map(stood).chain(on).collect()
+    };
+    s.doc.measurements.iter().flat_map(all).collect()
+}
+
+/// The face or edge the plane of `cut` follows, as an item measured of it is kept; where its body
+/// does not have it now, the body (`None`: it follows neither).
+fn followed(s: &Session, scene: &Scene, cut: &MeasuredCut) -> Option<MeasuredItem> {
+    let body = cut.support_body()?;
+    let picked = || {
+        let on = &cut.support.as_ref()?.geometry;
+        let b = find(&s.doc, scene, &body).ok()?.body;
+        let index = on.index_on(b)?;
+        let (kind, name, at) = if matches!(on, SectionGeometry::Edge(_)) {
+            ("edge", marked::edge_face_names(b).get(index)?.clone(), solidcraft_kernel::edge_middle(&b.body, index).ok()??)
+        } else {
+            let closest = b.body.closest_to_point(&[index], &[], [0.0; 3]).ok()??;
+            ("face", solidcraft_doc::naming::face_names(b).get(index)?.clone(), Vec3::from(closest.to))
+        };
+        let at = scene.timeline.made_at(&body.body, body.maker, at)?;
+        Some(MeasuredItem { kind: kind.into(), name, at: Some([at.x, at.y, at.z]), ..body.clone() })
+    };
+    picked().or_else(|| Some(body.clone()))
 }
 
 /// Let `change` say of each item of the kept measurements that `stood` somewhere before a command
-/// what it is on after it.
+/// what it is on after it, and of the face or edge the plane of a cut follows.
 pub(super) fn follow(s: &mut Session, stood: &[Option<Stood>], mut change: impl FnMut(&mut MeasuredItem, &Stood)) {
     if stood.iter().all(Option::is_none) {
         return;
@@ -161,6 +191,14 @@ pub(super) fn follow(s: &mut Session, stood: &[Option<Stood>], mut change: impl 
                 carry_cut(s, cut, &before, item, was);
             }
         }
+        let Some(mut item) = m.cut.as_ref().and_then(|cut| cut.support_body()) else { continue };
+        let Some(Some(was)) = stood.next() else { continue };
+        change(&mut item, was);
+        if let Some(cut) = m.cut.as_mut().filter(|_| !item.gone)
+            && let Some(now) = followed_to(s, cut, item, was)
+        {
+            **cut = now;
+        }
     }
     if measurements != s.doc.measurements {
         s.doc_mut().measurements = measurements;
@@ -168,8 +206,28 @@ pub(super) fn follow(s: &mut Session, stood: &[Option<Stood>], mut change: impl 
     }
 }
 
+/// `cut` once what its plane follows, which `was` there, is on the body of `item` (`None`: that does not
+/// have it).
+fn followed_to(s: &Session, cut: &MeasuredCut, mut item: MeasuredItem, was: &Stood) -> Option<MeasuredCut> {
+    let mut cut = cut.clone();
+    let on = cut.support.as_mut()?;
+    let renamed = !item.name.is_empty();
+    item.kind = if was.edge.is_some() { "edge" } else { "face" }.into();
+    (on.output, on.feature, on.component, on.path) = (Some(item.body.clone()), item.maker, item.component, item.path.clone());
+    // Another body has the face or edge now: it calls it otherwise, and can have another frame on it.
+    if renamed {
+        let scene = scene_of(s).ok()?;
+        let spot = find(&s.doc, &scene, &item).ok()?;
+        on.geometry = on.geometry.renamed_on(spot.body, spot.index?)?;
+        let frame = scene.followed_frame(&s.doc, on, scene.placement_of(on.component, &on.path)?)?;
+        cut.plane = solidcraft_doc::map_plane(&mat_mul(&mat_inverse(&frame)?, was.place.as_ref()?), &cut.plane)?;
+    }
+    Some(cut)
+}
+
 /// The plane that cuts the body of `item`, picked as `before`, stays where the design shows it, in
-/// whatever component the body is now. What it follows goes along when that is there too.
+/// whatever component the body is now. A construction plane or axis it follows goes along when that
+/// is there too.
 fn carry_cut(s: &Session, cut: &mut MeasuredCut, before: &MeasuredItem, item: &MeasuredItem, was: &Stood) {
     let now = s.placed_document().stored_path_placement(&item.path).filter(|_| item.component != before.component);
     if let (Some((_, now)), Some(was)) = (now, was.place)
@@ -177,11 +235,12 @@ fn carry_cut(s: &Session, cut: &mut MeasuredCut, before: &MeasuredItem, item: &M
     {
         cut.take_along(&mat_mul(&back, &was));
     }
-    let Some(on) = cut.support.as_mut().filter(|on| on.component == before.component && on.path == before.path) else { return };
-    if on.output.as_ref().is_some_and(|body| *body == before.body) && on.feature == before.maker {
-        (on.output, on.feature) = (Some(item.body.clone()), item.maker);
-        (on.component, on.path) = (item.component, item.path.clone());
-    } else if s.doc.feature(on.feature).is_some_and(|f| f.component == item.component) {
+    if cut.support_body().is_some() {
+        return;
+    }
+    if let Some(on) = cut.support.as_mut().filter(|on| on.component == before.component && on.path == before.path)
+        && s.doc.feature(on.feature).is_some_and(|f| f.component == item.component)
+    {
         (on.component, on.path) = (item.component, item.path.clone());
     }
 }
@@ -714,7 +773,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut next = (*s.doc).clone();
-    if kept.after.is_some() {
+    // (one that has a name in expressions has it also when every step up to its own was deleted)
+    if kept.after.is_some() || kept.param.is_some() {
         let name = if given.name.is_some() || old.is_none() {
             next.measured_param_name(&kept.name, old.as_deref())
         } else {

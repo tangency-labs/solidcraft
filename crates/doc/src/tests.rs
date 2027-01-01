@@ -4095,6 +4095,20 @@ fn parameters_named_after_units_are_renamed_as_an_older_build_read_them() {
     assert!(doc.param_values().1.is_empty(), "{:?}", doc.param_values().1);
 }
 
+/// Each equation curve hides its own variable in its formulas, not in where the range starts and
+/// ends, and not that of another curve.
+#[test]
+fn an_equation_curve_hides_only_its_own_variable() {
+    let curve = |x: Option<&str>, y: &str, start: &str, end: &str| -> solidcraft_sketch::EquationCurve {
+        serde_json::from_value(serde_json::json!({"curve": "c", "x": x, "y": y, "start": start, "end": end, "tolerance": 0.01})).unwrap()
+    };
+    let mut sketch = solidcraft_sketch::Sketch::new();
+    sketch.equations = vec![curve(Some("t * wide"), "t + x", "0", "t"), curve(None, "x * t", "x", "high")];
+    let mut reads = crate::params::text_reads(&sketch);
+    reads.sort_unstable();
+    assert_eq!(reads, ["high", "t", "t", "wide", "x", "x"]);
+}
+
 /// Text parameters' names are taken too: a new `dN` name and a renamed parameter skip them.
 #[test]
 fn new_and_renamed_names_skip_text_parameters() {

@@ -57,11 +57,16 @@ pub(crate) fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::He
     }
 }
 
+/// Rows that came to a menu after the wheel: they stay behind More, so every direction learned by
+/// hand keeps its command.
+const BEHIND_MORE: &[&str] = &["ui.keepCutArea"];
+
 /// The wedges for a menu's rows: the rows that run something, in order, with a More wedge in the
-/// last slot when anything is left over (a flyout, a disabled row, or too many rows).
+/// last slot when anything is left over (a flyout, a disabled row, one of [`BEHIND_MORE`], or too
+/// many rows).
 pub(crate) fn wedges(list: &[Item], more: &str) -> Vec<Item> {
     let rows = || list.iter().filter(|i| !i.is_sep() && !i.is_heading());
-    let mut runs: Vec<Item> = rows().filter(|i| i.enabled && i.children.is_empty()).cloned().collect();
+    let mut runs: Vec<Item> = rows().filter(|i| i.enabled && i.children.is_empty() && !BEHIND_MORE.contains(&i.id.as_str())).cloned().collect();
     if runs.len() < rows().count() || runs.len() > SLOTS {
         runs.truncate(SLOTS - 1);
         runs.push(crate::context_menu::act(MORE, more, "dots"));

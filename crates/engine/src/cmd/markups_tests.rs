@@ -2355,6 +2355,111 @@ fn a_plane_of_the_section_on_show_is_kept_with_its_body() {
     assert_areas(&mut s, &[200.0, 100.0, 100.0]);
 }
 
+/// The face a cut's plane is on can be of another body than the one cut, and goes its own way: a step
+/// takes that body to another component, which is moved then, and back. The block is 20 × 10 mm up to
+/// z = 10 and 10 × 10 mm above, so the top of the post at z = 5 cuts 200 mm² and at z = 15 100 mm².
+#[test]
+fn a_kept_cut_follows_a_face_of_another_body_to_another_component() {
+    use solidcraft_geom::prelude::*;
+    let mut s = stepped_block();
+    let post = json!({"corner": [30, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body", "body_name": "Post", "name": "Post"});
+    run(&mut s, "solid.box", post);
+    let top = {
+        let body = &s.model.state().body("Post").unwrap().body.clone();
+        (0..6).find(|i| body.face_plane(*i).is_some_and(|p| p.normal().z > 0.5)).unwrap()
+    };
+    let at_post = json!({"follow": {"body": "Post", "face": top}, "save": "At the post"});
+    run(&mut s, "inspect.section", at_post);
+    let row = keep_cut(&mut s, "CutArea", "Block", json!({"section": 1}));
+    assert!(row["cut"]["follows"].as_str().unwrap().contains("Post") && row["parameter"]["after"] == "Post", "{row}");
+    run(&mut s, "inspect.section", json!({"clear": true}));
+    assert_areas(&mut s, &[200.0]);
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 40, 7], "capture": true}));
+
+    run(&mut s, "component.move_bodies", json!({"component": part["component"], "bodies": ["Post"]}));
+    assert_areas(&mut s, &[200.0]);
+    // Components are placed after every step, so there is no number for one.
+    let row = kept(&mut s)[0].clone();
+    assert!(row["parameter"]["why"].as_str().unwrap().contains("in another placed component than the body"), "{row}");
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 10], "capture": true}));
+    assert_areas(&mut s, &[100.0]);
+    // The step suppressed leaves the post where it was made, and the cut with it.
+    let step = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": true}));
+    assert_areas(&mut s, &[200.0]);
+    run(&mut s, "timeline.suppress", json!({"features": [step], "suppressed": false}));
+    assert_areas(&mut s, &[100.0]);
+    // The block into the same component: both are in one again, and the cut stays where it is.
+    run(&mut s, "component.move_bodies", json!({"component": part["component"], "bodies": ["Block"]}));
+    assert_areas(&mut s, &[100.0]);
+}
+
+/// A plane keeps its angle to what it follows when a step takes that body to a component that is turned,
+/// where an axis runs along another coordinate: here an edge of the block that is cut, and the axis
+/// and the flat end of a pin beside it, all along X. The plane z = 7 − 0.75 · (x − 5) is in the block from
+/// x = 0 to where it leaves it below at x = 5 + 7/0.75, and lies 10 mm deep in y.
+#[test]
+fn a_tilted_cut_turns_with_what_it_follows() {
+    let area = (5.0 + 7.0 / 0.75) * 10.0 / 0.8;
+    for (body, end) in [("Block", false), ("Pin", false), ("Pin", true)] {
+        let mut s = stepped_block();
+        let pin = json!({"base": [40, 5, 5], "axis": "X", "radius": 2, "height": 5, "operation": "new_body", "body_name": "Pin", "name": "Pin"});
+        run(&mut s, "solid.cylinder", pin);
+        let follow = {
+            let (block, pin) = (s.model.state().body("Block").unwrap().body.clone(), s.model.state().body("Pin").unwrap().body.clone());
+            let front =
+                |e: &usize| solidcraft_kernel::edge_middle(&block, *e).unwrap().is_some_and(|p| close(&json!([p.x, p.y, p.z]), [10.0, 0.0, 0.0]));
+            let face = |f: &usize| pin.face_plane(*f).is_some() == end;
+            match body {
+                "Block" => json!({"body": body, "edge": (0..block.topology().edge_count()).find(front).unwrap()}),
+                _ => json!({"body": body, "face": (0..3).find(face).unwrap()}),
+            }
+        };
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let turned = json!({"occurrence": part["occurrence"], "axis": [0, 0, 1], "angle": "90 deg", "translate": [3, 40, 7], "capture": true});
+        run(&mut s, "occurrence.move", turned);
+        let tilted = json!({"plane": {"origin": [5, 5, 7], "normal": [0.6, 0, 0.8]}, "follow": follow, "save": "Tilted"});
+        run(&mut s, "inspect.section", tilted);
+        keep_cut(&mut s, "CutArea", "Block", json!({"section": 1}));
+        assert_areas(&mut s, &[area]);
+
+        run(&mut s, "component.move_bodies", json!({"component": part["component"], "bodies": [body]}));
+        assert_areas(&mut s, &[area]);
+        if body == "Block" {
+            // As a parameter it is measured before that step, where the block was made.
+            let row = kept(&mut s)[0].clone();
+            assert!(row["parameter"]["value"].as_f64().is_some_and(|v| (v - area).abs() < 1e-9), "{row}");
+        }
+        // The same plane is picked there again.
+        run(&mut s, "inspect.section", json!({"clear": true}));
+        run(&mut s, "inspect.section", json!({"plane": {"origin": [5, 5, 7], "normal": [0.6, 0, 0.8]}, "follow": follow, "save": "Again"}));
+        keep_cut(&mut s, "Again", "Block", json!({"section": 1}));
+        assert_areas(&mut s, &[area, area]);
+    }
+}
+
+/// A kept measurement is renamed with its name in expressions also when the step it was measured after
+/// was deleted, and every step before that: what uses the name follows it.
+#[test]
+fn a_kept_measurement_without_its_step_is_renamed_in_expressions_too() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 5, "height": 5, "body_name": "Rod", "name": "Rod"}));
+    let edge = json!([{"type": "edge", "body": "Rod", "at": [15, 0, 0]}]);
+    let id = run(&mut s, "measurement.add", json!({"name": "Span", "value": "length", "items": edge}))["id"].clone();
+    let rule = json!({"corner": [0, 40, 0], "length": "Span", "width": 5, "height": 5, "operation": "new_body", "body_name": "Rule", "name": "Rule"});
+    run(&mut s, "solid.box", rule);
+    run(&mut s, "timeline.delete", json!({"features": ["Rod"]}));
+    assert!(s.doc.measurements[0].after.is_none() && s.doc.measurements[0].param.as_deref() == Some("Span"), "{:?}", s.doc.measurements);
+
+    let row = run(&mut s, "measurement.edit", json!({"measurement": id, "name": "Reach"}));
+    assert_eq!((&row["name"], &row["parameter"]["name"]), (&json!("Reach"), &json!("Reach")), "{row}");
+    let e = errors(&s);
+    assert!(e.len() == 1 && e[0].contains("`Reach`") && !e[0].contains("Span"), "{e:?}");
+}
+
 /// What has no exact cut is refused with the reason, as `inspect.section.measure` leaves it out, and
 /// so is a sheet whose perforation is no part of its body.
 #[test]

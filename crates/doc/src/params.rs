@@ -5,7 +5,7 @@
 //! come from the expression references.
 
 use cad_geom::det::DetMath;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[path = "params_import_order.rs"]
 mod import_order;
@@ -2327,10 +2327,14 @@ fn doc_len(units: &str) -> f64 {
 /// The names the texts, points and equation curves of `sketch` read. An equation curve's own
 /// variable (`t`, or `x`) is none of them in its formulas, though a parameter may have that name.
 pub(crate) fn text_reads(sketch: &solidcraft_sketch::Sketch) -> Vec<String> {
-    let own = |e: &String, name: &str| {
-        matches!(name, "t" | "x") && sketch.equations.iter().any(|q| q.list().into_iter().any(|(what, f)| std::ptr::eq(f, e) && q.hides(what, name)))
+    let equations = sketch.equations.iter().flat_map(|q| q.list().into_iter().map(move |(what, f)| (q, what, f)));
+    let hidden = equations.filter(|(q, what, _)| q.hides(what, q.variable()));
+    let own: HashMap<*const String, &str> = hidden.map(|(q, _, f)| (std::ptr::from_ref(f), q.variable())).collect();
+    let reads = |e: &String| {
+        let own = own.get(&std::ptr::from_ref(e)).copied();
+        expr::references(e).into_iter().filter(move |name| own != Some(name.as_str()))
     };
-    sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e).into_iter().filter(move |name| !own(e, name))).collect()
+    sketch.text_exprs().into_iter().flat_map(|(_, e)| reads(e)).collect()
 }
 
 /// Rename parameter `old` to `new` in a sketch: its dimensions, pattern counts and spacings,

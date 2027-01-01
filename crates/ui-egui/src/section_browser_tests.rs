@@ -1957,6 +1957,23 @@ fn the_menu_of_a_cut_face_offers_select_other() {
     assert!(h.app.session.selection.is_empty());
 }
 
+/// On the pen wheel Keep Cut Area is behind More: a flick learned before it was there does what it
+/// did. In the list it has its place beside the section's other entries.
+#[test]
+fn the_pen_wheel_of_a_cut_face_keeps_its_directions() {
+    let mut h = block_cut_through_its_hole();
+    h.step(&json!({"click": {"world": [5, 20, 5]}, "button": "right"})).unwrap();
+    let list = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let at = |id: &str| list.iter().position(|i| i.id == id);
+    assert!(at("ui.keepCutArea").is_some() && at("ui.keepCutArea") < at("ui.editSectionView"), "the list has it");
+    let without: Vec<_> = list.iter().filter(|i| i.id != "ui.keepCutArea").cloned().collect();
+    let ids = |list: &[crate::ui_kit::Item]| crate::pen_wheel::wedges(list, "More").into_iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(ids(&list), ids(&without));
+    let wheel = ids(&list);
+    assert_eq!(wheel[..4], ["ui.selectOther", "ui.lookAtSection", "ui.editSectionView", "ui.sectionViewOff"], "{wheel:?}");
+    assert_eq!(wheel.last().map(String::as_str), Some(crate::pen_wheel::MORE), "{wheel:?}");
+}
+
 /// Keep Cut Area in the menu of a cut face keeps the whole cut of its body (#45318), here both
 /// pieces beside the hole: (60 − 16) · 25 = 1100 mm². One that can't be kept says why.
 #[test]
