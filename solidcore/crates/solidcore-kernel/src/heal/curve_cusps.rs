@@ -1517,7 +1517,12 @@ fn certified_directed_hausdorff_within(
 
     let cell_at = |c: &Curve, u0: f64, u1: f64| -> Option<(f64, f64, [Ivl; 3])> {
         let boxes = bounds::curve_cover(c, u0, u1, 1).ok()?;
-        let bx = *boxes.first()?;
+        // one box for each knot span the cell meets: the cell lies in all of them together
+        let (first, rest) = boxes.split_first()?;
+        let bx = rest.iter().fold(*first, |held, more| {
+            let ([hx, hy, hz], [mx, my, mz]) = (held, *more);
+            [hx.hull(mx), hy.hull(my), hz.hull(mz)]
+        });
         Some((u0, u1, bx))
     };
 
@@ -3093,5 +3098,53 @@ mod tests {
         let p_b = bridge.evaluate_point(1.0).unwrap();
         assert!(p_a.distance(Point3::new(0.8, 0.0, 0.0)) < 1e-12);
         assert!(p_b.distance(Point3::new(1.0, 0.02, 0.0)) < 1e-12);
+    }
+
+    /// Every knot span of a piece counts in the proof that two curves lie within a distance, not
+    /// its first one alone.
+    ///
+    /// The line from (0, 0) to (1, 0), at the speed of its parameter, and the same line with a
+    /// knot in it at 1/2 are one curve, so they lie within any distance of each other. With its
+    /// point at 0.05 lifted by 1, between points on the line at 0.03 and 0.06, the curve has a
+    /// point whose nearest on the line is 1 away: it does not lie within 0.1. All three knots are
+    /// in the first sixteenth, where the proof starts with one piece, and the first span lies on
+    /// the line.
+    #[test]
+    fn a_curve_is_proved_near_another_over_all_of_its_knot_spans() {
+        let through = |at: &[(f64, f64)]| {
+            let points = at
+                .iter()
+                .map(|&(t, y)| CPoint::new(t, y, 0.0, NOW))
+                .collect();
+            let (first, last) = (at.first().unwrap().0, at.last().unwrap().0);
+            let mut knots = vec![first];
+            knots.extend(at.iter().map(|&(t, _)| t));
+            knots.push(last);
+            Curve::from(BSplineCurve::from_nurb(
+                NlCurve::new(points, 1, knots).unwrap(),
+                1,
+                false,
+            ))
+        };
+        let within = |a: &Curve, b: &Curve, limit: f64| {
+            [
+                certified_directed_hausdorff_within(a, b, 0.0, 1.0, limit),
+                certified_directed_hausdorff_within(b, a, 0.0, 1.0, limit),
+            ]
+        };
+        let line = through(&[(0.0, 0.0), (1.0, 0.0)]);
+        let knotted = through(&[(0.0, 0.0), (0.5, 0.0), (1.0, 0.0)]);
+        assert_eq!(within(&knotted, &line, 0.01), [true, true]);
+
+        let lifted = through(&[
+            (0.0, 0.0),
+            (0.03, 0.0),
+            (0.05, 1.0),
+            (0.06, 0.0),
+            (1.0, 0.0),
+        ]);
+        assert!(!certified_directed_hausdorff_within(
+            &lifted, &line, 0.0, 1.0, 0.1
+        ));
     }
 }
