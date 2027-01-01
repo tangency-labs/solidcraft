@@ -492,13 +492,6 @@ impl Wall {
                     seen: [see(along), see(out)],
                 };
                 let lean = normal.normalized()?.dot(up).abs() * (high - low);
-                // The outline of a flat face may lie its error off, but the corners of a piece are
-                // on the curved face, so a lean of as much is no further off than that.
-                let lean = if matches!(patch.shape, Shape::Piece { .. }) {
-                    lean - patch.error
-                } else {
-                    lean
-                };
                 (course, edges, from, to, lean)
             }
             Shape::Cylinder {
@@ -1784,7 +1777,7 @@ pub(super) mod tests {
 
     /// A piece that leans back from the side its face is on, out by 0.5 over its height of 100.
     #[test]
-    fn a_leaning_piece_tells_a_point_of_its_own() {
+    fn a_leaning_piece_tells_its_lean_and_a_point_of_its_own() {
         let corners = [
             v(0.0, 0.0, 0.0),
             v(0.0, 10.0, 0.0),
@@ -1809,6 +1802,11 @@ pub(super) mod tests {
             // Half way up, on the piece: 0.25 out.
             let (_, at) = got.widest.unwrap();
             assert!(at.dist(v(0.25, 5.0, 50.0)) < 1e-9, "{at:?}");
+            // All of its lean. The corners are on the curved face, but between them it may still lie as far
+            // in as its error, so none of the lean is taken off for that.
+            if faces == up {
+                near(got.lean, 0.5, 1e-4);
+            }
         }
     }
 

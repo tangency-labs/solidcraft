@@ -584,12 +584,20 @@ fn about(report: &Undercuts, want: [f64; 7]) {
 #[test]
 fn a_ball_is_never_undercut() {
     let ball = sphere(v(0.0, 0.0, 0.0), 10.0).unwrap();
-    for pull in [Z, [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 2.0, 3.0], [0.3, -0.2, 1.0]] {
+    // Across a tilted pull the ball turns over within its pieces, and one of those may lean back. They are
+    // cut from four-sided cells, 16 to a quarter turn each way. The ball's quarters are rational arcs, whose
+    // steps are widest in their middle: 4 tan(π/8) / 16 = 0.1036 radians, a chord of c = 1.0351. A cell with
+    // no side over c lies in a circle of radius c / √2 = 0.732 at most, so its corners are at most A = 4.20°
+    // from its own normal. Where that leans back by t, the piece ends A - t over the turn, and leans by
+    // 10 sin(A - t) tan(t), which is never over 5 (1 / cos A - 1) = 0.0135.
+    let leans = 0.0135;
+    for (pull, lean) in [(Z, 0.0), ([1.0, 0.0, 0.0], 0.0), ([0.0, -1.0, 0.0], 0.0), ([1.0, 2.0, 3.0], leans), ([0.3, -0.2, 1.0], leans)] {
         let report = check(&ball, pull);
         // 2π × 10² each way.
         about(&report, [628.32, 628.32, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        // 4 × 0.05.
-        assert!(report.faces.iter().all(|f| f.approximate && (f.free_tolerance - 0.2).abs() < 1e-3), "{pull:?}: {report:#?}");
+        // 4 × 0.05, and the lean.
+        let told = |free: f64| if lean > 0.0 { (0.2 - 1e-9..=0.2 + lean).contains(&free) } else { (free - 0.2).abs() < 1e-3 };
+        assert!(report.faces.iter().all(|f| f.approximate && told(f.free_tolerance)), "{pull:?}: {report:#?}");
     }
 }
 
