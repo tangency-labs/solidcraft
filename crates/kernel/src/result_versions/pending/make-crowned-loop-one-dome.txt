@@ -1,0 +1,1 @@
+make: a Boundary Surface's crown is the same dome whichever line of its loop was drawn first, and on a plane at exactly 45° it and a Patch always come out on the same side (#44258)

@@ -262,12 +262,14 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "inspect.section.curves"
                 | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"
                 | "motion.load_case"
                 | "motion.motor_check"
                 | "canvas.check_dimensions"
+                | "view.camera"
                 | "tolerance.study.evaluate"
                 | "tolerance.study.simulate"
         )
@@ -1422,15 +1424,18 @@ mod tests {
             "select.all",
             "select.boundary",
             "select.clear",
+            "select.components",
             "select.edge_loop",
             "select.filter",
             "select.invert",
             "select.mode",
             "select.parallel_edges",
+            "select.region",
             "select.same_look",
             "select.same_surface",
             "select.set",
             "select.sharp_edges",
+            "select.tangent_faces",
             "tab.view.activate",
             "tab.view.beside",
             "tab.view.close",

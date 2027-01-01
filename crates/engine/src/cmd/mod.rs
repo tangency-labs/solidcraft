@@ -92,6 +92,7 @@ pub use component::matrix::axis_angle as placement_axis_angle;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
+mod component_select;
 mod construct;
 mod construct_auto;
 mod control_net;
@@ -131,6 +132,7 @@ mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edge_profile;
+mod edge_rail;
 mod edit;
 pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;
@@ -145,6 +147,7 @@ mod face;
 mod face_dxf;
 mod fastener_rationalize;
 mod features;
+pub(crate) use edge_rail::{centerline_of_edges, edges_as_curves};
 pub(crate) use features::with_welded;
 mod features_more;
 mod help_text;
@@ -159,6 +162,7 @@ mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
 pub use annotation::view_plane as annotation_view_plane;
+pub use annotation_rules::annotation_shape_mismatch;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
@@ -255,6 +259,7 @@ pub(crate) use features::profiles as feature_profiles;
 pub use features::root_placements;
 pub use features::shown_scope;
 pub use features::shown_scope_for;
+pub use features::sketch_hole_points;
 pub use features::sketch_join_target;
 pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
@@ -334,6 +339,7 @@ pub use sketch_construction::ConstructionLine;
 pub use sketch_construction::construction_line_choice;
 pub use sketch_construction::construction_line_mode;
 pub use sketch_construction::construction_line_solutions;
+pub use sketch_construction::construction_line_takes_bounds;
 pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::arc_start_toward;
@@ -389,6 +395,7 @@ mod hole_callout;
 pub(crate) mod inspect;
 mod intended_contacts;
 pub(crate) mod interference;
+pub(crate) mod joint_settings;
 pub(crate) mod joints;
 pub mod kept_body;
 mod libraries;
@@ -448,6 +455,7 @@ pub mod scale_size;
 pub(crate) mod scan_align;
 mod script;
 mod section;
+mod section_curves;
 mod selection;
 pub mod settings;
 mod shaft_spline;
@@ -567,6 +575,7 @@ pub use sketch_project::dimension_operands;
 pub(crate) use sketch_project::model_ref;
 pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
+mod sketch_rebuild;
 pub mod sketch_selection;
 mod sketch_store;
 /// What the command family crates (crates/engine-*) use from this module's private ones. Not
@@ -579,6 +588,7 @@ pub mod family_support {
 mod socket_reach;
 mod solid_sweep;
 mod split_files;
+pub(crate) mod split_picks;
 pub mod state;
 mod surface;
 mod surface_analysis;
@@ -589,6 +599,7 @@ pub use surface_tspline::{
 };
 mod surface_boundary;
 mod surface_match;
+mod surface_mirror;
 mod surface_morph;
 mod surface_offset_curve;
 mod surface_tspline;
@@ -744,6 +755,9 @@ pub struct CommandSpec {
     pub edit_start: crate::EditStart,
     /// Command authority, independent of undo history. New commands require edit authority.
     pub effect: craft_plugin::Effect,
+    /// Only changes what is shown, selected or measured, so its key also works in the view-only
+    /// web embed. Off unless the command says so ([`CommandSpec::for_viewing`]).
+    pub viewing: bool,
     /// What runs instead of `run` when the command is given `live: true` (a frame of an
     /// interactive gesture, see [`Session::execute`]).
     pub live: Option<LiveRun>,
@@ -779,6 +793,7 @@ impl CommandSpec {
             undoable: true,
             edit_start: crate::EditStart::Preserve,
             effect: craft_plugin::Effect::Edit,
+            viewing: false,
             live: None,
             reads_model: true,
             planned: None,
@@ -861,6 +876,12 @@ impl CommandSpec {
     /// Explicitly reviewed to leave the design and authoring state unchanged.
     pub const fn read_only(mut self) -> Self {
         self.effect = craft_plugin::Effect::Read;
+        self
+    }
+    /// Only for looking at the design: what is shown or selected, the camera, or a measurement.
+    /// Never for a command that changes geometry, handles files or opens Preferences.
+    pub const fn for_viewing(mut self) -> Self {
+        self.viewing = true;
         self
     }
     pub const fn noundo(mut self) -> Self {
@@ -1082,6 +1103,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_create::COMMANDS.iter());
     v.extend(sketch_construction::COMMANDS.iter());
     v.extend(sketch_divide::COMMANDS.iter());
+    v.extend(sketch_rebuild::COMMANDS.iter());
     v.extend(sketch_merge_lines::COMMANDS.iter());
     v.extend(sketch_equation::COMMANDS.iter());
     v.extend(sketch_constraints::COMMANDS.iter());
@@ -1140,6 +1162,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
+    v.extend(section_curves::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
@@ -1207,6 +1230,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
+    v.extend(component_select::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
     v.extend(compare_picture::COMMANDS.iter());

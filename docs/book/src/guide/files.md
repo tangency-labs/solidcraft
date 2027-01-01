@@ -98,7 +98,15 @@ come along when a design is inserted into another or pasted there; a built-in ma
 values this design gives it, if any.
 An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
-drive and dynamics, with a warning. With bodies chosen, a placement that is not rigid, or copies of a
+drive and dynamics, with a warning. The reply's `joint_settings` lists what became of each number saved on
+each joint: its saved value and unit, the value written, where it came from (the joint's dynamics, its limits, or
+a motion link) and the attributes that hold it, or that it was left out and why (an effort limit is written
+only with a position drive). `motion.simulate` replies the same list for its run, with each number applied,
+only warned about, left for an export, or not used, so the two can be compared joint by joint. Both give the
+occurrences each joint connects, the axis a growing value turns or slides about in the world, and the
+collision shapes. "Written" says nothing of how a simulator uses a value. `read_back: true` reads the written file
+again with SolidCraft's own reader and says of each attribute whether the file holds the same number, another
+or none, and whether the joint has its two sides the same way round; it runs no simulator. With bodies chosen, a placement that is not rigid, or copies of a
 flexible subassembly in different poses, no physics is written, and a warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
@@ -155,6 +163,11 @@ To send one sketch without the bodies, right-click it in the **Browser** and cho
 Each sketch is one named set of curves where the design has it, and a design with no bodies exports
 too. Construction curves are left out. The details are in
 [`docs/formats/sketch-curves.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/formats/sketch-curves.md).
+
+A STEP file also says which unit its lengths are in, and SolidCraft writes millimetres, whatever units
+the design shows. When the receiver asks for another, choose centimetres, metres, inches or feet as the
+length unit in the same STEP options, or pass `"units": "in"` (`mm`, `cm`, `m`, `in` or `ft`) to
+`file.export_step`. The model keeps its size.
 
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
@@ -218,6 +231,9 @@ made from a vendor STEP often holds the solids' own edges a second time) comes i
 when those loose pieces make the file's model fail cadmpeg's check, they are left out with a
 warning naming how many, rather than the whole file being refused. A file that still fails is
 refused with the errors named.
+
+A storey or a building in a FreeCAD file repeats the shapes of the walls, slabs and windows it holds.
+Each of them comes in once, and one that FreeCAD hides stays out.
 
 A Creo file is always read with cadmpeg straight into B-rep. cadmpeg reads Creo's planes, many
 cylinders, cones, tori and spheres, and B-spline surfaces; a face it cannot read yet is left out
@@ -393,6 +409,17 @@ print faces.
 Scripts and agents can write the same laid-down copies to an STL or 3MF file without a slicer:
 `file.export_stl`, `file.export_3mf`, `file.export` and `file.save_mesh` take
 `lay_on_print_faces: true`, and the reply names the bodies that were laid on their print face.
+
+Laid on their print faces that way, several bodies all end up over the origin. To print them
+together from one file, tick **Lay out side by side** in the **Save As Mesh** window (or give the
+same commands `side_by_side: true`): the file then holds the parts in rows, 5 mm apart, each
+standing on the bed and on its print face if it has one. They stay in the design where they are. In a
+3MF written with `objects: component`, the bodies of one component are one object and move together:
+they keep their places to each other, so they need not be 5 mm apart or each touch the bed. Such an
+object is turned onto a print face only when exactly one of its bodies has one, so look at how it
+stands in the slicer. The status line, or the command's reply, says how much room the parts take together, so you can tell
+whether they fit your bed.
+
 Known limitation: after a shell of a body that is already shelled, no face of that body can be
 marked, as no sketch can be attached to one either; this needs kernel work in solidcore.
 
@@ -1083,7 +1110,9 @@ its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is loc
 and choose **Unlock**.
 
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
-open **Modify › Opacity** and choose a percentage.
+open **Modify › Opacity** and choose a percentage. To do it with one key, give the command **Toggle
+See-Through** a key in Preferences → Keyboard Shortcuts: it draws the selected bodies and components
+at 40%, and the next press makes them opaque again.
 
 To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
 enter the real distance between them and click **Calibrate**.
