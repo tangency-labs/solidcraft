@@ -1121,6 +1121,32 @@ pub fn check_kept(body: &Body) -> Result<()> {
     }
 }
 
+/// The check's test of an edge's width against its body's tolerance. A boolean leaves an edge
+/// wider than the check allows where it left a thin gap out, and the check refuses the body by it.
+const WIDE_EDGE_TEST: &str = "Edge tolerance relative to brep tolerance";
+
+/// [`check_kept`] of `made`, what a join made of `of` with its check left to the feature's end,
+/// before the feature's next join takes it as its first body, and only where the check fails the
+/// edge width test ([`WIDE_EDGE_TEST`]) and `of` do not fail the same already: the join left a
+/// thin gap out. The next join measures the wide edges of its first body again, as those of a
+/// body that came with them, so the feature's end would no longer see that the gap was filled in.
+/// Any other failure stays for the feature's end, as before, and so does every body whose check
+/// no step left (none is made here for it).
+///
+/// # Errors
+/// [`check_kept`]'s refusal of `made`; stopped work; a check that could not run.
+pub fn check_left_out_gap(made: &Body, of: &[&Body]) -> Result<()> {
+    let Some(step) = made.unchecked.as_deref() else { return Ok(()) };
+    if made.is_mesh() || made.held_body().is_some() {
+        return Ok(());
+    }
+    let DecodedCheck::Refused(detail) = check_imported(&step.what, made)? else { return Ok(()) };
+    if !detail.contains(WIDE_EDGE_TEST) || would_keep(&step.what, made, of)? {
+        return Ok(());
+    }
+    check_kept(made)
+}
+
 /// Whether [`check_kept`] of `body` would still judge it as the step that made it left it: no
 /// check took the step's operands yet ([`detach_kept`] takes them once). A body no step left
 /// unchecked is checked whole either way.

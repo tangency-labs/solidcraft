@@ -20748,7 +20748,30 @@ fn join_union_batch(base: &Traced, others: &[Traced], try_apart: bool) -> Result
             cost_tests::count(|c| c.join_unions += 1);
             let acc = match union_all(&operands) {
                 Ok(acc) => acc,
-                Err(e) => others.iter().try_fold(base.clone(), |acc, other| union(&acc, other)).map_err(|_| e)?,
+                Err(e) => {
+                    // A join that leaves a thin gap out gives the edges there a width the check
+                    // at the feature's end refuses the body by. The next join takes those edges
+                    // as ones its first body came with and proves them narrower, so the end would
+                    // see nothing (#43394): the kernel's check refuses such a body here, between
+                    // two tools, in the words the end has for it.
+                    let mut gap = None;
+                    let last = others.len().saturating_sub(1);
+                    let one_by_one = others.iter().enumerate().try_fold(base.clone(), |acc, (i, other)| {
+                        let joined = union(&acc, other)?;
+                        if i < last
+                            && let Err(refusal) = kernel::check_left_out_gap(&joined.body, &[&acc.body, &other.body])
+                        {
+                            gap = Some(DocError::from(refusal));
+                            return Err(e.clone());
+                        }
+                        Ok(joined)
+                    });
+                    match (one_by_one, gap) {
+                        (Ok(acc), _) => acc,
+                        (Err(_), Some(gap)) => return Err(gap),
+                        (Err(_), None) => return Err(e),
+                    }
+                }
             };
             Ok((acc, false))
         }
