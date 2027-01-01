@@ -280,6 +280,15 @@ impl Rigid3 {
         })
     }
 
+    /// The motion a matrix is, given by its columns (the images of the axes, then the shift). `None`
+    /// where it is none: `x` and `y` as for [`Rigid3::frame`], and `z` within `tol` of `x × y`, which
+    /// a mirror's is not.
+    #[must_use]
+    pub fn from_columns(m: &[[f64; 4]; 4], tol: f64) -> Option<Rigid3> {
+        let [x, y, z, shift] = m.map(|[x, y, z, _]| Vec3::new(x, y, z));
+        Rigid3::frame(shift, x, y).filter(|f| f.z.dist(z) <= tol)
+    }
+
     /// The frame at `origin` that runs along `way` on a surface facing `out`, a unit vector square
     /// to `way`: its axes are `way` made unit length, `out` × `way` and `out`. `None` when `way`
     /// has no length or is not square to `out` (see [`Rigid3::frame`]).

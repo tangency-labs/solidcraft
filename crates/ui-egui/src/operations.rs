@@ -130,6 +130,8 @@ enum Cancel {
     Agent,
     /// A save being written: it stops unless the file is already being replaced.
     Save,
+    /// A Save All that waits for a move, which waits for a weld's bead.
+    SaveAllWaits,
     /// A drawing being read for the Insert SVG/DXF window: its answer is dropped.
     DrawingRead,
     /// The request held behind the agent's command that has this [`ControlRequest::serial`].
@@ -275,6 +277,11 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check"))
         });
     }
+
+    for (path, _) in &app.animations {
+        let file = std::path::Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        rows.push(Row::new(format!("animation:{path}"), format!("{} {file}", command_name("motion.export_animation"))));
+    }
     if let Some(saving) = &app.saving {
         let command = saving.command();
         let (steps, percent) = work_steps(&saving.progress).map_or((None, false), |(steps, percent)| (Some(steps), percent));
@@ -350,10 +357,24 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     // The history's command computing, then those waiting their turn.
     if let Some(job) = &app.deferred {
         let key = format!("history:{}", job.serial);
-        rows.push(Row { steps: evaluation_steps(&job.progress), cancel: Some(Cancel::History), ..Row::new(key, command_name(&job.command.0)) });
+        // Auto Constrain counts what it has judged of what it may add.
+        let judged = job.progress.item().filter(|(_, _, total)| *total > 0).map(|(_, done, total)| (done, total));
+        rows.push(Row {
+            steps: judged.or_else(|| evaluation_steps(&job.progress)),
+            completed: judged.is_some(),
+            cancel: Some(Cancel::History),
+            ..Row::new(key, command_name(&job.command.0))
+        });
     }
     for (n, (id, _, serial)) in app.deferred_queue.iter().enumerate() {
-        rows.push(Row { queued: true, cancel: Some(Cancel::HistoryQueued(n)), ..Row::new(format!("history:{serial}"), command_name(id)) });
+        // (the first one waiting for a weld's bead says for which)
+        let text = (n == 0).then(|| crate::weld_wait::reason(app)).flatten();
+        let label = command_name(crate::weld_wait::label(id));
+        rows.push(Row { queued: text.is_none(), text, cancel: Some(Cancel::HistoryQueued(n)), ..Row::new(format!("history:{serial}"), label) });
+    }
+    if app.save_all_waits {
+        let (text, label) = (crate::weld_wait::save_all_reason(app), command_name("file.save_all"));
+        rows.push(Row { queued: text.is_none(), text, cancel: Some(Cancel::SaveAllWaits), ..Row::new("save_all_waits".into(), label) });
     }
     if app.agent_computing().is_some() && !app.agent_quiet() {
         let steps = app.agent_steps();
@@ -513,22 +534,34 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         Cancel::FileWaiting(serial) => crate::file_load::cancel_waiting(app, serial),
         Cancel::FileQueued(n) => app.file_load.cancel_queued(n),
         // Dropping the job stops its worker; the dialog stays open with its inputs.
-        Cancel::Apply => app.applying = None,
+        Cancel::Apply => {
+            app.applying = None;
+            crate::weld_wait::failed(app);
+        }
         Cancel::History => {
             if let Some(job) = app.deferred.take() {
                 app.redefine_after_finish.take_if(|(serial, _, _)| *serial == job.serial);
             }
             app.start_after_roll = None;
+            crate::weld_wait::failed(app);
         }
         Cancel::HistoryQueued(n) => {
             if n < app.deferred_queue.len() {
-                let (_, _, removed) = app.deferred_queue.remove(n);
+                let (id, _, removed) = app.deferred_queue.remove(n);
                 app.redefine_after_finish.take_if(|(serial, _, _)| *serial == removed);
+                // (nor is a design saved or closed without the command cancelled)
+                if crate::weld_wait::is_save(&id) {
+                    crate::documents::save_dropped(app);
+                } else {
+                    crate::weld_wait::failed(app);
+                }
             }
         }
+        Cancel::SaveAllWaits => app.save_all_waits = false,
         Cancel::DeleteCheck => {
             if let Some(check) = app.delete_check.take() {
                 check.progress.cancel();
+                crate::weld_wait::failed(app);
             }
         }
         // It stops at its next check: the import stays as read, nothing it found is kept.
@@ -1324,6 +1357,18 @@ mod tests {
         let one = feature_check_row(FeatureChecksProgress { serial: 9, done: 0, total: 1, cancelling: true });
         assert_eq!(one.steps, None, "one check: the stripe says it runs");
         assert!(one.cancelling && !one.cancellable());
+    }
+
+    /// Auto Constrain's row counts what it has judged, not the one it is on (#40053).
+    #[test]
+    fn auto_constrains_row_counts_what_it_has_judged() {
+        use solidcraft_engine::doc::progress;
+        let mut h = crate::scenario::Harness::new();
+        let (job, _keep) = crate::deferred::Deferred::held("sketch.auto_constrain");
+        progress::watch(job.progress.clone(), || progress::item(Some(("", 1, 17))));
+        h.app.deferred = Some(job);
+        let status: Vec<_> = current(&h.app).iter().map(Row::status).collect();
+        assert_eq!(status, [Some("1 / 17".to_string())]);
     }
 
     /// An import's SMLib check of its parts, then the heal of the parts it fails, run beside the

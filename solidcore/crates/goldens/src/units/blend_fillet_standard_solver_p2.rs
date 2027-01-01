@@ -1259,6 +1259,7 @@ fn rust_record_seen(
                 }),
                 law_orientation: false,
                 law_interval: Extent1d::from_min_max(0.0, 1.0),
+                ratio: None,
             };
             o.push(0.0);
             push_types(
@@ -1387,6 +1388,7 @@ fn rust_recalc_seen(
         }),
         law_orientation: ri.law_orient,
         law_interval,
+        ratio: None,
     };
     let res = vr.re_calc_fillet_geom(&k, &mut rm.fb, false, None, reference.as_ref());
     for slot in vr.curve_based.solver.surfaces.iter().flatten() {

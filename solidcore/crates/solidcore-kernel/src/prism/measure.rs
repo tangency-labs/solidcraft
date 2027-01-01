@@ -16,7 +16,8 @@
 //!   straight segments along the direction (lines, or degree-one two-point splines).
 //! - **The section:** the caps' loops matched one to one; a convex straight outline or a circle
 //!   with separated round holes, or a convex outline of lines and arcs with no holes (the
-//!   profiles the separation proof covers). The paired-riser query separately admits simple line/arc outlines.
+//!   profiles the separation proof covers). The paired-riser query separately admits simple line/arc
+//!   outlines, and [`section_simple`] simple line/arc outlines and holes.
 //! - **The volume:** the section's area interval, widened by the strip the corridor allows,
 //!   times the height's interval.
 //!
@@ -40,6 +41,7 @@ use super::read::{
     Run,
 };
 use crate::eval::Frame;
+use crate::geom::tol::{zone_tol3d, USE_DEFAULT};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
@@ -48,7 +50,8 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::NOW;
 use crate::query::api_queries::{brep_is_manifold_solid, face_get_boundary_loops, get_faces};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::{face::p2 as face_p2, Brep, EdgeId, FaceId};
+use crate::topology::face::p4 as face_p4;
+use crate::topology::{edge, face::p2 as face_p2, vertex, Brep, EdgeId, FaceId};
 
 /// An interval `[lo, hi]` holding a quantity.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,6 +125,39 @@ fn plane_of(s: &Surface) -> Option<(Point3, Vec3)> {
     }
 }
 
+/// The unit normal (either sense) of the plane a flat B-spline `surface` lies along, and how far
+/// off that plane it can lie: its farthest control point's distance, with its rounding (the
+/// weights are positive, so the surface lies in the control points' hull). Flat is
+/// [`Surface::is_planar`] at the zone tolerance: one further off gives no bound within the zone.
+/// `None` for a surface that is not flat, or no B-spline.
+///
+/// Not [`plane_of`]: a prism's certificate holds its caps to `1e-10` of the body's size, far
+/// closer than such a surface is known.
+fn flat_net(k: &Kernel, surface: &Surface) -> Option<(Vec3, f64)> {
+    let SurfaceKind::BSpline(spline) = surface.kind() else {
+        return None;
+    };
+    let flat = surface.is_planar(k, zone_tol3d(k, USE_DEFAULT)).ok()?;
+    if !flat.is_planar {
+        return None;
+    }
+    let (_, normal) = flat.normal.length_and_unit()?;
+    let net = spline.control_point_net().ok()?;
+    if !net.weights.iter().all(|&w| w > 0.0) {
+        return None;
+    }
+    let mut off = 0.0_f64;
+    for &p in &net.points {
+        let rounding = 16.0 * f64::EPSILON * (p.length() + flat.point.length());
+        let away = (p - flat.point).dot(normal).abs() + rounding;
+        if !away.is_finite() {
+            return None;
+        }
+        off = off.max(away);
+    }
+    Some((normal, off))
+}
+
 /// A cylinder's axis point, unit axis and radius.
 fn cylinder_of(s: &Surface) -> Option<(Point3, Vec3, f64)> {
     match s.kind() {
@@ -173,6 +209,13 @@ fn net(b: &BSplineSurface) -> Option<Net> {
     Some((rows, nurb.u_knots().to_vec(), nurb.v_knots().to_vec()))
 }
 
+/// [`wall_error`] of a plane of unit normal `n`.
+fn plane_error(n: Vec3, d: Vec3, height: f64) -> f64 {
+    let error =
+        1024.0 * f64::EPSILON * ((n.x * d.x).abs() + (n.y * d.y).abs() + (n.z * d.z).abs() + 1.0);
+    (n.dot(d).abs() + error) * height * 2.0
+}
+
 /// A whole bound on how far the wall strays across the direction `d` (a unit vector) over
 /// `height`: a plane's normal against `d`, a cylinder's axis against it, an extrusion's
 /// direction against it (its rulings are straight along that direction, whatever its
@@ -189,10 +232,7 @@ pub fn wall_error(
     reach: bool,
 ) -> Option<f64> {
     if let Some((_, n)) = plane_of(surface) {
-        let error = 1024.0
-            * f64::EPSILON
-            * ((n.x * d.x).abs() + (n.y * d.y).abs() + (n.z * d.z).abs() + 1.0);
-        return Some((n.dot(d).abs() + error) * height * 2.0);
+        return Some(plane_error(n, d, height));
     }
     if let Some((_, a, _)) = cylinder_of(surface) {
         return Some((a.cross(d).length() + 1024.0 * f64::EPSILON) * height * 4.0);
@@ -1017,6 +1057,54 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
     Some(())
 }
 
+/// One simple loop of lines and arcs that turns once counter-clockwise, its corners of any sense:
+/// it does not meet itself but at its joints, which are more than `clearance` apart.
+fn simple_outline(segments: &[Seg2], clearance: f64, work: &mut usize) -> Option<()> {
+    *work = work.checked_sub(segments.len().checked_mul(segments.len())?)?;
+    if super::profile::loop_crosses(segments, &[], clearance) {
+        return None;
+    }
+    let direction = |s: &Seg2, end: bool| -> Option<Vec2> {
+        match *s {
+            Seg2::Line { a, b } => Some(b - a),
+            Seg2::Arc { start, sweep, .. } => {
+                let angle = start + if end { sweep } else { 0.0 };
+                Some(Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum())
+            }
+            _ => None,
+        }
+    };
+    let mut turn = 0.0;
+    let mut angular_error = 0.0;
+    let next = segments.iter().cycle().skip(1);
+    for (i, (s, nx)) in segments.iter().zip(next).enumerate() {
+        let length = match *s {
+            Seg2::Line { a, b } => a.distance(b),
+            Seg2::Arc { radius, sweep, .. } => {
+                turn += sweep;
+                radius * sweep.abs()
+            }
+            _ => return None,
+        };
+        if length <= clearance {
+            return None;
+        }
+        let x = direction(s, true)?;
+        let y = direction(nx, false)?;
+        turn += det::atan2(cross2(x, y), x.dot(y));
+        angular_error += clearance * 8.0 / length + 256.0 * f64::EPSILON;
+        for (j, t) in segments.iter().enumerate() {
+            if i != j && s.start().distance(t.start()) <= clearance {
+                return None;
+            }
+        }
+    }
+    if angular_error > 1e-3 || (turn - TAU).abs() > angular_error {
+        return None;
+    }
+    Some(())
+}
+
 /// One simple line/arc outer loop of winding one, with separated circular holes inside it.
 fn paired_riser_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Option<()> {
     let mut outers = loops.iter().filter(|l| l.area.lo > 0.0);
@@ -1026,48 +1114,7 @@ fn paired_riser_material(loops: &[CapLoop], clearance: f64, work: &mut usize) ->
     }
     let outer_circle = circle(&outer.segments, clearance);
     if outer_circle.is_none() {
-        *work = work.checked_sub(outer.segments.len().checked_mul(outer.segments.len())?)?;
-        if super::profile::loop_crosses(&outer.segments, &[], clearance) {
-            return None;
-        }
-        let direction = |s: &Seg2, end: bool| -> Option<Vec2> {
-            match *s {
-                Seg2::Line { a, b } => Some(b - a),
-                Seg2::Arc { start, sweep, .. } => {
-                    let angle = start + if end { sweep } else { 0.0 };
-                    Some(Vec2::new(-det::sin(angle), det::cos(angle)) * sweep.signum())
-                }
-                _ => None,
-            }
-        };
-        let mut turn = 0.0;
-        let mut angular_error = 0.0;
-        let next = outer.segments.iter().cycle().skip(1);
-        for (i, (s, nx)) in outer.segments.iter().zip(next).enumerate() {
-            let length = match *s {
-                Seg2::Line { a, b } => a.distance(b),
-                Seg2::Arc { radius, sweep, .. } => {
-                    turn += sweep;
-                    radius * sweep.abs()
-                }
-                _ => return None,
-            };
-            if length <= clearance {
-                return None;
-            }
-            let x = direction(s, true)?;
-            let y = direction(nx, false)?;
-            turn += det::atan2(cross2(x, y), x.dot(y));
-            angular_error += clearance * 8.0 / length + 256.0 * f64::EPSILON;
-            for (j, t) in outer.segments.iter().enumerate() {
-                if i != j && s.start().distance(t.start()) <= clearance {
-                    return None;
-                }
-            }
-        }
-        if angular_error > 1e-3 || (turn - TAU).abs() > angular_error {
-            return None;
-        }
+        simple_outline(&outer.segments, clearance, work)?;
     }
     let mut holes: Vec<(Point2, f64)> = Vec::new();
     for lp in loops {
@@ -1113,6 +1160,90 @@ fn paired_riser_material(loops: &[CapLoop], clearance: f64, work: &mut usize) ->
         holes.push((center, radius));
     }
     Some(())
+}
+
+/// The material [`separated_material`] covers, and one outline of lines and arcs with holes of
+/// lines and arcs, each loop simple, the holes inside the outline and outside each other, any two
+/// loops more than `clearance` apart. A convex loop is proved by its turning, which does not ask
+/// where neighbouring arcs of nearly one circle cross ([`convex_outline`]).
+fn simple_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Option<()> {
+    if separated_material(loops, clearance, work).is_some() {
+        return Some(());
+    }
+    let simple = |segments: &[Seg2], work: &mut usize| {
+        if circle(segments, clearance).is_some() {
+            return Some(());
+        }
+        convex_outline(segments, clearance, work)
+            .or_else(|| simple_outline(segments, clearance, work))
+    };
+    let mut outers = loops.iter().filter(|l| l.area.lo > 0.0);
+    let outer = Loop2 {
+        segs: outers.next()?.segments.clone(),
+    };
+    if outers.next().is_some() {
+        return None;
+    }
+    simple(&outer.segs, work)?;
+    let mut holes: Vec<Loop2> = Vec::new();
+    for lp in loops.iter().filter(|l| !(l.area.lo > 0.0)) {
+        if lp.area.hi >= 0.0 {
+            return None;
+        }
+        let hole = Loop2 {
+            segs: lp.segments.clone(),
+        }
+        .reversed();
+        simple(&hole.segs, work)?;
+        let at = hole.segs.first()?.start();
+        // loops that do not meet: one point of each tells whether it is inside the other
+        apart(&outer.segs, &hole.segs, clearance, work)?;
+        if !outer.holds(at)? {
+            return None;
+        }
+        for other in &holes {
+            apart(&other.segs, &hole.segs, clearance, work)?;
+            if other.holds(at)? || hole.holds(other.segs.first()?.start())? {
+                return None;
+            }
+        }
+        holes.push(hole);
+    }
+    Some(())
+}
+
+/// Two loops of lines and arcs that keep more than `clearance` from each other. Two segments that
+/// do not cross are closest at an end of one, which [`super::profile::loops_meet`] looks at, or
+/// at a point inside an arc. There the other segment enters the band `clearance` wide on both
+/// sides of the arc: it crosses one of the band's two edges, or ends in it.
+fn apart(a: &[Seg2], b: &[Seg2], clearance: f64, work: &mut usize) -> Option<()> {
+    let bands = |segments: &[Seg2]| -> Vec<Seg2> {
+        let edge = |s: &Seg2, by: f64| match *s {
+            Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            } if radius + by > 0.0 => Some(Seg2::Arc {
+                center,
+                radius: radius + by,
+                start,
+                sweep,
+            }),
+            _ => None,
+        };
+        segments
+            .iter()
+            .flat_map(|s| [Some(*s), edge(s, clearance), edge(s, -clearance)])
+            .flatten()
+            .collect()
+    };
+    let (wide_a, wide_b) = (bands(a), bands(b));
+    let pairs = |a: &[Seg2], b: &[Seg2]| a.len().checked_mul(b.len());
+    *work = work.checked_sub(pairs(&wide_a, b)?.checked_add(pairs(a, &wide_b)?)?)?;
+    let meet = super::profile::loops_meet(&wide_a, b, clearance)
+        || super::profile::loops_meet(a, &wide_b, clearance);
+    (!meet).then_some(())
 }
 
 /// Whether `run`'s curve is a straight segment exactly: a line, or a B-spline of degree one with
@@ -1209,8 +1340,9 @@ pub struct PrismSection {
 /// its rows, however far they run along `d`), taken over the face's own size: the diagonal of its
 /// tight box, curved edges included (a cylinder's cap has one seam vertex, whose vertex box omits
 /// the circle). A net kept for a procedural definition adds its certified distance from it
-/// (`DefinitionRef::bound`, 0 for a definition it matches exactly). A face whose bound is within
-/// the zone tolerance runs straight along `d`.
+/// (`DefinitionRef::bound`, 0 for a definition it matches exactly). A net that is flat has its
+/// plane's bound too, with twice its distance from the plane, and the lesser of the two holds. A
+/// face whose bound is within the zone tolerance runs straight along `d`.
 ///
 /// `None` where no bound is proved: a face with no surface or whose tight box is not found; a
 /// surface that is not a plane, a cylinder or a ruled spline net (an extruded surface among
@@ -1222,7 +1354,13 @@ pub fn face_straying(k: &Kernel, b: &Brep, f: FaceId, d: Vec3) -> Option<f64> {
     let (_, d) = d.length_and_unit()?;
     let surface = b.face(f).ok()?.surface.as_ref()?;
     let (size, definition) = straying_scale(k, b, f, surface)?;
-    Some(wall_error(surface, d, size, &mut 262_144_usize, false)? + definition)
+    let wall = wall_error(surface, d, size, &mut 262_144_usize, false);
+    let flat = flat_net(k, surface).map(|(n, off)| plane_error(n, d, size) + 2.0 * off);
+    let least = match (wall, flat) {
+        (Some(x), Some(y)) => x.min(y),
+        (x, y) => x.or(y)?,
+    };
+    Some(least + definition)
 }
 
 /// The size [`face_straying`] scales face `f`'s bound by (the diagonal of its tight box) and the
@@ -1247,13 +1385,19 @@ fn straying_scale(k: &Kernel, b: &Brep, f: FaceId, surface: &Surface) -> Option<
 /// ([`straight_candidates`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FaceRun {
-    /// A plane label, by its unit normal (either sense) and its band: a unit `d` with
-    /// `|normal · d| <= slope` is one the face runs straight along within the zone.
+    /// A plane label (or, where asked for, a flat net), by its unit normal (either sense) and its
+    /// band: a unit `d` with `|normal · d| <= slope` is one the face runs straight along within
+    /// the zone.
     Plane {
         /// The unit normal, either sense.
         normal: Vec3,
         /// The band's half width.
         slope: f64,
+        /// The most the plane may tilt (the sine of the angle) with the whole face still within
+        /// the zone of the tilted plane: twice the zone over the face's least width. Infinite
+        /// where no width is read. Two planes no further apart than their two tilts together
+        /// could be parallel.
+        tilt: f64,
     },
     /// A cylinder label, by its unit axis (either sense) and its band: a unit `d` with
     /// `|axis × d| <= slope` is one the face runs straight along within the zone.
@@ -1283,8 +1427,18 @@ pub enum FaceRun {
 ///
 /// `room` is the zone less the definition's distance, rounded down. A band of no width (a face too
 /// large for the zone) is kept: nothing is inside it.
+///
+/// A plane's tilt: a face of least width `w` that lies within the zone of a plane tilted by `a`
+/// spans at least `w sin a` across that plane, so `w sin a <= 2 zone`. `w` is a lower bound
+/// (`face_width`), so the tilt is never given too small.
+///
+/// With `nets`, a flat B-spline face gives its plane as well (`flat_net`): it strays by its
+/// plane's bound and twice its distance `off` from the plane, which is taken off `room`, and the
+/// face within the zone of a tilted plane has its own plane's part within `zone + off` of it, so
+/// `w sin a <= 2 (zone + off)`. That is for finding a direction, never for proving that there is
+/// none: the net's rows may prove it straight along one outside its plane's band.
 #[must_use]
-pub fn face_run(k: &Kernel, b: &Brep, f: FaceId, zone: f64) -> FaceRun {
+pub fn face_run(k: &Kernel, b: &Brep, f: FaceId, zone: f64, nets: bool) -> FaceRun {
     let Some(surface) = b.face(f).ok().and_then(|face| face.surface.as_ref()) else {
         return FaceRun::Other;
     };
@@ -1293,15 +1447,82 @@ pub fn face_run(k: &Kernel, b: &Brep, f: FaceId, zone: f64) -> FaceRun {
     };
     // rounded down: the difference within an ulp of the larger
     let room = zone - definition - f64::EPSILON * zone.abs().max(definition.abs());
-    if let Some((_, normal)) = plane_of(surface).and_then(|(_, n)| n.length_and_unit()) {
+    let mut plane = plane_of(surface)
+        .and_then(|(_, n)| n.length_and_unit())
+        .map(|(_, n)| (n, 0.0));
+    if plane.is_none() && nets {
+        plane = flat_net(k, surface);
+    }
+    if let Some((normal, off)) = plane {
+        let room = room - 2.0 * off;
         let slope = (room / (2.0 * size) - 3080.0 * f64::EPSILON) / (1.0 + 1e-12);
-        return FaceRun::Plane { normal, slope };
+        let tilt = 2.0 * (zone + off) / face_width(k, b, f, normal).unwrap_or(0.0);
+        return FaceRun::Plane {
+            normal,
+            slope,
+            tilt,
+        };
     }
     if let Some((_, axis)) = cylinder_of(surface).and_then(|(_, a, _)| a.length_and_unit()) {
         let slope = (room / (4.0 * size) - 1032.0 * f64::EPSILON) / (1.0 + 1e-12);
         return FaceRun::Axis { axis, slope };
     }
     FaceRun::Other
+}
+
+/// A lower bound on the least width of the flat face `f` of `b`, of unit normal `n`: that of
+/// points of its boundary ([`least_width`]: its vertices, and three points inside each edge, as a
+/// disc has one vertex only), less how far two of them may be off the face (the tolerances of its
+/// edges and vertices). A point that does not evaluate is left out, which only lowers the bound.
+/// `None` where the face's boundary is not read.
+fn face_width(k: &Kernel, b: &Brep, f: FaceId, n: Vec3) -> Option<f64> {
+    let (mut points, mut off) = (Vec::new(), 0.0_f64);
+    for v in face_p4::vertices(b, f, None, false, None).ok()? {
+        points.push(vertex::point(b, v).ok()?);
+        off = off.max(vertex::tolerance(b, v).ok()?);
+    }
+    for e in face_p4::edges(b, f, None, false, None).ok()? {
+        let Some(curve) = edge::curve(b, e).ok()? else {
+            continue;
+        };
+        let interval = b.edge(e).ok()?.interval;
+        off = off.max(edge::tolerance(b, e).ok()?);
+        for t in [0.25, 0.5, 0.75] {
+            points.extend(curve.evaluate_point(k, interval.evaluate(t)).ok());
+        }
+    }
+    Some((least_width(&points, n) - 2.0 * off).max(0.0))
+}
+
+/// A lower bound on the least width of `points` in the plane of unit normal `n`: the least
+/// altitude of a triangle of three of them, the first, the farthest from it and the farthest from
+/// the line through those two (a triangle is no wider than the points it is taken from). It is at
+/// least a quarter of that width: the points lie within the altitude `h` on that line to either
+/// side, so they are at most `2 h` wide, and the line's two points are at least half as far apart
+/// as any two, so the least altitude is at least `h / 2`. 0 for points on one line.
+fn least_width(points: &[Point3], n: Vec3) -> f64 {
+    let Some(&a) = points.first() else {
+        return 0.0;
+    };
+    let farthest = |far: &dyn Fn(Point3) -> f64| {
+        points.iter().fold((0.0, a), |best, &p| {
+            let d = far(p);
+            if d > best.0 {
+                (d, p)
+            } else {
+                best
+            }
+        })
+    };
+    let (base, b) = farthest(&|p: Point3| p.distance(a));
+    // twice the triangle's area, seen along the normal
+    let (area, c) = farthest(&|p: Point3| (b - a).cross(p - a).dot(n).abs());
+    let longest = base.max(b.distance(c)).max(c.distance(a));
+    if longest > 0.0 {
+        area / longest
+    } else {
+        0.0
+    }
 }
 
 /// Where a candidate of [`straight_candidates`] comes from: indices into its `runs`.
@@ -1345,9 +1566,11 @@ pub struct StraightCandidates {
 /// The directions faces with `runs` may run straight along, best first, each a unit vector in a
 /// canonical sense (its largest component positive, the first of equal ones), with where it comes
 /// from:
-/// - the cross product of the two plane normals furthest from parallel, when one pair is proved
-///   not parallel (`PARALLEL`): two planes that both run along a direction fix it but for their
-///   bands;
+/// - the cross product of the two plane normals furthest from parallel, of the pairs proved not
+///   parallel: further apart than normals stored parallel (`PARALLEL`), and than the two planes'
+///   tilts together (their faces could else be parallel within the zone, and the cross product
+///   would be the direction of their rounding). Two such planes that both run along a direction
+///   fix it but for their bands;
 /// - when that one (or, with no such pair, the first axis) is outside a plane's or cylinder's
 ///   band, a direction inside every band near it, if there is one (`lean`);
 /// - then each cylinder axis, in a canonical order, the same axes once.
@@ -1361,24 +1584,27 @@ pub struct StraightCandidates {
 /// no plane pair is proved apart and no face is a cylinder.
 #[must_use]
 pub fn straight_candidates(runs: &[FaceRun]) -> StraightCandidates {
-    let mut planes: Vec<(Vec3, usize, f64)> = Vec::new();
+    let mut planes: Vec<(Vec3, usize, f64, f64)> = Vec::new();
     let mut axes: Vec<(Vec3, usize, f64)> = Vec::new();
     for (i, run) in runs.iter().enumerate() {
         match *run {
-            FaceRun::Plane { normal, slope } => planes.push((canonical(normal), i, slope)),
+            FaceRun::Plane {
+                normal,
+                slope,
+                tilt,
+            } => planes.push((canonical(normal), i, slope, tilt)),
             FaceRun::Axis { axis, slope } => axes.push((canonical(axis), i, slope)),
             FaceRun::Other => {}
         }
     }
-    let by_value = |a: &(Vec3, usize, f64), b: &(Vec3, usize, f64)| {
-        let (p, q) = (a.0, b.0);
+    let by_value = |(p, i): (Vec3, usize), (q, j): (Vec3, usize)| {
         p.x.total_cmp(&q.x)
             .then(p.y.total_cmp(&q.y))
             .then(p.z.total_cmp(&q.z))
-            .then(a.1.cmp(&b.1))
+            .then(i.cmp(&j))
     };
-    planes.sort_by(by_value);
-    axes.sort_by(by_value);
+    planes.sort_by(|a, b| by_value((a.0, a.1), (b.0, b.1)));
+    axes.sort_by(|a, b| by_value((a.0, a.1), (b.0, b.1)));
     let mut out = Vec::new();
     // the best pair, and how far off its direction a direction inside both bands may lie (the
     // sine of that angle)
@@ -1386,12 +1612,12 @@ pub fn straight_candidates(runs: &[FaceRun]) -> StraightCandidates {
     // shortcut: the pair scan is quadratic in the planes and takes no cancel token (10 000 planes
     // are 5e7 pairs, about half a second); a cap that leaves the candidates incomplete, or a
     // cancel check, if a caller passes that many faces
-    for (i, &(n, a, sn)) in planes.iter().enumerate() {
-        for &(m, b, sm) in planes.iter().skip(i + 1) {
+    for (i, &(n, a, sn, tn)) in planes.iter().enumerate() {
+        for &(m, b, sm, tm) in planes.iter().skip(i + 1) {
             let Some((s, d)) = n.cross(m).length_and_unit() else {
                 continue;
             };
-            if s > PARALLEL && best.is_none_or(|(t, ..)| s > t) {
+            if s > PARALLEL && s > tn + tm && best.is_none_or(|(t, ..)| s > t) {
                 // a unit e off the exact pair's direction by α has the larger of |n · e| and
                 // |m · e| at least sin α sin(ψ/2), ψ the acute angle between the planes; d is that
                 // direction but for its rounding, which |n · d| and |m · d| bound (brett19 on
@@ -1451,7 +1677,7 @@ pub fn straight_candidates(runs: &[FaceRun]) -> StraightCandidates {
 #[must_use]
 pub fn inside(d: Vec3, runs: &[FaceRun]) -> bool {
     runs.iter().all(|run| match *run {
-        FaceRun::Plane { normal, slope } => normal.dot(d).abs() <= slope,
+        FaceRun::Plane { normal, slope, .. } => normal.dot(d).abs() <= slope,
         FaceRun::Axis { axis, slope } => axis.cross(d).length() <= slope,
         FaceRun::Other => true,
     })
@@ -1518,7 +1744,7 @@ fn lean(base: Vec3, runs: &[FaceRun], reach: f64) -> Lean {
     let (mut enough, mut needed) = (Rows::chart(half), Rows::chart(half));
     for run in runs {
         let (direction, slope, plane) = match *run {
-            FaceRun::Plane { normal, slope } => (normal, slope, true),
+            FaceRun::Plane { normal, slope, .. } => (normal, slope, true),
             FaceRun::Axis { axis, slope } => (axis, slope, false),
             FaceRun::Other => continue,
         };
@@ -1923,6 +2149,14 @@ pub fn section_for_paired_riser(k: &Kernel, b: &Brep, frame: &Frame) -> Option<P
     section_with_material(k, b, frame, paired_riser_material, false)
 }
 
+/// [`section`] for any outline and holes of lines and arcs whose loops are simple and apart, for a
+/// construction that needs no more of the section than its boundary (an end moved along the walls).
+/// This does not widen the shared section or equivalence certificate.
+#[must_use]
+pub fn section_simple(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
+    section_with_material(k, b, frame, simple_material, false)
+}
+
 /// [`section`], its curved walls read as extrusions too, as a drawn profile's arcs are extruded:
 /// [`section`] proves none of those a prism, and what is built from its answer (a shell's walls,
 /// a sheet's) is built another way where it does, so it goes on answering as it did.
@@ -2151,6 +2385,123 @@ mod tests {
         assert!(separated_material(&[doubled], 1e-6, &mut 16_000_000).is_none());
     }
 
+    /// Holes of any simple outline are material only where they are inside the outline and outside
+    /// each other, farther apart than the clearance. The outline is a square of side 20, its right
+    /// side an arc of radius 26 that reaches x = 22 at y = 10 (centre x = 20 - 24).
+    #[test]
+    fn holes_of_lines_and_arcs_are_material_where_they_are_apart() {
+        const CLEARANCE: f64 = 1e-6;
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let looped = |segments: Vec<Seg2>, positive: bool| CapLoop {
+            segments,
+            area: Interval::enclosing(if positive { 1.0 } else { -1.0 }, 1e-8).unwrap(),
+        };
+        let line = |a, b| Seg2::Line { a, b };
+        let half = det::atan2(10.0, 24.0);
+        let outline = looped(
+            vec![
+                line(p(0.0, 0.0), p(20.0, 0.0)),
+                Seg2::Arc {
+                    center: p(-4.0, 10.0),
+                    radius: 26.0,
+                    start: -half,
+                    sweep: 2.0 * half,
+                },
+                line(p(20.0, 20.0), p(0.0, 20.0)),
+                line(p(0.0, 20.0), p(0.0, 0.0)),
+            ],
+            true,
+        );
+        // a block with a flat side to the right at `x`, and one rounded there by a half circle
+        let block = |x: f64, y: f64| {
+            let c = [
+                p(x - 4.0, y - 2.0),
+                p(x - 4.0, y + 2.0),
+                p(x, y + 2.0),
+                p(x, y - 2.0),
+            ];
+            let sides = c.iter().zip(c.iter().cycle().skip(1));
+            looped(sides.map(|(a, b)| line(*a, *b)).collect(), false)
+        };
+        let bullet = |x: f64, y: f64| {
+            let c = [
+                p(x - 2.0, y - 2.0),
+                p(x - 4.0, y - 2.0),
+                p(x - 4.0, y + 2.0),
+                p(x - 2.0, y + 2.0),
+            ];
+            let mut segments: Vec<Seg2> = c
+                .iter()
+                .zip(c.iter().skip(1))
+                .map(|(a, b)| line(*a, *b))
+                .collect();
+            segments.push(Seg2::Arc {
+                center: p(x - 2.0, y),
+                radius: 2.0,
+                start: PI / 2.0,
+                sweep: -PI,
+            });
+            looped(segments, false)
+        };
+        let round = |x: f64, y: f64, radius: f64| {
+            let arc = Seg2::Arc {
+                center: p(x, y),
+                radius,
+                start: 0.0,
+                sweep: -TAU,
+            };
+            looped(vec![arc], false)
+        };
+        let is_material = |holes: Vec<CapLoop>| {
+            let mut loops = vec![outline.clone()];
+            loops.extend(holes);
+            simple_material(&loops, CLEARANCE, &mut 16_000_000).is_some()
+        };
+        for (what, holes, accepted) in [
+            ("none", vec![], true),
+            (
+                "one of each",
+                vec![block(6.0, 5.0), bullet(18.0, 10.0), round(5.0, 14.0, 3.0)],
+                true,
+            ),
+            // the arc's nearest point is inside both arcs, at no end of either
+            ("beside the arc", vec![bullet(22.0 - 1e-5, 10.0)], true),
+            (
+                "within the clearance of the arc",
+                vec![bullet(22.0 - 1e-7, 10.0)],
+                false,
+            ),
+            ("through the arc", vec![bullet(22.5, 10.0)], false),
+            ("outside", vec![block(40.0, 10.0)], false),
+            (
+                "round beside a flat side",
+                vec![block(6.0, 10.0), round(9.0, 10.0, 3.0 - 1e-5)],
+                true,
+            ),
+            (
+                "round at a flat side",
+                vec![block(6.0, 10.0), round(9.0, 10.0, 3.0 - 1e-7)],
+                false,
+            ),
+            ("crossing", vec![block(8.0, 10.0), block(9.0, 11.0)], false),
+            (
+                "one in the other",
+                vec![block(8.0, 10.0), round(6.0, 10.0, 1.0)],
+                false,
+            ),
+            (
+                "the other in the one",
+                vec![round(6.0, 10.0, 1.0), block(8.0, 10.0)],
+                false,
+            ),
+        ] {
+            assert_eq!(is_material(holes), accepted, "{what}");
+        }
+        // the shared proof goes on refusing the outline with any hole
+        let loops = [outline.clone(), round(5.0, 14.0, 3.0)];
+        assert!(separated_material(&loops, CLEARANCE, &mut 16_000_000).is_none());
+    }
+
     #[test]
     fn stepped_line_and_arc_sections_have_paired_riser_material() {
         let p = |x: f64, y: f64| Point2::new(x, y);
@@ -2239,6 +2590,7 @@ mod straight_tests {
         FaceRun::Plane {
             normal: v(x, y, z).unitize().unwrap(),
             slope: 1.0,
+            tilt: 0.0,
         }
     }
 
@@ -2292,6 +2644,83 @@ mod straight_tests {
         assert!(found(&flat).is_empty());
     }
 
+    /// Opposite faces 20 wide, one with a corner lifted by `lift`, which tilts its normal by the
+    /// lift over twice each side: 1.0e-7, 4.8e-7 and 3.0e-9 off parallel, over `PARALLEL` and
+    /// under the 2e-6 that faces so wide may be tilted together in a zone of 1e-5 (twice the zone
+    /// over 20, for each). Alone they give no direction; with a cylinder its axis is first; with a
+    /// third plane across them that plane and one of them give it, within the tilt.
+    #[test]
+    fn planes_that_could_be_parallel_give_no_direction() {
+        let side = |x: f64, y: f64, z: f64| FaceRun::Plane {
+            normal: v(x, y, z).unitize().unwrap(),
+            slope: 1.0,
+            tilt: 2.0 * 1e-5 / 20.0,
+        };
+        for (h, lift) in [(1000.0, 4e-6), (30.0, 1.6e-5), (30.0, 1e-7)] {
+            let lifted = side(1.0, lift / 40.0, lift / (2.0 * h));
+            let flat = side(-1.0, 0.0, 0.0);
+            assert!(found(&[lifted, flat]).is_empty(), "{h} {lift}");
+            assert_eq!(
+                found(&[lifted, flat, axis(0.0, 0.0, 1.0)]),
+                vec![(v(0.0, 0.0, 1.0), StraightBy::Axis(2))],
+                "{h} {lift}"
+            );
+            let got = found(&[lifted, flat, side(0.0, 1.0, 0.0)]);
+            assert_eq!(got.len(), 1, "{h} {lift}: {got:?}");
+            assert!(
+                got[0].0.distance(v(0.0, 0.0, 1.0)) < 1e-6,
+                "{h} {lift}: {got:?}"
+            );
+        }
+        // 1e-5 apart they cannot be parallel: their direction
+        let got = found(&[side(1.0, 0.0, 0.0), side(1.0, 1e-5, 0.0)]);
+        assert_eq!(got.first().map(|c| c.0), Some(v(0.0, 0.0, 1.0)), "{got:?}");
+    }
+
+    /// Planes that clearly cross give the same direction, bit for bit, whatever their tilts.
+    #[test]
+    fn crossing_planes_give_the_same_bits_with_a_tilt() {
+        let crossing = |tilt: f64| {
+            [(1.0, 0.2, 0.1), (0.3, 1.0, -0.2)].map(|(x, y, z)| FaceRun::Plane {
+                normal: v(x, y, z).unitize().unwrap(),
+                slope: 1.0,
+                tilt,
+            })
+        };
+        let got = found(&crossing(1e-6));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got, found(&crossing(0.0)));
+    }
+
+    /// The width taken for a rectangle from its corners is the altitude on its diagonal,
+    /// `w h / sqrt(w² + h²)` (16.64 for 20 x 30, 19.996 for 20 x 1000), under its least width `w`;
+    /// for a disc of radius 5 from four points round it, 5 of its 10; none for points on a line.
+    #[test]
+    fn a_least_width_is_never_taken_too_large() {
+        let n = v(1.0, 0.0, 0.0);
+        for (w, h) in [(20.0, 30.0), (20.0, 1000.0)] {
+            let corners = [
+                v(3.0, 0.0, 0.0),
+                v(3.0, w, 0.0),
+                v(3.0, w, h),
+                v(3.0, 0.0, h),
+            ];
+            let got = least_width(&corners, n);
+            assert!((got - w * h / det::hypot(w, h)).abs() < 1e-12 * w, "{got}");
+            assert!(got < w, "{got}");
+        }
+        let round = [
+            v(0.0, 5.0, 0.0),
+            v(0.0, 0.0, 5.0),
+            v(0.0, -5.0, 0.0),
+            v(0.0, 0.0, -5.0),
+        ];
+        assert!((least_width(&round, n) - 5.0).abs() < 1e-12);
+        let line = [v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 3.0, 0.0)];
+        assert!(least_width(&line, n).abs() < 1e-12);
+        assert!(least_width(&[], n).abs() < 1e-12);
+    }
+
     /// brett19's runs (+x, +y, -x) on #22066: flipping the first and last senses changes neither
     /// the direction nor the faces it names (no negative zero sorts ahead of a zero).
     #[test]
@@ -2321,6 +2750,7 @@ mod straight_tests {
         let band = |n: Vec3| FaceRun::Plane {
             normal: n.unitize().unwrap(),
             slope,
+            tilt: 0.0,
         };
         let runs = [
             band(v(0.0, alpha, 1.0)),
@@ -2341,6 +2771,7 @@ mod straight_tests {
                 FaceRun::Plane { normal, .. } => FaceRun::Plane {
                     normal,
                     slope: 0.3 * alpha,
+                    tilt: 0.0,
                 },
                 other => other,
             })
@@ -2378,10 +2809,12 @@ mod straight_tests {
                     FaceRun::Plane {
                         normal: at(1.0, 0.0, 0.0),
                         slope: s,
+                        tilt: 0.0,
                     },
                     FaceRun::Plane {
                         normal: at(0.0, 1.0, 0.0),
                         slope: s,
+                        tilt: 0.0,
                     },
                     FaceRun::Axis {
                         axis: at(reach, reach, 1.0).unitize().unwrap(),
@@ -2407,6 +2840,7 @@ mod straight_tests {
                 FaceRun::Plane {
                     normal: v(cos, 0.9 * slope, sin).unitize().unwrap(),
                     slope,
+                    tilt: 0.0,
                 }
             })
             .collect()
@@ -2445,7 +2879,11 @@ mod straight_tests {
     #[test]
     fn brett19_s_runs_with_a_direction_find_one() {
         let unit = |x: f64, y: f64, z: f64| v(x, y, z).unitize().unwrap();
-        let plane = |normal: Vec3, slope: f64| FaceRun::Plane { normal, slope };
+        let plane = |normal: Vec3, slope: f64| FaceRun::Plane {
+            normal,
+            slope,
+            tilt: 0.0,
+        };
         let round = |axis: Vec3, slope: f64| FaceRun::Axis { axis, slope };
         let two_cylinders = [
             plane(
@@ -2504,6 +2942,7 @@ mod straight_tests {
                 FaceRun::Plane {
                     normal: v(0.0, 1.0, off).unitize().unwrap(),
                     slope: 2e-7,
+                    tilt: 0.0,
                 },
                 FaceRun::Axis {
                     axis: v(0.0, 0.0, 1.0),
@@ -2530,6 +2969,7 @@ mod straight_tests {
                 FaceRun::Plane {
                     normal: v(0.0, 1.0, slope + t + gap).unitize().unwrap(),
                     slope,
+                    tilt: 0.0,
                 },
                 FaceRun::Axis {
                     axis: v(0.0, 0.0, 1.0),
@@ -2563,10 +3003,12 @@ mod straight_tests {
             FaceRun::Plane {
                 normal: v(1.0, 0.0, 0.0),
                 slope: 1e-6,
+                tilt: 0.0,
             },
             FaceRun::Plane {
                 normal: v(0.0, 1.0, 0.0),
                 slope: 1e-6,
+                tilt: 0.0,
             },
             FaceRun::Axis {
                 axis: v(sin, 0.0, cos),

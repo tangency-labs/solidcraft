@@ -13,11 +13,20 @@ pub fn largest_fit_note(size: &str, largest: f64) -> String {
 
 /// A fixed-angle chamfer with both feet on the faces but no usable pair of offsets.
 pub const CHAMFER_BUILD_LIMIT: &str = "SolidCraft can't build a chamfer of this size here";
+/// Why a chamfer beside a round face is not built that no offset from that face holds. A larger one, which
+/// runs on past the face, can build again, so the size named with it is one it builds at, not the
+/// largest.
+pub const TOO_LARGE_FOR_ROUND_FACE: &str = "it is too large for the round face beside the edge";
+/// The kernel's reason where the chamfer's offset has no place on a face: it doesn't say how large a
+/// chamfer that face holds, so the size a search built is not named as the largest.
+const OFFSET_DOES_NOT_FIT: &str = "the chamfer's offset does not fit a face it runs along";
 const BUILD_DISTANCE: &str = "the largest distance it can build is ";
 
 /// Keep the original distinction when a search supplies or replaces a distance.
 pub fn chamfer_distance_note(why: &str, distance: f64) -> String {
-    if why.contains(CHAMFER_BUILD_LIMIT) || why.contains(BUILD_DISTANCE) {
+    if why.contains(TOO_LARGE_FOR_ROUND_FACE) || why.contains(OFFSET_DOES_NOT_FIT) {
+        built_fit_note("distance", distance)
+    } else if why.contains(CHAMFER_BUILD_LIMIT) || why.contains(BUILD_DISTANCE) {
         format!("{BUILD_DISTANCE}{} mm", trimmed_mm(distance))
     } else {
         largest_fit_note("distance", distance)
@@ -30,6 +39,12 @@ pub fn scale_fit_note(scale: f64) -> String {
     format!("the largest that fits is {} times the distances given", trimmed_mm(scale))
 }
 
+/// The note naming a scale of a two-sided chamfer's distances that was built, with no word on larger
+/// ones: "it builds at 0.6 times the distances given".
+pub fn built_scale_note(scale: f64) -> String {
+    format!("{BUILDS_AT_SCALE}{}{TIMES_THE_DISTANCES}", trimmed_mm(scale))
+}
+
 /// The note on a blend's refusal as too large that names a smaller `size` (radius, distance) the
 /// blend was built at (solidcore's refusal of a blend of one size: it builds the size it names):
 /// "it builds at a radius of 2.5 mm". Not "the largest": building is not monotone in the size, so
@@ -40,6 +55,16 @@ pub fn built_fit_note(size: &str, built: f64) -> String {
 
 /// The words before the size [`built_fit_note`] names.
 const BUILDS_AT: &str = "it builds at a ";
+/// The words before and after the scale [`built_scale_note`] names as one that was built.
+const BUILDS_AT_SCALE: &str = "it builds at ";
+const TIMES_THE_DISTANCES: &str = " times the distances given";
+
+/// The scale of a two-sided chamfer's distances `why` says it builds at ([`built_scale_note`]).
+fn built_scale(why: &str) -> Option<f64> {
+    let (_, after) = why.split_once(BUILDS_AT_SCALE)?;
+    let (number, _) = after.split_once(TIMES_THE_DISTANCES)?;
+    number.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
 
 /// Where the size note of a refusal starts ([`largest_fit_note`], [`scale_fit_note`] or
 /// [`built_fit_note`]).
@@ -50,7 +75,7 @@ fn fit_note_start(why: &str) -> Option<usize> {
 /// Whether a refusal already names a smaller size: the largest that fits
 /// ([`largest_fit_note`]) or one it builds at ([`built_fit_note`]).
 pub fn names_largest_fit(why: &str) -> bool {
-    why.contains("that fits is ") || why.contains(BUILD_DISTANCE) || why.contains(BUILDS_AT)
+    why.contains("that fits is ") || why.contains(BUILD_DISTANCE) || why.contains(BUILDS_AT) || built_scale(why).is_some()
 }
 
 /// Whether a failure's words are a blend's refusal as too large for its faces
@@ -82,6 +107,12 @@ pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {
 /// "the largest … that fits is … mm" or "it builds at a … of … mm" and the "; " or ": " before
 /// it. `why` itself where it names none.
 pub fn without_fit_note(why: &str) -> String {
+    if built_scale(why).is_some()
+        && let Some((head, after)) = why.split_once(BUILDS_AT_SCALE)
+        && let Some((_, tail)) = after.split_once(TIMES_THE_DISTANCES)
+    {
+        return format!("{}{tail}", head.strip_suffix("; ").unwrap_or(head));
+    }
     let Some(start) = fit_note_start(why) else { return why.to_owned() };
     let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
     let head = why.get(..start).unwrap_or_default();
@@ -136,6 +167,9 @@ pub fn named_fit(why: &str) -> Option<f64> {
 /// `None` where the refusal names no usable positive size.
 pub fn named_blend_fit(why: &str) -> Option<BlendFit> {
     let positive = |n: &str| n.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    if let Some(scale) = built_scale(why) {
+        return Some(BlendFit::Scale(scale));
+    }
     if let Some((_, built)) = why.split_once(BUILDS_AT) {
         let (kind, after) = built.split_once(" of ")?;
         let (number, _) = after.split_once(" mm")?;
@@ -185,6 +219,26 @@ mod tests {
         assert_eq!(named_fit(&refusal), Some(0.432813));
         assert_eq!(named_blend_fit(&refusal), Some(BlendFit::Distance(0.432813)));
         assert_eq!(with_fit_note(&refusal, "distance", 0.4), format!("{why}; the largest distance it can build is 0.4 mm"));
+        assert_eq!(without_fit_note(&refusal), why);
+    }
+
+    #[test]
+    fn a_chamfer_too_large_for_a_round_face_names_a_size_it_builds_at_and_no_largest() {
+        let why = format!("{CHAMFER_BUILD_LIMIT}: {TOO_LARGE_FOR_ROUND_FACE}");
+        assert!(blend_too_large(&why) && !names_largest_fit(&why));
+        let refusal = format!("{why}; {}", chamfer_distance_note(&why, 3.0081));
+        assert_eq!(refusal, format!("{why}; it builds at a distance of 3.0081 mm"));
+        assert_eq!(named_fit(&refusal), Some(3.0081));
+        assert_eq!(with_fit_note(&refusal, "distance", 3.008), format!("{why}; it builds at a distance of 3.008 mm"));
+        let offset = "too large: the chamfer's offset does not fit a face it runs along";
+        assert_eq!(chamfer_distance_note(offset, 6.888), "it builds at a distance of 6.888 mm");
+        assert_eq!(chamfer_distance_note("too large", 6.888), largest_fit_note("distance", 6.888));
+        assert_eq!(built_scale_note(0.875), "it builds at 0.875 times the distances given");
+        let refusal = format!("{why}; {}", built_scale_note(0.875));
+        assert!(names_largest_fit(&refusal));
+        assert_eq!(named_blend_fit(&refusal), Some(BlendFit::Scale(0.875)));
+        assert_eq!(named_fit(&refusal), None);
+        assert_eq!(without_fit_note(&refusal), why);
         assert_eq!(without_fit_note(&refusal), why);
     }
 

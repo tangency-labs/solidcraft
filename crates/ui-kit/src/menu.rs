@@ -1395,6 +1395,42 @@ mod tests {
     }
 
     #[test]
+    fn holding_then_releasing_picks_the_highlighted_radial_command() {
+        let release = |at: egui::Pos2, distance: f32, enabled| {
+            let ctx = crate::test_support::context();
+            let id = egui::Id::unique("held-radial-menu");
+            let mut slot = Item::action("undo", "Undo", "");
+            slot.enabled = enabled;
+            let slots = [slot];
+            let mut open = None;
+            let mut frame = |time, events| {
+                let mut result = MenuOutput::default();
+                crate::test_support::raw_frame(&ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |_| {
+                    let trigger = Menu::marking_trigger(&ctx, id, true, open.is_none());
+                    open = trigger.or(open);
+                    if let Some(origin) = open {
+                        result = Menu::marking_popup(&ctx, id, origin, &[], &slots, trigger.is_some());
+                    }
+                });
+                result
+            };
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+            let end = at - vec2(0.0, distance);
+            assert!(!frame(0.0, vec![egui::Event::PointerMoved(at), button(at, true)]).open);
+            assert!(frame(0.5, vec![]).open);
+            assert!(frame(0.6, vec![egui::Event::PointerMoved(end)]).picked.is_none());
+            frame(0.7, vec![button(end, false)]).picked.map(|item| item.id)
+        };
+        let at = pos2(400.0, 300.0);
+        assert_eq!(release(at, 0.0, true), None);
+        assert_eq!(release(pos2(400.0, 10.0), 0.0, true), None, "the ring shifts away from the top edge");
+        assert_eq!(release(at, 30.0, false), None);
+        assert_eq!(release(at, 104.0, true).as_deref(), Some("undo"));
+        assert_eq!(release(at, 30.0, true).as_deref(), Some("undo"));
+    }
+
+    #[test]
     fn shared_menu_keyboard_activity_ignores_stationary_hover_and_tracks_visible_bounds() {
         let ctx = crate::test_support::context();
         let id = egui::Id::unique("menu-hot-row");
@@ -1828,6 +1864,29 @@ mod tests {
         Menu::reveal(&ctx, id, &items, "face:1");
         let result = frame(&items, key(egui::Key::Enter));
         assert_eq!(result.picked.as_ref().map(|item| item.id.as_str()), Some("face:1"));
+    }
+
+    #[test]
+    fn a_submenu_that_fits_the_window_shows_every_row_at_its_bottom_edge() {
+        let ctx = crate::test_support::context();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 300.0));
+        let id = egui::Id::unique("submenu-at-the-bottom");
+        let children: Vec<_> = ["a", "b", "c", "d"].map(|name| Item::action(name, name, "")).into();
+        let items = [Item::submenu("more", "More", "", children.clone())];
+        let frame = |events| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                Menu::popup(ui.ctx(), id, MenuAnchor::Point(screen.right_bottom()), &items, false);
+            });
+            output.textures_delta.clear();
+        };
+        frame(vec![]);
+        Menu::set_cursor(&ctx, id, 0, Some(0));
+        frame(key(egui::Key::ArrowRight));
+        frame(vec![]);
+        frame(vec![]);
+        let shown = Menu::level_rect(&ctx, id, 1).unwrap();
+        assert!(screen.contains_rect(shown), "{shown:?}");
+        assert!(shown.height() >= Menu::height(&children) - 0.5, "{} of {} points", shown.height(), Menu::height(&children));
     }
 
     #[test]
