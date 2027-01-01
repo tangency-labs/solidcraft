@@ -48680,12 +48680,12 @@ fn a_size_key_of_another_type_is_named() {
     assert!(why.starts_with("`size.z` is not a size of a plug weld: give "), "{why}");
 }
 
-/// A round tube of 60, its wall 4, on an 8 mm plate, and a fillet with legs of 3 all round its outside: in lengths of 20.
-/// No solid operation is spent on beads that share nothing with the tube. How often the kernel
+/// A round tube of 60, its wall 4, on an 8 mm plate, and a fillet with legs of 3 all round its outside: in lengths of 20, on both
+/// sides, or both. No solid operation is spent on beads that share nothing with the tube or with each other. How often the kernel
 /// asks whether to stop counts its work (not a time, which a loaded machine stretches): with any one of the proofs off, a weld here
 /// asks more often than its limit (W215).
 #[test]
-fn lengths_round_a_tube_take_no_solid_operation_w215() {
+fn lengths_and_both_sides_round_a_tube_take_no_solid_operation_w215() {
     let up: solidcraft_kernel::api::Vec3 = [0.0, 0.0, 1.0].into();
     let outer = solidcraft_kernel::cylinder([0.0; 3].into(), up, 30.0, 40.0).unwrap();
     let bore = solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), up, 26.0, 42.0).unwrap();
@@ -48701,6 +48701,8 @@ fn lengths_round_a_tube_take_no_solid_operation_w215() {
     for face in ["flat", "convex", "concave"] {
         for (lengths, both, most, volume, lumps) in [
             (true, false, 5_000, outside[1], &[4][..]),
+            (false, true, 8_000, outside[0] + inside[0], &[1, 1]),
+            (true, true, 9_000, outside[1] + inside[1], &[4, 3]),
         ] {
             let s = saved("fillet", &[("z", 3.0)], vec![("line", line.clone())], |s| {
                 s.face = face.into();
