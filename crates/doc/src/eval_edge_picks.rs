@@ -222,7 +222,7 @@ impl<'a> PickBody<'a> {
     /// Which of the edges `counted`, those that share a name, run as the one picked did (`held`).
     /// Where none does the face was turned, and the way they run tells nothing: then all do.
     fn like<I: Iterator<Item = usize>>(&self, held: &EdgeRef, counted: &impl Fn() -> I) -> impl Fn(usize) -> bool {
-        let runs = |edge: usize| runs_like(&self.b.body, edge, held);
+        let runs = move |edge: usize| runs_like(&self.b.body, edge, held);
         let turned = OnceCell::new();
         move |edge: usize| runs(edge) || *turned.get_or_init(|| !counted().any(runs))
     }
