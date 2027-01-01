@@ -181,7 +181,7 @@ fn swept_from(k: &Kernel, curve: &Curve, t0: f64, t1: f64, apex: Point3) -> Resu
             curve,
             t0 + (t1 - t0) * (f64::from(i) / f64::from(chords)),
         )? - apex;
-        twice = twice + last.cross(next);
+        twice += last.cross(next);
         last = next;
     }
     Ok(twice * 0.5)

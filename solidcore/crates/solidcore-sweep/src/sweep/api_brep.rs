@@ -257,11 +257,6 @@ fn profile_crosses(k: &Kernel, curves: &[Curve]) -> Result<Crossed> {
     Ok(worst)
 }
 
-/// The body of a sweep that makes nothing else, for [`unless_crossed`].
-fn solid(swept: &Brep) -> Option<&Brep> {
-    Some(swept)
-}
-
 /// The body `sweep` makes of copies of `curves`, refused where the profile crosses itself clearly
 /// ([`Crossed`]), or slightly and the body has no positive volume. Two sides drawn from one point
 /// often cross a hair after it, and such a profile sweeps to the volume its curves enclose.
@@ -460,7 +455,7 @@ pub fn create_linear_sweep_prevalidated(
             )
         })
     };
-    unless_crossed(k, curves_to_sweep, cap_ends, sweep, solid)
+    unless_crossed(k, curves_to_sweep, cap_ends, sweep, |b| Some(b))
 }
 
 /// A linear sweep with its far cap placed independently of the start cap.
@@ -572,7 +567,7 @@ fn rotational_sweep(
             ),
         })
     };
-    unless_crossed(k, curves_to_sweep, cap_ends, sweep, solid)
+    unless_crossed(k, curves_to_sweep, cap_ends, sweep, |b| Some(b))
 }
 
 /// The solid extruded from `curves_to_sweep` to `height` with a draft (taper)
@@ -617,7 +612,9 @@ pub fn create_draft_sweep(
             )
         })
     };
-    unless_crossed(k, curves_to_sweep, cap_ends == BOTH_CAPS, sweep, solid)
+    unless_crossed(k, curves_to_sweep, cap_ends == BOTH_CAPS, sweep, |b| {
+        Some(b)
+    })
 }
 
 /// The pipe of radius `pipe_radius` swept along `path_curve`
@@ -1311,7 +1308,7 @@ pub fn create_linear_sweep_with_repetitions(
             )
         })
     };
-    unless_crossed(k, curves_to_sweep, cap_ends, sweep, solid)
+    unless_crossed(k, curves_to_sweep, cap_ends, sweep, |b| Some(b))
 }
 
 /// The solid swept by revolving `curves_to_sweep` about the axis through `base_pt`
@@ -1357,7 +1354,7 @@ pub fn create_rotational_sweep_with_repetitions(
             )
         })
     };
-    unless_crossed(k, curves_to_sweep, cap_ends, sweep, solid)
+    unless_crossed(k, curves_to_sweep, cap_ends, sweep, |b| Some(b))
 }
 
 /// `nRepetitions` and `bCapEnds` with `bTestContinuity` at its default, `TRUE`.

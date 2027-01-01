@@ -10535,7 +10535,7 @@ fn a_profile_that_crosses_beside_a_corner_keeps_its_volume() {
     for angle in [TAU, FRAC_PI_2] {
         let body = revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], angle, true).unwrap();
         let volume = body.volume(1e-9).unwrap();
-        assert!(rel(volume, 34_155.0662 * angle / TAU) < 1e-6, "{volume}");
+        assert!(rel(volume, 34_155.066_2 * angle / TAU) < 1e-6, "{volume}");
     }
 }
 
