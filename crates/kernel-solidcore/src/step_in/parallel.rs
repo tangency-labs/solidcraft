@@ -678,6 +678,18 @@ pub(super) struct Spare {
     /// How many times a core was taken.
     #[cfg(test)]
     pub(super) taken: std::sync::atomic::AtomicUsize,
+    /// A read's own part ends only once a core was taken, however late its helpers start.
+    #[cfg(test)]
+    pub(super) until_taken: AtomicBool,
+}
+
+/// A core in use, free again when dropped (also by a panic).
+struct InUse<'s>(&'s Spare);
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        self.0.done();
+    }
 }
 
 impl Spare {
@@ -687,6 +699,8 @@ impl Spare {
             changed: Condvar::new(),
             #[cfg(test)]
             taken: Default::default(),
+            #[cfg(test)]
+            until_taken: Default::default(),
         }
     }
 
@@ -723,17 +737,17 @@ impl Spare {
         }
         let _over = Over(self, over);
         own();
+        #[cfg(test)]
+        if self.until_taken.load(Ordering::Relaxed) {
+            let free = self.free.lock().unwrap();
+            let none = |_: &mut isize| self.taken.load(Ordering::Relaxed) == 0;
+            drop(self.changed.wait_timeout_while(free, std::time::Duration::from_secs(60), none).unwrap());
+        }
     }
 
     /// Waits for a free core and runs `work` on it; not at all once the read's own part is `over`.
     /// Whether it ran.
     fn beside(&self, over: &AtomicBool, work: impl FnOnce()) -> bool {
-        struct Taken<'s>(&'s Spare);
-        impl Drop for Taken<'_> {
-            fn drop(&mut self) {
-                self.0.done();
-            }
-        }
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         while *free <= 0 && !over.load(Ordering::Relaxed) {
             free = self.changed.wait(free).unwrap_or_else(PoisonError::into_inner);
@@ -742,10 +756,13 @@ impl Spare {
             return false;
         }
         *free -= 1;
-        drop(free);
-        let _taken = Taken(self);
         #[cfg(test)]
-        self.taken.fetch_add(1, Ordering::Relaxed);
+        {
+            self.taken.fetch_add(1, Ordering::Relaxed);
+            self.changed.notify_all();
+        }
+        drop(free);
+        let _core = InUse(self);
         work();
         true
     }
@@ -1609,6 +1626,8 @@ pub(super) fn with_queue(ex: &Exchange, count: usize, first: usize, read: impl F
 /// next job when it is done with one, so one large late part does not run alone at the tail
 /// (#25383).
 pub(super) fn bodies(ex: &Exchange, jobs: &[Job], workers: usize) -> Vec<Prepared> {
+    // No more threads run than there are cores, whatever the caller asks for.
+    let workers = workers.min(self::workers());
     bodies_with(ex, jobs, workers, &Spare::new(workers))
 }
 
@@ -1621,10 +1640,8 @@ pub(super) fn bodies_with(ex: &Exchange, jobs: &[Job], workers: usize, spare: &S
         order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
         spare.handed(jobs.len());
         let prepared = crate::par::map_on_threads(&order, workers.min(to_orient), |&idx| {
-            let made =
-                jobs.get(idx).map_or_else(|| Err(Failure { read: false, msg: "missing STEP job".into() }), |job| prepare(ex, job, Some(spare)));
-            spare.done();
-            made
+            let _core = InUse(spare);
+            jobs.get(idx).map_or_else(|| Err(Failure { read: false, msg: "missing STEP job".into() }), |job| prepare(ex, job, Some(spare)))
         });
         let mut out: Vec<Option<Prepared>> = (0..jobs.len()).map(|_| None).collect();
         for (&idx, res) in order.iter().zip(prepared) {

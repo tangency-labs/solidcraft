@@ -5967,13 +5967,16 @@ fn a_large_solid_of_an_assembly_is_read_on_the_cores_the_others_leave_free() {
                     alone: false,
                 })
                 .collect();
-            let spare = parallel::Spare::new(4);
-            assert!(parallel::bodies_with(&ex, &jobs, 4, &spare).iter().all(|made| made.is_ok()));
+            let workers = parallel::workers().min(4);
+            let spare = parallel::Spare::new(workers);
+            spare.until_taken.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(parallel::bodies_with(&ex, &jobs, workers, &spare).iter().all(|made| made.is_ok()));
             spare.taken
         } else {
             let mut spare = None;
             parallel::with_queue(&ex, 4, 0, |queue| {
                 let queue = queue.expect("the STEP worker pool");
+                queue.spare.until_taken.store(true, std::sync::atomic::Ordering::Relaxed);
                 while reading.rd.convert_window(false, Some(queue)) {}
                 spare = Some(queue.spare.clone());
             });
