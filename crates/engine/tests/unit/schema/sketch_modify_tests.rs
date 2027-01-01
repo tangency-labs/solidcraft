@@ -51,7 +51,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<TrimPathParams>(), &["dry_run", "points", "sketch"]);
     assert_keys(input_schema_for::<BreakParams>(), &["at", "curve", "points", "sketch"]);
     assert_keys(input_schema_for::<ExtendParams>(), &["at", "curve", "curves", "sketch"]);
-    assert_keys(input_schema_for::<FilletParams>(), &["a", "at", "b", "end", "point", "points", "radius", "sketch"]);
+    assert_keys(input_schema_for::<FilletParams>(), &["a", "at", "b", "end", "lead_in", "point", "points", "radius", "sketch", "type"]);
     assert_keys(input_schema_for::<ChamferEqualParams>(), &["a", "b", "distance", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferTwoParams>(), &["a", "b", "distance", "distance2", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferDistanceAngleParams>(), &["a", "angle", "b", "distance", "point", "points", "sketch"]);
@@ -64,6 +64,7 @@ fn schemas_and_the_key_check_agree() {
             "direction",
             "distance",
             "distance2",
+            "ends",
             "flip",
             "free_ends",
             "instances",
@@ -75,7 +76,7 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<OffsetBreakParams>(), &["curve", "sketch"]);
-    assert_keys(input_schema_for::<MirrorParams>(), &["entities", "line", "sketch"]);
+    assert_keys(input_schema_for::<MirrorParams>(), &["entities", "join", "line", "sketch"]);
     assert_keys(
         input_schema_for::<MoveParams>(),
         &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "spatial", "translate", "z"],
@@ -700,6 +701,7 @@ fn offset_replies_match_the_output_schema() {
         json!({"curves": ["l1"], "distance": 2, "side": [0, 30]}),
         json!({"curves": "l1", "distance": 2, "direction": "symmetric"}),
         json!({"curves": ["l1"], "distance": 2, "symmetric": true}),
+        json!({"curves": ["l1"], "distance": 2, "chain": false, "ends": "arc", "side": [0, 30]}),
         json!({"curves": ["l1"], "distance": 2, "distance2": 3, "side": [0, 30]}),
         json!({"curves": ["l1"], "distance": 2, "instances": 3, "side": [0, 30]}),
         json!({"curves": ["l1"], "distance": 2, "direction": "one_side", "instances": "1 + 1", "side": [0, 30]}),
@@ -935,4 +937,29 @@ fn replies_keep_their_shape() {
     // A piece cut from a projected edge names the edge it follows (#8979).
     let live = TrimOutcome::Trimmed { trimmed: "l7".into(), offset_released: Vec::new(), follows: None }.following(Some("l2".into()));
     assert_eq!(serde_json::to_value(&live).unwrap_or_default(), json!({"trimmed": "l7", "follows": "l2"}));
+}
+
+/// Patterning a closed sketch group returns the copy group ids in `groups`, conforming to
+/// [`PatternResult`], while patterning plain curves omits `groups` (#38115).
+#[test]
+fn a_group_pattern_answers_with_its_copy_groups_and_matches_its_schema() {
+    let schema = output_schema_for::<PatternResult>();
+    let (mut s, _) = editing(ParamCheck::Warn);
+    let plain = id_of(&run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 2})), "curves");
+    let plain_res = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [plain], "count": 2, "spacing": 10}));
+    assert!(plain_res.get("groups").is_none(), "plain pattern omits groups: {plain_res}");
+    matches(schema.clone(), "sketch.pattern.rectangular", &plain_res);
+
+    let made = run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4"], "scale": "fixed", "name": "Frame"}));
+    let group_id = made["group"].as_str().unwrap_or_default().to_string();
+    let rect_res = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [group_id], "count": 3, "spacing": 30}));
+    assert_eq!(rect_res["groups"].as_array().map(Vec::len), Some(2), "{rect_res}");
+    matches(schema.clone(), "sketch.pattern.rectangular", &rect_res);
+
+    let (mut s, _) = editing(ParamCheck::Warn);
+    let made = run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4"], "scale": "fixed"}));
+    let group_id = made["group"].as_str().unwrap_or_default().to_string();
+    let circ_res = run(&mut s, "sketch.pattern.circular", json!({"entities": [group_id], "center": [50, 0], "count": 4}));
+    assert_eq!(circ_res["groups"].as_array().map(Vec::len), Some(3), "{circ_res}");
+    matches(schema, "sketch.pattern.circular", &circ_res);
 }

@@ -45,15 +45,25 @@ lints() {
   awk '/^\[/ { on = /^\[workspace\.lints/ } on' <<< "$toml"
 }
 
-# Whether to merge onto TRY_BASE_SHA; says why not. At most 40 landings behind the tip, the first of
+# The packages of a commit, by their manifests.
+packages() {
+  git ls-tree -r --name-only "$1" -- crates apps xtask solidcore/crates | grep '/Cargo\.toml$' || true
+}
+
+# Whether to merge onto TRY_BASE_SHA; says why not. The pull request's own main commit must be in it: a
+# newer one would come along with the merge and count as the pull request's change. At most 40 landings behind the tip, the first of
 # them at most 6 hours old, and nothing changed since that the job itself is made of: GitHub takes the
 # workflow from the PR merged onto a newer main, so its steps would call that commit's older scripts,
-# and a new toolchain or lint rule would run on code without the fixes that landed with it. Any answer
-# but "no difference" means the tip.
+# and a new toolchain or lint rule would run on code without the fixes that landed with it. Nor may a
+# package have come or gone: which packages to test was decided on the newer main. Any answer but "no
+# difference" means the tip.
 usable() {
-  local tip=origin/$BASE_REF behind first old new
+  local tip=origin/$BASE_REF own behind first old new
   if ! [[ "$1" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$1" "$tip" 2>/dev/null; then
     echo "Not merging onto '$1': not a commit of $BASE_REF."; return 1
+  fi
+  if ! own=$(git merge-base "$HEAD_SHA" "$tip") || ! git merge-base --is-ancestor "$own" "$1"; then
+    echo "Not merging onto $1: the pull request already has a newer $BASE_REF."; return 1
   fi
   behind=$(git rev-list --first-parent --count "$1..$tip")
   first=$(git log --first-parent --format=%ct "$1..$tip" | tail -n 1)
@@ -65,6 +75,9 @@ usable() {
   fi
   if ! old=$(lints "$1") || ! new=$(lints "$tip") || [ "$old" != "$new" ]; then
     echo "Not merging onto $1: the lint levels in Cargo.toml changed on $BASE_REF since."; return 1
+  fi
+  if [ "$(packages "$1")" != "$(packages "$tip")" ]; then
+    echo "Not merging onto $1: a package was added or removed on $BASE_REF since."; return 1
   fi
 }
 

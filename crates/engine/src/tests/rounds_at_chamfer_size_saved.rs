@@ -10,7 +10,8 @@ use super::*;
 /// plane x = z over the corner's triangle, where they take off `6 sqrt(3) - 4 / 3 - 8 pi / 3`: 11164.123908
 /// is left.
 ///
-/// The design opens as saved, the note says B came out differently, and Undo shows the rounds.
+/// The design opens as saved, then shows the rounds, the note naming the step that builds now, and Undo
+/// shows it as saved.
 #[test]
 fn two_rounds_as_large_as_the_chamfer_they_meet_refused_by_0_69_0_build_when_opened() {
     let volume = |s: &mut Session| {
@@ -25,8 +26,8 @@ fn two_rounds_as_large_as_the_chamfer_they_meet_refused_by_0_69_0_build_when_ope
     let saved = volume(&mut s);
     assert!((saved - 11200.0).abs() < 1e-3, "shown as saved: {saved}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "B");
+    run(&mut s, "edit.redo", json!({}));
     let built = volume(&mut s);
     assert!((built - 11164.123908).abs() < 1e-3, "after Undo: {built}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "a feature still says it failed");

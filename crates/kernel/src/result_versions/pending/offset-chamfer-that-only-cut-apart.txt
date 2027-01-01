@@ -1,0 +1,1 @@
+offset: an equal chamfer rebuilt by Move or Offset Faces on a slanted shaft end a little too small for it is built with a single offset, where it could leave the shaft cut in two along the chamfer with nothing taken off (#40576)

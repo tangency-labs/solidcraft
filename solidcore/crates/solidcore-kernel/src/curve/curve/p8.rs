@@ -804,7 +804,7 @@ fn build_cache<O: SolutionObject>(
 /// # Errors
 ///
 /// Those of the evaluations.
-fn goes_away_between(
+pub(crate) fn goes_away_between(
     k: &Kernel,
     curve: &Curve,
     whole: &Extent1d,

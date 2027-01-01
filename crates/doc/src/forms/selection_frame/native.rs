@@ -212,7 +212,7 @@ impl<'a> Eval<'a> {
             DisplayGuidePoint::Surface(_) => None,
             DisplayGuidePoint::Edge { edge, parameter } => {
                 let (edge, use_) = self.edge_use(face, edge)?;
-                let pcurve = &use_.pcurve;
+                let pcurve = &*use_.pcurve;
                 let (knots, count) = match pcurve {
                     Curve2::Spline { knots, points } => (knots, points.len()),
                     Curve2::RationalSpline { knots, homogeneous } => {

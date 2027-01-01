@@ -11,6 +11,7 @@ use solidcraft_geom::drawing_view::{Invalid, NamedView, Scale, basis_looking};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;
 
+use crate::FeatureKind;
 use crate::drawing::view::{kept_turn, turn_sin_cos};
 
 /// The most of its reference parts a view shows, as a percent.
@@ -291,12 +292,25 @@ pub struct ViewOverrides {
     /// The configuration of the design it draws: the active one when no view of its chain sets one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configuration: Option<ViewConfiguration>,
+    /// Whether it draws the design's modelled threads as thread symbols, as a cosmetic thread is
+    /// drawn ([`crate::Document::threads_as_symbols`]), instead of the grooves cut into
+    /// its bodies: the grooves when no view of its chain sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_symbols: Option<bool>,
 }
 
 impl ViewOverrides {
     /// Sets nothing: every setting follows.
     pub fn is_empty(&self) -> bool {
         self == &ViewOverrides::default()
+    }
+}
+
+impl crate::Document {
+    /// Whether a feature of the design, as far as its history is played, cuts its thread into its body.
+    pub fn has_modelled_threads(&self) -> bool {
+        let mut played = self.features.iter().take(self.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
+        played.any(|f| matches!(f.kind, FeatureKind::Thread { modeled: true, .. } | FeatureKind::Hole { modeled: true, .. }))
     }
 }
 

@@ -1,6 +1,7 @@
-//! Whether anyone else changed the design while a `batch` or a `run_script` ran its steps.
+//! Whether anyone else changed the design while a `batch`, a `run_script` or a `check_parameters`
+//! ran its steps.
 //!
-//! Both go back by restoring a checkpoint of the whole design, its undo history included. In a
+//! They go back by restoring a checkpoint of the whole design, its undo history included. In a
 //! running app a person can edit the design meanwhile, and the restore would take that edit back
 //! too, with nothing left to redo it from. So the app says with each command's reply which
 //! revision the design had right before and right after it ran (`revisions`,
@@ -13,7 +14,7 @@ use serde_json::json;
 use crate::backend::{Backend, DesignState, Revisions};
 
 /// Why a rollback was refused, for the reply's `rollback_refused`.
-const REFUSED: &str = "the design also changed outside these steps while they ran (someone else edited it, or the app finished rebuilding \
+pub(crate) const REFUSED: &str = "the design also changed outside these steps while they ran (someone else edited it, or the app finished rebuilding \
      a design saved by another version), and going back would have removed that change: the steps that ran are still in the design. \
      Inspect it, and undo or delete what they made before sending them again";
 
@@ -81,8 +82,9 @@ impl OwnSteps {
     }
 }
 
-/// Whether [`OwnSteps::go_back`] gave this error for the reply's `rollback_refused`: somebody else
-/// changed the design, or it is not known whether it went back.
+/// Whether [`OwnSteps::go_back`] gave this error for the reply's `rollback_refused` (for
+/// `check_parameters`, for its note): somebody else changed the design, or it is not known whether
+/// it went back.
 pub(crate) fn explained(error: &str) -> bool {
     error == REFUSED || error.starts_with(UNSURE)
 }

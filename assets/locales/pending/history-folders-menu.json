@@ -8,8 +8,8 @@
   "ar": {
     "timeline.already_in_folder": "موجود بالفعل في هذا المجلد",
     "timeline.move_out_of_folder": "نقل خارج المجلد",
-    "timeline.move_to_folder_none": "حدد ميزات أو مجلدات في السجل أولاً، ثم اختر النقل إلى مجلد.",
-    "timeline.no_other_folder": "لا يوجد في السجل مجلد آخر للنقل إليه. أنشئ مجلدًا جديدًا أولاً."
+    "timeline.move_to_folder_none": "حدد ميزات أو مجلدات في السجل أولًا، ثم اختر «نقل إلى مجلد».",
+    "timeline.no_other_folder": "لا يوجد في السجل مجلد آخر للنقل إليه. أنشئ مجلدًا من «مجلد جديد»."
   },
   "he": {
     "timeline.already_in_folder": "כבר נמצא בתיקייה הזו",

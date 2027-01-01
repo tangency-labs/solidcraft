@@ -494,10 +494,10 @@ fn source_name(app: &mut SolveApp, ctx: &egui::Context) -> String {
         let cache = egui::Id::unique("render_environment_catalog_names");
         let names = ctx.data_mut(|data| data.get_temp::<Names>(cache)).unwrap_or_else(|| {
             let mut names = std::collections::BTreeMap::new();
-            if let Ok(reply) = app.run("render.library.list", json!({"kind":"hdr","limit":128})) {
+            if let Ok(reply) = super::library::look_up(app, "render.library.list", json!({"kind":"hdr","limit":128})) {
                 for entry in reply["items"].as_array().into_iter().flatten().take(128) {
                     if let Some(id) = entry["id"].as_str()
-                        && let Ok(detail) = app.run("render.library.describe", json!({"kind":"hdr","id":id}))
+                        && let Ok(detail) = super::library::look_up(app, "render.library.describe", json!({"kind":"hdr","id":id}))
                         && let (Some(digest), Some(name)) = (detail["resource"]["sha256"].as_str(), detail["resource"]["name"].as_str())
                     {
                         names.insert(digest.to_string(), name.to_string());
@@ -766,7 +766,7 @@ fn ground_values(app: &SolveApp, setup: &RenderSetup) -> Ground {
     let mut value = Ground { margin: 0.25, gap: 0.1, color: [0.18; 3] };
     if let Some(panel) = setup.stage.iter().find(|panel| matches!(panel.id.as_str(), "ground" | "studio_ground")) {
         value.color = panel.reflectance_linear;
-        if let Ok(scene) = solidcraft_engine::product_scene::extract(&app.session)
+        if let Ok(scene) = super::product_scene(app)
             && !scene.bounds.is_empty()
         {
             let bounds = scene.bounds;
