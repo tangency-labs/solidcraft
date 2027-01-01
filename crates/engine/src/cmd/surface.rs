@@ -20273,6 +20273,52 @@ mod tests {
         assert!(st.body("WallA").is_some() && st.body("WallB").is_some());
     }
 
+    /// A surface that stands on part of a wall's top edge has an edge as near the wall's pick (#46229).
+    /// The patch closes its loop along the four walls whichever was made first, found by its picks or
+    /// with a body named, and goes up with the walls when they are made higher while that surface
+    /// stays: 44 × 28 = 1232 mm² at 17, then at 25.
+    #[test]
+    fn a_patch_follows_its_walls_and_not_the_surface_standing_on_one() {
+        let walls =
+            [("A", json!([[0, 0], [44, 0]])), ("B", json!([[44, 0], [44, 28]])), ("C", json!([[44, 28], [0, 28]])), ("D", json!([[0, 28], [0, 0]]))];
+        let flap = ("Flap", json!([[0, 6], [0, 21]]));
+        let in_order = json!([[22, 0, 17], [44, 14, 17], [22, 28, 17], [0, 14, 17]]);
+        let shared_first = json!([[0, 14, 17], [22, 0, 17], [44, 14, 17], [22, 28, 17]]);
+        for flap_first in [true, false] {
+            for (picks, body) in [(&in_order, None), (&in_order, Some("D")), (&shared_first, None), (&shared_first, Some("Flap"))] {
+                let what = format!("flap first: {flap_first}, body {body:?}, picks {picks}");
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name": "T", "expression": "17 mm"}));
+                let mut made: Vec<&(&str, Value)> = walls.iter().collect();
+                made.insert(if flap_first { 0 } else { walls.len() }, &flap);
+                for (name, points) in made {
+                    let (z, up) = if *name == "Flap" { (17, json!(9)) } else { (0, json!("T")) };
+                    let sketch = format!("S{name}");
+                    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": sketch}));
+                    let curves = run(&mut s, "sketch.line", json!({"points": points}))["created"]["curves"].clone();
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "surface.extrude", json!({"sketch": sketch, "curves": curves, "distance": up, "body_name": name}));
+                }
+                let mut asked = json!({"edges": picks, "body_name": "Lid"});
+                if let Some(body) = body {
+                    asked["body"] = json!(body);
+                }
+                run(&mut s, "surface.patch", asked);
+                let lid_at = |s: &mut Session, z: f64| {
+                    let m = run(s, "inspect.measure", json!({"bodies": ["Lid"]}));
+                    let bbox = &m["bodies"][0]["bbox"];
+                    let (low, high) = (bbox["min"][2].as_f64().unwrap(), bbox["max"][2].as_f64().unwrap());
+                    assert!((low - z).abs() < 1e-9 && (high - z).abs() < 1e-9, "{what}: {low} to {high}, not {z}");
+                    assert!((area(s, "Lid") - 1232.0).abs() < 1e-9, "{what}, at {z}: {}", area(s, "Lid"));
+                };
+                lid_at(&mut s, 17.0);
+                let r = run(&mut s, "parameters.change", json!({"name": "T", "expression": "25 mm"}));
+                assert_eq!(r["errors"], json!([]), "{what}: {r}");
+                lid_at(&mut s, 25.0);
+            }
+        }
+    }
+
     /// A 20000 square patch trimmed by a cylinder that reaches 0.00002 past its sides, the middle
     /// kept, thickens by 2000 (#32867). The patch carried 10⁻⁶ of its size as its tolerance
     /// (0.014), which took the 1.26 long straight pieces the circle leaves on the sides for
