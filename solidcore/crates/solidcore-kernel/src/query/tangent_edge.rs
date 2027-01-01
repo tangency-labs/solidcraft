@@ -2248,13 +2248,12 @@ fn sampled_tangency(
 /// lies along a knot line of a net (a half ball's equator): no piece of it is one cell, however
 /// short, and the enclosures' width takes a number of pieces that grows as `1 / max_angle`
 /// (solidcraft#40889). Nor can they where it runs through a pole of a ball's net, whose normal is
-/// zero there: no piece that reaches the pole has a bound (solidcraft#45970). `None` for any other
-/// edge, and where the bound below leaves it open.
+/// zero there: no piece that reaches the pole has a bound (solidcraft#45970). The point is the
+/// edge's middle: a pcurve cannot run on through a pole, so an edge ends there. `None` for any
+/// other edge, and where the bound below leaves it open.
 ///
-/// **The point.** The middle of the edge, unless a pole lies there. A circle meets each ball's two
-/// poles once at most, so of five points of it one at least is a pole of neither face.
-///
-/// **The bound.** Let `o` be the arc's centre, `rho` its radius, `a` the first face's axis. The
+/// **The bound.** Let `o` be the arc's centre, `rho` its radius, `a` the first face's axis, or the
+/// arc's own where one of the faces is a ball. The
 /// arc is exact within `eps` ([`exact_circle_about`]), and a face's point at `t` (its pcurve's) is
 /// within the edge's tolerance of the edge's, so within `d0 = tolerance + eps` of the arc's. Face
 /// `f`'s axis passes `o` at a distance `off` and leans from `a` by an angle of sine `s` (a ball's is
@@ -2293,31 +2292,29 @@ fn circle_tangency(
         ))
     };
     let (ball_a, ball_c) = (is_ball(fa)?, is_ball(fc)?);
-    // the axis: of a surface that has one line for it; else, of a ball and a plane, the plane's
-    // normal through the ball's centre; of two balls, the arc's own axis through a centre
-    let (origin, axis) = if !sa.2 && !ball_a {
-        (sa.0, sa.1)
-    } else if !sc.2 && !ball_c {
-        (sc.0, sc.1)
+    // the axis: beside a ball the arc's own, through the ball's centre (any line through it is an
+    // axis of the ball); else that of a surface that is not a plane (two planes make a line, not a
+    // circle)
+    let (origin, axis) = if ball_a || ball_c {
+        let Some(normal) = arc_normal(&cn) else {
+            return Ok(None);
+        };
+        (if ball_a { sa.0 } else { sc.0 }, normal)
     } else {
-        match (ball_a, ball_c) {
-            (true, true) => match arc_normal(&cn) {
-                Some(normal) => (sa.0, normal),
-                None => return Ok(None),
-            },
-            (true, false) => (sa.0, sc.1),
-            (false, true) => (sc.0, sa.1),
-            // two planes make a line, not a circle
-            (false, false) => return Ok(None),
+        match (sa.2, sc.2) {
+            (true, true) => return Ok(None),
+            (true, false) => (sc.0, sc.1),
+            _ => (sa.0, sa.1),
         }
     };
     if !exact_circle_about(&cn, origin, axis) {
         return Ok(None);
     }
     let ivl = edge::interval(b, e)?;
+    let mid = 0.5 * (ivl.min() + ivl.max());
     let at = edge::curve(b, e)?
         .ok_or_else(|| invalid("an edge without curve"))?
-        .evaluate_point(k, ivl.evaluate(0.5))?;
+        .evaluate_point(k, mid)?;
     let centre = origin + axis * (at - origin).dot(axis);
     let rho = (at - centre).length();
     let eps = 1e-10 * rho + 8.0 * f64::EPSILON * (at.length() + origin.length());
@@ -2353,34 +2350,34 @@ fn circle_tangency(
     }
     // (the sum's own rounding, a few dozen operations)
     margin *= 1.0 + gamma(64);
-    for along in [0.5, 1.0 / 3.0, 2.0 / 3.0, 1.0 / 6.0, 5.0 / 6.0] {
-        let node = pair.node(ivl.evaluate(along))?;
-        // no normal at a pole: read at the next point
-        let Some(lo) = node.angle_lo else {
-            continue;
-        };
-        if lo > max_angle {
-            return Ok(Some(Tangency::NotTangent));
-        }
-        return Ok(box_bound(node.p, node.q)
-            .is_some_and(|angle| angle + margin <= max_angle)
-            .then_some(Tangency::Tangent));
+    let node = pair.node(mid)?;
+    if node.angle_lo.is_some_and(|lo| lo > max_angle) {
+        return Ok(Some(Tangency::NotTangent));
     }
-    Ok(None)
+    Ok(box_bound(node.p, node.q)
+        .is_some_and(|angle| angle + margin <= max_angle)
+        .then_some(Tangency::Tangent))
 }
 
-/// The unit normal of the plane of a circle's arc, from the first span of its rational quadratic
-/// form `cn`: `None` where its three control points lie on one line. Whether `cn` is such an arc
-/// is [`exact_circle_about`]'s to say.
+/// The unit normal of the plane of a circle's arc in its rational quadratic form `cn`, from the
+/// span that bows out most (a short one's control points are nearly on one line, and give it
+/// worst); `None` where every span's three lie on one line. Whether `cn` is such an arc is
+/// [`exact_circle_about`]'s to say.
 fn arc_normal(cn: &NurbsCurve) -> Option<Vec3> {
-    let (p0, p1, p2) = (
-        control_point(cn, 0)?.0,
-        control_point(cn, 1)?.0,
-        control_point(cn, 2)?.0,
-    );
-    let n = (p1 - p0).cross(p2 - p1);
-    let len = n.length();
-    (len.is_finite() && len > 0.0).then(|| n * (1.0 / len))
+    let mut best: Option<(f64, Vec3)> = None;
+    for i in 0..cn.n.saturating_sub(1) / 2 {
+        let (p0, p1, p2) = (
+            control_point(cn, 2 * i)?.0,
+            control_point(cn, 2 * i + 1)?.0,
+            control_point(cn, 2 * i + 2)?.0,
+        );
+        let n = (p1 - p0).cross(p2 - p1);
+        let len = n.length();
+        if len.is_finite() && len > best.map_or(0.0, |(most, _)| most) {
+            best = Some((len, n * (1.0 / len)));
+        }
+    }
+    best.map(|(_, n)| n)
 }
 
 /// Control point `j` of `cn` and its weight; `None` past the last or where the weight is not
@@ -6450,6 +6447,41 @@ mod g2_tests {
         }
         // the circle, cut at the poles of both halves
         assert_eq!(round, 4);
+    }
+
+    /// The tank of [`a_domes_circle_is_proved_smooth_at_one_point`] with its ball turned, its poles
+    /// at `(0, 12, 46)` and `(0, -12, 14)`: the circle it shares with the wall is no circle of
+    /// latitude of its net. A ball has no axis of its own, so one point still proves it, with the
+    /// ball's centre on the wall's axis and a hair off it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_turned_domes_circle_is_proved_smooth_at_one_point() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cylinder, create_sphere};
+        use crate::topology::brep::mirror::transform_matrix;
+        for off in [0.0, 1e-8] {
+            let mut k = Kernel::default();
+            let wall = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 30.0).unwrap();
+            let mut ball = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0).unwrap();
+            let turn = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.8, -0.6, 0.0],
+                [0.0, 0.6, 0.8, 0.0],
+                [off, 0.0, 30.0, 1.0],
+            ];
+            transform_matrix(&mut k, &mut ball, &turn, false).unwrap();
+            let mut b = boolean_union(&mut k, wall, ball).unwrap();
+            let (sin, cos) = det::sin_cos(1.0);
+            let e = edge_through(&k, &b, Point3::new(20.0 * cos, 20.0 * sin, 30.0));
+            let mut counts = Counts::default();
+            assert_eq!(
+                decide(&k, &mut b, e, 1e-4, &mut counts).unwrap(),
+                Some(Tangency::Tangent),
+                "{off}"
+            );
+            assert_eq!(counts.points(), 1, "{off}");
+        }
     }
 
     /// The flat side of half a ball meets it square all round, along a circle through the ball's
