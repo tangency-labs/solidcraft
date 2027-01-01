@@ -2550,40 +2550,6 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
     pieces
 }
 
-/// How a body is drawn, apart from its appearance: its own visual style, whether its edge lines are
-/// hidden, and whether a mesh's triangle edges are shown.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) struct BodyDisplay {
-    style: Option<solidcraft_doc::BodyVisualStyle>,
-    edgeless: bool,
-    triangle_edges: bool,
-}
-
-impl BodyDisplay {
-    pub(crate) fn of(doc: &solidcraft_doc::Document, body: &str) -> Self {
-        Self {
-            style: doc.body_visual_styles.get(body).copied(),
-            edgeless: doc.edgeless_bodies.contains(body),
-            triangle_edges: doc.triangle_edge_bodies.contains(body),
-        }
-    }
-
-    /// Draw `body` of `doc` like this, whatever it had.
-    pub(crate) fn give(self, doc: &mut solidcraft_doc::Document, body: &str) {
-        match self.style {
-            Some(style) => doc.body_visual_styles.insert(body.to_string(), style),
-            None => doc.body_visual_styles.remove(body),
-        };
-        for (set, on) in [(&mut doc.edgeless_bodies, self.edgeless), (&mut doc.triangle_edge_bodies, self.triangle_edges)] {
-            if on {
-                set.insert(body.to_string());
-            } else {
-                set.remove(body);
-            }
-        }
-    }
-}
-
 /// The physical material a piece of body `from` takes, if any.
 fn inherited_material(doc: &solidcraft_doc::Document, from: &str) -> Option<String> {
     doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
@@ -2602,9 +2568,9 @@ fn takes_look(doc: &solidcraft_doc::Document, piece: &str) -> bool {
     !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
 }
 
-/// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
+/// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's visual style,
 /// physical material and appearance, so it is still made of what the body was, and whether it adds
-/// mass, its visual style, edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
+/// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
 /// that already has its own (kept under its name from before) keeps it.
 pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let needs = |piece: &str, from: &str| {
@@ -2869,6 +2835,40 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
         s.doc_mut().appearances.faces.extend(faces);
     }
     Ok(())
+}
+
+/// How a body is drawn, apart from its appearance: its own visual style, whether its edge lines are
+/// hidden, and whether a mesh's triangle edges are shown.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct BodyDisplay {
+    style: Option<solidcraft_doc::BodyVisualStyle>,
+    edgeless: bool,
+    triangle_edges: bool,
+}
+
+impl BodyDisplay {
+    pub(crate) fn of(doc: &solidcraft_doc::Document, body: &str) -> Self {
+        Self {
+            style: doc.body_visual_styles.get(body).copied(),
+            edgeless: doc.edgeless_bodies.contains(body),
+            triangle_edges: doc.triangle_edge_bodies.contains(body),
+        }
+    }
+
+    /// Draw `body` of `doc` like this, whatever it had.
+    pub(crate) fn give(self, doc: &mut solidcraft_doc::Document, body: &str) {
+        match self.style {
+            Some(style) => doc.body_visual_styles.insert(body.to_string(), style),
+            None => doc.body_visual_styles.remove(body),
+        };
+        for (set, on) in [(&mut doc.edgeless_bodies, self.edgeless), (&mut doc.triangle_edge_bodies, self.triangle_edges)] {
+            if on {
+                set.insert(body.to_string());
+            } else {
+                set.remove(body);
+            }
+        }
+    }
 }
 
 /// Give each body a pasted feature made (`(body, original)`) what the original has in `from`: its
