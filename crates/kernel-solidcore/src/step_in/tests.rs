@@ -12212,6 +12212,28 @@ fn a_waiter_stopped_by_its_own_token_leaves_the_deferred_checks() {
     assert_eq!(checks.wait().as_deref(), Some(&want), "a waiter runs the rest");
 }
 
+/// The wall's faces lack trims and one corner of it lies off its edges. A measure makes the trims
+/// on the form every use of the body shares, and raises tolerances over that gap with them, so a
+/// check of that form passes. The part's check finds what it finds of a part nothing was asked of:
+/// an import's parts may be measured before their check gets a core to run on (#46277).
+#[test]
+fn a_part_measured_before_its_check_fails_it_all_the_same() {
+    use crate::validation::{Checked, failing_check};
+    let read = step_import(include_str!("../../../engine/src/tests/fixtures/bent-wall-one-corner-off.step")).unwrap();
+    let record = read.bodies[0].body.record().clone();
+    let part = || Body::from_record(record.clone()).unwrap();
+    let first = failing_check(&part()).unwrap();
+    assert!(matches!(first, Checked::Failed(_)), "{first:?}");
+
+    let measured = part();
+    crate::measure_mass(&measured).unwrap();
+    let shared = measured.smlib().unwrap();
+    let hidden = shared.try_clone().unwrap().check_owned(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(hidden.is_valid(), "the measure covers the gap on the shared form: {hidden}");
+    assert_eq!(failing_check(&measured).unwrap(), first);
+    assert!(Arc::ptr_eq(&shared, &measured.smlib().unwrap()), "the check's own form is not kept");
+}
+
 /// The model that shows an import may let its bodies' kernel forms go before their deferred
 /// checks run (#19629). The checks and the heal run on the forms the read left, as they would
 /// have in the read, not on forms made again from the record, which are not always the same
