@@ -1642,6 +1642,7 @@ fn straight_edge_pairs_suggest_cylindrical_until_the_type_is_chosen() {
     for match_faces in [false, true] {
         let mut app = two_boxes();
         app.joint_match_faces = match_faces;
+        app.joint_suggest_cylindrical = true;
         app.start("joint.create");
         let mut d = app.dialog.take().unwrap();
         let first = edge_sel(&app.session, Vec3::new(20.0, 10.0, 10.0)).unwrap();
@@ -1674,6 +1675,54 @@ fn straight_edge_pairs_suggest_cylindrical_until_the_type_is_chosen() {
     }
 }
 
+#[test]
+fn straight_edge_type_suggestion_is_opt_in_and_can_be_disabled() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.take().unwrap();
+    let first = edge_sel(&h.app.session, Vec3::new(20.0, 10.0, 10.0)).unwrap();
+    let second = edge_sel(&h.app.session, Vec3::new(30.0, 10.0, 10.0)).unwrap();
+    let kind = |d: &Dialog| match &d.kind {
+        Kind::Assembly(Asm::Joint(f)) => f.joint_kind(),
+        _ => panic!("expected Joint"),
+    };
+    d.pick(&h.app.session, first);
+    d.pick(&h.app.session, second);
+    assert_eq!(kind(&d), JointKind::Rigid, "two edges retain the previous default when the option is off");
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["type"], "rigid");
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(kind(d), JointKind::Cylindrical);
+    assert_eq!(apply_commands(&h.app, d).unwrap()[0].1["type"], "cylindrical");
+
+    // Apply keeps the option, but the automatic type belongs to the pair just joined.
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+    let mut next = f.as_ref().clone();
+    next.start_next(&h.app.session.doc);
+    assert!(next.suggest_cylindrical);
+    assert_eq!(next.joint_kind(), JointKind::Rigid);
+    assert_eq!(next.edge_kind_choice, EdgeKindChoice::Unchosen);
+
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
+    h.frames(2);
+    assert_eq!(kind(h.app.dialog.as_ref().unwrap()), JointKind::Rigid, "disabling a suggestion restores the initial type");
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
+    h.frames(2);
+    let mut d = h.app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+    let selected = f.kind;
+    f.select_kind_by_user(selected, &h.app.session.doc);
+    h.app.dialog = Some(d);
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
+    h.frames(2);
+    assert_eq!(kind(h.app.dialog.as_ref().unwrap()), JointKind::Cylindrical, "a user-chosen type is not undone by the option");
+}
+
 /// Clicking the currently displayed Type is still a user's choice, on either control.
 #[test]
 fn explicitly_reselecting_the_current_joint_type_prevents_automatic_suggestions() {
@@ -1682,6 +1731,7 @@ fn explicitly_reselecting_the_current_joint_type_prevents_automatic_suggestions(
             let mut h = crate::scenario::Harness::new();
             *h.app = two_boxes();
             h.app.home.open = false;
+            h.app.joint_suggest_cylindrical = true;
             h.app.start("joint.create");
             let first = edge_sel(&h.app.session, Vec3::new(20.0, 10.0, 10.0)).unwrap();
             let second = edge_sel(&h.app.session, Vec3::new(30.0, 10.0, 10.0)).unwrap();
@@ -9114,7 +9164,7 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
 }
 
 #[test]
-fn planar_face_joint_dialog_remembers_choice_only_for_the_app_session() {
+fn joint_dialog_remembers_choices_only_for_the_app_session() {
     let mut h = crate::scenario::Harness::new();
     *h.app = two_boxes();
     h.app.home.open = false;
@@ -9123,13 +9173,16 @@ fn planar_face_joint_dialog_remembers_choice_only_for_the_app_session() {
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(!f.match_faces);
     assert!(!f.animate_placement);
+    assert!(!f.suggest_cylindrical);
     h.step(&json!({"click":{"handle":"dialog:checkbox:joint.match_faces"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:checkbox:joint.animate_placement"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
     h.frames(2);
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
-    assert!(f.match_faces && f.animate_placement);
+    assert!(f.match_faces && f.animate_placement && f.suggest_cylindrical);
     assert!(h.app.joint_match_faces);
     assert!(h.app.joint_animate_placement);
+    assert!(h.app.joint_suggest_cylindrical);
 
     // Canceling the joint leaves the chosen mode in effect for the next creation.
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
@@ -9138,25 +9191,30 @@ fn planar_face_joint_dialog_remembers_choice_only_for_the_app_session() {
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(f.match_faces);
     assert!(f.animate_placement);
+    assert!(f.suggest_cylindrical);
 
-    // Saved preferences do not carry either session choice to a new app.
+    // Saved preferences do not carry the session choices to a new app.
     let mut fresh = two_boxes();
     fresh.load_prefs(&h.app.prefs());
     fresh.start("joint.create");
     let Kind::Assembly(Asm::Joint(f)) = &fresh.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(!f.match_faces);
     assert!(!f.animate_placement);
+    assert!(!f.suggest_cylindrical);
 
     h.step(&json!({"click":{"handle":"dialog:checkbox:joint.match_faces"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:checkbox:joint.animate_placement"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
     h.frames(2);
     assert!(!h.app.joint_match_faces);
     assert!(!h.app.joint_animate_placement);
+    assert!(!h.app.joint_suggest_cylindrical);
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.app.start("joint.create");
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(!f.match_faces);
     assert!(!f.animate_placement);
+    assert!(!f.suggest_cylindrical);
 }
 
 /// The Joint dialog option changes only a pair of planar face picks. The first component moves,

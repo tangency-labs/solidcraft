@@ -387,6 +387,8 @@ pub struct JointForm {
     pub(crate) animate_placement: bool,
     /// The type the dialog had before two matching faces were picked.
     before_face_match: Option<usize>,
+    /// Whether to suggest Cylindrical when two straight edges are picked.
+    suggest_cylindrical: bool,
     /// The type suggestion for two directly picked straight edges, until a type is chosen.
     edge_kind_choice: EdgeKindChoice,
     /// As-built: each component picked whole (its Browser row, or the component selected when
@@ -478,6 +480,7 @@ impl JointForm {
             match_faces: false,
             animate_placement: false,
             before_face_match: None,
+            suggest_cylindrical: false,
             edge_kind_choice: EdgeKindChoice::Unchosen,
             whole_components: Vec::new(),
             linked_as_opened: None,
@@ -488,12 +491,17 @@ impl JointForm {
     /// parts are picked and the Options stay. The name, Flip, the alignments, the position, the
     /// limits and what was found for them belong to the pair of parts just joined.
     pub(crate) fn start_next(&mut self, doc: &solidcraft_engine::doc::Document) {
+        let kind = if self.edge_kind_choice == EdgeKindChoice::Automatic && self.joint_kind() == JointKind::Cylindrical { 0 } else { self.kind };
         let mut next = JointForm {
-            kind: self.kind,
+            kind,
             between_faces: self.between_faces,
             preview_alignment_on_hover: self.preview_alignment_on_hover,
             capture_position: self.capture_position,
             primary_order: self.primary_order,
+            match_faces: self.match_faces,
+            animate_placement: self.animate_placement,
+            suggest_cylindrical: self.suggest_cylindrical,
+            edge_kind_choice: if self.edge_kind_choice == EdgeKindChoice::Manual { EdgeKindChoice::Manual } else { EdgeKindChoice::Unchosen },
             ..JointForm::new(self.as_built, doc)
         };
         next.fit_limits(doc);
@@ -535,13 +543,14 @@ impl JointForm {
         self.select_kind(kind, doc);
     }
 
-    /// An edge pair suggests a cylindrical joint (rotation and translation along the edge).
+    /// When enabled, an edge pair suggests a cylindrical joint (rotation and translation along the edge).
     /// A face match still chooses its own type, and an explicitly chosen type stays chosen.
     fn suggest_edge_kind(&mut self, s: &Session, inputs: &[SelInput]) {
         if self.editing.is_some() || self.as_built || self.before_face_match.is_some() || self.edge_kind_choice == EdgeKindChoice::Manual {
             return;
         }
-        let paired = self.between_faces == [false; 2]
+        let paired = self.suggest_cylindrical
+            && self.between_faces == [false; 2]
             && (0..2).all(|row| {
                 let Some(Sel::Edge { body, index, .. }) = inputs.get(row).and_then(|i| i.items.first()) else { return false };
                 crate::open_meshing::session_world(s).body(body).is_some_and(|b| b.body.edge_line(*index).is_some())
@@ -743,6 +752,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             let mut form = JointForm::new(false, &app.session.doc);
             form.match_faces = app.joint_match_faces;
             form.animate_placement = app.joint_animate_placement;
+            form.suggest_cylindrical = app.joint_suggest_cylindrical;
             let moving_first = app.preferences.joint_moving_first;
             if moving_first {
                 form.primary_order = [1, 0];
@@ -2474,9 +2484,12 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     Field::toggle("match_faces", "joint.match_faces", &mut f.match_faces).with_help(tr!(app, "joint.match_faces_help")),
                     Field::toggle("animate_placement", "joint.animate_placement", &mut f.animate_placement)
                         .with_help(tr!(app, "joint.animate_placement_help")),
+                    Field::toggle("suggest_cylindrical", "joint.suggest_cylindrical", &mut f.suggest_cylindrical)
+                        .with_help(tr!(app, "joint.suggest_cylindrical_help")),
                 ]);
                 app.joint_match_faces = f.match_faces;
                 app.joint_animate_placement = f.animate_placement;
+                app.joint_suggest_cylindrical = f.suggest_cylindrical;
             }
             let face_match = f.matched_face_kind(app, inputs);
             if let Some(kind) = face_match {

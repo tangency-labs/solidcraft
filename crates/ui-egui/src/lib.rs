@@ -1230,6 +1230,8 @@ pub struct SolveApp {
     pub(crate) joint_match_faces: bool,
     /// Animate Joint placement, remembered only while this app instance is running.
     pub(crate) joint_animate_placement: bool,
+    /// Straight-edge joint type suggestion, remembered only while this app instance is running.
+    pub(crate) joint_suggest_cylindrical: bool,
     /// Each command dialog's options and values as last applied (this session only).
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// The settings of the last weld of each type, without its place (this session only).
@@ -1893,6 +1895,7 @@ impl SolveApp {
             snaps: Default::default(),
             joint_match_faces: false,
             joint_animate_placement: false,
+            joint_suggest_cylindrical: false,
             remembered_commands: Vec::new(),
             last_welds: Vec::new(),
             last_fillet_radius: String::new(),

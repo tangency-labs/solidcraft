@@ -1,0 +1,34 @@
+{
+  "en": {
+    "joint.suggest_cylindrical": "Auto-select Cylindrical for straight edges",
+    "joint.suggest_cylindrical_help": "Select Cylindrical when two straight edges are picked and Type has not been chosen. The joint can turn and slide along the shared edge axis. This option stays in effect until changed or SolidCraft closes."
+  },
+  "ja": {
+    "joint.suggest_cylindrical": "直線エッジ同士でCylindricalを自動選択",
+    "joint.suggest_cylindrical_help": "2本の直線エッジを選択し、Typeを手動選択していない場合にCylindricalを選択します。共通のエッジ軸まわりの回転と軸方向の移動を許容します。このオプションは切り替えるかSolidCraftを終了するまで保持されます。"
+  },
+  "ar": {
+    "joint.suggest_cylindrical": "اختر المفصل الأسطواني تلقائيًا للحواف المستقيمة",
+    "joint.suggest_cylindrical_help": "اختر المفصل الأسطواني عند تحديد حافتين مستقيمتين إذا لم يحدد المستخدم النوع. يتيح المفصل الدوران والانزلاق على طول محور الحافتين المشترك. يظل هذا الخيار فعالًا حتى تغييره أو إغلاق SolidCraft."
+  },
+  "he": {
+    "joint.suggest_cylindrical": "בחירה אוטומטית במפרק גלילי לקצוות ישרים",
+    "joint.suggest_cylindrical_help": "בחר במפרק גלילי כשנבחרים שני קצוות ישרים והסוג טרם נבחר. המפרק יכול להסתובב ולהחליק לאורך הציר המשותף של הקצוות. אפשרות זו נשארת פעילה עד לשינויה או לסגירת SolidCraft."
+  },
+  "vi": {
+    "joint.suggest_cylindrical": "Tự động chọn Khớp trụ cho các cạnh thẳng",
+    "joint.suggest_cylindrical_help": "Chọn Khớp trụ khi chọn hai cạnh thẳng và chưa chọn Loại. Khớp có thể xoay và trượt dọc theo trục chung của các cạnh. Tùy chọn này có hiệu lực cho đến khi được thay đổi hoặc đóng SolidCraft."
+  },
+  "zh": {
+    "joint.suggest_cylindrical": "为直线边自动选择圆柱接头",
+    "joint.suggest_cylindrical_help": "选择两条直线边且尚未手动选择类型时，自动选择圆柱接头。接头可绕边的共同轴旋转并沿轴滑动。此选项一直保留，直到更改或关闭 SolidCraft。"
+  },
+  "de": {
+    "joint.suggest_cylindrical": "Zylindrisches Gelenk für gerade Kanten automatisch wählen",
+    "joint.suggest_cylindrical_help": "Wählt bei zwei geraden Kanten ein zylindrisches Gelenk, solange kein Typ gewählt wurde. Das Gelenk kann sich um die gemeinsame Kantenachse drehen und entlang ihr verschieben. Die Option bleibt bis zur Änderung oder zum Schließen von SolidCraft aktiv."
+  },
+  "ko": {
+    "joint.suggest_cylindrical": "직선 모서리에 원통형 조인트 자동 선택",
+    "joint.suggest_cylindrical_help": "두 직선 모서리를 선택하고 유형을 지정하지 않은 경우 원통형 조인트를 자동 선택합니다. 조인트는 두 모서리의 공통 축을 중심으로 회전하고 축 방향으로 이동할 수 있습니다. 이 옵션은 변경하거나 SolidCraft를 종료할 때까지 유지됩니다."
+  }
+}
