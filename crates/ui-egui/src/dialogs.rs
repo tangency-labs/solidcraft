@@ -1131,7 +1131,8 @@ pub struct Dialog {
     pub(crate) confirm: bool,
     /// Folded to its header (the shared disclosure chevron).
     pub collapsed: bool,
-    reset_scroll: bool,
+    /// The form starts at its top in the next frame, not where the last window's was scrolled to.
+    pub(crate) reset_scroll: bool,
     /// Transient display preference; never part of a command or a saved feature.
     pub preview_enabled: bool,
     /// Which snap markers to offer for successive point picks in this dialog.
@@ -1677,7 +1678,7 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::JointOrigin { .. } => a & selection::JOINT_ORIGINS != 0,
         // An annotation plane's dimension, never a constraint of the open sketch.
         Sel::SketchConstraint { .. } => a & selection::DIMENSIONS != 0 && crate::model_gdt::plane_dimension(s).is_some(),
-        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::Occurrence { .. } => false,
+        Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::SketchPattern { .. } | Sel::Occurrence { .. } => false,
     }
 }
 
@@ -6819,6 +6820,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
             Some(plane) => format!("{} · {}", tr!("ui.model_gdt.dimension_title"), plane.name),
             None => tr!("dialog.selection_constraint", id = id),
         },
+        Sel::SketchPattern { id } => crate::sketch_pattern_tree::active_label(s, id),
         Sel::Profile { sketch, index } => {
             tr!("dialog.selection_profile", sketch = &sketch_name(*sketch), number = &index.saturating_add(1).to_string())
         }
@@ -9854,10 +9856,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // room it was given, so History does not shorten it.
     let held_by_bar = by_bar.is_some() && moved == egui::Vec2::ZERO;
     let panel = panel.height_bottom((!weld && !held_by_bar).then(|| crate::shell::bottom_readout_under(app, drag_bounds, column).bottom()));
-    let reset_scroll = d.reset_scroll;
-    let panel = panel.reset_scroll(
-        reset_scroll && matches!(d.kind, Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_)),
-    );
+    let panel = panel.reset_scroll(std::mem::take(&mut d.reset_scroll));
     // A Press Pull's extrude shows the Press Pull command, not Extrude (#11705).
     let spec = if press_pull_extrude(&d) {
         solidcraft_engine::find_command("solid.press_pull")
@@ -9969,7 +9968,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             {
                 resize = size.edges(ui, side, host.panel.last_body_scrollbar(ui.ctx()));
             }
-            d.reset_scroll = false;
             d.collapsed = collapsed;
             cancel |= closed;
             if app.issue_report.draft.is_none() {
@@ -10763,9 +10761,15 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         // The Continuity row and Join come back; each curve's own continuity and strength were
         // kept on that dialog's picks, so a new one starts with its own (#24168 review).
         (
-            Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves, .. }),
-            Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves: fresh, .. }),
-        ) => curves.clone_from(fresh),
+            Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves, mirrors, .. }),
+            Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves: fresh, mirrors: fresh_mirrors, .. }),
+        ) => {
+            curves.clone_from(fresh);
+            mirrors.clone_from(fresh_mirrors);
+        }
+        // A mirror plane belongs to the edges it was chosen for (#40202).
+        (Kind::Surface(crate::dialogs_surface::Surf::Patch { mirrors, .. }), _) => mirrors.clear(),
+        (Kind::Surface(crate::dialogs_surface::Surf::Match { mirror, .. }), _) => *mirror = None,
         (
             Kind::Surface(crate::dialogs_surface::Surf::Trim { direction, face_normal, .. }),
             Kind::Surface(crate::dialogs_surface::Surf::Trim { direction: fresh, face_normal: fresh_normal, .. }),
@@ -11782,7 +11786,7 @@ fn shown_origin_plane(app: &SolveApp, name: &str) -> Option<Value> {
     shown_origin_plane_for(app, name, app.session.active_component)
 }
 
-fn shown_origin_plane_for(app: &SolveApp, name: &str, component: u64) -> Option<Value> {
+pub(crate) fn shown_origin_plane_for(app: &SolveApp, name: &str, component: u64) -> Option<Value> {
     // A construction feature named exactly like a datum item keeps its precedence, the order every
     // other resolver pins: the datum branch only runs when no feature carries the name.
     if app.session.doc.find_feature(name).is_none()
@@ -15251,7 +15255,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),
         Kind::Assembly(k) => return crate::dialogs_assembly::commands(app, k, &d.inputs),
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
-        Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),
+        Kind::Surface(k) => {
+            let own = d.editing.and_then(|(id, _)| s.doc.feature(id)).map_or(s.active_component, |f| f.component);
+            return crate::dialogs_surface::commands_in(app, own, k, &d.inputs, &d.extra);
+        }
         Kind::SketchModify(k) => {
             let inputs = match &d.line_corner {
                 Some(corner) => corner.inputs(app)?,
@@ -17062,6 +17069,24 @@ pub(crate) fn fixed_plane_value(frame: &solidcraft_engine::doc::Mat, plane: &cad
     })
 }
 
+/// The origin plane `name` of `component` as a pick. Saved names are local. Showing the owning
+/// occurrence's datum avoids presenting that local plane as the design's origin when the component
+/// has moved.
+pub(crate) fn own_origin_plane(s: &Session, component: u64, name: &str) -> Sel {
+    let path = if component == s.active_component {
+        s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(component))
+    } else {
+        s.doc.first_path(component)
+    };
+    let item = match name.to_ascii_uppercase().as_str() {
+        "TOP" => "XY",
+        "FRONT" => "XZ",
+        "RIGHT" => "YZ",
+        _ => name,
+    };
+    Sel::Plane { name: if path.is_empty() { name.to_string() } else { solidcraft_engine::origins::key(&path, item) }, feature: None }
+}
+
 /// Refill a plane input in the feature's authoring frame. A fixed plane is not a nearby face;
 /// keep its explicit world geometry until a replacement pick clears the saved input.
 fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef, input_index: usize, extra_key: &str) {
@@ -17071,21 +17096,8 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
             None
         }
         PlaneRef::Origin { name } => {
-            // Saved names are local. Showing the owning occurrence's datum avoids presenting
-            // that local plane as the design's origin when the component has moved.
-            let path = if component == s.active_component {
-                s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(component))
-            } else {
-                s.doc.first_path(component)
-            };
             d.extra.insert(extra_key.into(), json!(name));
-            let item = match name.to_ascii_uppercase().as_str() {
-                "TOP" => "XY",
-                "FRONT" => "XZ",
-                "RIGHT" => "YZ",
-                _ => name,
-            };
-            Some(Sel::Plane { name: if path.is_empty() { name.clone() } else { solidcraft_engine::origins::key(&path, item) }, feature: None })
+            Some(own_origin_plane(s, component, name))
         }
         PlaneRef::Datum { datum } => {
             d.extra.insert(extra_key.into(), json!(datum.key()));
@@ -19493,7 +19505,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| {
                     let kind = crate::dialogs_surface::with_picks_now(s, other, &f.edge_names);
-                    crate::dialogs_surface::for_feature(app, &kind, &feature_frame(s, f.component), &f.face_names)
+                    crate::dialogs_surface::for_feature(app, &kind, f.component, &feature_frame(s, f.component), &f.face_names)
                 })?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
