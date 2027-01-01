@@ -8243,7 +8243,8 @@ fn chain_fingerprint_unsalted(
     // A pose-only feature's placement is checked on its own ([`Model::poses`]), so moving the
     // parts it reads doesn't change the fingerprint of every feature after it (#12139).
     let placed = if pose_only(f) { 0 } else { placement_digest(doc, f, st, components) };
-    let mut fp = fingerprint(doc, prev, f, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions, steps);
+    let keyed = with_read_pins(doc, f, st);
+    let mut fp = fingerprint(doc, prev, &keyed, vals, rolled_back, steps) ^ placed ^ construct_digest(doc, vals, f, st, constructions, steps);
     // When a referenced sketch is absent from the state before this feature (e.g. reordered later
     // in the timeline), the diagnostic names that sketch; hash its current document name so
     // renaming it refreshes the cached error without changing valid features' fingerprints (#9076).
@@ -9492,7 +9493,7 @@ impl EvalKey {
             &own
         };
         // A frame member is built turned by the Rotate steps after it.
-        let local = fingerprint(doc, 0, f, vals, false, steps)
+        let local = fingerprint(doc, 0, &with_read_pins(doc, f, Some(st)), vals, false, steps)
             ^ placement_digest(doc, f, Some(st), feature_components)
             ^ construct_digest(doc, vals, f, Some(st), constructions, steps)
             ^ turns_digest(doc, vals, f).unwrap_or(0)
@@ -11998,6 +11999,47 @@ fn hash_object_faces_pinned(
         }
     }
     true
+}
+
+/// `f` for its keys, without the [`crate::Extent::picked_placements`] its evaluation does not read:
+/// a move pins every component again, and must not rebuild an extrude that ends on another part
+/// (#6325). A pick that may be found by its point keeps every pin, as any part can come to lie there.
+fn with_read_pins<'a>(doc: &Document, f: &'a Feature, st: Option<&ModelState>) -> std::borrow::Cow<'a, Feature> {
+    let owners = st.and_then(|st| named_pick_components(doc, f, st));
+    let mut keyed = std::borrow::Cow::Borrowed(f);
+    if let Some(owners) = owners
+        && let FeatureKind::Extrude { extent, .. } = &mut keyed.to_mut().kind
+    {
+        extent.picked_placements.retain(|p| owners.contains(&p.component));
+    }
+    keyed
+}
+
+/// The components holding the faces a pinned extrude's To / From Object picks name. `None` when it
+/// has no pins, or when a pick does not find its face by name alone.
+fn named_pick_components(doc: &Document, f: &Feature, st: &ModelState) -> Option<Vec<u64>> {
+    let FeatureKind::Extrude { extent, .. } = &f.kind else { return None };
+    let by_reference = extent.to_ref.is_some() || extent.from_ref.is_some() || extent.to2_ref.is_some();
+    if extent.picked_placements.is_empty() || extent.to_next || by_reference {
+        return None;
+    }
+    // Names are read as evaluation reads them ([`named_face_points`]).
+    let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    let _old = crate::old_cap_names::reading(&f.old_cap_names);
+    let frame = doc.component_transform(f.component);
+    let inverse = crate::mat_inverse(&frame)?;
+    let picks = [extent.to, extent.from, extent.to2].into_iter().flatten();
+    picks
+        .enumerate()
+        .map(|(i, pick)| {
+            let name = f.face_names.get(i)?;
+            let body = crate::name_lookup::face_body(st, name)?;
+            let placed = body_frame_in(doc, f.component, &frame, &inverse, &extent.picked_placements, body);
+            let at = crate::apply_point(&crate::mat_inverse(&placed)?, pick.0);
+            crate::name_lookup::exact_level_face_body(st, name, at)?;
+            Some(doc.model_body_component(body))
+        })
+        .collect()
 }
 
 /// Where the geometry a feature reads from other components is placed, as its own component
