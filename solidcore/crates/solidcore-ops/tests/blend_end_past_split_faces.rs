@@ -184,6 +184,52 @@ fn a_corner_is_blended_past_a_line_that_splits_a_wall_and_the_top_together() {
     }
 }
 
+/// The same where the top or the wall runs on from the line into a round instead of flat, as they do
+/// at a bend of a folded sheet: a plate 23 long with its far top edge or its far upright edge
+/// rounded 20, which leaves 3 flat. With and without the line across the other faces the blend
+/// takes off the same. By hand that is the integral over x from 0 to 8 of g(x) h(x) on the round
+/// top, where g is 8 - √(64 - (8 - x)²) for the round and 8 - x for the chamfer, and h the plate's
+/// height, 25 up to x = 3 and 5 + √(400 - (x - 3)²) past it. On the round wall the ball touches
+/// x = 0 and the cylinder, its centre 12 from the cylinder's axis.
+#[test]
+fn a_corner_is_blended_past_a_line_where_the_top_or_the_wall_runs_on_round() {
+    let wall = [[1.0, 0.0, 2.5]];
+    let caps = [[1.0, 15.0, 5.0], [1.0, 15.0, 0.0]];
+    // height, the edge rounded first, the faces split at x = 3, what the round and the chamfer
+    // take off, and the faces left without the line and with it
+    let cases = [
+        (
+            "the top",
+            25.0,
+            [23.0, 15.0, 25.0],
+            &wall[..],
+            [343.194_463_5, 798.689_639_0],
+            [8, 8],
+        ),
+        (
+            "the wall",
+            5.0,
+            [23.0, 0.0, 2.5],
+            &caps[..],
+            [109.694_366_9, 284.336_353_3],
+            [7, 9],
+        ),
+    ];
+    for (name, high, round_at, across, taken, left) in cases {
+        for (lines, left) in [vec![], vec![at_x(3.0, across)]].iter().zip(left) {
+            for ((kind, _), taken) in round_and_chamfer().into_iter().zip(taken) {
+                let what = format!("{name}, {} lines, {kind:?}", lines.len());
+                let body = split(make_box([0.0; 3], [23.0, 30.0, high]).unwrap(), &[]);
+                let far = edge_at(&body, round_at);
+                blend(&body, Blend::Round, &[far], &[20.0], &[], Corners::Filled).unwrap();
+                let body = split(body, lines);
+                let got = blended(&body, kind, &[[0.0; 2]], taken, &what);
+                assert_eq!(got, left, "{what}");
+            }
+        }
+    }
+}
+
 /// Both corners of a wall in one blend, each past a line of its own.
 #[test]
 fn two_corners_are_blended_together_past_lines_that_split_their_wall_and_the_top() {
