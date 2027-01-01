@@ -157,6 +157,7 @@ fn a_callout_on_a_view_of_the_model_reads_the_record() {
         rotation: 0.0,
         branches: Vec::new(),
         hardware: Some(solidcraft_doc::drawing::hardware_callout::HardwareRef { feature: first, copy: 0 }),
+        joint: None,
         format: false,
     };
     d.notes.add([Arc::new(note)]);

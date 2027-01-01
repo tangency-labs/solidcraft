@@ -1280,6 +1280,303 @@ fn copies_of_a_one_sided_drafted_rib_and_of_its_body_keep_its_taper() {
     }
 }
 
+/// A wall `h` high, 20 long and 2 thick where it stands, narrowing by tan(2°) on each side for
+/// each mm above that.
+fn wall_from_its_foot(h: f64) -> f64 {
+    20.0 * h * (2.0 - h * 2.0_f64.to_radians().det_tan())
+}
+
+/// #36517: 10 mm high with 2° on each side and 2 mm at its foot, a wall is 2 - 20 tan(2°) = 1.302 mm
+/// wide at its free end, and at any other height its foot stays 2 mm. A line 20 long over a plate
+/// topped at z = 5, in every direction a wall can grow, with a depth that ends on the plate or
+/// runs on into it. Without a draft both choices give the same wall.
+#[test]
+fn rib_draft_can_hold_the_thickness_at_the_supporting_face() {
+    let slope = 2.0_f64.to_radians().det_tan();
+    assert!((2.0 - 20.0 * slope - 1.302).abs() < 5e-4);
+    for (command, more) in [
+        ("solid.rib", json!({})),
+        ("solid.web", json!({"depth": 12, "pull": "Z"})),
+        ("solid.rib", json!({"direction": "normal"})),
+        ("solid.web", json!({"direction": "normal", "depth": 25, "whole_curves": false})),
+        ("solid.rib", json!({"direction": "custom", "growth": [0, 0, -1]})),
+        ("solid.web", json!({"direction": "custom", "growth": [0, 0, -1], "depth": 25})),
+    ] {
+        for h in [10.0, 4.0, 25.0] {
+            if more["depth"].as_f64().is_some_and(|depth| depth < h) {
+                continue;
+            }
+            let mut plate = Session::default();
+            run(&mut plate, "solid.box", json!({"length": 40, "width": 40, "height": 30, "corner": [0, 0, -25]}));
+            let up = if more["direction"] == "normal" { json!([0, 1, 0]) } else { json!([0, 0, 1]) };
+            run(&mut plate, "sketch.create", json!({"plane": {"origin": [0, 20, 5.0 + h], "x_dir": [1, 0, 0], "y_dir": up}, "name": "R"}));
+            run(&mut plate, "sketch.line", json!({"points": [[10, 0], [30, 0]], "ids": ["l1"]}));
+            run(&mut plate, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "draft": "2 deg", "thickness_at": "support"});
+            for (key, value) in more.as_object().unwrap() {
+                params[key.as_str()] = value.clone();
+            }
+            let mut s = plate.scratch();
+            run(&mut s, command, params.clone());
+            let bodies = &s.model.state().bodies;
+            assert_eq!(bodies.len(), 1);
+            let body = &bodies[0].body;
+            assert!(body.validity().is_empty());
+            for up in [0.1 * h, 0.9 * h] {
+                for side in [-1.0, 1.0] {
+                    let at = Vec3::new(15.0, 20.0 + side * (1.0 - up * slope), 5.0 + up);
+                    assert!(body.face_within(at, 1e-6).unwrap().is_some(), "{command} {params} {h} {at:?}");
+                }
+            }
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for actual in [volume(&mut s), volume(&mut reopened)] {
+                let expected = 48000.0 + wall_from_its_foot(h);
+                assert!(rel(actual, expected) < 1e-9, "{command} {params} {h}: {actual} vs {expected}");
+            }
+            for at in ["sketch", "support"] {
+                let mut s = plate.scratch();
+                params["thickness_at"] = json!(at);
+                params["draft"] = json!("0 deg");
+                run(&mut s, command, params.clone());
+                assert!(rel(volume(&mut s), 48000.0 + 40.0 * h) < 1e-9, "{command} {params} {h}: {}", volume(&mut s));
+            }
+        }
+    }
+}
+
+/// The foot stays 2 mm as the sketch moves up, and with a reversed pull, where the wall is wider at
+/// the sketch. Lifted until its sides would meet (at 1 / tan(2°) = 28.6 mm) the wall is refused.
+#[test]
+fn a_rib_held_at_its_support_keeps_its_foot_when_the_height_changes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "top", "expression": "15 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "top", "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut params = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "draft": "2 deg", "thickness_at": "support"});
+    let mut turned = s.scratch();
+    run(&mut s, "solid.rib", params.clone());
+    params["pull"] = json!([0, 0, -1]);
+    run(&mut turned, "solid.rib", params);
+    for top in [15.0, 9.0, 25.0] {
+        for s in [&mut s, &mut turned] {
+            run(s, "parameters.change", json!({"name": "top", "expression": format!("{top} mm")}));
+        }
+        let h = top - 5.0;
+        assert!(rel(volume(&mut s), 8000.0 + wall_from_its_foot(h)) < 1e-9, "{h}: {}", volume(&mut s));
+        assert!(rel(volume(&mut turned), 8000.0 + 80.0 * h - wall_from_its_foot(h)) < 1e-9, "{h}: {}", volume(&mut turned));
+    }
+    run(&mut s, "parameters.change", json!({"name": "top", "expression": "35 mm"}));
+    let error = s.model.results.last().unwrap().error.clone().unwrap();
+    assert!(error.contains("the draft closes the wall on `l1`"), "{error}");
+}
+
+/// Drawn on the plate and grown out of it, a wall stands where it is drawn, so both choices are the
+/// same; with a wall on both sides of the sketch too, though there is a second plate above.
+#[test]
+fn a_rib_drawn_on_its_support_has_its_thickness_there() {
+    const PLATES: f64 = 2.0 * 200.0 * 200.0 * 5.0;
+    for normal in [false, true] {
+        for (more, wall) in [
+            (json!({"depth": 10, "pull": "Z", "flip": !normal}), wall_from_its_foot(10.0)),
+            (json!({"symmetric": true, "pull": "Z"}), wall_from_its_foot(20.0)),
+        ] {
+            for at in ["sketch", "support"] {
+                let mut params = more.clone();
+                params["thickness_at"] = json!(at);
+                let mut s = wall_between_plates("solid.rib", normal, 5.0, &params);
+                let made = volume(&mut s) - PLATES;
+                assert!((made - wall).abs() < 1e-3, "normal {normal} {params}: {made} vs {wall}");
+            }
+        }
+    }
+}
+
+/// A gusset 20 high across a corner meets one leg all along its height and the other on one level.
+/// Pulled square to either leg it is 2 mm on that leg and 2 - 2 u tan(2°) at u above it, where it is
+/// 20 - u long. Without a pull direction no leg is square to the taper, and it is refused.
+#[test]
+fn a_gusset_rib_held_at_its_support_is_measured_on_the_leg_square_to_its_pull() {
+    let slope = 2.0_f64.to_radians().det_tan();
+    let params = json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 2, "draft": "2 deg", "thickness_at": "support"});
+    for (pull, foot) in [("Z", Vec3::new(10.0, 11.0 - slope, 6.0)), ("X", Vec3::new(6.0, 11.0 - slope, 10.0))] {
+        let mut s = bracket();
+        let mut params = params.clone();
+        params["pull"] = json!(pull);
+        run(&mut s, "solid.rib", params);
+        // The integral of the width times the length, u from 0 to 20.
+        let expected = 7500.0 + 400.0 - 2.0 * slope * (20.0 * 200.0 - 8000.0 / 3.0);
+        assert!(rel(volume(&mut s), expected) < 1e-9, "{pull}: {} vs {expected}", volume(&mut s));
+        assert!(s.model.state().bodies[0].body.face_within(foot, 1e-6).unwrap().is_some(), "{pull}");
+    }
+    let error = bracket().execute("solid.rib", &params).unwrap_err().to_string();
+    assert!(error.contains("isn't flat and square to the pull"), "{error}");
+}
+
+/// Over a floor with a step a drafted wall has no one height to be 2 mm at: refused, as over a
+/// slope or a round, and where it meets nothing; each says why and leaves the design as it was. A
+/// Web gives each height a wall of its own, 2 mm at its own foot.
+#[test]
+fn a_rib_held_at_its_support_needs_one_flat_face_square_to_the_pull() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 8, "corner": [40, 0, 0], "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 40, "base": [100, 0, 0], "axis": [0, 1, 0], "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+    for (id, from, to) in [("low", [10, 20], [30, 20]), ("high", [50, 20], [70, 20]), ("step", [30, 30], [50, 30]), ("round", [100, 10], [100, 30])] {
+        run(&mut s, "sketch.line", json!({"points": [from, to], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.to_json();
+    let wall =
+        |curves: Value| json!({"sketch": "R", "curves": curves, "thickness": 2, "direction": "normal", "draft": "2 deg", "thickness_at": "support"});
+    let mut shallow = wall(json!(["low"]));
+    shallow["depth"] = json!(3);
+    let mut leaning = wall(json!(["low"]));
+    leaning["direction"] = json!("custom");
+    leaning["growth"] = json!([0, 1, -2]);
+    for (command, params, curve, why) in [
+        ("solid.rib", wall(json!(["step"])), "step", "different heights"),
+        ("solid.web", wall(json!(["low", "step"])), "step", "different heights"),
+        ("solid.rib", wall(json!(["round"])), "round", "isn't flat and square to the pull"),
+        ("solid.rib", leaning, "low", "isn't flat and square to the pull"),
+        ("solid.rib", shallow, "low", "meets no face"),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(why) && error.contains(&format!("`{curve}`")), "{params}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+        let mut at_sketch = params.clone();
+        at_sketch["thickness_at"] = json!("sketch");
+        s.scratch().execute(command, &at_sketch).unwrap_or_else(|e| panic!("{at_sketch}: {e}"));
+    }
+    let empty = volume(&mut s);
+    run(&mut s, "solid.web", wall(json!(["low", "high"])));
+    let expected = empty + wall_from_its_foot(10.0) + wall_from_its_foot(7.0);
+    assert!(rel(volume(&mut s), expected) < 1e-9, "{} vs {expected}", volume(&mut s));
+}
+
+/// Between a plate topped at z = 5 and one starting at z = 25, a wall on both sides of its sketch is
+/// 2 mm on the plate it widens toward, wherever it is drawn. With one plate it stands on that one.
+/// A copy 4 mm higher has its 2 mm at its own foot, and so has a mirrored one.
+#[test]
+fn a_symmetric_or_copied_rib_is_held_at_its_own_support() {
+    const PLATES: f64 = 2.0 * 200.0 * 200.0 * 5.0;
+    for command in ["solid.rib", "solid.web"] {
+        for normal in [false, true] {
+            for more in [json!({}), json!({"flip": true}), json!({"pull": [0, 0, -1]}), json!({"draft": "-2 deg"})] {
+                let mut params = more.clone();
+                params["symmetric"] = json!(true);
+                params["thickness_at"] = json!("support");
+                for z in [13.0, 20.0] {
+                    let mut s = wall_between_plates(command, normal, z, &params);
+                    let made = volume(&mut s) - PLATES;
+                    assert!((made - wall_from_its_foot(20.0)).abs() < 1e-3, "{command} normal {normal} {params} {z}: {made}");
+                }
+            }
+            for flip in [false, true] {
+                let mut s =
+                    wall_between_plates(command, normal, 15.0, &json!({"symmetric": true, "flip": flip, "pull": "Z", "thickness_at": "support"}));
+                run(&mut s, "timeline.suppress", json!({"feature": 2, "suppressed": true}));
+                let made = volume(&mut s) - PLATES / 2.0;
+                assert!((made - wall_from_its_foot(10.0)).abs() < 1e-3, "{command} normal {normal} flip {flip}: {made}");
+            }
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 200, "width": 200, "height": 5, "corner": [-100, -100, 0]}));
+            let up = if normal { json!([0, 1, 0]) } else { json!([0, 0, 1]) };
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": up}, "name": "W"}));
+            run(&mut s, "sketch.line", json!({"points": [[20, 0], [40, 0]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "W", "curves": ["l1"], "thickness": 2, "draft": "2 deg", "thickness_at": "support", "name": "Wall"});
+            if normal {
+                params["direction"] = json!("normal");
+            }
+            run(&mut s, command, params);
+            for (copy, mut params, h) in [
+                ("solid.mirror", json!({"plane": "YZ"}), 10.0),
+                ("solid.pattern.rectangular", json!({"dir1": [40, 0, 4], "count1": 2, "spacing1": 1616.0_f64.sqrt()}), 14.0),
+            ] {
+                let mut s = s.scratch();
+                params["features"] = json!(["Wall"]);
+                run(&mut s, copy, params);
+                let made = volume(&mut s) - PLATES / 2.0;
+                let expected = wall_from_its_foot(10.0) + wall_from_its_foot(h);
+                assert!((made - expected).abs() < 1e-3, "{command} normal {normal} {copy}: {made} vs {expected}");
+            }
+        }
+    }
+}
+
+/// A tray's floor is met beside rounds and leaning sides, which the ends of a wall run into sooner.
+/// They have no level of their own: the wall is 2 mm on the floor and as wide beside them.
+#[test]
+fn a_rib_held_at_its_support_ignores_the_sides_of_a_tray() {
+    let slope = 2.0_f64.to_radians().det_tan();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Opening"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [55, 35]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Opening", "distance": -15, "taper": "-5 deg", "operation": "cut"}));
+    let (foot, floor) = (5.0 + 15.0 * 5.0_f64.to_radians().det_tan(), 5.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[foot, 20, floor]], "radius": 2}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 20], [55, 20]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "draft": "2 deg", "thickness_at": "support"}),
+    );
+    let body = &s.model.state().bodies[0].body;
+    assert!(body.validity().is_empty());
+    for x in [12.0, 30.0, 48.0] {
+        for up in [0.5, 14.0] {
+            for side in [-1.0, 1.0] {
+                let at = Vec3::new(x, 20.0 + side * (1.0 - up * slope), floor + up);
+                assert!(body.face_within(at, 1e-6).unwrap().is_some(), "{at:?}");
+            }
+        }
+    }
+}
+
+/// The choice is saved only when it is the support. An older build keeps it and builds the wall 2 mm
+/// at the sketch, so neither takes the other's saved model: this one names it version 2 (#36517).
+#[test]
+fn where_a_ribs_thickness_holds_is_saved_with_the_design() {
+    let mut plate = Session::default();
+    run(&mut plate, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]}));
+    run(&mut plate, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+    run(&mut plate, "sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["l1"]}));
+    run(&mut plate, "sketch.finish", json!({}));
+    let params = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "draft": "2 deg"});
+    for (at, version, format) in [(None, 1, "+rib-draft"), (Some("sketch"), 1, "+rib-draft"), (Some("support"), 2, "+rib-draft-2")] {
+        let mut s = plate.scratch();
+        let mut params = params.clone();
+        if let Some(at) = at {
+            params["thickness_at"] = json!(at);
+        }
+        run(&mut s, "solid.rib", params);
+        assert_eq!(s.doc.to_json().contains("thickness_at"), version == 2);
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+        assert_eq!(manifest["format"], format!("solidcraft-model-cache/12{format}"));
+        assert_eq!(saved.records["rib_draft_records"], version);
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_ok());
+        saved.records["rib_draft_records"] = json!(3 - version);
+        assert!(!saved.supports_rib_draft(&s.doc));
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
+    }
+    for at in [json!("root"), json!(true), json!({"support": null})] {
+        let mut params = params.clone();
+        params["thickness_at"] = at;
+        let error = plate.execute("solid.rib", &params).unwrap_err().to_string();
+        assert!(error.contains("`thickness_at`"), "{params}: {error}");
+    }
+}
+
 /// `rib-draft-copies-0.70.0.sc` was saved by SolidCraft 0.70.0, whose copies of a drafted wall on
 /// both sides of its sketch could taper the other way (#37203): between plates at z 5 and 25, a
 /// Normal wall drawn at z = 13 and mirrored over YZ, and one in the sketch's plane drawn at z = 12
@@ -13767,7 +14064,7 @@ fn a_loft_end_above_g0_on_a_face_follows_square_and_drafted_walls() {
 }
 
 /// What a loft's continuity is refused with: a word past g3 or not two of them, and beside an end
-/// angle, connectors or guide rails, which it does not take yet; the design is left as it was.
+/// angle or the strength of an end left at g0; the design is left as it was.
 #[test]
 fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
     let mut s = stock_and_small_circle();
@@ -13778,6 +14075,8 @@ fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
         json!({"continuity": "g1"}),
         json!({"continuity": ["fast", "g0"]}),
         json!({"continuity": ["g1", "g0"], "leave": [{"angle": 10}, null]}),
+        json!({"continuity": ["g1", "g0"], "leave": [null, {"strength": 1.5}]}),
+        json!({"continuity": ["g0", "g1"], "leave": [{"strength": 1.5}, null]}),
     ] {
         let e = s.execute("solid.loft", &neck_params(extra.clone())).unwrap_err().to_string();
         assert!(!e.is_empty(), "{extra}");
@@ -13785,17 +14084,139 @@ fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
     }
 }
 
-/// A loft with an end above g0 (#20545) shows no angle or strength arrows at either end: they
-/// measure against the loft without a continuity, which it then is not, as Surface Loft's.
+/// The strength of an end above g0 (#33518) scales how far the loft runs on square to its section,
+/// and stays with a saved design. Between circles of radius 20 at z = 0 and 30 at z = 40 every
+/// point leaves at `w L` along z, `L` = √(10² + 40²) its straight way to the other circle, and the
+/// wall is turned about the axis, so its volume is π ∫ r² z' du over its height z(u) and radius
+/// r(u):
+/// - both ends g1, at strengths v and w: r = 20 + 10 s with s = 3u² - 2u³, and
+///   z = 40 s + v L (u³ - 2u² + u) + w L (u³ - u²). ∫ r² ds = 1900/3, ∫ r² (3u² - 4u + 1) du =
+///   -1010/21, ∫ r² (3u² - 2u) du = 1090/21: V = π (76000/3 + L (1090 w - 1010 v) / 21), at v = w
+///   π (76000/3 + 80/21 w L).
+/// - the first alone: r = 20 + 10 u², z = w L u + (40 - w L) u²: ∫ r² du = 1660/3,
+///   V = π (76000/3 - 80 w L).
+/// - the last alone, from its end: r = 30 - 10 u²: ∫ r² du = 720, V = π (76000/3 + 260/3 w L).
 #[test]
-fn a_loft_with_an_end_above_g0_takes_no_end_arrows() {
+fn a_loft_end_above_g0_takes_a_strength() {
+    let mut s = Session::default();
+    for (name, z, radius) in [("Low", 0, 20), ("High", 40, 30)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let way = 1700.0_f64.sqrt();
+    let loft = |continuity: Value, leave: Value| {
+        let mut s = s.scratch();
+        let sections = json!([{"sketch": "Low"}, {"sketch": "High"}]);
+        run(&mut s, "solid.loft", json!({"sections": sections, "continuity": continuity, "leave": leave, "operation": "new"}));
+        s
+    };
+    // Both ends, each with its own strength; then one strength at both, or at one end alone.
+    let unequal = json!([{"strength": 0.5}, {"strength": 1.5}]);
+    let mut cases = vec![(json!(["g1", "g1"]), unequal, (1.5 * 1090.0 - 0.5 * 1010.0) / 21.0, true)];
+    for w in [0.5, 1.0, 1.5] {
+        let end = json!({"strength": w});
+        cases.push((json!(["g1", "g1"]), json!([end, end]), w * 80.0 / 21.0, w != 1.0));
+        cases.push((json!(["g1", "g0"]), json!([end, null]), w * -80.0, w != 1.0));
+        cases.push((json!(["g0", "g1"]), json!([null, end]), w * 260.0 / 3.0, w != 1.0));
+    }
+    for (continuity, leave, change, kept) in cases {
+        let mut made = loft(continuity.clone(), leave.clone());
+        let want = std::f64::consts::PI * (76000.0 / 3.0 + way * change);
+        let saved = made.doc.to_json();
+        assert_eq!(saved.contains("\"leave\""), kept, "a strength of 1 is not saved");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        for got in [volume(&mut made), volume(&mut reopened)] {
+            assert!((got / want - 1.0).abs() < 1e-6, "{continuity} {leave}: {got} for {want}");
+        }
+    }
+}
+
+/// The small tangent end gives V = pi (76000/3 - 80 w sqrt(1700)). Reversing
+/// the supplied sections puts the same tangent at the user's last end. Mirroring the
+/// planes exercises the builder's canonical reversal independently of that input order.
+#[test]
+fn a_loft_strength_that_crosses_its_cap_is_refused_without_changing_the_design() {
+    for height in [40, -40] {
+        let mut base = Session::default();
+        for (name, z, radius) in [("Low", 0, 20), ("High", height, 30)] {
+            run(&mut base, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut base, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+            run(&mut base, "sketch.finish", json!({}));
+        }
+        for last in [false, true] {
+            let sections = if last { json!([{"sketch": "High"}, {"sketch": "Low"}]) } else { json!([{"sketch": "Low"}, {"sketch": "High"}]) };
+            let params = |strength| {
+                let continuity = if last { json!(["g0", "g1"]) } else { json!(["g1", "g0"]) };
+                let leave = if last { json!([null, {"strength": strength}]) } else { json!([{"strength": strength}, null]) };
+                json!({"sections": sections, "continuity": continuity, "leave": leave, "operation": "new"})
+            };
+            let mut good = base.scratch();
+            run(&mut good, "solid.loft", params(1.8));
+            let want = std::f64::consts::PI * (76000.0 / 3.0 - 80.0 * 1.8 * 1700.0_f64.sqrt());
+            assert!((volume(&mut good) - want).abs() < 0.01);
+            for strength in [2.0, 2.2, 2.95] {
+                let mut s = base.scratch();
+                let before = s.doc.to_json();
+                let bodies = s.model.state().bodies.len();
+                let message = s.execute("solid.loft", &params(strength)).unwrap_err().to_string();
+                assert!(message.contains(if last { "last section" } else { "first section" }), "{message}");
+                assert!(message.contains(&format!("strength {strength}")), "{message}");
+                assert!(message.contains("lower the strength") && message.contains("farther apart"), "{message}");
+                assert_eq!(s.doc.to_json(), before);
+                assert_eq!(s.model.state().bodies.len(), bodies);
+            }
+        }
+    }
+}
+
+/// Off-axis sections use a speed field around the circle, rather than the coaxial
+/// length sqrt(1700). The cap-crossing derivation is in the sweep regression.
+#[test]
+fn an_offset_loft_strength_that_crosses_the_cap_leaves_the_design_unchanged() {
+    let mut base = Session::default();
+    for (name, z, x, radius) in [("Low", 0, 0, 20), ("High", 40, 25, 30)] {
+        run(&mut base, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut base, "sketch.circle.center", json!({"center": [x, 0], "radius": radius}));
+        run(&mut base, "sketch.finish", json!({}));
+    }
+    let params = |strength| {
+        json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}],
+        "continuity": ["g1", "g0"], "leave": [{"strength": strength}, null], "operation": "new"})
+    };
+    let mut good = base.scratch();
+    run(&mut good, "solid.loft", params(1.4));
+    assert!(volume(&mut good) > 0.0);
+    for strength in [1.7, 1.8, 1.9, 2.0, 2.2, 2.95] {
+        let mut s = base.scratch();
+        let before = s.doc.to_json();
+        let bodies = s.model.state().bodies.len();
+        let message = s.execute("solid.loft", &params(strength)).unwrap_err().to_string();
+        assert!(message.contains("first section") && message.contains(&format!("strength {strength}")), "{message}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.model.state().bodies.len(), bodies);
+    }
+}
+
+/// A loft with an end above g0 (#20545) shows no angle arrow at either end, which measures against
+/// the loft without a continuity. The end above g0 takes a strength (#33518), its arrow square to
+/// the section's plane as the loft leaves there; the end left at g0 takes none.
+#[test]
+fn a_loft_end_above_g0_has_a_strength_arrow_alone() {
     let s = square_and_circle();
     let plain = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({}))).unwrap();
     assert!(plain.ends.iter().all(|e| e.angle_refused.is_none() && e.strength_refused.is_none()), "{:?}", plain.ends);
     for continuity in [json!(["g1", "g0"]), json!(["g0", "g3"])] {
         let h = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({"continuity": continuity}))).unwrap();
         assert_eq!(h.ends.len(), 2);
-        assert!(h.ends.iter().all(|e| e.angle_refused.is_some() && e.strength_refused.is_some()), "{continuity}: {:?}", h.ends);
+        assert!(h.ends.iter().all(|e| e.angle_refused.is_some()), "{continuity}: {:?}", h.ends);
+        for (end, g) in h.ends.iter().zip(continuity.as_array().unwrap()) {
+            assert_eq!(end.strength_refused.is_none(), g != "g0", "{continuity}: {end:?}");
+            if g != "g0" {
+                let (arrow, normal) = (Vec3::from(end.direction.unwrap()), Vec3::from(end.normal.unwrap()));
+                assert!(arrow.dist(normal) < 1e-9, "{continuity}: {end:?}");
+            }
+        }
     }
 }
 
@@ -15473,72 +15894,91 @@ fn is_the_pyramid_of_the_drafted_post(post: &ModelBody) {
     assert!(post.body.validity().is_empty(), "{:?}", post.body.validity());
 }
 
-/// Whether the draft `Taper` built at 20°, the pyramid checked, rather than being refused.
-fn taper_built_the_pyramid(s: &Session, post: &str) -> bool {
-    let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
-    let built = s.model.result(id).expect("the draft's result").error.is_none();
-    if built {
-        is_the_pyramid_of_the_drafted_post(s.model.state().body(post).unwrap());
-    }
-    built
-}
-
-/// A draft the kernel refuses at a face says which: the four walls of a post 10 × 10 × 50
-/// drafted 20° about its bottom meet before the top, and the kernel names the -X wall, whose
-/// edge closes to nothing. The error lists it (body, face, name, the feature that made it, its
-/// kind and why) and keeps the kernel call's failure code; nothing changes. A kernel that builds
-/// the draft makes the pyramid the walls close to.
+/// The four walls of that post drafted 20° are refused, or are that pyramid.
 #[test]
-fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
-    use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
+fn a_draft_whose_walls_meet_below_the_top_is_refused_or_the_pyramid() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
-    let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
-    let e = match s.execute("solid.draft", &draft) {
-        Ok(_) => return is_the_pyramid_of_the_drafted_post(s.model.state().body("Post").unwrap()),
-        Err(e) => e,
-    };
-    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
-    assert_eq!(refused.body, "Post");
+    let draft = json!({"faces": POST_WALLS, "angle": "20 deg", "neutral": "XY", "body": "Post"});
+    match s.execute("solid.draft", &draft) {
+        Ok(_) => is_the_pyramid_of_the_drafted_post(s.model.state().body("Post").unwrap()),
+        Err(e) => assert!(e.refused_faces().is_some(), "no faces listed: {e}"),
+    }
+}
+
+/// A point on each wall of [`post_with_a_boss`].
+const POST_WALLS: [[f64; 3]; 4] = [[10.0, 5.0, 25.0], [0.0, 5.0, 25.0], [5.0, 10.0, 25.0], [5.0, 0.0, 25.0]];
+
+/// A post 10 × 10 × 50 with a round boss of radius 2, 5 high, on the middle of its top.
+///
+/// Its walls drafted 20° about the bottom have no right shape, in any kernel: they meet
+/// `5 / tan 20°` = 13.737 above the base, so the top the boss stands on is gone and the boss would
+/// hang in the air at 50. The bare post would be a pyramid. Drafted 2° it builds: at 50 the walls
+/// are `50 tan 2°` = 1.746 in, which leaves a top 6.508 wide for the boss of 4.
+fn post_with_a_boss(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let boss = json!({"radius": 2, "height": 5, "base": [5, 5, 50], "axis": [0, 0, 1], "operation": "join", "targets": ["Post"]});
+    run(s, "solid.cylinder", boss);
+}
+
+/// That the refused 20° draft of [`post_with_a_boss`] lists one of its four walls, as one whose edge
+/// closes to nothing, on `body` and made by `feature`. All four close alike: which one is named is the
+/// kernel's choice.
+fn lists_one_wall_of_the_post(s: &Session, refused: &solidcraft_doc::RefusedFaces, body: &str, feature: &str) {
+    use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
+    assert_eq!(refused.body, body);
+    let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
+    assert!((degrees - 20.0).abs() < 1e-9, "{degrees}");
     let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
     assert_eq!(group.why, RefusedWhy::EdgeVanishes);
     let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
-    assert_eq!((face.name.as_str(), face.feature.as_deref(), face.kind), ("F1:-x", Some("Box1"), RefusedKind::Wall));
-    let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
-    assert!((degrees - 20.0).abs() < 1e-9, "{degrees}");
+    assert!(["F1:-x", "F1:+x", "F1:-y", "F1:+y"].contains(&face.name.as_str()), "{refused:?}");
+    assert_eq!((face.feature.as_deref(), face.kind), (Some(feature), RefusedKind::Wall));
     let state = s.model.state();
-    let names = solidcraft_doc::naming::face_names(state.body("Post").unwrap());
-    assert_eq!(names.get(face.face).map(String::as_str), Some("F1:-x"), "the face index is the record's");
+    let names = solidcraft_doc::naming::face_names(state.body(body).unwrap());
+    assert_eq!(names.get(face.face), Some(&face.name), "the face index is the record's");
+}
+
+/// The list of the refused draft `Taper`.
+fn listed_by_taper(s: &Session) -> std::sync::Arc<solidcraft_doc::RefusedFaces> {
+    let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+    s.model.result(id).and_then(|r| r.refused_faces.clone()).unwrap_or_else(|| panic!("the 20° draft lists no face"))
+}
+
+/// A draft the kernel refuses at a face says which: the four walls of [`post_with_a_boss`]
+/// drafted 20° about its bottom meet before the top, and the kernel names one of them, whose
+/// edge closes to nothing. The error lists it (body, face, name, the feature that made it, its
+/// kind and why) and keeps the kernel call's failure code; nothing changes.
+#[test]
+fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
+    let mut s = Session::default();
+    post_with_a_boss(&mut s);
+    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
+    let draft = json!({"faces": POST_WALLS, "angle": "20 deg", "neutral": "XY", "body": "Post"});
+    let e = s.execute("solid.draft", &draft).unwrap_err();
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    lists_one_wall_of_the_post(&s, refused, "Post", "Box1");
     assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
     assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "nothing changes");
 }
 
 /// The same refusal reached by redefining a built draft (`timeline.redefine`, the marker at the
-/// end, as a script or an agent edits it): the post drafted 5° builds, and redefined to 20° the
-/// error lists the -X wall with its code, as the draft's own command does (the redefine runs the
-/// constructor in the draft's place, which refuses it there); the 5° draft stays.
+/// end, as a script or an agent edits it): the post drafted 2° builds, and redefined to 20° the
+/// error lists a wall with its code, as the draft's own command does (the redefine runs the
+/// constructor in the draft's place, which refuses it there); the 2° draft stays.
 #[test]
 fn a_draft_redefined_to_a_refused_angle_lists_the_face() {
-    use solidcraft_doc::RefusedWhy;
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
-    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "5 deg", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    post_with_a_boss(&mut s);
+    run(&mut s, "solid.draft", json!({"faces": POST_WALLS, "angle": "2 deg", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
     let redefine =
-        json!({"feature": "Taper", "command": "solid.draft", "params": {"faces": faces, "angle": "20 deg", "neutral": "XY", "body": "Post"}});
-    let e = match s.execute("timeline.redefine", &redefine) {
-        Ok(_) => return is_the_pyramid_of_the_drafted_post(s.model.state().body("Post").unwrap()),
-        Err(e) => e,
-    };
+        json!({"feature": "Taper", "command": "solid.draft", "params": {"faces": POST_WALLS, "angle": "20 deg", "neutral": "XY", "body": "Post"}});
+    let e = s.execute("timeline.redefine", &redefine).unwrap_err();
     let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
-    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
-    assert_eq!(group.why, RefusedWhy::EdgeVanishes);
-    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
-    assert_eq!((face.name.as_str(), face.feature.as_deref()), ("F1:-x", Some("Box1")));
+    lists_one_wall_of_the_post(&s, refused, "Post", "Box1");
     assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
-    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "the 5° draft stays");
+    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "the 2° draft stays");
 }
 
 /// #29568 with a refusal that names its faces: with "Certify geometry" off, the live preview's
@@ -15550,13 +15990,10 @@ fn a_fast_preview_draft_refusal_keeps_its_faces_and_is_retried_certified() {
     solidcraft_kernel::rigor::following_designs(|| {
         let mut s = Session::default();
         assert!(!s.doc.certify_geometry);
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-        let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
+        post_with_a_boss(&mut s);
+        let draft = json!({"faces": POST_WALLS, "angle": "20 deg", "neutral": "XY", "body": "Post"});
         let cmds = vec![("solid.draft".to_string(), draft)];
-        let fast = match s.preview_world_evaluated(&cmds) {
-            Ok((_, made)) => return is_the_pyramid_of_the_drafted_post(made.0.state().body("Post").unwrap()),
-            Err(fast) => fast,
-        };
+        let Err(fast) = s.preview_world_evaluated(&cmds) else { panic!("the fast preview refuses the draft") };
         assert!(fast.is_unretried(), "{fast}");
         let listed = fast.refused_faces().cloned().unwrap_or_else(|| panic!("no faces listed: {fast}"));
         let mut certified = s.scratch();
@@ -15569,46 +16006,31 @@ fn a_fast_preview_draft_refusal_keeps_its_faces_and_is_retried_certified() {
 }
 
 /// A refused face is listed by the feature that made it under that feature's name now: the post's
-/// draft, refused once its angle parameter goes to 20°, lists the -X wall under Box1, and after
+/// draft, refused once its angle parameter goes to 20°, lists a wall under Box1, and after
 /// Box1 is renamed Base, under Base (a rename that changes no error's words still evaluates again
 /// where a list names the renamed feature).
 #[test]
 fn a_refused_face_is_listed_under_the_new_name_of_the_feature_that_made_it() {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
-    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "2 deg"}));
+    post_with_a_boss(&mut s);
+    run(&mut s, "solid.draft", json!({"faces": POST_WALLS, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
-    if taper_built_the_pyramid(&s, "Post") {
-        return;
-    }
-    let made_by = |s: &Session| {
-        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
-        let listed = s.model.result(id).and_then(|r| r.refused_faces.clone()).unwrap_or_else(|| panic!("the 20° draft lists no face"));
-        listed.groups.iter().flat_map(|g| &g.faces).map(|f| f.feature.clone()).collect::<Vec<_>>()
-    };
-    let before = made_by(&s);
-    assert!(!before.is_empty() && before.iter().all(|f| f.as_deref() == Some("Box1")), "{before:?}");
+    lists_one_wall_of_the_post(&s, &listed_by_taper(&s), "Post", "Box1");
     run(&mut s, "timeline.rename", json!({"feature": "Box1", "name": "Base"}));
-    let after = made_by(&s);
-    assert!(!after.is_empty() && after.iter().all(|f| f.as_deref() == Some("Base")), "{after:?}");
+    lists_one_wall_of_the_post(&s, &listed_by_taper(&s), "Post", "Base");
 }
 
 /// A saved design keeps a refused face's list: the model cache leaves a failure that lists faces
 /// out, so opening runs that feature again (as it does a repair's), and the post's 20° draft
-/// lists the -X wall again, with the same error, where a saved failure would have come back bare.
+/// lists a wall again, with the same error, where a saved failure would have come back bare.
 #[test]
 fn a_reopened_design_lists_the_faces_its_refused_draft_refused() {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
-    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "2 deg"}));
+    post_with_a_boss(&mut s);
+    run(&mut s, "solid.draft", json!({"faces": POST_WALLS, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
-    if taper_built_the_pyramid(&s, "Post") {
-        return;
-    }
     let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
     let before = s.model.result(id).cloned().expect("the draft's result");
     let listed = before.refused_faces.clone().unwrap_or_else(|| panic!("the 20° draft lists no face: {:?}", before.error));
@@ -15626,21 +16048,13 @@ fn a_reopened_design_lists_the_faces_its_refused_draft_refused() {
 #[test]
 fn a_refused_face_is_listed_on_the_new_name_of_its_body() {
     let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
-    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
-    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "2 deg"}));
+    post_with_a_boss(&mut s);
+    run(&mut s, "solid.draft", json!({"faces": POST_WALLS, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
-    if taper_built_the_pyramid(&s, "Post") {
-        return;
-    }
-    let on = |s: &Session| {
-        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
-        s.model.result(id).and_then(|r| r.refused_faces.as_ref().map(|l| l.body.clone())).unwrap_or_else(|| panic!("the 20° draft lists no face"))
-    };
-    assert_eq!(on(&s), "Post");
+    lists_one_wall_of_the_post(&s, &listed_by_taper(&s), "Post", "Box1");
     run(&mut s, "body.rename", json!({"body": "Post", "name": "Column"}));
-    assert_eq!(on(&s), "Column");
+    lists_one_wall_of_the_post(&s, &listed_by_taper(&s), "Column", "Box1");
 }
 
 /// A wedge whose top face slopes across the axis of a Ø4.2 x 15 hole at the origin, the hole

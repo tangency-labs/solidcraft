@@ -521,6 +521,7 @@ impl Brep {
                 curve,
                 nurbs,
                 interval,
+                tolerance: 0.,
             });
         }
         let face_parts = faces
@@ -5971,6 +5972,7 @@ fn chords_only_near_each_other_still_meet_their_crossings() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            own_tol: 0.,
             behind: Vec::new(),
             samples: vec![(range[0], screen(range[0])), (range[1], screen(range[1]))],
             sags: vec![sag],
@@ -6123,6 +6125,7 @@ fn bounded_edge(curve: k::Curve, nurbs: Option<k::Curve>, interval: [f64; 2]) ->
         curve,
         nurbs,
         interval,
+        tolerance: 0.,
     }
 }
 
@@ -7187,6 +7190,7 @@ fn first_edge_track(def: &Prepared) -> Track<'_> {
         own: e.faces.clone(),
         bound: 0.,
         own_eps: 1e-6,
+        own_tol: 0.,
         behind: Vec::new(),
         samples: Vec::new(),
         sags: Vec::new(),
@@ -7509,10 +7513,22 @@ fn placement_grid_matches_linear_scan_on_many_body_scene() {
             for j in 0..10 {
                 let p = Vec3::new(-95. + i as f64 * 17.5, -95. + j as f64 * 21.0, z);
                 let (mut t1, mut t2) = (RayTests::default(), RayTests::default());
-                let a =
-                    classify_point_counted(&ctx_indexed, 81, &[], ctx_indexed.eps_own, p, &mut t1);
-                let b =
-                    classify_point_counted(&ctx_linear, 81, &[], ctx_linear.eps_own, p, &mut t2);
+                let a = classify_point_counted(
+                    &ctx_indexed,
+                    81,
+                    &[],
+                    [ctx_indexed.eps_own, 0.],
+                    p,
+                    &mut t1,
+                );
+                let b = classify_point_counted(
+                    &ctx_linear,
+                    81,
+                    &[],
+                    [ctx_linear.eps_own, 0.],
+                    p,
+                    &mut t2,
+                );
                 assert_eq!(a, b, "mismatch at {p:?}");
             }
         }
@@ -7575,6 +7591,7 @@ fn a_crowded_cell_finds_what_testing_every_pair_finds() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    own_tol: 0.,
                     behind: Vec::new(),
                     samples: (0..=n)
                         .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
@@ -7640,6 +7657,7 @@ fn chords_long_for_the_finer_grid_are_tested_as_before() {
                 own: Vec::new(),
                 bound: 0.,
                 own_eps: 1e-6,
+                own_tol: 0.,
                 behind: Vec::new(),
                 samples: vec![
                     (0., view.screen(curve.at(0.))),
@@ -7720,6 +7738,7 @@ fn curves_lying_on_each_other_are_split_as_one_curve_is() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    own_tol: 0.,
                     behind: Vec::new(),
                     samples: (0..=n)
                         .map(|k| range[0] + (range[1] - range[0]) * k as f64 / n as f64)
@@ -7793,6 +7812,7 @@ fn the_pair_budget_counts_the_places_listed() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            own_tol: 0.,
             behind: Vec::new(),
             samples: vec![
                 (0., view.screen(curve.at(0.))),
@@ -7980,6 +8000,7 @@ fn crossings_past_with_wide_and_collinear_splines_matches_brute_force() {
                     own: Vec::new(),
                     bound: 0.,
                     own_eps: 1e-6,
+                    own_tol: 0.,
                     behind: Vec::new(),
                     samples: Vec::new(),
                     sags: Vec::new(),
@@ -8633,6 +8654,7 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
         own: Vec::new(),
         bound: 0.,
         own_eps: 1e-6,
+        own_tol: 0.,
         behind: Vec::new(),
         samples: vec![(0., [15., 0.]), (20. * std::f64::consts::PI, [15., 0.])],
         sags: vec![0.],
@@ -8693,6 +8715,7 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
             own: Vec::new(),
             bound: 0.,
             own_eps: 1e-6,
+            own_tol: 0.,
             behind: Vec::new(),
             samples: Vec::new(),
             sags: Vec::new(),
@@ -9273,6 +9296,7 @@ fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
                 own: Vec::new(),
                 bound: 0.,
                 own_eps: 1e-6,
+                own_tol: 0.,
                 behind: Vec::new(),
                 samples: (0..=n)
                     .map(|k| (k as f64, view.screen(curve.at(k as f64))))
@@ -9472,8 +9496,10 @@ fn the_face_grid_finds_what_testing_every_face_finds_under_a_rotation_at_its_tol
         for y in rows {
             for step in -20..=20 {
                 let p = Vec3::new(x + 1e-7 * step as f64, y + 0.5 * size, -50.);
-                let a = classify_point_counted(&gridded, 0, &[], gridded.eps_own, p, &mut met);
-                let b = classify_point_counted(&scanned, 0, &[], scanned.eps_own, p, &mut all);
+                let a =
+                    classify_point_counted(&gridded, 0, &[], [gridded.eps_own, 0.], p, &mut met);
+                let b =
+                    classify_point_counted(&scanned, 0, &[], [scanned.eps_own, 0.], p, &mut all);
                 assert_eq!(a, b, "at {p:?}");
                 hidden += usize::from(b == Visibility::Hidden);
                 visible += usize::from(b == Visibility::Visible);
