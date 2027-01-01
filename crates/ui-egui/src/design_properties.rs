@@ -621,6 +621,18 @@ fn shown_tensor(app: &SolveApp, total: &Value) -> Option<[[f64; 3]; 3]> {
     Some(i.map(|r| r.map(|x| if x.abs() <= 1e-9 * largest { 0.0 } else { x })))
 }
 
+/// The first moments the window shows, in g·mm, with those that are round-off as zero: a billionth
+/// of the largest one, as for the tensor, or of the body's own mass times its size, since all three
+/// are round-off for a body centred on the origin (#46060).
+fn shown_first_moments(total: &Value) -> Option<[f64; 3]> {
+    let m = point(&total["first_moment_g_mm"])?;
+    let m = [m.x, m.y, m.z];
+    let mass = total["mass_g"].as_f64().unwrap_or(0.0);
+    let spread = tensor(&total["inertia_g_mm2"]).map_or(0.0f64, |i| (mass * (i[0][0] + i[1][1] + i[2][2])).max(0.0).sqrt());
+    let largest = m.iter().fold(spread, |most: f64, x| most.max(x.abs()));
+    Some(m.map(|x| if x.abs() <= 1e-9 * largest { 0.0 } else { x }))
+}
+
 /// What Copy matrix puts on the clipboard: the shown tensor's rows at full precision, the values
 /// tab-separated, so it pastes as a 3 × 3 grid into a spreadsheet and splits easily in code.
 fn tensor_text(t: &[[f64; 3]; 3]) -> String {
@@ -840,8 +852,8 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let together_title = tr!(app, "properties.placements").to_string();
     let placement = v.get("placement").filter(|_| together.is_empty()).cloned();
     let (k, unit) = crate::prefs::unit_scale(&app.session.doc.units);
-    let first = point(&total["first_moment_g_mm"]).filter(|_| number(total, "mass_g") > 0.0).map(|m| {
-        let m: Vec<String> = [m.x, m.y, m.z].iter().map(|x| number_text(app, x * k)).collect();
+    let first = shown_first_moments(total).filter(|_| number(total, "mass_g") > 0.0).map(|m| {
+        let m = m.map(|x| number_text(app, x * k));
         format!("({}) g·{unit}", m.join(", "))
     });
     // #24263: a body that could not be measured is in none of the figures above, which then read
@@ -1577,6 +1589,33 @@ mod tests {
         assert_eq!(super::number_text(&h.app, 0.000_012_34), "0.0000123");
         assert!(!super::number_text(&h.app, -1e-30).starts_with('-'));
         assert_eq!(super::number_text(&h.app, 0.0), format!("{:.decimals$}", 0.0));
+    }
+
+    /// #46060: a first moment that is only rounding noise reads 0, so the row fits; one that is
+    /// small but real keeps its digits.
+    #[test]
+    fn first_moments_that_are_rounding_noise_show_as_zero() {
+        let mut h = Harness::new();
+        h.app.run("solid.cylinder", json!({"diameter": 16, "height": 30, "body_name": "Pin"})).unwrap();
+        let v = h.app.run("component.properties", json!({"component": 0})).unwrap();
+        let z = v["total"]["first_moment_g_mm"][2].as_f64().unwrap();
+        h.app.menu.props = Some(("Pin".into(), v));
+        h.frames(2);
+        let [zero, z] = [0.0, z].map(|x| super::number_text(&h.app, x));
+        let row = format!("({zero}, {zero}, {z}) g·mm");
+        assert!(h.widget(&row).is_some(), "{row}");
+
+        let shown = |m: [f64; 3]| {
+            let inertia = [[2e5, 0.0, 0.0], [0.0, 2e5, 0.0], [0.0, 0.0, 1e5]];
+            super::shown_first_moments(&json!({"mass_g": 40.0, "first_moment_g_mm": m, "inertia_g_mm2": inertia})).unwrap()
+        };
+        assert_eq!(shown([3e-14, -2e-13, 600.0]), [0.0, 0.0, 600.0]);
+        assert_eq!(shown([3e-14, -2e-13, 1e-13]), [0.0; 3], "a body centred on the origin");
+        for real in [[600.0, 600.0, 6e-4], [2e-5, 3e-5, -4e-5]] {
+            assert_eq!(shown(real), real, "small but real");
+        }
+        let alone = json!({"mass_g": 40.0, "first_moment_g_mm": [1e-12, 0.0, 600.0]});
+        assert_eq!(super::shown_first_moments(&alone), Some([0.0, 0.0, 600.0]), "without a moment of inertia");
     }
 
     #[test]
