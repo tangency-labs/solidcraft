@@ -3,6 +3,7 @@
 //! right-angle legs whichever builder lays it (Q5, AlexanderMech, 9 Dec): the builders before it turn a
 //! throat into legs by the joint's angle, which gave 4.70 for 4.24 round a tube on a tube (B16-2).
 
+use cad_geom::about_line::lean;
 use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, face_surface};
 
 use super::contact::contact_edges;
@@ -11,7 +12,7 @@ use super::{
     BuiltWeld, FAR_SIDE_IS_ARROW_SIDE, Result, WeldBuildRefusal, WeldEdit, WeldNotice, WeldTask, build_current, build_parts, fillet_in_passes,
     fillet_passes, fillet_size, lengths, other_side_added,
 };
-use super::{arr, dot, far_pick, fillet_joints, joint_faces, joint_picks, picked};
+use super::{arr, far_pick, fillet_joints, joint_faces, joint_picks, picked};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::FilletSize;
 
@@ -79,7 +80,7 @@ pub(super) fn from_behind(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<W
         else {
             return false;
         };
-        (1e-6..1.0 - 1e-6).contains(&dot(arr(axis.vec()), arr(normal.vec())).abs())
+        (1e-6..1.0 - 1e-6).contains(&lean(axis.vec(), normal.vec()).abs())
     };
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for pick in fillet_joints(&picked(s, "line", parts).ok()?, parts).0 {
