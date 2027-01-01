@@ -19,6 +19,7 @@ mod tasks;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use solidcore_step::read::R;
 use solidcore_step::{alternative, tessellated};
@@ -88,6 +89,14 @@ pub use solidcraft_kernel_api::import::FileMaterial;
 const METADATA_MAX_KEYS: usize = 256;
 const METADATA_MAX_TEXT_BYTES: usize = 4096;
 const METADATA_MAX_NAME_BYTES: usize = 128;
+/// Most letters of a component's, an occurrence's, a body's or its faces' common name that are kept:
+/// each instance has a copy of its own, so this bounds what an assembly's names take together.
+const MAX_NAME_LETTERS: usize = 1_000;
+/// Most bytes of text the instances of one import keep in copies of their own: the names of the
+/// products each body lies in, and each component's properties. A path is up to
+/// [`MAX_ASSEMBLY_DEPTH`] names and a product up to [`METADATA_MAX_KEYS`] properties, for each of
+/// up to [`MAX_VISITS`] instances.
+const MAX_INSTANCE_TEXT: usize = 256 << 20;
 
 /// SolidCraft's own property names: a STEP property of one of these names is mapped to the
 /// matching field, never kept as a free property.
@@ -433,10 +442,11 @@ struct Reader {
     unreadable: HashMap<u64, Option<String>>,
     /// The tessellated solids and shells that only show an exact body the file gives too: they
     /// keep their place among the part's bodies, as an unreadable one does, and are not imported
-    /// a second time as a mesh. Each with the items that body may be read as: once every other
-    /// solid is converted and none of them gave a body, the triangles come in after all
-    /// ([`Reader::plan_fallbacks`]).
-    shown_exactly: HashMap<u64, Vec<u64>>,
+    /// a second time as a mesh. Once every other solid is converted and none of the bodies such an
+    /// item shows came in, the triangles do after all ([`Reader::plan_fallbacks`]).
+    shown_exactly: tessellated::ShownExactly,
+    /// The tessellated solids and shells whose faces other ones have used too often already.
+    shared_too_often: HashSet<u64>,
     /// The parts the file gives alternative shapes of, in the order of their definitions.
     alternatives: Vec<alternative::Part>,
     /// The shapes of each part of `alternatives` that come in, by its definition
@@ -457,6 +467,10 @@ struct Reader {
     /// must not use up what the file's own instances may take.
     walk_spare: bool,
     spare_visits: usize,
+    /// A name was cut at [`MAX_NAME_LETTERS`].
+    name_cut: AtomicBool,
+    /// Bytes of [`MAX_INSTANCE_TEXT`] taken so far.
+    instance_text: usize,
     /// The planned solid each one planned again stands for: its body goes in that one's place.
     again: HashMap<usize, usize>,
     /// Items the file converts exactly once (see `index`): keeping their parts would hold a
@@ -565,7 +579,8 @@ impl Reader {
             rep_owner: HashMap::new(),
             walk_owner: None,
             unreadable: HashMap::new(),
-            shown_exactly: HashMap::new(),
+            shown_exactly: tessellated::ShownExactly::default(),
+            shared_too_often: HashSet::new(),
             alternatives: Vec::new(),
             in_use: HashMap::new(),
             shape_of: HashMap::new(),
@@ -574,6 +589,8 @@ impl Reader {
             set_aside: HashSet::new(),
             walk_spare: false,
             spare_visits: 0,
+            name_cut: AtomicBool::new(false),
+            instance_text: 0,
             again: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
@@ -641,7 +658,7 @@ impl Reader {
 
     /// The part's own name in the file (empty: it has none).
     fn part_name(&self, item: u64) -> String {
-        self.ex.get(item).and_then(|e| e.params().first()).and_then(Param::as_str).unwrap_or("").trim().to_string()
+        self.kept_name(self.ex.get(item).and_then(|e| e.params().first()).and_then(Param::as_str).unwrap_or("").trim())
     }
 
     /// Indexes what the read needs from the file's entities, in id order, and counts its solid
@@ -757,14 +774,16 @@ impl Reader {
                 "PRESENTATION_LAYER_ASSIGNMENT" => {
                     let name = p.first().and_then(Param::as_str).map(str::trim).unwrap_or_default();
                     if let (false, Some(items)) = (name.is_empty(), p.get(2).and_then(Param::as_list)) {
-                        self.layer_targets.push((name.to_string(), items.iter().filter_map(Param::as_ref_id).collect()));
+                        self.layer_targets.push((self.kept_name(name), items.iter().filter_map(Param::as_ref_id).collect()));
                     }
                 }
                 _ => {}
             }
         }
         self.solid_items = solid_items;
-        self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied()).into_iter().collect();
+        self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied());
+        self.shared_too_often = tessellated::shared_too_often(ex, &faced).into_iter().collect();
+        self.shared_too_often.clone().iter().for_each(|item| self.may_be_read(*item));
         self.alternatives = alternative::read(ex);
         for part in &self.alternatives {
             self.in_use.insert(part.definition, shapes_that(&part.shapes, |s| s.used));
@@ -774,14 +793,14 @@ impl Reader {
                 }
             }
         }
-        self.unreadable.extend(self.shown_exactly.keys().map(|item| (*item, None)));
+        self.unreadable.extend(self.shown_exactly.items.keys().map(|item| (*item, None)));
         // An INVISIBILITY record names styled items, representations or layers; a representation
         // hides every item it lists, including the representations it is linked to, and a layer
         // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
         let mut invisible = HashSet::new();
+        let mut seen = HashSet::new();
         for target in std::mem::take(&mut self.invisible_targets) {
             let mut queue = vec![self.styled_items.get(&target).copied().unwrap_or(target)];
-            let mut seen = HashSet::new();
             while let Some(target) = queue.pop() {
                 if !seen.insert(target) {
                     continue;
@@ -805,9 +824,9 @@ impl Reader {
         // A layer assigns an item, the item a styled item styles, or every item of a
         // representation and of the representations linked to it; an item on two layers is on
         // the first.
+        let mut seen = HashSet::new();
         for (name, targets) in std::mem::take(&mut self.layer_targets) {
             let mut queue: Vec<u64> = targets.iter().map(|t| self.styled_items.get(t).copied().unwrap_or(*t)).collect();
-            let mut seen = HashSet::new();
             while let Some(target) = queue.pop() {
                 if !seen.insert(target) {
                     continue;
@@ -1335,9 +1354,10 @@ impl Reader {
                         }
                     }
                     let id = self.batches.len();
+                    let kept = self.kept_path(path);
                     self.batches.push(Batch {
                         m: *m,
-                        path: path.to_vec(),
+                        path: kept,
                         product: product.to_string(),
                         instance: instance.map(str::to_string),
                         owner: self.walk_owner,
@@ -1540,16 +1560,27 @@ impl Reader {
         self.bodies.iter().map(|b| b.source_item).collect()
     }
 
+    /// Lets item `item` be read, unless its faces are used too often in the file.
+    fn may_be_read(&mut self, item: u64) {
+        if self.shared_too_often.contains(&item) {
+            let why = "it repeats the triangles of other solids, and the file repeats more of them than can be kept";
+            self.unreadable.insert(item, Some(why.to_string()));
+        } else {
+            self.unreadable.remove(&item);
+        }
+    }
+
     /// Plan the tessellations whose exact body gave none, each instance of them again: the
     /// triangles are then all there is of the part. So is the next best of a part's shapes, where
     /// the one before it gave that part no body. Whether there is any; only once for each.
     fn plan_fallbacks(&mut self) -> bool {
         loop {
             let read = self.read_items();
-            let lost: HashSet<u64> =
-                self.shown_exactly.iter().filter(|(_, by)| !by.iter().any(|item| read.contains(item))).map(|(item, _)| *item).collect();
-            self.shown_exactly.retain(|item, _| !lost.contains(item));
-            self.unreadable.retain(|item, _| !lost.contains(item));
+            let shown = &self.shown_exactly;
+            let came: HashSet<u64> = shown.bodies.iter().filter(|(_, by)| by.iter().any(|item| read.contains(item))).map(|(body, _)| *body).collect();
+            let lost: HashSet<u64> = shown.items.iter().filter(|(_, by)| !by.iter().any(|body| came.contains(body))).map(|(item, _)| *item).collect();
+            self.shown_exactly.items.retain(|item, _| !lost.contains(item));
+            lost.iter().for_each(|item| self.may_be_read(*item));
             let mut again: BTreeSet<usize> =
                 self.plan.iter().enumerate().filter(|(i, p)| lost.contains(&p.item) && !self.set_aside.contains(i)).map(|(i, _)| i).collect();
             let next = self.next_shapes(&read);
@@ -1558,10 +1589,11 @@ impl Reader {
             }
             let comes_in = |slot: &usize| self.shown_within.get(slot).into_iter().flatten().any(|within| self.comes_in(within));
             let aside: Vec<usize> = if next.is_empty() { Vec::new() } else { self.set_aside.iter().copied().filter(comes_in).collect() };
-            for item in aside.iter().filter_map(|i| self.plan.get(*i)).map(|p| p.item) {
+            let items: Vec<u64> = aside.iter().filter_map(|i| self.plan.get(*i)).map(|p| p.item).collect();
+            for item in items {
                 // It also shows a body of another part, which came in.
-                if self.shown_exactly.remove(&item).is_some() {
-                    self.unreadable.remove(&item);
+                if self.shown_exactly.items.remove(&item).is_some() {
+                    self.may_be_read(item);
                 }
             }
             self.bring_in(aside.iter().copied());
@@ -1909,9 +1941,9 @@ impl Reader {
                         self.oriented.entry(item).or_insert_with(|| part.clone());
                     }
                     let (closed, file_faces, face_origin) = (part.closed, part.file_faces, part.face_origin.clone());
-                    let own = e.params().first().and_then(Param::as_str).unwrap_or("").trim().to_string();
+                    let own = self.part_name(item);
                     let name = if own.is_empty() { product.clone() } else { own };
-                    let common_face_name = ex.common_face_name(&face_origin).map(str::to_owned);
+                    let common_face_name = ex.common_face_name(&face_origin).map(|name| self.kept_name(name));
                     // Faces the mesher gives up on (or that the budget cut short) are reported.
                     if self.unmeshed_checked.insert(item) && missing > 0 {
                         self.note(
@@ -1978,12 +2010,13 @@ impl Reader {
                         }
                     }
                     self.instances.push((item, m));
+                    let path = self.kept_path(&path);
                     self.bodies.push(ImportedBody {
                         name,
                         common_face_name,
                         body,
                         color,
-                        path: path.clone(),
+                        path,
                         instance: instance.clone(),
                         closed,
                         file_faces,
@@ -2014,7 +2047,7 @@ impl Reader {
     /// file's parts came in as closed solids.
     fn report(&self, warnings: &[String], single_root: bool) -> ImportReport {
         let converted = self.plan.iter().enumerate().filter(|(i, _)| !self.set_aside.contains(i)).map(|(_, p)| p.item);
-        let parts = converted.filter(|i| !self.shown_exactly.contains_key(i)).collect::<HashSet<_>>().len();
+        let parts = converted.filter(|i| !self.shown_exactly.items.contains_key(i)).collect::<HashSet<_>>().len();
         let solids = self.bodies.iter().filter(|b| b.closed && b.refused.is_none()).map(|b| b.source_item).collect::<HashSet<_>>().len();
         // The products holding each part, at every place the file puts it (each once, in order).
         let mut paths: HashMap<u64, Vec<&[String]>> = HashMap::new();
@@ -2071,11 +2104,39 @@ impl Reader {
         }
     }
 
+    /// `name` as each instance keeps it: past [`MAX_NAME_LETTERS`] letters cut there, with "…" after.
+    fn kept_name(&self, name: &str) -> String {
+        match name.char_indices().nth(MAX_NAME_LETTERS) {
+            Some((end, _)) => {
+                self.name_cut.store(true, Ordering::Relaxed);
+                name.get(..end).unwrap_or(name).to_string() + "…"
+            }
+            None => name.to_string(),
+        }
+    }
+
+    /// Whether one more instance may keep `bytes` of text. Not once [`MAX_INSTANCE_TEXT`] is passed:
+    /// what passes it is left out with all that comes after, and the first says so.
+    fn takes_text(&mut self, bytes: usize) -> bool {
+        let before = self.instance_text;
+        self.instance_text = before.saturating_add(bytes);
+        let fits = self.instance_text <= MAX_INSTANCE_TEXT;
+        if !fits && before <= MAX_INSTANCE_TEXT {
+            self.warn("the components' properties and the names of the products each body lies in take too much memory: further parts come in whole but without them");
+        }
+        fits
+    }
+
+    /// The products a body lies in, `path`, for one more instance ([`Self::takes_text`]).
+    fn kept_path(&mut self, path: &[String]) -> Vec<String> {
+        if self.takes_text(path.iter().map(String::len).sum()) { path.to_vec() } else { Vec::new() }
+    }
+
     /// The usage's name, or a meaningful usage ID when the name is a placeholder.
     fn occurrence_name(&self, nauo: u64) -> Option<String> {
         let p = self.ex.get(nauo)?.params();
         let label = |index| p.get(index).and_then(Param::as_str).map(str::trim).filter(|n| !placeholder_occurrence(n));
-        label(1).or_else(|| label(0).filter(|id| !generated_usage_id(id))).map(str::to_string)
+        label(1).or_else(|| label(0).filter(|id| !generated_usage_id(id))).map(|name| self.kept_name(name))
     }
 
     fn product_name(&self, pd: u64) -> String {
@@ -2099,8 +2160,8 @@ impl Reader {
             .map(str::trim)
             .filter(|n| !n.is_empty());
         match given {
-            Some(n) if bare_number(n) => self.shape_name(pd).or_else(|| Some(n.to_string())),
-            given => given.map(str::to_string),
+            Some(n) if bare_number(n) => self.shape_name(pd).or_else(|| Some(self.kept_name(n))),
+            given => given.map(|name| self.kept_name(name)),
         }
     }
 
@@ -2108,7 +2169,7 @@ impl Reader {
     fn shape_name(&self, pd: u64) -> Option<String> {
         self.pd_reps.get(&pd)?.iter().find_map(|rep| {
             let name = representation_params(self.ex.get(*rep)?)?.first()?.as_str()?.trim();
-            usable_identifier(name).then(|| name.to_string())
+            usable_identifier(name).then(|| self.kept_name(name))
         })
     }
 
@@ -2282,7 +2343,7 @@ impl Reader {
                     .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
                     .map(|(b, item)| PartItem { item, body: Some(*b) });
                 let aside = |l: &LeftOut| planned.get(l.at).is_some_and(|i| self.set_aside.contains(i));
-                let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains_key(&l.item) && !aside(l));
+                let left_out = left_out.iter().filter(|l| !self.shown_exactly.items.contains_key(&l.item) && !aside(l));
                 let items = shown.chain(left_out.map(|l| PartItem { item: l.item, body: None })).collect();
                 Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
             })
@@ -2449,7 +2510,12 @@ impl Reader {
             self.warn(format!("more than {MAX_VISITS} component instances: the rest are left out"));
             return node;
         }
-        node.metadata = self.product_metadata(pd);
+        if self.instance_text <= MAX_INSTANCE_TEXT {
+            let metadata = self.product_metadata(pd);
+            if self.takes_text(metadata_bytes(&metadata)) {
+                node.metadata = metadata;
+            }
+        }
         stack.push(pd);
         let mut path = path.to_vec();
         path.push(name.clone());
@@ -2493,6 +2559,13 @@ struct ProductFields {
     formation_description: String,
     product_id: String,
     product_description: String,
+}
+
+/// How many bytes of text `metadata` holds.
+fn metadata_bytes(metadata: &StepMetadata) -> usize {
+    let StepMetadata { part_number, description, revision, material, finish, properties } = metadata;
+    let fields: usize = [part_number, description, revision, material, finish].iter().map(|text| text.len()).sum();
+    fields + properties.iter().map(|(name, value)| name.len() + value.len()).sum::<usize>()
 }
 
 /// A parameter's trimmed text (empty when it is not a string).
@@ -3389,6 +3462,9 @@ impl LiveReading {
         if let Some(note) = &note {
             rd.warn(note.clone());
         }
+        if rd.name_cut.load(Ordering::Relaxed) {
+            rd.warn(format!("a name of more than {MAX_NAME_LETTERS} letters: cut there"));
+        }
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
         let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
         let mut report = rd.report(&warnings, single_root);
@@ -3495,7 +3571,7 @@ fn retain_step_body(node: &mut StepNode, index: usize) -> bool {
 #[cfg(test)]
 mod conic_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod creo_occurrence_name_tests {

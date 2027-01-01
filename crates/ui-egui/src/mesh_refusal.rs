@@ -52,7 +52,7 @@ pub(crate) fn offered(app: &SolveApp, body: &str) -> bool {
         && !crate::drawing_workspace::active(app)
         && !app.session.visibility.locked_bodies.iter().any(|locked| locked == body)
         && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh())
-        && solidcraft_engine_app::find_command(CONVERT).is_some_and(|c| c.info(&app.session).enabled)
+        && solidcraft_engine::find_command(CONVERT).is_some_and(|c| c.info(&app.session).enabled)
 }
 
 /// Whether `error` says that the mesh body `name` can't be used as it is.

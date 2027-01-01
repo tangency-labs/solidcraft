@@ -810,6 +810,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body as a design keeps it where no step can build it again: a linked design's body, or
+    /// one after Remove History. Unlike what [`HeldBody::store`] gives, every later version of the
+    /// kernel reads it ([`HeldKernel::read_form`]) as this body, with its faces numbered as they are, or
+    /// refuses it by name with the reason: it never gives another body for it. `None`: the kernel has
+    /// no such form, and the body's record is kept.
+    fn write_form(&self) -> Option<Result<crate::KernelForm, BackendError>> {
+        None
+    }
+
     /// The surface face `face` (its id in [`HeldBody::topology`]) lies on, exactly, in the
     /// exchange form. `None`: the router reads the record's.
     fn face_exact(&self, _face: u64) -> Option<Result<FaceExact, BackendError>> {
@@ -1886,11 +1895,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The solid `wall` describes, run on by `travel`, and `thickness` across, half to each side.
-    /// With `draft` (pull, angle) its two long sides lean about the plane through the middle of the
-    /// wall's line, square to the pull, as [`HeldKernel::draft`] leans faces. The start may be oblique
-    /// to the travel. Leaning sides may meet before the far end: they close the wall in an edge, and
-    /// it has no `Far` face. Sides that already meet on the start are an error. Held by this kernel,
-    /// without a history: [`HeldWall`] says what each face is. `None`: the router runs solidcore's.
+    /// With `draft` (pull, angle) its two long sides lean about the plane `DirectedWall::draft_plane`
+    /// gives: square to the pull, through the middle of the wall's line or through the point the wall
+    /// has its thickness at, as [`HeldKernel::draft`] leans faces. The start may be oblique to the
+    /// travel. Leaning sides may meet before the far end: they close the wall in an edge, and it has
+    /// no `Far` face. Sides that already meet on the start are an error. Held by this kernel, without
+    /// a history: [`HeldWall`] says what each face is. `None`: the router runs solidcore's.
     fn straight_wall(
         &self,
         _wall: &cad_geom::plane_geom::DirectedWall,
@@ -2221,6 +2231,14 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// from its model cache reads. An error (another version of the kernel wrote it, say) is a
     /// cache miss: the design replays. `None`: the kernel reads no stored bodies back.
     fn restore(&self, _stored: &StoredBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A body this kernel, in this version or an earlier one, wrote to be kept in a design
+    /// ([`HeldBody::write_form`]), held by it again. It comes from a file, so it is checked as
+    /// anything from outside is. An error names what is wrong: the body is left out with it.
+    /// `None`: the kernel reads no such form.
+    fn read_form(&self, _form: &crate::KernelForm) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
