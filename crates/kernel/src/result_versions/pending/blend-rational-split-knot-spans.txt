@@ -1,0 +1,1 @@
+blend: subdividing a rational spine segment halves its knot span to keep the round's parameterisation smooth

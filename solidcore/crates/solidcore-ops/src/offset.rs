@@ -579,6 +579,7 @@ fn unsound(
     Some(match what {
         K::Check { failures, first } => Unsoundness::Check { failures, first },
         K::GeometryUnchecked => Unsoundness::GeometryUnchecked,
+        K::LoopCrossesItself => Unsoundness::LoopCrossesItself,
         K::LoopOrientationUndecided => Unsoundness::LoopOrientationUndecided,
         K::LoopGapNotClosable => Unsoundness::LoopGapNotClosable,
         K::NotManifoldSolid => Unsoundness::NotManifoldSolid,
@@ -916,7 +917,7 @@ pub fn shell_with(
         let mut first = by(ShellRules::Usual);
         let invalid = matches!(
             first,
-            Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+            Err(Error::NotSolidBecause(crate::SolidTest::Invalid, _))
         );
         if invalid && shells_leaving_a_closing_hair() != left {
             first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);

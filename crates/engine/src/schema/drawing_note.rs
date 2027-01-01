@@ -8,6 +8,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use solidcraft_doc::drawing::note::JointKind;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 
 use super::drawing_dimension::{ArrowResult, CandidateResult, CentrePickParam, CornerParam, EdgeParam};
@@ -66,6 +67,11 @@ impl JsonSchema for ContentParam {
             "anyOf": [{"type": "string"}, {"type": "array"}]
         })
     }
+}
+
+/// Omit to keep the current kind on edit. Null makes the designation an ordinary note.
+fn joint_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["folded", "pressed", null]})
 }
 
 /// A note's alignment as a command takes it: `left`, `centre` (or `center`) or `right`, the title
@@ -131,6 +137,10 @@ pub struct AddParams {
     /// Where it sits on paper, in millimetres from its sheet's lower-left corner, or from its view's centre.
     pub at: [f64; 2],
     pub content: ContentParam,
+    /// On an edge, print the joint kind before the single line of plain text in content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "joint_schema")]
+    pub joint: Option<JointKind>,
     /// The height of its capitals on paper, in millimetres: 0.5 to 100.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64", range(min = 0.5, max = 100.0))]
@@ -187,6 +197,10 @@ pub struct NoteSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ContentParam")]
     pub content: Option<ContentParam>,
+    /// Keep the same edge and designation. Null removes the joint kind.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "joint_schema")]
+    pub joint: Option<Option<JointKind>>,
     /// Its text height, or `null` for the drawing's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>", range(min = 0.5, max = 100.0))]

@@ -317,6 +317,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "dry_run": {"type": "boolean", "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`), unless someone else changed the design meanwhile (`restore_error`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)"},
                     "report": {"type": "boolean", "description": "Add `report` to the reply: what the batch changed, measured before and after (also with `dry_run: true`, where it is built before the rollback): `bodies` {added, removed, renamed, changed: per body the volume, mass, centre of mass, bounding box, area and face count that moved by more than a relative 1e-9 (an absolute 1e-9 floor), with `turned_or_mirrored: true` when volume, area and face count are unchanged and the inertia tensor's invariants are kept but the tensor or the centre of mass seen from the box's middle changed: second moments cannot tell a mirror from a turn, and a body symmetric under it is not caught; material moved inside a body is not flagged}, `features` and `joints` {`newly_in_error` (conflicts and errors, with their reasons), `no_longer_in_error`, `reason_changed`}, `changed` and `unavailable` (what could not be read). A name made by another feature is a removed and an added body. Costs one measure and one `component.properties` of every body before and one after (the second is skipped when the design's revision did not move). Without it the reply is as before (default false)"},
                     "coalesce_parameters": {"type": "boolean", "description": "Set each run of consecutive plain parameter edits (parameters.change or set_parameter with a name and a value, or changes) together, rebuilding the design once for the run instead of once per edit; a run that is refused goes step by step, naming the refused step. Other steps still see the design up to date. Each step keeps its own result; the run is one undo step (default false)"},
+                    "coalesce_edits": {"type": "boolean", "description": "Defer design rebuilds across consecutive edits on the strict positive list (parameters.change / set_parameter, timeline.edit, timeline.delete) so a mixed run rebuilds fewer times: before a timeline.delete, at a parameter change that has a sketch or a copy to settle, before the next step that reads the model and at the end; if a combined run fails, replay it step by step so the reply names the failing step with the same error and state. Disabled when `delta: true` (default false)"},
                     "timings": {"type": "boolean", "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false). With `delta`, each row also has `delta_ms`, the time the step's delta took"},
                     "delta": {"type": "boolean", "description": format!("Add `delta` to the result of every step that keeps an undo step: what that step did, as `execute`'s `delta` gives it, measured against the step before (step N's after is step N+1's before, so each step costs one read of the design). A step that opens or switches to another design gets none. A run of parameter edits that `coalesce_parameters` sets together gets one delta, on its last step. Bridged, the steps then go one by one, not as one request; a batch with application layout steps and a rollback runs as one request and gets no per-step delta (`delta_note` says so) (default {})", default_word(opts.effective_step_mode()))},
                     "profile": {"type": "boolean", "description": "Like timings, and each step's `profile`: {boolean_ms, tessellate_ms, other_ms}, its time in kernel booleans, in tessellation and the rest (default false)"},
@@ -644,6 +645,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, osd, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
                     "chord": {"type": "number", "minimum": 0.001, "maximum": 1000, "description": "Instead of quality, for the same formats: one chord tolerance for every body, in mm; coarser gives fewer triangles (a simulator's limit on triangles per mesh file). Refused with quality"},
                     "lay_on_print_faces": {"type": "boolean", "description": "stl, stla and 3mf: write each body that has a print face (body.print_face) laid on it, as a slicer export lays it; the reply's print_faces names the bodies laid (default false: as they lie in the design)"},
+                    "side_by_side": {"type": "boolean", "description": "stl, stla and 3mf: lay the parts out beside each other in rows, 5 mm apart, each on Z = 0 and on its print face if it has one, so none lies over another; the design is not changed; the reply's side_by_side gives how many parts and the size of the whole in mm (default false: where they lie in the design)"},
                     "mesh_prefix": string("urdf: put before each mesh file name (default: none, so relative to the .urdf)"),
                     "place_meshes": {"type": "boolean", "description": "urdf: write the meshes where mesh_prefix points, making its folder (default false: next to the .urdf)"},
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
@@ -1579,6 +1581,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.in_process()
     }
 
+    fn set_defer_edit_refreshes(&mut self, on: bool) -> bool {
+        self.inner.set_defer_edit_refreshes(on)
+    }
+
     fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
         self.inner.step_state()
     }
@@ -1693,6 +1699,30 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
     }
+    // A dry run that names no tab puts the design back at its end, and the app runs a request that
+    // names none on the tab then in front: another tab brought forward meanwhile would be
+    // restored in its place (#42039). So the run is pinned to the tab it started on.
+    // Not without a window, which has one design, and not for a batch that starts or opens
+    // another design: its later steps and the way back must follow it there.
+    if matches!(name, "batch" | "run_script")
+        && a.get("dry_run").and_then(Value::as_bool) == Some(true)
+        && b.has_ui()
+        && !a.get("commands").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(changes_design))
+    {
+        let state = match b.batch_backend() {
+            Some(active) => active.design_state(),
+            None => b.design_state(),
+        };
+        if let Some(state) = state {
+            let target = if let Some(active) = b.batch_backend() { active } else { b };
+            let document = json!(state.document_id);
+            let mut scoped =
+                DocumentScopedBackend { inner: target, document: document.clone(), named: document, moved: false, beside: None, takes_back };
+            let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+            scoped.say_design(&mut result, opts);
+            return with_lost_projection_hint(result);
+        }
+    }
     // Steps after a new design are for that one, also where the call names none.
     if matches!(name, "batch" | "run_script") {
         let target = if let Some(active) = b.batch_backend() { active } else { b };
@@ -1749,10 +1779,10 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
         "call_command" => return call_command(b, a, opts, ctx),
-        "undo" if opts.conjure => return conjure_simple_mutation(b, "undo", "edit.undo", a, opts),
-        "redo" if opts.conjure => return conjure_simple_mutation(b, "redo", "edit.redo", a, opts),
-        "open" if opts.conjure => return conjure_open(b, a, opts),
-        "set_parameter" if opts.conjure => return conjure_set_parameter(b, a, opts),
+        "undo" => return simple_mutation(b, "undo", "edit.undo", a, opts),
+        "redo" => return simple_mutation(b, "redo", "edit.redo", a, opts),
+        "open" => return open_file(b, a, opts),
+        "set_parameter" => return set_parameter(b, a, opts),
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),
     };
@@ -1762,19 +1792,21 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
     }
 }
 
-/// Conjure wrapper for `undo` and `redo`: attaches a `delta` and automatic isometric screenshot.
-fn conjure_simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, a: &Map<String, Value>, opts: Options) -> Value {
+/// `undo` and `redo`, with an isometric screenshot when it is wanted; in Conjure mode with a `delta`.
+fn simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, a: &Map<String, Value>, opts: Options) -> Value {
     let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("{tool_name}: {e}")), true, opts),
     };
-    let before = crate::step_delta::Snapshot::take(b);
+    let before = opts.conjure.then(|| crate::step_delta::Snapshot::take(b));
     match dispatch(b, tool_name, a) {
         Ok(mut v) => {
-            if !v.is_object() {
-                v = json!({"result": v});
+            if let Some(before) = &before {
+                if !v.is_object() {
+                    v = json!({"result": v});
+                }
+                v["delta"] = crate::step_delta::delta(b, command, before, &v);
             }
-            v["delta"] = crate::step_delta::delta(b, command, &before, &v);
             let mut out = text_result(&v, false, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
             out
@@ -1783,20 +1815,22 @@ fn conjure_simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, 
     }
 }
 
-/// Conjure wrapper for `open`: attaches compact model measurements and an automatic isometric
-/// screenshot of the opened STEP/design file.
-fn conjure_open(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+/// `open`, with an isometric screenshot of the opened file when it is wanted; in Conjure mode with
+/// compact model measurements.
+fn open_file(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("open: {e}")), true, opts),
     };
     match dispatch(b, "open", a) {
         Ok(mut v) => {
-            if !v.is_object() {
-                v = json!({"result": v});
-            }
-            if let Ok(m) = exec(b, "inspect.measure", json!({})) {
-                v["measurements"] = measure_summary(m);
+            if opts.conjure {
+                if !v.is_object() {
+                    v = json!({"result": v});
+                }
+                if let Ok(m) = exec(b, "inspect.measure", json!({})) {
+                    v["measurements"] = measure_summary(m);
+                }
             }
             let mut out = text_result(&v, false, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
@@ -1806,9 +1840,9 @@ fn conjure_open(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> V
     }
 }
 
-/// Conjure wrapper for `set_parameter`: runs with pre-call checkpoint, `delta`, automatic rollback
-/// if a parameter edit breaks a feature, and automatic isometric screenshot.
-fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+/// `set_parameter`: when wanted, rolled back if the change breaks a feature, and with an isometric
+/// screenshot (#45283). Both are on in Conjure mode, which also adds a `delta`.
+fn set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
     let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("set_parameter: {e}")), true, opts),
@@ -1817,24 +1851,26 @@ fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("set_parameter: {e}")), true, opts),
     };
-    let before = crate::step_delta::Snapshot::take(b);
+    let before = (opts.conjure || want_rollback).then(|| crate::step_delta::Snapshot::take(b));
     let mut cp = want_rollback.then(|| crate::conjure::take_rollback_point(b)).flatten();
     match dispatch(b, "set_parameter", a) {
         Ok(mut v) => {
             if let Some(ref mut rp) = cp {
                 rp.mark_after_command(b);
             }
-            let d = crate::step_delta::delta(b, "parameters.change", &before, &v);
-            if want_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "parameters.change", cp.take(), &d, opts) {
-                crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
-                return rolled;
-            } else if !want_rollback && let Some(rp) = cp.take() {
-                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            if let Some(before) = &before {
+                let d = crate::step_delta::delta(b, "parameters.change", before, &v);
+                if want_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "parameters.change", cp.take(), &d, opts) {
+                    crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
+                    return rolled;
+                }
+                if opts.conjure {
+                    if !v.is_object() {
+                        v = json!({"result": v});
+                    }
+                    v["delta"] = d;
+                }
             }
-            if !v.is_object() {
-                v = json!({"result": v});
-            }
-            v["delta"] = d;
             let mut out = text_result(&v, false, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
             out
@@ -1842,6 +1878,9 @@ fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         Err(e) => {
             if let Some(rp) = cp {
                 crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            }
+            if !opts.conjure {
+                return text_result(&Value::String(e), true, opts);
             }
             let mut out = crate::conjure::error_with_suggestion(b, "parameters.change", &e, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
@@ -2766,6 +2805,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "quality",
                     "chord",
                     "lay_on_print_faces",
+                    "side_by_side",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -3203,6 +3243,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "quality",
                     "chord",
                     "lay_on_print_faces",
+                    "side_by_side",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -3809,6 +3850,9 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "diagnostics.crash_reports.clear"
             | "diagnostics.report_issue"
             | "diagnostics.crash_test"
+            | "weld.library.set"
+            | "weld.library.delete"
+            | "weld.library.import"
     );
     let writes_file = always_side_effect
         || solidcraft_engine::control_pending::command_effect(canonical, params.unwrap_or(&Value::Null)) == solidcraft_control::Effect::WritesFile
@@ -4241,9 +4285,13 @@ fn batch_run(
     // (#743). One too long for a control line goes step by step: the app would refuse it unrun.
     // The margin covers the envelope and the `allow_paths` the backend adds.
     let coalesce = a.get("coalesce_parameters").and_then(Value::as_bool).unwrap_or(false);
+    let coalesce_edits = !step_deltas && a.get("coalesce_edits").and_then(Value::as_bool).unwrap_or(false);
     let mut params = json!({"commands": steps, "rollback": rollback});
     if coalesce && let Some(o) = params.as_object_mut() {
         o.insert("coalesce_parameters".into(), Value::Bool(true));
+    }
+    if coalesce_edits && let Some(o) = params.as_object_mut() {
+        o.insert("coalesce_edits".into(), Value::Bool(true));
     }
     if timed && let Some(o) = params.as_object_mut() {
         o.insert("timings".into(), Value::Bool(true));
@@ -4450,18 +4498,50 @@ fn batch_run(
     // With `delta`, the design as the last step left it: the next step's "before".
     let mut last: Option<crate::step_delta::Snapshot> = None;
     // With `coalesce_parameters`, each run of plain parameter edits as one edit (#5822); a run
-    // whose combined edit is refused goes step by step.
-    for run in solidcraft_engine::batch_params::plan(steps, coalesce) {
+    // whose combined edit is refused goes step by step. With `coalesce_edits` on an in-process
+    // session, consecutive edits on the positive list defer refreshes until the end of the run
+    // (or the next model-reading step), replaying step by step from a local checkpoint on error.
+    #[derive(Copy, Clone)]
+    struct ActiveEditRun {
+        plan_idx: usize,
+        checkpoint: u64,
+        results_len: usize,
+        rows_len: usize,
+    }
+    let plan = solidcraft_engine::batch_params::plan(steps, coalesce);
+    let mut plan_idx = 0;
+    let mut defer_edits = coalesce_edits && b.in_process();
+    let mut after_deferred = false;
+    let mut active_run: Option<ActiveEditRun> = None;
+    while let Some(run) = plan.get(plan_idx) {
+        let mut replay_run = false;
         let singles = match run {
-            solidcraft_engine::batch_params::BatchRun::Step(i) => vec![i],
+            solidcraft_engine::batch_params::BatchRun::Step(i) => vec![*i],
             solidcraft_engine::batch_params::BatchRun::Params { steps: indices, changes } => {
                 if ctx.is_cancelled() {
+                    let _ = b.set_defer_edit_refreshes(false);
+                    if let Some(ar) = active_run.take() {
+                        let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
                     let at = indices.first().copied().unwrap_or(results.len());
                     return cancel_batch(b, start, &own, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
                 }
+                let last_i = indices.last().copied().unwrap_or(0);
+                let mut deferring = defer_edits && solidcraft_engine::batch_params::defers_to_next_edit(steps, last_i, true);
+                if !after_deferred && deferring {
+                    if let Some(rc) = exec(b, "edit.checkpoint", json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                        active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                    } else {
+                        deferring = false;
+                    }
+                }
+                let in_run = deferring || after_deferred;
+                after_deferred = deferring;
                 let watch = step_deltas.then(|| step_before(b, &mut last));
-                let combined = solidcraft_engine::batch_params::combined_params(&changes);
+                let combined = solidcraft_engine::batch_params::combined_params(changes);
+                let _ = b.set_defer_edit_refreshes(deferring);
                 let (r, took) = timing::time(profile, || exec(b, "parameters.change", combined.clone()));
+                let _ = b.set_defer_edit_refreshes(false);
                 own.ran(b, "parameters.change", r.is_ok());
                 match r {
                     Ok(v) => {
@@ -4469,38 +4549,75 @@ fn batch_run(
                             rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                         }
                         let d = watch.map(|ms| step_after(b, &mut last, "parameters.change", &v, ms));
-                        let mut run: Vec<Value> = solidcraft_engine::batch_params::step_results(steps, &indices, &v)
+                        let mut run_res: Vec<Value> = solidcraft_engine::batch_params::step_results(steps, indices, &v)
                             .into_iter()
                             .map(|v| if verbose { v } else { compact(v) })
                             .collect();
                         if let Some((d, ms)) = d {
                             let index = indices.last().copied();
                             ctx.log_step(batch_row(index, "parameters.change", &combined, Ok(&d)));
-                            attach_delta(run.last_mut(), d);
+                            attach_delta(run_res.last_mut(), d);
                             note_delta_ms(timed, &mut rows, ms);
                         }
-                        results.extend(run);
+                        results.extend(run_res);
+                        if in_run
+                            && !deferring
+                            && let Some(ar) = active_run.take()
+                        {
+                            let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                        }
                         let done = results.len();
                         ctx.report_progress(done as f64, Some(total), Some(&format!("step {done}/{}: parameters.change", steps.len())));
+                        plan_idx += 1;
                         continue;
                     }
-                    Err(_) => indices,
+                    Err(_) => {
+                        if in_run
+                            && let Some(ar) = active_run.take()
+                            && exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint})).is_ok()
+                        {
+                            results.truncate(ar.results_len);
+                            rows.truncate(ar.rows_len);
+                            after_deferred = false;
+                            defer_edits = false;
+                            plan_idx = ar.plan_idx;
+                            continue;
+                        }
+                        after_deferred = false;
+                        indices.clone()
+                    }
                 }
             }
         };
         for i in singles {
             if ctx.is_cancelled() {
+                let _ = b.set_defer_edit_refreshes(false);
+                if let Some(ar) = active_run.take() {
+                    let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                }
                 return cancel_batch(b, start, &own, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, i);
             }
             let Some(step) = steps.get(i) else { continue };
+            let mut deferring = defer_edits && solidcraft_engine::batch_params::defers_to_next_edit(steps, i, true);
+            if !after_deferred && deferring {
+                if let Some(rc) = exec(b, "edit.checkpoint", json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                    active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                } else {
+                    deferring = false;
+                }
+            }
+            let in_run = deferring || after_deferred;
+            after_deferred = deferring;
             let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
             let switches = changes_design(step);
             let watch = (step_deltas && !switches && command.is_some_and(crate::step_delta::applies_to)).then(|| step_before(b, &mut last));
             let params = step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}));
+            let _ = b.set_defer_edit_refreshes(deferring);
             let (r, took) = timing::time(profile, || match command {
                 Some(id) => exec(b, id, params.clone()),
                 None => Err("missing `command`".to_string()),
             });
+            let _ = b.set_defer_edit_refreshes(false);
             if let Some(id) = command {
                 own.ran(b, id, r.is_ok());
             }
@@ -4530,11 +4647,32 @@ fn batch_run(
                         note_delta_ms(timed, &mut rows, ms);
                     }
                     results.push(v);
+                    if in_run
+                        && !deferring
+                        && let Some(ar) = active_run.take()
+                    {
+                        let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
                     let done = i + 1;
                     let label = command.unwrap_or("step");
                     ctx.report_progress(done as f64, Some(total), Some(&format!("step {done}/{}: {label}", steps.len())));
                 }
                 Err(e) => {
+                    if in_run
+                        && let Some(ar) = active_run.take()
+                        && exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint})).is_ok()
+                    {
+                        results.truncate(ar.results_len);
+                        rows.truncate(ar.rows_len);
+                        after_deferred = false;
+                        defer_edits = false;
+                        plan_idx = ar.plan_idx;
+                        replay_run = true;
+                        break;
+                    }
+                    if let Some(ar) = active_run.take() {
+                        let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
+                    }
                     if watch.is_some() {
                         ctx.log_step(batch_row(Some(i), command.unwrap_or_default(), &params, Err(&e)));
                     }
@@ -4588,6 +4726,12 @@ fn batch_run(
                 }
             }
         }
+        if !replay_run {
+            plan_idx += 1;
+        }
+    }
+    if let Some(ar) = active_run.take() {
+        let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": ar.checkpoint, "forget": true}));
     }
     let mut reply = with_timings(json!({"ok": true, "completed": results.len(), "results": results}), timed, rows, clock.ms());
     if let Some(id) = dry_checkpoint {
