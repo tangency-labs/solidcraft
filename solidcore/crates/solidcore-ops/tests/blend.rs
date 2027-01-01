@@ -9333,9 +9333,10 @@ fn a_rim_round_past_a_slanted_round_is_scaled_unevenly_with_its_body() {
     // the four sides and the ellipse's arc
     assert_eq!(rim.len(), 5);
     blend(&body, Blend::Round, &rim, &[1.0; 5], &[], Corners::Filled).unwrap();
-    // the spline faces that are a blend by their definition
+    // the spline faces that are a blend by their definition (the body itself: an .smb copy, as
+    // `kernel_copy` makes, writes such a face's net alone)
     let defined = |b: &Body| {
-        let (_, brep) = kernel_copy(b);
+        let brep = b.kernel();
         brep.faces()
             .ids()
             .filter_map(|f| brep.face(f).unwrap().surface.as_ref())
