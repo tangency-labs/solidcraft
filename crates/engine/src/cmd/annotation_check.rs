@@ -52,12 +52,13 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
     let mut report = request.coverage.then(Recorder::default);
     let wanted = |component: u64| request.component.is_none_or(|c| c == component);
-    let gdt = s.doc.annotations.findings(&s.doc.units);
+    let annotations = &s.doc.annotations;
+    let gdt = annotations.findings(&s.doc.units);
     let mut findings = Vec::new();
     let mut unchecked = Vec::new();
     // Each component's datum features on the model, read once.
     let mut datums = BTreeMap::new();
-    for plane in s.doc.annotations.planes.iter().filter(|p| wanted(p.component)) {
+    for plane in annotations.planes.iter().filter(|p| wanted(p.component)) {
         let issue = plane_finding(s, plane);
         if let Some(r) = &mut report {
             r.plane(s, plane, issue.as_ref().map(|f| f.kind))?;
