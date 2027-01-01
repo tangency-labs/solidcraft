@@ -2,6 +2,7 @@
 //! rectangular patterns, move/copy and scale.
 
 use cad_geom::det::DetMath;
+use cad_geom::mirror_image::{ImageOrder, across, image_orders, opposite, same_place};
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -10,11 +11,12 @@ use serde_json::{Value, json};
 use solidcraft_doc::ProfileSel;
 use solidcraft_kernel::planar;
 use solidcraft_sketch::{
-    ConstraintKind, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within,
-    touches_by_corner,
+    ConstraintKind, ConvexOffsetFit, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections,
+    intersections_within, touches_by_corner,
 };
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, measured_now, solve_current, unsolved};
+use super::sketch_cut_notes as cut_notes;
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{
@@ -23,14 +25,16 @@ use crate::params::{
 };
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
-    ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_OFFSET_CHAINS, MAX_OFFSET_CURVES, MAX_PATH_POINTS,
-    MirrorParams, MirrorResult, MoveParams, MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams, OffsetResult, OffsetSide, PatternResult,
-    RectangularPatternParams, ScaleParams, ScaleResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams,
-    TrimPathResult, TrimResult, UsedUpLine,
+    ExtendResult, FilletEditParams, FilletEditResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_OFFSET_CHAINS,
+    MAX_OFFSET_CURVES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams, MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams,
+    OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams, ScaleResult, SketchFilletType, SpatialMoveParams,
+    TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult, UsedUpLine,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
+#[path = "sketch_fillet_edit.rs"]
+mod fillet_edit;
 #[path = "sketch_pattern.rs"]
 mod pattern;
 #[path = "sketch_spatial_move.rs"]
@@ -43,6 +47,7 @@ const TRIM_PATH_CONTRACT: TypedContract<TrimPathParams> = TypedContract::new();
 const BREAK_CONTRACT: TypedContract<BreakParams> = TypedContract::new();
 const EXTEND_CONTRACT: TypedContract<ExtendParams> = TypedContract::new();
 const FILLET_CONTRACT: TypedContract<FilletParams> = TypedContract::new();
+const FILLET_EDIT_CONTRACT: TypedContract<FilletEditParams> = TypedContract::new();
 const CHAMFER_EQUAL_CONTRACT: TypedContract<ChamferEqualParams> = TypedContract::new();
 const CHAMFER_TWO_CONTRACT: TypedContract<ChamferTwoParams> = TypedContract::new();
 const CHAMFER_DISTANCE_ANGLE_CONTRACT: TypedContract<ChamferDistanceAngleParams> = TypedContract::new();
@@ -63,7 +68,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "MODIFY")
         .icon("sketch_fillet")
         .enabled(in_sketch)
-        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece; two whole circles that cross are cut there alike, each losing its shorter piece, and both crossings are rounded); at?: [x,y] on the circle chooses the side kept when rounding a circle with a line; tangent lines and circle with arc are refused; radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel). A radius that needs a line's whole length removes the line (`used_up_lines`: each with the `construction` line left in its place, if any, which now holds the points held on the line unless that would stop the sketch from solving or move it; `released`: the constraints that went with it, as {id, kind}; `warning`), and a smaller radius later does not bring it back. A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter, and an outer end whose point another curve shares stays straight across from its source's end, held by the line between the two or else by a new construction line (except at the corner being cut, and the ends of an offset made with `free_ends`) (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", sketch_target_doc!(), created_doc!())),
+        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece; two whole circles that cross are cut there alike, each losing its shorter piece, and both crossings are rounded); at?: [x,y] on the circle chooses the side kept when rounding a circle with a line; tangent lines and circle with arc are refused; radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel); type?: constant (default, an arc) or curvature (alias g2): a curvature-continuous round between two straight lines, for a corner that flows out of its lines: it touches the arc of `radius` in its middle, its curvature climbs from none at either line towards the middle, and it starts 1.91 times as far along the lines as the arc. It is an exact spline that the solver keeps in that shape, sized by the same radius dimension, and its corner stays held on both lines; lead_in?: with type curvature, how long the lead-in is over the usual one, 0.2 to 3 (default 1; a number or a unitless expression, kept as the number it is now): below 1 the round starts nearer the corner, for lines without room for more; it starts 1 + 0.91 x lead_in times as far along the lines as the arc (sketch.fillet.edit changes it later). Refused for a side that is an arc, circle, conic or spline, for 3D lines, for parallel lines, and for a radius that needs a line's whole length. An arc's radius that needs a line's whole length removes the line (`used_up_lines`: each with the `construction` line left in its place, if any, which now holds the points held on the line unless that would stop the sketch from solving or move it; `released`: the constraints that went with it, as {id, kind}; `warning`), and a smaller radius later does not bring it back. A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter, and an outer end whose point another curve shares stays straight across from its source's end, held by the line between the two or else by a new construction line (except at the corner being cut, and the ends of an offset made with `free_ends`) (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", sketch_target_doc!(), created_doc!())),
+    CommandSpec::new("sketch.fillet.edit", "Edit Fillet", crate::checked!("sketch.fillet.edit", fillet_edit::edit_fillet))
+        .contract(&FILLET_EDIT_CONTRACT)
+        .output(output_schema_for::<FilletEditResult>)
+        .icon("sketch_fillet")
+        .enabled(in_sketch)
+        .params(concat!(
+            "curves: [ids]: rounds of corners of two straight lines, each tangent to both; type?: constant (an arc) or curvature (alias g2), as in sketch.fillet; lead_in?: as in sketch.fillet, for rounds that are or become curvature-continuous. Give `type`, `lead_in` or both. \
+             Each round keeps its id, its radius and its radius dimension (or its equal one), and the lines beside it get longer or shorter to its new ends; its mirror image changes with it. An arc that becomes a curvature-continuous round takes the usual lead-in (1) unless `lead_in` says otherwise; one that is so already keeps its own. \
+             Refused, the sketch left as it was: a line without room for the new round (`lead_in` below 1 needs less), a fixed end, a constraint on an arc's centre or on what the other shape does not have, and a round that a pattern or an offset copies. Returns curves, released (constraints that went with the old shape's own points)",
+            sketch_target_doc!(),
+        )),
     CommandSpec::new("sketch.chamfer.equal_distance", "Equal Distance Chamfer", crate::checked!("sketch.chamfer.equal_distance", chamfer_equal))
         .in_sketch_part()
         .contract(&CHAMFER_EQUAL_CONTRACT)
@@ -136,7 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "MODIFY")
         .icon("extend")
         .enabled(in_sketch)
-        .params(concat!("curve: id, at: [x,y] near the end to extend (a line runs on to the nearest curve, or the previewed reach when nothing is in the way; an arc grows along its circle and closes into a whole circle when nothing stops it) | curves: [id, id] (two lines or arcs of this sketch, grown until they meet and joined there), at?: [[x,y],[x,y]] (one point per curve: the end to grow; default the end nearest the meeting point). `curve` and `curves` exclude each other; the two-curve form returns moved: the meeting point's id", sketch_target_doc!())),
+        .params(concat!("curve: id, at: [x,y] near the end to extend (a line runs on to the nearest curve, or the previewed reach when nothing is in the way; an arc grows along its circle and closes into a whole circle when nothing stops it) | curves: [id, id] (two lines or arcs of this sketch, grown until they meet and joined there), at?: [[x,y],[x,y]] (one point per curve: the end to grow; default the end nearest the meeting point). `curve` and `curves` exclude each other; the two-curve form returns moved: the meeting point's id; an offset's copy is released first, keeping its distance (its curves in `offset_released`)", sketch_target_doc!())),
     CommandSpec::new("sketch.break", "Break", crate::checked!("sketch.break", break_cmd))
         .in_sketch_part()
         .contract(&BREAK_CONTRACT)
@@ -188,7 +204,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "PATTERN")
         .icon("sketch_mirror")
         .enabled(in_sketch)
-        .params(concat!("entities: [curve/point ids], line: straight curve id, x / y for a sketch axis, or {axis: X|Y|Z} for an origin axis (the mirror line is the axis's projection into the sketch plane; an axis perpendicular to the plane is refused) (symmetry constraints are added)", sketch_target_doc!(), created_doc!())),
+        .params(concat!("entities: [curve/point ids], line: straight curve id, x / y for a sketch axis, or {axis: X|Y|Z} for an origin axis (the mirror line is the axis's projection into the sketch plane; an axis perpendicular to the plane is refused) (symmetry constraints are added); join?: bool (default false), for curves mirrored one after another across one line: a point already tied to its copy across it keeps that copy, so the copies meet as their sources do, and a curve whose mirror image is already in the sketch is tied to it, not copied again", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.pattern.circular", "Circular Pattern", crate::checked!("sketch.pattern.circular", pattern_circular))
         .contract(&CIRCULAR_PATTERN_CONTRACT)
         .output(output_schema_for::<PatternResult>)
@@ -377,6 +393,21 @@ fn detach_linked(sk: &mut Sketch, ci: usize, cmd: &str) -> Result<usize> {
         c.construction = true;
     }
     Ok(copy)
+}
+
+/// Construction lines and centerlines guide the drawing and are never part of a profile.
+fn guide_curve(sk: &Sketch, c: usize) -> bool {
+    sk.curves.get(c).is_some_and(|c| c.construction || c.centerline)
+}
+
+/// The curve a fillet or chamfer adds between two guide curves is construction too: solid, it
+/// would join the sketch's profiles. A corner with a solid side gets a solid curve.
+pub(super) fn keep_guide_corner(sk: &mut Sketch, new: usize, sides: [usize; 2]) {
+    if sides.iter().all(|side| guide_curve(sk, *side))
+        && let Some(cu) = sk.curves.get_mut(new)
+    {
+        cu.construction = true;
+    }
 }
 
 /// Parameter of `p` on the bounded shape, ends included.
@@ -646,6 +677,7 @@ fn release_extent(sk: &mut Sketch, ci: usize) {
             None => false,
         },
         ConstraintKind::Equal { a, b } if ends.is_some() && (a == ci || b == ci) => false,
+        ConstraintKind::EqualLineArc { a, b } if a == ci || b == ci => false,
         ConstraintKind::Midpoint { p, l } if l == ci => {
             k.kind = ConstraintKind::PointOnCurve { p, c: ci };
             true
@@ -883,9 +915,9 @@ pub fn trim_piece(sk: &Sketch, curve: &str, at: Vec2) -> Option<Vec<Vec2>> {
     trim_hover(sk, curve)?.piece(at)
 }
 
-/// Trim and extend refuse an offset's output: its ends are recomputed from its source curves on
-/// every solve, so a new end there would be pulled straight back (the trim reported success and
-/// left the curve whole).
+/// Trim and extend refuse an offset's output they can't release first: its ends are
+/// recomputed from its source curves on every solve, so a new end there would be pulled straight
+/// back (the trim reported success and left the curve whole).
 fn refuse_offset_ends(sk: &Sketch, ci: usize, what: &str, cmd: &str) -> Result<()> {
     match sk.curves.get(ci).filter(|c| sk.offset_distance(&c.id).is_some()) {
         Some(c) => Err(bad(
@@ -986,18 +1018,23 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(wire) = str_(p, "curve")
         && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
     {
-        let (out, info) = super::sketch_3d::trim_drawn(s, p, cmd, wire, pick)?;
-        return reply(cmd, TrimResult { result: out, sketch: info, released_patterns: Vec::new(), created: None, param_warnings: Vec::new() });
+        let (out, info, warnings) = super::sketch_3d::trim_drawn(s, p, cmd, wire, pick)?;
+        return reply(
+            cmd,
+            TrimResult { result: out, sketch: info, released_patterns: Vec::new(), warnings, created: None, param_warnings: Vec::new() },
+        );
     }
     let at = pick_to_plane(s, p, cmd, pick)?;
     if let Some(done) = trim_whole_projection(s, p, at, cmd)? {
         return Ok(done);
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
-    let mut patterns = Vec::new();
+    let mut cuts = Vec::new();
+    let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let live_driven = measured_now(s);
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
+        let pieces_watch = cut_notes::watch(sk, doc, sketch);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let (ci, released) = release_trim_offsets(sk, &mut TrimDoc::Edit(doc, sketch), live_driven.as_ref(), ci, at, cmd)?;
@@ -1009,6 +1046,8 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
+            cuts.push((cut, pieces));
+            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
         if model_edit {
@@ -1016,12 +1055,15 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(out.released(released))
     })?;
+    if let Some(sketch) = sketch {
+        super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
     let follows = match &out {
         TrimOutcome::Trimmed { trimmed, .. } => source_of(s, p, cmd, trimmed),
         _ => None,
     };
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
-    reply(cmd, TrimResult { result: out.following(follows), sketch: info, released_patterns, created: None, param_warnings: Vec::new() })
+    reply(cmd, TrimResult { result: out.following(follows), sketch: info, released_patterns, warnings, created: None, param_warnings: Vec::new() })
 }
 
 /// A trim of a projected curve that nothing crosses takes all of it, as Delete does (#8979): the
@@ -1050,7 +1092,7 @@ fn trim_whole_projection(s: &mut Session, p: &Value, at: Vec2, cmd: &str) -> Res
     let sketch = done.get("sketch").cloned().unwrap_or(Value::Null);
     let result = TrimOutcome::Deleted { deleted: id.to_string(), offset_released: Vec::new() };
     let released_patterns = crate::params::string_list_or_default(&done, "released_patterns");
-    reply(cmd, TrimResult { result, sketch, released_patterns, created: None, param_warnings: Vec::new() }).map(Some)
+    reply(cmd, TrimResult { result, sketch, released_patterns, warnings: Vec::new(), created: None, param_warnings: Vec::new() }).map(Some)
 }
 
 /// Which family of curve an offset Trim can release: lines, or circles and arcs (round).
@@ -1813,10 +1855,12 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     }
     let model_edit = !s.sheet_sketching();
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
-    let mut patterns = Vec::new();
+    let mut followed = Vec::new();
+    let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let live_driven = measured_now(s);
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
+        let pieces_watch = cut_notes::watch(sk, doc, sketch);
         let watch = connector_watch(sk, doc, sketch);
         let mut cuts = Vec::new();
         let before_ids = curve_ids(sk);
@@ -1830,8 +1874,10 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             for gone in cuts.iter().flat_map(|(_, pieces)| pieces).filter(|p| !before_ids.contains(*p) && sk.curve_index(p).is_none()) {
                 doc.follow_split_curve(sketch, gone, &[]);
             }
+            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
+        followed = cuts;
         if model_edit {
             #[cfg(test)]
             trim_path_counts::prune();
@@ -1839,8 +1885,21 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         }
         Ok(trims)
     })?;
+    if let Some(sketch) = sketch {
+        super::sketch_project::follow_split_links(s, sketch, &followed)?;
+    }
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
-    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, released_patterns, dry_run: None, created: None, param_warnings: Vec::new() })
+    Ok(TrimPathResult {
+        trimmed,
+        removed,
+        skipped,
+        sketch: info,
+        released_patterns,
+        warnings,
+        dry_run: None,
+        created: None,
+        param_warnings: Vec::new(),
+    })
 }
 
 /// What a trim along a path did: each trim's result, each removed piece as a polyline, and why
@@ -1925,16 +1984,20 @@ fn trim_path_preview(s: &Session, p: &Value, path: &[Vec2]) -> Result<Option<Tri
     }
     let live_driven = measured_now(s);
     let preview = super::sketch::preview_edit(s, p, cmd, |sk, doc| {
-        let trims = trim_along(sk, &mut TrimDoc::Preview(doc), live_driven.as_ref(), &mut Vec::new(), path, cmd)?;
-        Ok(solve_reads_only(sk, &kept).then_some(trims))
+        let watch = cut_notes::watch(sk, doc, Some(id));
+        let mut cuts = Vec::new();
+        let trims = trim_along(sk, &mut TrimDoc::Preview(doc), live_driven.as_ref(), &mut cuts, path, cmd)?;
+        let notes = cut_notes::notes(doc, watch.as_ref(), sk, &cuts);
+        Ok(solve_reads_only(sk, &kept).then_some((trims, notes)))
     })?;
-    Ok(preview.map(|((trimmed, removed, skipped), info)| TrimPathResult {
+    Ok(preview.map(|(((trimmed, removed, skipped), warnings), info)| TrimPathResult {
         trimmed,
         removed,
         skipped,
         sketch: info,
         // A sketch with patterns is left to the scratch session ([`solve_reads_only`]).
         released_patterns: Vec::new(),
+        warnings,
         dry_run: Some(true),
         created: None,
         param_warnings: Vec::new(),
@@ -1995,16 +2058,26 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             Some(list) => list,
             None => vec![req_vec2(cmd, p, "at")?],
         };
-        let (out, info) = super::sketch_3d::break_drawn(s, p, cmd, wire, &at)?;
+        let (out, info, warnings) = super::sketch_3d::break_drawn(s, p, cmd, wire, &at)?;
         return reply(
             cmd,
-            BreakResult { curves: out, sketch: info, released_patterns: Vec::new(), created: None, follows: None, param_warnings: Vec::new() },
+            BreakResult {
+                curves: out,
+                sketch: info,
+                released_patterns: Vec::new(),
+                warnings,
+                created: None,
+                follows: None,
+                param_warnings: Vec::new(),
+            },
         );
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
-    let mut patterns = Vec::new();
+    let mut cuts = Vec::new();
+    let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
+        let pieces_watch = cut_notes::watch(sk, doc, sketch);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let watch = connector_watch(sk, doc, sketch);
@@ -2048,6 +2121,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
             {
                 doc.follow_split_curve(sketch, &cut, &pieces);
+                cuts.push((cut, pieces));
             }
             follow_cut(doc, watch, sk);
             if model_edit {
@@ -2181,13 +2255,18 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
+            cuts.push((cut, pieces));
+            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
         Ok(ids_of(sk, &pieces))
     })?;
+    if let Some(sketch) = sketch {
+        super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
-    reply(cmd, BreakResult { curves: out, sketch: info, released_patterns, created: None, follows, param_warnings: Vec::new() })
+    reply(cmd, BreakResult { curves: out, sketch: info, released_patterns, warnings, created: None, follows, param_warnings: Vec::new() })
 }
 
 /// The end of curve `ci` at `at` that another curve also ends at or passes through: Break there
@@ -2551,7 +2630,7 @@ pub(super) fn stop_point(sk: &Sketch, ci: usize, q: Vec2) -> Option<usize> {
 /// when the stop already is one, a new point otherwise. A new point stopped in the middle of a
 /// curve is pinned onto it, as the free-end path pins its end, so the extension is attached to
 /// the curve it stops on instead of lying loose over it.
-fn add_line_extension(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<String> {
+fn add_line_extension(sk: &mut Sketch, ci: usize, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<String> {
     let b = match stop {
         Some(p) => p,
         None => {
@@ -2562,7 +2641,9 @@ fn add_line_extension(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>,
             p
         }
     };
-    sk.add_curve(CurveKind::Line { a: end, b }, None)?;
+    let new = sk.add_curve(CurveKind::Line { a: end, b }, None)?;
+    // The new line is the rest of line `ci`, so it stays in line with it through later edits.
+    add_c(sk, ConstraintKind::Collinear { a: ci, b: new })?;
     Ok(sk.points.get(b).map(|x| x.id.clone()).unwrap_or_default())
 }
 
@@ -2603,23 +2684,21 @@ fn grow_arc(sk: &mut Sketch, ci: usize, aim: ArcAim) -> Result<String> {
     if stop.is_some_and(|p| p == aim.far) || arc_end_held(sk, ci, aim.end) {
         return add_arc_extension(sk, ci, &aim, stop);
     }
-    // A free end moves along instead, if the solver lets it.
-    let original = sk.point(aim.end).unwrap_or_default();
-    if let Some(pt) = sk.points.get_mut(aim.end) {
+    // A free end moves along instead, if the solver lets it. It is tried on a copy: what the
+    // driven dimensions read in a place that is not kept goes with it.
+    let mut attempt = sk.clone();
+    if let Some(pt) = attempt.points.get_mut(aim.end) {
         pt.pos = aim.hit;
     }
-    let before = sk.points.iter().map(|p| p.pos).collect::<Vec<_>>();
     let hold = solidcraft_sketch::Hold { points: (0..sk.points.len()).filter(|i| *i != aim.end).collect(), radii: (0..sk.curves.len()).collect() };
-    let moved = solidcraft_sketch::solve_with(sk, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None).ok()
-        && sk.point(aim.end).is_some_and(|point| point.dist(aim.hit) <= TOL)
-        && sk.points.iter().enumerate().all(|(i, point)| i == aim.end || point.pos.dist(before[i]) <= TOL);
+    let moved = solidcraft_sketch::solve_with(&mut attempt, &hold, None, solidcraft_sketch::Analysis::StatusOnly, None).ok()
+        && attempt.point(aim.end).is_some_and(|point| point.dist(aim.hit) <= TOL)
+        && attempt.points.iter().zip(&sk.points).enumerate().all(|(i, (point, was))| i == aim.end || point.pos.dist(was.pos) <= TOL);
     if !moved {
         // The solve could not put the end where it belongs: the extension is a new arc instead.
-        if let Some(pt) = sk.points.get_mut(aim.end) {
-            pt.pos = original;
-        }
         return add_arc_extension(sk, ci, &aim, stop);
     }
+    *sk = attempt;
     // Held to the point that is already there or to what else stopped it, the end stays on the
     // geometry it reached.
     if let Some(stop) = stop {
@@ -2654,7 +2733,10 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             if a_wire && b_wire {
                 if let (Some(id_a), Some(id_b)) = (ids.first(), ids.get(1)) {
                     let (out, info) = super::sketch_3d::extend_drawn_pair(s, p, cmd, id_a, id_b, *picks)?;
-                    return reply(cmd, ExtendResult { moved: out, sketch: info, follows: None, param_warnings: Vec::new() });
+                    return reply(
+                        cmd,
+                        ExtendResult { moved: out, sketch: info, offset_released: Vec::new(), follows: None, param_warnings: Vec::new() },
+                    );
                 }
             } else if a_wire || b_wire {
                 return Err(bad(cmd, "extend two curves together when both are 2D or both are 3D"));
@@ -2663,7 +2745,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
         {
             let (out, info) = super::sketch_3d::extend_drawn(s, p, cmd, wire, pick)?;
-            return reply(cmd, ExtendResult { moved: out, sketch: info, follows: None, param_warnings: Vec::new() });
+            return reply(cmd, ExtendResult { moved: out, sketch: info, offset_released: Vec::new(), follows: None, param_warnings: Vec::new() });
         }
     }
     let pair_2d = match pair {
@@ -2675,8 +2757,9 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         Some(pk) => pick_to_plane(s, p, cmd, pk)?,
         None => Vec2::default(),
     };
+    let sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let live_driven = measured_now(s);
-    let (out, info) = edit(s, p, cmd, true, |sk, doc| {
+    let ((out, offset_released), info) = edit(s, p, cmd, true, |sk, doc| {
         // The sheet receiver has already solved the exact paper-owned sketch.
         // Model-only parameter evaluation would discard sheet expressions.
         if !on_sheet {
@@ -2686,8 +2769,15 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if let Some((ids, ats)) = &pair_2d {
-            return extend_pair(sk, ids, *ats, cmd);
+            let released = release_extended_copies(sk, doc, live_driven.as_ref(), sketch, ids, cmd)?;
+            return Ok((extend_pair(sk, ids, *ats, cmd)?, released));
         }
+        // Before the curve is looked up: what is left of a rounded outline is refused as long as its
+        // offset holds it, and the release solves the sketch.
+        let released = match str_(p, "curve") {
+            Some(id) => release_extended_copies(sk, doc, live_driven.as_ref(), sketch, &[id.to_string()], cmd)?,
+            None => Vec::new(),
+        };
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         refuse_offset_ends(sk, ci, "extend", cmd)?;
@@ -2699,26 +2789,26 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         // An arc grows along its own circle, either way round: in place when its end is free, as
         // a new arc when the end already carries geometry.
         if matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Arc { .. })) {
-            return extend_arc(sk, ci, at);
+            return Ok((extend_arc(sk, ci, at)?, released));
         }
         // The line grows past one end, out to the first geometry on the way, or the reach the
         // preview draws when nothing is in the way. A stop where the sketch already has a point
         // (another curve's end) joins that point instead of doubling it.
         // An open spline grows along its own end span ([`super::sketch_extend_freeform`]).
         if matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Spline { periodic: false, .. })) {
-            return super::sketch_extend_freeform::extend_spline(sk, ci, at, cmd);
+            return Ok((super::sketch_extend_freeform::extend_spline(sk, ci, at, cmd)?, released));
         }
         // A conic grows along the conic itself ([`super::sketch_extend_freeform::extend_conic`]).
         if matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Conic { .. })) {
-            return super::sketch_extend_freeform::extend_conic(sk, ci, at, cmd);
+            return Ok((super::sketch_extend_freeform::extend_conic(sk, ci, at, cmd)?, released));
         }
         let Some(aim) = line_aim(sk, ci, at)? else {
             return Err(bad(cmd, "only lines, arcs, conics and open splines can be extended"));
         };
-        grow_line(sk, ci, aim)
+        Ok((grow_line(sk, ci, aim)?, released))
     })?;
     let follows = str_(p, "curve").and_then(|id| source_of(s, p, cmd, id).or_else(|| sketch_cut_source(s, p, cmd, id)));
-    reply(cmd, ExtendResult { moved: out, sketch: info, follows, param_warnings: Vec::new() })
+    reply(cmd, ExtendResult { moved: out, sketch: info, offset_released, follows, param_warnings: Vec::new() })
 }
 
 /// The projected curve that curve `id` was cut from, after an edit (#8979).
@@ -2776,7 +2866,7 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
         if let Some(why) = constraint_on_the_line(sk, ci) {
             return Err(bad("sketch.extend", format!("{why} holds this end, so the line cannot extend")));
         }
-        return add_line_extension(sk, end, q, stop, cutter);
+        return add_line_extension(sk, ci, end, q, stop, cutter);
     }
 
     // An end held by a constraint, or lying on a circle or arc, stays where it is too: the
@@ -2795,20 +2885,22 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
     };
 
     if end_is_held {
-        return add_line_extension(sk, end, q, stop, cutter);
+        return add_line_extension(sk, ci, end, q, stop, cutter);
     }
 
     // A free end moves along instead, if the solver lets it; else a new line.
     match move_end(sk, end, q, stop, cutter)? {
         Some(moved) => Ok(moved),
-        None => add_line_extension(sk, end, q, stop, cutter),
+        None => add_line_extension(sk, ci, end, q, stop, cutter),
     }
 }
 
 /// Give line `ci` a new end at `q` and leave `end` where it is, with whatever holds it and
-/// whichever other curves use it. `None` when the line itself cannot reach `q`.
+/// whichever other curves use it. A distance that places the whole line stays with the line
+/// ([`keep_line_distances`]). `None` when the line itself cannot reach `q`.
 fn detach_line_end(sk: &mut Sketch, ci: usize, end: usize, q: Vec2, stop: Option<usize>, cutter: Option<usize>) -> Result<Option<String>> {
     let mut detached = sk.clone();
+    keep_line_distances(&mut detached, ci, end);
     let new = detached.add_point(q, None)?;
     if let Some(line) = detached.curves.get_mut(ci) {
         line.kind.map_points(&|p| if p == end { new } else { p });
@@ -2835,6 +2927,31 @@ fn detach_line_end(sk: &mut Sketch, ci: usize, end: usize, q: Vec2, stop: Option
         return Ok(Some(moved));
     }
     Ok(None)
+}
+
+/// Whether `k` is a distance from end `e` of line `l` to a line held parallel to `l`. It places the
+/// whole line, not the end: sliding the end along its line keeps it. A released offset line carries
+/// its offset distance this way (#8903).
+fn places_line_by_end(sk: &Sketch, l: usize, e: usize, k: &ConstraintKind) -> bool {
+    match *k {
+        ConstraintKind::PointLineDistance { p, l: from, .. } if p == e && from != l => {
+            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a == l && b == from) || (a == from && b == l)))
+        }
+        _ => false,
+    }
+}
+
+/// Before end `e` of line `l` is moved or left behind: the distances that place the whole line
+/// ([`places_line_by_end`]) are measured from its other end instead, which stays.
+fn keep_line_distances(sk: &mut Sketch, l: usize, e: usize) {
+    let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|c| &c.kind) else { return };
+    let stays = if *a == e { *b } else { *a };
+    let moved: Vec<usize> = sk.constraints.iter().enumerate().filter(|(_, k)| places_line_by_end(sk, l, e, &k.kind)).map(|(i, _)| i).collect();
+    for i in moved {
+        if let Some(ConstraintKind::PointLineDistance { p, .. }) = sk.constraints.get_mut(i).map(|k| &mut k.kind) {
+            *p = stays;
+        }
+    }
 }
 
 /// Whether `end` is coincident with a point that some curve uses. That point can move with the
@@ -2893,7 +3010,7 @@ fn constraint_on_the_line(sk: &Sketch, ci: usize) -> Option<&'static str> {
     for c in &sk.constraints {
         let phrase = match c.kind {
             ConstraintKind::Length { l, .. } if l == ci => Some("a length dimension"),
-            ConstraintKind::Equal { a, b } if a == ci || b == ci => Some("an Equal constraint"),
+            ConstraintKind::Equal { a, b } | ConstraintKind::EqualLineArc { a, b } if a == ci || b == ci => Some("an Equal constraint"),
             ConstraintKind::Midpoint { l, .. } if l == ci => Some("a Midpoint constraint"),
             ConstraintKind::LineAngle { l, .. } if l == ci => Some("an angle dimension"),
             _ => None,
@@ -3057,7 +3174,8 @@ fn support(sk: &Sketch, ci: usize, cmd: &str) -> Result<Support> {
     }
 }
 
-/// Where two supports meet: the crossings of two lines, a line and a circle, or two circles.
+/// Where two supports meet: the crossings of two lines, a line and a circle, or two circles. A line
+/// or a circle that touches a circle to within rounding meets it at the touching point, as in Trim.
 fn support_meets(a: Support, b: Support, cmd: &str) -> Result<Vec<Vec2>> {
     let mut out = Vec::new();
     match (a, b) {
@@ -3072,36 +3190,27 @@ fn support_meets(a: Support, b: Support, cmd: &str) -> Result<Vec<Vec2>> {
             }
             out.push(p1 + d1 * ((p2 - p1).cross(d2) / den));
         }
-        (Support::Line { p, d }, Support::Circle { c, r }) | (Support::Circle { c, r }, Support::Line { p, d }) => {
-            // |p + s d - c| = r, a quadratic in s.
-            let f = p - c;
-            let (qa, qb, qc) = (d.dot(d), 2.0 * d.dot(f), f.dot(f) - r * r);
-            let disc = qb * qb - 4.0 * qa * qc;
-            if disc >= -1e-9 {
-                let root = disc.max(0.0).sqrt();
-                out.push(p + d * ((-qb - root) / (2.0 * qa)));
-                out.push(p + d * ((-qb + root) / (2.0 * qa)));
+        _ => {
+            if let (Support::Circle { c: c1, r: r1 }, Support::Circle { c: c2, r: r2 }) = (a, b)
+                && c1.dist(c2) <= TOL
+                && (r1 - r2).abs() <= TOL * 10.0
+            {
+                return Err(bad(cmd, "these arcs lie on one circle: they do not meet at a point"));
             }
-        }
-        (Support::Circle { c: c1, r: r1 }, Support::Circle { c: c2, r: r2 }) => {
-            let dv = c2 - c1;
-            let d = dv.len();
-            if d <= TOL {
-                if (r1 - r2).abs() <= TOL * 10.0 {
-                    return Err(bad(cmd, "these arcs lie on one circle: they do not meet at a point"));
+            let shape = |s: Support| match s {
+                Support::Line { p, d } => Shape::Line { a: p, b: p + d },
+                Support::Circle { c, r } => Shape::Round { c, r, start: 0.0, sweep: TAU },
+            };
+            out = intersections_within(&shape(a), &shape(b), TOL * 10.0);
+            // Curves that touch meet at one point, but rounding can leave two crossings a little
+            // apart, equally far for both curves. Where the middle of the two lies on both curves,
+            // it is the touching point.
+            if let [x, y] = out[..] {
+                let middle = (x + y) * 0.5;
+                if [a, b].into_iter().all(|s| shape(s).dist(middle) <= TOL * 10.0 || matches!(s, Support::Line { .. })) {
+                    out = vec![middle];
                 }
-                return Ok(out);
             }
-            if d > r1 + r2 + TOL * 10.0 || d < (r1 - r2).abs() - TOL * 10.0 {
-                return Ok(out);
-            }
-            let along = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
-            let h = (r1 * r1 - along * along).max(0.0).sqrt();
-            let u = dv * (1.0 / d);
-            let m = c1 + u * along;
-            let perp = Vec2::new(-u.y, u.x);
-            out.push(m + perp * h);
-            out.push(m - perp * h);
         }
     }
     Ok(out)
@@ -3342,6 +3451,46 @@ fn refuse_group_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     super::sketch_group::refuse_members(sk, &curves, cmd)
 }
 
+/// A linked curve (a projection or a text) is made again from its source at every solve, so a
+/// fillet or chamfer cut into it came back whole, with the new arc or line left beside it. For a
+/// projected side given as `a` or `b`, its link is broken first, as `sketch.break_link` does, so
+/// the corner stays. Returns the curves that no longer follow their source. A text would stop
+/// being a text and a sketch axis would leave its place, so those are refused. Circles have their
+/// own refusals, and a corner given by its point never counts a linked line.
+fn break_linked_sides(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<Vec<String>> {
+    let mut freed = Vec::new();
+    for key in ["a", "b"] {
+        let Some(c) = str_(p, key).and_then(|i| sk.curve_index(i)) else { continue };
+        let Some(curve) = sk.curves.get(c).filter(|c| !matches!(c.kind, CurveKind::Circle { .. })) else { continue };
+        let Some(link) = curve.link.clone() else { continue };
+        let id = curve.id.clone();
+        if sk.is_text_curve(c) {
+            return Err(bad(cmd, format!("`{id}` is text from a link: use Break Link on it first")));
+        }
+        if sk.cut_source_of(c) || sk.link(&link).is_some_and(|l| matches!(l.source, solidcraft_sketch::LinkSource::SketchAxis { .. })) {
+            let again = if cmd == "sketch.fillet" { "Fillet" } else { "Chamfer" };
+            return Err(bad(cmd, format!("`{id}` is projected from the model — use Break Link on it, then {again} again")));
+        }
+        super::sketch_project::refuse_break_link(sk, &link, cmd)?;
+        // The hidden sources of cut pieces go with the link, so they are not named.
+        let cut = sk.cut_sources();
+        let curves = sk.link_curves(&link);
+        freed.extend(curves.iter().filter(|c| !cut.get(**c).copied().unwrap_or(false)).filter_map(|c| sk.curves.get(*c).map(|c| c.id.clone())));
+        sk.break_link(&link)?;
+    }
+    Ok(freed)
+}
+
+/// What a fillet's or chamfer's reply says of the projected curves whose link it broke.
+fn freed_warning(freed: &[String]) -> Option<String> {
+    let names = freed.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ");
+    match freed.len() {
+        0 => None,
+        1 => Some(format!("{names} no longer follows the model: its link was broken so that the corner stays")),
+        _ => Some(format!("{names} no longer follow the model: their link was broken so that the corner stays")),
+    }
+}
+
 fn refuse_offset_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     let output = |c: usize| sk.curves.get(c).filter(|c| sk.offset_distance(&c.id).is_some()).map(|c| c.id.clone());
     let found = match str_(p, "point").and_then(|r| sk.resolve_point(r)) {
@@ -3357,6 +3506,52 @@ fn refuse_offset_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
         )),
         None => Ok(()),
     }
+}
+
+/// The offsets (indices into `sk.offsets`) whose copies include one of the curves `at` and that
+/// [`release_offsets`] can turn into ordinary lines and arcs. A feature that takes such a boundary
+/// as a profile by the association keeps those curves (`sketch` is the design sketch edited,
+/// `None` on a sheet).
+fn releasable_copies(sk: &Sketch, doc: &mut solidcraft_doc::Document, sketch: Option<u64>, at: &[String], cmd: &str) -> Result<Vec<usize>> {
+    let line_or_arc = |id: &String| {
+        sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
+    };
+    let affected: Vec<usize> = sk
+        .offsets
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            o.sources.len() == o.topology.as_ref().map_or(o.outputs.len(), |t| t.roles.len())
+                && o.outputs.iter().any(|id| at.contains(id))
+                && o.outputs.iter().all(line_or_arc)
+                && o.sources.iter().all(|(id, _)| line_or_arc(id))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(sketch) = sketch {
+        let associations: Vec<String> =
+            affected.iter().filter_map(|i| sk.offsets.get(*i)).filter_map(|o| o.topology.as_ref()).map(|t| t.id.clone()).collect();
+        for association in &associations {
+            freeze_offset_profiles(doc, sketch, sk, association, cmd)?;
+        }
+    }
+    Ok(affected)
+}
+
+/// Extending an offset's copy releases the offset first (#39342), as a trim of a piece of it and a
+/// fillet at its corner do: its curves keep following their sources at the offset's distance, and
+/// their ends are free to grow. Extending a source leaves its offsets alone: they follow. The ones
+/// [`releasable_copies`] leaves out are still refused by [`refuse_offset_ends`].
+fn release_extended_copies(
+    sk: &mut Sketch,
+    doc: &mut solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    sketch: Option<u64>,
+    at: &[String],
+    cmd: &str,
+) -> Result<Vec<String>> {
+    let affected = releasable_copies(sk, doc, sketch, at, cmd)?;
+    release_offsets(sk, doc, live_driven, affected, &|_| false, cmd)
 }
 
 /// A fillet or chamfer at a corner of an offset's output releases the offset first (#8903): its
@@ -3382,28 +3577,7 @@ fn release_corner_offsets(
             None => at.extend(["a", "b"].iter().filter_map(|k| str_(q, k)).map(str::to_string)),
         }
     }
-    let line_or_arc = |id: &String| {
-        sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
-    };
-    let affected: Vec<usize> = sk
-        .offsets
-        .iter()
-        .enumerate()
-        .filter(|(_, o)| {
-            o.sources.len() == o.topology.as_ref().map_or(o.outputs.len(), |t| t.roles.len())
-                && o.outputs.iter().any(|id| at.contains(id))
-                && o.outputs.iter().all(line_or_arc)
-                && o.sources.iter().all(|(id, _)| line_or_arc(id))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if let Some(sketch) = sketch {
-        let associations: Vec<String> =
-            affected.iter().filter_map(|i| sk.offsets.get(*i)).filter_map(|o| o.topology.as_ref()).map(|t| t.id.clone()).collect();
-        for association in &associations {
-            freeze_offset_profiles(doc, sketch, sk, association, cmd)?;
-        }
-    }
+    let affected = releasable_copies(sk, doc, sketch, &at, cmd)?;
     // The points of the corners to cut, by id: the solve before the release can renumber points. No
     // construction line may end there, as a corner with a curved side is refused when one does.
     let joints = coincident_points(sk);
@@ -3464,16 +3638,6 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     let (na, nb) = (if t >= 0.5 { a1 } else { a0 }, if u >= 0.5 { b1 } else { b0 });
     // An end already at the meeting point does not move, so what holds it does not matter.
     let at_meet = |sk: &Sketch, e: usize| sk.point(e).is_some_and(|q| q.dist(meet) <= 1e-9 * (1.0 + meet.len()));
-    // A distance from end `e` of line `l` to a line held parallel to `l` places the whole line, not
-    // the end: sliding the end along its line keeps that distance. A released offset line carries
-    // its offset distance this way (#8903), so its end stays free to move to the corner, and the
-    // distance moves to the line's other end, which stays (#24878).
-    let slides = |sk: &Sketch, l: usize, e: usize, k: &ConstraintKind| match *k {
-        ConstraintKind::PointLineDistance { p, l: from, .. } if p == e && from != l => {
-            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a == l && b == from) || (a == from && b == l)))
-        }
-        _ => false,
-    };
     for (l, e) in [(la, na), (lb, nb)] {
         if at_meet(sk, e) {
             continue;
@@ -3481,31 +3645,19 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
         let id = sk.curves.get(l).map(|c| c.id.clone()).unwrap_or_default();
         let other_curve = sk.curves.iter().enumerate().any(|(i, c)| i != l && c.kind.uses(e));
         let positioned = sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some());
-        let held = sk.constraints.iter().any(|k| k.kind.refers_to_point(e) && !slides(sk, l, e, &k.kind));
+        let held = sk.constraints.iter().any(|k| k.kind.refers_to_point(e) && !places_line_by_end(sk, l, e, &k.kind));
         if e == 0 || other_curve || positioned || sk.is_linked_curve(l) || held {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its end that would move there is held by other geometry")));
         }
-        let sized = sk.constraints.iter().any(|k| {
-            matches!(k.kind, ConstraintKind::Length { l: x, .. } | ConstraintKind::Midpoint { l: x, .. } if x == l)
-                || matches!(k.kind, ConstraintKind::Equal { a, b } if a == l || b == l)
-        });
+        let sized = sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Length { l: x, .. } if x == l) || side_relation(&k.kind, l));
         if sized {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its length is held: extending or cutting it would change that")));
         }
     }
-    // The distances that slide move to the line's end that stays.
-    let mut moved: Vec<(usize, usize)> = Vec::new();
+    // A distance that places the whole line leaves its end free to move to the corner (#24878).
     for (l, e) in [(la, na), (lb, nb)] {
-        if at_meet(sk, e) {
-            continue;
-        }
-        let Some((x, y)) = ends(l) else { continue };
-        let stays = if x == e { y } else { x };
-        moved.extend(sk.constraints.iter().enumerate().filter(|(_, k)| slides(sk, l, e, &k.kind)).map(|(i, _)| (i, stays)));
-    }
-    for (i, stays) in moved {
-        if let Some(ConstraintKind::PointLineDistance { p, .. }) = sk.constraints.get_mut(i).map(|k| &mut k.kind) {
-            *p = stays;
+        if !at_meet(sk, e) {
+            keep_line_distances(sk, l, e);
         }
     }
     for e in [na, nb] {
@@ -4046,15 +4198,18 @@ fn reattach(sk: &mut Sketch, l: usize, corner: usize, np: usize) {
     }
 }
 
+/// A relation that measures the whole line before a corner cuts it back.
+pub(super) fn side_relation(k: &ConstraintKind, line: usize) -> bool {
+    matches!(*k, ConstraintKind::Equal { a, b } if a == line || b == line)
+        || matches!(*k, ConstraintKind::Midpoint { l, .. } | ConstraintKind::EqualLineArc { a: l, .. } if l == line)
+}
+
 /// Equal lengths and midpoints describe the original side, not its shortened tangent
 /// segment. Keep that side as construction geometry sharing the original corner points.
 /// Later corner cuts retain those points through `keep_corner`, so this also works when
 /// the other end is rounded in a separate command.
 fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
-    let affected = |k: &ConstraintKind| {
-        matches!(*k, ConstraintKind::Equal { a, b } if a == line || b == line) || matches!(*k, ConstraintKind::Midpoint { l, .. } if l == line)
-    };
-    if !sk.constraints.iter().any(|k| affected(&k.kind)) {
+    if !sk.constraints.iter().any(|k| side_relation(&k.kind, line)) {
         return Ok(Vec::new());
     }
     let Some(CurveKind::Line { a, b }) = sk.curves.get(line).map(|c| c.kind.clone()) else { return Ok(Vec::new()) };
@@ -4064,7 +4219,7 @@ fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
     }
     let mut moved = Vec::new();
     for k in &mut sk.constraints {
-        if !affected(&k.kind) {
+        if !side_relation(&k.kind, line) {
             continue;
         }
         match &mut k.kind {
@@ -4076,7 +4231,7 @@ fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
                     *b = support;
                 }
             }
-            ConstraintKind::Midpoint { l, .. } => *l = support,
+            ConstraintKind::Midpoint { l, .. } | ConstraintKind::EqualLineArc { a: l, .. } => *l = support,
             _ => {}
         }
         moved.push(k.id.clone());
@@ -4380,6 +4535,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.fillet";
     let r_expr = req_expr(cmd, p, "radius")?;
     let corners = corner_list(p, cmd)?;
+    let curvature = SketchFilletType::read(p).map_err(|e| bad(cmd, e))? == Some(SketchFilletType::Curvature);
+    let on_sheet = s.sheet_sketching();
+    let lead_in = fillet_edit::reach_asked(&s.doc, p, curvature, on_sheet, cmd)?;
     // For two parallel lines: which end of line `a` the half circle joins.
     let far_end = match str_(p, "end") {
         None | Some("start") => false,
@@ -4387,10 +4545,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`end` must be \"start\" or \"end\"")),
     };
     // Corners of two drawn 3D lines are rounded with 3D arcs (#21319).
-    if let Some(rounded) = super::sketch_3d::fillet_3d(s, p, cmd, &r_expr, &corners)? {
+    if let Some(rounded) = super::sketch_3d::fillet_3d(s, p, cmd, &r_expr, &corners, curvature)? {
         return reply(cmd, rounded);
     }
-    let on_sheet = s.sheet_sketching();
     // The design sketch edited, whose features' offset-boundary profiles a released offset freezes.
     let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     // The values the edit's own solve takes, for the trials of `release_holds_that_block`.
@@ -4413,17 +4570,20 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         let drawn = drawn_ids(sk);
         // Two parallel lines are joined by a half circle, whose radius their spacing fixes (#16238).
         if let [q] = &corners[..]
+            && !curvature
             && let Some((la, lb)) = parallel_pair(sk, q, cmd)?
         {
             let (arc, cons) = fillet_semicircle(sk, la, lb, far_end, cmd)?;
             let arc_id = sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default();
             follow_corners(doc, design_sketch, &drawn, sk, std::slice::from_ref(&arc_id));
-            return Ok((vec![arc_id], cons, String::new(), kept_json(Vec::new()), Vec::new(), UsedUp::default()));
+            return Ok((vec![arc_id], cons, String::new(), kept_json(Vec::new()), Vec::new(), UsedUp::default(), Vec::new()));
         }
         // A corner symmetric to another is rounded with it (#18075).
         let corners = symmetric_corners(sk, &corners, cmd);
+        let mut freed = Vec::new();
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
+            freed.extend(break_linked_sides(sk, q, cmd)?);
         }
         let released = release_corner_offsets(sk, doc, live_driven.as_ref(), design_sketch, &corners, cmd)?;
         let corners = cut_crossing_circles(sk, corners, cmd)?;
@@ -4441,7 +4601,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             check_corner_curves(sk, q, cmd)?;
             // What this corner uses up, apart from what the other corners do.
             let drawn = drawn_ids(sk);
-            let (arc, mut c, k) = fillet_corner(doc, sk, q, r, entry_far_end, cmd)?;
+            let (arc, mut c, k) = fillet_corner(doc, sk, q, r, lead_in, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
             match arcs.first().and_then(|first| sk.curve_index(first)) {
@@ -4457,9 +4617,10 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         // A later corner that uses up a line takes the tangency an earlier one put on it.
         cons.retain(|id| sk.constraints.iter().any(|c| c.id == *id));
         let used_up = UsedUp::of(&mut kept, &held);
-        Ok((arcs, cons, pname, kept_json(kept), released, used_up))
+        Ok((arcs, cons, pname, kept_json(kept), released, used_up, freed))
     })?;
-    let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released, used_up) = out;
+    let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released, used_up, freed) = out;
+    let warning = [used_up.warning(), freed_warning(&freed)].into_iter().flatten().collect::<Vec<_>>();
     reply(
         cmd,
         FilletResult {
@@ -4470,7 +4631,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             virtual_corners,
             moved_to_virtual_corner,
             offset_released,
-            warning: used_up.warning(),
+            warning: (!warning.is_empty()).then(|| warning.join("; ")),
             used_up_lines: used_up.lines,
             released: used_up.released,
             sketch: info,
@@ -4596,10 +4757,7 @@ fn fillet_semicircle(sk: &mut Sketch, la: usize, lb: usize, far: bool, cmd: &str
         let id = sk.curves.get(l).map(|c| c.id.clone()).unwrap_or_default();
         let other_curve = sk.curves.iter().enumerate().any(|(i, c)| i != l && c.kind.uses(e));
         let positioned = sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some());
-        let sized = sk.constraints.iter().any(|k| {
-            matches!(k.kind, ConstraintKind::Length { l: y, .. } | ConstraintKind::Midpoint { l: y, .. } if y == l)
-                || matches!(k.kind, ConstraintKind::Equal { a, b } if a == l || b == l)
-        });
+        let sized = sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Length { l: y, .. } if y == l) || side_relation(&k.kind, l));
         if e == 0 || other_curve || positioned || sized || sk.constraints.iter().any(|k| k.kind.refers_to_point(e)) {
             return Err(bad(cmd, format!("`{id}` must be cut back to the half circle, and its end or its length is held by other geometry")));
         }
@@ -4616,6 +4774,7 @@ fn fillet_semicircle(sk: &mut Sketch, la: usize, lb: usize, far: bool, cmd: &str
     let n = Vec2::new(w.y, -w.x);
     let (first, second, p_first) = if (pa - center).dot(n) > 0.0 { (end_a, end_b, pa) } else { (end_b, end_a, pb) };
     let arc = sk.add_arc(center, p_first, center * 2.0 - p_first, [None, Some(first), Some(second)], None)?;
+    keep_guide_corner(sk, arc, [la, lb]);
     let cons = vec![add_c(sk, ConstraintKind::Tangent { a: la, b: arc })?, add_c(sk, ConstraintKind::Tangent { a: lb, b: arc })?];
     Ok((arc, cons))
 }
@@ -4804,13 +4963,61 @@ fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> R
     Ok(Some((circle, ccw)))
 }
 
-/// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
-/// the arc, the tangent constraints and what became of the corner point.
+/// The first side of a corner (`point` or `a`, `b`) that is not a straight line.
+fn curved_side(sk: &Sketch, p: &Value) -> Option<String> {
+    let sides = match str_(p, "point") {
+        Some(r) => corner_sides(sk, sk.resolve_point(r)?),
+        None => ["a", "b"].iter().filter_map(|k| sk.curve_index(str_(p, k)?)).collect(),
+    };
+    sides.into_iter().filter_map(|i| sk.curves.get(i)).find(|c| !matches!(c.kind, CurveKind::Line { .. })).map(|c| c.id.clone())
+}
+
+/// Round the corner `c` of lines `la` and `lb`, whose far ends are `fa` and `fb` and which open by
+/// twice `half`, with the lead-in round of radius `r` that starts `reach` times as far out as an arc:
+/// the round, the constraints that hold its corner on both lines and what became of the corner
+/// point, which it keeps.
+fn lead_in_corner(
+    doc: &solidcraft_doc::Document,
+    sk: &mut Sketch,
+    [la, lb, c, fa, fb]: [usize; 5],
+    [r, reach]: [f64; 2],
+    half: f64,
+    cmd: &str,
+) -> Result<(usize, Vec<String>, CornerKept)> {
+    let shape = cad_geom::lead_in::LeadIn::opening(half, reach).ok_or_else(|| bad(cmd, "the lines are parallel"))?;
+    let at = |i: usize| sk.point(i).unwrap_or_default();
+    let start = shape.start(r);
+    let room = at(fa).dist(at(c)).min(at(fb).dist(at(c)));
+    // It ends in a line on both sides: nothing of a line it needs whole is left to end in.
+    if start + solidcraft_sketch::ENDPOINT_JOIN_TOL >= room {
+        let largest = shape.radius(room);
+        let shorter =
+            fillet_edit::lead_in_that_fits(reach, start, room).map(|lead_in| format!(", or `lead_in` {lead_in} or less")).unwrap_or_default();
+        return Err(bad(
+            cmd,
+            format!(
+                "the radius is too large for a curvature-continuous round of that corner (it needs {} of each line and has to leave a part of both; the radius must be below {}{shorter})",
+                length_shown(doc, start, || format!("{start:.3} mm")),
+                length_shown(doc, largest, || format!("{} mm", plain_millimetres(largest)))
+            ),
+        ));
+    }
+    let (ta, tb, _, kept) = cut_corner(sk, la, lb, c, fa, fb, start, start, true, cmd)?;
+    let round = sk.add_lead_in(c, ta, tb, reach)?;
+    let holds = |k: &ConstraintKind| matches!(k, ConstraintKind::PointOnCurve { p, c: on } if *p == c && (*on == la || *on == lb));
+    let cons = sk.constraints.iter().filter(|k| holds(&k.kind)).map(|k| k.id.clone()).collect();
+    Ok((round, cons, kept))
+}
+
+/// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves, or
+/// with the round of that radius whose lead-in reaches `lead_in` (between two lines only): the round, the
+/// constraints that hold it and what became of the corner point.
 fn fillet_corner(
     doc: &solidcraft_doc::Document,
     sk: &mut Sketch,
     p: &Value,
     r: f64,
+    lead_in: Option<f64>,
     far_end: bool,
     cmd: &str,
 ) -> Result<(usize, Vec<String>, CornerKept)> {
@@ -4832,7 +5039,8 @@ fn fillet_corner(
             _ => None,
         }
     }
-    // A non-construction curve that already ends at `far` tangent to `line`.
+    // A curve that already ends at `far` tangent to `line`: not a construction one, unless it is
+    // the round of a construction side.
     fn tangent_continuation(sk: &Sketch, line: usize, far: usize) -> Option<usize> {
         let dir = end_direction(sk, line, far)?;
         (0..sk.curves.len()).find(|&i| {
@@ -4840,7 +5048,7 @@ fn fillet_corner(
                 return false;
             }
             let Some(cu) = sk.curves.get(i) else { return false };
-            if cu.construction {
+            if cu.construction && !(matches!(cu.kind, CurveKind::Arc { .. }) && guide_curve(sk, line)) {
                 return false;
             }
             let Some((a, b)) = cu.kind.ends() else { return false };
@@ -4883,6 +5091,11 @@ fn fillet_corner(
     meet_lines(sk, p, cmd)?;
     let (la, lb, c, fa, fb) = match corner(sk, p, cmd) {
         Ok(x) => x,
+        Err(e) if lead_in.is_some() => {
+            return Err(curved_side(sk, p).map_or(e, |side| {
+                bad(cmd, format!("not supported yet: `{side}` is not a straight line, and a curvature-continuous round needs two; use `type` constant, or a Blend Curve (sketch.blend_curve) with `continuity` g2"))
+            }));
+        }
         // Not two lines: a corner with a conic or a control point spline (#9178), or with an arc.
         // The free-form corner goes first: it leaves out construction curves that end there too.
         Err(e) => {
@@ -4908,6 +5121,11 @@ fn fillet_corner(
     let half = 0.5 * u.cross(v).det_atan2(u.dot(v)).abs();
     if !(1e-6..=std::f64::consts::FRAC_PI_2 - 1e-9).contains(&half) {
         return Err(bad(cmd, "the lines are parallel"));
+    }
+    if let Some(reach) = lead_in {
+        let (round, cons, mut kept) = lead_in_corner(doc, sk, [la, lb, c, fa, fb], [r, reach], half, cmd)?;
+        kept.moved.extend(split_moved);
+        return Ok((round, cons, kept));
     }
     let d = r / half.det_tan();
     let (len_a, len_b) = (pa.dist(pc), pb.dist(pc));
@@ -4960,6 +5178,7 @@ fn fillet_corner(
     } else {
         sk.add_arc(center, qb, qa, [None, Some(tb), Some(ta)], None)?
     };
+    keep_guide_corner(sk, arc, [la, lb]);
     if !spent_a && !spent_b {
         let cons = vec![add_c(sk, ConstraintKind::Tangent { a: la, b: arc })?, add_c(sk, ConstraintKind::Tangent { a: lb, b: arc })?];
         return Ok((arc, cons, kept));
@@ -5091,6 +5310,7 @@ fn round_corner(sk: &mut Sketch, p: &Value, r: f64, opened: Option<usize>, cmd: 
     let ccw = (ta - cen).cross(tb - cen) > 0.0;
     let arc =
         if ccw { sk.add_arc(cen, ta, tb, [None, Some(na), Some(nb)], None)? } else { sk.add_arc(cen, tb, ta, [None, Some(nb), Some(na)], None)? };
+    keep_guide_corner(sk, arc, [ca, cb]);
     let cons = vec![add_c(sk, ConstraintKind::Tangent { a: ca, b: arc })?, add_c(sk, ConstraintKind::Tangent { a: cb, b: arc })?];
     match keep_corner(sk, q, [(ca, na), (cb, nb)], false)? {
         Some(kept) => Ok(Some((arc, cons, kept))),
@@ -5161,8 +5381,9 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         // the first cut left a new corner, so it is refused. Two lines that share no end are
         // brought to where they meet first, so that corner is found by its point too.
         let mut seen = std::collections::BTreeSet::new();
+        let mut freed = Vec::new();
         for q in &corners {
-            prepare_corner(sk, q, cmd)?;
+            freed.extend(prepare_corner(sk, q, cmd)?);
             if let Ok((la, lb, c, _, _)) = corner(sk, q, cmd)
                 && !seen.insert((c, la.min(lb), la.max(lb)))
             {
@@ -5211,12 +5432,21 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
             lines.push(l);
             kept.push(k);
         }
-        Ok((ids_of(sk, &lines), kept_json(kept), released))
+        Ok((ids_of(sk, &lines), kept_json(kept), released, freed))
     })?;
-    let (curves, (virtual_corners, moved_to_virtual_corner), offset_released) = out;
+    let (curves, (virtual_corners, moved_to_virtual_corner), offset_released, freed) = out;
     reply(
         cmd,
-        ChamferResult { curves, virtual_corners, moved_to_virtual_corner, offset_released, sketch: info, created: None, param_warnings: Vec::new() },
+        ChamferResult {
+            curves,
+            virtual_corners,
+            moved_to_virtual_corner,
+            offset_released,
+            warning: freed_warning(&freed),
+            sketch: info,
+            created: None,
+            param_warnings: Vec::new(),
+        },
     )
 }
 
@@ -5252,6 +5482,7 @@ fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: 
     // stable, and PointOnCurve constraints hold it at the intersection of the two sides.
     let (ta, tb, _, kept) = cut_corner(sk, la, lb, c, fa, fb, distance, db, true, cmd)?;
     let line = sk.add_line_pts(ta, tb, None)?;
+    keep_guide_corner(sk, line, [la, lb]);
     sk.add_constraint(ConstraintKind::Distance { p: c, q: ta, value: distance }, Some(params[0].clone()))?;
     let other = match second {
         ChamferSecond::Angle(value) => {
@@ -5267,13 +5498,15 @@ fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: 
 }
 
 /// The checks and joins before a chamfer cuts a corner. Running them again on a corner already
-/// prepared changes nothing.
-fn prepare_corner(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
+/// prepared changes nothing. Returns the projected curves whose link was broken.
+fn prepare_corner(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<Vec<String>> {
     refuse_spatial_corner(sk, p, cmd)?;
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
+    let freed = break_linked_sides(sk, p, cmd)?;
     weld_corner(sk, p);
-    meet_lines(sk, p, cmd)
+    meet_lines(sk, p, cmd)?;
+    Ok(freed)
 }
 
 fn chamfer_equal(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5937,10 +6170,11 @@ fn without_overrun_lines(sk: &Sketch, order: &[(usize, bool)], sources: &[(Strin
 /// Build one side of a chain offset at the signed distance `d`. `order` and `sources` are the
 /// walked chain, computed once before anything is created so a second side walks the same
 /// curves rather than a pool the first side has already grown.
-fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, convex: bool, d: f64) -> Result<Side> {
+fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> Result<Side> {
     let mut made = Vec::new();
     let mut cons = Vec::new();
-    if convex {
+    let fit = if closed { sk.convex_offset_fit(sources, d)? } else { ConvexOffsetFit::Unsuitable };
+    if fit == ConvexOffsetFit::Certified {
         let created = sk.add_convex_offset(sources.to_vec(), d)?;
         let roles = sk
             .offsets
@@ -6015,6 +6249,8 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         let meet = found.into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
         Some(match (meet, touch(k, l)) {
             (Some(p), _) => (p, p, None),
+            // Tangent joints, whose copies touch where rounding hid it: no round goes between them.
+            (None, Some(_)) if fit == ConvexOffsetFit::Uncertified => (guess, guess, None),
             (None, Some(t)) => (e, s0, Some(t)),
             (None, None) => (guess, guess, None),
         })
@@ -6031,13 +6267,29 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
     if !closed {
         joints.push((end_of(tail), end_of(tail), None));
     }
+    let infinite = sk.joined_infinite(sources.iter().map(|(id, _)| id.as_str()));
+    if infinite && sources.iter().any(|(id, _)| sk.runs_back(id)) {
+        return Err(bad(
+            cmd,
+            "a line of this offset runs back past its corners, so the next one would turn back: use a smaller distance or fewer instances",
+        ));
+    }
+    if infinite && !closed {
+        let along: Vec<Vec2> = pieces.iter().map(|p| end_of(p) - start_of(p)).collect();
+        let mut at: Vec<(Vec2, Vec2)> = joints.iter().map(|j| (j.0, j.1)).collect();
+        solidcraft_sketch::hold_open_ends(&along, &mut at);
+        for (joint, (e, s0)) in joints.iter_mut().zip(at) {
+            (joint.0, joint.1) = (e, s0);
+        }
+    }
     // A straight piece whose joints come out reversed (or meet) was overrun by its
-    // neighbours: the offset is larger than the shape allows there.
+    // neighbours: the offset is larger than the shape allows there. Infinite lines run on past
+    // any corner: only two corners in one place leave such a line undefined.
     for (k, pc) in pieces.iter().enumerate() {
         if let Piece::Line(a, b) = pc {
             let (ja, jb) = (joints.get(k).map(|j| j.1), joints.get(if closed { (k + 1) % n } else { k + 1 }).map(|j| j.0));
             if let (Some(ja), Some(jb)) = (ja, jb)
-                && (jb - ja).dot(*b - *a) <= TOL * a.dist(*b)
+                && if infinite { ja.dist(jb) <= TOL } else { (jb - ja).dot(*b - *a) <= TOL * a.dist(*b) }
             {
                 return Err(bad(cmd, "the offset is larger than the shape allows (the offset curves would cross)"));
             }
@@ -6167,20 +6419,159 @@ struct OffsetOptions {
     distance2: Option<f64>,
 }
 
-/// With Chain on, follow eligible curves of the same kind (drawn or construction).
-/// A fit spline's tangent lines double back at its ends, so only include them when picked.
-fn offset_pool(sk: &Sketch, first: usize, sel: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Vec<usize> {
+/// The curves Offset was given, in pick order, and the curves the groups so far have offset, picked
+/// or not. A stray pick a closed chain left alone (see [`chain`]) has no offset and is not among
+/// them, so a later chain may still go on along it.
+struct Picks {
+    all: Vec<usize>,
+    taken: std::collections::HashSet<usize>,
+}
+
+impl Picks {
+    /// The picks before anything is offset.
+    fn new(all: &[usize]) -> Self {
+        Self { all: all.to_vec(), taken: std::collections::HashSet::new() }
+    }
+}
+
+/// The curves a chain from `first` may walk: only `sel`, the picks still to offset, without Chain.
+/// With it, every eligible curve of the first one's kind (drawn or construction), or where picks of
+/// both kinds meet, the chains [`mixed_chain`] joins, and no curve an earlier group took.
+fn offset_pool(
+    sk: &Sketch,
+    first: usize,
+    sel: &[usize],
+    selection: &Picks,
+    eligible: &std::collections::HashSet<String>,
+    use_chain: bool,
+) -> Vec<usize> {
     if !use_chain {
         return sel.to_vec();
     }
     let construction = sk.curves.get(first).is_some_and(|f| f.construction);
-    sk.curves
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            (c.construction == construction && eligible.contains(&c.id) && (c.spline_handle_of.is_none() || sel.contains(&i))).then_some(i)
-        })
-        .collect()
+    // A fit spline's tangent lines double back at its ends: only a picked one is walked.
+    let walked = |i: usize, c: &solidcraft_sketch::Curve| eligible.contains(&c.id) && (c.spline_handle_of.is_none() || sel.contains(&i));
+    let walked = &walked;
+    let of_kind = |kind: bool| (0..sk.curves.len()).filter(move |i| sk.curves.get(*i).is_some_and(|c| c.construction == kind && walked(*i, c)));
+    let own = || of_kind(construction).collect();
+    let finite = |c: &usize| sk.curves.get(*c).is_some_and(|c| !c.infinite);
+    let other_picked = selection.all.iter().any(|c| finite(c) && sk.curves.get(*c).is_some_and(|c| c.construction != construction));
+    if !other_picked || !finite(&first) {
+        return own();
+    }
+    let pools = [false, true].map(|kind| of_kind(kind).filter(|c| finite(c)).collect::<Vec<_>>());
+    // A curve is offset once: chains that would join along one an earlier group took stay apart,
+    // and a chain of one kind ends before it.
+    let is_taken = |c: &usize| selection.taken.contains(c);
+    if let Some(joined) = mixed_chain(sk, first, &selection.all, &pools).filter(|joined| !joined.iter().any(is_taken)) {
+        return joined;
+    }
+    let pool: Vec<usize> = own();
+    if selection.taken.is_empty() {
+        return pool;
+    }
+    let (order, _, _) = chain_with(sk, first, &pool, sel, true);
+    if !order.iter().any(|(c, _)| is_taken(c)) {
+        return pool;
+    }
+    let mut parts = order.split(|(c, _)| is_taken(c));
+    parts.find(|part| part.iter().any(|(c, _)| *c == first)).map_or_else(|| vec![first], |part| part.iter().map(|(c, _)| *c).collect())
+}
+
+/// The curves of the chain through `first` where picked drawn and construction curves meet (#5569),
+/// from the finite drawn curves and the finite construction curves in `pools`; `None` where the
+/// chain has curves of one kind only, and is walked as without the other kind.
+///
+/// Each kind is chained by itself first, as [`chain`] does. Two open chains, each with a pick in it,
+/// join where one drawn curve and one construction curve end at a corner. Of several construction
+/// curves there, the one that is picked counts, so the radius drawn to an arc's end does not keep a
+/// picked line off it. Where two drawn curves meet, as at a corner of a rectangle its diagonal ends
+/// on, a construction curve would be a second way on and does not join. `selection` is every pick,
+/// those offset already too.
+///
+/// Where three or more curves of one kind meet, the pick the chain starts from can still decide
+/// which of them it goes on through, as it does without a construction curve ([`chain`]).
+fn mixed_chain(sk: &Sketch, first: usize, selection: &[usize], pools: &[Vec<usize>; 2]) -> Option<Vec<usize>> {
+    let groups = coincident_points(sk);
+    let joint = |p: usize| groups.get(p).copied().unwrap_or(p);
+    let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends());
+    let same = |a: usize, b: usize| joint(a) == joint(b) || sk.point(a).zip(sk.point(b)).is_some_and(|(p, q)| p.dist(q) <= ENDPOINT_JOIN);
+    let meets = |c: usize, at: usize| ends(c).is_some_and(|(a, b)| same(a, at) || same(b, at));
+    let picked: std::collections::HashSet<usize> = selection.iter().copied().collect();
+    let [drawn, construction] = pools;
+    let indices = [EndIndex::new(sk, drawn, ends, joint), EndIndex::new(sk, construction, ends, joint)];
+    let at_corner = |pool: &[usize], index: &EndIndex, at: usize| -> Vec<usize> {
+        index.candidates(joint(at), sk.point(at)).into_iter().filter_map(|i| pool.get(i).copied()).filter(|c| meets(*c, at)).collect()
+    };
+    // The one drawn curve and the one construction curve that may join at a corner.
+    let pair = |at: usize| -> Option<[usize; 2]> {
+        let [on_drawn, on_construction] = &indices;
+        let [line] = at_corner(drawn, on_drawn, at)[..] else { return None };
+        let mut helpers = at_corner(construction, on_construction, at);
+        if helpers.len() > 1 {
+            helpers.retain(|c| picked.contains(c));
+        }
+        let [helper] = helpers[..] else { return None };
+        Some([line, helper])
+    };
+    let is_construction = |c: usize| sk.curves.get(c).is_some_and(|c| c.construction);
+    // The open chain of one kind through a curve, when a pick is in it, with its two ends.
+    let whole = |c: usize| -> Option<(Vec<(usize, bool)>, [usize; 2])> {
+        let pool = if is_construction(c) { construction } else { drawn };
+        let (order, closed, _) = chain(sk, c, pool, selection);
+        let ((head, head_on), (tail, tail_on)) = (order.first().copied()?, order.last().copied()?);
+        let (start, end) = (ends(head)?, ends(tail)?);
+        let open = [if head_on { start.0 } else { start.1 }, if tail_on { end.1 } else { end.0 }];
+        (!closed && order.iter().any(|(c, _)| picked.contains(c))).then_some((order, open))
+    };
+    // A construction chain that goes on along an unpicked curve, past a corner where its picked
+    // curve joins a drawn chain, ends at that corner.
+    let run = |c: usize| -> Option<(Vec<(usize, bool)>, [usize; 2])> {
+        let (mut order, mut open) = whole(c)?;
+        if !is_construction(c) {
+            return Some((order, open));
+        }
+        let after = |(c, on): (usize, bool)| ends(c).map(|(a, b)| if on { b } else { a });
+        let joins = |at: usize| pair(at).is_some_and(|[line, _]| whole(line).is_some());
+        let cuts: Vec<(usize, usize)> = (0..order.len().saturating_sub(1))
+            .filter_map(|k| Some((k + 1, order.get(k).copied().and_then(after)?)))
+            .filter(|(_, at)| joins(*at))
+            .collect();
+        let here = order.iter().position(|(o, _)| *o == c)?;
+        if let Some((k, at)) = cuts.iter().find(|(k, _)| *k > here) {
+            order.truncate(*k);
+            open[1] = *at;
+        }
+        if let Some((k, at)) = cuts.iter().rev().find(|(k, _)| *k <= here) {
+            order.drain(..*k);
+            open[0] = *at;
+        }
+        order.iter().any(|(c, _)| picked.contains(c)).then_some((order, open))
+    };
+    let (order, open) = run(first)?;
+    let mut both = false;
+    let mut joined: std::collections::BTreeSet<usize> = order.iter().map(|(c, _)| *c).collect();
+    let cut = is_construction(first) && whole(first).is_some_and(|(all, _)| all.len() > joined.len());
+    let mut corners = Vec::from(open);
+    while let Some(at) = corners.pop() {
+        let Some([line, helper]) = pair(at) else { continue };
+        // The chain has to come to the corner by one of the two; the other is what it meets.
+        let next = match (joined.contains(&line), joined.contains(&helper)) {
+            (true, false) => helper,
+            (false, true) => line,
+            _ => continue,
+        };
+        if let Some((order, open)) = run(next) {
+            both = true;
+            joined.extend(order.iter().map(|(c, _)| *c));
+            corners.extend(open);
+        }
+    }
+    // Nowhere may a third curve of the chain meet a corner: it would be a second way on.
+    let pool: Vec<usize> = joined.into_iter().collect();
+    let index = EndIndex::new(sk, &pool, ends, joint);
+    let clear = |c: &usize| ends(*c).is_some_and(|(a, b)| [a, b].into_iter().all(|at| at_corner(&pool, &index, at).len() <= 2));
+    ((both || cut) && pool.iter().all(clear)).then_some(pool)
 }
 
 /// Whether Offset would leave the curve `id` out if it were picked next, after `picks` (curve
@@ -6195,16 +6586,18 @@ pub fn offset_leaves_out(sk: &Sketch, picks: &[String], id: &str, use_chain: boo
         return false;
     }
     pending.push(next);
+    let mut selection = Picks::new(&pending);
     let eligible: std::collections::HashSet<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
     // The groups the command offsets one after another; each takes at least its first pick. Once
     // a group takes `next`, or only `next` is left, no group leaves it out.
     while let Some(&first) = pending.first().filter(|c| **c != next && pending.contains(&next)) {
-        let pool = offset_pool(sk, first, &pending, &eligible, use_chain);
+        let pool = offset_pool(sk, first, &pending, &selection, &eligible, use_chain);
         let (order, _, strays) = chain(sk, first, &pool, &pending);
         if strays.contains(&next) {
             return true;
         }
-        pending.retain(|c| *c != first && !strays.contains(c) && !order.iter().any(|(o, _)| o == c));
+        selection.taken.extend(order.iter().map(|(c, _)| *c));
+        pending.retain(|c| *c != first && !strays.contains(c) && !selection.taken.contains(c));
     }
     false
 }
@@ -6245,21 +6638,23 @@ fn walk_dir_near(sk: &Sketch, curve: usize, forward: bool, at: Vec2) -> Option<(
 /// Whether `host` is walked forward in the chain Offset builds for it from `selection`.
 /// The walk is the one [`offset`] uses: groups in pick order, each dropped once it is taken,
 /// so a curve met in the middle does not change which way the chain runs.
-fn host_chain_forward(sk: &Sketch, host: usize, selection: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Option<bool> {
-    let mut pending = selection.to_vec();
+fn host_chain_forward(sk: &Sketch, host: usize, selection: &Picks, eligible: &std::collections::HashSet<String>, use_chain: bool) -> Option<bool> {
+    let mut pending = selection.all.clone();
+    let mut selection = Picks::new(&pending);
     let mut guard = 0usize;
     while let Some(&first) = pending.first() {
         guard += 1;
         if guard > 10_000 {
             return None;
         }
-        let pool = offset_pool(sk, first, &pending, eligible, use_chain);
+        let pool = offset_pool(sk, first, &pending, &selection, eligible, use_chain);
         let (order, _, strays) = chain(sk, first, &pool, &pending);
         if let Some((_, forward)) = order.iter().find(|(curve, _)| *curve == host) {
             return Some(*forward);
         }
         let before = pending.len();
-        pending.retain(|curve| *curve != first && !strays.contains(curve) && !order.iter().any(|(index, _)| index == curve));
+        selection.taken.extend(order.iter().map(|(c, _)| *c));
+        pending.retain(|curve| *curve != first && !strays.contains(curve) && !selection.taken.contains(curve));
         if pending.len() == before {
             return None;
         }
@@ -6275,7 +6670,7 @@ fn host_chain_forward(sk: &Sketch, host: usize, selection: &[usize], eligible: &
 fn tangent_matched_distance(
     sk: &Sketch,
     order: &[(usize, bool)],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     use_chain: bool,
     d0: f64,
@@ -6306,7 +6701,7 @@ fn tangent_matched_distance(
         let Some((start, end)) = sk.curves.get(spur).and_then(|curve| curve.kind.ends()) else { continue };
         for contact in [start, end] {
             for &(p, host) in &held {
-                if p != contact || host == spur || in_order(host) || !selection.contains(&host) {
+                if p != contact || host == spur || in_order(host) || !selection.all.contains(&host) {
                     continue;
                 }
                 if tangents.iter().any(|&(a, b)| (a == spur && b == host) || (a == host && b == spur)) {
@@ -6349,14 +6744,14 @@ fn too_small_inward(one_side: bool) -> &'static str {
 /// Build every side of one connected source group. The pool is frozen before any output
 /// is created, so later groups cannot accidentally walk a newly created offset. The stray picks
 /// a closed chain leaves alone (see [`chain`]) come back with the sides.
-/// `selection` is every curve the command was given, in pick order. It stays put while groups
-/// are consumed, so a line offset after the curve it ends on still sees that curve.
+/// `selection` keeps every curve the command was given while groups are consumed, so a line offset
+/// after the curve it ends on still sees that curve.
 /// Where the chain that ends before a helper line (see [`chain`]) can't be offset, the one that goes
 /// on along it is tried.
 fn offset_group_or_along(
     sk: &mut Sketch,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
 ) -> Result<(Vec<Side>, Vec<String>)> {
@@ -6379,7 +6774,7 @@ fn offset_group_or_along(
 fn offset_group(
     sk: &mut Sketch,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     helpers: bool,
@@ -6436,7 +6831,7 @@ fn offset_group(
     }
     // The chain is walked once, before anything is created: a second side has to follow the
     // same source curves, not a pool the first side has already added its output to.
-    let pool = offset_pool(sk, first, &sel, eligible, use_chain);
+    let pool = offset_pool(sk, first, &sel, selection, eligible, use_chain);
     // Side: toward `side`, else the sign. A positive distance offsets to the left of the walk.
     // A line or an arc says directly which side `side` is on (the half-plane; inside or outside
     // the circle, as for a circle above), so neither rounding of a tiny step nor an arc too small
@@ -6513,7 +6908,6 @@ fn offset_group(
             sk.curves.get(*index).map(|curve| (curve.id.clone(), *forward)).ok_or_else(|| bad(cmd, "offset chain source vanished"))
         })
         .collect::<Result<Vec<_>>>()?;
-    let convex = closed && sk.convex_offset_supported(&sources)?;
     if let ([(arc, forward)], [d]) = (order.as_slice(), runs.as_slice())
         && sk.curves.get(*arc).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
         && offset_piece(sk, *arc, *forward, *d).is_none()
@@ -6521,7 +6915,7 @@ fn offset_group(
         return Err(bad(cmd, format!("the offset collapses an arc{}", too_small_inward(true))));
     }
     for dd in runs {
-        sides.push(offset_side(sk, cmd, &order, &sources, closed, convex, dd)?);
+        sides.push(offset_side(sk, cmd, &order, &sources, closed, dd)?);
     }
     // Every curve of the walk is spoken for, a short line or an arc the offset left out too (#32535, #11251): the
     // offset keeps only the curves it copied as its sources, and a left-out one that was picked
@@ -6534,17 +6928,17 @@ fn offset_group(
 /// One rung of an offset ladder: the offsets of `ids`, with the infinite flag carried over from
 /// infinite sources (#1359) and a driving dimension on each side that is linked to its source.
 /// `names` is the parameter each side is driven by, in side order, falling back to the first for
-/// a side the rung before it had none for. The sources the rung consumed come back with it, and with them the stray
-/// picks a closed chain left alone.
+/// a side the rung before it had none for. The sources the rung consumed come back with it, and after
+/// them the stray picks a closed chain left alone.
 fn offset_rung(
     sk: &mut Sketch,
     cmd: &str,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     names: &[String],
-) -> Result<(Vec<Side>, Vec<String>)> {
+) -> Result<(Vec<Side>, Vec<String>, Vec<String>)> {
     let (mut group, strays) = offset_group_or_along(sk, ids, selection, eligible, options)?;
     let output = group.first().and_then(|side| side.curves.first()).ok_or_else(|| bad(cmd, "offset produced no curves"))?;
     let sources = sk
@@ -6581,8 +6975,7 @@ fn offset_rung(
         )?);
         side.param = Some(name.clone());
     }
-    // Strays are used up with the sources, so the caller does not offset them on their own.
-    Ok((group, sources.into_iter().chain(strays).collect()))
+    Ok((group, sources, strays))
 }
 
 /// Where the next instance of an offset belongs: one more step the way the rung already went.
@@ -6632,20 +7025,20 @@ fn offset_leaves(side: &Side, fallback: &str) -> (Vec<String>, f64, String) {
 /// Every offset of one connected source group: the first rung at the distances asked for, then
 /// one more rung per extra instance, each offsetting the rung before it the same way and the
 /// same distance again, so instance n stands n distances from the curves picked. Each side comes
-/// back paired with the instance it belongs to, and the first rung's sources come with them, so
-/// the caller can take those out of the selection it is still working through.
+/// back paired with the instance it belongs to, and the first rung's sources and strays come with
+/// them, so the caller can take those out of the selection it is still working through.
 fn offset_ladder(
     sk: &mut Sketch,
     cmd: &str,
     ids: &[String],
-    selection: &[usize],
+    selection: &Picks,
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     instances: usize,
     names: &[String],
-) -> Result<(Vec<(usize, Side)>, Vec<String>)> {
+) -> Result<(Vec<(usize, Side)>, Vec<String>, Vec<String>)> {
     let primary = names.first().cloned().ok_or_else(|| bad(cmd, "offset has no driving dimension"))?;
-    let (first, sources) = offset_rung(sk, cmd, ids, selection, eligible, options, names)?;
+    let (first, sources, strays) = offset_rung(sk, cmd, ids, selection, eligible, options, names)?;
     let mut rung: Vec<(Vec<String>, f64, String)> = first.iter().map(|side| offset_leaves(side, &primary)).collect();
     let mut sides: Vec<(usize, Side)> = first.into_iter().map(|side| (1, side)).collect();
     for instance in 2..=instances {
@@ -6657,7 +7050,7 @@ fn offset_ladder(
             let step = OffsetOptions { side: beyond, side_of_chain: false, chain: false, distance: *distance, symmetric: false, distance2: None };
             // Which instance ran out of room is the whole of the answer, so the refusal names it
             // in front of the reason, rather than wrapping one "invalid parameters" in another.
-            let (made, _) = offset_rung(sk, cmd, curves, selection, eligible, step, std::slice::from_ref(name)).map_err(|error| {
+            let (made, _, _) = offset_rung(sk, cmd, curves, selection, eligible, step, std::slice::from_ref(name)).map_err(|error| {
                 let reason = match &error {
                     crate::EngineError::BadParams { msg, .. } => msg.clone(),
                     other => other.to_string(),
@@ -6669,7 +7062,7 @@ fn offset_ladder(
         }
         rung = next;
     }
-    Ok((sides, sources))
+    Ok((sides, sources, strays))
 }
 
 fn unknown_curve_error(doc: &solidcraft_doc::Document, cmd: &str, id: &str) -> crate::EngineError {
@@ -6768,8 +7161,9 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let made: Vec<String> = std::iter::once(param.clone()).chain(param2.clone()).collect();
         let first_offset = sk.offsets.len();
-        let selection: Vec<usize> =
+        let picks: Vec<usize> =
             ids.iter().map(|id| sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))).collect::<Result<_>>()?;
+        let mut selection = Picks::new(&picks);
         let mut pending = ids.clone();
         let mut sides = Vec::new();
         let mut chains = 0;
@@ -6779,9 +7173,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             }
             chains += 1;
             let options = OffsetOptions { side, side_of_chain: true, chain: use_chain, distance: d0, symmetric, distance2 };
-            let (group, sources) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
+            let (group, sources, strays) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
             let before = pending.len();
-            pending.retain(|id| !sources.contains(id));
+            // Strays are used up with the sources, so they are not offset on their own.
+            pending.retain(|id| !sources.contains(id) && !strays.contains(id));
+            selection.taken.extend(sources.iter().filter_map(|id| sk.curve_index(id)));
             if pending.len() == before {
                 return Err(bad(cmd, "offset did not consume its source selection"));
             }
@@ -7195,6 +7591,20 @@ fn copy_through(
     keep: &dyn Fn(Vec2) -> bool,
     scale_r: f64,
 ) -> Result<(Vec<usize>, Vec<(usize, usize)>)> {
+    copy_onto(sk, cs, ps, f, flip, &|q, pos| keep(pos).then_some(q), scale_r)
+}
+
+/// [`copy_through`], with the point that stands for a copy chosen by index: `stand_in(q, pos)`
+/// is the existing point the copy of point `q` at `pos` uses, or `None` for a new one.
+fn copy_onto(
+    sk: &mut Sketch,
+    cs: &[usize],
+    ps: &[usize],
+    f: &dyn Fn(Vec2) -> Vec2,
+    flip: bool,
+    stand_in: &dyn Fn(usize, Vec2) -> Option<usize>,
+    scale_r: f64,
+) -> Result<(Vec<usize>, Vec<(usize, usize)>)> {
     let mut sources = cs.to_vec();
     let spline_ids: std::collections::BTreeSet<String> = cs
         .iter()
@@ -7229,7 +7639,10 @@ fn copy_through(
     let mut copy_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for q in &pts {
         let pos = batch.sketch().point(*q).unwrap_or_default();
-        let n = if keep(pos) { *q } else { batch.add_point(f(pos), None)? };
+        let n = match stand_in(*q, pos) {
+            Some(point) => point,
+            None => batch.add_point(f(pos), None)?,
+        };
         map.push((*q, n));
         copy_of.entry(*q).or_insert(n);
     }
@@ -7295,8 +7708,86 @@ fn copy_through(
     Ok((made, map))
 }
 
+/// The curve that already is the mirror image of curve `c` through `f` (`c` itself, such as a circle
+/// on the mirror line, before another one), with the points of `c` beside the points that lie on
+/// their images. `None` when it is still to be drawn. A spline with its own knots counts as new.
+fn drawn_image(sk: &Sketch, c: usize, f: &dyn Fn(Vec2) -> Vec2) -> Option<(usize, Vec<(usize, usize)>)> {
+    const NEAR: f64 = TOL * 10.0;
+    let at = |q: &usize| sk.point(*q).unwrap_or_default();
+    let images = |points: &[usize]| points.iter().map(|q| f(at(q))).collect::<Vec<Vec2>>();
+    let places = |points: &[usize]| points.iter().map(at).collect::<Vec<Vec2>>();
+    let alike = |r: f64, s: f64| (r - s).abs() < NEAR;
+    let on = |p: &usize, q: &usize| same_place(f(at(p)), at(q), NEAR);
+    // Which points of a curve run through `from` lie on which of one run through `to`.
+    let run = |from: &[usize], to: &[usize], closed: bool, keep: &dyn Fn(ImageOrder) -> bool| {
+        let order = image_orders(&images(from), &places(to), closed, NEAR).find(|order| keep(*order))?;
+        from.iter().enumerate().map(|(i, p)| Some((*p, *to.get(order.point(i, to.len()))?))).collect::<Option<Vec<_>>>()
+    };
+    let source = sk.curves.get(c).filter(|curve| curve.spline_guide_owner().is_none())?;
+    std::iter::once(c).chain((0..sk.curves.len()).filter(|other| *other != c)).find_map(|index| {
+        let other = sk.curves.get(index)?;
+        let pairs = match (&source.kind, &other.kind) {
+            (CurveKind::Line { a, b }, CurveKind::Line { a: p, b: q }) if source.infinite == other.infinite => {
+                run(&[*a, *b], &[*p, *q], false, &|_| true)?
+            }
+            (CurveKind::Circle { c, r }, CurveKind::Circle { c: d, r: s }) if on(c, d) && alike(*r, *s) => vec![(*c, *d)],
+            // A mirrored arc runs the other way round.
+            (CurveKind::Arc { c, a, b }, CurveKind::Arc { c: d, a: p, b: q }) if on(c, d) => {
+                let mut pairs = run(&[*a, *b], &[*p, *q], false, &|order| order.reversed)?;
+                pairs.push((*c, *d));
+                pairs
+            }
+            (CurveKind::Ellipse { c, m, r }, CurveKind::Ellipse { c: d, m: n, r: s }) if on(c, d) && alike(*r, *s) => {
+                if on(m, n) {
+                    vec![(*c, *d), (*m, *n)]
+                } else if same_place(opposite(f(at(m)), at(d)), at(n), NEAR) {
+                    // The other end of the major axis draws the same ellipse.
+                    vec![(*c, *d)]
+                } else {
+                    return None;
+                }
+            }
+            (CurveKind::Conic { a, b, apex, rho }, CurveKind::Conic { a: p, b: q, apex: top, rho: s }) if on(apex, top) && (rho - s).abs() < TOL => {
+                let mut pairs = run(&[*a, *b], &[*p, *q], false, &|_| true)?;
+                pairs.push((*apex, *top));
+                pairs
+            }
+            (
+                CurveKind::Spline { pts, control, degree, periodic, nurbs: None, handles },
+                CurveKind::Spline { pts: to, control: k, degree: d, periodic: loops, nurbs: None, handles: held },
+            ) if (control, degree, periodic, handles.len()) == (k, d, loops, held.len()) => {
+                // A handle stands ahead of its point, so where the curves run opposite ways the
+                // image of the one stands across the point from the other.
+                run(pts, to, *periodic, &|order| {
+                    handles.iter().enumerate().all(|(i, handle)| {
+                        let i = order.point(i, to.len());
+                        let (Some(point), Some(other)) = (to.get(i), held.get(i)) else { return false };
+                        let ahead = if order.reversed { opposite(at(other), at(point)) } else { at(other) };
+                        same_place(f(at(handle)), ahead, NEAR)
+                    })
+                })?
+            }
+            _ => return None,
+        };
+        Some((index, pairs))
+    })
+}
+
+/// Add `kind` when it takes a freedom away: one the sketch's other constraints already hold, such as
+/// the symmetry of a rectangle's second pair of corners, would only stand there as redundant.
+fn add_if_free(sk: &mut Sketch, kind: ConstraintKind, cons: &mut Vec<String>) -> Result<()> {
+    let mut tied = sk.clone();
+    let id = add_c(&mut tied, kind)?;
+    if dof_now(&tied) < dof_now(sk) {
+        *sk = tied;
+        cons.push(id);
+    }
+    Ok(())
+}
+
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.mirror";
+    let join = bool_(p, "join").unwrap_or(false);
     let origin_axis =
         p.get("line").filter(|line| line.is_object()).map(|line| super::sketch_project::origin_axis_line(s, p, line, cmd)).transpose()?;
     let (out, info) = edit(s, p, cmd, false, |sk, _| {
@@ -7326,20 +7817,60 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "the mirror must be a straight curve of this sketch or an origin axis in its plane"));
         };
         let u = (b - a).normalized().ok_or_else(|| bad(cmd, "degenerate mirror line"))?;
-        let refl = move |q: Vec2| {
-            let foot = a + u * (q - a).dot(u);
-            foot * 2.0 - q
-        };
+        let refl = move |q: Vec2| across(q, a, u);
         let on_line = move |q: Vec2| u.cross(q - a).abs() < TOL * 10.0;
         // Each curve once: the copies come one per curve, in this order, and each is tied to its
         // source by position below (#24228).
         let mut listed = std::collections::BTreeSet::new();
-        let cs: Vec<usize> = cs.into_iter().filter(|c| *c != l && listed.insert(*c)).collect();
-        let (made, map) = copy_through(sk, &cs, &ps, &refl, true, &on_line, 1.0)?;
+        let mut cs: Vec<usize> = cs.into_iter().filter(|c| *c != l && listed.insert(*c)).collect();
+        // With `join`, a point an earlier mirror across this line tied to its copy keeps that
+        // copy, so curves mirrored one after another meet there as their sources do (#15341).
+        let mut copies = std::collections::BTreeMap::new();
         let mut cons = Vec::new();
+        if join {
+            for constraint in &sk.constraints {
+                if let ConstraintKind::Symmetric { p, q, l: line } = constraint.kind
+                    && line == l
+                {
+                    copies.entry(p).or_insert(q);
+                    copies.entry(q).or_insert(p);
+                }
+            }
+            // A curve whose image is drawn already is not copied; the two are tied instead. So are
+            // the ones the curves to copy start from, a line across the mirror line for one, so
+            // that the copies start from their points.
+            let touched = involved_points(sk, &cs, &ps);
+            let meets = |c: &usize| *c != l && sk.curves.get(*c).is_some_and(|curve| touched.iter().any(|q| curve.kind.uses(*q)));
+            let drawn: Vec<_> = (0..sk.curves.len()).filter(meets).filter_map(|c| Some((c, drawn_image(sk, c, &refl)?))).collect();
+            cs.retain(|c| !drawn.iter().any(|(source, _)| source == c));
+            for (source, (image, pairs)) in drawn {
+                for (p, q) in pairs {
+                    if p == q {
+                        let on_it = ConstraintKind::PointOnCurve { p, c: l };
+                        if !sk.curves.get(l).is_some_and(|line| line.kind.uses(p)) && !sk.constraints.iter().any(|x| x.kind == on_it) {
+                            add_if_free(sk, on_it, &mut cons)?;
+                        }
+                    } else if !copies.contains_key(&p) && !copies.contains_key(&q) {
+                        copies.insert(p, q);
+                        copies.insert(q, p);
+                        add_if_free(sk, ConstraintKind::Symmetric { p, q, l }, &mut cons)?;
+                    }
+                }
+                if image != source && matches!(sk.curves.get(source).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. })) {
+                    add_if_free(sk, ConstraintKind::Equal { a: source, b: image }, &mut cons)?;
+                }
+            }
+        }
+        // A point tied to its copy keeps it on the line too: both have come to lie there.
+        let stand_in = |q: usize, pos: Vec2| copies.get(&q).copied().or_else(|| on_line(pos).then_some(q));
+        let (made, map) = copy_onto(sk, &cs, &ps, &refl, true, &stand_in, 1.0)?;
         for (o, n) in &map {
-            if o != n {
+            if copies.get(o) == Some(n) {
+                // They are tied already.
+            } else if o != n {
                 cons.push(add_c(sk, ConstraintKind::Symmetric { p: *o, q: *n, l })?);
+            } else if join && sk.constraints.iter().any(|x| matches!(x.kind, ConstraintKind::PointOnCurve { p, c } if p == *o && c == l)) {
+                // Drawn onto the line, or mirrored with an earlier curve: it is held there.
             } else if !sk.curves.get(l).is_some_and(|curve| curve.kind.point_ids().contains(o)) {
                 // A shared endpoint must stay on the mirror line as the source changes.
                 cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: *o, c: l })?);
@@ -7383,6 +7914,90 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     pattern::run(s, p, false)
 }
 
+/// A curve or point of a pattern copy the caller picked, as it stands before a move.
+struct PickedCopy {
+    /// The id the caller picked.
+    picked: String,
+    /// The pattern's originals.
+    originals: String,
+    /// One of the relations that place the copy.
+    relation: String,
+    points: Vec<(usize, Vec2)>,
+    /// A circle's or ellipse's own radius.
+    radius: Option<(usize, f64)>,
+    /// Whether the caller also picked a point this one copies.
+    with_original: bool,
+}
+
+/// The radius a circle or ellipse holds outside its points.
+fn own_radius(sk: &Sketch, c: usize) -> Option<f64> {
+    match sk.curves.get(c)?.kind {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => Some(r),
+        _ => None,
+    }
+}
+
+/// The curves and points of pattern copies among the picked ones, each judged by itself: the copy
+/// of one original can move while the copy of another stays.
+fn picked_copies(sk: &Sketch, (cs, ps): (&[usize], &[usize])) -> Vec<PickedCopy> {
+    if sk.patterns.is_empty() {
+        return Vec::new();
+    }
+    let picked: std::collections::HashSet<&str> = cs
+        .iter()
+        .filter_map(|c| sk.curves.get(*c).map(|x| x.id.as_str()))
+        .chain(ps.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.as_str())))
+        .collect();
+    let named: std::collections::HashSet<usize> = involved_points(sk, cs, ps).into_iter().collect();
+    let curves: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+    let points: std::collections::HashMap<&str, usize> = sk.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
+    let mut out = Vec::new();
+    for pattern in &sk.patterns {
+        for copy in &pattern.instances {
+            // Each point of the copy, with whether the point it copies was picked too.
+            let copied: std::collections::HashMap<usize, bool> = copy
+                .points
+                .iter()
+                .filter_map(|(p, q)| Some((*points.get(q.as_str())?, points.get(p.as_str()).is_some_and(|p| named.contains(p)))))
+                .collect();
+            let mut add = |id: &str, qs: Vec<usize>, radius: Option<(usize, f64)>| {
+                out.push(PickedCopy {
+                    picked: id.to_owned(),
+                    originals: pattern.entities.join("`, `"),
+                    relation: copy.constraints.first().cloned().unwrap_or_default(),
+                    with_original: qs.iter().any(|q| copied.get(q) == Some(&true)),
+                    points: qs.into_iter().filter_map(|q| Some((q, sk.point(q)?))).collect(),
+                    radius,
+                });
+            };
+            for id in copy.curves.iter().filter(|id| picked.contains(id.as_str())) {
+                let Some(&c) = curves.get(id.as_str()) else { continue };
+                let Some(curve) = sk.curves.get(c) else { continue };
+                add(id, curve.kind.point_ids(), own_radius(sk, c).map(|r| (c, r)));
+            }
+            for (_, id) in copy.points.iter().filter(|(_, id)| picked.contains(id.as_str())) {
+                if let Some(&q) = points.get(id.as_str()) {
+                    add(id, vec![q], None);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a move says of the pattern copies it left where their pattern puts them.
+struct StayedCopies {
+    /// The ids the caller picked that stayed.
+    ids: Vec<String>,
+    warning: String,
+}
+
+/// A list of ids for a message, each once, in order.
+fn quoted_ids<'a>(ids: impl Iterator<Item = &'a str>) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    ids.filter(|id| seen.insert(*id)).collect::<Vec<_>>().join("`, `")
+}
+
 /// Why Move, Transform or Scale cannot take a point the sketch holds: a fixed point stays where
 /// it is; a projected one follows its source, so the refusal names the way out, changing the
 /// source or Break Link (#35219).
@@ -7395,8 +8010,31 @@ fn held_point_refusal(x: &solidcraft_sketch::SPoint, cmd: &str) -> crate::Engine
     }
 }
 
-/// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
-fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
+/// Move the points of the entities (in place) through `f`; circle radii scale by `k`. `picked`
+/// is what the caller named: a pattern copy among them that the pattern puts straight back, its
+/// originals left where they are, is not reported as moved. When nothing else picked moves (and
+/// `moved_elsewhere` says no text or 3D curve did) the call is refused; otherwise the rest
+/// moves and the answer names the copies that stayed.
+#[allow(clippy::too_many_arguments)]
+fn transform_in_place(
+    sk: &mut Sketch,
+    cs: &[usize],
+    ps: &[usize],
+    picked: (&[usize], &[usize]),
+    f: &dyn Fn(Vec2) -> Vec2,
+    k: f64,
+    moved_elsewhere: bool,
+    cmd: &str,
+) -> Result<Option<StayedCopies>> {
+    let copies = picked_copies(sk, picked);
+    // Where the picked geometry stands now, to tell afterwards whether any of it moved.
+    let picked_points: Vec<(usize, Vec2)> = if copies.is_empty() {
+        Vec::new()
+    } else {
+        involved_points(sk, picked.0, picked.1).into_iter().filter_map(|q| Some((q, sk.point(q)?))).collect()
+    };
+    let picked_radii: Vec<(usize, f64)> =
+        if copies.is_empty() { Vec::new() } else { picked.0.iter().filter_map(|&c| Some((c, own_radius(sk, c)?))).collect() };
     let mut pts = involved_points(sk, cs, ps);
     // A rounded pattern original's sharp corner is on none of its curves, but its copies follow
     // it: left behind, it would bend them (#34813).
@@ -7439,7 +8077,54 @@ fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Ve
         }
     }
     sk.follow_pattern_seeds();
-    Ok(())
+    let stayed: Vec<&PickedCopy> = copies
+        .iter()
+        .filter(|copy| {
+            let asked = copy.points.iter().any(|&(_, at)| (f(at) - at).len() > TOL) || copy.radius.is_some_and(|(_, r)| (r * k - r).abs() > TOL);
+            let changed = copy.points.iter().any(|&(q, at)| sk.point(q).is_some_and(|now| now.dist(at) > TOL))
+                || copy.radius.is_some_and(|(c, r)| own_radius(sk, c).is_some_and(|now| (now - r).abs() > TOL));
+            // Picked with its original, a point the move leaves alone (a pivot) is not held back.
+            asked && !changed && !copy.with_original
+        })
+        .collect();
+    let Some(first) = stayed.first() else { return Ok(None) };
+    let rest_moved = moved_elsewhere
+        || picked_points.iter().any(|&(q, at)| sk.point(q).is_some_and(|now| now.dist(at) > TOL))
+        || picked_radii.iter().any(|&(c, r)| own_radius(sk, c).is_some_and(|now| (now - r).abs() > TOL));
+    if !rest_moved {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{}` is a pattern copy and stays where its pattern puts it: pick the original (`{}`) instead, or delete the pattern relation `{}` \
+                 to make the copies ordinary geometry",
+                first.picked, first.originals, first.relation
+            ),
+        ));
+    }
+    // One relation frees the copies of one pattern: name one for each pattern that held some back.
+    let relations = {
+        let mut seen = std::collections::BTreeSet::new();
+        stayed.iter().filter(|c| seen.insert(c.originals.as_str())).map(|c| c.relation.as_str()).collect::<Vec<_>>()
+    };
+    let originals = quoted_ids(stayed.iter().map(|c| c.originals.as_str()));
+    let relations = quoted_ids(relations.into_iter());
+    let picked_ids = quoted_ids(stayed.iter().map(|c| c.picked.as_str()));
+    let mut ids: Vec<String> = stayed.iter().map(|c| c.picked.clone()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let (what, relation) = if ids.len() == 1 {
+        ("is a pattern copy and stayed where its pattern puts it", "relation")
+    } else {
+        (
+            "are pattern copies and stayed where their pattern puts them",
+            if stayed.iter().any(|c| c.relation != first.relation) { "relations" } else { "relation" },
+        )
+    };
+    let warning = format!(
+        "`{picked_ids}` {what}; the rest moved. To move the copies too, pick the original (`{originals}`), or delete the pattern {relation} \
+         `{relations}` to make the copies ordinary geometry"
+    );
+    Ok(Some(StayedCopies { ids, warning }))
 }
 
 /// Turn the constraints tied to the sketch axes with geometry rotated by `angle` (radians), when
@@ -7668,6 +8353,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
                     removed_constraints: None,
                     sketch: info,
                     created: None,
+                    warning: None,
                     param_warnings: Vec::new(),
                 },
             );
@@ -7679,6 +8365,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
     let target = if drawn.is_empty() { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let mut released = Vec::new();
     let mut added = Vec::new();
+    let mut warning = None;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, mut ps) =
             if planar.is_empty() && !drawn.is_empty() { (Vec::new(), Vec::new()) } else { entities(sk, &json!({"entities": planar}), cmd)? };
@@ -7762,6 +8449,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok((ids, point_ids(sk, &copies), drawn_ids));
         }
+        let picked = (cs.clone(), ps.clone());
         with_ellipse_axes(sk, &mut cs);
         if z == 0.0 {
             cs.extend(sk.pattern_rounds_of(&cs));
@@ -7775,7 +8463,8 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
-        transform_in_place(sk, &cs, &ps, &f, 1.0, cmd)?;
+        let elsewhere = !text_curves.is_empty() || !moved_drawn.is_empty();
+        let stayed = transform_in_place(sk, &cs, &ps, (&picked.0, &picked.1), &f, 1.0, elsewhere, cmd)?;
         if !sk.sync_group_sources() {
             return Err(bad(cmd, "group pose or size would be out of range"));
         }
@@ -7788,7 +8477,13 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             sk.hold_added(&groups, &before);
         }
         cs.extend(text_curves);
-        Ok((ids_of(sk, &cs), point_ids(sk, &own), Vec::new()))
+        let (mut ids, mut own) = (ids_of(sk, &cs), point_ids(sk, &own));
+        if let Some(stayed) = stayed {
+            ids.retain(|id| !stayed.ids.contains(id));
+            own.retain(|id| !stayed.ids.contains(id));
+            warning = Some(stayed.warning);
+        }
+        Ok((ids, own, Vec::new()))
     })?;
     let (out, moved_points, drawn_copies) = out;
     s.doc_mut().prune_model_params();
@@ -7809,6 +8504,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
                 removed_constraints: None,
                 sketch: info,
                 created: None,
+                warning,
                 param_warnings: Vec::new(),
             },
         );
@@ -7816,7 +8512,17 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
     let curves: Vec<String> = out.into_iter().chain(drawn_copies).chain(moved_ids).collect();
     reply(
         cmd,
-        MoveResult { curves, released, added, promoted: None, removed_constraints: None, sketch: info, created: None, param_warnings: Vec::new() },
+        MoveResult {
+            curves,
+            released,
+            added,
+            promoted: None,
+            removed_constraints: None,
+            sketch: info,
+            created: None,
+            warning,
+            param_warnings: Vec::new(),
+        },
     )
 }
 
@@ -7863,6 +8569,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let t = if p.get("translate").is_some() { req_move2(cmd, p, "translate")? } else { Vec2::ZERO };
     let mut released = Vec::new();
+    let mut warning = None;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, mut ps) = entities(sk, p, cmd)?;
         let c = if p.get("center").is_some() { point_or_ref(sk, p, "center", cmd)? } else { Vec2::ZERO };
@@ -7877,6 +8584,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         if stretched && !links.is_empty() {
             return Err(bad(cmd, "a different width and height cannot keep a text; scale it evenly with `factor`"));
         }
+        let picked = (cs.clone(), ps.clone());
         let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
         // The rounds of a pattern's original go with its lines. A stretch can't keep them round,
@@ -7906,7 +8614,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let axes = stretched_ellipse_axes(sk, &ellipses, &f, cmd)?;
         let places = sk.pattern_round_places(&rounds);
-        transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
+        let stayed = transform_in_place(sk, &cs, &ps, (&picked.0, &picked.1), &f, k, !text_curves.is_empty(), cmd)?;
         place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
         if !sk.sync_group_sources() {
@@ -7931,10 +8639,15 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             sk.remove_points(&lone);
         }
         cs.extend(text_curves);
-        Ok(ids_of(sk, &cs))
+        let mut ids = ids_of(sk, &cs);
+        if let Some(stayed) = stayed {
+            ids.retain(|id| !stayed.ids.contains(id));
+            warning = Some(stayed.warning);
+        }
+        Ok(ids)
     })?;
     s.doc_mut().prune_model_params();
-    reply(cmd, TransformResult { curves: out, released, sketch: info, param_warnings: Vec::new() })
+    reply(cmd, TransformResult { curves: out, released, sketch: info, warning, param_warnings: Vec::new() })
 }
 
 /// A different width and height cannot keep a group's captured shape or a driving dimension
@@ -8236,6 +8949,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.scale";
     let k =
         p.get("factor").and_then(Value::as_f64).filter(|k| scale_in_range(*k)).ok_or_else(|| bad(cmd, scale_problem("factor", p.get("factor"))))?;
+    let mut warning = None;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, mut ps) = entities(sk, p, cmd)?;
         let b = if p.get("base").is_some() { point_or_ref(sk, p, "base", cmd)? } else { Vec2::ZERO };
@@ -8243,6 +8957,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // A text scales from its source, as Transform scales it, instead of its outline points
         // being refused as projected.
         let (links, text_points) = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
+        let picked = (cs.clone(), ps.clone());
         let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
         cs.extend(sk.pattern_rounds_of(&cs));
@@ -8256,7 +8971,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         for link in links {
             text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, 0.0, k, super::sketch_create::TextTarget::InPlace)?);
         }
-        transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
+        let stayed = transform_in_place(sk, &cs, &ps, (&picked.0, &picked.1), &f, k, !text_curves.is_empty(), cmd)?;
         sk.scale_group_lengths(&groups, k)?;
         if !sk.sync_group_sources() {
             return Err(bad(cmd, "group pose or size would be out of range"));
@@ -8267,10 +8982,15 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         release_broken(sk, &held);
         sk.settle_pattern_rounds(&[]).map_err(|e| bad(cmd, e.to_string()))?;
         cs.extend(text_curves);
-        Ok(ids_of(sk, &cs))
+        let mut ids = ids_of(sk, &cs);
+        if let Some(stayed) = stayed {
+            ids.retain(|id| !stayed.ids.contains(id));
+            warning = Some(stayed.warning);
+        }
+        Ok(ids)
     })?;
     s.doc_mut().prune_model_params();
-    reply(cmd, ScaleResult { curves: out, sketch: info, param_warnings: Vec::new() })
+    reply(cmd, ScaleResult { curves: out, sketch: info, warning, param_warnings: Vec::new() })
 }
 
 #[cfg(test)]

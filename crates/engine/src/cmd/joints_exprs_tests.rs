@@ -608,6 +608,41 @@ fn pier_on_the_rocker() -> Session {
     s
 }
 
+/// An edit that makes a loop is refused in a batch too, which leaves a run of edits to be evaluated
+/// later: the step that reads the design fails with the reason, and after the way back to the
+/// run's checkpoint the edit alone is refused.
+#[test]
+fn joint_value_loop_made_by_an_edit_left_for_later_is_refused() {
+    let mut s = pier_on_the_rocker();
+    let pier = s.doc.features.iter().find(|f| f.body_names.iter().any(|b| b == "Pier")).map(|f| f.id).expect("the pier");
+    // 20 mm long, its middle is where the pivot is.
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "20 mm"}));
+    run(&mut s, "timeline.edit", json!({"feature": pier, "set": {"length": "long"}}));
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert!(!s.joint_unsettled_now);
+    let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    let reads_rk = "20 mm + 12 mm * cos(rk)";
+    let edit = json!({"feature": pier, "set": {"length": reads_rk}});
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", edit.clone());
+    s.set_defer_edit_refreshes(false);
+    assert!(s.deferred_dirty(), "the edit is left for later");
+    let e = failure(&mut s, "select.clear", json!({}));
+    assert!(e.contains("`rk` is circular"), "{e}");
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert!(!s.joint_unsettled_now, "the design of the checkpoint settles");
+    let e = failure(&mut s, "timeline.edit", edit);
+    assert!(e.contains("`rk` is circular"), "{e}");
+    // A parameter's change is not left for later: what it gives hangs on the joint's value.
+    s.set_defer_edit_refreshes(true);
+    let e = failure(&mut s, "parameters.change", json!({"name": "long", "expression": reads_rk}));
+    s.set_defer_edit_refreshes(false);
+    assert!(e.contains("`rk` is circular"), "{e}");
+    assert!(!s.deferred_dirty() && !s.joint_unsettled_now);
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "the design is as it was");
+}
+
 /// A refused loop leaves the undo and redo steps as they were.
 #[test]
 fn joint_value_refused_loop_keeps_the_undo_and_redo_steps() {

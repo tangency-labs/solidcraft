@@ -3,8 +3,10 @@ use super::*;
 
 mod bridge_panel;
 mod circular_panel;
+mod curve_panel;
 mod face_points_panel;
 mod interpolate_panel;
+mod merge_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
@@ -20,6 +22,7 @@ pub(super) enum Mode {
     AddFace,
     Bridge,
     Collapse,
+    EditCurve,
     EraseFill,
     Extrude,
     Fill,
@@ -28,6 +31,7 @@ pub(super) enum Mode {
     MakeCircular,
     MakeSymmetric,
     Match,
+    MergeEdge,
     Pipe,
     Pull,
     Revolve,
@@ -44,6 +48,7 @@ impl Mode {
             Self::AddFace => "forms.prototype.add_face",
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
+            Self::EditCurve => "forms.edit_curve.title",
             Self::EraseFill => "forms.prototype.erase_and_fill",
             Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
@@ -52,6 +57,7 @@ impl Mode {
             Self::MakeCircular => "forms.circular.make_circular",
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
             Self::Match => "forms.prototype.match",
+            Self::MergeEdge => "forms.merge_edge.merge_edge",
             Self::Pipe => "cmd.form.pipe",
             Self::Pull => "forms.pull.pull",
             Self::Revolve => "cmd.form.revolve",
@@ -76,7 +82,23 @@ struct Pending {
 struct OtherForm {
     label: String,
     target: solidcraft_engine::schema::forms_prototype::FormObject,
+    /// The openings it can join at.
     openings: Vec<Vec<usize>>,
+    /// Whether that is its matched opening alone.
+    matched: bool,
+}
+impl OtherForm {
+    /// The Form as a command names it.
+    fn object(&self) -> serde_json::Value {
+        form_object(self.target)
+    }
+    /// The feature of a saved Form, which the view shows beside the edited one. A staged part has none.
+    fn feature(&self) -> Option<u64> {
+        match self.target {
+            solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature } => Some(feature),
+            solidcraft_engine::schema::forms_prototype::FormObject::Draft { .. } => None,
+        }
+    }
 }
 #[derive(Clone, Copy)]
 enum FillChoices {
@@ -101,8 +123,10 @@ pub(super) struct State {
     pipe: Option<pipe_panel::Inputs>,
     mirror: Option<mirror_panel::Inputs>,
     circular: Option<circular_panel::Inputs>,
+    merge: Option<merge_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
+    curve: Option<curve_panel::Inputs>,
     /// Add face's picked points, in order around the new face.
     face_points: Vec<usize>,
     bridge: Option<bridge_panel::Inputs>,
@@ -184,6 +208,7 @@ pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
         "fill_hole" => Some(Mode::Fill),
         "bridge" => Some(Mode::Bridge),
         "weld" => Some(Mode::Weld),
+        "merge_edge" => Some(Mode::MergeEdge),
         "unweld" => Some(Mode::Unweld),
         "collapse" => Some(Mode::Collapse),
         "erase_and_fill" => Some(Mode::EraseFill),
@@ -195,7 +220,8 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
-    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull)) {
+    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull))
+    {
         return Some("forms.prototype.surface_fixed_grid");
     }
     if form.matching.is_some() && mode == Some(Mode::Interpolate) {
@@ -228,7 +254,7 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Thicken | Mode::Weld)) {
+    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Thicken | Mode::Weld | Mode::MergeEdge)) {
         return Some("forms.prototype.base_tool_required");
     }
     if mode == Some(Mode::AddFace) && form.matching.is_some() {
@@ -288,8 +314,13 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
+    if matches!(mode, Mode::EditCurve | Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull)
+        && surface::cap_selected(app)
+    {
         return Some("forms.fill.cap_rim_editing");
+    }
+    if mode == Mode::EditCurve && curve_panel::Inputs::new(form, &tool_selection(app, mode).0).is_none() {
+        return Some("forms.edit_curve.select_chain");
     }
     if mode == Mode::Fill
         && form.hierarchy.is_some()
@@ -317,6 +348,10 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
     if mode == Mode::Unweld && (controls::source_closed(app) == Some(false) || tool_selection(app, mode).0.is_empty()) {
         return Some("forms.prototype.unweld_seam_required");
     }
+    // Which rims the edges lie on is worked out when the tool starts.
+    if mode == Mode::MergeEdge && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
+        return Some("forms.merge_edge.select_rims");
+    }
     None
 }
 pub(super) fn topology_unavailable(app: &SolveApp, tool: &str) -> Option<&'static str> {
@@ -341,7 +376,13 @@ pub(super) fn topology_unavailable(app: &SolveApp, tool: &str) -> Option<&'stati
     {
         return Some("forms.fill.cap_topology_unavailable");
     }
-    if tool == "delete_edges" && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
+    if tool == "spin_edge" && form.hierarchy.is_some() {
+        return Some("forms.prototype.base_tool_required");
+    }
+    if tool == "spin_edge" && form.matching.is_some() {
+        return Some("forms.symmetry.detach_match");
+    }
+    if matches!(tool, "delete_edges" | "spin_edge") && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
         return Some("forms.prototype.select_edges_for_tool");
     }
     if tool == "delete_points" && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Vertex(_))) {
@@ -400,6 +441,15 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
             return;
         }
     };
+    let merge = match (mode == Mode::MergeEdge).then(|| merge_panel::Inputs::new(app)).transpose() {
+        Ok(inputs) => inputs,
+        Err(reason) => {
+            app.set_status(app.tr_by_id(reason).to_owned(), true);
+            return;
+        }
+    };
+    // One selected run can merge with another Form.
+    let merge_across = merge.as_ref().is_some_and(merge_panel::Inputs::one_run);
     let (direction, controls) = controls::projection_settings(app);
     let (edges, faces) = tool_selection(app, mode);
     let first_openings = if mode == Mode::Match {
@@ -463,17 +513,30 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
             })
         })
         .unwrap_or(0);
+    // The openings another Form can join at, none when the commands refuse it: a refined Form, and
+    // a Form Surface, which has no body of its own to replace on Finish. A Form with a matched
+    // opening joins only there, since the match is lost with it: Weld closes the opening, and
+    // Merge Edge does when the run is a whole opening with as many edges.
+    let joins_at = |definition: &solidcraft_engine::doc::forms::Definition| {
+        if definition.hierarchy.is_some() || definition.profile.is_some() {
+            return Vec::new();
+        }
+        match definition.matched_opening() {
+            Ok(None) => definition.cage.boundary_loops().unwrap_or_default(),
+            Ok(Some(matched)) if merge.as_ref().is_none_or(|inputs| inputs.whole_opening() == Some(matched.len())) => vec![matched],
+            _ => Vec::new(),
+        }
+    };
     let mut other_forms = Vec::new();
-    if mode == Mode::Weld {
+    if mode == Mode::Weld || merge_across {
         for (&id, part) in &form.parts {
-            if let Ok(openings) = part.definition.cage.boundary_loops()
-                && !openings.is_empty()
-                && part.definition.hierarchy.is_none()
-            {
+            let openings = joins_at(&part.definition);
+            if !openings.is_empty() {
                 other_forms.push(OtherForm {
                     label: part.name.clone(),
                     target: solidcraft_engine::schema::forms_prototype::FormObject::Draft { part: id },
                     openings,
+                    matched: part.definition.matching.is_some(),
                 });
             }
         }
@@ -482,20 +545,24 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
                 continue;
             }
             if let solidcraft_engine::doc::FeatureKind::Form { definition, operation: solidcraft_engine::doc::Operation::NewBody, .. } = &feature.kind
-                && definition.hierarchy.is_none()
-                && let Ok(openings) = definition.cage.boundary_loops()
+                && let openings = joins_at(definition)
                 && !openings.is_empty()
             {
                 other_forms.push(OtherForm {
                     label: feature.name.clone(),
                     target: solidcraft_engine::schema::forms_prototype::FormObject::Feature { feature: feature.id },
                     openings,
+                    matched: definition.matching.is_some(),
                 });
             }
         }
         // Weld by distance joins this Form's own rims too, so it needs only an opening here.
         if first_openings.is_empty() {
             app.set_status(tr!(app, "forms.weld.opening_required").to_owned(), true);
+            return;
+        }
+        if other_forms.is_empty() && merge.as_ref().is_some_and(|inputs| !inputs.folds()) {
+            app.set_status(tr!(app, "forms.merge_edge.other_required").to_owned(), true);
             return;
         }
     }
@@ -505,10 +572,12 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         pipe: mode.curve_source().then(|| pipe_panel::Inputs::new(app, mode)),
         mirror: (mode == Mode::MakeSymmetric).then(|| mirror_panel::Inputs::new(app)),
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
+        merge,
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
+        curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
-        bridge: (mode == Mode::Bridge).then(bridge_panel::Inputs::new),
+        bridge: (mode == Mode::Bridge).then(|| bridge_panel::Inputs::new(&first_openings, &edges, local_bridge)),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
         match_adjacent: usize::from(form.matching.as_ref().map_or(app.preferences.forms_match_adjacent, |m| m.adjacent_faces)),
@@ -603,8 +672,14 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     if state.mode == Mode::Interpolate {
         return Ok(interpolate_panel::params(state));
     }
+    if state.mode == Mode::EditCurve {
+        return curve_panel::params(app, state);
+    }
     if state.mode == Mode::AddFace {
         return face_points_panel::params(state);
+    }
+    if state.mode == Mode::MergeEdge {
+        return merge_panel::params(app, state);
     }
     if state.mode == Mode::Surface {
         let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.surface_required").to_owned())?;
@@ -726,6 +801,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Bridge {
         let (segments, offset, blend) = bridge_panel::fields(app, state)?;
+        if bridge_panel::picked(state) {
+            return Ok(json!({"topology":{"tool":"bridge","picked":true,"edges":state.edges,"segments":segments,"blend":blend}}));
+        }
         topology["segments"] = json!(segments);
         topology["offset"] = json!(offset);
         topology["blend"] = json!(blend);
@@ -893,8 +971,14 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Interpolate {
         interpolate_panel::show(app, ui, state);
     }
+    if state.mode == Mode::EditCurve {
+        curve_panel::show(app, ui, state);
+    }
     if state.mode == Mode::AddFace {
         face_points_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::MergeEdge {
+        merge_panel::show(app, ui, state);
     }
     if state.mode == Mode::Pull {
         pull_panel::show(app, ui, state);
@@ -1126,6 +1210,10 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     let now = ui.input(|i| i.time);
     let request = params(app, state);
     update_request(state, request, now);
+    // A handle on its way with the pointer is no typing: its preview follows at once.
+    if curve_panel::dragging(state) {
+        state.deadline = now;
+    }
     if state.mode == Mode::AddFace {
         face_points_panel::drop_stale_preview(app, state);
     }
@@ -1179,6 +1267,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
+    if state.mode == Mode::EditCurve {
+        curve_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
     if state.mode.curve_source() {
         pipe_panel::overlay(app, ui, proj, &state);
         if !pipe_panel::cad(&state) {
@@ -1200,7 +1293,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
                 .filter_map(|(i, entry)| {
                     let body = entry.name.as_ref()?;
                     let source = state.supports.iter().position(|(name, _)| name == body)?;
-                    let (distance, Some(face)) = entry.index.as_ref()?.face_hit(&entry.mesh, origin, direction)? else { return None };
+                    let (distance, Some(face)) =
+                        super::surface::kept_hit(&crate::viewport::section_planes(app), entry.index.as_ref()?, &entry.mesh, origin, direction)?
+                    else {
+                        return None;
+                    };
                     let face = face as usize;
                     Some((distance, i, source, face))
                 })
@@ -1303,10 +1400,10 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
         }
     }
 }
-/// What a preview's reply tells about the tool's result, for the tools that show it: Pull and
-/// Interpolate.
+/// What a preview's reply tells about the tool's result, for the tools that show it: Pull,
+/// Interpolate, Merge Edge and Weld's result, the curve of Edit by Curve.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
-    ["pull", "interpolate", "weld"].into_iter().find_map(|key| reply.get(key).cloned())
+    ["pull", "interpolate", "merge_edge", "weld", "edit_curve"].into_iter().find_map(|key| reply.get(key).cloned())
 }
 /// The report of the preview on screen; none while its inputs are not the panel's.
 fn shown_report(state: &State) -> Option<&serde_json::Value> {
@@ -1320,6 +1417,11 @@ fn show_lines(ui: &mut egui::Ui, lines: Vec<(String, bool)>) {
         let color = if good { tokens.text } else { tokens.warning };
         ui.add(egui::Label::new(egui::RichText::new(line).color(color)).wrap());
     }
+}
+/// The pointer is on something of the open tool that a press takes hold of (a handle of Edit
+/// by Curve), so the press does not turn the view.
+pub(super) fn owns_pointer(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| curve_panel::owns_pointer(state, proj, pos))
 }
 fn can_apply(state: &State) -> bool {
     state.pending.is_none() && state.desired.is_some() && state.desired == state.applied && state.error.is_none()
@@ -1353,7 +1455,7 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
         let wake = ctx.clone();
         let params = given.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        match std::thread::Builder::new().name("form-tool-preview".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-tool-preview").spawn(move || {
             let _permit = permit;
             let result = copy.compute_commands(&[("form.prototype.tool.preview".into(), params)], None).map_err(|e| e.to_string());
             let _ = tx.send(result);

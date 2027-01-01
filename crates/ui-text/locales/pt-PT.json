@@ -1,5 +1,5 @@
 {
-  "nav.free_orbit.snap_help": "O rato e o rato 3D rodam através de ambos os polos e preservam o rolamento. Mantenha Shift premido durante uma órbita por arrastamento para atrair a direção da vista e o rolamento.",
+  "nav.free_orbit.snap_help": "O rato roda através de ambos os polos e preserva o rolamento. O rato 3D segue esta definição, a menos que escolha outro estilo de órbita na sua própria página. Mantenha Shift premido durante uma órbita por arrastamento para atrair a direção da vista e o rolamento.",
   "nav.free_orbit_upright.help": "Arrastar o rato para os lados roda o modelo em torno do eixo vertical do mundo; arrastar para cima e para baixo inclina-o por cima do topo sem limite.",
   "nav.free_orbit_upright.label": "Rodar em torno do eixo vertical",
   "nav.touchpad.help": "Mantenha Shift premido e mova o ponteiro para fazer panorâmica; mantenha Alt/Option premido e mova-o para orbitar. Não é necessário nenhum botão do rato. O deslocamento vertical faz zoom.",

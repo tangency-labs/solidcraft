@@ -380,6 +380,77 @@ fn a_spline_wall_the_end_meets_twice_keeps_its_lip() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The turned part of #44991, a full turn: its wall falls 0.0106 mm from the flat end's edge and rises
+/// again to a crest 0.976 mm past it. Moved out by less than the groove is deep, the wall met the end's
+/// plane without length at the end's own edge, and the meeting past the crest was taken: the crest was cut
+/// away without a message (7623.610 at 0.004). Those moves are refused and the part stays as it was; a
+/// shorter or a longer move is built as before.
+#[test]
+fn a_turned_wall_moved_out_less_than_its_groove_is_deep_is_refused_and_the_part_kept() {
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[10, 0], [12, -0.3], [13, 6], [17, -10]], "connect": false}));
+        for line in [[[17, -10], [0, -10]], [[0, -10], [0, 0]], [[0, 0], [10, 0]]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
+        s
+    };
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        (m["total"]["volume_mm3"].as_f64().unwrap(), m["total"]["faces"].as_u64())
+    };
+    let wall = json!({"faces": [[-13.384, 0, -0.3456]]});
+    let moved = |d: f64| {
+        let mut params = wall.clone();
+        params["distance"] = json!(d);
+        params
+    };
+    for d in [0.001, 0.004, 0.005] {
+        let mut s = part();
+        let before = measured(&mut s);
+        assert!((before.0 - 7_764.658_675).abs() < 1e-4 && before.1 == Some(3), "{before:?}");
+        match s.execute("solid.offset_face", &moved(d)) {
+            Ok(done) => panic!("by {d}: built, {:?}: {done}", measured(&mut s)),
+            Err(e) => assert!(e.to_string().contains("meet nowhere near their edge"), "by {d}: {e}"),
+        }
+        let after = measured(&mut s);
+        assert!((after.0 - 7_764.658_675).abs() < 1e-4 && after.1 == Some(3), "by {d}: {after:?}");
+    }
+    for (d, want) in [(0.0006, 7_765.470_256), (0.006, 7_772.769_665)] {
+        let mut s = part();
+        run(&mut s, "solid.offset_face", moved(d));
+        let after = measured(&mut s);
+        assert!((after.0 - want).abs() < 1e-3 && after.1 == Some(3), "by {d}: {after:?}, not {want}");
+    }
+}
+
+/// The turned part of #40027, drawn the other way up. Its wall moved in, the groove beside the flat end
+/// gets wider: the wall meets the end's plane nearer the axis (at 8.487 by 0.2 and 6.217 by 0.5, from 10),
+/// and on the groove's far side at 11.170 and 11.794, where it crosses the plane the other way. The far
+/// side is the nearer of the two to the end's old edge, but on the other side of it. 0.79.0 took it to lie
+/// before the right meeting and refused the move; 0.78.0 built it. The volumes are pi times the integral of
+/// the moved wall's radius squared, from the meeting nearer the axis.
+#[test]
+fn a_turned_wall_moved_in_past_its_grooves_far_side_is_built() {
+    for (d, want) in [(-0.2, 8_511.725_496), (-0.5, 8_032.802_749)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[18, 0], [13.5, -17], [13, -9.6], [10, -10]], "connect": false}));
+        for line in [[[10, -10], [0, -10]], [[0, -10], [0, 0]], [[0, 0], [18, 0]]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[-15.018112, 0, 9.2479744]], "distance": d}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - want).abs() < 1e-3 && m["total"]["faces"].as_u64() == Some(3), "by {d}: {m}, not {want}");
+    }
+}
+
 /// Three more parts whose wall leans over the moved end by 0.0024, 0.0093 and 0.0198 mm. Two moves in
 /// give the volume of one, or the second is refused. The volumes are half the turn times the integral of
 /// the radius squared round the wall's circle, from the inside of the lip; from its far side they would
@@ -475,4 +546,108 @@ fn an_end_beside_a_spline_wall_moved_in_and_part_way_back_is_one_move() {
     };
     let (two, one) = (made(&[-0.230_427, 0.022_052]), made(&[-0.208_375]));
     assert!((two - one).abs() < 1e-9 * one, "{two} against {one}");
+}
+
+/// The full turn of tangency-labs/solidcraft#41154: its wall is an arc only 0.00002 mm off straight
+/// over its 6.1 mm, the arc of a circle of some 223 m whose centre lies past the axis.
+const NEARLY_STRAIGHT: [f64; 4] = [18.760_948, 18.561_389_973_154_988, 18.361_79, 6.097_183];
+
+/// Its volume with the end at the arc's start moved out by `down` and the other by `up`: the integral
+/// of the radius squared from `down` before the arc's start to `up` past its end, the last stretch that
+/// of the same arc read from its end ([`below`] of the arc turned round).
+fn nearly_straight_moved_out(down: f64, up: f64) -> f64 {
+    let [r0, rm, r1, h] = NEARLY_STRAIGHT;
+    let turned_round = [r1, rm, r0, h];
+    below(NEARLY_STRAIGHT, 360.0, -down) + below(turned_round, 360.0, -up) - below(turned_round, 360.0, 0.0)
+}
+
+/// tangency-labs/solidcraft#41154: both ends of the nearly straight wall move out, by 1.396138 and
+/// 0.007336, with both commands, and the wall carries on round its arc (8158.673070 mm³; run on
+/// straight, 0.00024 mm³ more). Read off the wall about the axis, the arc missed the wall's own ends
+/// by 4e-8 mm and its circle 1.4 mm past them by 1.2e-7 mm, more than the 1e-7 mm a wall carried on is
+/// held to: the wall was carried on only 0.7 mm, short of the moved end, and the move was refused.
+#[test]
+fn a_nearly_straight_walls_ends_move_out_round_its_arc() {
+    let (down, up) = (1.396_138, 0.007_336);
+    let want = nearly_straight_moved_out(down, up);
+    for command in ["solid.offset_face", "solid.transform_face"] {
+        let mut s = revolved(NEARLY_STRAIGHT, 360.0);
+        for (z, d) in [(0.0, -down), (NEARLY_STRAIGHT[3], up)] {
+            let at = json!([9.0, 0, z]);
+            let params = if command == "solid.offset_face" {
+                json!({"faces": [at], "distance": d.abs()})
+            } else {
+                json!({"face": at, "translate": [0, 0, d]})
+            };
+            run(&mut s, command, params);
+        }
+        let volume = volume(&mut s);
+        assert!((volume - want).abs() < 1e-9 * want, "{command}: {volume} against {want}");
+    }
+}
+
+/// `transform-face-nearly-straight-wall-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run
+/// --save`): [`a_nearly_straight_walls_ends_move_out_round_its_arc`] with Transform Face, its wall run
+/// on straight (0.00024 mm³ more). Opened, it is shown as saved; rebuilt, the first move is not refused
+/// and the wall carries on round its arc.
+#[test]
+fn a_nearly_straight_wall_0_73_0_moved_out_rebuilds_round_its_arc() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-nearly-straight-wall-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 8_158.673_312_603) < 1e-9, "shown as 0.73.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{said}: {:?}", s.model.results);
+    let want = nearly_straight_moved_out(1.396_138, 0.007_336);
+    assert!(rel(volume(&mut s), want) < 1e-9, "{said}: the rebuild: {} against {want}", volume(&mut s));
+}
+
+/// A cone cut flat at both ends, with a hole along its axis's direction that breaks through its side over
+/// the cone's seam and is whole at the bottom. Its wall and the cone's are moved in together, so that it
+/// breaks through at the bottom too and the edge between the two walls falls into two. Which half goes with
+/// which piece is told by the way the walls cross (#39008), but where each ends only once the bottom's rims
+/// have moved: a half taken before that made the move be refused, though 0.73.0 built it. The volumes are
+/// the disc less the lens it shares with the hole, integrated over the height.
+#[test]
+fn a_hole_that_breaks_through_a_cones_seam_all_the_way_once_both_walls_move_is_kept() {
+    // the cone's radii at -20 and 20, the flats' heights, the hole's middle and radius, the move and the volume
+    let parts: [([f64; 2], [f64; 2], [f64; 2], f64, f64, f64); 2] = [
+        ([33.18, 6.82], [-7.137, 7.21], [15.169, 0.0], 7.141, -1.596, 12_801.457733),
+        ([27.923, 12.077], [-2.452, 6.984], [15.556, 4.159], 4.505, -1.544, 8_398.743532),
+    ];
+    for ([low, high], [bottom, top], at, radius, by, want) in parts {
+        let mut s = Session::default();
+        run(&mut s, "solid.cone", json!({"base": [0, 0, -20], "axis": [0, 0, 1], "radius": low, "top_radius": high, "height": 40, "body_name": "B"}));
+        for z in [top, bottom - 120.0] {
+            run(&mut s, "solid.box", json!({"corner": [-60, -60, z], "length": 120, "width": 120, "height": 120, "operation": "cut"}));
+        }
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [at[0], at[1], bottom - 20.0], "axis": [0, 0, 1], "radius": radius, "height": 120, "operation": "cut"}),
+        );
+        let (z, far) = (0.5 * (bottom + top), at[0].det_hypot(at[1]));
+        let away = low + (high - low) * (z + 20.0) / 40.0;
+        let on = |r: f64| [at[0] / far * r, at[1] / far * r, z];
+        run(&mut s, "solid.offset_face", json!({"body": "B", "faces": [on(far - radius), on(-away)], "distance": by}));
+        assert!(rel(volume(&mut s), want) < 1e-9, "{}, not {want}", volume(&mut s));
+    }
+}
+
+/// The hole's wall alone moved out, by 0.1. The short piece of the edge between the seam and the top closes
+/// to nothing on the way, its ends then in either order to rounding. It was taken for the rest of the loop
+/// round the hole, and the move refused at every distance, though 0.73.0 built it.
+#[test]
+fn a_hole_over_a_cones_seam_is_widened_past_the_corner_beside_the_seam() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"base": [0, 0, -6], "axis": [0, 0, 1], "radius": 7, "top_radius": 5, "height": 12, "body_name": "B"}));
+    for z in [3.5, -122.0] {
+        run(&mut s, "solid.box", json!({"corner": [-60, -60, z], "length": 120, "width": 120, "height": 120, "operation": "cut"}));
+    }
+    run(&mut s, "solid.cylinder", json!({"base": [6, -0.4, -22], "axis": [0, 0, 1], "radius": 0.7, "height": 120, "operation": "cut"}));
+    let far = 6f64.det_hypot(0.4);
+    let on = [6.0 * (1.0 - 0.7 / far), -0.4 * (1.0 - 0.7 / far), 0.75];
+    run(&mut s, "solid.offset_face", json!({"body": "B", "faces": [on], "distance": -0.1}));
+    let want = 593.333_979_708_6;
+    assert!(rel(volume(&mut s), want) < 1e-9, "{}, not {want}", volume(&mut s));
 }

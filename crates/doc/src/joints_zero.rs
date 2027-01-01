@@ -17,7 +17,7 @@ use crate::motion::TraceMotion;
 use crate::{DocError, Document, Feature, FeatureKind, ModelState, ParamUser, Result};
 
 /// The number of a joint that takes up a shift of one of its values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Holder {
     OffsetX,
     OffsetY,
@@ -45,11 +45,12 @@ struct Shift {
     angle: bool,
 }
 
-/// How far the number of each joint value went down since the design was opened, by joint and value
-/// (radians, mm). It says how two states of one design number the same position, and is no part of
+/// How far the number of each joint value went down since the design was opened, by joint and by the
+/// number that took it up (radians, mm): a value has another index once the joint changes its type,
+/// and the joint's offset and angle stay. It says how two states of one design number the same position, and is no part of
 /// what the design holds: two designs that differ in it alone are equal.
 #[derive(Clone, Debug, Default)]
-pub struct ZeroShifts(BTreeMap<(u64, usize), f64>);
+pub struct ZeroShifts(BTreeMap<(u64, Holder), f64>);
 
 impl PartialEq for ZeroShifts {
     fn eq(&self, _: &Self) -> bool {
@@ -158,17 +159,19 @@ impl Shift {
         }
     }
 
-    /// The joint: its number that holds the value goes up as the value goes down.
+    /// The joint: its number that holds the value goes up as the value goes down. The angle of a
+    /// joint that turns the other way goes down with it.
     fn joint(&self, j: &mut Joint, at: Holder) {
+        let up = if at == Holder::Angle && j.turns_back() { -self.by } else { self.by };
         let (number, expr) = match at {
             Holder::OffsetX => (&mut j.offset_xy[0], &mut j.exprs.offset_x),
             Holder::OffsetY => (&mut j.offset_xy[1], &mut j.exprs.offset_y),
             Holder::Offset => (&mut j.offset, &mut j.exprs.offset),
             Holder::Angle => (&mut j.angle, &mut j.exprs.angle),
         };
-        *number += self.by;
+        *number += up;
         if let Some(e) = expr {
-            *e = shifted_expression(e, shown(self.by, self.angle), self.angle);
+            *e = shifted_expression(e, shown(up, self.angle), self.angle);
         } else if self.angle && number.abs() > PI {
             // The same place, as a number a person can read.
             *number = (*number + PI).rem_euclid(TAU) - PI;
@@ -244,12 +247,49 @@ fn shift_views(drawing: &mut Arc<Drawing>, shift: &Shift) -> Vec<u64> {
 }
 
 /// Whether two positions are one but for the rounding of a shift there and back.
-fn same_pose(a: &Pose, b: &Pose) -> bool {
+pub(crate) fn same_pose(a: &Pose, b: &Pose) -> bool {
     let (Pose::Joints(a), Pose::Joints(b)) = (a, b) else { return a == b };
     let same = |a: &JointPose, b: &JointPose| {
         a.joint == b.joint && a.values.len() == b.values.len() && a.values.iter().zip(&b.values).all(|(x, y)| (x - y).abs() < 1e-9)
     };
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| same(a, b))
+}
+
+/// [`same_pose`] for each of two lists of overlays.
+pub(crate) fn same_poses(a: &[Pose], b: &[Pose]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_pose(a, b))
+}
+
+/// `drawing` with the numbers of its views' positions shifted; `None` when none changes. `theirs`
+/// is the drawing as the design with the new zeros has it: a number that comes back to the one
+/// there is that one, without rounding, so an undo leaves the drawing as it was. With `carried` the
+/// positions equal to the ones there have been taken from it already, and stay.
+fn shifted_drawing(drawing: &Drawing, shifts: &[Shift], theirs: Option<&Drawing>, carried: bool) -> Option<Drawing> {
+    let mut out = Arc::new(drawing.clone());
+    let mut changed = false;
+    for shift in shifts {
+        changed |= !shift_views(&mut out, shift).is_empty();
+    }
+    if !changed {
+        return None;
+    }
+    let mut out = Arc::unwrap_or_clone(out);
+    for v in &mut out.views {
+        let Some(was) = theirs.and_then(|d| d.view(v.id)) else { continue };
+        let before = drawing.view(v.id).filter(|_| carried);
+        let v = Arc::make_mut(v);
+        if let (Some(a), Some(b)) = (&v.settings.pose, &was.settings.pose)
+            && (same_pose(a, b) || before.is_some_and(|d| d.settings.pose == was.settings.pose))
+        {
+            v.settings.pose.clone_from(&was.settings.pose);
+        }
+        if let (Some(a), Some(b)) = (&v.settings.overlays, &was.settings.overlays)
+            && (same_poses(a, b) || before.is_some_and(|d| d.settings.overlays == was.settings.overlays))
+        {
+            v.settings.overlays.clone_from(&was.settings.overlays);
+        }
+    }
+    Some(out)
 }
 
 /// [`Document::shift_joint_zero`] for values (and the expressions they follow) kept outside the
@@ -428,7 +468,7 @@ impl Document {
             let views = shift_views(d, &shift);
             done.views.extend(views.into_iter().map(|v| (d.id, v)));
         }
-        *next.assembly.zeros.0.entry((joint, index)).or_default() += by;
+        *next.assembly.zeros.0.entry((joint, at)).or_default() += by;
         *self = next;
         Ok(done)
     }
@@ -520,46 +560,42 @@ impl Document {
         }
     }
 
-    /// `drawing`, taken from this state of the design, with its views' positions numbered from the
-    /// joint zeros of `other`, another state of it: they stay the same positions. For undo and
-    /// redo, which keep one part's history apart from the other's. `None` when none changes.
-    pub fn drawing_at_zeros(&self, drawing: &Drawing, other: &Document) -> Option<Drawing> {
+    /// The joint values that `other`, another state of this design, numbers from another zero:
+    /// the ones a view's position holds already here, by their index here, and the ones it gets
+    /// with the type the joint has there, by their index there.
+    fn zero_changes(&self, other: &Document) -> (Vec<Shift>, Vec<Shift>) {
         let (from, to) = (&self.assembly.zeros.0, &other.assembly.zeros.0);
-        let values: BTreeSet<(u64, usize)> = from.keys().chain(to.keys()).copied().collect();
-        let at = |zeros: &BTreeMap<(u64, usize), f64>, value: &(u64, usize)| zeros.get(value).copied().unwrap_or(0.0);
-        // Views save plain numbers, which shift alike for an angle and a distance.
-        let shifts = values.iter().map(|v| Shift { joint: v.0, index: v.1, by: at(to, v) - at(from, v), angle: false });
-        let shifts: Vec<Shift> = shifts.filter(|s| s.by.abs() > 1e-12).collect();
-        if shifts.is_empty() {
-            return None;
-        }
-        let mut out = Arc::new(drawing.clone());
-        let mut changed = false;
-        for shift in &shifts {
-            changed |= !shift_views(&mut out, shift).is_empty();
-        }
-        if !changed {
-            return None;
-        }
-        let mut out = Arc::unwrap_or_clone(out);
-        // A number that comes back to the one `other` has is that one, without rounding, so an
-        // undo leaves the drawing as it was.
-        let theirs = other.drawing(out.id);
-        for v in &mut out.views {
-            let Some(was) = theirs.and_then(|d| d.view(v.id)) else { continue };
-            let v = Arc::make_mut(v);
-            if let (Some(a), Some(b)) = (&v.settings.pose, &was.settings.pose)
-                && same_pose(a, b)
-            {
-                v.settings.pose.clone_from(&was.settings.pose);
+        let (mut held, mut new) = (Vec::new(), Vec::new());
+        let values: BTreeSet<(u64, Holder)> = from.keys().chain(to.keys()).copied().collect();
+        for (joint, at) in values {
+            let number = |zeros: &BTreeMap<(u64, Holder), f64>| zeros.get(&(joint, at)).copied().unwrap_or(0.0);
+            let by = number(to) - number(from);
+            if by.abs() <= 1e-12 {
+                continue;
             }
-            if let (Some(a), Some(b)) = (&v.settings.overlays, &was.settings.overlays)
-                && a.len() == b.len()
-                && a.iter().zip(b.iter()).all(|(a, b)| same_pose(a, b))
-            {
-                v.settings.overlays.clone_from(&was.settings.overlays);
+            let kind = |d: &Document| d.assembly.joints.iter().find(|j| j.id == joint).map(|j| j.kind);
+            let (Some(was), Some(now)) = (kind(self).or_else(|| kind(other)), kind(other).or_else(|| kind(self))) else { continue };
+            let index = |kind: JointKind| (0..kind.dofs().len()).find(|i| holder(kind, *i) == Some(at));
+            // Views save plain numbers, which shift alike for an angle and a distance.
+            let shift = |index| Shift { joint, index, by, angle: false };
+            match index(was).filter(|i| was.value_in(now, *i).is_some()) {
+                Some(i) => held.push(shift(i)),
+                None => new.extend(index(now).map(shift)),
             }
         }
-        Some(out)
+        (held, new)
+    }
+
+    /// `drawing`, taken from this state of the design, with its views' positions as the joints of
+    /// `other`, another state of it, read them: in the types they have there
+    /// ([`Document::drawing_as_jointed_in`]) and numbered from the zeros they have there, so they
+    /// stay the same positions. For undo and redo, which keep one part's history apart from the
+    /// other's. `None` when none changes.
+    pub fn drawing_as_posed_in(&self, drawing: &Drawing, other: &Document) -> Option<Drawing> {
+        let (held, new) = self.zero_changes(other);
+        let theirs = other.drawing(drawing.id).map(|d| &**d);
+        let out = shifted_drawing(drawing, &held, theirs, false);
+        let out = self.drawing_as_jointed_in(out.as_ref().unwrap_or(drawing), other, theirs).or(out);
+        shifted_drawing(out.as_ref().unwrap_or(drawing), &new, theirs, true).or(out)
     }
 }

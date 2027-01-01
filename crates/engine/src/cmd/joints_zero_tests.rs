@@ -118,6 +118,39 @@ fn each_type_keeps_its_part_and_its_reach() {
     }
 }
 
+/// A hinge that turns the other way (`reverse`, #33564) keeps its part and its reach too, with its
+/// angle a number or an expression.
+#[test]
+fn a_reversed_hinge_keeps_its_part_and_its_reach() {
+    for typed in [false, true] {
+        for flip in [false, true] {
+            let mut plain = arm_at("revolute", flip, &[("lean", "25 deg".to_string())], None);
+            run(&mut plain, "joint.edit", json!({"joint": "J", "reverse": true}));
+            if typed {
+                run(&mut plain, "joint.edit", json!({"joint": "J", "angle": "lean"}));
+            }
+            run(&mut plain, "joint.limits", json!({"joint": "J", "min": -10, "max": 170}));
+            run(&mut plain, "joint.drive", json!({"joint": "J", "value": 30}));
+            let mut zeroed = plain.scratch();
+            let what = format!("flip {flip}, typed {typed}");
+            run(&mut zeroed, "joint.set_zero", json!({"joint": "J", "to": 5}));
+            assert!(near(listed(&mut zeroed, "J", 0).0, 5.0), "{what}");
+            same_places(&plain, &zeroed, &what);
+            for asked in [-500.0, 500.0, 60.0] {
+                run(&mut plain, "joint.drive", json!({"joint": "J", "value": asked}));
+                run(&mut zeroed, "joint.drive", json!({"joint": "J", "value": asked - 25.0}));
+                same_places(&plain, &zeroed, &format!("{what} driven to {asked}"));
+            }
+            if typed {
+                for s in [&mut plain, &mut zeroed] {
+                    run(s, "parameters.change", json!({"changes": {"lean": "-40 deg"}}));
+                }
+                same_places(&plain, &zeroed, &format!("{what}, its angle changed"));
+            }
+        }
+    }
+}
+
 /// One undo step takes all of it back, and the design keeps the new zero when saved and opened.
 #[test]
 fn one_undo_step_and_saved_with_the_design() {
