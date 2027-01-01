@@ -254,7 +254,7 @@ const NO_READ_BACK: &[&str] = &[];
 /// face and rounds less. Measured as the exports' text of the two builds, only line #8 differs:
 /// `thin_plate_spline_round.step` by -6.2e-13, `thread_crest_band.step` by -1.7e-13 and
 /// `torus_ring_flat_one_loop.step` by -2.3e-14.
-/// Nineteen exports move with #42543: a body states what it needs to be read back sound, no longer
+/// Twenty-one exports move with #42543: a body states what it needs to be read back sound, no longer
 /// its loosest edge or vertex tolerance. The exports' text with and without it differs only in the
 /// uncertainty (line #8).
 #[rustfmt::skip]
@@ -313,7 +313,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "1f95500ef085d9de"),
     ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "18c3e31df9171ff2"),
     ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "dd0b51919e32acc0"),
-    ("tests/step-regressions/bar_side_hole_swept_walls.step", "95f94f77dd41b72f"),
+    ("tests/step-regressions/bar_side_hole_swept_walls.step", "67e3eaacaada8186"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "6f9ed7d251b04484"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "4af9aea60e0a3173"),
@@ -339,7 +339,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/grooved_shaft_one_cylinder_face.step", "747677f61238e15d"),
     ("tests/step-regressions/grooved_shaft_without_outer_bound.step", "e8b52b3c314cf40f"),
     ("tests/step-regressions/hole_round_revolved.step", "700c86e3dec6272c"),
-    ("tests/step-regressions/issue_38224.step", "f64ff653c229f0d8"),
+    ("tests/step-regressions/issue_38224.step", "6feb9dce418b0ae1"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "a73ddd646251abb1"),
     ("tests/step-regressions/ring_arc_spline_10_digits.step", "90da08ba4d63da76"),
     ("tests/step-regressions/ring_spline_ends_apart.step", "5c4eccd4de4442fe"),
@@ -353,7 +353,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),
     ("tests/step-regressions/strip_past_its_patch.step", "beac7ed3905fb62f"),
     ("tests/step-regressions/swept_tube_last_wall.step", "859cd35314121f80"),
-    ("tests/step-regressions/thin_plate_spline_round.step", "fcf50d5f9812729a"),
+    ("tests/step-regressions/thin_plate_spline_round.step", "8565972f310d28b9"),
     ("tests/step-regressions/thread_crest_band.step", "2f95767146353f33"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "9bcf972684b247cc"),
     ("tests/step-regressions/tiny_rounds_stepped_bar.step", "561ea49a9b32b5aa"),
