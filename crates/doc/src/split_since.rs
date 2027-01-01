@@ -13,7 +13,7 @@
 use crate::history_names::{Match, Names, matches_read};
 use crate::name_lookup::{EdgeHit, FaceHit, face_distance, pick_reach};
 use crate::persistent_name::{Base, EdgeName, FaceName, Rounds, Suffix};
-use crate::{ModelBody, ModelState, naming};
+use crate::{Feature, ModelBody, ModelState, naming};
 use cad_values::Vec3;
 
 /// Whether `now` is the face `saved` names but for pieces told apart since: of the face itself, or of
@@ -98,6 +98,14 @@ pub(crate) fn edge<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, nam
         found.push((i, EdgeHit { edge, point, verified: false, on_point }));
     }
     the_one(found, |hit| hit.on_point)
+}
+
+/// Where blend `f` finds its edge `i`, picked at `near`, when no body has the edge by its saved name:
+/// the body of `st` (only `body`, when the blend names one) and the edge on it, as evaluating the
+/// blend finds them. An edit dialog shows that edge, not the one nearest to a pick that is off it now.
+pub fn blend_edge_split_since(st: &ModelState, f: &Feature, body: Option<&str>, i: usize, near: Vec3) -> Option<(usize, EdgeHit)> {
+    let name = crate::trusted_edge_name(f, i, near)?;
+    edge(st.bodies.iter().enumerate().filter(|(_, b)| body.is_none_or(|own| b.name == own)), name, near)
 }
 
 /// The blend that `name`, saved at `near`, is now on a body of `st`, none of which has a face by that

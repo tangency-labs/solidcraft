@@ -16389,6 +16389,14 @@ fn blend_edge_refill(
     world_sel(s, &st, b, hit.edge, hit.point, true)
 }
 
+/// [`blend_edge_refill`] for an edge no body has by its stored name: evaluating the blend finds it
+/// beside a round that is named after the pieces of its sides since (#45384).
+fn blend_edge_split_since_refill(s: &Session, f: &solidcraft_engine::doc::Feature, body: Option<&str>, i: usize, point: Vec3) -> Option<Sel> {
+    let st = s.model.state();
+    let (b, hit) = solidcraft_engine::doc::blend_edge_split_since(&st, f, body, i, point)?;
+    world_sel(s, &st, st.bodies.get(b)?, hit.edge, hit.point, true)
+}
+
 /// The selection of face or edge `index` of model body `source` (in state `st`) at `point`, in
 /// the world's frame.
 fn world_sel(
@@ -17503,6 +17511,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let edge_pick = |i: usize, p: Vec3| {
                 blend_edge_refill(s, &f, body.as_deref(), edges, i)
                     .or_else(|| f.edge_names.get(i).and_then(|name| named_refill(s, body.as_deref(), name, p, true)))
+                    .or_else(|| blend_edge_split_since_refill(s, &f, body.as_deref(), i, p))
                     .or_else(|| edge_sel(s, p))
             };
             let chamfer = matches!(f.kind, FeatureKind::Chamfer { .. });

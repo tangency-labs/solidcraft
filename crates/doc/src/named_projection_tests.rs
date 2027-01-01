@@ -1082,9 +1082,7 @@ fn an_edge_saved_before_a_round_took_its_corner_too_is_found() {
         };
         // The middle of the short edge of the 2 mm round's corner, and the middle of each edge where that
         // round's far end meets the two chamfers there.
-        let corner = 2. - std::f64::consts::SQRT_2;
-        let eighth = std::f64::consts::PI / 8.;
-        let (far, near) = (2. - 2. * eighth.det_sin(), 2. - 2. * eighth.det_cos());
+        let (corner, far, near) = (0.585_786_437_626_904_9, 1.234_633_135_269_820_3, 0.152_240_934_977_426_52);
         let design = |ending: Option<(&str, Vec3)>| {
             let mut features = vec![
                 serde_json::json!({"id": 1, "name": "Block", "type": "box", "body_names": ["Body1"], "corner": [0, 0, 0], "length": "40", "width": "40", "height": "40", "operation": "new_body"}),
