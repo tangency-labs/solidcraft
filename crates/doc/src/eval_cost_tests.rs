@@ -3299,6 +3299,40 @@ fn adding_a_placement_keeps_the_placement_reuse_proof() {
     assert!(Arc::ptr_eq(&state, &model.state()), "the evaluated model is kept");
 }
 
+#[test]
+fn a_single_solved_region_needs_no_snapshot_for_leaving_out_slivers() {
+    for extra in [false, true] {
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        sketch.add_circle(Vec2::ZERO, 2.0, None, Some("rim")).unwrap();
+        if extra {
+            sketch.add_circle(Vec2::new(8.0, 0.0), 2.0, None, Some("other")).unwrap();
+        }
+        let mut doc = Document::new("sliver retry");
+        let plane = PlaneRef::Origin { name: "XY".into() };
+        let id = doc.add_feature(FeatureKind::Sketch { plane, sketch }, None).unwrap();
+        let extrude = |profiles| FeatureKind::Extrude {
+            thin: None,
+            sketch: crate::SketchId(id),
+            profiles,
+            extent: serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap(),
+            operation: Operation::NewBody,
+            targets: Vec::new(),
+            target_features: Vec::new(),
+        };
+        let curves = ProfileSel::Curves { loops: vec![vec!["rim".into()]], sides: vec![], holes: vec![], beside: vec![] };
+        let kind = extrude(curves);
+        doc.add_feature(kind.clone(), None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        let state = model.state();
+        assert_eq!(state.bodies.len(), 1);
+        assert_eq!(state.bodies[0].name, "Body1");
+        assert_eq!(super::LeftOutSlivers::needs_snapshot(&state, &kind), extra);
+        assert!(super::LeftOutSlivers::needs_snapshot(&state, &extrude(ProfileSel::All)));
+    }
+}
+
 /// A root design with two 10 x 10 x 4 mm plates, "Plate" at the origin and "Other" 30 mm along Y,
 /// and a sketch on origin plane `plane` of the rectangle `profile` spans (opposite corners, in mm):
 /// (the plate part, the other part, the sketch).
@@ -3902,16 +3936,44 @@ fn saved_named_face_points_refuse_missing_malformed_and_excessive_records() {
     });
 }
 
+#[test]
+fn later_states_share_feature_body_names_until_a_rename() {
+    let mut doc = boxes("Shared body names", 3, 10.0);
+    for (f, name) in doc.features.iter_mut().zip(["Left", "Middle", "Right"]) {
+        f.body_names = vec![name.into()];
+    }
+    let first = doc.features[0].id;
+    let second = doc.features[1].id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let original = model.state();
+    assert!(Arc::ptr_eq(&model.results[0].state.feature_bodies[&first], &original.feature_bodies[&first]));
+
+    doc.features[0].body_names = vec!["Plate".into()];
+    assert!(model.rename_body(&doc, "Left", "Plate"));
+    let renamed = model.state();
+    assert_eq!(original.feature_body_names(first), ["Left"]);
+    assert_eq!(renamed.feature_body_names(first), ["Plate"]);
+    assert!(Arc::ptr_eq(&original.feature_bodies[&second], &renamed.feature_bodies[&second]));
+
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    for (actual, expected) in model.results.iter().zip(&fresh.results) {
+        assert_eq!(actual.state.feature_bodies, expected.state.feature_bodies);
+        assert!(actual.state.bodies.iter().map(|b| &b.name).eq(expected.state.bodies.iter().map(|b| &b.name)));
+    }
+}
+
 /// Synthetic states isolate cache storage from geometry: every feature made a body of its own and
 /// changed one more, a later state changes and then removes an earlier entry.
 fn model_with_feature_bodies() -> (Document, Model) {
     let (doc, mut model) = model_with_named_face_points();
     let first = doc.features[0].id;
-    let mut bodies = BTreeMap::new();
+    let mut bodies: BTreeMap<u64, Arc<[String]>> = BTreeMap::new();
     for (i, result) in model.results.iter_mut().enumerate() {
-        bodies.insert(result.id, vec![format!("Body{i}"), "Plate".to_string()]);
+        bodies.insert(result.id, Arc::from([format!("Body{i}"), "Plate".to_string()]));
         if i == 6 {
-            bodies.insert(first, vec!["Plate".to_string()]);
+            bodies.insert(first, Arc::from(["Plate".to_string()]));
         }
         if i == 9 {
             bodies.remove(&first);
@@ -11400,6 +11462,7 @@ fn immediate_eviction_matches_inserting_and_trimming_the_snapshot() {
     let whole = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -11478,6 +11541,7 @@ fn over_budget_pinned_snapshot_skips_body_clones_but_keeps_the_change() {
     let whole = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -15176,6 +15240,7 @@ fn planar_surface_network_in_moved_component_recomputes_and_matches_fresh() {
         point: None,
         continuity: kernel::Continuity::G0,
         strength: None,
+        mirror: None,
     };
     let net = doc
         .add_feature(
@@ -16143,8 +16208,10 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
         "sheet-cut-on-face-34075".hash(&mut h);
         "sheet-cut-under-bend-20684".hash(&mut h);
         "sheet-contour-drawn-bend-34077".hash(&mut h);
+        "sheet-bend-relief-local-footprint".hash(&mut h);
         "sheet-contour-chain-as-drawn".hash(&mut h);
         "sheet-relief-along-a-slant".hash(&mut h);
+        "sheet-flat-lies-over-itself".hash(&mut h);
         "sheet-pieces-apart".hash(&mut h);
         "det-maths-28481".hash(&mut h);
         let placed = placement_digest(&doc, f, Some(&before.state), &super::FeatureComponents::new(&doc));
@@ -18111,6 +18178,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
     let import = |n: usize| CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -18151,6 +18219,7 @@ fn kept_results_are_bounded_by_bytes() {
     let e = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -18183,6 +18252,7 @@ fn rebuilt_kept_results_share_one_byte_budget() {
     let e = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -18222,6 +18292,7 @@ fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
     let result = |warning: Option<&str>| CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: warning.map(str::to_string),
         import_report: None,
         repair: None,
@@ -24343,10 +24414,15 @@ fn twin_chamfer(doc: &mut Document, comp: u64, p: Vec3, name: String) -> u64 {
     id
 }
 
-fn twin_names(doc: &Document, body: &str) -> Vec<String> {
-    let m = cold_model(doc);
-    let st = m.state();
-    st.body(body).map(|b| (*crate::naming::face_names(b)).clone()).unwrap_or_default()
+/// What the faces of each body of `model` answer to besides their names, by body and face: the
+/// names builds before gave a face (its former name, its former name for edges, and the name another
+/// body lent it, `history_names::FaceInfo`).
+fn twin_formers(model: &Model) -> Vec<(String, Vec<[Option<String>; 3]>)> {
+    let st = model.state();
+    let formers = |b: &ModelBody| -> Vec<[Option<String>; 3]> {
+        crate::naming::names(b).info.iter().map(|i| [i.former.clone(), i.edge_former.clone(), i.lent.clone()]).collect()
+    };
+    st.bodies.iter().map(|b| (b.name.clone(), formers(b))).collect()
 }
 
 fn twin_edge(doc: &Document, p: Vec3) -> String {
@@ -24480,17 +24556,28 @@ fn twin_notes(model: &Model) -> TwinNotes {
 struct TwinFresh {
     notes: TwinNotes,
     snapshot: EvalSnapshot,
+    formers: Vec<(String, Vec<[Option<String>; 3]>)>,
 }
 
 impl TwinFresh {
     fn of(d: &Document) -> TwinFresh {
         let cold = cold_model(d);
-        TwinFresh { notes: twin_notes(&cold), snapshot: full_eval_snapshot(&cold) }
+        TwinFresh { notes: twin_notes(&cold), snapshot: full_eval_snapshot(&cold), formers: twin_formers(&cold) }
     }
 
     /// The face names of the body `body`.
     fn names(&self, body: &str) -> &[String] {
         self.snapshot.0.iter().find(|b| b.0 == body).map(|b| b.5.as_slice()).unwrap_or_default()
+    }
+
+    /// What the faces of the body `body` answer to besides their names ([`twin_formers`]).
+    fn formers(&self, body: &str) -> &[[Option<String>; 3]] {
+        self.formers.iter().find(|b| b.0 == body).map(|b| b.1.as_slice()).unwrap_or_default()
+    }
+
+    /// `model`'s faces answer to what the fresh evaluation's do besides their names.
+    fn same_formers(&self, label: &str, model: &Model) {
+        assert_eq!(twin_formers(model), self.formers, "{label}: the kept model's former names differ from a fresh evaluation's");
     }
 
     /// `model` is the one the fresh evaluation made, notes and errors included.
@@ -24505,30 +24592,37 @@ fn twin_same(label: &str, d: &Document, model: &Model) {
 }
 
 /// Twin screws with the same thread in the same place, before the screw and the tube it stands in,
-/// take part in the naming of the screw's thread: its faces are named from the twin's, a later
-/// feature picks one of them by name and chamfers the screw's rims by edge name. Whatever is done
-/// to the neighbours (their order swapped, a thread changed, one removed, the screw put before
-/// them), the model kept is the model a fresh evaluation makes, also when it was saved and opened.
+/// take part in the naming of the screw's thread: its faces lie on the twin's and answer to their
+/// names as former names (builds before named them so, #44164), a later feature picks one of them
+/// by name and chamfers the screw's rims by edge name. Whatever is done to the neighbours (their
+/// order swapped, a thread changed, one removed, the screw put before them), the model kept is the
+/// model a fresh evaluation makes, also when it was saved and opened.
 #[test]
 fn a_thread_named_beside_twin_screws_matches_a_fresh_evaluation_after_each_change() {
     let g = twin_scene(2);
     let start = TwinFresh::of(&g.doc);
     let swapped_doc = twin_edit(&g, "twins swapped");
     let swapped = TwinFresh::of(&swapped_doc);
-    // The neighbours do take part: other names without them, other names in the other order.
+    // The neighbours give the thread's faces none of their names, but take part all the same: other
+    // former names without them, other former names in the other order.
     let mut bare = g.doc.clone();
     for (screw, thread) in &g.twins {
         bare.feature_mut(*screw).unwrap().suppressed = true;
         bare.feature_mut(*thread).unwrap().suppressed = true;
     }
+    let bare = TwinFresh::of(&bare);
     assert!(!start.names("Screw").is_empty(), "the screw has named faces");
-    assert_ne!(start.names("Screw"), twin_names(&bare, "Screw"), "the twins name the thread's faces");
-    assert_ne!(start.names("Screw"), swapped.names("Screw"), "the order of the twins is what names them");
+    assert_eq!(start.names("Screw"), bare.names("Screw"), "the twins name none of the thread's faces");
+    assert_eq!(start.names("Screw"), swapped.names("Screw"), "nor does their order");
+    assert_ne!(start.formers("Screw"), bare.formers("Screw"), "the twins give the thread's faces former names");
+    assert_ne!(start.formers("Screw"), swapped.formers("Screw"), "the order of the twins is what gives them");
 
+    // Each model kept answers to the former names a fresh evaluation gives, too.
     let mut model = Model::new();
     let step = |label: &str, d: &Document, fresh: &TwinFresh, model: &mut Model| {
         model.evaluate(d);
         fresh.same(label, model);
+        fresh.same_formers(label, model);
     };
     step("first evaluation", &g.doc, &start, &mut model);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));

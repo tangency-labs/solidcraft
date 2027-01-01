@@ -324,6 +324,157 @@ pub fn may_roll_onto_islands(b: &Brep, e: EdgeId) -> Result<bool> {
     Ok(false)
 }
 
+/// The holes of `b` that open on more than one of the faces the rounds roll on (a bore right through
+/// a rib with both sides rounded), with a mouth in the band of the round of radius `r` on a picked
+/// edge `e`. None is an island ([`islands_in_band`]), whose boundary is on one face. Where the
+/// rounds cover every mouth, the faces they take run down one and out of the next, and the hole goes
+/// with them.
+///
+/// # Errors
+/// A failed read, and a cancellation.
+pub fn passages_in_band(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[(EdgeId, f64)],
+) -> Result<Vec<BandIsland>> {
+    let mut beside = Vec::new();
+    for &(e, _) in picked {
+        beside.push(edge::faces(b, e, None)?);
+    }
+    let supports: BTreeSet<FaceId> = beside.iter().flatten().copied().collect();
+    let mut tried: BTreeSet<FaceId> = BTreeSet::new();
+    let mut found = Vec::new();
+    for (&(e, r), sides) in picked.iter().zip(&beside) {
+        let width = band_width(r, wedge_at_middle(k, b, e)?) * BAND_MARGIN;
+        if !(width.is_finite() && width > 0.0) {
+            continue;
+        }
+        for &face in sides {
+            for mouth in inner_loops(b, face)? {
+                let Some(&first) = mouth.first() else {
+                    continue;
+                };
+                let across = edge::faces(b, first, None)?;
+                let Some(wall) = across.into_iter().find(|f| *f != face) else {
+                    continue;
+                };
+                if tried.contains(&wall) || !rim_in_band(k, b, &mouth, e, width)? {
+                    continue;
+                }
+                let Some(faces) = passage(k, b, wall, &supports)? else {
+                    tried.insert(wall);
+                    continue;
+                };
+                tried.extend(faces.iter().copied());
+                found.extend(in_void(k, b, (faces, wall), &mouth)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The edges of each inner loop of `face`.
+fn inner_loops(b: &Brep, face: FaceId) -> Result<Vec<Vec<EdgeId>>> {
+    let mut inner = Vec::new();
+    for l in crate::topology::face::p2::loops(b, face, false, None)? {
+        if !loopuse::is_outer_loop(b, l)? {
+            inner.push(loopuse::loop_edges(b, l)?.into_iter().flatten().collect());
+        }
+    }
+    Ok(inner)
+}
+
+/// The faces of the hole reached from its `wall` without crossing `supports`, where it opens on two or
+/// more of them and nowhere else, each mouth an inner loop with convex edges alone. `None` otherwise,
+/// and for more than [`MOST_ISLAND_FACES`].
+fn passage(
+    k: &Kernel,
+    b: &mut Brep,
+    wall: FaceId,
+    supports: &BTreeSet<FaceId>,
+) -> Result<Option<BTreeSet<FaceId>>> {
+    let (mut faces, mut opens_on) = (BTreeSet::new(), BTreeSet::new());
+    let mut rim = BTreeSet::new();
+    let mut visit = vec![wall];
+    while let Some(f) = visit.pop() {
+        if supports.contains(&f) || !faces.insert(f) {
+            continue;
+        }
+        if faces.len() > MOST_ISLAND_FACES {
+            return Ok(None);
+        }
+        for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            for g in edge::faces(b, e, None)? {
+                if supports.contains(&g) {
+                    opens_on.insert(g);
+                    rim.insert(e);
+                } else {
+                    visit.push(g);
+                }
+            }
+        }
+    }
+    if opens_on.len() < 2 {
+        return Ok(None);
+    }
+    let mut mouths = BTreeSet::new();
+    for &f in &opens_on {
+        mouths.extend(inner_loops(b, f)?.into_iter().flatten());
+    }
+    for &e in &rim {
+        if !mouths.contains(&e) || is_concave_edge(k, b, e)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(faces))
+}
+
+/// The hole of `faces` as an island whose probe lies a little off its `wall`, nearer than the hole is
+/// wide at `mouth`: `None` where that is not in its void.
+fn in_void(
+    k: &Kernel,
+    b: &mut Brep,
+    (faces, wall): (BTreeSet<FaceId>, FaceId),
+    mouth: &[EdgeId],
+) -> Result<Option<BandIsland>> {
+    let Some((points, middle)) = rim_points(k, b, mouth)? else {
+        return Ok(None);
+    };
+    let near = points
+        .iter()
+        .map(|&p| (p - middle).length())
+        .fold(f64::INFINITY, f64::min);
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, wall)? else {
+        return Ok(None);
+    };
+    let p = match face_internal_point(k, b, wall) {
+        Ok(p) => p,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let normal = match face_normal_at_point(k, b, wall, p, b.tolerance(), fu) {
+        Ok(Some(normal)) => normal,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let off = normal.value * probe_step(near, zone);
+    if in_material(k, b, &[p + off])?.first() != Some(&Some(false)) {
+        return Ok(None);
+    }
+    Ok(Some(BandIsland {
+        faces,
+        at: middle,
+        probe: p + off,
+        around: Vec::new(),
+        bores: Vec::new(),
+        brim: Vec::new(),
+        fills: false,
+        far: wall,
+        off,
+    }))
+}
+
 /// How far from the edge, in band widths, every point of an island's rim lies: the islands
 /// this module takes are the small holes and bosses beside a round, not the rest of the part
 /// past a rim the round runs out over.
@@ -621,6 +772,30 @@ fn probe_step(depth: f64, zone: f64) -> f64 {
     (depth * PROBE_STEP).max((2.0 * zone).min(0.5 * depth))
 }
 
+/// Points along each edge of `rim`, and their middle. `None` where an edge has no curve, and for no
+/// edges.
+fn rim_points(k: &Kernel, b: &Brep, rim: &[EdgeId]) -> Result<Option<(Vec<Point3>, Point3)>> {
+    let mut points = Vec::new();
+    for &r in rim {
+        let Some(curve) = b.edge(r)?.curve.as_ref() else {
+            return Ok(None);
+        };
+        let span = edge::interval(b, r)?;
+        for i in 0..RIM_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let t = span.evaluate(i as f64 / RIM_SAMPLES as f64);
+            points.push(curve.evaluate_point(k, t)?);
+        }
+    }
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let sum = points.iter().fold(Vec3::ZERO, |sum, &p| sum + p);
+    #[allow(clippy::cast_precision_loss)]
+    let middle = sum * (1.0 / points.len() as f64);
+    Ok(Some((points, middle)))
+}
+
 /// The middle of `rim` and the island's probes. The far face is the island's face whose
 /// interior point ([`face_internal_point`], a point of the face) lies deepest below, or
 /// highest above, the face the rim is on, along that face's normal at the rim: a hole's
@@ -635,24 +810,9 @@ fn probe(
     faces: BTreeSet<FaceId>,
     rim: &[EdgeId],
 ) -> Result<Option<BandIsland>> {
-    let mut sum = Vec3::new(0.0, 0.0, 0.0);
-    let mut n = 0.0;
-    for &r in rim {
-        let Some(curve) = b.edge(r)?.curve.as_ref() else {
-            return Ok(None);
-        };
-        let span = edge::interval(b, r)?;
-        for i in 0..RIM_SAMPLES {
-            #[allow(clippy::cast_precision_loss)]
-            let t = span.evaluate(i as f64 / RIM_SAMPLES as f64);
-            sum += curve.evaluate_point(k, t)?;
-            n += 1.0;
-        }
-    }
-    if n == 0.0 {
+    let Some((_, middle)) = rim_points(k, b, rim)? else {
         return Ok(None);
-    }
-    let middle = sum * (1.0 / n);
+    };
     // the face the rim is on (the one beside the rim's first edge that is not the island's),
     // and its normal there: the depth is measured along it
     let Some(&first) = rim.first() else {

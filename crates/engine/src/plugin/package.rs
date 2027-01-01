@@ -14,6 +14,7 @@ fn check(path: &Path) -> Result<()> {
 fn requested(manifest: &Manifest) -> Grants {
     manifest.runtime.as_ref().map_or_else(Grants::default, |rt| Grants {
         package_hash: None,
+        commands: None,
         command_groups: rt.permissions.command_groups.clone(),
         folders: rt
             .permissions
@@ -77,6 +78,7 @@ pub fn store_grants(s: &mut Session, package: &install::Unpacked, mut grants: Gr
     }
     grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
     grants.package_hash = Some(package.approval.clone());
+    grants.commands = manifest.runtime.as_ref().filter(|rt| !rt.command_patterns.is_empty()).map(|rt| rt.commands.clone());
     s.plugin_state.grants.insert(manifest.id.clone(), grants);
     Ok(())
 }
