@@ -2490,7 +2490,9 @@ fn a_dry_run_in_an_app_is_not_pushed_out_by_its_steps_internal_checkpoints() {
         };
         let steps: Vec<Value> = (0..count).map(|_| json!({"command": "edit.checkpoint", "params": {"internal": true}})).collect();
         crate::tools::call_tool(&mut app, "batch", &json!({"dry_run": true, "commands": steps}));
-        let checkpoints: Vec<Value> = app.calls.iter().take(first.len()).map(|(_, p)| p.clone()).collect();
+        // The design shown is asked for before the first of them (#42039).
+        assert_eq!(app.calls[0].1["command"], "document.list", "{count} steps, knows held: {knows_held}");
+        let checkpoints: Vec<Value> = app.calls.iter().skip(1).take(first.len()).map(|(_, p)| p.clone()).collect();
         assert_eq!(checkpoints, first, "{count} steps, knows held: {knows_held}");
         let own = app.calls.iter().filter(|(_, p)| p["command"] == "edit.checkpoint").count();
         assert_eq!(own, first.iter().filter(|p| p["command"] == "edit.checkpoint").count(), "{count} steps, knows held: {knows_held}");
@@ -6068,9 +6070,7 @@ fn bridged_rollback_batch_checks_command_ids_before_sequential_execution() {
 
     let (b, body, is_error) = recorded_batch(Err("unknown method `engine.batch`".into()), json!({"commands": steps, "rollback": false}));
     assert!(!is_error, "{body}");
-    // The design shown is asked for before the first of the three steps (#42039).
-    assert_eq!(methods(&b), ["engine.batch", "engine.execute", "engine.execute", "engine.execute", "engine.execute"]);
-    assert_eq!(b.calls[1].1["command"], "document.list");
+    assert_eq!(methods(&b), ["engine.batch", "engine.execute", "engine.execute", "engine.execute"]);
     assert_eq!(body["results"][2]["ran"], "view.future_tab", "{body}");
 }
 
