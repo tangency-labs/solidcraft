@@ -401,6 +401,7 @@ fn cut_first(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved:
         return true;
     }
     if curved::chosen(&one, parts)
+        || super::sphere_takes(s, parts)
         || super::foot::leans(&one, parts)
         || super::foot::laid_along(&one, parts)
         || (curved && curved::joint(&one, parts, Some(task)).is_some())

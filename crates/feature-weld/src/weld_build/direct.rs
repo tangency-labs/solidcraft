@@ -847,6 +847,17 @@ pub(super) fn told(
             let (at, stopped) = laid.unwrap_or((middle, cut_short.then_some((1, hi - lo))));
             (-dot(n, m), at, path.unwrap_or(hi - lo), stopped)
         }
+        (FaceSurface::Plane { .. }, FaceSurface::Sphere { .. }) | (FaceSurface::Sphere { .. }, FaceSurface::Plane { .. }) => {
+            // a sphere standing on the flat face: the angle between the faces at its foot, 2 pi of the foot's radius long
+            super::sphere_takes(s, parts).then_some(())?;
+            let ring = super::sphere_ring(pair, on, parts)?;
+            let lean = (ring.d / ring.radius).clamp(-1.0, 1.0);
+            let length = std::f64::consts::TAU * ring.rho;
+            let line = Track::OnFlat { centre: ring.cen, n: ring.n, y: ring.y, radius: ring.rho };
+            let laid = laid_along(bead, &line, length).filter(|(_, stopped)| stopped.is_some());
+            let (at, stopped) = laid.unwrap_or((vadd(ring.cen, vscale(ring.y, ring.rho)), None));
+            (lean, at, length, stopped)
+        }
         (FaceSurface::Plane { .. }, FaceSurface::Cone { .. }) | (FaceSurface::Cone { .. }, FaceSurface::Plane { .. }) => {
             // a cone standing square on the flat face: its foot is the joint, 2 pi of its radius long, at the angle
             // between the faces (cos = the normals' minus dot)
