@@ -4701,7 +4701,8 @@ enum OwnFace {
     MayLieIn,
 }
 
-/// Whether a corner of `face` is proved farther from `plane` than `reach`.
+/// Whether a corner of `face` is proved farther from `plane` than `reach`. The corner is within its
+/// vertex's tolerance of the point stored for it, so that tolerance counts against the point.
 ///
 /// # Errors
 ///
@@ -4720,7 +4721,11 @@ fn has_corner_past<O: ClassObject>(
     for e in face_edges(b, id)? {
         k.check_cancelled("topology::proto_topology::p3::has_corner_past")?;
         for v in topo_edge::vertices(b, e, None)?.into_iter().flatten() {
-            if plane.past(topo_vertex::point(b, v)?, reach) {
+            if plane.past(
+                topo_vertex::point(b, v)?,
+                topo_vertex::tolerance(b, v)?,
+                reach,
+            ) {
                 return Ok(true);
             }
         }
@@ -4845,13 +4850,14 @@ impl FlatFace {
         w.dot(self.unit_normal).abs() * (1.0 + gamma(8)) + 2.0 * rounding <= reach
     }
 
-    /// Whether the stored point `p` is proved farther than `reach` from the plane: the same rounding
-    /// as in [`Self::within`], taken from the distance. A value that is not finite is not past it.
-    fn past(&self, p: Point3, reach: f64) -> bool {
+    /// Whether every point within `tolerance` of the stored point `p` is proved farther than `reach`
+    /// from the plane: the same rounding as in [`Self::within`], and the tolerance, taken from the
+    /// distance. A value that is not finite is not past it.
+    fn past(&self, p: Point3, tolerance: f64, reach: f64) -> bool {
         use crate::nurbs::math::gamma;
         let w = p - self.origin;
-        let rounding = gamma(16) * (p.length() + self.origin.length() + w.length());
-        let least = w.dot(self.unit_normal).abs() * (1.0 - gamma(8)) - 2.0 * rounding;
+        let rounding = gamma(16) * (p.length() + self.origin.length() + w.length() + tolerance);
+        let least = w.dot(self.unit_normal).abs() * (1.0 - gamma(8)) - tolerance - 2.0 * rounding;
         least.is_finite() && least > reach
     }
 }
@@ -6751,20 +6757,28 @@ mod tests {
         let near = face(Point3::new(1.0, 2.0, 3.0));
         for side in [1.0, -1.0] {
             let at = |h: f64| Point3::new(4.0, -5.0, 3.0 + side * h);
-            assert!(near.past(at(2.001e-5), 2e-5));
-            assert!(!near.past(at(2e-5), 2e-5));
-            assert!(!near.past(at(1.999e-5), 2e-5));
-            assert!(!near.past(at(0.0), 2e-5));
+            assert!(near.past(at(2.001e-5), 0.0, 2e-5));
+            assert!(!near.past(at(2e-5), 0.0, 2e-5));
+            assert!(!near.past(at(1.999e-5), 0.0, 2e-5));
+            assert!(!near.past(at(0.0), 0.0, 2e-5));
         }
+        // a corner 1.5 tolerances off the plane, stored three off it: its vertex's tolerance of four
+        // reaches back to the corner and past the plane
+        let (corner, tolerance) = (Point3::new(4.0, -5.0, 3.0 + 3e-5), 4e-5);
+        assert!(near.past(corner, 0.0, 2e-5));
+        assert!(!near.past(corner, tolerance, 2e-5));
+        assert!(near.past(corner, 0.9e-5, 2e-5));
+        assert!(!near.past(corner, 1.1e-5, 2e-5));
+        assert!(!near.past(corner, f64::NAN, 2e-5));
         // 1e9 from the origin a coordinate is rounded by 1e-7
         let far = face(Point3::new(1e9, 0.0, 0.0));
         let at = Point3::new(1e9, 0.0, 2.001e-5);
-        assert!(!far.past(at, 2e-5) && !far.within(at, 0.0, 2e-5));
+        assert!(!far.past(at, 0.0, 2e-5) && !far.within(at, 0.0, 2e-5));
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(!near.past(Point3::new(bad, 0.0, 3.0), 2e-5));
-            assert!(!near.past(Point3::new(0.0, 0.0, bad), 2e-5));
+            assert!(!near.past(Point3::new(bad, 0.0, 3.0), 0.0, 2e-5));
+            assert!(!near.past(Point3::new(0.0, 0.0, bad), 0.0, 2e-5));
         }
-        assert!(!near.past(Point3::new(1.0, 2.0, 4.0), f64::NAN));
+        assert!(!near.past(Point3::new(1.0, 2.0, 4.0), 0.0, f64::NAN));
     }
 
     /// Pieces lead on over any number of corners, to a corner that is not where they start, and a
