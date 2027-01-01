@@ -139,7 +139,7 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         // A hole at a point keeps the point it was made at: its edit dialog finds the face there
         // in the model before the hole (History rolled back to it), which this one is not.
         if let Some(f) = app.session.doc.feature(id)
-            && let FeatureKind::Hole { points: None, position, position_in_component, at, to, to_ref, .. } = &f.kind
+            && let FeatureKind::Hole { points: None, position, position_in_component, at, mirror_outward, to, to_ref, .. } = &f.kind
         {
             // The edit needs a place where the model shows the hole now: on the body it was picked on,
             // or in its component for a place in free space. The saved place is put back after it.
@@ -159,6 +159,9 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
             let mut place = json!({"position": saved(now), "position_in_component": position_in_component});
             if let Some(exprs) = at {
                 place["at"] = json!(exprs.iter().map(|e| e.as_str()).collect::<Vec<_>>());
+            }
+            if !mirror_outward && let Ok(saved) = serde_json::to_value(&f.kind) {
+                place["direction"] = saved["direction"].clone();
             }
             // A To Object point the dialog changes, or takes away, is no longer the saved one.
             if let (Some(to), None) = (to, to_ref) {
@@ -188,6 +191,19 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
                     params.remove(*key);
                 }
             }
+        }
+        // Sizes alone are set as they are: the hole's place is not read again.
+        if keep.is_some()
+            && let Some(mut set) = sizes_alone(&app.session.doc, params, &changed)
+        {
+            // With nothing changed the hole stays as it is.
+            if changed.is_empty()
+                && let Some(FeatureKind::Hole { position_in_component, .. }) = app.session.doc.feature(id).map(|f| &f.kind)
+            {
+                set["position_in_component"] = json!(position_in_component);
+            }
+            out.push(("timeline.edit".into(), json!({"feature": id, "set": set})));
+            continue;
         }
         // A clearance hole's screw head sits only in its own recess (#17948). A folder opened
         // from numbers (a mixed one) that changes the Hole Type takes the head off: the folder's
@@ -228,6 +244,63 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         }
     }
     Ok(out)
+}
+
+/// What `timeline.edit` sets for the `changed` fields of a hole that is made with `params`, if they
+/// are only its diameter, depth and the sizes of its type. `None` for any other change, and where
+/// another field of the hole goes by them (a bolt, a screw head, a thread, To Object).
+fn sizes_alone(
+    doc: &solidcraft_engine::doc::Document,
+    params: &serde_json::Map<String, Value>,
+    changed: &[(&String, Option<&Value>)],
+) -> Option<Value> {
+    use solidcraft_engine::doc::expr::Kind;
+    const TYPE: [&str; 8] = ["type", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "bridge", "head_clearance"];
+    let is = |keys: &[&str]| changed.iter().any(|(key, _)| keys.contains(&key.as_str()));
+    let plain = changed.iter().all(|(key, _)| ["diameter", "depth"].contains(&key.as_str()) || TYPE.contains(&key.as_str()));
+    let others = ["clearance", "head", "thread"].iter().any(|key| params.contains_key(*key));
+    if !plain || params.contains_key("to") || (others && changed.iter().any(|(key, _)| key.as_str() != "depth")) {
+        return None;
+    }
+    // A bare number is in the design's unit, as the hole's own command reads it. A new parameter
+    // (`Name = 5`) is that command's too.
+    let text = |key: &str, kind: Kind| match params.get(key)? {
+        Value::String(text) if !text.contains('=') => Some(json!(doc.with_design_unit(text, kind))),
+        Value::Number(number) => Some(json!(doc.with_design_unit(&number.to_string(), kind))),
+        _ => None,
+    };
+    // One the hole does not have is set to none.
+    let optional = |key: &str, kind: Kind| if params.contains_key(key) { text(key, kind) } else { Some(Value::Null) };
+    let mut set = json!({});
+    if is(&["diameter"]) {
+        set["diameter"] = text("diameter", Kind::Length)?;
+    }
+    if is(&["depth"]) {
+        set["depth"] = optional("depth", Kind::Length)?;
+    }
+    if is(&TYPE) {
+        let tip = || optional("tip_angle", Kind::Angle);
+        set["hole"] = match params.get("type").and_then(Value::as_str)? {
+            "simple" => json!({"type": "simple"}),
+            "drilled" => json!({"type": "drilled", "tip_angle": text("tip_angle", Kind::Angle)?}),
+            "counterbore" => json!({
+                "type": "counterbore",
+                "cb_diameter": text("cb_diameter", Kind::Length)?,
+                "cb_depth": text("cb_depth", Kind::Length)?,
+                "tip_angle": tip()?,
+                "bridge": optional("bridge", Kind::Length)?,
+            }),
+            "countersink" => json!({
+                "type": "countersink",
+                "cs_diameter": text("cs_diameter", Kind::Length)?,
+                "cs_angle": text("cs_angle", Kind::Angle)?,
+                "tip_angle": tip()?,
+                "head_clearance": optional("head_clearance", Kind::Length)?,
+            }),
+            _ => return None,
+        };
+    }
+    Some(set)
 }
 
 /// The body hole `f` was picked on, whose frame its saved place `p` is in, as the model shows it, and

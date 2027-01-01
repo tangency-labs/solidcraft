@@ -990,6 +990,61 @@ fn edit_holes_on_a_folder_keeps_the_saved_places() {
             _ => false,
         });
         assert_eq!(wide.count(), 4, "{case}: every hole took the new diameter and type");
+        // One Undo takes all four back.
+        h.app.run("edit.undo", json!({})).unwrap();
+        let narrow = h.app.session.doc.features.iter().filter(|f| matches!(&f.kind, FeatureKind::Hole { diameter, .. } if diameter.as_str() == "5"));
+        assert_eq!((narrow.count(), saved(&h)), (4, before), "{case}: undone");
+    }
+}
+
+/// #44892: a thread given to a folder's holes makes each of them again, and its place is put back:
+/// with a move that is not captured, and where a second placement has a face at the hole's start.
+#[test]
+fn a_thread_for_a_folder_of_holes_keeps_the_saved_places() {
+    for second in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Drilled", "grounded": false})).unwrap();
+        let block = json!({"corner": [0, 0, 0], "length": 46, "width": 32, "height": 18, "operation": "new", "body_name": "Drill"});
+        h.app.run("solid.box", block).unwrap();
+        for (name, hole) in [
+            ("Picked", json!({"position": [13, 9, 18], "depth": 12})),
+            ("Free", json!({"position": [15, 23, 50], "direction": [0, 0, -1], "depth": 44})),
+        ] {
+            let mut hole = hole;
+            hole["diameter"] = json!(5);
+            hole["targets"] = json!(["Drill"]);
+            hole["name"] = json!(name);
+            h.app.run("solid.hole", hole).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        if second {
+            h.app.run("occurrence.copy", json!({"component": "Drilled", "translate": [5, 0, 32]})).unwrap();
+        } else {
+            h.app.run("occurrence.move", json!({"occurrence": "Drilled:1", "translate": [5, 0, -5], "capture": false})).unwrap();
+        }
+        h.app.run("timeline.group", json!({"name": "Holes", "features": ["Picked", "Free"]})).unwrap();
+        h.settle();
+        let saved = |h: &Harness| -> Vec<serde_json::Value> {
+            let holes = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Hole { .. }));
+            let kinds = holes.map(|f| serde_json::to_value(&f.kind).unwrap());
+            kinds.map(|k| json!([k["position"], k["direction"], k["position_in_component"]])).collect()
+        };
+        let before = saved(&h);
+        h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
+        h.frames(3);
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Hole { opts, .. }) => {
+                opts.tapped = true;
+                opts.thread = "M6x1".into();
+            }
+            _ => panic!("the Hole dialog is open"),
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{second}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert_eq!(saved(&h), before, "{second}");
+        let tapped = h.app.session.doc.features.iter().filter(|f| matches!(&f.kind, FeatureKind::Hole { thread: Some(_), .. }));
+        assert_eq!(tapped.count(), 2, "{second}: both have the thread");
     }
 }
 
@@ -1102,9 +1157,9 @@ fn edit_holes_on_a_folder_changes_what_was_edited_in_every_hole_and_keeps_the_re
     let d = h.app.dialog.as_ref().expect("the Hole dialog opened");
     assert!(d.editing.is_none() && d.inputs.is_empty(), "nothing to pick: each hole keeps its place");
     assert_eq!(crate::hole_folder::summary(&h.app, d), Some((3, "Holes".to_string())));
-    // One redefinition per hole.
+    // One edit per hole.
     let cmds = crate::dialogs::apply_commands(&h.app, d).unwrap();
-    assert_eq!(cmds.iter().map(|(cmd, _)| cmd.as_str()).collect::<Vec<_>>(), ["timeline.redefine"; 3]);
+    assert_eq!(cmds.iter().map(|(cmd, _)| cmd.as_str()).collect::<Vec<_>>(), ["timeline.edit"; 3]);
     match h.app.dialog.as_mut().map(|d| &mut d.kind) {
         Some(Kind::Hole { diameter, .. }) => *diameter = "4 mm".into(),
         _ => panic!("the Hole dialog is open"),
