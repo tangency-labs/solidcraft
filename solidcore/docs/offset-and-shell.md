@@ -583,7 +583,9 @@ nothing of the recess's wall is left to mate: the slanted side's inset meets the
 ordinary offset and its merge make that hollow
 (`a_recess_whose_rim_and_wall_the_shell_uses_up_keeps_its_hollow`,
 `solidcore-ops/tests/shell_narrow_faces.rs`). It is asked only where the neighbour lies between the
-strip and one other face that moves, over the strip's whole length.
+strip and one other face that moves, over the strip's whole length, and for a strip or a part of a
+turn not where its other neighbour closes too (a chamfer round the rim): those two are left out
+together (`a_chamfer_and_a_rim_that_close_side_by_side_leave_a_plain_hollow`).
 
 A band that runs on smoothly into a ball or a ring round (the straight side of a tank under a
 dome or a rounded edge, solidcraft#43217) has no ridge there: the two faces have one normal n at
