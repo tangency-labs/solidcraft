@@ -8903,10 +8903,10 @@ fn freeform_advice_names_the_feature_to_build_draft_into() {
         let group = RefusedGroup { why: RefusedWhy::FreeformLess, faces, move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
         crate::dialogs::refused_advice(&group, &RefusedHead::Draft { degrees: 3.0 })
     };
-    let one = "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into Sweep.";
+    let one = "These are freeform faces, which Parting Draft can't tilt. Keep undrafted if it draws from the mold; otherwise build draft into Sweep.";
     assert_eq!(advice(vec![face(3, Some("Sweep")), face(4, Some("Sweep"))]), one);
-    let many =
-        "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into the features that made them.";
+    let many = "These are freeform faces, which Parting Draft can't tilt. Keep undrafted if it draws from the mold; otherwise build draft into the features \
+         that made them.";
     assert_eq!(advice(vec![face(3, Some("Sweep")), face(5, Some("Loft2"))]), many);
     assert_eq!(advice(vec![face(3, Some("Sweep")), face(6, None)]), many);
 }
@@ -8940,9 +8940,34 @@ fn refused_rows_number_a_feature_s_repeated_kind_in_the_group_s_order() {
             "Housing · round 3",
         ]
     );
+    // under its feature's open row, a face's row shows its kind alone, numbered the same way
+    assert_eq!(crate::dialogs::refused_row_kinds(&faces), ["round 1", "hole wall", "round 2", "wall", "round 1", "round 2", "round 3"]);
     let many: Vec<RefusedFace> = (0..5000).map(|i| face(i, Some("Knurl"), RefusedKind::Face)).collect();
     let names = crate::dialogs::refused_row_names(&many);
     assert_eq!((names[0].as_str(), names[4999].as_str()), ("Knurl · face 1", "Knurl · face 5000"));
+}
+
+/// A refused group folds each feature's faces into one row, at the feature's first face: closed it
+/// stands for them all, open they follow it. A feature's only face, and faces of an unknown feature,
+/// keep their own rows.
+#[test]
+fn a_refused_group_folds_a_feature_s_faces_into_one_row_that_opens() {
+    use crate::dialogs::{RefusedEntry, refused_entries};
+    use solidcraft_engine::doc::{RefusedFace, RefusedKind};
+    crate::i18n::install();
+    let face = |face: usize, feature: Option<&str>| RefusedFace {
+        face,
+        feature: feature.map(str::to_string),
+        kind: RefusedKind::Round,
+        name: format!("F{face}"),
+    };
+    let faces = [face(1, Some("Coil1")), face(2, Some("Bore")), face(3, Some("Coil1")), face(4, None), face(5, None), face(6, Some("Coil1"))];
+    let coil = |open| RefusedEntry::Feature { feature: "Coil1".into(), faces: vec![0, 2, 5], open };
+    let one = RefusedEntry::Face;
+    assert_eq!(refused_entries(&faces, |_| false), [coil(false), one(1), one(3), one(4)]);
+    assert_eq!(refused_entries(&faces, |f| f == "Coil1"), [coil(true), one(0), one(2), one(5), one(1), one(3), one(4)]);
+    assert_eq!(refused_entries(&[face(7, Some("Fillet3"))], |_| false), [one(0)], "one face keeps its row");
+    assert_eq!(tr!("refused_faces.feature_faces", feature = "Coil1", count = "28").to_string(), "Coil1 · 28 faces");
 }
 
 /// A Parting Draft through a bore's axis builds, and its dialog says the bore may need a core:
@@ -9011,18 +9036,38 @@ fn parting_draft_s_advice_names_the_features_to_move_it_before() {
     let (reason, help) = text(RefusedWhy::KeptTangent, 1);
     assert!(!reason.contains('°'));
     assert!(help.contains("Remove the listed faces from Keep undrafted"), "{help}");
-    assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Keep undrafted.");
+    // short headings: what they leave out, the advice says
+    for (why, heading) in [
+        (RefusedWhy::HoleAcross, "Holes that may need a core"),
+        (RefusedWhy::TooLittle, "Rounds that can't follow"),
+        (RefusedWhy::KeptTangent, "Can't be kept undrafted"),
+        (RefusedWhy::NearlySquare, "Walls almost along the pull"),
+        (RefusedWhy::FreeformLess, "Freeform, too little draft"),
+    ] {
+        assert_eq!(solidcraft_ui_text::tr_by_id(crate::dialogs::refused_why_ids(why).0), heading);
+    }
+    assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Inside rounds may need a core too. Keep undrafted.");
+    assert!(help.starts_with("These faces are tangent to a drafted wall. "), "{help}");
+    let nearly = advice(plain(RefusedWhy::NearlySquare));
+    assert!(nearly.starts_with("They're almost, but not exactly, along the pull. "), "{nearly}");
     assert_eq!(
         advice(plain(RefusedWhy::Undercut)),
         "Keep undrafted if cored, or if the mold won't lock the pattern. Otherwise check the parting plane."
     );
     assert_eq!(advice(plain(RefusedWhy::DraftedLess)), "Give them at least 3° where they're made: their sketch or an earlier draft.");
-    assert_eq!(advice(rounds(&["Fillet1"], &[], None)), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
+    assert_eq!(
+        advice(rounds(&["Fillet1"], &[], None)),
+        "These can't follow the drafted walls yet. Move Parting Draft before Fillet1 in the History, so the rounds come after it."
+    );
     assert_eq!(
         advice(rounds(&["Fillet1", "Fillet2", "Fillet3"], &[], None)),
-        "Move Parting Draft before Fillet1, Fillet2 and Fillet3 in the History, so the rounds come after it."
+        "These can't follow the drafted walls yet. Move Parting Draft before Fillet1, Fillet2 and Fillet3 in the History, so the rounds come \
+         after it."
     );
-    assert_eq!(advice(rounds(&[], &["Base"], None)), "Draw these corners square in Base, then round them after the draft.");
+    assert_eq!(
+        advice(rounds(&[], &["Base"], None)),
+        "These can't follow the drafted walls yet. Draw these corners square in Base, then round them after the draft."
+    );
     assert_eq!(advice(rounds(&[], &[], Some(&["Housing"]))), "These can't follow the drafted walls yet.");
     assert_eq!(
         advice(rounds(&["Fillet1"], &[], Some(&["Housing"]))),
@@ -9054,7 +9099,7 @@ fn walls_that_run_into_each_other_read_their_reason_and_advice() {
     let group = |why| RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
     let advice = |why| crate::dialogs::refused_advice(&group(why), &head);
     for why in [RefusedWhy::GrowsInto, RefusedWhy::GrowsIntoOnFloor, RefusedWhy::GrowsIntoUnlisted] {
-        assert_eq!(solidcraft_ui_text::tr_by_id(crate::dialogs::refused_why_ids(why).0), "Enlarged walls would run into each other");
+        assert_eq!(solidcraft_ui_text::tr_by_id(crate::dialogs::refused_why_ids(why).0), "Enlarged walls would collide");
     }
     assert_eq!(
         advice(RefusedWhy::GrowsInto),
@@ -9068,6 +9113,42 @@ fn walls_that_run_into_each_other_read_their_reason_and_advice() {
     );
     assert_eq!(advice(RefusedWhy::GrowsIntoUnlisted), "Add clearance between the features, lower the angle, or use Shrink.");
     assert_eq!(crate::dialogs::refused_head(&head, 0), "Can't draft the walls at 3° with Enlarge.");
+}
+
+/// A group of one face is advised in the singular, in every advice whose words count the faces; two
+/// faces keep the plural.
+#[test]
+fn a_group_of_one_face_is_advised_in_the_singular() {
+    use solidcraft_engine::doc::{RefusedFace, RefusedGroup, RefusedHead, RefusedKind, RefusedWhy as W};
+    crate::i18n::install();
+    let face = |k: usize| RefusedFace { face: k, name: format!("F{k}:side"), feature: Some("Pad".into()), kind: RefusedKind::Face };
+    let group = |why, n: usize| RefusedGroup {
+        why,
+        faces: (0..n).map(face).collect(),
+        move_before: Vec::new(),
+        draw_square: Vec::new(),
+        cannot_follow: None,
+    };
+    let advice = |g: &RefusedGroup| crate::dialogs::refused_advice(g, &RefusedHead::Draft { degrees: 3.0 });
+    for (why, one, many) in [
+        (W::FreeformLess, "This is a freeform face", "These are freeform faces"),
+        (W::KeptTangent, "This face is tangent", "These faces are tangent"),
+        (W::NearlySquare, "It's almost", "They're almost"),
+        (W::DraftedLess, "Give it at least", "Give them at least"),
+        (W::Unproved, "Draft this face by hand.", "Draft these faces by hand."),
+        (W::TooLittle, "This can't follow", "These can't follow"),
+        (W::Closes, "leave it out", "leave them out"),
+        (W::LoopGap, "draft it on its own", "draft them on their own"),
+    ] {
+        let (single, plural) = (advice(&group(why, 1)), advice(&group(why, 2)));
+        assert!(single.contains(one), "{why:?}, one face: {single}");
+        assert!(plural.contains(many), "{why:?}, two faces: {plural}");
+    }
+    let square = |n| RefusedGroup { draw_square: vec!["Base".into()], ..group(W::TooLittle, n) };
+    assert_eq!(advice(&square(1)), "This can't follow the drafted walls yet. Draw this corner square in Base, then round it after the draft.");
+    assert_eq!(advice(&square(2)), "These can't follow the drafted walls yet. Draw these corners square in Base, then round them after the draft.");
+    let before = advice(&RefusedGroup { move_before: vec!["Fillet1".into()], ..group(W::TooLittle, 1) });
+    assert!(before.ends_with("so the round comes after it."), "{before}");
 }
 
 /// A refused face is ringed where the model has it now: found again by its name after a later
@@ -9342,4 +9423,102 @@ fn a_refused_draft_shows_its_first_heading_from_the_first_frame() {
         assert!(in_view > 0, "the setup: the heading comes into view in a window {height} high");
         assert!(cut.is_empty(), "in a window {height} high: {cut:#?}");
     }
+}
+
+/// The block and bores of [`twelve_bores_refused`] with its two top edges along Y rounded by one
+/// Fillet, whose rounds the draft refuses too: their feature has two faces in its group, so its row
+/// opens (a bore's row, one face, has nothing to open). Returns the draft's id.
+fn bores_and_two_rounds_refused(h: &mut Harness) -> u64 {
+    block_with_twelve_bores(h);
+    h.app
+        .session
+        .execute("solid.fillet", &json!({"edges": [[20, 0, 10], [-20, 0, 10]], "radius": 2, "name": "TopRound"}))
+        .unwrap_or_else(|e| panic!("the rounds: {e}"));
+    failed_parting_draft(h)
+}
+
+/// Opens the refused draft `id` in a large window and scrolls its list to the end. Returns the
+/// list's rectangle and how far it scrolled.
+fn open_and_scroll_the_refused_list(h: &mut Harness, id: u64) -> (egui::Rect, f64) {
+    h.app.edit_feature(id);
+    first_heading_shown(h, 6);
+    let list = scenario::rect_of("scroll:refused_faces").expect("the refused list");
+    h.call("ui.scroll", json!({"x": list.center().x, "y": list.center().y, "delta": -1000}));
+    // the wheel's scroll is animated: a second of frames for it to come to rest
+    for _ in 0..60 {
+        h.frame();
+    }
+    let offset = scenario::count_of("scroll:refused_faces:offset").unwrap_or_default();
+    assert!(offset > 10.0, "the setup: the list scrolls down (offset {offset})");
+    (list, offset)
+}
+
+/// A refused draft's list starts at its top each time its dialog opens, though egui keeps a scroll
+/// area's offset by id, between dialogs and in the saved state.
+#[test]
+fn a_refused_list_opens_at_its_top_after_one_was_scrolled() {
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let draft = twelve_bores_refused(&mut h);
+    open_and_scroll_the_refused_list(&mut h, draft);
+    h.app.dialog = None;
+    h.frame();
+    h.app.edit_feature(draft);
+    let (in_view, cut) = first_heading_shown(&mut h, 12);
+    assert!(in_view > 0 && cut.is_empty(), "opened again, the list starts at its top: {cut:#?}");
+    assert_eq!(scenario::count_of("scroll:refused_faces:offset"), Some(0.0));
+}
+
+/// Only a dialog just opened and a new refusal put the list at its top: scrolled down, it keeps its
+/// place when one of its features' rows opens.
+#[test]
+fn a_scrolled_refused_list_keeps_its_place_when_a_row_opens() {
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let draft = bores_and_two_rounds_refused(&mut h);
+    let (list, scrolled) = open_and_scroll_the_refused_list(&mut h, draft);
+    let height = || scenario::count_of("scroll:refused_faces:content_height").unwrap_or_default();
+    let closed = height();
+    let row = scenario::handles("dialog:list:").into_iter().find(|(_, at)| list.shrink(4.0).contains(*at)).expect("a feature's row in view");
+    h.call("ui.click", json!({"x": row.1.x, "y": row.1.y}));
+    for _ in 0..12 {
+        h.app.preview.wait_for_worker();
+        h.frame();
+    }
+    assert!(height() > closed + 1.0, "{} opened: {closed} against {}", row.0, height());
+    let after = scenario::count_of("scroll:refused_faces:offset").unwrap_or_default();
+    assert!(after >= scrolled - 0.5, "opening {} moved the list from {scrolled} to {after}", row.0);
+}
+
+/// A refused list with more rows below its view shows its scroll handle while the pointer is
+/// elsewhere, so it doesn't look complete.
+#[test]
+fn a_refused_list_with_more_below_shows_its_scroll_handle_without_a_hover() {
+    fn handles_in(shape: &egui::Shape, strip: egui::Rect) -> usize {
+        match shape {
+            // the handle: a thin filled bar, taller than a row
+            egui::Shape::Rect(r) => usize::from(strip.contains_rect(r.rect) && r.fill.a() > 0 && r.rect.width() <= 6.0 && r.rect.height() >= 12.0),
+            egui::Shape::Vec(shapes) => shapes.iter().map(|s| handles_in(s, strip)).sum(),
+            _ => 0,
+        }
+    }
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    let draft = twelve_bores_refused(&mut h);
+    h.app.edit_feature(draft);
+    first_heading_shown(&mut h, 6);
+    let list = scenario::rect_of("scroll:refused_faces").expect("the refused list");
+    let content = scenario::count_of("scroll:refused_faces:content_height").unwrap_or_default();
+    assert!(content > f64::from(list.height()) + 1.0, "the setup: the list has more below ({content} against {})", list.height());
+    h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))]);
+    for _ in 0..30 {
+        h.frame();
+    }
+    // beside the rows, where it covers none of their buttons
+    let strip = egui::Rect::from_min_max(egui::pos2(list.right(), list.top()), egui::pos2(list.right() + 12.0, list.bottom()));
+    let painted: usize = h.shapes.iter().map(|c| handles_in(&c.shape, strip)).sum();
+    assert!(painted > 0, "a scroll handle beside the list's rows while the pointer is away");
 }

@@ -738,7 +738,7 @@ fn pattern_restore<T>(host: &mut impl ToolBody, id: &str, choices: impl Iterator
     let buttons = Field::control(id, crate::tool_form::Control::Actions { buttons });
     // Many of them scroll, so the rows below and the footer stay in reach.
     let list = format!("{id}_list");
-    render(host, [Field::accessory(&list, crate::tool_form::Accessory::Scroll { visible_rows: 4, children: vec![buttons] })]);
+    render(host, [Field::accessory(&list, crate::tool_form::Accessory::Scroll { visible_rows: 4, children: vec![buttons], from_top: false })]);
     choices.into_iter().find_map(|((value, _, _, _), clicked)| clicked.then_some(value))
 }
 

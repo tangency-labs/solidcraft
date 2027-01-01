@@ -452,6 +452,9 @@ pub enum Accessory<'a> {
     Scroll {
         visible_rows: usize,
         children: Vec<Field<'a>>,
+        /// Start at the top this frame. egui keeps a scroll area's offset by its id, between dialogs
+        /// and in the saved state, so a list shown anew would open where an earlier one was left.
+        from_top: bool,
     },
     CheckRow {
         label: &'a str,
@@ -714,6 +717,9 @@ pub struct Readout {
     /// Drawn in the error colour: a row standing for something refused (a face the view rings
     /// in that colour while the row is under the pointer).
     pub flagged: bool,
+    /// Where the row stands in a tree of rows (a refusal's features and, under one that is open,
+    /// its faces); `None` in a plain list.
+    pub tree: Option<ReadoutTree>,
     /// The row's own button at its end, such as Keep.
     pub action: Option<ReadoutAction>,
     /// A line under the row, such as why it has no value: in the error colour when `flagged`.
@@ -730,6 +736,18 @@ pub struct ReadoutAction {
     /// What it does, or why it is off.
     pub help: String,
     pub enabled: bool,
+}
+
+/// A [`Readout`]'s place in a tree of rows, drawn as the app's other trees are: a fold column on
+/// every row (the fold arrow where the row opens, [`Readout::selected`] saying whether it is open),
+/// and each level one step in from the row it opens from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadoutTree {
+    /// 0 for the outer level, 1 for a row under an open one.
+    pub depth: u8,
+    /// The text drawn, where it is shorter than [`Readout::name`] (a face under its feature's row,
+    /// "hole wall 1"); a screen reader still says the name.
+    pub shown: Option<String>,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.

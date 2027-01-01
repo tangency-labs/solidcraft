@@ -116,10 +116,10 @@ pub(crate) fn ring_listed(app: &mut SolveApp, body: &str, face: usize) {
     ask(app, body, face, true);
 }
 
+/// A feature's row asks for each of its faces, which can be thousands: [`next_frame`] leaves out the
+/// repeats, once for all of them.
 fn ask(app: &mut SolveApp, body: &str, face: usize, listed: bool) {
-    if !app.viewport.refused_ring_next.iter().any(|(b, f, l)| b == body && *f == face && *l == listed) {
-        app.viewport.refused_ring_next.push((body.to_string(), face, listed));
-    }
+    app.viewport.refused_ring_next.push((body.to_string(), face, listed));
 }
 
 /// The faces asked for when the window was last drawn are the ones ringed now; a change is drawn
@@ -135,7 +135,9 @@ pub(crate) fn next_frame(app: &mut SolveApp, ctx: &egui::Context) {
     if !std::mem::take(&mut app.viewport.refused_ring_drawn) {
         return;
     }
-    let next = std::mem::take(&mut app.viewport.refused_ring_next);
+    let mut next = std::mem::take(&mut app.viewport.refused_ring_next);
+    let mut asked = std::collections::HashSet::new();
+    next.retain(|ask| asked.insert(ask.clone()));
     if next != app.viewport.refused_ring {
         app.viewport.refused_ring = next;
         ctx.request_repaint();

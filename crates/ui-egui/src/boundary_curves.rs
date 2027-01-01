@@ -304,7 +304,8 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
             ));
         }
     }
-    let enter = render(host, [Field::accessory(&format!("boundary_curves_{i}"), Accessory::Scroll { visible_rows: 10, children: fields })]);
+    let enter =
+        render(host, [Field::accessory(&format!("boundary_curves_{i}"), Accessory::Scroll { visible_rows: 10, children: fields, from_top: false })]);
     let mut hovered = None;
     let mut remove = None;
     for (draft, curve) in drafts.into_iter().zip(&listed) {

@@ -8007,8 +8007,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         d.refuse(app, error);
     }
     let shown_id = egui::Id::unique("sc_dialog_refusal_shown");
+    // the dialog's opening and the refusal whose list was last put at its top
+    let list_top_id = egui::Id::unique("sc_dialog_refused_list_top");
     if d.error.is_none() && app.preview.error.is_none() {
-        ui.data_mut(|m| m.remove::<String>(shown_id));
+        ui.data_mut(|m| {
+            m.remove::<String>(shown_id);
+            m.remove::<(u64, String)>(list_top_id);
+        });
         if d.pick_refused.is_none()
             && let Some(input) = missing_primary_pick(d)
         {
@@ -8153,8 +8158,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let mesh = if d.editing.is_none() { crate::mesh_refusal::refused_operand(app, &error, &operands) } else { None };
             let (mut apply_fit, mut copy, mut repair, mut convert, mut report) = (false, false, false, false, false);
             // A refusal of faces lists them, one group per reason, in a list that scrolls past a
-            // few rows; the face under the pointer is ringed in the view.
-            let mut listed = refused_list(app, &error);
+            // few rows; the faces of the row under the pointer are ringed in the view.
+            // Which features' rows are open, for this refusal in this dialog: they start closed.
+            let listing = (d.opened, error.clone());
+            let open_id = egui::Id::unique("sc_dialog_refused_open");
+            let was_open = ui.data(|m| m.get_temp::<OpenRefusedRows>(open_id));
+            let mut open = was_open.filter(|o| o.listing == listing).map(|o| o.rows).unwrap_or_default();
+            let mut listed = refused_list(app, &error, &open);
             let readouts: Vec<Vec<solidcraft_ui_intent::form::Readout>> =
                 listed.iter_mut().flat_map(|l| l.groups.iter_mut()).map(|g| std::mem::take(&mut g.rows)).collect();
             let mut hovered: Vec<Option<usize>> = vec![None; listed.as_ref().map_or(0, |l| l.groups.len())];
@@ -8181,7 +8191,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                         },
                     ));
                 }
-                fields.push(Field::accessory("refused_faces", Accessory::Scroll { visible_rows: REFUSED_ROWS, children: rows }));
+                // The list starts at its top in a dialog just opened and for each new refusal, and
+                // stays where it is scrolled otherwise.
+                let from_top = ui.data(|m| m.get_temp::<(u64, String)>(list_top_id)).as_ref() != Some(&listing);
+                if from_top {
+                    ui.data_mut(|m| m.insert_temp(list_top_id, listing.clone()));
+                }
+                fields.push(Field::accessory("refused_faces", Accessory::Scroll { visible_rows: REFUSED_ROWS, children: rows, from_top }));
             } else if let Some(message) = &msg {
                 fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
             }
@@ -8212,12 +8228,21 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             }
             let rect = render_region(ui, fields);
             if let Some(list) = &listed {
-                for (group, hover) in list.groups.iter().zip(&hovered) {
-                    if let Some((face, name)) = hover.and_then(|i| group.faces.get(i))
-                        && let Some(face) = refused_face_now(app, &list.body, *face, name)
-                    {
-                        crate::refused_part::ring_listed(app, &list.body, face);
+                ring_refused(app, list, &hovered);
+                // a click on a feature's row opens or closes it
+                let mut toggled = false;
+                for (g, (group, choice)) in list.groups.iter().zip(&chosen).enumerate() {
+                    if let Some(RefusedEntry::Feature { feature, .. }) = choice.and_then(|i| group.entries.get(i)) {
+                        let key = (g, feature.clone());
+                        if !open.remove(&key) {
+                            open.insert(key);
+                        }
+                        toggled = true;
                     }
+                }
+                if toggled {
+                    ui.data_mut(|m| m.insert_temp(open_id, OpenRefusedRows { listing, rows: open }));
+                    ctx.request_repaint();
                 }
             }
             if copy {
@@ -8272,6 +8297,23 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     }
 }
 
+/// Rings in the view the face of the `list` row under the pointer (`hovered`, by group), or every
+/// face of a feature's row.
+fn ring_refused(app: &mut SolveApp, list: &RefusedList, hovered: &[Option<usize>]) {
+    for (group, hover) in list.groups.iter().zip(hovered) {
+        let faces = match hover.and_then(|i| group.entries.get(i)) {
+            Some(RefusedEntry::Feature { faces, .. }) => faces.as_slice(),
+            Some(RefusedEntry::Face(k)) => std::slice::from_ref(k),
+            None => &[],
+        };
+        for (face, name) in faces.iter().filter_map(|k| group.faces.get(*k)) {
+            if let Some(face) = refused_face_now(app, &list.body, *face, name) {
+                crate::refused_part::ring_listed(app, &list.body, face);
+            }
+        }
+    }
+}
+
 /// How many rows of a refusal's face list show before it scrolls.
 const REFUSED_ROWS: usize = 8;
 
@@ -8290,8 +8332,58 @@ struct RefusedRows {
     reason: String,
     advice: String,
     rows: Vec<solidcraft_ui_intent::form::Readout>,
-    /// The face of each row, in the body's face order before the feature, and its name.
+    /// The group's faces, in the body's face order before the feature, and their names.
     faces: Vec<(usize, String)>,
+    /// What each row stands for ([`refused_entries`]).
+    entries: Vec<RefusedEntry>,
+}
+
+/// Which features' rows are open in the list of one refusal, `listing`: the dialog's opening and the
+/// refusal's text.
+#[derive(Clone)]
+struct OpenRefusedRows {
+    listing: (u64, String),
+    /// Each open row's group, by its place in the list, and its feature.
+    rows: std::collections::BTreeSet<(usize, String)>,
+}
+
+/// A row of a refusal's group: one feature's faces folded into one row that opens to show them, or
+/// one face.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RefusedEntry {
+    /// The feature, its faces (by their place in the group) and whether its row is open.
+    Feature { feature: String, faces: Vec<usize>, open: bool },
+    /// One face, by its place in the group.
+    Face(usize),
+}
+
+/// The rows a group of refused `faces` shows. A feature with more than one face there folds them into
+/// one row, at its first face's place, followed by each of them where `open` says the row is open. A
+/// feature's single face, and a face of no known feature, keep their own row.
+pub(crate) fn refused_entries(faces: &[solidcraft_engine::doc::RefusedFace], open: impl Fn(&str) -> bool) -> Vec<RefusedEntry> {
+    let mut of: std::collections::BTreeMap<&str, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, f) in faces.iter().enumerate() {
+        if let Some(feature) = f.feature.as_deref() {
+            of.entry(feature).or_default().push(i);
+        }
+    }
+    let mut shown = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for (i, f) in faces.iter().enumerate() {
+        match f.feature.as_deref().and_then(|feature| of.get(feature).map(|all| (feature, all))) {
+            Some((feature, all)) if all.len() > 1 => {
+                if shown.insert(feature) {
+                    let open = open(feature);
+                    out.push(RefusedEntry::Feature { feature: feature.to_string(), faces: all.clone(), open });
+                    if open {
+                        out.extend(all.iter().map(|&k| RefusedEntry::Face(k)));
+                    }
+                }
+            }
+            _ => out.push(RefusedEntry::Face(i)),
+        }
+    }
+    out
 }
 
 /// The ids of what the dialog says about faces refused for `why`: its heading and its advice.
@@ -8326,15 +8418,21 @@ pub(crate) fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'sta
 pub(crate) fn refused_advice(group: &solidcraft_engine::doc::RefusedGroup, head: &solidcraft_engine::doc::RefusedHead) -> String {
     use solidcraft_engine::doc::{RefusedHead as H, RefusedWhy as W};
     let features = refused_feature_list(&group.move_before);
+    // a group of one face is advised in the singular
+    let one = group.faces.len() == 1;
     match (group.why, head) {
         (W::TooLittle, _) => refused_rounds_advice(group),
         // a later Fillet's faces that can't be checked: the advice its rounds get
-        (W::Unproved, _) if !features.is_empty() => tr!("refused_faces.too_little_advice_before", features = &features).to_string(),
+        (W::Unproved, _) if !features.is_empty() => refused_before_advice(&features, one),
         (W::DraftedLess, H::Draft { degrees }) => {
             let angle = refused_angle(*degrees);
-            tr!("refused_faces.drafted_less_advice", angle = &angle).to_string()
+            if one {
+                tr!("refused_faces.drafted_less_advice_one", angle = &angle).to_string()
+            } else {
+                tr!("refused_faces.drafted_less_advice", angle = &angle).to_string()
+            }
         }
-        (W::DraftedLess, _) => solidcraft_ui_text::tr_by_id("refused_faces.other_advice").to_string(),
+        (W::DraftedLess, _) => refused_plain_advice("refused_faces.other_advice", one),
         // the feature to build draft into, named where one feature made every face listed
         (W::FreeformLess, _) => {
             let mut made: Vec<&str> = Vec::new();
@@ -8347,30 +8445,65 @@ pub(crate) fn refused_advice(group: &solidcraft_engine::doc::RefusedGroup, head:
                 }
             }
             match made.as_slice() {
-                [one] if !unnamed => tr!("refused_faces.freeform_less_advice", feature = *one).to_string(),
+                [feature] if !unnamed && one => tr!("refused_faces.freeform_less_advice_one", feature = *feature).to_string(),
+                [feature] if !unnamed => tr!("refused_faces.freeform_less_advice", feature = *feature).to_string(),
                 _ => solidcraft_ui_text::tr_by_id("refused_faces.freeform_less_advice_many").to_string(),
             }
         }
-        (why, _) => solidcraft_ui_text::tr_by_id(refused_why_ids(why).1).to_string(),
+        (why, _) => refused_plain_advice(refused_why_ids(why).1, one),
+    }
+}
+
+/// The advice `id`, which names nothing of the group, or its wording for a group of one face (`one`)
+/// where `id` counts the faces.
+fn refused_plain_advice(id: &'static str, one: bool) -> String {
+    let id = match id {
+        "refused_faces.closes_advice" if one => "refused_faces.closes_advice_one",
+        "refused_faces.kept_tangent_advice" if one => "refused_faces.kept_tangent_advice_one",
+        "refused_faces.loop_gap_advice" if one => "refused_faces.loop_gap_advice_one",
+        "refused_faces.nearly_square_advice" if one => "refused_faces.nearly_square_advice_one",
+        "refused_faces.other_advice" if one => "refused_faces.other_advice_one",
+        "refused_faces.unproved_advice" if one => "refused_faces.unproved_advice_one",
+        id => id,
+    };
+    solidcraft_ui_text::tr_by_id(id).to_string()
+}
+
+/// The advice to move the draft before `features`, for one face or more.
+fn refused_before_advice(features: &str, one: bool) -> String {
+    if one {
+        tr!("refused_faces.too_little_advice_before_one", features = features).to_string()
+    } else {
+        tr!("refused_faces.too_little_advice_before", features = features).to_string()
     }
 }
 
 /// What the list says to do for rounds that can't follow the drafted walls (`group`), a sentence
 /// for each part the error's words name: move before the later features that made some, draw
-/// the corners of others square where they're made, and say the rest can't follow yet.
+/// the corners of others square where they're made, and say the rest can't follow yet. The
+/// heading, "Rounds that can't follow", doesn't say what they can't follow, so the advice always
+/// does: where no part says it, the advice starts with it.
 fn refused_rounds_advice(group: &solidcraft_engine::doc::RefusedGroup) -> String {
+    let one = group.faces.len() == 1;
     let mut said: Vec<String> = Vec::new();
     if !group.move_before.is_empty() {
-        said.push(tr!("refused_faces.too_little_advice_before", features = &refused_feature_list(&group.move_before)).to_string());
+        said.push(refused_before_advice(&refused_feature_list(&group.move_before), one));
     }
     if !group.draw_square.is_empty() {
-        said.push(tr!("refused_faces.too_little_advice_square", features = &refused_feature_list(&group.draw_square)).to_string());
+        let features = refused_feature_list(&group.draw_square);
+        said.push(if one {
+            tr!("refused_faces.too_little_advice_square_one", features = &features).to_string()
+        } else {
+            tr!("refused_faces.too_little_advice_square", features = &features).to_string()
+        });
     }
+    let cannot = if one { tr!("refused_faces.too_little_advice_one") } else { tr!("refused_faces.too_little_advice") };
     match &group.cannot_follow {
-        _ if said.is_empty() => said.push(tr!("refused_faces.too_little_advice").to_string()),
+        _ if said.is_empty() => said.push(cannot.to_string()),
         Some(from) if from.is_empty() => said.push(tr!("refused_faces.too_little_advice_others").to_string()),
+        Some(from) if one => said.push(tr!("refused_faces.too_little_advice_full_some_one", features = &refused_feature_list(from)).to_string()),
         Some(from) => said.push(tr!("refused_faces.too_little_advice_full_some", features = &refused_feature_list(from)).to_string()),
-        None => {}
+        None => said.insert(0, cannot.to_string()),
     }
     let between = tr!("refused_faces.sentence_separator").to_string();
     said.join(&between)
@@ -8455,27 +8588,63 @@ pub(crate) fn refused_group_text(
 }
 
 /// The faces behind `error`, when it is the preview's refusal of faces: one row per face, named
-/// by the feature that made it and what kind of face it is, repeats numbered ("TopRound · round 2").
-fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
+/// by the feature that made it and what kind of face it is, repeats numbered ("TopRound · round 2"),
+/// with a feature's faces under one reason folded into one row ("Coil1 · 28 faces") unless `open`
+/// holds that reason's place and the feature.
+fn refused_list(app: &SolveApp, error: &str, open: &std::collections::BTreeSet<(usize, String)>) -> Option<RefusedList> {
     let refused = app.preview.refused.as_ref()?;
     let shown = app.preview.error.as_deref()?;
     if !(error == shown || error.ends_with(shown)) {
         return None;
     }
-    let groups = refused
+    let entries: Vec<Vec<RefusedEntry>> = refused
         .groups
         .iter()
         .enumerate()
-        .map(|(g, group)| {
-            let rows = refused_row_names(&group.faces)
-                .into_iter()
+        .map(|(g, group)| refused_entries(&group.faces, |feature| open.contains(&(g, feature.to_string()))))
+        .collect();
+    // Where any feature's faces fold into one row, every row of the list is a row of a tree, so a
+    // feature with one face lines up with those that fold.
+    let tree = entries.iter().flatten().any(|entry| matches!(entry, RefusedEntry::Feature { .. }));
+    let groups = refused
+        .groups
+        .iter()
+        .zip(entries)
+        .enumerate()
+        .map(|(g, (group, entries))| {
+            let (names, kinds) = (refused_row_names(&group.faces), refused_row_kinds(&group.faces));
+            // the faces still to come under the open feature's row just listed
+            let mut under = 0;
+            let rows = entries
+                .iter()
                 .enumerate()
-                .map(|(i, name)| {
+                .map(|(i, entry)| {
+                    let (name, selected, depth, shown) = match entry {
+                        // one row for a feature's faces, "Coil1 · 28 faces", that opens on a click
+                        RefusedEntry::Feature { feature, faces, open } => {
+                            under = if *open { faces.len() } else { 0 };
+                            let count = faces.len().to_string();
+                            let name = tr!("refused_faces.feature_faces", feature = feature.as_str(), count = &count).to_string();
+                            (name, Some(*open), 0, None)
+                        }
+                        // one label, "HoleA · hole wall": the feature that made it and its kind;
+                        // under its feature's open row, the kind alone ("hole wall 1")
+                        RefusedEntry::Face(k) => {
+                            let name = names.get(*k).cloned().unwrap_or_default();
+                            if under > 0 {
+                                under -= 1;
+                                (name, None, 1, kinds.get(*k).cloned())
+                            } else {
+                                (name, None, 0, None)
+                            }
+                        }
+                    };
                     solidcraft_ui_intent::form::Readout {
                         key: format!("{g}:{i}"),
-                        // one label, "HoleA · hole wall": the feature that made it and its kind
                         name,
+                        selected,
                         flagged: true,
+                        tree: tree.then_some(solidcraft_ui_intent::form::ReadoutTree { depth, shown }),
                         ..Default::default()
                     }
                 })
@@ -8489,6 +8658,7 @@ fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
                 advice,
                 rows,
                 faces: group.faces.iter().map(|f| (f.face, f.name.clone())).collect(),
+                entries,
             }
         })
         .collect();
@@ -8500,6 +8670,14 @@ fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
 /// ("TopRound · round 2"). Each pair is counted once, before the rows are named: a group of a
 /// thousand faces is named in one pass, not by scanning it again for every row each frame.
 pub(crate) fn refused_row_names(faces: &[solidcraft_engine::doc::RefusedFace]) -> Vec<String> {
+    let earlier = tr!("refused_faces.earlier_feature");
+    let kinds = refused_row_kinds(faces);
+    faces.iter().zip(kinds).map(|(f, kind)| format!("{} · {kind}", f.feature.as_deref().unwrap_or(earlier))).collect()
+}
+
+/// Each of a group's refused `faces` by its kind alone, numbered as [`refused_row_names`] numbers it
+/// ("round 2"): the row of a face under its feature's open row.
+pub(crate) fn refused_row_kinds(faces: &[solidcraft_engine::doc::RefusedFace]) -> Vec<String> {
     let earlier = tr!("refused_faces.earlier_feature").to_string();
     let labels: Vec<&str> = faces.iter().map(|f| f.feature.as_deref().unwrap_or(&earlier)).collect();
     // (total, named so far) for each feature and kind
@@ -8513,14 +8691,13 @@ pub(crate) fn refused_row_names(faces: &[solidcraft_engine::doc::RefusedFace]) -
         .zip(faces)
         .map(|(label, f)| {
             let kind = solidcraft_ui_text::tr_by_id(refused_kind_id(f.kind));
-            let kind = match counts.get_mut(&(*label, std::mem::discriminant(&f.kind))) {
+            match counts.get_mut(&(*label, std::mem::discriminant(&f.kind))) {
                 Some((total, nth)) if *total > 1 => {
                     *nth += 1;
                     format!("{kind} {nth}")
                 }
                 _ => kind.to_string(),
-            };
-            format!("{label} · {kind}")
+            }
         })
         .collect()
 }

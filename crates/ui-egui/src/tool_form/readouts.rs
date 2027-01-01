@@ -57,17 +57,106 @@ fn note(ui: &mut egui::Ui, entry: &Readout) {
     ui_kit::text(ui, text, if entry.flagged { ui_kit::Text::Report(&key, true) } else { ui_kit::Text::Note(&key) });
 }
 
+/// One step of indent in a tree of rows, as the History's folders indent theirs
+/// (`FOLDER_INDENT` in `timeline_left.rs`).
+const TREE_INDENT: f32 = 14.0;
+
+/// A row of a tree of rows (`tree`: a refusal's features, and an open feature's faces under it),
+/// drawn as the History's folders are. Every row has one fold column, the fold arrow in it where the
+/// row opens (`open`) and empty where it doesn't, so the text of every row at one level starts at one
+/// place. The row is one tree row high (`ui_kit::TREE_ROW_HEIGHT`), or as high as its text where that
+/// wraps. A row that opens is clicked anywhere on it and tells a screen reader whether it is open;
+/// every row tells it `name` in full, a face's with its feature's name.
+fn tree_row(
+    ui: &mut egui::Ui,
+    key: &str,
+    name: &str,
+    tree: &solidcraft_ui_intent::form::ReadoutTree,
+    open: Option<bool>,
+    flagged: bool,
+) -> egui::Response {
+    let t = solidcraft_theme::Tokens::get();
+    let size = t.form_section_icon_size;
+    // one line in the font a report's text is drawn in (`ui_kit::Text::Report`)
+    let line = ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(t.font_label)));
+    let pad = ((ui_kit::TREE_ROW_HEIGHT - line) / 2.0).max(0.0);
+    let top = ui.cursor().top();
+    let behind = ui.painter().add(egui::Shape::Noop);
+    let shown = tree.shown.as_deref().unwrap_or(name);
+    let column = ui
+        .scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(pad);
+            let column = ui
+                .horizontal_top(|ui| {
+                    ui.add_space(f32::from(tree.depth) * TREE_INDENT);
+                    let (column, _) = ui.allocate_exact_size(egui::vec2(size, line), egui::Sense::hover());
+                    let width = ui.available_width().max(0.0);
+                    ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui_kit::text(ui, shown, ui_kit::Text::Report(&format!("{key}_name"), flagged));
+                    });
+                    column
+                })
+                .inner;
+            ui.add_space(pad);
+            column
+        })
+        .inner;
+    let bottom = ui.min_rect().bottom().max(top + ui_kit::TREE_ROW_HEIGHT);
+    let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom);
+    let id = ui.make_persistent_id(("readout_tree", key));
+    let response = match open {
+        Some(_) => ui.interact(row, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand),
+        None => ui.interact(row, id, egui::Sense::hover()),
+    };
+    if response.hovered() {
+        ui.painter().set(behind, egui::Shape::rect_filled(row, t.radius_sm, t.hover));
+    }
+    match open {
+        Some(open) => {
+            let ink = if response.hovered() || response.has_focus() { t.form_ink } else { t.form_dim };
+            ui_kit::disclosure(ui.painter(), column.center(), open, ink);
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, name));
+            ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
+            crate::scenario::publish_target(&format!("dialog:list:{key}"), row);
+        }
+        None => {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), name));
+            crate::scenario::publish_rect(&format!("dialog:report:{key}"), row);
+        }
+    }
+    response
+}
+
 /// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone, as one
 /// line even when it can be chosen.
 fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Readout], events: &mut Events<'_>) {
+    if rows.iter().any(|row| row.tree.is_some()) {
+        // a tree's rows follow one another with no gap, as the History's do
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            stacked_rows(ui, namespace, wrapped, rows, events);
+        });
+    } else {
+        stacked_rows(ui, namespace, wrapped, rows, events);
+    }
+}
+
+fn stacked_rows(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Readout], events: &mut Events<'_>) {
     let size = solidcraft_theme::Tokens::get().form_close_size;
     for (i, entry) in rows.iter().enumerate() {
-        let Readout { key, name, value, secondary, selected, flagged, .. } = entry;
+        let Readout { key, name, value, secondary, selected, flagged, tree, .. } = entry;
         let key = key.as_str();
         let name_alone = wrapped && value.is_empty();
         let top = ui.cursor().top();
-        let mut head = |ui: &mut egui::Ui| match selected {
-            Some(active) => {
+        let mut head = |ui: &mut egui::Ui| match (tree, selected) {
+            (Some(tree), _) => {
+                let response = tree_row(ui, key, name, tree, *selected, *flagged);
+                if response.clicked() && selected.is_some() && !response.double_clicked() && !response.triple_clicked() {
+                    *events.chosen = Some(i);
+                }
+            }
+            (None, Some(active)) => {
                 let picker = if name_alone { ui_kit::line_picker } else { ui_kit::list_picker };
                 let response = picker(ui, key, name, *active);
                 // The second click of a double-click marks a word; it does not choose again.
@@ -75,7 +164,7 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
                     *events.chosen = Some(i);
                 }
             }
-            None => {
+            (None, None) => {
                 let shown = ui_kit::text(ui, name, ui_kit::Text::Report(&format!("{key}_name"), *flagged));
                 if name_alone {
                     crate::scenario::publish_rect(&format!("dialog:report:{key}"), shown.rect);
@@ -187,4 +276,98 @@ pub(super) fn show(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use solidcraft_ui_intent::form::{Readout, ReadoutTree};
+
+    fn row(key: &str, name: &str, selected: Option<bool>, flagged: bool, tree: Option<(u8, Option<&str>)>) -> Readout {
+        Readout {
+            key: key.into(),
+            name: name.into(),
+            selected,
+            flagged,
+            tree: tree.map(|(depth, shown)| ReadoutTree { depth, shown: shown.map(str::to_string) }),
+            ..Default::default()
+        }
+    }
+
+    fn painted<'a>(output: &'a egui::FullOutput, text: &str) -> Option<&'a egui::epaint::TextShape> {
+        fn find<'a>(shape: &'a egui::Shape, text: &str) -> Option<&'a egui::epaint::TextShape> {
+            match shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == text => Some(shape),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, text)),
+                _ => None,
+            }
+        }
+        output.shapes.iter().find_map(|shape| find(&shape.shape, text))
+    }
+
+    fn ink(shape: &egui::epaint::TextShape) -> (egui::Color32, Option<egui::Color32>) {
+        (shape.fallback_color, shape.galley.job.sections.first().map(|s| s.format.color))
+    }
+
+    /// A refusal's list is a tree, as the app's History is. Shut, a feature's row "Extrude4 · 9
+    /// faces" has the fold arrow; a feature with one face, "Extrude5 · hole wall", has none, but its
+    /// text starts where the folded row's does, in the same red. Open, its faces are one step in under
+    /// it, by their kind alone ("hole wall 1"), and the next feature is back at the outer level. A
+    /// click anywhere on the feature's row opens it. A row that can be picked outside a tree stays a
+    /// line of its own, with no room for a fold arrow.
+    #[test]
+    fn a_refused_list_is_a_tree_whose_single_rows_line_up_with_the_folded_ones() {
+        let ctx = egui::Context::default();
+        let width = 300.0;
+        let frame = |rows: &[Readout], events: Vec<egui::Event>| {
+            let (mut chosen, mut hovered, mut acted) = (None, None, None);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                ui.set_max_width(width);
+                let mut events = super::Events { chosen: &mut chosen, hovered: &mut hovered, acted: &mut acted };
+                super::show_stacked(ui, "refused", true, rows, &mut events);
+            });
+            (output, chosen)
+        };
+        let shut = [
+            row("0:0", "Extrude4 · 9 faces", Some(false), true, Some((0, None))),
+            row("0:1", "Extrude5 · hole wall", None, true, Some((0, None))),
+            row("1:0", "Component 1", Some(false), false, None),
+        ];
+        let (output, chosen) = frame(&shut, Vec::new());
+        assert_eq!(chosen, None);
+        let fold = painted(&output, "Extrude4 · 9 faces").expect("the feature's row");
+        let single = painted(&output, "Extrude5 · hole wall").expect("the one face's row");
+        let pick = painted(&output, "Component 1").expect("the pick row");
+        assert_eq!(ink(fold), ink(single), "a feature's row is in its faces' red");
+        assert_ne!(ink(pick), ink(single), "a pick row outside a tree keeps its own ink");
+        assert!((fold.pos.x - single.pos.x).abs() < 0.5, "one face's text lines up with a folded row's: {} against {}", single.pos.x, fold.pos.x);
+        let column = solidcraft_theme::Tokens::get().form_section_icon_size;
+        let left = crate::scenario::rect_of("dialog:list:0:0").expect("the feature's row is published").left();
+        assert!(fold.pos.x >= left + column - 0.5, "the text starts after the fold column: {} against the row's left {left}", fold.pos.x);
+        assert!(pick.pos.x < fold.pos.x - 0.5, "a pick row's text starts before the tree's: {} against {}", pick.pos.x, fold.pos.x);
+        // a click on the feature's row, right of its name, opens it
+        let rect = crate::scenario::rect_of("dialog:list:0:0").expect("the feature's row");
+        let at = egui::pos2(rect.right() - 8.0, rect.center().y);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&shut, vec![egui::Event::PointerMoved(at), press(true)]);
+        let (_, chosen) = frame(&shut, vec![press(false)]);
+        assert_eq!(chosen, Some(0), "a click on the row opens it");
+        let open = [
+            row("0:0", "Extrude4 · 9 faces", Some(true), true, Some((0, None))),
+            row("0:1", "Extrude4 · hole wall 1", None, true, Some((1, Some("hole wall 1")))),
+            row("0:2", "Extrude4 · hole wall 2", None, true, Some((1, Some("hole wall 2")))),
+            row("0:3", "Extrude5 · hole wall", None, true, Some((0, None))),
+        ];
+        let (output, _) = frame(&open, Vec::new());
+        let outer = painted(&output, "Extrude4 · 9 faces").expect("the open feature's row").pos.x;
+        let under = painted(&output, "hole wall 1").expect("its first face, by its kind").pos.x;
+        assert!((under - outer - super::TREE_INDENT).abs() < 0.5, "a face of an open feature is one step in: {under} against {outer}");
+        assert!(painted(&output, "Extrude4 · hole wall 1").is_none(), "its row doesn't repeat the feature's name");
+        let next = painted(&output, "Extrude5 · hole wall").expect("the next feature").pos.x;
+        assert!((next - outer).abs() < 0.5, "the next feature is back at the outer level: {next} against {outer}");
+    }
 }

@@ -1,8 +1,8 @@
 {
   "en": {
-    "refused_faces.freeform_less": "Freeform faces with too little draft",
-    "refused_faces.freeform_less_advice": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into {feature}.",
-    "refused_faces.freeform_less_advice_many": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into the features that made them."
+    "refused_faces.freeform_less": "Freeform, too little draft",
+    "refused_faces.freeform_less_advice": "These are freeform faces, which Parting Draft can't tilt. Keep undrafted if it draws from the mold; otherwise build draft into {feature}.",
+    "refused_faces.freeform_less_advice_many": "These are freeform faces, which Parting Draft can't tilt. Keep undrafted if it draws from the mold; otherwise build draft into the features that made them."
   },
   "de": {
     "refused_faces.freeform_less": "Freiformflächen mit zu wenig Formschräge",
@@ -40,7 +40,7 @@
     "refused_faces.freeform_less_advice_many": "„שיפוע ממישור חלוקה” לא יכול להטות פאות חופשיות. השאירו ללא שיפוע אם היא נשלפת מהתבנית; אחרת בנו את השיפוע לתוך התכונות שיצרו אותן."
   },
   "en-GB": {
-    "refused_faces.freeform_less_advice": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mould; otherwise build draft into {feature}.",
-    "refused_faces.freeform_less_advice_many": "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mould; otherwise build draft into the features that made them."
+    "refused_faces.freeform_less_advice": "These are freeform faces, which Parting Draft can't tilt. Keep undrafted if it draws from the mould; otherwise build draft into {feature}.",
+    "refused_faces.freeform_less_advice_many": "These are freeform faces, which Parting Draft can't tilt. Keep undrafted if it draws from the mould; otherwise build draft into the features that made them."
   }
 }

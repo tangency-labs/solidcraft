@@ -90,12 +90,27 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             });
             *control_rect = Some(response.rect);
         }
-        Accessory::Scroll { visible_rows, children } => {
-            return egui::ScrollArea::vertical()
+        Accessory::Scroll { visible_rows, children, from_top } => {
+            if from_top {
+                // the offset egui's ScrollArea keeps under `id_salt(id)`
+                egui::scroll_area::State::default().store(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(id)));
+            }
+            // The handle stays faintly drawn while the pointer is away, as the History strip's does
+            // (`history_bar.rs` in the kit), so a list with more below its last row in view says so.
+            let style = ui.spacing().scroll;
+            let scroll = &mut ui.spacing_mut().scroll;
+            scroll.dormant_handle_opacity = style.dormant_handle_opacity.max(0.35);
+            // Beside the rows, not over them: a handle takes the clicks on a button at a row's end.
+            scroll.floating_allocated_width = style.bar_width;
+            let list = egui::ScrollArea::vertical()
                 .id_salt(id)
                 .max_height(kit::row_height() * visible_rows as f32)
-                .show(ui, |ui| super::render_fields(ui, children, None))
-                .inner;
+                .show(ui, |ui| super::render_fields(ui, children, None));
+            ui.spacing_mut().scroll = style;
+            crate::scenario::publish_rect(&format!("scroll:{id}"), list.inner_rect);
+            crate::scenario::publish_count(&format!("scroll:{id}:offset"), f64::from(list.state.clamped_offset().y));
+            crate::scenario::publish_count(&format!("scroll:{id}:content_height"), f64::from(list.content_size.y));
+            return list.inner;
         }
 
         Accessory::CheckRow { label, items } => {

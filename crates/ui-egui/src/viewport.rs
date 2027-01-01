@@ -13182,31 +13182,36 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // selection's outline.
     // The face itself tinted (a face whose edges are two small circles still reads as one),
     // `fill` the mesh the body is shaded with, `m` the one its edges are drawn from; `tint`
-    // false where the face is tinted through the body instead (below).
+    // false where the face is tinted through the body instead (below). All of a body's `faces` in
+    // one pass over its mesh: a refused-faces list's row can ring thousands.
     let ring = |sc: &mut GpuScene,
                 fill: &solidcraft_engine::geom::Mesh,
                 m: &solidcraft_engine::geom::Mesh,
-                face: usize,
+                faces: &std::collections::HashSet<usize>,
                 ink: Color32,
                 k: f32,
                 width: f32,
                 tint: bool| {
         if tint {
-            face_tris(sc, fill, face, c4(ink.gamma_multiply(0.35 * k)), false);
+            mesh_tris(sc, fill, c4(ink.gamma_multiply(0.35 * k)), false, |f| faces.contains(&(f as usize)));
         }
         let hidden = sc.color(c4(ink.gamma_multiply(0.45 * k)));
         let colours = EdgeColours { halo: sc.color(c4(ink.gamma_multiply(0.5 * k))), core: sc.color(c4(ink.gamma_multiply(k))), hidden };
         for (ei, e) in m.edges.iter().enumerate() {
-            if m.edge_faces.get(ei).is_some_and(|f| f.iter().any(|x| *x as usize == face)) && m.edge_pickable(ei) {
+            if m.edge_faces.get(ei).is_some_and(|f| f.iter().any(|x| faces.contains(&(*x as usize)))) && m.edge_pickable(ei) {
                 edge_lines(sc, e, colours, width, &edge_normals(m, e));
             }
         }
     };
     // A face a refused-faces list rings is tinted through the body (below), not over it as well.
     let listed = app.preview.refused.is_some() && app.ui.visual_style != 2;
+    let mut ringed = std::collections::BTreeMap::<(&str, bool), std::collections::HashSet<usize>>::new();
     for (body, face, from_list) in &app.viewport.refused_ring {
+        ringed.entry((body.as_str(), *from_list)).or_default().insert(*face);
+    }
+    for (&(body, from_list), faces) in &ringed {
         let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) else { continue };
-        ring(&mut sc, &shown(b), &drawn_mesh(app, b), *face, t.error, 1.0, 3.0, !(listed && *from_list));
+        ring(&mut sc, &shown(b), &drawn_mesh(app, b), faces, t.error, 1.0, 3.0, !(listed && from_list));
     }
     // The member ends an open Endplate Connector editor would fit: the same ring in the
     // selection's colour, fainter than a pick. Their faces are numbered as the preview built the
@@ -13224,7 +13229,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             Some(face)
         };
         if let Some(face) = face {
-            ring(&mut sc, &shown(b), &drawn_mesh(app, b), face, t.sel_edge, 0.7, 2.0, true);
+            ring(&mut sc, &shown(b), &drawn_mesh(app, b), &std::collections::HashSet::from([face]), t.sel_edge, 0.7, 2.0, true);
         }
     }
     // The hovered row or profile face stays visible through the covering body.
@@ -13241,10 +13246,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // A face a refused-faces list rings, tinted through the body too: a hole inside the part,
     // whose only edges are its end circles (seen edge-on from some views), still reads as one.
     // Only for that list's rings (Repair Part's ring is as it was), and not in wireframe.
-    for (body, face, _) in app.viewport.refused_ring.iter().filter(|(_, _, from_list)| listed && *from_list) {
+    for (&(body, _), faces) in ringed.iter().filter(|((_, from_list), _)| listed && *from_list) {
         if let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) {
             let fill = sc.color(c4(t.error.gamma_multiply(0.35)));
-            mesh_faces(&shown(b), |index| index as usize == *face, |_, p, n| sc.xray_tri(p, n, fill));
+            mesh_faces(&shown(b), |index| faces.contains(&(index as usize)), |_, p, n| sc.xray_tri(p, n, fill));
         }
     }
     // Through-body triangles share the same always-visible pass as Select Other.
