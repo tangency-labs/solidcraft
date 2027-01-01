@@ -73,3 +73,17 @@ pub fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRep
         Which::Stub => Err(MeshFitError::Failed(format!("repairing a mesh: {NO_KERNEL}").into())),
     }
 }
+
+/// Whether [`repair_mesh`] would close the mesh, asked with a small part of its work limit:
+/// `None` where that is not enough to tell.
+///
+/// # Errors
+/// [`MeshFitError`]: a malformed mesh, and cancellation; always in the stub build.
+pub fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Option<bool>, MeshFitError> {
+    match which(OpKind::MeshFit) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.repair_closes(positions, triangles, &|| crate::stop_token().is_some_and(|token| token.is_cancelled())),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(MeshFitError::Failed(format!("repairing a mesh: {NO_KERNEL}").into())),
+    }
+}

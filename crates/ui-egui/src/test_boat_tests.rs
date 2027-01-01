@@ -73,7 +73,7 @@ fn test_boat_step_orbits_pans_zooms_rolls_and_holds_the_boat_in_its_box() {
     for _ in 0..400 {
         step(&mut cam, motion([1.0, 1.0, 1.0], [0.0; 3]), 0.05, 150.0, radius, aspect, false, false);
     }
-    assert!(cam.distance >= radius * NEAREST / 1.0 - 1e-6 && cam.target.len() <= cam.distance * (FOV / 2.0).det_tan() + 1e-6);
+    assert!(cam.distance >= nearest(radius, aspect) - 1e-6 && cam.target.len() <= cam.distance * (FOV / 2.0).det_tan() + 1e-6);
     let mut cam = start;
     for _ in 0..400 {
         step(&mut cam, motion([-1.0, -1.0, -1.0], [0.0; 3]), 0.05, 150.0, radius, aspect, false, false);
@@ -103,6 +103,29 @@ fn test_boat_draws_inside_its_box_at_every_size_and_pose() {
             for &index in &frame.indices {
                 let corner = frame.points[index as usize];
                 assert!(rect.expand(0.5).contains(corner), "{w}x{h}: {corner:?} is outside {rect:?}");
+            }
+        }
+    }
+}
+
+/// At the nearest zoom, and panned as far as it goes, every vertex of the boat is inside the box from
+/// every side, turned after the pan as well. The narrowest box leaves no more than its nearest zoom.
+#[test]
+fn test_boat_stays_inside_its_box_from_every_side() {
+    let m = boat();
+    for (w, h) in [(120.0_f32, 90.0_f32), (150.0, 260.0), (400.0, 100.0), (52.0, 260.0)] {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(w, h));
+        let aspect = f64::from(w) / f64::from(h);
+        for translation in [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-1.0, -0.02, -1.0]] {
+            let mut cam = Boat::new(m.radius).cam;
+            for _ in 0..200 {
+                step(&mut cam, motion(translation, [0.0; 3]), 0.05, f64::from(h), m.radius, aspect, false, false);
+            }
+            for (i, j) in (0..12).flat_map(|i| (0..7).map(move |j| (i, j))) {
+                let cam = Camera { yaw: f64::from(i) * 0.53, pitch: f64::from(j - 3) * 0.52, roll: f64::from(i + j) * 0.7, ..cam };
+                for corner in project(m, &cam, rect.shrink(1.0)).points {
+                    assert!(rect.expand(0.5).contains(corner), "{w}x{h}, {translation:?}, {cam:?}: {corner:?}");
+                }
             }
         }
     }
