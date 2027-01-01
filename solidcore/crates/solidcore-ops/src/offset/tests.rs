@@ -6267,7 +6267,8 @@ fn wrong_part_of_a_rim(b: &Body, r: f64, t: f64, (from, to): (f64, f64)) -> Opti
 /// its rim, whichever way it faces and however thick the wall is. It was cut off flat from half the
 /// radius on, where the inner wall meets the ball as far from the edge as the top of the dome is;
 /// and at any wall where the seam of the side, here at 35.1 degrees, parted the edge of the open
-/// half, as the split's other end then counted as in the way.
+/// half, as the split's other end then counted as in the way. Where the ball's own seam, at 0
+/// degrees, parts the open half into two faces, each took the other for a face in the way.
 #[test]
 fn one_open_half_of_a_split_dome_keeps_its_rim() {
     all_fixes();
