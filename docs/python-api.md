@@ -126,7 +126,7 @@ d.call("myplugin.entry", width=3)                   # any command by its id
   the command's own documentation (`help(d.cmd.solid.fillet)`).
 - `d.<tool>(...)`: every MCP tool (`measure`, `body_topology`, `check_parameters`, `save`,
   `export`, ...). `d.tool(name, **args)` reaches plugin tools, which are only known at run time.
-- `d.changes()` and `d.mark()`: new, changed and removed bodies with volume, bounding box and faces (and the centre of mass when it moved).
+- `d.changes()` and `d.mark()`: new, changed and removed bodies with volume, bounding box and faces (and the centre of mass when it moved, or `inertia changed` when only the material inside moved).
 - `sc.headless(design=...)`, `sc.connect("127.0.0.1:PORT")` (the running app, so a person can
   watch), and `sc.session()`. Pass `cli="pinned"` (or `cli="package"`) to `sc.headless()` or
   `sc.connect()` to always run this package's own `solidcraft-cli` version, ignoring `PATH`,

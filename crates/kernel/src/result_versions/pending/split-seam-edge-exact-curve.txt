@@ -1,0 +1,1 @@
+split: where an extrusion up to the next body unites, cuts or intersects bodies, a seam edge put in where two pieces of a round face merge is its exact curve, not a fit (tangency-labs/solidcore#3780)

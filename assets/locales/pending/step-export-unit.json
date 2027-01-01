@@ -1,0 +1,80 @@
+{
+  "en": {
+    "step_export.unit": "Length unit",
+    "step_export.unit_mm": "Millimeters (mm)",
+    "step_export.unit_cm": "Centimeters (cm)",
+    "step_export.unit_m": "Meters (m)",
+    "step_export.unit_in": "Inches (in)",
+    "step_export.unit_ft": "Feet (ft)",
+    "step_export.unit_help": "The unit the file states its lengths in. The model keeps its size. SolidCraft's own writer writes the file in any unit but millimeters."
+  },
+  "de": {
+    "step_export.unit": "Längeneinheit",
+    "step_export.unit_mm": "Millimeter (mm)",
+    "step_export.unit_cm": "Zentimeter (cm)",
+    "step_export.unit_m": "Meter (m)",
+    "step_export.unit_in": "Zoll (in)",
+    "step_export.unit_ft": "Fuß (ft)",
+    "step_export.unit_help": "Die Einheit, in der die Längen in der Datei stehen. Die Größe des Modells bleibt gleich. In jeder anderen Einheit als Millimeter schreibt SolidCraft die Datei selbst."
+  },
+  "ar": {
+    "step_export.unit": "وحدة الطول",
+    "step_export.unit_mm": "ملليمتر (mm)",
+    "step_export.unit_cm": "سنتيمتر (cm)",
+    "step_export.unit_m": "متر (m)",
+    "step_export.unit_in": "بوصة (in)",
+    "step_export.unit_ft": "قدم (ft)",
+    "step_export.unit_help": "الوحدة التي تُكتب بها الأطوال في الملف. يحتفظ النموذج بحجمه. يكتب SolidCraft الملف بنفسه في أي وحدة غير الملليمتر."
+  },
+  "he": {
+    "step_export.unit": "יחידת אורך",
+    "step_export.unit_mm": "מילימטרים (mm)",
+    "step_export.unit_cm": "סנטימטרים (cm)",
+    "step_export.unit_m": "מטרים (m)",
+    "step_export.unit_in": "אינצ'ים (in)",
+    "step_export.unit_ft": "רגל (ft)",
+    "step_export.unit_help": "היחידה שבה כתובים האורכים בקובץ. גודל המודל אינו משתנה. בכל יחידה מלבד מילימטרים SolidCraft כותב את הקובץ בעצמו."
+  },
+  "ja": {
+    "step_export.unit": "長さの単位",
+    "step_export.unit_mm": "ミリメートル (mm)",
+    "step_export.unit_cm": "センチメートル (cm)",
+    "step_export.unit_m": "メートル (m)",
+    "step_export.unit_in": "インチ (in)",
+    "step_export.unit_ft": "フィート (ft)",
+    "step_export.unit_help": "ファイル内の長さの単位です。モデルの大きさは変わりません。ミリメートル以外の単位では、SolidCraft 自身がファイルを書き出します。"
+  },
+  "ko": {
+    "step_export.unit": "길이 단위",
+    "step_export.unit_mm": "밀리미터 (mm)",
+    "step_export.unit_cm": "센티미터 (cm)",
+    "step_export.unit_m": "미터 (m)",
+    "step_export.unit_in": "인치 (in)",
+    "step_export.unit_ft": "피트 (ft)",
+    "step_export.unit_help": "파일에 길이를 적는 단위입니다. 모델의 크기는 그대로입니다. 밀리미터가 아닌 단위에서는 SolidCraft가 직접 파일을 씁니다."
+  },
+  "vi": {
+    "step_export.unit": "Đơn vị độ dài",
+    "step_export.unit_mm": "Milimét (mm)",
+    "step_export.unit_cm": "Xentimét (cm)",
+    "step_export.unit_m": "Mét (m)",
+    "step_export.unit_in": "Inch (in)",
+    "step_export.unit_ft": "Foot (ft)",
+    "step_export.unit_help": "Đơn vị ghi độ dài trong tệp. Mô hình giữ nguyên kích thước. Với đơn vị khác milimét, SolidCraft tự ghi tệp."
+  },
+  "zh": {
+    "step_export.unit": "长度单位",
+    "step_export.unit_mm": "毫米 (mm)",
+    "step_export.unit_cm": "厘米 (cm)",
+    "step_export.unit_m": "米 (m)",
+    "step_export.unit_in": "英寸 (in)",
+    "step_export.unit_ft": "英尺 (ft)",
+    "step_export.unit_help": "文件中长度所用的单位。模型大小不变。使用毫米以外的单位时，由 SolidCraft 自己写出文件。"
+  },
+  "en-GB": {
+    "step_export.unit_mm": "Millimetres (mm)",
+    "step_export.unit_cm": "Centimetres (cm)",
+    "step_export.unit_m": "Metres (m)",
+    "step_export.unit_help": "The unit the file states its lengths in. The model keeps its size. SolidCraft's own writer writes the file in any unit but millimetres."
+  }
+}

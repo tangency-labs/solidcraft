@@ -16,7 +16,7 @@
   "nav.creo.help": "Keskipainikkeella vetäminen kiertää, Shift+keskipainike panoroi, Ctrl+keskipainikkeella pystysuunnassa vetäminen zoomaa (alas lähentää); zoomaa vierittämällä rullaa",
   "nav.drag_keeps_mode.help": "Keski- tai oikean painikkeen veto jatkaa kiertoa, panorointia tai zoomausta sellaisena kuin se alkoi, kunnes painike vapautetaan, riippumatta siitä, mitä näppäimiä sillä välin painetaan tai vapautetaan. Pois: painettuina olevat näppäimet ratkaisevat vedon joka hetkellä.",
   "nav.drag_keeps_mode.label": "Veto säilyttää navigointitavan, jolla se alkoi",
-  "nav.free_orbit.snap_help": "Hiiri ja 3D-hiiri kiertävät molempien napojen yli ja säilyttävät kallistuksen. Pidä Shift painettuna kiertovedon aikana, niin katselusuunta ja kallistus tarttuvat.",
+  "nav.free_orbit.snap_help": "Hiiri kiertää molempien napojen yli ja säilyttää kallistuksen. 3D-hiiri noudattaa tätä asetusta, ellet valitse sille toista kiertotapaa sen omalla sivulla. Pidä Shift painettuna kiertovedon aikana, niin katselusuunta ja kallistus tarttuvat.",
   "nav.free_orbit_key.help": "Pidä tätä näppäintä pohjassa kiertovedon alkaessa, niin veto on vapaa kierto, tai pyöröpöytäkierto, jos yllä on valittu Vapaa. Veto säilyttää tyylinsä, kunnes painike vapautetaan, kun \"Veto säilyttää navigoinnin, jolla se alkoi\" on päällä; pois päältä ollessa kulloinkin pohjassa oleva näppäin ratkaisee. Näppäin, jota hiiren määritys jo tarvitsee kiertoon, ei tee mitään.",
   "nav.free_orbit_key.label": "Vapaa kierto pidettäessä",
   "nav.free_orbit_upright.help": "Sivuttaiset hiirivedot pyörittävät mallia maailman pystyakselin ympäri; ylös- ja alasvedot kallistavat yläkautta ilman rajaa.",

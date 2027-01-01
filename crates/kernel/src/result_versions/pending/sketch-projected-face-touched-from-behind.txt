@@ -1,0 +1,1 @@
+sketch: a projected face that a hole behind it just touches is followed, where the link was lost and kept its old outline (#24939)
