@@ -133,6 +133,9 @@ const REACHES_CURVED_CUT: &str =
 const CUT_INSIDE_AT_END: &str = "a profile has a cut in the wall inside it, and that profile or another reaches an end face of the cylindrical wall; keep the profiles clear of the cut";
 /// Why a sunk profile over a cut is refused where the body stands on the wall there.
 const UNDER_A_BOSS: &str = "the sunk profile runs under material that stands on the cylindrical wall; keep it clear of that";
+/// The most pieces of the profiles [`point_on_wall`] looks at: a side that runs along a cut's edge is
+/// halved all over, and the others with it eight times and more.
+const MOST_PIECES: usize = 4096;
 /// How thick the slabs are that tell what lies over and under the wall's surface at a cut, mm.
 const SKIN: f64 = 0.01;
 const NOT_FITTING: &str = "the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
@@ -1589,12 +1592,14 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 outline.is_none() || (y > lo && y < hi)
             };
             let segment = segments.iter().find(between).or(segments.first()).ok_or_else(|| fail("empty profile"))?;
-            // A sunk profile over a cut can have that point in the cut, so there it is the first of
-            // its points found on the wall.
+            // A sunk profile over a cut can have that point in the cut, so there it is a point of
+            // the profiles on the wall.
             let on_wall = |edges: &Vec<WallLoop>| {
-                let along = [0.5, 0.25, 0.75, 0.0, 0.125, 0.875];
-                let points = along.iter().flat_map(|t| segments.iter().map(|s| s.point_at(*t))).chain(mapped.first().map(Region2::interior_point));
-                points.into_iter().find(|p| p.y > lo + tol && p.y < hi - tol && on_face(edges, *p, tol) == Some(true))
+                let segs = mapped.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).copied();
+                point_on_wall(edges, segs, (lo, hi), tol).or_else(|| {
+                    let inner = mapped.iter().map(Region2::interior_point);
+                    inner.into_iter().find(|p| p.y > lo + tol && p.y < hi - tol && on_face(edges, *p, tol) == Some(true))
+                })
             };
             let middle = segment.point_at(0.5);
             let in_cut = |edges: &&Vec<WallLoop>| depth < 0.0 && on_face(edges, middle, tol) != Some(true);
@@ -2721,6 +2726,27 @@ fn over_cut(loops: &[WallLoop], region: &Region2, (lo, hi): (f64, f64), tol: f64
         .flat_map(|l| &l.edges)
         .filter(|edge| !edge.is_end(lo, hi, tol))
         .any(|edge| region.loops().flat_map(|l| &l.segs).any(|s| edge.meets(*s, tol, &mut 256)) || scan::region_contains(region, edge.start()))
+}
+
+/// A point of the profile segments `segs` on the face whose loops are `loops`, between the heights
+/// `lo` and `hi`, however narrow the strip is that a cut leaves of them: a piece whose middle is not
+/// there is halved where an edge of a cut meets it, and dropped where none does, the longest pieces
+/// first. `None` once [`MOST_PIECES`] are looked at.
+fn point_on_wall(loops: &[WallLoop], segs: impl Iterator<Item = Seg2>, (lo, hi): (f64, f64), tol: f64) -> Option<Vec2> {
+    let mut pieces: std::collections::VecDeque<Seg2> = segs.collect();
+    for _ in 0..MOST_PIECES {
+        let piece = pieces.pop_front()?;
+        let middle = piece.point_at(0.5);
+        if middle.y > lo + tol && middle.y < hi - tol && on_face(loops, middle, tol) == Some(true) {
+            return Some(middle);
+        }
+        let (low, high) = seg_box(&piece);
+        let mut cuts = loops.iter().flat_map(|l| &l.edges).filter(|edge| !edge.is_end(lo, hi, tol));
+        if (high - low).len() > tol && cuts.any(|edge| edge.meets(piece, tol, &mut 256)) {
+            pieces.extend(<[Seg2; 2]>::from(piece.split_half()));
+        }
+    }
+    None
 }
 
 /// Whether wall face `face` is a rectangle in angle and height: one loop of four uses, two arcs
@@ -5736,6 +5762,36 @@ mod tests {
         };
         let e = refused(&holed, near, -6.);
         assert!(e.contains("the sunk profile breaks through another face of the body"), "{e}");
+        // It may leave a thin wall (0.111), but not one the hole's side has come through: that runs
+        // nearer to the label the deeper it is, 10.2 from the hole's middle on the wall, 9.6 at the floor.
+        built(&holed, true, near, -4.9, &|_| None, "near the hole");
+        let nearer = [8., 27., 27., 40.];
+        built(&holed, true, nearer, -1., &|_| None, "nearer to the hole");
+        let e = refused(&holed, nearer, -4.9);
+        assert!(e.contains("the sunk profile breaks through another face of the body"), "{e}");
+        // A wall of half a turn that planes carry on, with a hole 2 in radius in its middle: a label
+        // on the wall, clear of the hole or over it, takes what is there. One that runs on to the
+        // plane is refused, as any is where the wall has a cut in it.
+        let drill = solidcraft_kernel::cylinder(Vec3::new(-20., 0., 10.), Vec3::X, 2., 15.).unwrap();
+        let slot = boolean(&round_ended(15.), &drill, cut).unwrap().unwrap();
+        let round = |x: f64| (x.abs() < 2.).then(|| (-(4. - x * x).sqrt(), (4. - x * x).sqrt()));
+        let none = |_: f64| None;
+        for (label, cut) in [([1.9, 9., 1.9, 5.], &none as Heights), ([-1., 9., -3., 3.], &round), ([-9., 9., -3., 3.], &round)] {
+            let [x0, x1, y0, y1] = label;
+            let result = emboss_cylinder(&slot, &on_round_end(), &[rect(x0, x1, y0, y1)], -0.5).unwrap_or_else(|e| panic!("{label:?}: {e}"));
+            assert!(result.validity().is_empty(), "{label:?}");
+            let (want, change) = (taken(label, 10., (9.5, 10.), cut), volume(&slot) - volume(&result));
+            assert!((change - want).abs() < 2e-5 * want, "{label:?}: took {change}, not {want}");
+        }
+        for [x0, x1, y0, y1] in [[12., 20., -3., 3.], [-1., 20., -3., 3.], [1.9, 20., 1.9, 5.], [-1., 5. * std::f64::consts::PI, -3., 3.]] {
+            for depth in [-0.5, 0.5] {
+                let e = emboss_cylinder(&slot, &on_round_end(), &[rect(x0, x1, y0, y1)], depth).map(|_| ()).unwrap_err().to_string();
+                assert!(
+                    e.contains("profile crosses an edge of the cylindrical face") || (x0 < 0. && e.contains(REACHES_CURVED_CUT)),
+                    "{x0} to {x1}, {depth}: {e}"
+                );
+            }
+        }
         let e = refused(&holed, [-2., 2., 18., 22.], -1.);
         assert!(e.contains("sketch must be tangent to one cylindrical wall"), "in the hole: {e}");
         let e = refused(&holed, [0., 20., 25., 45.], 1.);
@@ -5767,6 +5823,18 @@ mod tests {
         let result = emboss_cylinder_at(&holed, at, &sketch, std::slice::from_ref(&label), -1.).unwrap();
         let want = taken([-14., 20., 20., 45.], r, (r - 1., r), &hole);
         assert!((volume(&holed) - volume(&result) - want).abs() < 2e-5 * want, "no face picked");
+        // So it is where the cut, a window wider than the label, leaves only a strip of the wall
+        // under it, 1 or 0.05 high, from the end to the window.
+        for strip in [1., 0.05] {
+            let windowed = without(Vec3::new(-10., -60., 5. + strip), Vec3::new(10., -40., 30.));
+            let label = rect(-4., 4., 5., 25.);
+            let (_, at) = infer_cylinder_emboss(&windowed, &sketch, std::slice::from_ref(&label), -1.).unwrap().unwrap();
+            assert!(at.z > 5. && at.z < 5. + strip, "{strip}: {at:?}");
+            let result = emboss_cylinder_at(&windowed, at, &sketch, std::slice::from_ref(&label), -1.).unwrap();
+            let want = taken([-4., 4., 5., 25.], r, (r - 1., r), &|_| Some((5. + strip, 30.)));
+            let change = volume(&windowed) - volume(&result);
+            assert!((change - want).abs() < 2e-5 * want + 1e-7, "a strip of {strip}: took {change}, not {want}");
+        }
     }
 
     /// A wall face of any body is wrapped, bounded by that face (#12029): a half tube, the

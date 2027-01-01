@@ -5449,6 +5449,27 @@ fn emboss_ends_on_the_end_face_of_a_cylinder_wall_with_a_hole_in_it() {
     }
 }
 
+/// A window wider than the label leaves only the
+/// lowest 1 of it on the wall. With no face picked Deboss still finds the wall from the sketch, and
+/// takes the strip: 8 round the wall by 1 by 1 deep, less the curvature, 8 * (1 - 1 / 2R). Undo gives
+/// the volume back.
+#[test]
+fn deboss_finds_the_wall_by_a_narrow_strip_under_a_window() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 45, "base": [0, 0, 5], "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 46, "height": 60, "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.box", json!({"corner": [-10, -60, 6], "length": 20, "width": 20, "height": 24, "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -50, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Label"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-4, 5], "p1": [4, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = body_volume(&s, "Tube");
+    run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": "1 mm", "mode": "deboss"}));
+    let taken = before - body_volume(&s, "Tube");
+    assert!((taken - 7.92).abs() < 1e-5, "{taken}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((body_volume(&s, "Tube") - before).abs() < 1e-9);
+}
+
 /// The tube of #15516: a 4 mm wall with a hole through it whose rim is rounded, and a label that
 /// starts on that rim and is sunk 20, through the wall, to the tube's end face. It takes what the
 /// wall has there and nothing where the hole is, as the same label cut out by an extruded sector of
