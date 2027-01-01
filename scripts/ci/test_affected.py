@@ -377,8 +377,8 @@ class RealWorkspace(unittest.TestCase):
         got = affected.extra_tests([note + "boolean-a.txt"], ["solidcraft-kernel-solidcore"])
         self.assertEqual(got, f"(package(=solidcraft-engine) & ({boolean[affected.ENGINE]}))")
         self.assertEqual(affected.extra_tests([note + "blend-a.txt"], ["solidcraft-engine"]), "")
-        # solidcore/ alone: the workspace is built for these.
-        self.assertEqual(affected.extra_tests(["solidcore/crates/solidcore-blend/src/blend.rs"], []), f"(package(=solidcraft-engine) & ({blend}))")
+        # solidcore/ alone: the workspace's tests don't run at all.
+        self.assertEqual(affected.extra_tests(["solidcore/crates/solidcore-blend/src/blend.rs"], []), "")
 
     def test_other_changes_run_no_further_tests(self):
         for path in ("crates/ui-egui/src/blend_arrow_tests.rs", "crates/ui-egui/src/offset.rs", affected.RESULT_NOTES + "README.md",
@@ -393,7 +393,7 @@ class RealWorkspace(unittest.TestCase):
             got = affected.extra_tests([path], ["solidcraft-doc"])
             self.assertRegex(got, rf"(^|\| )\(package\(={package}\) & \(.*{tests_of}", path)
             self.assertNotIn(f"package(={package})", affected.extra_tests([path], ["solidcraft-doc", package]), path)
-            self.assertRegex(affected.extra_tests([path], []), tests_of, path)
+            self.assertEqual(affected.extra_tests([path], []), "", path)
         for path in ("crates/engine/src/sample_data.rs", "crates/engine/src/schema/insert_step_tests.rs", "crates/sketch/src/tests/a.rs", "crates/sketch/Cargo.toml", "x/crates/sketch/src/a.rs"):
             self.assertEqual(affected.extra_tests([path], ["solidcraft-doc"]), "", path)
 

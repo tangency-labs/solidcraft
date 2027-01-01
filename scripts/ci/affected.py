@@ -362,8 +362,10 @@ def kernel_kinds(paths):
 
 def extra_tests(paths, tests):
     """The nextest filter of what a kernel change (KERNEL_KINDS) and a file of NAMED_TESTS also run, or "". A package of `tests` runs
-    all its tests anyway. A change in solidcore/ alone runs these too, though the workspace is built for nothing
-    else then: about half of the kernel's changes of a kind are such, and the merge batch found what they broke."""
+    all its tests anyway. Without `tests` (a change in solidcore/ alone) nothing: no test job of the workspace
+    runs then, and it would build the whole workspace for these. The merge batch runs them."""
+    if not tests:
+        return ""
     wanted = {}
     for kind in sorted(kernel_kinds(paths)):
         for package, tests_of in KERNEL_KINDS[kind][1].items():
