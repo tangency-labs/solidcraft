@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.fullness": "Fullness",
+    "ui.fullness_boundary_tip": "How far the middle of the surface moves: 0 is the plain surface, more pushes it one way, less the other. Between two curves it changes how the open sides bow.",
+    "ui.fullness_patch_tip": "How far the middle of the patch rises: 0 is the plain patch, more is fuller, less is flatter. A flat opening at Position (G0) stays flat."
+  },
+  "ar": {
+    "ui.fullness": "الامتلاء",
+    "ui.fullness_boundary_tip": "مدى تحرك وسط السطح: 0 هو السطح العادي، والقيمة الأكبر تدفعه في اتجاه، والأصغر في الاتجاه الآخر. بين منحنيين تغيّر مقدار تقوّس الجانبين المفتوحين.",
+    "ui.fullness_patch_tip": "مدى ارتفاع وسط الرقعة: 0 هي الرقعة العادية، والقيمة الأكبر أكثر امتلاءً، والأصغر أكثر تسطحًا. الفتحة المستوية عند الموضع (G0) تبقى مستوية."
+  },
+  "de": {
+    "ui.fullness": "Fülle",
+    "ui.fullness_boundary_tip": "Wie weit sich die Mitte der Fläche bewegt: 0 ist die einfache Fläche, mehr schiebt sie in die eine Richtung, weniger in die andere. Zwischen zwei Kurven ändert der Wert, wie sich die offenen Seiten wölben.",
+    "ui.fullness_patch_tip": "Wie weit sich die Mitte der Füllfläche hebt: 0 ist die einfache Füllfläche, mehr ist fülliger, weniger ist flacher. Eine ebene Öffnung mit Position (G0) bleibt eben."
+  },
+  "he": {
+    "ui.fullness": "מלאות",
+    "ui.fullness_boundary_tip": "עד כמה אמצע המשטח זז: 0 הוא המשטח הרגיל, ערך גדול יותר דוחף אותו לכיוון אחד, קטן יותר לכיוון השני. בין שתי עקומות הוא משנה את קימור הצדדים הפתוחים.",
+    "ui.fullness_patch_tip": "עד כמה אמצע הטלאי מתרומם: 0 הוא הטלאי הרגיל, ערך גדול יותר מלא יותר, קטן יותר שטוח יותר. פתח מישורי במיקום (G0) נשאר מישורי."
+  },
+  "ja": {
+    "ui.fullness": "ふくらみ具合",
+    "ui.fullness_boundary_tip": "サーフェスの中央がどれだけ動くか。0 は通常のサーフェス、大きいほど一方へ、小さいほど反対側へ動きます。2 本の曲線の間では、開いた側辺の張り出し方が変わります。",
+    "ui.fullness_patch_tip": "パッチの中央がどれだけ盛り上がるか。0 は通常のパッチ、大きいほどふっくらし、小さいほど平らになります。位置 (G0) の平らな開口は平らなままです。"
+  },
+  "ko": {
+    "ui.fullness": "볼륨감",
+    "ui.fullness_boundary_tip": "곡면 가운데가 얼마나 움직이는지 정합니다. 0은 기본 곡면이고, 크면 한쪽으로, 작으면 반대쪽으로 움직입니다. 두 곡선 사이에서는 열린 옆면이 휘는 정도가 달라집니다.",
+    "ui.fullness_patch_tip": "패치 가운데가 얼마나 솟는지 정합니다. 0은 기본 패치이고, 크면 더 볼록하고 작으면 더 평평합니다. 위치 (G0)인 평평한 개구부는 평평하게 남습니다."
+  },
+  "vi": {
+    "ui.fullness": "Độ căng đầy",
+    "ui.fullness_boundary_tip": "Phần giữa mặt dịch chuyển bao nhiêu: 0 là mặt thông thường, lớn hơn thì đẩy về một phía, nhỏ hơn thì về phía kia. Giữa hai đường cong, giá trị này đổi độ cong của các cạnh hở.",
+    "ui.fullness_patch_tip": "Phần giữa mảng nhô lên bao nhiêu: 0 là mảng thông thường, lớn hơn thì đầy hơn, nhỏ hơn thì phẳng hơn. Lỗ hở phẳng ở Vị trí liên tục (G0) vẫn phẳng."
+  },
+  "zh": {
+    "ui.fullness": "饱满度",
+    "ui.fullness_boundary_tip": "曲面中部移动的程度：0 为普通曲面，值越大越向一侧推，越小越向另一侧推。在两条曲线之间，它改变敞开侧边的弯曲程度。",
+    "ui.fullness_patch_tip": "补面中部隆起的程度：0 为普通补面，值越大越饱满，越小越平坦。位置 (G0) 的平面开口保持平面。"
+  }
+}

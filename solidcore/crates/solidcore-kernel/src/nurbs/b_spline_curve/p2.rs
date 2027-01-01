@@ -322,6 +322,49 @@ pub(crate) fn stays_on_line(
     Ok(true)
 }
 
+/// Whether `curve` runs along the straight line between its ends at an even pace over its whole
+/// length, to `tol` (not upstream: tangency-labs/solidcraft#38068). [`BSplineCurve::is_line`]
+/// asks that at a few points, which a curve that is uneven only between two of them passes. A
+/// caller that puts the line in the curve's place at the same parameter needs this too.
+///
+/// The even line's own control points are its points at the Greville abscissae, the means of
+/// `degree` neighbouring knots, and the basis functions are positive and sum to one, so the
+/// curve is nowhere farther from the line than one of its control points is from the line's.
+/// `tol` is taken as no less than [`LINE_ROUNDING_STEPS`] of the largest coordinate, as
+/// [`stays_on_line`] takes it. A curve with weights that differ is not shown even: `false`.
+///
+/// # Errors
+///
+/// `SM_ERR` without a NURB.
+pub(crate) fn runs_evenly(curve: &BSplineCurve, tol: f64) -> Result<bool> {
+    if !curve.is_polynomial()? {
+        return Ok(false);
+    }
+    let nurb = curve.nurb_ref()?;
+    let (degree, knots) = (nurb.degree(), nurb.knots());
+    let interval = curve.natural_interval();
+    let ends = curve.ends()?;
+    let base = ends.end - ends.start;
+    let points: Vec<Vec3> = nurb.cpts().iter().map(|&c| to_euclid(c)).collect();
+    let largest = points
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let tol = tol.max(LINE_ROUNDING_STEPS * f64::EPSILON * largest);
+    Ok(points.iter().enumerate().all(|(i, &p)| {
+        let Some(inner) = i
+            .checked_add(1)
+            .and_then(|from| knots.get(from..from.checked_add(degree)?))
+        else {
+            return false;
+        };
+        let greville = inner.iter().sum::<f64>() / degree as f64;
+        let along = (greville - interval.min()) / interval.length();
+        // (a distance that is not a number shows nothing)
+        (p - (ends.start + base * along)).length() <= tol
+    }))
+}
+
 /// `SmCurve::IsDegenerate` of `curve` over `interval`.
 fn curve_is_degenerate(
     k: &Kernel,

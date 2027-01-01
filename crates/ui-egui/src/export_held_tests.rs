@@ -79,6 +79,49 @@ fn an_export_waits_held_while_every_answering_place_is_taken() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What waits for an answering place still goes to the design it names once the person turned to
+/// another one: a measurement, an export and a batch's dry run (#42338).
+#[test]
+fn what_waits_for_an_answering_place_goes_to_the_design_it_names() {
+    let (mut h, dir, path) = box_exported_here("held-named");
+    let named = h.app.session.document_id.clone();
+    h.app.run("file.new", json!({"new_tab": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 3, "width": 3, "height": 3})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    crate::documents::switch(&mut h.app, 0);
+    h.frames(1);
+    let places = answering_places_taken(&mut h);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let measure = json!({"command": "inspect.measure", "params": {}});
+    let replies = [
+        ("engine.execute", measure.clone()),
+        ("engine.execute", json!({"command": "file.export_stl", "params": {"path": path}})),
+        ("engine.batch", json!({"commands": [measure], "discard": true})),
+    ]
+    .map(|(method, mut params)| {
+        params["document"] = json!(named);
+        let (req, reply) = crate::ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        reply
+    });
+    h.frames(3);
+    assert_eq!(h.app.control_held.len(), 3, "all wait");
+    crate::documents::switch(&mut h.app, 1);
+    assert_ne!(h.app.session.document_id, named);
+    for (done, _) in places {
+        let _ = done.send(Some(json!({"ok": true})));
+    }
+    let [measured, exported, tried] = replies.map(|reply| frames_until(&mut h, &reply));
+    assert_eq!(exported["ok"], true, "{exported}");
+    assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(dir.join("here/part.stl")).unwrap(), "the named design's file");
+    for reply in [&measured["result"], &tried["result"]["results"][0]] {
+        let volume = reply["total"]["volume_mm3"].as_f64().unwrap_or_default();
+        assert!((volume - 1000.0).abs() < 1e-6, "the named design's box: {reply}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An export cancelled while it waits held for an answering place is answered at once: a design
 /// change sent after it runs without waiting for a place to free.
 #[test]

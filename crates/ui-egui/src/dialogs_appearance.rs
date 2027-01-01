@@ -6,9 +6,10 @@
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Accessory, Content, Field, Numeric, Swatch};
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
+use solidcraft_engine::doc::emissive::Emissive;
 use solidcraft_engine::doc::pbr_appearance::PbrParameters;
 use solidcraft_engine::doc::{Document, ModelState};
+use solidcraft_engine::{Sel, StepId};
 use std::sync::{Arc, Weak};
 
 use crate::SolveApp;
@@ -25,6 +26,8 @@ pub struct Look {
     pub color: [u8; 3],
     pub opacity: f64,
     pub pbr: Option<PbrParameters>,
+    /// Its glow: kept through the dialog, which has no control for it yet.
+    pub emissive: Option<Emissive>,
 }
 
 /// Transient library admission metadata, never saved as a second catalog.
@@ -71,7 +74,25 @@ fn library_look(x: &Value) -> Option<Look> {
         color: parse_color(x.get("color")?)?,
         opacity: x.get("opacity").and_then(Value::as_f64).unwrap_or(1.0),
         pbr: x.get("pbr").and_then(|p| serde_json::from_value(p.clone()).ok()),
+        emissive: x.get("emissive").and_then(parse_emissive),
     })
+}
+
+/// The glow of a look as the appearance commands report it.
+pub(crate) fn parse_emissive(x: &Value) -> Option<Emissive> {
+    Emissive::new(parse_color(x.get("color")?)?, x.get("strength")?.as_f64()?).ok().flatten()
+}
+
+/// A glow as the appearance commands take and report it.
+fn emissive_json(glow: Emissive) -> Value {
+    json!({"color": hex(glow.color()), "strength": glow.strength()})
+}
+
+/// Adds the glow to a look's parameters; without one they stay as they are, which gives no glow.
+pub(crate) fn add_emissive(params: &mut Value, emissive: Option<Emissive>) {
+    if let Some(glow) = emissive {
+        params["emissive"] = emissive_json(glow);
+    }
 }
 
 fn choose_look(k: &mut Ap, look: &Look) -> Result<(), String> {
@@ -83,6 +104,7 @@ fn choose_look(k: &mut Ap, look: &Look) -> Result<(), String> {
     k.color = look.color;
     k.opacity = look.opacity;
     k.pbr = look.pbr;
+    k.emissive = look.emissive;
     if let Some(parameters) = look.pbr {
         k.opaque_parameters = parameters;
     } else {
@@ -98,7 +120,7 @@ fn choose_look(k: &mut Ap, look: &Look) -> Result<(), String> {
 /// Whether a library swatch shows as the dialog's look: the whole look matches, not only its
 /// name, so an imported "Steel - Satin" in another colour does not light up the library's (#14856).
 fn library_swatch_picked(k: &Ap, l: &Look) -> bool {
-    k.look.as_deref() == Some(l.name.as_str()) && k.color == l.color && k.opacity == l.opacity && k.pbr == l.pbr
+    k.look.as_deref() == Some(l.name.as_str()) && k.color == l.color && k.opacity == l.opacity && k.pbr == l.pbr && k.emissive == l.emissive
 }
 
 fn preset_available(look: &Look) -> bool {
@@ -127,9 +149,13 @@ pub(crate) const FAVORITES: usize = 1;
 
 /// The id a favorite look is kept under in `Prefs::render_library_favorites`, as the Render
 /// library and `appearance.favorite` key it (`render_workspace_library::appearance_id`): a preset's
-/// id, else the look's name, colour, opacity and surface response.
+/// id, else the look's name, colour, opacity, surface response and, when it has one, glow.
 pub(crate) fn favorite_id(look: &Look) -> String {
-    look.preset.as_ref().map_or_else(|| json!([look.name, hex(look.color), look.opacity, look.pbr]).to_string(), |preset| preset.id.clone())
+    match (&look.preset, look.emissive) {
+        (Some(preset), _) => preset.id.clone(),
+        (None, Some(glow)) => json!([look.name, hex(look.color), look.opacity, look.pbr, emissive_json(glow)]).to_string(),
+        (None, None) => json!([look.name, hex(look.color), look.opacity, look.pbr]).to_string(),
+    }
 }
 
 /// The looks of `lib` and of the loaded local library that are marked as favorites.
@@ -140,8 +166,15 @@ pub(crate) fn favorites(app: &SolveApp, lib: Vec<Look>, k: &Ap) -> Vec<Look> {
 
 /// Built-in looks, used until the engine offers a library (`appearance.library`).
 pub(crate) fn builtin() -> Vec<Look> {
-    let l =
-        |cat: &str, name: &str, c: [u8; 3], o: f64| Look { preset: None, name: name.into(), category: cat.into(), color: c, opacity: o, pbr: None };
+    let l = |cat: &str, name: &str, c: [u8; 3], o: f64| Look {
+        preset: None,
+        name: name.into(),
+        category: cat.into(),
+        color: c,
+        opacity: o,
+        pbr: None,
+        emissive: None,
+    };
     vec![
         l("Metal", "Aluminum - Satin", [196, 199, 204], 1.0),
         l("Metal", "Steel - Brushed", [160, 164, 170], 1.0),
@@ -204,6 +237,8 @@ pub struct Ap {
     pub color: [u8; 3],
     pub opacity: f64,
     pub pbr: Option<PbrParameters>,
+    /// The look's glow, given back unchanged with its other values.
+    pub emissive: Option<Emissive>,
     translucent_opacity: f64,
     opaque_parameters: PbrParameters,
     /// The look picked last (its name), if the colour came from one.
@@ -217,9 +252,11 @@ pub struct Ap {
     pub remove_override: bool,
     /// The last successful immediate Apply/drop, so OK does not duplicate its undo step.
     pub applied: Option<Value>,
-    /// `applied` came from a live preview (a swatch or colour change): the next change replaces it
+    /// The undo step of the live preview (a swatch or colour change): the next change replaces it
     /// and Cancel takes it back, so OK leaves one undo step.
-    pub live: bool,
+    pub live: Option<StepId>,
+    /// The steps of previews left in place: other edits followed them.
+    kept: Vec<StepId>,
     /// What the last drop or Apply did.
     pub note: Option<String>,
     /// The "In This Design" list, kept until the document or its evaluated bodies are replaced.
@@ -266,6 +303,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 color: existing.as_ref().map_or([196, 199, 204], |l| l.color),
                 opacity: existing.as_ref().map_or(1.0, |l| l.opacity),
                 pbr: existing.as_ref().and_then(|l| l.pbr),
+                emissive: existing.as_ref().and_then(|l| l.emissive),
                 translucent_opacity: existing.as_ref().map_or(1.0, |l| l.opacity),
                 opaque_parameters: existing.as_ref().and_then(|l| l.pbr).unwrap_or_default(),
                 look: existing.map(|l| l.name),
@@ -274,7 +312,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 component: None,
                 remove_override: false,
                 applied: None,
-                live: false,
+                live: None,
+                kept: Vec::new(),
                 note: None,
                 used: None,
             }),
@@ -338,6 +377,7 @@ pub(super) fn selected_params(k: &Ap, items: &[Sel]) -> Option<Value> {
     }?;
     // All entry points apply the complete owned response, including explicit clearing.
     p["pbr"] = json!(k.pbr);
+    add_emissive(&mut p, k.emissive);
     if let Some(id) = &k.preset_id {
         if let Some(object) = p.as_object_mut() {
             object.remove("name");
@@ -360,6 +400,7 @@ pub(crate) fn without_look(mut p: Value) -> Value {
         obj.remove("color");
         obj.remove("opacity");
         obj.remove("pbr");
+        obj.remove("emissive");
     }
     p
 }
@@ -406,6 +447,7 @@ fn in_design_listed(app: &mut SolveApp) -> (Vec<(Look, usize, Vec<String>)>, boo
                         color: parse_color(x.get("color")?)?,
                         opacity: x.get("opacity").and_then(Value::as_f64).unwrap_or(1.0),
                         pbr: x.get("pbr").and_then(|p| serde_json::from_value(p.clone()).ok()),
+                        emissive: x.get("emissive").and_then(parse_emissive),
                     },
                     count(x),
                     x.get("sources").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
@@ -416,7 +458,15 @@ fn in_design_listed(app: &mut SolveApp) -> (Vec<(Look, usize, Vec<String>)>, boo
     }
     let mut out: Vec<(Look, usize, Vec<String>)> = Vec::new();
     for l in app.session.doc.appearances.bodies.values() {
-        let look = Look { preset: None, name: l.name.clone(), category: "In This Design".into(), color: l.color, opacity: l.opacity, pbr: l.pbr };
+        let look = Look {
+            preset: None,
+            name: l.name.clone(),
+            category: "In This Design".into(),
+            color: l.color,
+            opacity: l.opacity,
+            pbr: l.pbr,
+            emissive: l.emissive,
+        };
         match out.iter_mut().find(|(x, ..)| *x == look) {
             Some(e) => e.1 += 1,
             None => out.push((look, 1, vec!["assigned".into()])),
@@ -464,7 +514,10 @@ pub(crate) fn sources_text(app: &SolveApp, sources: &[String]) -> String {
 pub(crate) fn replacement_library(app: &mut SolveApp) -> Vec<Look> {
     let mut looks: Vec<_> = in_design(app).into_iter().map(|(look, ..)| look).collect();
     for look in library(app).into_iter().filter(preset_available) {
-        if !looks.iter().any(|saved| saved.name == look.name && saved.color == look.color && saved.opacity == look.opacity && saved.pbr == look.pbr) {
+        let same = |saved: &Look| {
+            (&saved.name, saved.color, saved.opacity, saved.pbr, saved.emissive) == (&look.name, look.color, look.opacity, look.pbr, look.emissive)
+        };
+        if !looks.iter().any(same) {
             looks.push(look);
         }
     }
@@ -497,35 +550,51 @@ fn selected_swatches(host: &mut impl ToolBody, k: &mut Ap, chosen: Option<String
 }
 
 /// What the user sets in the dialog: a change of it is previewed on the picked objects.
-type LookState = (String, f64, Option<PbrParameters>, Option<String>, Option<String>);
+type LookState = (String, f64, Option<PbrParameters>, Option<Emissive>, Option<String>, Option<String>);
 
 fn look_state(k: &Ap) -> LookState {
-    (hex(k.color), k.opacity, k.pbr, k.look.clone(), k.preset_id.clone())
+    (hex(k.color), k.opacity, k.pbr, k.emissive, k.look.clone(), k.preset_id.clone())
 }
 
 /// Shows the look on the picked objects now (as Fusion does): the earlier preview is taken back
 /// first, so the whole dialog is one undo step.
 fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
     let Some(p) = selected_params(k, picked) else { return };
-    if k.live {
-        let _ = app.run("edit.undo", json!({}));
-        k.live = false;
+    if k.live.is_some() {
+        take_back(app, k);
         k.applied = None;
     }
+    let newest = app.session.undo.last().map(|step| step.id);
     k.note = Some(match app.run("appearance.assign", p.clone()) {
         Ok(_) => {
             k.applied = Some(p);
-            k.live = true;
+            // An assignment that changed nothing makes no step: there is nothing to take back.
+            k.live = app.session.undo.last().map(|step| step.id).filter(|id| Some(*id) != newest);
             "Appearance applied".into()
         }
         Err(e) => e,
     });
 }
 
+/// Undo the live preview when Undo would take exactly its step: the newest one of what is in
+/// front, the open drawing or the model. Otherwise it would take back something else, so the
+/// preview stays.
+fn take_back(app: &mut SolveApp, k: &mut Ap) {
+    let Some(preview) = k.live.take() else { return };
+    let part = app.session.history_part();
+    let next = app.session.undo.iter().rev().find(|step| step.part == part).map(|step| step.id);
+    if next != Some(preview) || app.run_now("edit.undo", json!({})).is_err() {
+        k.kept.push(preview);
+    }
+}
+
 /// Cancel: takes back the live preview.
 pub fn cancelled(app: &mut SolveApp, k: &mut Ap) {
-    if std::mem::take(&mut k.live) {
-        let _ = app.run("edit.undo", json!({}));
+    take_back(app, k);
+    // Only while one is still there: it may have been undone by hand since.
+    let kept = std::mem::take(&mut k.kept);
+    if app.session.undo.iter().any(|step| kept.contains(&step.id)) {
+        app.set_status(tr!(app, "appearance.preview_kept").to_owned(), false);
     }
 }
 
@@ -644,13 +713,13 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
         if apply && let Some(p) = selected_params(k, &picked) {
             k.remove_override = false;
             if k.applied.as_ref() == Some(&p) {
-                k.live = false;
+                k.live = None;
                 k.note = Some("Appearance applied".into());
             } else {
                 k.note = Some(match app.run("appearance.assign", p.clone()) {
                     Ok(_) => {
                         k.applied = Some(p);
-                        k.live = false;
+                        k.live = None;
                         "Appearance applied".into()
                     }
                     Err(e) => e,
@@ -662,7 +731,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
                 Ok(_) => {
                     k.remove_override = true;
                     k.applied = None;
-                    k.live = false;
+                    k.live = None;
                     "Inherited appearance restored".into()
                 }
                 Err(e) => e,
@@ -683,7 +752,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
                 swatch_descriptor(
                     i.to_string(),
                     look,
-                    k.color == look.color && k.opacity == look.opacity && k.pbr == look.pbr,
+                    (k.color, k.opacity, k.pbr, k.emissive) == (look.color, look.opacity, look.pbr, look.emissive),
                     format!("{} · {count} item(s)\n{}", look.name, sources_text(app, sources)),
                 )
             })
@@ -745,6 +814,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
             if let Some(pbr) = look.pbr {
                 p["pbr"] = json!(pbr);
             }
+            add_emissive(&mut p, look.emissive);
             if let Some(id) = &k.preset_id {
                 if let Some(object) = p.as_object_mut() {
                     object.remove("name");
@@ -754,7 +824,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
             k.note = Some(match app.run("appearance.assign", p.clone()) {
                 Ok(_) => {
                     k.applied = Some(p);
-                    k.live = false;
+                    k.live = None;
                     format!("{} on {}", look.name, target_names(&targets))
                 }
                 Err(e) => e,
@@ -1391,6 +1461,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Cancel takes back the preview and nothing else: not an edit made while the window was
+    /// open, nor, once the preview is undone, the step before it.
+    #[test]
+    fn cancel_takes_back_only_the_preview_not_a_later_edit_or_undo() {
+        for what in ["a later edit", "undo"] {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.resize", json!({"width":1600,"height":1400}));
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+            let before = h.app.session.undo.len();
+            h.app.start("appearance.assign");
+            h.frames(3);
+            let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+            k.search = "starter.metal.gold-warm".into();
+            h.frames(3);
+            h.step(&json!({"click":{"handle":"appearance:preset:starter.metal.gold-warm"}})).unwrap();
+            assert_eq!(h.app.session.undo.len(), before + 1, "{what}: the preview is one step");
+            if what == "undo" {
+                h.app.run("edit.undo", json!({})).unwrap();
+            } else {
+                h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+            }
+            h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+            assert!(h.app.dialog.is_none());
+            assert_eq!(h.app.session.doc.features.len(), 1, "{what}: the box stays");
+            if what == "undo" {
+                assert_eq!(h.app.session.undo.len(), before);
+                assert!(h.app.session.doc.appearances.bodies.is_empty());
+            } else {
+                assert_eq!(h.app.session.doc.params.len(), 1, "the parameter added later stays");
+                assert_eq!(h.app.session.undo.len(), before + 2);
+                assert!(h.app.session.doc.appearances.bodies.contains_key("Body1"), "the preview under it stays");
+            }
+        }
+    }
+
+    /// A box, the Appearance window and a gold preview on the box's body; `drawing`: with a
+    /// drawing made first.
+    fn previewing_gold(drawing: bool) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        if drawing {
+            h.app.session.execute("drawing.create", &json!({})).unwrap();
+            // Back to the model, where the look is picked.
+            h.app.session.model_focus = true;
+        }
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(3);
+        let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+        k.search = "starter.metal.gold-warm".into();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"appearance:preset:starter.metal.gold-warm"}})).unwrap();
+        assert!(h.app.session.doc.appearances.bodies.contains_key("Body1"), "the preview shows");
+        h
+    }
+
+    /// The preview is taken back by the Undo of its own history: an edit of the open drawing is
+    /// another one, which Cancel leaves alone in either workspace.
+    #[test]
+    fn cancel_takes_back_the_preview_and_never_a_drawing_edit() {
+        for in_front in ["model", "drawing"] {
+            let mut h = previewing_gold(true);
+            h.app.session.model_focus = false;
+            h.app.session.execute("drawing.sheet.add", &json!({})).unwrap();
+            let drawing = h.app.session.open_drawing;
+            assert!(drawing.is_some());
+            let drawing_steps = |h: &crate::scenario::Harness| h.app.session.undo.iter().filter(|step| step.part == drawing).count();
+            let steps = drawing_steps(&h);
+            assert!(steps > 0, "the sheet is a step of the drawing");
+            h.app.session.model_focus = in_front == "model";
+            let Some(mut d) = h.app.dialog.take() else { panic!("appearance editor") };
+            let Kind::Appearance(k) = &mut d.kind else { panic!("appearance editor") };
+            cancelled(&mut h.app, k);
+            assert_eq!(drawing_steps(&h), steps, "{in_front}: the drawing's edit stays");
+            // With the model in front, Undo's next step is the preview.
+            assert_eq!(h.app.session.doc.appearances.bodies.is_empty(), in_front == "model", "{in_front}");
+        }
+    }
+
+    /// The message says Undo takes the preview back, so it shows only while the preview is there.
+    #[test]
+    fn a_preview_undone_by_hand_is_not_said_to_stay() {
+        let mut h = previewing_gold(false);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        // Another look: the first preview stays under the parameter.
+        h.step(&json!({"click":{"handle":"appearance:pbr"}})).unwrap();
+        for _ in 0..3 {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert!(h.app.session.doc.appearances.bodies.is_empty());
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        assert_ne!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!(h.app, "appearance.preview_kept")));
+        assert_eq!(h.app.session.doc.features.len(), 1);
+    }
+
+    /// The dialog has no control for a glow, so changing the colour of a glowing look keeps it.
+    #[test]
+    fn a_new_colour_keeps_the_glow() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#101010","emissive":{"color":"#ff2800","strength":3}})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+        k.color = [20, 30, 40];
+        let params = selected_params(k, &[Sel::Body { name: "Body1".into() }]).unwrap();
+        h.app.run("appearance.assign", params).unwrap();
+        let look = &h.app.session.doc.appearances.bodies["Body1"];
+        assert_eq!((look.color, look.emissive), ([20, 30, 40], Emissive::new([255, 40, 0], 3.0).unwrap()));
     }
 
     #[test]

@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.drawing_dimension_tool.slot_centre": "Measure from the center of the slot"
+  },
+  "en-GB": {
+    "ui.drawing_dimension_tool.slot_centre": "Measure from the centre of the slot"
+  },
+  "ar": {
+    "ui.drawing_dimension_tool.slot_centre": "القياس من مركز الشق"
+  },
+  "de": {
+    "ui.drawing_dimension_tool.slot_centre": "Von der Mitte des Langlochs messen"
+  },
+  "he": {
+    "ui.drawing_dimension_tool.slot_centre": "מדידה ממרכז החריץ"
+  },
+  "ja": {
+    "ui.drawing_dimension_tool.slot_centre": "長穴の中心から測定"
+  },
+  "ko": {
+    "ui.drawing_dimension_tool.slot_centre": "슬롯의 중심에서 측정"
+  },
+  "vi": {
+    "ui.drawing_dimension_tool.slot_centre": "Đo từ tâm của rãnh"
+  },
+  "zh": {
+    "ui.drawing_dimension_tool.slot_centre": "从槽的中心测量"
+  }
+}

@@ -16,7 +16,7 @@ solid F1:-x
 ```
 
 - **One block per B-rep face** that has triangles, with the triangles the plain export writes
-  (the same `quality`, `bodies` and `lay_on_print_faces`), grouped by the face each came from.
+  (the same `quality`, `bodies`, `lay_on_print_faces` and `side_by_side`), grouped by the face each came from.
   The bodies are welded as for the plain export, so the faces meet at identical vertices and the
   union of the blocks is as closed as the plain file.
 - **Block name:** the face's persistent name (the one `model.faces` lists, such as `F1:+x`). Any

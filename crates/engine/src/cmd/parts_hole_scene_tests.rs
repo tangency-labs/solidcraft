@@ -163,9 +163,11 @@ impl Lcg {
 }
 
 fn same(s: &Session, a: Vec3) {
-    let old = format!("{:?}", old_hole_wall(s, a));
-    assert_eq!(format!("{:?}", hole_wall(s, a)), old, "{a:?}");
-    assert_eq!(format!("{:?}", hole_wall_in(hole_scene(s).as_ref(), a)), old, "{a:?}");
+    // The face a wall was found on (#36051) is the search's own note, which the old code lacks.
+    let walls = |r: Result<Option<(HoleWall, Vec<u64>)>>| format!("{:?}", r.map(|w| w.map(|(w, path)| (HoleWall { face: None, ..w }, path))));
+    let old = walls(old_hole_wall(s, a));
+    assert_eq!(walls(hole_wall(s, a)), old, "{a:?}");
+    assert_eq!(walls(hole_wall_in(hole_scene(s).as_ref(), a)), old, "{a:?}");
 }
 
 fn scenes() -> usize {
@@ -218,6 +220,25 @@ fn insert_reads_the_scene_once_for_all_the_holes() {
     let before = scenes();
     let r = run(&mut s, "parts.fastener", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 16}));
     assert_eq!(scenes() - before, 0, "{r}");
+}
+
+/// Of two bores that meet on one axis the open one is kept, with the placement it lies in (#42949
+/// review): the joint was made to the other bore's placement.
+#[test]
+fn the_open_one_of_two_bores_is_kept_with_its_own_path() {
+    let bore = |radius: f64, open: bool, to: f64| HoleWall {
+        at: Vec3::new(radius, 0., 0.),
+        seat: Vec3::ZERO,
+        axis: Some(Vec3::Z),
+        ends: Some([Vec3::ZERO, Vec3::new(0., 0., to)]),
+        open,
+        radius,
+        face: None,
+        flat_support: None,
+    };
+    let (narrow, wide) = ((0., bore(3., false, -5.), vec![1, 4]), (0., bore(5., true, 5.), vec![2]));
+    let (kept, path) = nearest_hole(vec![narrow, wide]).unwrap().unwrap();
+    assert_eq!((kept.radius, path), (5., vec![2]));
 }
 
 /// Prints the scene reads for 25 and 100 holes, before and after.

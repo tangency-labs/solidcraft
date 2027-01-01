@@ -236,7 +236,7 @@ fn a_variable_rounds_definition_is_within_its_bound_of_its_net() {
         // the same face as its net alone: its NURBS, in the same (u, v)
         let mut bare = record.clone();
         let f = &mut bare.faces[face];
-        f.surface = f.nurbs.take().unwrap();
+        f.surface = f.nurbs.take().unwrap().into_inner();
         let net = FaceSurface::of(&bare, face).unwrap();
         assert_eq!(*net.exact(), Exact::Nurbs);
         assert_eq!(net.domain(), s.domain());
@@ -308,7 +308,7 @@ fn an_offset_sheets_curvature_is_its_definitions() {
     };
     let (mut record, _) = make_box([0.0; 3], [1.0; 3]).unwrap().to_record().unwrap();
     let f = &mut record.faces[0];
-    f.nurbs = Some(net);
+    f.nurbs = Some(net.into());
     f.domain = [[0.0, 1.0], [0.0, 1.0]];
     f.surface = Surface::Blend {
         definition: Box::new(BlendDefinition::Offset(Box::new(OffsetDefinitionRecord {

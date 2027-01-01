@@ -1,6 +1,6 @@
 [
   {"note": "Bevel edge on a sheet of 24 by 18 mm with 2 by 2 quads: a double click on the middle seam selects its two edges, and the button in the topology section opens the tool with a width of a fiftieth of the sheet's 24 mm. The preview lays a band along the seam (points 1, 2 and 6 at x = 0): six new points, 9 to 14, 0.48 mm to each side of the seam, on the rim at both ends. A width of 2 mm moves them to x = -2 and x = 2; the seam's own points stay. Apply is one Undo step, and Undo takes the six points away again."},
-  {"call": "ui.resize", "params": {"width": 1280, "height": 1400}},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 2000}},
   {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "plane", "dimensions": [24, 18, 1], "segments": [2, 2, 1], "levels": 1}}},
   {"camera": {"yaw": 0, "pitch": 1.5707963267948966}},
   {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 9], "value": null}}},

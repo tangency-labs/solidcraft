@@ -1217,7 +1217,9 @@ fn trim_integrand(
         .into_iter()
         .chain(core::iter::once(hi))
     {
-        let eval = iso.piece(k, p0.x, v0, v1)?;
+        let line = iso.piece(k, p0.x, v0, v1)?;
+        let span = line.knot_span(0.5 * (v0 + v1));
+        let eval = line.with_knot_span(span.as_ref());
         let mut integrand = |v: f64, g: &mut [f64]| -> Result<()> {
             eval.evaluate(v, scratch)?;
             for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
@@ -1429,7 +1431,9 @@ where
     use crate::mass::integrator::{OP_INTEGRAND, OP_STEP_CONTROL};
     let mut kronrod = vec![0.0; n];
     let mut gauss = vec![0.0; n];
-    let mut dy = vec![0.0; n];
+    // (the values at `-x` and at `x` of a node)
+    let mut below = vec![0.0; n];
+    let mut above = vec![0.0; n];
     let mut centre = vec![0.0; n];
     // the pieces still to integrate, the leftmost last (depth with each)
     let mut stack = vec![(a, b, 0_u32)];
@@ -1447,31 +1451,27 @@ where
         // (the centre node first, as the weights' order has it)
         centre.fill(0.0);
         integrand(mid, &mut centre)?;
-        if !centre.iter().all(|v| v.is_finite()) {
+        if !all_finite(&centre) {
             return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
         }
+        let mut accepted = true;
         for (i, &x) in nodes.iter().enumerate().skip(1) {
             let wk = kronrod_weights.get(i).copied().unwrap_or(0.0);
             let wg = gauss_weights.get(i).copied().unwrap_or(0.0);
-            for side in [-1.0, 1.0] {
+            for (side, dy) in [(-1.0, &mut below), (1.0, &mut above)] {
                 dy.fill(0.0);
-                integrand(mid + side * x * half, &mut dy)?;
-                if !dy.iter().all(|v| v.is_finite()) {
+                integrand(mid + side * x * half, dy)?;
+                if !all_finite(dy) {
                     return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
                 }
-                for (((kv, gv), d), c) in kronrod
-                    .iter_mut()
-                    .zip(gauss.iter_mut())
-                    .zip(&dy)
-                    .zip(&centre)
-                {
-                    let off = *d - *c;
-                    *kv += wk * off;
-                    *gv += wg * off;
-                }
+            }
+            // (values so far apart that their difference overflows meet no accuracy)
+            accepted &= add_node(&mut kronrod, wk, &below, &above, &centre);
+            // (off the Gauss nodes the weight is zero, and adds nothing to a finite sum)
+            if wg != 0.0 {
+                add_node(&mut gauss, wg, &below, &above, &centre);
             }
         }
-        let mut accepted = true;
         for (i, ((kv, gv), c)) in kronrod
             .iter_mut()
             .zip(gauss.iter_mut())
@@ -1501,6 +1501,26 @@ where
     }
     Ok(())
 }
+
+/// Whether every value is finite, without a branch at each.
+fn all_finite(values: &[f64]) -> bool {
+    values.iter().fold(true, |all, v| all & v.is_finite())
+}
+
+/// Adds one node `±x` of a [`kronrod_parts_with`] piece to a rule's `sums`: `weight` times
+/// each component's value about the `centre` node's, first at `-x` (`below`), then at `x`
+/// (`above`). Whether every one of those differences is finite.
+fn add_node(sums: &mut [f64], weight: f64, below: &[f64], above: &[f64], centre: &[f64]) -> bool {
+    let mut finite = true;
+    let nodes = below.iter().zip(above).zip(centre);
+    for (sum, ((b, a), c)) in sums.iter_mut().zip(nodes) {
+        let (b, a) = (*b - *c, *a - *c);
+        finite &= b.is_finite() & a.is_finite();
+        *sum = (*sum + weight * b) + weight * a;
+    }
+    finite
+}
+
 /// Not upstream (tangency-labs/solidcore#3325): the integral of `integrand` (writing `dy` at
 /// `x`) from `a` to `b` added into `y`, by one piece of the 3-point Gauss rule embedded in
 /// [`KRONROD_NODES`] (nodes `0, ±sqrt(3/5)`), exact on polynomials of degree 5: no error
@@ -1900,7 +1920,9 @@ fn integrate_piece(
                 // (the band's height, piece by piece between any v knots inside it)
                 let mut v0 = *lo;
                 for v1 in v_knots.iter().copied().chain(core::iter::once(*hi)) {
-                    let eval = iso.piece(k, u, v0, v1)?;
+                    let line = iso.piece(k, u, v0, v1)?;
+                    let span = line.knot_span(0.5 * (v0 + v1));
+                    let eval = line.with_knot_span(span.as_ref());
                     let integrand = |v: f64, g: &mut [f64]| {
                         eval.evaluate(v, &mut scratch)?;
                         for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
@@ -2409,8 +2431,36 @@ fn nearest_on_edge(
     p: Vec3,
     guess: f64,
 ) -> Result<Option<f64>> {
+    let away = |t: f64| -> Result<f64> {
+        let e = curve.evaluate_point(k, t)? - p;
+        Ok(e.dot(e))
+    };
     // (max then min: no panic on an inverted or NaN range)
-    let mut t = guess.max(t0).min(t1);
+    let seed = guess.max(t0).min(t1);
+    let found = descend_on_edge(k, curve, (t0, t1), p, seed, None)?;
+    match found {
+        // Where the curve's speed changes much from one span to the next (one span a
+        // thousandth of its neighbour's length, each as long in the parameter), a full step
+        // from the slow one runs to the edge's far end and stays: farther from `p` than the
+        // seed. The strip then folds over itself there, and its volume is wrong. Solved again
+        // with every step kept only as long as it comes nearer.
+        Some(t) if away(t)? > away(seed)? => {
+            descend_on_edge(k, curve, (t0, t1), p, seed, Some(&away))
+        }
+        found => Ok(found),
+    }
+}
+
+/// [`nearest_on_edge`]'s steps from `t`: full ones, or, with `away` (how far a parameter's
+/// point is from `p`, squared), each halved until it comes no farther.
+fn descend_on_edge(
+    k: &Kernel,
+    curve: &Curve,
+    (t0, t1): (f64, f64),
+    p: Vec3,
+    mut t: f64,
+    away: Option<&dyn Fn(f64) -> Result<f64>>,
+) -> Result<Option<f64>> {
     for _ in 0..64 {
         let e = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&ep), Some(&d1)) = (e.first(), e.get(1)) else {
@@ -2422,7 +2472,16 @@ fn nearest_on_edge(
         if !(df > 0.0 && df.is_finite() && f.is_finite()) {
             return Ok(None);
         }
-        let next = (t - f / df).max(t0).min(t1);
+        let mut next = (t - f / df).max(t0).min(t1);
+        if let Some(away) = away {
+            let here = (ep - p).dot(ep - p);
+            for _ in 0..64 {
+                if away(next)? <= here {
+                    break;
+                }
+                next = 0.5 * (t + next);
+            }
+        }
         let step = (next - t).abs();
         t = next;
         if step <= 1e-15 * (1.0 + t.abs()) {
@@ -4902,6 +4961,47 @@ fn faces_area_about(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The nearest point to one 0.01 along a U-shaped edge, its first span 0.001 long and its
+    /// second 0.999, from the middle of the first. A full step from there is 9.5 spans long and
+    /// ends at the U's other end, a millimeter away, where the edge leads away from the point on
+    /// both sides. On the second span, `x = 0.001 + 0.999 (t - 1)`, so the nearest is at
+    /// `t = 1 + 0.009 / 0.999`. A point on the first span is found as before.
+    #[test]
+    fn the_nearest_point_is_not_sought_past_a_short_span() {
+        use crate::nurbs::b_spline_curve::p1::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        let k = Kernel::default();
+        let points = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.001, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let edge = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::default(),
+                knot_multiplicities: &[2, 1, 1, 1, 2],
+                knots: &[0.0, 1.0, 2.0, 3.0, 4.0],
+                knot_type: KnotType::default(),
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        for (x, want) in [(0.01, 1.0 + 0.009 / 0.999), (0.0003, 0.3)] {
+            let p = Vec3::new(x, 0.0, 0.0);
+            let t = nearest_on_edge(&k, &edge, 0.0, 4.0, p, 0.5)
+                .unwrap()
+                .unwrap();
+            assert!((t - want).abs() < 1e-9, "{x}: {t}, not {want}");
+        }
+    }
 
     /// The 15-point Gauss-Kronrod rule integrates `x^n` on `[-1, 1]` exactly up to degree 22
     /// and its embedded 7-point Gauss rule up to degree 13; and the 7-point rule's to 10 and 5.

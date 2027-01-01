@@ -14,6 +14,8 @@
 //!   too, and the programs at work are asked about: End them and quit, or Leave them running.
 //!   Without an update, nothing needs the installation free, so they are left to the AI apps.
 //!
+//! An export the quit waits for is written first; the look and the question come after it.
+//!
 //! Nothing is done while another SolidCraft window runs from the installation, for a quit the
 //! system asked for (shutdown, SIGTERM: nobody answers), on the way to a restart or an installer
 //! (the hand-off closed them already), or where the installation isn't one an updater replaces
@@ -116,7 +118,9 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let root = if cfg!(test) { None } else { std::env::current_exe().ok().and_then(|exe| root(&kind, &exe)) };
         app.updater.at_quit.root = Some(root);
     }
-    if !app.quit_requested {
+    // An export still being written comes first: until it is done nothing is asked, so Escape
+    // can't answer here and cancel the export at once, and nothing is ended.
+    if !app.quit_requested || app.quit_waits_for_export() {
         // A quit called off before it was decided starts over next time.
         if matches!(app.updater.at_quit.step, Step::Looking(..) | Step::Asking(_)) {
             app.updater.at_quit.step = Step::Waiting;
@@ -150,7 +154,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The system asked the app to stop (shutdown, SIGTERM): nobody is there to answer, so a
+/// A close nobody chose (shutdown, SIGTERM, a lost graphics device): nobody can answer, so a
 /// question waiting is dropped and everything is left running.
 pub fn system_quit(app: &mut SolveApp) {
     if !matches!(app.updater.at_quit.step, Step::Done) {

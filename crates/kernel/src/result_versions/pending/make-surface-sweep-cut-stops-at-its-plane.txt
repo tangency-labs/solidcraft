@@ -1,0 +1,1 @@
+make: a surface sweep's cut at a sharp corner stops at the edges where the walls cross the plane halving the corner, so walls further on that cross back over that plane stay even where one face held both (a closed D lost more than half of its walls), and a sweep whose path ends before the whole profile is past a corner's plane is refused (#43185)

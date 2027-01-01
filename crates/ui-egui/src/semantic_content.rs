@@ -73,6 +73,8 @@ pub(crate) struct OwnerState {
     output: Output,
     actions: Option<crate::browser::Actions>,
     presented: bool,
+    /// The OS window it was last drawn in: only that window's keys are its own.
+    viewport: egui::ViewportId,
 }
 
 impl OwnerState {
@@ -96,6 +98,10 @@ pub(crate) struct Frame {
     owners: BTreeMap<ContentOwner, OwnerState>,
     active: Option<(ContentOwner, ContentRequest)>,
     last_bodies: Vec<String>,
+    /// The bodies an open menu lights ([`offer_bodies`]): asked for since the last frame's
+    /// finalization, and those that finalization lit.
+    offered_bodies: Vec<String>,
+    lit_offer: Vec<String>,
     last_plane: Option<String>,
     /// The feature and joint a row lit last frame, cleared only while the viewport still shows
     /// them: the timeline sets `hover_feature` earlier in the frame.
@@ -127,6 +133,18 @@ impl Detached {
         PUBLISHED.with(|outputs| *outputs.borrow_mut() = published);
     }
 
+    /// The panel holding the keyboard in window `viewport` ([`Frame::keyboard_in`]).
+    pub(crate) fn keyboard_in(&self, viewport: egui::ViewportId) -> Option<&crate::ui_kit::browser::BrowserState> {
+        self.frame.keyboard_in(viewport)
+    }
+
+    /// The window no longer draws its panels, so none of them keeps the keyboard.
+    pub(crate) fn release_keyboard(&mut self) {
+        for owner in self.frame.owners.values_mut() {
+            owner.browser.release_keyboard();
+        }
+    }
+
     fn swap(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
         std::mem::swap(&mut self.frame, &mut app.tree.content);
         ctx.data_mut(|data| {
@@ -155,7 +173,28 @@ impl Frame {
         self.owners.entry(owner).or_default()
     }
 
+    /// The presentation holding the keyboard in window `viewport`: the last click there was on one
+    /// of its rows (#17931), and it is still shown. The History's Bodies and Origin rows hold it as
+    /// the Browser's do.
+    pub(crate) fn keyboard_in(&self, viewport: egui::ViewportId) -> Option<&crate::ui_kit::browser::BrowserState> {
+        self.owners.values().find(|owner| owner.presented && owner.viewport == viewport && owner.browser.focused()).map(|owner| &owner.browser)
+    }
+
+    /// The `browser` or `history` panel was closed: its rows count as hidden from now on, not only
+    /// from the next drawing, so a key pressed in between is the view's.
+    pub(crate) fn panel_closed(&mut self, name: &str) {
+        let owner = match name {
+            "browser" => ContentOwner::BROWSER,
+            "history" => ContentOwner::HISTORY,
+            _ => return,
+        };
+        if let Some(state) = self.owners.get_mut(&owner) {
+            state.presented = false;
+        }
+    }
+
     /// Whether the Browser panel holds the keyboard: its last click was on one of its rows (#17931).
+    #[cfg(test)]
     pub(crate) fn browser_focused(&self) -> bool {
         self.owners.get(&ContentOwner::BROWSER).is_some_and(|owner| owner.browser.focused())
     }
@@ -349,7 +388,9 @@ pub(crate) fn render_scope(
         return;
     }
     app.tree.content.active = Some((owner, request));
-    app.tree.content.owners.entry(owner).or_default().presented = presented(ui);
+    let state = app.tree.content.owners.entry(owner).or_default();
+    state.presented = presented(ui);
+    state.viewport = ui.ctx().viewport_id();
     ui.ctx().data_mut(|data| {
         data.insert_temp(active_id(), ContentSource { session: app.session.uid, owner });
         data.insert_temp(output_id(owner), Output::default());
@@ -476,6 +517,15 @@ pub(crate) fn take_late_menu(app: &mut SolveApp, before: &[ContentOwner]) -> Opt
         .find_map(|(_, state)| state.actions.as_mut().filter(|actions| actions.session == Some(session))?.take_menu())
 }
 
+/// Light `bodies` in the model while a menu's entry for them is under the pointer. Asked for again
+/// each frame, empty for none.
+pub(crate) fn offer_bodies(app: &mut SolveApp, ctx: &egui::Context, bodies: Vec<String>) {
+    if app.tree.content.lit_offer != bodies {
+        ctx.request_repaint();
+    }
+    app.tree.content.offered_bodies = bodies;
+}
+
 /// Finalize content tree hover state, pointer ownership, and drag interactions across panels
 /// for the current frame, requesting a repaint if visible hover highlights changed.
 pub(crate) fn finalize(app: &mut SolveApp, ctx: &egui::Context) {
@@ -518,6 +568,14 @@ pub(crate) fn finalize(app: &mut SolveApp, ctx: &egui::Context) {
             && (state.output.pointer_owned || actions.hovered || actions.hover_plane.is_some() || actions.hover_origin.is_some()))
         .then_some(*owner)
     });
+    // Taken, so a menu that is gone lights nothing any more.
+    app.tree.content.lit_offer = std::mem::take(&mut app.tree.content.offered_bodies);
+    for body in &app.tree.content.lit_offer {
+        if !app.viewport.hover_bodies.contains(body) {
+            app.viewport.hover_bodies.push(body.clone());
+            app.tree.content.last_bodies.push(body.clone());
+        }
+    }
     let mut effect = None;
     for (owner, state) in &mut app.tree.content.owners {
         if !state.presented {

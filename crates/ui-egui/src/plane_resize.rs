@@ -243,6 +243,16 @@ mod tests {
     }
 
     #[test]
+    fn another_tab_gives_up_a_held_plane_handle() {
+        let mut h = crate::scenario::Harness::new();
+        let start = [-10.0, -10.0, 10.0, 10.0];
+        let drag = Drag { id: 7, name: "Plane1".into(), plane: Plane::XY, side: (1, 0), start, offset: Vec2::new(0.0, 0.0), live: start };
+        DRAG.with(|d| *d.borrow_mut() = Some(drag));
+        crate::documents::new_tab(&mut h.app);
+        assert!(!dragging(), "the handle stays with its design");
+    }
+
+    #[test]
     fn the_highlight_key_follows_a_dragged_handle() {
         let h = crate::scenario::Harness::new();
         let start = [-10.0, -10.0, 10.0, 10.0];

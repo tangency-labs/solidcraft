@@ -240,11 +240,19 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.materials.retain(|b, _| keep(b));
     flat.print_faces.retain(|b, _| keep(b));
     flat.collision_shapes.retain(|b, _| keep(b));
+    flat.body_visual_styles.retain(|b, _| keep(b));
     flat.edgeless_bodies.retain(keep);
     flat.triangle_edge_bodies.retain(keep);
     flat.massless_bodies.retain(keep);
+    flat.body_masses.retain(|b, _| keep(b));
     flat.appearances.bodies.retain(|b, _| keep(b));
     flat.appearances.faces.retain(|f| keep(&f.body));
+    flat.identification.bodies.retain(|b, _| keep(b));
+    // The root's and the components' stay: the assembly goes along.
+    let colored = std::mem::take(&mut flat.identification.features).len();
+    if colored > 0 {
+        left_out.push(format!("the identification colours of {colored} feature{}", if colored == 1 { "" } else { "s" }));
+    }
     let v = &mut flat.visibility;
     v.hidden_sketches.clear();
     v.hidden_sketch_copies.clear();
@@ -266,6 +274,10 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
         left_out.push(format!("{} weld symbols", doc.welds.len()));
         flat.welds.clear();
         flat.weld_sequence.clear();
+    }
+    if !doc.measurements.is_empty() {
+        left_out.push(format!("{} kept measurements: their faces and edges are named by the history", doc.measurements.len()));
+        flat.measurements.clear();
     }
     if !doc.design_notes.entries.is_empty() {
         left_out.push("the Assistant's saved notes: they are about the history".into());

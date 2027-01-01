@@ -2,15 +2,15 @@
  "sources": [],
  "what": "sheet.hem on the top edge of a 100 x 60 x 2 base, 8 long, the rule's hem gap (0.01 mm): a closed hem folded under the sheet",
  "source": "analytic",
- "method": "T = 2, hem gap g = 0.01 (the rule's default) is the inner radius of a 180 degree bend that starts at the edge (y = 0) and turns down (a top-edge pick folds toward the bottom face): bend axis at (y 0, z -g), outer radius g + T = 2.01, so the bend reaches y = -2.01; the leg, 8 - (g + T) = 5.99 long, lies under the base at z -2g - T .. -2g = -2.02 .. -0.02. V = 100*60*2 + (pi/2)((g+T)^2 - g^2)*100 + 5.99*100*2 = 13832.601716. Faces: the section's 8 sides (top, end, bottom, inner arc, leg inner, leg end, leg outer, outer arc) and its 2 end caps",
+ "method": "T = 2, hem gap g = 0.01 (the rule's default) is the space between the leg and the sheet, so the 180 degree bend's inner radius is g/2 = 0.005. The bend starts at the edge (y = 0) and turns down (a top-edge pick folds toward the bottom face): bend axis at (y 0, z -g/2), outer radius g/2 + T = 2.005, so the bend reaches y = -2.005; the leg, 8 - (g/2 + T) = 5.995 long, lies under the base at z -g - T .. -g = -2.01 .. -0.01. V = 100*60*2 + (pi/2)((g/2+T)^2 - (g/2)^2)*100 + 5.995*100*2 = 13830.460123. Faces: the section's 8 sides (top, end, bottom, inner arc, leg inner, leg end, leg outer, outer arc) and its 2 end caps",
  "body_count": 1,
- "volume_mm3": 13832.601716025138,
+ "volume_mm3": 13830.460123371548,
  "faces": 10,
  "bbox": {
   "min": [
    0,
-   -2.01,
-   -2.02
+   -2.005,
+   -2.01
   ],
   "max": [
    100,

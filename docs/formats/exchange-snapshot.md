@@ -45,6 +45,10 @@ timeline built and lists the failed features in `failures` (`feature`, `name`, `
 typed: `UnknownParameter`, `ParameterValue`, `Overrides`, `NoFeature`, `NoBody`, `NoFace`,
 `Invalid`, `Limit`, `Read`, `NotSupported`.
 
+A design a newer SolidCraft saved still opens. Its snapshot lists in `warnings` that it is one, then
+each part this build didn't read, which the snapshot may be missing; `export-snapshot` prints the
+same lines on stderr. Any other design's snapshot has no `warnings` field.
+
 ```text
 solidcraft-cli export-snapshot part.sc --out part.json --param width=30 --param r="1.5 mm" \
     [--tolerance 0.01 | --relative-tolerance 2e-4] [--body Body1]... [--suppress F4]... [--edits edits.json]

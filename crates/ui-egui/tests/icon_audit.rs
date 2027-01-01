@@ -434,7 +434,7 @@ fn sample_harness() -> Harness {
         offer: Box::new(|| Some(solidcraft_ui_egui::install::Offer::Prompt)),
         prompt: Box::new(|| {}),
     });
-    h.app.preferences.radial_context_menu = true;
+    h.app.preferences.navigation.radial_context_menu = true;
     assert_eq!(h.call("ui.icon_audit", json!({"reset":true}))["ok"], true);
     h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
     h.frames(3);
@@ -539,6 +539,11 @@ fn main_design_part() -> BTreeMap<String, bool> {
         click(&mut h, handle);
         h.frames(3);
         collect(&mut h, surface, &mut requested);
+        if handle == "nav:slot:visual_style" {
+            click(&mut h, "nav:style:tangent_edges");
+            h.frames(3);
+            collect(&mut h, "navigation tangent edges", &mut requested);
+        }
         click(&mut h, handle);
     }
 
@@ -696,6 +701,29 @@ fn menus_part() -> BTreeMap<String, bool> {
         collect(&mut h, "Select Other", &mut requested);
         h.call("ui.selectOther", json!({"close":true}));
     }
+    // Joint Limits opens a chooser only when more than one joint is available.
+    let mut assembly = harness();
+    assembly.app.home.open = false;
+    for (name, x) in [("A", 0), ("B", 30), ("C", 60)] {
+        assembly.app.run("component.activate", json!({"component":"root"})).unwrap();
+        assembly.app.run("component.create", json!({"name":name})).unwrap();
+        assembly.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[x,0,0]})).unwrap();
+    }
+    assembly.app.run("component.activate", json!({"component":"root"})).unwrap();
+    assembly.app.run("occurrence.ground", json!({"occurrence":"A:1","grounded":true})).unwrap();
+    for (part, x) in [("B:1", 40), ("C:1", 70)] {
+        let a = json!({"occurrence":"A:1","face":[10,10,10]});
+        let b = json!({"occurrence":part,"face":[x,10,0]});
+        assembly.app.run("joint.create", json!({"type":"revolute","name":format!("Hinge {x}"),"a":a,"b":b})).unwrap();
+    }
+    assembly.frames(3);
+    assembly.app.start("joint.limits");
+    assembly.frames(3);
+    let menu = assembly.call("ui.menu", json!({}));
+    let rows = menu["result"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["icon"] == "joint" && row["placeholder"] == false));
+    collect(&mut assembly, "Joint Limits chooser", &mut requested);
     requested
 }
 
@@ -942,10 +970,13 @@ fn diagnostics_part() -> BTreeMap<String, bool> {
         diagnostics.app.home.open = false;
         if failing {
             diagnostics.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+            // a radius that divides by zero once the plate is 5 mm wide: no fillet can make that
+            diagnostics.app.run("timeline.edit", json!({"feature":"Fillet1","set":{"radius":"6 mm * (75 mm / (width - 5 mm))"}})).unwrap();
             diagnostics.app.run("parameters.change", json!({"name":"width","expression":"5 mm"})).unwrap();
         } else {
             diagnostics.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
-            diagnostics.app.run("solid.fillet", json!({"edges":[[5,0,10]],"radius":20,"fit":"reduce","body":"One"})).unwrap();
+            // a round of 40 would leave nothing of the cube, so it is always made smaller, with a warning
+            diagnostics.app.run("solid.fillet", json!({"edges":[[5,0,10]],"radius":40,"fit":"reduce","body":"One"})).unwrap();
         }
         for left in [false, true] {
             diagnostics.app.preferences.timeline_left = left;

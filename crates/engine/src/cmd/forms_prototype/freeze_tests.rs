@@ -132,6 +132,90 @@ fn straightening_a_selection_leaves_its_frozen_point() {
 }
 
 #[test]
+fn flattening_every_point_by_one_shift_leaves_the_frozen_one() {
+    for points in ["control", "surface"] {
+        let (mut s, middle, [left, right]) = grid();
+        s.execute("form.prototype.freeze", &json!({"vertices":[left]})).unwrap();
+        // The sheet lies at z = 0. Onto the plane 1 mm above it every point goes up 1 mm, one
+        // shift for all of them; the frozen point stays all the same.
+        let flatten = json!({"tool":"flatten","vertices":(0..9).collect::<Vec<_>>(),"points":points,"direction":[0,0,1],"origin":[0,0,1]});
+        s.execute("form.prototype.project", &flatten).unwrap();
+        let f = form(&s);
+        let world = f.control_positions();
+        assert_eq!(world[left], Vec3::new(-5.0, 0.0, 0.0), "{points}");
+        let moved = if points == "control" { &world } else { &f.surface.vertices };
+        assert!(moved[middle].dist(Vec3::Z) < 1e-8, "{points}: {:?}", moved[middle]);
+        assert!(moved[right].dist(Vec3::new(5.0, 0.0, 1.0)) < 1e-8, "{points}: {:?}", moved[right]);
+        assert_eq!(frozen(&s), [left]);
+        // Frozen points only (Flatten takes three at least) are refused, and the Form stays as it is.
+        s.execute("form.prototype.freeze", &json!({"vertices":[middle, right]})).unwrap();
+        let before = form(&s).inspect();
+        let only = json!({"tool":"flatten","vertices":[left, middle, right],"points":points,"direction":[0,0,1],"origin":[0,0,2]});
+        assert_eq!(message(s.execute("form.prototype.project", &only)), "the selected points are frozen", "{points}");
+        assert_eq!(form(&s).inspect(), before, "{points}");
+    }
+}
+
+#[test]
+fn smoothing_that_shrinks_the_whole_box_leaves_its_frozen_point() {
+    for points in ["control", "surface"] {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1],"levels":1})).unwrap();
+        let world = |s: &Session| if points == "control" { form(s).control_positions() } else { form(s).surface.vertices[..8].to_vec() };
+        let before = world(&s);
+        let corner = form(&s).control_positions().iter().position(|&p| p == Vec3::new(-20.0, -20.0, 20.0)).unwrap();
+        s.execute("form.prototype.freeze", &json!({"vertices":[corner]})).unwrap();
+        // Every point, strength 0.5: smoothing a box shrinks it, one scale for all its points.
+        s.execute("form.prototype.smooth", &json!({"points":points})).unwrap();
+        assert_eq!(form(&s).control_positions()[corner], Vec3::new(-20.0, -20.0, 20.0), "{points}");
+        assert_eq!(frozen(&s), [corner]);
+        // The box is symmetric, so the three neighbours of each point, control or surface, average
+        // a third of the way from the centre to it; half of that step leaves two thirds.
+        for (i, (&p, &q)) in before.iter().zip(&world(&s)).enumerate().filter(|&(i, _)| i != corner) {
+            assert!(q.dist(p * (2.0 / 3.0)) < 1e-9, "{points}: point {i} at {q:?}, from {p:?}");
+        }
+    }
+}
+
+#[test]
+fn smoothing_steps_toward_a_frozen_point_where_it_is_through_every_iteration() {
+    for points in ["control", "surface"] {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[40,40,1],"segments":[4,4,1],"levels":1})).unwrap();
+        let at = |s: &Session, x: f64, y: f64| form(s).control_positions().iter().position(|p| p.x == x && p.y == y).unwrap();
+        let [centre, beside, above, below] = [at(&s, 0.0, 0.0), at(&s, 10.0, 0.0), at(&s, 10.0, 10.0), at(&s, 10.0, -10.0)];
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[centre],"positions":[[0,0,6]]})).unwrap();
+        s.execute("form.prototype.freeze", &json!({"vertices":[centre]})).unwrap();
+        let world = |s: &Session| if points == "control" { form(s).control_positions() } else { form(s).surface.vertices.clone() };
+        // The surface point of an inner control with four edges lies at 4/9 of it, 1/9 of each edge
+        // neighbour and 1/36 of each diagonal one: the centre's at 8/3 mm, the point beside it at
+        // 2/3 mm, the two diagonal to the centre at 1/6 mm; the rim point beyond stays at 0.
+        if points == "surface" {
+            let z = world(&s);
+            for (id, expected) in [(centre, 8.0 / 3.0), (beside, 2.0 / 3.0), (above, 1.0 / 6.0), (below, 1.0 / 6.0)] {
+                assert!((z[id].z - expected).abs() < 1e-9, "point {id} at {:?}", z[id]);
+            }
+        }
+        // Both selected, full strength, two iterations. The point beside the frozen centre steps to
+        // the average of the centre where it is and three other points, in both iterations: of 6 mm
+        // and three at 0, 1.5 mm; of 8/3, 0, 1/6 and 1/6 mm on the surface, 3/4 mm. Were the centre
+        // smoothed with it and only put back afterwards, it would come down in the first iteration
+        // (to 0, or to 2/3 mm on the surface) and take the point beside it to 0, or to 1/4 mm, in
+        // the second.
+        s.execute("form.prototype.smooth", &json!({"vertices":[centre, beside],"points":points,"strength":1,"iterations":2})).unwrap();
+        assert_eq!(form(&s).control_positions()[centre], Vec3::new(0.0, 0.0, 6.0), "{points}");
+        let step = if points == "control" { 1.5 } else { 0.75 };
+        let moved = world(&s)[beside];
+        assert!(moved.dist(Vec3::new(10.0, 0.0, step)) < 1e-9, "{points}: {moved:?}");
+        // Frozen points only: nothing moves, and the Form stays as it is.
+        let before = form(&s).inspect();
+        let error = message(s.execute("form.prototype.smooth", &json!({"vertices":[centre],"points":points})));
+        assert!(error.starts_with("nothing moves") && error.contains("frozen points"), "{points}: {error}");
+        assert_eq!(form(&s).inspect(), before, "{points}");
+    }
+}
+
+#[test]
 fn freeze_is_one_undo_step_and_survives_commit_and_edit() {
     let (mut s, middle, [left, _]) = grid();
     let history = undo(&s);

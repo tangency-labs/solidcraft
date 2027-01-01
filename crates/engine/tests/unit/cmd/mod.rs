@@ -101,7 +101,9 @@ pub(crate) mod features {
     mod chamfered_notch_round_tests;
     mod finger_joint_tests;
     mod lineage_face_tests;
+    mod loft_ball_cut_tests;
     mod loft_centerline_tests;
+    mod loft_halves_tests;
     mod loft_rails_tests;
     mod loft_shell_tests;
     mod loft_spacing_tests;
@@ -117,7 +119,9 @@ pub(crate) mod features {
     mod revolve_axis_sketch_tests;
     mod revolve_convention_tests;
     mod ring_default_tests;
+    mod shelled_ring_round_tests;
     mod single_hole_tests;
+    mod split_body_cavity_tests;
     mod stable_profiles_sides_tests;
     mod stacked_face_tests;
     mod sweep_options_tests;
@@ -300,6 +304,11 @@ pub(crate) mod sketch_project {
     mod side_tests;
 }
 #[path = "."]
+pub(crate) mod sketch_rebuild {
+    #[path = "sketch_rebuild_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod surface_offset_curve {
     #[path = "surface_offset_curve_tests.rs"]
     mod tests;
@@ -320,8 +329,23 @@ pub(crate) mod thread_engagement {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod tolerance_simulation {
+    #[path = "tolerance_simulation_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod tolerance_stack {
     #[path = "tolerance_stack_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod tolerance_study {
+    #[path = "tolerance_study_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod undercuts {
+    #[path = "undercuts_tests.rs"]
     mod tests;
 }
 #[path = "."]

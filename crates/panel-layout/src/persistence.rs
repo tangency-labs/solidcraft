@@ -741,6 +741,7 @@ fn validate_envelope_metadata_for_read(envelope: &LayoutEnvelope, migrated_v1: b
             instance.memory.weight,
         )?;
         validate_extent_priority(instance.memory.preferred_extent, instance.memory.extent_priority)?;
+        validate_preferred_extent(instance.default_extent)?;
         if instance.memory.section_index > MAX_SECTIONS || instance.memory.tab_index >= MAX_TABS {
             return Err(error(Rule::CollectionLimit, "quarantine placement cap"));
         }
@@ -2036,6 +2037,7 @@ fn validate_wire_structure(layout: &Layout) -> PanelResult<()> {
             instance.memory.weight,
         )?;
         validate_extent_priority(instance.memory.preferred_extent, instance.memory.extent_priority)?;
+        validate_preferred_extent(instance.default_extent)?;
         if instance.memory.tab_index >= MAX_TABS || instance.memory.section_index > MAX_SECTIONS {
             return Err(error(Rule::Bounds, "invalid placement memory"));
         }

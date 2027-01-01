@@ -1,7 +1,6 @@
 {
   "es": {
     "navbar.custom.show_tip": "Muestra la barra de navegación en la vista. Desactivado: la barra queda oculta.",
-    "prefs.browser_arrow_keys_tip": "Tras hacer clic en una fila del Navegador, Arriba y Abajo mueven la selección, Izquierda y Derecha pliegan o despliegan, y las flechas no giran la vista. Desactivado: las flechas siempre giran la vista.",
     "prefs.design_tools.ghost_tip": "Accionar uniones muestra dónde estaban las piezas movidas como un fantasma. Esto fija su opción Mostrar fantasma.",
     "prefs.dimension_rim_tip": "Dibuja un borde del color del halo del tema bajo las líneas de cota, sus flechas y las líneas de boceto totalmente restringidas, para que se lean bien sobre una cara iluminada. Desactivado: se dibujan sin borde.",
     "prefs.extrude_view_isometric_tip": "Extruir gira la vista a isométrica cada vez que se abre, para que se vea la profundidad. Desactivado: la vista se queda como está.",
@@ -14,7 +13,6 @@
     "prefs.plugin_effect_tip": "Este efecto del plugin está activado. Desactivado: el efecto se detiene; el plugin sigue instalado y su tarjeta en Plugins vuelve a activar el efecto.",
     "prefs.plugins_advanced_limits_tip": "Muestra los límites de combustible y de memoria que se aplican a todos los plugins. Desactivado: quedan plegados.",
     "prefs.privacy.share_tip": "Envía recuentos anónimos de cómo se usa SolidCraft, una vez al día. La nota de abajo enumera lo que se envía. Desactivado: no se envía nada.",
-    "prefs.quick_menu_after_selection_tip": "El menú rápido se abre solo poco después de un clic en la vista que selecciona algo que un comando puede usar. Desactivado: un clic solo selecciona.",
     "prefs.reopen_designs_tip": "SolidCraft arranca con los diseños que estaban abiertos al cerrarlo por última vez. Desactivado: no se reabre ninguno.",
     "prefs.sketch.prefer_free_points_tip": "Donde varios puntos de boceto están uno encima de otro, un clic toma uno que todavía se puede mover. Desactivado: toma el que se dibujó primero.",
     "prefs.sketch_construction_lines_tip": "Crear boceto muestra toda la familia de herramientas de líneas de construcción. Desactivado: el menú anterior, más corto.",

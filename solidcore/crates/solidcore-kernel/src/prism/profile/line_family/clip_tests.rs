@@ -557,9 +557,17 @@ fn non_line_boundaries_are_refused_instead_of_flattened() {
         assert!(PreparedRegion::new(&region, &mut Budget::default()).is_err());
         assert_eq!(region, before);
     }
+    // A non-canonical arc hole inside a polygon outer remains refused.
     let region = Region2 {
         outer: plate().outer,
-        holes: vec![Loop2::circle(p(20.0, 10.0), 2.0)],
+        holes: vec![Loop2 {
+            segs: vec![Seg2::Arc {
+                center: p(20.0, 10.0),
+                radius: 2.0,
+                start: 0.0,
+                sweep: PI,
+            }],
+        }],
     };
     assert!(PreparedRegion::new(&region, &mut Budget::default()).is_err());
 }
@@ -1501,11 +1509,6 @@ fn circular_regions_reject_eccentric_multiple_and_mixed_holes_without_radius_sna
             center,
             crate::geom::certified::next_up(5.0_f64),
         )],
-        vec![Loop2::circle(
-            p(crate::geom::certified::next_up(2.0_f64), -1.0),
-            3.0,
-        )],
-        vec![Loop2::circle(p(3.0, -1.0), 1.0)], // Strictly inside, but eccentric is deferred.
         vec![Loop2::circle(p(6.0, -1.0), 1.0)], // Region boundaries touch.
         vec![Loop2::circle(p(6.5, -1.0), 1.0)], // Region boundaries cross.
         vec![Loop2::circle(p(9.0, -1.0), 1.0)], // Hole outside outer circle.
@@ -1520,6 +1523,17 @@ fn circular_regions_reject_eccentric_multiple_and_mixed_holes_without_radius_sna
         let before = region.clone();
         assert!(PreparedRegion::new(&region, &mut Budget::default()).is_err());
         assert_eq!(region, before);
+    }
+    // Strictly interior eccentric circular holes are admitted without snapping.
+    for hole in [
+        Loop2::circle(p(crate::geom::certified::next_up(2.0_f64), -1.0), 3.0),
+        Loop2::circle(p(3.0, -1.0), 1.0),
+    ] {
+        let region = Region2 {
+            outer: outer.clone(),
+            holes: vec![hole],
+        };
+        assert!(PreparedRegion::new(&region, &mut Budget::default()).is_ok());
     }
     // A distinct concentric radius is not malformed merely because its gap is
     // below a geometry epsilon.
@@ -2028,4 +2042,835 @@ fn hatch_lines_tangent_to_a_disk_are_decided_at_45_degrees() {
 fn near_line((c, d): Segment, a: Vec2, b: Vec2) -> bool {
     let off = |q: Vec2| (b - a).perp().dot(q - a).abs() / b.dist(a);
     off(c) < TOL && off(d) < TOL
+}
+
+fn regular_polygon_hole(center: Vec2, radius: f64, sides: usize) -> Loop2 {
+    use crate::math::det;
+    let mut pts = Vec::with_capacity(sides);
+    for i in 0..sides {
+        let angle = TAU * (i as f64) / (sides as f64);
+        pts.push((
+            center.x + radius * det::cos(angle),
+            center.y + radius * det::sin(angle),
+        ));
+    }
+    polygon(&pts)
+}
+
+#[test]
+fn perforated_plate_with_100_round_holes_hatches_within_work_budget() {
+    // Reproduces issue #40218: 200 x 200 mm plate with a 10 x 10 grid of 6 mm
+    // diameter holes (18-sided polygons as flattened at FLATTEN_MM = 0.05) spaced 18 mm apart.
+    let mut holes = Vec::with_capacity(100);
+    let mut centers = Vec::with_capacity(100);
+    let radius = 3.0;
+    let start = 19.0;
+    for row in 0..10 {
+        for col in 0..10 {
+            let center = p(start + f64::from(col) * 18.0, start + f64::from(row) * 18.0);
+            centers.push(center);
+            holes.push(regular_polygon_hole(center, radius, 18));
+        }
+    }
+    let region = Region2 {
+        outer: rectangle(0.0, 0.0, 200.0, 200.0),
+        holes,
+    };
+    // Offset origin slightly off the exact 45-degree corner (200, 200), matching
+    // a drawing view placed on a sheet (where cos(pi/4) - sin(pi/4) doesn't straddle 0).
+    let pos_family = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: 2.5,
+        dashes: vec![],
+    }];
+    let neg_family = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: -2.5,
+        dashes: vec![],
+    }];
+    let marks = clip(&pos_family, &region).expect("100-hole plate must hatch within budget");
+    let neg_marks = clip(&neg_family, &region).expect("negative delta_y must also hatch");
+    assert_eq!(marks.len(), neg_marks.len());
+    assert!(
+        marks.len() > 200,
+        "expected hundreds of clipped hatch segments"
+    );
+    let total_length: f64 = marks
+        .iter()
+        .map(|m| match *m {
+            Mark::Line { a, b } => {
+                // Midpoint of every hatch stroke must lie strictly outside every hole's incircle.
+                let mid = p((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                let inradius = radius * crate::math::det::cos(PI / 18.0) - 1e-6;
+                for &c in &centers {
+                    assert!(
+                        mid.dist(c) >= inradius,
+                        "hatch segment midpoint {mid:?} fell inside hole at {c:?}"
+                    );
+                }
+                a.dist(b)
+            }
+            Mark::Dot { .. } => panic!("continuous family must not produce dots"),
+        })
+        .sum();
+    // Analytic expectation: (plate area - 100 * 18-gon area) / 2.5 mm spacing.
+    let hole_area = 0.5 * 18.0 * radius * radius * crate::math::det::sin(TAU / 18.0);
+    let expected_length = (200.0 * 200.0 - 100.0 * hole_area) / 2.5;
+    assert!(
+        (total_length - expected_length).abs() < 200.0,
+        "total hatch length {total_length} deviated too far from area/spacing {expected_length}"
+    );
+}
+
+#[test]
+fn high_vertex_single_loop_hatches_within_work_budget() {
+    // 2,000-sided polygon exceeds 2,000,000 work steps under O(m^2) simple() checks.
+    let region = Region2 {
+        outer: regular_polygon_hole(p(100.0, 100.0), 80.0, 2000),
+        holes: vec![],
+    };
+    let pattern = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: 5.0,
+        dashes: vec![],
+    }];
+    let marks = clip(&pattern, &region).expect("2,000-vertex single loop must hatch within budget");
+    assert!(marks.len() > 20);
+}
+
+#[test]
+fn sweep_validation_handles_vertical_edges_shared_x_concave_outer_and_invalid_holes() {
+    // Multiple rectangular holes sharing exact x-coordinates (vertical edges aligned).
+    let aligned_holes = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(10.0, 5.0, 20.0, 15.0),
+            rectangle(10.0, 25.0, 20.0, 35.0),
+            rectangle(25.0, 5.0, 35.0, 35.0),
+        ],
+    };
+    let (line, _) = horizontal(&aligned_holes, 10.0);
+    assert_spans(&line, &[(0.0, 10.0), (20.0, 25.0), (35.0, 40.0)]);
+
+    // Concave U-shaped outer polygon: hole in solid arm succeeds, hole in pocket fails.
+    let u_outer = polygon(&[
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 30.0),
+        (20.0, 30.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 30.0),
+        (0.0, 30.0),
+    ]);
+    let hole_in_arm = Region2 {
+        outer: u_outer.clone(),
+        holes: vec![rectangle(2.0, 15.0, 8.0, 25.0)],
+    };
+    let (line, _) = horizontal(&hole_in_arm, 20.0);
+    assert_spans(&line, &[(0.0, 2.0), (8.0, 10.0), (20.0, 30.0)]);
+
+    let hole_in_pocket = Region2 {
+        outer: u_outer,
+        holes: vec![rectangle(12.0, 15.0, 18.0, 25.0)],
+    };
+    let err = PreparedRegion::new(&hole_in_pocket, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("hole is not strictly inside outer boundary"));
+
+    // Nested holes (including shared x alignment).
+    let nested = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(5.0, 5.0, 35.0, 35.0),
+            rectangle(10.0, 10.0, 20.0, 20.0),
+        ],
+    };
+    let err = PreparedRegion::new(&nested, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("holes must not overlap or nest"));
+
+    // Holes touching along a shared vertical edge.
+    let touching_edge = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(5.0, 5.0, 15.0, 15.0),
+            rectangle(15.0, 5.0, 25.0, 15.0),
+        ],
+    };
+    let err = PreparedRegion::new(&touching_edge, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("region boundaries touch or intersect"));
+
+    // Holes touching at a single vertex.
+    let touching_vertex = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 40.0),
+        holes: vec![
+            rectangle(5.0, 5.0, 15.0, 15.0),
+            rectangle(15.0, 15.0, 25.0, 25.0),
+        ],
+    };
+    let err = PreparedRegion::new(&touching_vertex, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("region boundaries touch or intersect"));
+
+    // Self-intersecting bowtie outer loop.
+    let bowtie = Region2 {
+        outer: polygon(&[(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]),
+        holes: vec![],
+    };
+    let err = PreparedRegion::new(&bowtie, &mut Budget::default()).unwrap_err();
+    assert_eq!(err, Invalid("boundary is not a simple loop"));
+}
+
+#[test]
+fn signed_zero_collinear_leftmost_vertex_and_mixed_zero_events_match_positive_zero() {
+    // Valid loop with a collinear `-0.0` vertex on the leftmost edge must match its `+0.0` twin.
+    let neg_zero_outer = Region2 {
+        outer: polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+            (-0.0, 5.0),
+        ]),
+        holes: vec![],
+    };
+    let pos_zero_outer = Region2 {
+        outer: polygon(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 5.0),
+        ]),
+        holes: vec![],
+    };
+    let (neg_line, _) = horizontal(&neg_zero_outer, 5.0);
+    let (pos_line, _) = horizontal(&pos_zero_outer, 5.0);
+    assert_eq!(neg_line.spans(), pos_line.spans());
+    assert_spans(&neg_line, &[(0.0, 10.0)]);
+
+    // Mixed-sign zero End (`-0.0`) and Start (`+0.0`) at a shared vertex must still detect touch.
+    for x_left in [-0.0, 0.0] {
+        let touching_tip = Region2 {
+            outer: rectangle(-20.0, -20.0, 20.0, 20.0),
+            holes: vec![
+                polygon(&[(-10.0, 0.0), (x_left, 5.0), (-10.0, 10.0)]),
+                polygon(&[(0.0, 5.0), (10.0, 0.0), (10.0, 10.0)]),
+            ],
+        };
+        let err = PreparedRegion::new(&touching_tip, &mut Budget::default()).unwrap_err();
+        assert_eq!(err, Invalid("region boundaries touch or intersect"));
+    }
+
+    // Mixed-sign zero Vertical (`-0.0`) and Start (`+0.0`) at x = 0 must still detect touch.
+    for x_vert in [-0.0, 0.0] {
+        let touching_vertical = Region2 {
+            outer: rectangle(-20.0, -20.0, 20.0, 20.0),
+            holes: vec![
+                polygon(&[(-10.0, 0.0), (x_vert, 0.0), (x_vert, 10.0), (-10.0, 10.0)]),
+                polygon(&[(0.0, 5.0), (10.0, 2.0), (10.0, 8.0)]),
+            ],
+        };
+        let err = PreparedRegion::new(&touching_vertical, &mut Budget::default()).unwrap_err();
+        assert_eq!(err, Invalid("region boundaries touch or intersect"));
+    }
+}
+
+#[test]
+fn prepare_family_matches_line_by_line_clip_parameter_across_regions() {
+    use super::phase::Dyadic;
+
+    // Diverse regions exercising horizontal/vertical edges, holes, collinear shelves,
+    // ULP-perturbed corners, rotated polygons, and canonical circles.
+    let u_outer = polygon(&[
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 30.0),
+        (20.0, 30.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 30.0),
+        (0.0, 30.0),
+    ]);
+    let cases = vec![
+        (
+            "perforated_plate",
+            perforated_plate(),
+            vec![
+                (0.0, Vec2::ZERO, 2.5),
+                (0.0, Vec2::ZERO, -2.5),
+                (FRAC_PI_4, Vec2::ZERO, 5.0),
+                (FRAC_PI_4, Vec2::ZERO, -5.0),
+                (FRAC_PI_2, p(3.0, -1.0), 3.0),
+            ],
+        ),
+        (
+            "concave_u_with_hole",
+            Region2 {
+                outer: u_outer,
+                holes: vec![rectangle(2.0, 15.0, 8.0, 25.0)],
+            },
+            vec![
+                (0.0, Vec2::ZERO, 5.0),
+                (0.0, Vec2::ZERO, -5.0),
+                (FRAC_PI_4, p(0.3, 0.0), 3.0),
+            ],
+        ),
+        (
+            "stepped_bore_wall",
+            Region2 {
+                outer: stepped_bore_wall(false),
+                holes: vec![],
+            },
+            vec![
+                (2.356194490192345, Vec2::ZERO, 1.5),
+                (2.356194490192345, Vec2::ZERO, -1.5),
+            ],
+        ),
+        (
+            "grid_of_octagonal_holes",
+            Region2 {
+                outer: rectangle(0.0, 0.0, 60.0, 60.0),
+                holes: (0..3)
+                    .flat_map(|r| {
+                        (0..3).map(move |c| {
+                            regular_polygon_hole(
+                                p(10.0 + f64::from(c) * 20.0, 10.0 + f64::from(r) * 20.0),
+                                4.0,
+                                8,
+                            )
+                        })
+                    })
+                    .collect(),
+            },
+            vec![
+                (FRAC_PI_4, p(0.3, 0.0), 2.5),
+                (FRAC_PI_4, p(0.3, 0.0), -2.5),
+                (0.37, p(-1.0, 2.0), 3.0),
+            ],
+        ),
+        (
+            "canonical_annulus",
+            Region2 {
+                outer: Loop2::circle(p(2.0, -1.0), 5.0),
+                holes: vec![Loop2::circle(p(2.0, -1.0), 3.0)],
+            },
+            vec![(0.0, Vec2::ZERO, 1.0), (FRAC_PI_4, p(0.2, 0.1), -1.0)],
+        ),
+    ];
+
+    for (name, region, families) in cases {
+        let prepared = PreparedRegion::new(&region, &mut Budget::default()).unwrap();
+        for (angle, origin, delta_y) in families {
+            let frame = Frame::new(origin, Vec2::from_angle(angle)).unwrap();
+            let mut fam_budget = Budget::default();
+            let mut ref_budget = Budget::default();
+            let mut prepared_family = prepared
+                .prepare_family(frame, delta_y > 0.0, &mut fam_budget)
+                .unwrap();
+            let ref_bounds = prepared.normal_bounds(&frame, &mut ref_budget).unwrap();
+            assert_eq!(
+                prepared_family.normal_bounds(),
+                ref_bounds,
+                "{name}: normal_bounds mismatch for angle={angle}, delta_y={delta_y}"
+            );
+            let (lo, hi) = ref_bounds;
+            let a = lo / delta_y;
+            let b = hi / delta_y;
+            let start = (a.min(b).floor() - 1.0) as i64;
+            let end = (a.max(b).ceil() + 1.0) as i64;
+            let spacing = Dyadic::from_f64(delta_y, &mut Budget::default()).unwrap();
+            for k in start..=end {
+                let offset = spacing
+                    .mul_index(k, &mut Budget::default())
+                    .unwrap()
+                    .param(&mut Budget::default())
+                    .unwrap();
+                let fam_res = prepared_family.clip_parameter(offset, &mut fam_budget);
+                let ref_res = prepared.clip_parameter(&frame, offset, &mut ref_budget);
+                match (fam_res, ref_res) {
+                    (Ok(fam_line), Ok(ref_line)) => {
+                        assert_eq!(
+                            fam_line.spans(),
+                            ref_line.spans(),
+                            "{name}: span mismatch at k={k}, angle={angle}, delta_y={delta_y}"
+                        );
+                    }
+                    (Err(fe), Err(re)) => {
+                        assert_eq!(
+                            fe, re,
+                            "{name}: error mismatch at k={k}, angle={angle}, delta_y={delta_y}"
+                        );
+                    }
+                    (fam_res, ref_res) => {
+                        panic!(
+                            "{name}: outcome mismatch at k={k}, angle={angle}, delta_y={delta_y}: family={fam_res:?} vs ref={ref_res:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn single_turn_circle(center: Vec2, radius: f64) -> Loop2 {
+    Loop2 {
+        segs: vec![Seg2::Arc {
+            center,
+            radius,
+            start: 0.0,
+            sweep: TAU,
+        }],
+    }
+}
+
+#[test]
+fn polygon_outer_with_analytic_circular_holes_clips_exactly() {
+    use super::phase::Dyadic;
+
+    let region = Region2 {
+        outer: rectangle(0.0, 0.0, 40.0, 20.0),
+        holes: vec![
+            Loop2::circle(p(12.0, 10.0), 3.0),
+            single_turn_circle(p(28.0, 10.0), 3.0),
+        ],
+    };
+    let (mid, _) = horizontal(&region, 10.0);
+    assert_spans(&mid, &[(0.0, 9.0), (15.0, 25.0), (31.0, 40.0)]);
+    // Grazing top tangency at y = 13.0 splits the span at both circle centers without gap.
+    let (tangent, _) = horizontal(&region, 13.0);
+    assert_spans(&tangent, &[(0.0, 12.0), (12.0, 28.0), (28.0, 40.0)]);
+
+    // Line-by-line parity between PreparedFamily and PreparedRegion::clip_parameter.
+    let prepared = PreparedRegion::new(&region, &mut Budget::default()).unwrap();
+    for delta_y in [2.5, -2.5] {
+        let frame = Frame::new(p(0.3, 0.0), Vec2::from_angle(FRAC_PI_4)).unwrap();
+        let mut fam_budget = Budget::default();
+        let mut ref_budget = Budget::default();
+        let mut family = prepared
+            .prepare_family(frame, delta_y > 0.0, &mut fam_budget)
+            .unwrap();
+        let ref_bounds = prepared.normal_bounds(&frame, &mut ref_budget).unwrap();
+        assert_eq!(family.normal_bounds(), ref_bounds);
+        let (lo, hi) = ref_bounds;
+        let a = lo / delta_y;
+        let b = hi / delta_y;
+        let start = (a.min(b).floor() - 1.0) as i64;
+        let end = (a.max(b).ceil() + 1.0) as i64;
+        let spacing = Dyadic::from_f64(delta_y, &mut Budget::default()).unwrap();
+        for k in start..=end {
+            let offset = spacing
+                .mul_index(k, &mut Budget::default())
+                .unwrap()
+                .param(&mut Budget::default())
+                .unwrap();
+            let fam_line = family.clip_parameter(offset, &mut fam_budget).unwrap();
+            let ref_line = prepared
+                .clip_parameter(&frame, offset, &mut ref_budget)
+                .unwrap();
+            assert_eq!(fam_line.spans(), ref_line.spans());
+        }
+    }
+}
+
+#[test]
+fn perforated_sheet_with_2500_analytic_circular_holes_hatches_within_budget() {
+    // 500 x 500 mm perforated sheet with 50 x 50 = 2,500 analytic Ø6 mm circular holes
+    // at 10 mm pitch (2,504 total pieces, well under MAX_INPUT_PIECES = 8,192).
+    let mut holes = Vec::with_capacity(2500);
+    let radius = 3.0;
+    for row in 0..50 {
+        for col in 0..50 {
+            let center = p(5.0 + f64::from(col) * 10.0, 5.0 + f64::from(row) * 10.0);
+            holes.push(single_turn_circle(center, radius));
+        }
+    }
+    let region = Region2 {
+        outer: rectangle(0.0, 0.0, 500.0, 500.0),
+        holes,
+    };
+    let pattern = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: 4.0,
+        dashes: vec![],
+    }];
+    let marks = clip(&pattern, &region).expect("2,500 analytic circular holes must hatch");
+    assert!(marks.len() > 3000, "expected thousands of clipped strokes");
+    let total_length: f64 = marks
+        .iter()
+        .map(|m| match *m {
+            Mark::Line { a, b } => a.dist(b),
+            Mark::Dot { .. } => panic!("continuous family must not produce dots"),
+        })
+        .sum();
+    let expected_length = (500.0 * 500.0 - 2500.0 * PI * radius * radius) / 4.0;
+    assert!(
+        (total_length - expected_length).abs() < 400.0,
+        "total length {total_length} deviated from analytic area/spacing {expected_length}"
+    );
+}
+
+#[test]
+fn polygon_with_circular_holes_rejects_touching_overlapping_outside_and_nested() {
+    let outer = rectangle(0.0, 0.0, 40.0, 40.0);
+    // Circle touching outer boundary edge.
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: outer.clone(),
+            holes: vec![single_turn_circle(p(5.0, 20.0), 5.0)],
+        },
+        &mut Budget::default()
+    )
+    .is_err());
+    // Circle crossing outer boundary edge.
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: outer.clone(),
+            holes: vec![single_turn_circle(p(4.0, 20.0), 5.0)],
+        },
+        &mut Budget::default()
+    )
+    .is_err());
+    // Circle strictly outside outer boundary.
+    assert_eq!(
+        PreparedRegion::new(
+            &Region2 {
+                outer: outer.clone(),
+                holes: vec![single_turn_circle(p(50.0, 20.0), 3.0)],
+            },
+            &mut Budget::default()
+        )
+        .unwrap_err(),
+        Invalid("hole is not strictly inside outer boundary")
+    );
+    // Two circular holes touching externally (dist == r1 + r2).
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: outer.clone(),
+            holes: vec![
+                single_turn_circle(p(10.0, 20.0), 5.0),
+                single_turn_circle(p(20.0, 20.0), 5.0),
+            ],
+        },
+        &mut Budget::default()
+    )
+    .is_err());
+    // Two circular holes overlapping.
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: outer.clone(),
+            holes: vec![
+                single_turn_circle(p(10.0, 20.0), 5.0),
+                single_turn_circle(p(18.0, 20.0), 5.0),
+            ],
+        },
+        &mut Budget::default()
+    )
+    .is_err());
+    // Circular hole nested inside another circular hole.
+    assert_eq!(
+        PreparedRegion::new(
+            &Region2 {
+                outer: outer.clone(),
+                holes: vec![
+                    single_turn_circle(p(20.0, 20.0), 10.0),
+                    single_turn_circle(p(20.0, 20.0), 3.0),
+                ],
+            },
+            &mut Budget::default()
+        )
+        .unwrap_err(),
+        Invalid("holes must not overlap or nest")
+    );
+    // Circular hole nested inside a polygonal hole.
+    assert_eq!(
+        PreparedRegion::new(
+            &Region2 {
+                outer: outer.clone(),
+                holes: vec![
+                    rectangle(5.0, 5.0, 35.0, 35.0),
+                    single_turn_circle(p(20.0, 20.0), 3.0),
+                ],
+            },
+            &mut Budget::default()
+        )
+        .unwrap_err(),
+        Invalid("holes must not overlap or nest")
+    );
+    // Polygonal hole nested inside a circular hole.
+    assert_eq!(
+        PreparedRegion::new(
+            &Region2 {
+                outer,
+                holes: vec![
+                    single_turn_circle(p(20.0, 20.0), 10.0),
+                    rectangle(18.0, 18.0, 22.0, 22.0),
+                ],
+            },
+            &mut Budget::default()
+        )
+        .unwrap_err(),
+        Invalid("holes must not overlap or nest")
+    );
+}
+
+#[test]
+fn circular_outer_with_eccentric_and_multiple_holes_clips_analytically() {
+    use crate::math::det;
+
+    // Thin eccentric annulus: outer R=10 at (0,0), inner R=9.98 at (0.005,0) -> 0.015 mm min wall.
+    let eccentric = Region2 {
+        outer: single_turn_circle(Vec2::ZERO, 10.0),
+        holes: vec![single_turn_circle(p(0.005, 0.0), 9.98)],
+    };
+    let (mid, _) = horizontal(&eccentric, 0.0);
+    assert_spans(&mid, &[(-10.0, -9.975), (9.985, 10.0)]);
+
+    // Circular flange (R=100) with 12 bolt holes around a R=75 pitch circle + center bore (R=25).
+    let mut holes = vec![single_turn_circle(Vec2::ZERO, 25.0)];
+    for i in 0..12 {
+        let angle = TAU * f64::from(i) / 12.0;
+        holes.push(single_turn_circle(
+            p(75.0 * det::cos(angle), 75.0 * det::sin(angle)),
+            6.0,
+        ));
+    }
+    let flange = Region2 {
+        outer: single_turn_circle(Vec2::ZERO, 100.0),
+        holes,
+    };
+    let pattern = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: 4.0,
+        dashes: vec![],
+    }];
+    let marks = clip(&pattern, &flange).expect("circular flange with 13 analytic holes must hatch");
+    assert!(marks.len() > 80);
+    // Negative delta_y must produce the same number of marks.
+    let neg_pattern = [LineFamily {
+        angle: FRAC_PI_4,
+        origin: p(0.3, 0.0),
+        delta_x: 0.0,
+        delta_y: -4.0,
+        dashes: vec![],
+    }];
+    let neg_marks = clip(&neg_pattern, &flange).expect("descending sweep on circular flange");
+    assert_eq!(marks.len(), neg_marks.len());
+}
+
+#[test]
+fn analytic_circle_edge_cases_cover_ulp_clearance_sweep_y_concave_pockets_and_dashes() {
+    use super::phase::Dyadic;
+    use crate::geom::certified::{next_down, next_up};
+
+    // 1. 1-ULP clearance vs exact tangency: circle-circle, circle-outer, and oblique segment.
+    let outer = rectangle(0.0, 0.0, 40.0, 40.0);
+    let one_ulp_apart = Region2 {
+        outer: outer.clone(),
+        holes: vec![
+            single_turn_circle(p(10.0, 20.0), 5.0),
+            single_turn_circle(p(next_up(20.0), 20.0), 5.0),
+        ],
+    };
+    assert!(PreparedRegion::new(&one_ulp_apart, &mut Budget::default()).is_ok());
+
+    // Oblique triangle outer: circle touching diagonal edge interior (0 < t < v_sq) is refused;
+    // shrinking radius by 1 ULP is admitted via Exact polynomial separation.
+    let tri = polygon(&[(0.0, 0.0), (20.0, 0.0), (0.0, 20.0)]);
+    // Diagonal x + y = 20; distance from (6, 6) is |6 + 6 - 20| / sqrt(2) = 8 / sqrt(2) = 4*sqrt(2).
+    let r_touch = 4.0 * SQRT_2;
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: tri.clone(),
+            holes: vec![single_turn_circle(p(6.0, 6.0), next_up(r_touch))],
+        },
+        &mut Budget::default()
+    )
+    .is_err());
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: tri,
+            holes: vec![single_turn_circle(p(6.0, 6.0), next_down(r_touch))],
+        },
+        &mut Budget::default()
+    )
+    .is_ok());
+
+    // Eccentric circle inside circular outer: exact internal tangency refused, 1-ULP gap admitted.
+    let circ_outer = single_turn_circle(p(2.0, -1.0), 5.0);
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: circ_outer.clone(),
+            holes: vec![single_turn_circle(p(3.0, -1.0), 4.0)],
+        },
+        &mut Budget::default()
+    )
+    .is_err());
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: circ_outer,
+            holes: vec![single_turn_circle(p(3.0, -1.0), next_down(4.0))],
+        },
+        &mut Budget::default()
+    )
+    .is_ok());
+
+    // 2. Vertical-spread column of circular holes (exercises `sweep_y == true` in validate_circles).
+    let tall_outer = rectangle(0.0, 0.0, 20.0, 200.0);
+    let tall_holes: Vec<Loop2> = (0..10)
+        .map(|i| single_turn_circle(p(10.0, 10.0 + f64::from(i) * 18.0), 4.0))
+        .collect();
+    let tall_valid = Region2 {
+        outer: tall_outer.clone(),
+        holes: tall_holes,
+    };
+    let tall_marks = clip(
+        &[LineFamily {
+            angle: 0.0,
+            origin: Vec2::ZERO,
+            delta_x: 0.0,
+            delta_y: 5.0,
+            dashes: vec![3.0, -1.0, 0.0, -1.0],
+        }],
+        &tall_valid,
+    )
+    .expect("vertical column of circles with dash+dot pattern must hatch");
+    assert!(tall_marks.iter().any(|m| matches!(m, Mark::Line { .. })));
+    assert!(tall_marks.iter().any(|m| matches!(m, Mark::Dot { .. })));
+
+    let tall_touching = Region2 {
+        outer: tall_outer,
+        holes: vec![
+            single_turn_circle(p(10.0, 10.0), 4.0),
+            single_turn_circle(p(10.0, 18.0), 4.0),
+            single_turn_circle(p(10.0, 100.0), 4.0),
+        ],
+    };
+    assert!(PreparedRegion::new(&tall_touching, &mut Budget::default()).is_err());
+
+    // 3. Concave U-shape pocket, left-of-outer, right-of-outer, and shared-x circle center.
+    let u_outer = polygon(&[
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 30.0),
+        (20.0, 30.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 30.0),
+        (0.0, 30.0),
+    ]);
+    // Circle strictly inside concave pocket (disjoint from all edges, outside outer).
+    assert_eq!(
+        PreparedRegion::new(
+            &Region2 {
+                outer: u_outer.clone(),
+                holes: vec![single_turn_circle(p(15.0, 20.0), 2.0)],
+            },
+            &mut Budget::default()
+        )
+        .unwrap_err(),
+        Invalid("hole is not strictly inside outer boundary")
+    );
+    // Circle strictly left of outer (before first sweep event) and right of outer (after last).
+    for bad_center in [p(-10.0, 15.0), p(40.0, 15.0)] {
+        assert_eq!(
+            PreparedRegion::new(
+                &Region2 {
+                    outer: u_outer.clone(),
+                    holes: vec![single_turn_circle(bad_center, 2.0)],
+                },
+                &mut Budget::default()
+            )
+            .unwrap_err(),
+            Invalid("hole is not strictly inside outer boundary")
+        );
+    }
+    // Circle center at exact same x as interior corner (x = 10.0), strictly inside lower bar.
+    let shared_x_valid = Region2 {
+        outer: u_outer,
+        holes: vec![single_turn_circle(p(10.0, 5.0), 2.0)],
+    };
+    let (u_line, _) = horizontal(&shared_x_valid, 5.0);
+    assert_spans(&u_line, &[(0.0, 8.0), (12.0, 30.0)]);
+
+    // 4. Signed-zero circle center matches positive-zero twin.
+    let neg_zero_circle = Region2 {
+        outer: rectangle(-10.0, -10.0, 10.0, 10.0),
+        holes: vec![single_turn_circle(p(-0.0, -0.0), 3.0)],
+    };
+    let pos_zero_circle = Region2 {
+        outer: rectangle(-10.0, -10.0, 10.0, 10.0),
+        holes: vec![single_turn_circle(p(0.0, 0.0), 3.0)],
+    };
+    let (nl, _) = horizontal(&neg_zero_circle, 0.0);
+    let (pl, _) = horizontal(&pos_zero_circle, 0.0);
+    assert_eq!(nl.spans(), pl.spans());
+
+    // 5. Circle touching polygonal hole externally is refused; touching holes in circular outer refused.
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: outer.clone(),
+            holes: vec![
+                rectangle(5.0, 15.0, 15.0, 25.0),
+                single_turn_circle(p(20.0, 20.0), 5.0),
+            ],
+        },
+        &mut Budget::default()
+    )
+    .is_err());
+    assert!(PreparedRegion::new(
+        &Region2 {
+            outer: single_turn_circle(Vec2::ZERO, 20.0),
+            holes: vec![
+                single_turn_circle(p(-5.0, 0.0), 5.0),
+                single_turn_circle(p(5.0, 0.0), 5.0),
+            ],
+        },
+        &mut Budget::default()
+    )
+    .is_err());
+
+    // 6. Line-by-line PreparedFamily parity on multi-hole circular outer (ascending & descending).
+    let multi_circ = Region2 {
+        outer: single_turn_circle(Vec2::ZERO, 30.0),
+        holes: vec![
+            single_turn_circle(p(-10.0, 0.0), 4.0),
+            single_turn_circle(p(10.0, 0.0), 4.0),
+            single_turn_circle(p(0.0, 12.0), 3.0),
+        ],
+    };
+    let prepared = PreparedRegion::new(&multi_circ, &mut Budget::default()).unwrap();
+    for delta_y in [3.0, -3.0] {
+        let frame = Frame::new(p(0.2, -0.1), Vec2::from_angle(FRAC_PI_4)).unwrap();
+        let mut fb = Budget::default();
+        let mut rb = Budget::default();
+        let mut fam = prepared
+            .prepare_family(frame, delta_y > 0.0, &mut fb)
+            .unwrap();
+        let bounds = prepared.normal_bounds(&frame, &mut rb).unwrap();
+        assert_eq!(fam.normal_bounds(), bounds);
+        let a = bounds.0 / delta_y;
+        let b = bounds.1 / delta_y;
+        let start = (a.min(b).floor() - 1.0) as i64;
+        let end = (a.max(b).ceil() + 1.0) as i64;
+        let spacing = Dyadic::from_f64(delta_y, &mut Budget::default()).unwrap();
+        for k in start..=end {
+            let offset = spacing
+                .mul_index(k, &mut Budget::default())
+                .unwrap()
+                .param(&mut Budget::default())
+                .unwrap();
+            let fl = fam.clip_parameter(offset, &mut fb).unwrap();
+            let rl = prepared.clip_parameter(&frame, offset, &mut rb).unwrap();
+            assert_eq!(fl.spans(), rl.spans());
+        }
+    }
 }

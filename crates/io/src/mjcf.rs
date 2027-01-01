@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_values::Vec3;
 use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
+use solidcraft_geom::Vec3Geom;
 
 use crate::Result;
 use crate::urdf::{
@@ -123,8 +124,21 @@ pub fn mjcf_with(doc: &Document, st: &ModelState, stem: &str, options: &MjcfOpti
     }
     w.xml += "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg, rad -->\n";
     w.xml += &format!("<mujoco model=\"{}\">\n  <compiler angle=\"radian\" autolimits=\"true\"/>\n  <asset>\n", attr(&sanitise(stem, false)));
-    for (file, _) in &walked.meshes {
-        w.xml += &format!("    <mesh name=\"{}\" file=\"{}\"/>\n", attr(mesh_name(file)), attr(file));
+    let colliding: BTreeSet<&str> = walked
+        .model
+        .links
+        .iter()
+        .flat_map(|l| &l.collision)
+        .filter_map(|g| match g {
+            CollisionGeom::Mesh { file, .. } => Some(file.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (file, stl) in &walked.meshes {
+        // MuJoCo works a volume out for every mesh, drawn or colliding, and refuses the model when
+        // one has none (#39876). Written only there: MuJoCo before 3.3.0 does not know the value.
+        let shell = if !colliding.contains(file.as_str()) && encloses_nothing(stl) { " inertia=\"shell\"" } else { "" };
+        w.xml += &format!("    <mesh name=\"{}\" file=\"{}\"{shell}/>\n", attr(mesh_name(file)), attr(file));
     }
     w.xml += "  </asset>\n  <worldbody>\n";
     if let Some(base) = walked.model.links.first() {
@@ -173,6 +187,38 @@ fn body_names(model: &UrdfModel) -> Vec<String> {
 
 fn mesh_name(file: &str) -> &str {
     file.strip_suffix(".stl").unwrap_or(file)
+}
+
+/// Whether MuJoCo finds no volume in a binary STL (m), as in a flat sheet: it adds up the pyramids
+/// from the mesh's centre of area to each triangle, whichever way the triangle faces, and refuses
+/// a sum under 1e-15 m³. A tilted sheet's sum is the rounding of its 32-bit coordinates, which
+/// falls on either side of that, so a sum no larger than the rounding counts as none too.
+fn encloses_nothing(stl: &[u8]) -> bool {
+    const LEAST_VOLUME_M3: f64 = 1e-15;
+    let number = |b: &[u8; 4]| f64::from(f32::from_le_bytes(*b));
+    // A facet: its normal, three corners (32-bit numbers) and two bytes.
+    let corners: Vec<[Vec3; 3]> = stl
+        .get(84..)
+        .unwrap_or_default()
+        .as_chunks::<50>()
+        .0
+        .iter()
+        .filter_map(|facet| {
+            let [_, a, b, c] = *facet.as_chunks::<12>().0 else { return None };
+            Some([a, b, c].map(|p| {
+                let [x, y, z] = *p.as_chunks::<4>().0 else { return Vec3::ZERO };
+                Vec3::new(number(&x), number(&y), number(&z))
+            }))
+        })
+        .collect();
+    let triangles: Vec<[u32; 3]> = (0u32..).step_by(3).zip(&corners).map(|(i, _)| [i, i + 1, i + 2]).collect();
+    let Some((area, centre, _)) = cad_geom::mass::faceted_area_properties(corners.as_flattened(), &triangles, || false) else { return false };
+    if area <= 0.0 {
+        return true;
+    }
+    let volume: f64 = corners.iter().map(|&t| cad_geom::retained_triangle::area_and_signed_volume6(t, centre).1.abs() / 6.0).sum();
+    let reach = corners.iter().flatten().fold(0.0f64, |r, p| r.max(p.len()));
+    volume <= LEAST_VOLUME_M3.max(reach * area * f64::from(f32::EPSILON))
 }
 
 /// A link that is a step inside one joint's chain, not a placement.
@@ -467,20 +513,21 @@ fn route_sites(
         site_names.take(&frame.name);
     }
     for route in doc.cable_routes.iter().filter(|r| wanted.is_empty() || wanted.iter().any(|n| n == &r.name)) {
-        let on: Option<Vec<(usize, Vec3)>> = route
-            .anchors
-            .iter()
-            .map(|a| {
-                // An anchor whose linked source changed under it is broken, as `route.list` says.
-                let sources = doc.route_sources(&a.occurrence);
-                if sources.iter().any(|s| !s.is_known()) || sources != a.sources || (a.occurrence.is_empty() && a.component != 0) {
-                    return None;
-                }
-                let link = if a.occurrence.is_empty() { Some(0) } else { model.links.iter().position(|l| l.path == a.occurrence) }?;
-                let origin = model.links.get(link)?.mesh_origin;
-                Some((link, apply_point(&origin, a.point)))
-            })
-            .collect();
+        let on: Option<Vec<(usize, Vec3)>> = doc.route_effective_anchors(route).and_then(|anchors| {
+            anchors
+                .iter()
+                .map(|a| {
+                    // An anchor whose linked source changed under it is broken, as `route.list` says.
+                    let sources = doc.route_sources(&a.occurrence);
+                    if sources.iter().any(|s| !s.is_known()) || sources != a.sources || (a.occurrence.is_empty() && a.component != 0) {
+                        return None;
+                    }
+                    let link = if a.occurrence.is_empty() { Some(0) } else { model.links.iter().position(|l| l.path == a.occurrence) }?;
+                    let origin = model.links.get(link)?.mesh_origin;
+                    Some((link, apply_point(&origin, a.point)))
+                })
+                .collect()
+        });
         let Some(on) = on.filter(|on| on.len() >= 2) else {
             warnings.push(format!(
                 "route `{}`: an anchor is broken or on no part of the model, or it has fewer than two: not written as a tendon",
@@ -500,8 +547,8 @@ fn route_sites(
     (sites, tendons)
 }
 
-/// A joint's saved damping and dry friction as attributes.
+/// A joint's saved damping, dry friction and armature as attributes.
 fn passive(j: &UrdfJoint) -> String {
     let written = |name: &str, x: Option<f64>| x.map(|x| format!(" {name}=\"{}\"", num(x))).unwrap_or_default();
-    written("damping", j.dynamics.damping) + &written("frictionloss", j.dynamics.friction)
+    written("damping", j.dynamics.damping) + &written("frictionloss", j.dynamics.friction) + &written("armature", j.dynamics.armature)
 }

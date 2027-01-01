@@ -1,0 +1,63 @@
+{
+  "area": "shell",
+  "case": "40879-shell-as-thick-as-the-ledge-heat-sink",
+  "sources": [
+    "tangency-labs/solidcraft#40879"
+  ],
+  "what": "A 60 x 50 x 5 mm base with 15 fins of 1.5 x 50 x 25 mm every 4 mm, the last with its outer side 0.5 mm in from the base's. Shell it 0.5 mm with that side open. The ledge beside the open side is exactly as wide as the wall is thick, so its inset has no width.",
+  "bodies": {
+    "b1": {
+      "trusted": true,
+      "keeping_splines": false
+    }
+  },
+  "records": "40879-shell-as-thick-as-the-ledge-heat-sink.bodies.json.gz",
+  "calls": [
+    {
+      "op": "shell",
+      "inputs": [
+        "b1"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "points": [
+            [
+              59.5,
+              25,
+              20
+            ]
+          ],
+          "tolerance": 0.001,
+          "picked": [
+            {
+              "index": 64,
+              "at": []
+            }
+          ]
+        },
+        "thickness": -0.5
+      },
+      "outputs": [
+        "b2"
+      ]
+    }
+  ],
+  "result": [
+    {
+      "made": "b2"
+    }
+  ],
+  "expected": {
+    "source": "analytic",
+    "method": "The body holds 60*50*5 + 15*1.5*50*25 = 43125 mm^3. The hollow is the base moved in by 0.5 mm, 59*49*4 = 11564, 14 fins moved in at both sides, 0.5*49*25 = 612.5 each, and the last moved in at one side only, 1*49*25 = 1225, every fin's hollow running from z = 4.5 to z = 29.5. 43125 - 11564 - 8575 - 1225 = 21761 mm^3.",
+    "body_count": 1,
+    "volume_mm3": 21761,
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "valid_after_reimport": true
+  },
+  "expressible": true,
+  "operation_expressible": true
+}
