@@ -388,6 +388,7 @@ fn has_edge_picks(kind: &FeatureKind) -> bool {
         | FeatureKind::SheetHem { edges, .. } => !edges.is_empty(),
         FeatureKind::SheetFlange { edges, .. } => !edges.is_empty(),
         FeatureKind::SheetPath { .. } => true,
+        FeatureKind::ReliefGroove { .. } => true,
         kind if kind.edge_path().is_some() => true,
         FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => {
             !references.is_empty()
@@ -452,6 +453,15 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
             FeatureKind::SheetPath { edge, body, .. } if need_edge_names => {
                 let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, std::slice::from_ref(&edge.0));
                 if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
+            FeatureKind::ReliefGroove { edge, body, .. } => {
+                let (refs, names) = solidcraft_doc::relief_groove_edge_picks(&st, f.component, edge.0, body.as_deref());
+                if need_edge_refs && !refs.is_empty() {
+                    f.edge_refs = refs;
+                }
+                if need_edge_names && names.iter().any(|n| !n.is_empty()) {
                     f.edge_names = names;
                 }
             }

@@ -77,6 +77,32 @@ pub fn relief_groove_seat_at(st: &ModelState, component: u64, p: Vec3, body: Opt
     seat_at(st, component, p, None, body, &mut warning).map(|seat| seat.size()).map_err(|e| e.to_string())
 }
 
+/// Persistent edge reference and name for the shoulder edge picked at `p`, choosing the body in the same
+/// own-component-first order that rebuild uses ([`edge_at`]).
+pub fn relief_groove_edge_picks(st: &ModelState, component: u64, p: Vec3, body: Option<&str>) -> (Vec<EdgeRef>, Vec<String>) {
+    let mut warning = None;
+    let picked = edge_at(st, component, p, None, body, &mut warning).ok().and_then(|(i, _, _)| st.bodies.get(i));
+    let Some(b) = picked else {
+        let named = body.map(crate::BodyName::from);
+        return (edge_refs(st, &named, std::slice::from_ref(&p)), edge_names_for(st, &named, std::slice::from_ref(&p)));
+    };
+    let mut scoped = ModelState::default();
+    scoped.bodies.push(b.clone());
+    let named = Some(crate::BodyName::from(b.name.clone()));
+    (edge_refs(&scoped, &named, std::slice::from_ref(&p)), edge_names_for(&scoped, &named, std::slice::from_ref(&p)))
+}
+
+/// Where a relief groove's saved shoulder edge sits now on `st` (resolved through its lasting name in the same
+/// own-component-first order that rebuild uses), or `None` when the feature has no trusted saved name or the edge
+/// can no longer be found.
+pub fn relief_groove_resolved_edge(doc: &Document, st: &ModelState, f: &Feature) -> Option<Vec3> {
+    let FeatureKind::ReliefGroove { edge, body, .. } = &f.kind else { return None };
+    let name = trusted_edge_name(f, 0, edge.0)?;
+    let mut warning = None;
+    let (_, _, at) = edge_at(st, f.component, edge.0, Some(SavedEdge { doc, feature: f, name }), body.as_deref(), &mut warning).ok()?;
+    Some(at)
+}
+
 /// Where a groove is cut: the body, the shaft's round face, the frame at its end at the shoulder, how far out
 /// from the axis the shoulder's face reaches, and a point on the edge.
 struct Seat {
@@ -247,23 +273,36 @@ fn seat_at(st: &ModelState, component: u64, p: Vec3, saved: Option<SavedEdge<'_>
     Ok(Seat { body: b.name.clone(), cylinder, frame, shoulder_radius, at })
 }
 
-/// Refuses a groove whose floor would open the bore of a hollow shaft: under the groove's width, the shaft must
-/// have material within the floor's radius of its axis (the kernel's reading of the exact body). The depth is
-/// named where it was given (`depth_given`), else the size.
+/// Refuses a groove whose floor or sharp cutting corner (forms G and H) would open the bore of a hollow shaft:
+/// under the groove's width, the shaft must have material within the floor's radius of its axis, and where the
+/// pre-fillet cutting corner reaches deeper than the finished floor, material must exist at that corner so the
+/// corner edge survives to be rounded. The depth is named where it was given (`depth_given`), else the size.
 fn solid_under(st: &ModelState, seat: &Seat, k: &GroovePlan, depth_given: bool) -> Result<()> {
     let Some(b) = st.bodies.iter().find(|b| b.name == seat.body) else { return Ok(()) };
     let c = &seat.cylinder;
     let floor = c.radius - k.depth;
     let width = k.section.width;
-    let along = if nearer_start(&round_face(c), seat.at) { (c.start, c.start + width) } else { (c.end - width, c.end) };
-    if kernel::material_in_ring(&b.body, c, 0.0, floor, along)? {
-        return Ok(());
-    }
+    let at_start = nearer_start(&round_face(c), seat.at);
+    let along = if at_start { (c.start, c.start + width) } else { (c.end - width, c.end) };
     let key = if depth_given { "depth" } else { "size" };
-    Err(DocError::Invalid(format!(
-        "`{key}`: the shaft is hollow there, and the groove's floor, {} mm from its axis, would cut through into its bore: give a smaller groove",
-        show_mm(floor)
-    )))
+    if !kernel::material_in_ring(&b.body, c, 0.0, floor, along)? {
+        return Err(DocError::Invalid(format!(
+            "`{key}`: the shaft is hollow there, and the groove's floor, {} mm from its axis, would cut through into its bore: give a smaller groove",
+            show_mm(floor)
+        )));
+    }
+    let corner_r = k.section.corner.x;
+    if corner_r < floor - 1e-9 {
+        let corner_a = if at_start { c.start + k.section.corner.y } else { c.end - k.section.corner.y };
+        let band = (k.radius * 1e-3).max(1e-4);
+        if !kernel::material_in_ring(&b.body, c, 0.0, corner_r, (corner_a - band, corner_a + band))? {
+            return Err(DocError::Invalid(format!(
+                "`{key}`: the shaft is hollow there, and the groove's cutting corner, {} mm from its axis, would cut through into its bore: give a smaller groove",
+                show_mm(corner_r)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The name of the faces the tool's segment of role `role` leaves.

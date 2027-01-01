@@ -150,12 +150,13 @@ pub struct ReliefGrooveNumbers {
 }
 
 /// What `relief_groove.insert` returns: a feature command's reply (the one Relief Groove feature and the body it
-/// changed), with the groove's numbers (omitted only when the feature was kept in a failed state via
-/// `Session::set_keep_failed_features` because the shoulder edge was not found).
+/// changed), together with the groove's numbers. A missing or invalid shoulder edge returns `BadParams` before
+/// any feature is created (regardless of `Session::set_keep_failed_features`), so every successful reply carries
+/// the groove's numbers.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReliefGrooveAdded {
     #[serde(flatten)]
     pub feature: FeatureResult,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub numbers: Option<ReliefGrooveNumbers>,
+    #[serde(flatten)]
+    pub numbers: ReliefGrooveNumbers,
 }

@@ -450,6 +450,13 @@ fn section_refusal(why: Refusal, n: &section::Numbers, named: &dyn Fn(&'static s
                 format!("`{key}` must be more than {} mm, for the round to meet the flank inside the shoulder, not {}", mm(least), mm(n.face_depth)),
             )
         }
+        Refusal::FaceDepthTooLarge { most } => {
+            let key = named("face_depth");
+            refused(
+                key,
+                format!("`{key}` must be less than {} mm, to leave positive groove width along the shaft, not {}", mm(most), mm(n.face_depth)),
+            )
+        }
         Refusal::DepthTooSmall { least } => {
             let key = named("depth");
             refused(
@@ -655,6 +662,17 @@ mod tests {
             GrooveNumbers { depth: Some(15.0), ..numbers(GrooveForm::E) },
             "depth",
             "`depth` takes the groove to the shaft's axis: it must be less than the shaft's radius, 15 mm",
+        );
+        check(
+            GrooveNumbers {
+                radius: Some(0.4),
+                depth: Some(0.2),
+                face_depth: Some(2.0),
+                seat: SeatSize { diameter: 30.0, length: 40.0, shoulder_diameter: 50.0 },
+                ..numbers(GrooveForm::G)
+            },
+            "face_depth",
+            "`face_depth` must be less than 1.095885 mm, to leave positive groove width along the shaft, not 2",
         );
         // The shoulder exactly as high as the round reaches is enough.
         let just = SeatSize { diameter: 30.0, length: 40.0, shoulder_diameter: 31.0 };

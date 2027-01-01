@@ -41164,7 +41164,7 @@ mod relief_groove;
 mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
 pub(crate) mod solid_sweep;
-pub use relief_groove::relief_groove_seat_at;
+pub use relief_groove::{relief_groove_edge_picks, relief_groove_resolved_edge, relief_groove_seat_at};
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_edge_picks.rs"]
 mod edge_picks;

@@ -456,3 +456,127 @@ fn refusals_name_what_to_change() {
         assert!(words.starts_with("`edge`: the face beside the shaft there is ") && words.contains(what), "{blend}: {words}");
     }
 }
+
+/// Forms G and H reject a `face_depth` that leaves no positive groove width along the shaft, naming `face_depth`,
+/// while a nearby smaller `face_depth` builds a valid closed groove.
+#[test]
+fn form_g_and_h_reject_non_positive_width_and_build_nearby_positive_width() {
+    for form in ["G", "H"] {
+        let mut s = Session::default();
+        shaft(&mut s, 30.0, 50.0, 40.0, 20.0);
+        let words = refused(&mut s, json!({"edge": EDGE_30, "form": form, "radius": 0.4, "depth": 0.2, "face_depth": 2.0}));
+        assert!(words.contains("`face_depth`") && words.contains("positive groove width"), "{form}: {words}");
+
+        let r = run(&mut s, CMD, json!({"edge": EDGE_30, "form": form, "radius": 0.4, "depth": 0.2, "face_depth": 1.0}));
+        assert!(errors(&s).is_empty(), "{form}: {:?}", errors(&s));
+        assert!(r["width"].as_f64().is_some_and(|w| w > 0.0), "{form}: {r}");
+        assert_eq!(measure(&mut s, "Shaft")["closed"], json!(true), "{form}");
+    }
+}
+
+/// Form G's pre-fillet cutting corner lies deeper than its finished floor: a bore whose radius sits between the
+/// corner and the floor is refused cleanly instead of letting the fillet miss its edge, while a bore inside the
+/// corner builds a closed grooved shaft.
+#[test]
+fn hollow_shaft_refuses_bore_between_form_g_corner_and_floor() {
+    // 30 mm shaft, form G (r=0.4, t1=0.2, t2=0.2): finished floor is at r=14.8 mm, cutting corner at r≈14.59 mm.
+    let mut s = Session::default();
+    shaft_30(&mut s);
+    run(&mut s, "solid.cylinder", json!({"diameter": 29.4, "height": 60, "operation": "cut"}));
+    let words = refused(&mut s, json!({"edge": EDGE_30, "form": "G", "radius": 0.4, "depth": 0.2, "face_depth": 0.2}));
+    assert!(words.contains("cutting corner") && words.contains("bore"), "{words}");
+
+    // Bore diameter 29.0 mm (r=14.5 mm < 14.59 mm): cutting corner stays in solid material and the round builds.
+    let mut s = Session::default();
+    shaft_30(&mut s);
+    run(&mut s, "solid.cylinder", json!({"diameter": 29.0, "height": 60, "operation": "cut"}));
+    run(&mut s, CMD, json!({"edge": EDGE_30, "form": "G", "radius": 0.4, "depth": 0.2, "face_depth": 0.2}));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_eq!(measure(&mut s, "Shaft")["closed"], json!(true));
+    assert_eq!(measure(&mut s, "Shaft")["faces"], json!(9));
+}
+
+/// A relief groove replayed through `timeline.add` without saved `edge_names`/`edge_refs` still captures them and
+/// follows an upstream shaft diameter change.
+#[test]
+fn timeline_add_captures_edge_names_and_follows_diameter_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "30 mm", "unit": "mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "d", "height": 40, "body_name": "Shaft"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 40], "operation": "join"}));
+    let def = json!({
+        "type": "relief_groove",
+        "edge": EDGE_30,
+        "form": "E",
+        "load": "normal",
+        "standard": "iso_18388_2016",
+        "designation": "din_509",
+    });
+    run(&mut s, "timeline.add", json!({"feature": def}));
+    let groove = s.doc.features.last().unwrap();
+    assert!(!groove.edge_names.is_empty(), "timeline.add must capture edge_names");
+    assert!(!groove.edge_refs.is_empty(), "timeline.add must capture edge_refs");
+    assert_close("added on 30 mm", volume(&mut s, "Shaft"), 53_365.553_075);
+
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "16 mm", "unit": "mm"}));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_close("rebuilt on 16 mm", volume(&mut s, "Shaft"), 33_160.754_950);
+}
+
+/// When two components hold shafts at the same coordinates and `body` is omitted, capture chooses the active
+/// component's shaft just as rebuild does, so the groove cuts the active component's shaft and follows its edits.
+#[test]
+fn active_component_shaft_wins_capture_when_two_components_share_coordinates() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d_b", "expression": "30 mm", "unit": "mm"}));
+    run(&mut s, "component.create", json!({"name": "First"}));
+    run(&mut s, "component.activate", json!({"component": "First"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 40, "body_name": "ShaftA"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 40], "operation": "join"}));
+
+    run(&mut s, "component.create", json!({"name": "Second"}));
+    run(&mut s, "component.activate", json!({"component": "Second"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "d_b", "height": 40, "body_name": "ShaftB"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 40], "operation": "join"}));
+
+    let r = run(&mut s, CMD, json!({"edge": EDGE_30}));
+    assert_eq!(r["changed_bodies"], json!(["ShaftB"]), "{r}");
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_close("ShaftA untouched", volume(&mut s, "ShaftA"), plain_30());
+    assert_close("ShaftB grooved", volume(&mut s, "ShaftB"), 53_365.553_075);
+
+    // Changing ShaftB's diameter must follow ShaftB's captured edge name, leaving ShaftA untouched.
+    run(&mut s, "parameters.change", json!({"name": "d_b", "expression": "16 mm", "unit": "mm"}));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_close("ShaftA still untouched", volume(&mut s, "ShaftA"), plain_30());
+    assert_close("ShaftB rebuilt on 16 mm", volume(&mut s, "ShaftB"), 33_160.754_950);
+}
+
+/// After an upstream diameter change moves the shoulder edge, `timeline.redefine` resubmitting the stored point
+/// resolves it through its saved edge identity and succeeds, keeping the groove tracking future changes.
+#[test]
+fn redefine_preserves_saved_shoulder_edge_after_diameter_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "30 mm", "unit": "mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": "d", "height": 40, "body_name": "Shaft"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 40], "operation": "join"}));
+    let f = feature_of(&run(&mut s, CMD, json!({"edge": EDGE_30})));
+    assert_close("E on 30 mm", volume(&mut s, "Shaft"), 53_365.553_075);
+
+    // Move the shoulder edge from r=15 to r=16.
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "32 mm", "unit": "mm"}));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+
+    // Redefine to form F resubmitting the original stored edge [15, 0, 40].
+    run(&mut s, "timeline.redefine", json!({"feature": f, "command": CMD, "params": {"edge": EDGE_30, "form": "F"}}));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    let FeatureKind::ReliefGroove { form, .. } = last_groove(&s) else { panic!("not a Relief Groove") };
+    assert_eq!(*form, GrooveForm::F);
+    assert_eq!(measure(&mut s, "Shaft")["faces"], json!(9));
+
+    // A further upstream change still tracks the shoulder edge cleanly.
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "16 mm", "unit": "mm"}));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert_eq!(measure(&mut s, "Shaft")["closed"], json!(true));
+    assert_eq!(measure(&mut s, "Shaft")["faces"], json!(9));
+}

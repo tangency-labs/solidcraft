@@ -141,6 +141,12 @@ pub enum Refusal {
         /// The face depth it must be more than (mm).
         least: f64,
     },
+    /// G and H: the face depth is too large to leave any positive groove width along the shaft:
+    /// the face depth must be less than `most`.
+    FaceDepthTooLarge {
+        /// The face depth it must be less than (mm).
+        most: f64,
+    },
     /// G and H: the depth is too small for the round to meet the runout under the shaft's round
     /// face: the depth must be more than `least`.
     DepthTooSmall {
@@ -311,6 +317,11 @@ pub fn section(n: &Numbers) -> Result<Section, Refusal> {
         // Back up the runout to the round face, and down it to where it meets the flank.
         let up = (big - round_start.0) / sa;
         let f = round_start.1 + up * ca;
+        if f <= tol {
+            return Err(Refusal::FaceDepthTooLarge {
+                most: r * (1.0 + sa) + up * ca,
+            });
+        }
         let dx = flank_touch.0 - round_start.0;
         let dy = flank_touch.1 - round_start.1;
         let turn = ca * cb - sa * sb;
@@ -875,6 +886,31 @@ mod tests {
                 assert!(close(least, want, 1e-12), "{least}");
             }
             other => panic!("{other:?}"),
+        }
+        // G and H: a face depth that leaves no positive groove width is refused with its bound,
+        // while a nearby smaller face depth builds a valid positive-width section.
+        for form in [Form::G, Form::H] {
+            let too_deep = Numbers {
+                form,
+                shaft_radius: 15.0,
+                radius: 0.4,
+                depth: 0.2,
+                width: 0.0,
+                face_depth: 2.0,
+                room: 40.0,
+                shoulder_radius: 25.0,
+            };
+            let most = match section(&too_deep) {
+                Err(Refusal::FaceDepthTooLarge { most }) => most,
+                other => panic!("{form:?}: expected FaceDepthTooLarge, got {other:?}"),
+            };
+            assert!(most > 0.0 && most < 2.0, "{form:?}: {most}");
+            let nearby = Numbers {
+                face_depth: most - 0.1,
+                ..too_deep
+            };
+            let ok = made(&nearby);
+            assert!(close(ok.width, 0.1, 1e-9), "{form:?}: {}", ok.width);
         }
     }
 

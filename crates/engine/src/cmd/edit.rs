@@ -3507,9 +3507,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.edge_refs = f.edge_refs.clone();
             nf.edge_names = f.edge_names.clone();
         } else {
-            let points = [point];
-            nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &points);
-            nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &points);
+            let (refs, names) = solidcraft_doc::relief_groove_edge_picks(&before, nf.component, point, body.as_deref());
+            nf.edge_refs = refs;
+            nf.edge_names = names;
         }
     }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
@@ -7971,6 +7971,19 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
                 *point = json!([now.x, now.y, now.z]);
             }
         }
+    }
+    // A Relief Groove redefined with its stored edge point keeps following its saved shoulder edge when an
+    // upstream diameter or position change moved that edge (#36469): resolve the unchanged pick through its
+    // saved lasting identity on `model_before` so the constructor validates and re-captures the current shoulder.
+    if let FeatureKind::ReliefGroove { edge: stored, body, .. } = &old.kind
+        && cid == "relief_groove.insert"
+        && let named = params.get("body").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty())
+        && named == body.as_ref().map(|b| b.0.as_str())
+        && params.get("edge").and_then(crate::params::vec3).is_some_and(|p| p.dist(stored.0) < 1e-9)
+        && let Some(now) = solidcraft_doc::relief_groove_resolved_edge(&s.doc, &model_before, &old)
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.insert("edge".into(), json!([now.x, now.y, now.z]));
     }
     // The edited feature keeps its name. Its temporary replacement needs a fresh one while
     // the original remains in the trial as a placeholder (including construction planes).
