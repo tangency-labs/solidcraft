@@ -471,9 +471,11 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     }
     let names = by_new_index(&slots, &f.body_names);
     let links = (!f.link_faces.is_empty()).then(|| by_new_index(&slots, &f.link_faces));
+    let numbers = (!f.link_face_numbers.is_empty()).then(|| by_new_index(&slots, &f.link_face_numbers.bodies));
     let threads = (!f.link_threads.is_empty()).then(|| by_new_index(&slots, &f.link_threads));
     let unchanged = names == f.body_names
         && links.as_ref().is_none_or(|l| *l == *f.link_faces)
+        && numbers.as_ref().is_none_or(|n| *n == f.link_face_numbers.bodies)
         && threads.as_ref().is_none_or(|t| *t == f.link_threads)
         && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if *components == tree && *stored == skip);
     if unchanged {
@@ -482,6 +484,9 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     f.body_names = names;
     if let Some(links) = links {
         f.link_faces = links.into();
+    }
+    if let Some(numbers) = numbers {
+        f.link_face_numbers.bodies = numbers;
     }
     if let Some(threads) = threads {
         f.link_threads = threads;
@@ -602,36 +607,33 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
     let cores = 1usize;
     if targets.len() > 1 && cores > 1 && !solidcraft_doc::progress::cancelled() {
         enum RealignPayload<'a> {
-            /// The text, and how the feature reads it (`Feature::closed_surface_models`, and the
-            /// product tree it kept).
-            Step(std::sync::Arc<str>, bool, &'a [solidcraft_kernel::StepNode]),
+            /// The text, and how the feature reads it ([`solidcraft_doc::Feature::step_read_mode`],
+            /// and the product tree it kept).
+            Step(std::sync::Arc<str>, solidcraft_kernel::StepReadMode, &'a [solidcraft_kernel::StepNode]),
             Records(solidcraft_doc::SharedRecords),
         }
         // Deduplicate identical STEP or records payloads so shared imports decode once across worker threads.
         let mut unique: Vec<RealignPayload> = Vec::new();
-        let mut by_key: HashMap<(u8, u64, usize), Vec<usize>> = HashMap::new();
+        let mut by_key: HashMap<(Option<solidcraft_kernel::StepReadMode>, u64, usize), Vec<usize>> = HashMap::new();
         let mut target_job: Vec<usize> = Vec::with_capacity(targets.len());
         for &idx in &targets {
             let FeatureKind::Import { step, records, components, .. } = &doc.features[idx].kind else { continue };
-            let closed_surface_models = doc.features[idx].closed_surface_models;
+            let mode = doc.features[idx].step_read_mode();
             let (key, payload) = match records {
                 Some(r) => {
                     let (hash, len) = solidcraft_doc::kernel::records_digest(r).map_or((0, 0), |d| (d.hash, d.bytes));
-                    ((1u8, hash, len), RealignPayload::Records(r.clone()))
+                    ((None, hash, len), RealignPayload::Records(r.clone()))
                 }
                 None => {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     step.hash(&mut h);
-                    (
-                        (if closed_surface_models { 2u8 } else { 0u8 }, h.finish(), step.len()),
-                        RealignPayload::Step(step.clone(), closed_surface_models, components),
-                    )
+                    ((Some(mode), h.finish(), step.len()), RealignPayload::Step(step.clone(), mode, components))
                 }
             };
             let found = by_key.get(&key).and_then(|jobs| {
                 jobs.iter().copied().find(|&j| match (&unique[j], &payload) {
-                    (RealignPayload::Step(a, ca, ta), RealignPayload::Step(b, cb, tb)) => {
-                        ca == cb && (std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()) && ta == tb
+                    (RealignPayload::Step(a, ma, ta), RealignPayload::Step(b, mb, tb)) => {
+                        ma == mb && (std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()) && ta == tb
                     }
                     (RealignPayload::Records(a), RealignPayload::Records(b)) => a == b,
                     _ => false,
@@ -656,8 +658,8 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
                     return None;
                 }
                 match payload {
-                    RealignPayload::Step(step, closed, saved) => {
-                        solidcraft_doc::kernel::step_import_of_design(step, Some(inner), None, *closed, saved).ok()
+                    RealignPayload::Step(step, mode, saved) => {
+                        solidcraft_doc::kernel::step_import_of_design(step, Some(inner), None, *mode, saved).ok()
                     }
                     RealignPayload::Records(r) => solidcraft_doc::kernel::records_import_shared_with_workers(r, inner).ok(),
                 }
@@ -669,7 +671,7 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
             unique
                 .iter()
                 .map(|payload| match payload {
-                    RealignPayload::Step(step, closed, saved) => solidcraft_doc::kernel::step_import_of_design(step, None, None, *closed, saved).ok(),
+                    RealignPayload::Step(step, mode, saved) => solidcraft_doc::kernel::step_import_of_design(step, None, None, *mode, saved).ok(),
                     RealignPayload::Records(r) => solidcraft_doc::kernel::records_import_shared(r).ok(),
                 })
                 .collect()
@@ -693,7 +695,7 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
         // A file that doesn't read fails the feature when it is evaluated, which reports it.
         let Ok(imp) = (match records {
             Some(r) => solidcraft_doc::kernel::records_import_shared(r),
-            None => solidcraft_doc::kernel::step_import_of_design(step, None, None, f.closed_surface_models, components),
+            None => solidcraft_doc::kernel::step_import_of_design(step, None, None, f.step_read_mode(), components),
         }) else {
             continue;
         };
@@ -1379,6 +1381,11 @@ fn add_to_rigid_group(s: &mut Session, component: u64, members: Vec<u64>) -> Res
     Ok(held)
 }
 
+/// Let the parts of the import `component` go, as `component.unlock` does: its rigid group goes.
+pub(super) fn release_contents(s: &mut Session, component: u64) {
+    s.doc_mut().assembly.rigid_groups.retain(|group| group.component != component);
+}
+
 /// Let the rigid group of `component` hold what the rigid group `from` holds, which goes. Returns
 /// what [`add_to_rigid_group`] does.
 pub(super) fn join_rigid_group(s: &mut Session, from: u64, component: u64) -> Result<(u64, usize)> {
@@ -1684,7 +1691,20 @@ pub(crate) fn sync_step_structure(
         [root] if !selected || selected_root_was_top(doc, top, old, root).unwrap_or(imp.report.single_root) => root.children.iter().collect(),
         roots => roots.to_vec(),
     };
+    // Once the import filled all its component slots, later products stayed as bodies in
+    // the parent. They never had occurrences for the user to delete. Count distinct rigid
+    // products in the original file, including ones removed from the design since. A name
+    // can stand for several products, so this gives a lower bound on the slots used.
+    let mut products = std::collections::HashSet::new();
     for node in &nodes {
+        if nodes.len() > MAX_COMPONENTS {
+            if products.len() >= MAX_COMPONENTS {
+                break;
+            }
+            if has_bodies(node, 0) && subtree_rigid(node, 0) && solidcraft_doc::mat_inverse(&node.transform).is_some() {
+                products.insert(node.name.as_str());
+            }
+        }
         made.walk(doc, top, old, node, top, 0);
     }
     if made.products.is_empty() {

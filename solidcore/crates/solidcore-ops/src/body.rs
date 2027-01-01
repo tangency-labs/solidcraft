@@ -65,15 +65,29 @@ pub(crate) struct Held {
     /// its check runs validate-only: the record's tolerances are the ones it states (#19593).
     trusted_record: bool,
     /// The search structure ray fires walk ([`RayCache`]), made by the first ray fire and kept
-    /// for the next while nothing but ray fires has had the B-rep (and used only while the
-    /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
-    /// it drops the proof ([`BodyGuard`]).
+    /// for the next while nothing but ray fires and points asked on a face has had the B-rep
+    /// (and used only while the B-rep is in the [`RayState`] it was made from): any other
+    /// mutable access drops it, as it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
     /// builds its result on a copy reads it with the copy and installs the result only while it
     /// is the same ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
+    /// The B-rep's write stamps when the body had just been made from its record
+    /// ([`Body::from_record_unchecked`]); `None` for a body made another way, a copy among them.
+    /// While the B-rep still has them, it is what the record gave ([`Body::copy_as_made`]).
+    /// Boxed, as few bodies have them.
+    as_made: Option<Box<solidcore::topology::WriteStamps>>,
+}
+
+impl Held {
+    /// Whether the B-rep is as the body's record gave it: nothing wrote to it since.
+    fn is_as_made(&self) -> bool {
+        self.as_made
+            .as_ref()
+            .is_some_and(|made| **made == self.brep.write_stamps())
+    }
 }
 
 /// The B-rep cache (`SM_OC_BREP`, the trees a ray's solve walks) of a body's B-rep, with the
@@ -384,6 +398,19 @@ impl std::ops::DerefMut for BodyGuard<'_> {
 thread_local! {
     static EXPECT_UNCHANGED: std::cell::Cell<Option<(usize, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// What [`refusing_ends_elsewhere`] keeps no blend of with an end on another edge's ball.
+    static OWN_ENDS_ONLY: std::cell::Cell<Option<OwnEndsOnly>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A body [`refusing_ends_elsewhere`] watches.
+#[derive(Clone, Copy)]
+struct OwnEndsOnly {
+    key: usize,
+    /// How many times its B-rep had been open to change when the watch began.
+    edits: u64,
+    /// Whether a blend of it was refused.
+    refused: bool,
 }
 
 fn body_key(body: &Body) -> usize {
@@ -415,6 +442,66 @@ pub(crate) fn changed_since_expected(body: &Body, edits: u64) -> bool {
     EXPECT_UNCHANGED.with(|c| {
         c.get()
             .is_some_and(|(key, want)| key == body_key(body) && want != edits)
+    })
+}
+
+/// `f`, a blend of `body`, during which a result with an end on another edge's ball
+/// ([`solidcore::blend::fillet_executive::session::ends_elsewhere`]) is not kept: the body is put
+/// back, the call answers [`Error::ChangedMeanwhile`], and the second answer is true. Then no
+/// other change of the body is kept in `f` either: what a retry in it makes of the refusal is not
+/// what `f` alone would have built. Only while the body is as it was when it had been open to
+/// change `edits` times: once `f` has changed it, all is kept as without this. So is all that has
+/// no such end.
+pub(crate) fn refusing_ends_elsewhere<T>(
+    body: &Body,
+    edits: u64,
+    f: impl FnOnce() -> T,
+) -> (T, bool) {
+    let of = OwnEndsOnly {
+        key: body_key(body),
+        edits,
+        refused: false,
+    };
+    watching_ends(Some(of), f)
+}
+
+/// `f`, with nothing refused that [`refusing_ends_elsewhere`] refuses.
+pub(crate) fn keeping_ends_elsewhere<T>(f: impl FnOnce() -> T) -> T {
+    watching_ends(None, f).0
+}
+
+fn watching_ends<T>(of: Option<OwnEndsOnly>, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(Option<OwnEndsOnly>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            OWN_ENDS_ONLY.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(OWN_ENDS_ONLY.with(|c| c.replace(of)));
+    let made =
+        solidcore::blend::fillet_executive::session::watching_ends_elsewhere(of.is_some(), f);
+    let refused = OWN_ENDS_ONLY.with(|c| c.get().is_some_and(|of| of.refused));
+    (made, refused)
+}
+
+/// Whether the change of `body` about to be kept, its lock held with the count `edits` from before
+/// that change, is one [`refusing_ends_elsewhere`] refuses, noted there if so.
+pub(crate) fn refused_for_its_ends(body: &Body, edits: u64) -> bool {
+    OWN_ENDS_ONLY.with(|c| {
+        let Some(of) = c.get() else {
+            return false;
+        };
+        let refused = of.key == body_key(body)
+            && of.edits == edits
+            && (of.refused || solidcore::blend::fillet_executive::session::ends_elsewhere());
+        if refused {
+            c.set(Some(OwnEndsOnly {
+                refused: true,
+                ..of
+            }));
+        }
+        refused
     })
 }
 
@@ -498,6 +585,11 @@ impl BodyGuard<'_> {
     /// Marks this body as one built from a record its caller trusts.
     pub(crate) fn set_trusted_record(&mut self) {
         self.0.trusted_record = true;
+    }
+
+    /// Notes the B-rep as it is now as the one the body's record gave ([`Held::as_made`]).
+    fn set_as_made(&mut self) {
+        self.0.as_made = Some(Box::new(self.0.brep.write_stamps()));
     }
 
     /// Replaces any attribute with `id` on each target entity with the supplied application
@@ -589,6 +681,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            as_made: None,
         }))
     }
 
@@ -604,6 +697,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            as_made: None,
         }))
     }
 
@@ -667,7 +761,10 @@ impl Body {
     /// body stays and the result built on the older one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.edits != seen || changed_since_expected(self, held.edits) {
+        if held.edits != seen
+            || changed_since_expected(self, held.edits)
+            || refused_for_its_ends(self, held.edits)
+        {
             return false;
         }
         expected_change_kept(self);
@@ -763,6 +860,7 @@ impl Body {
             trusted_record,
             rays: None,
             edits: 0,
+            as_made: None,
         }));
         Ok((copy, edits))
     }
@@ -799,7 +897,33 @@ impl Body {
     /// # Errors
     /// Those of [`Body::copy_with_order`].
     pub(crate) fn copy_counted_with_order(&self, order: &Order) -> Result<(Body, Order, u64)> {
-        let (copy, order, trusted_record, edits) = read_held("SmApiBrepCopy", self, |k, held| {
+        self.copy_with_order_where(order, |_| true)?
+            .ok_or(Error::Exception)
+    }
+
+    /// [`Body::copy_with_order`] of a body made from a record, as the record gave it: `None`
+    /// when something was written to its B-rep since (a question that made missing trims and
+    /// raised edge tolerances with them, solidcraft#45447), or when it was not made by
+    /// [`Body::from_record_unchecked`]. Looked at and copied under one lock.
+    ///
+    /// # Errors
+    /// Those of [`Body::copy_with_order`].
+    pub fn copy_as_made(&self, order: &Order) -> Result<Option<(Body, Order)>> {
+        let copied = self.copy_with_order_where(order, Held::is_as_made)?;
+        Ok(copied.map(|(copy, order, _)| (copy, order)))
+    }
+
+    /// [`Body::copy_counted_with_order`] where `wanted` says so of the body, asked under the lock
+    /// the copy is made under; else `None`.
+    fn copy_with_order_where(
+        &self,
+        order: &Order,
+        wanted: impl FnOnce(&Held) -> bool,
+    ) -> Result<Option<(Body, Order, u64)>> {
+        let copied = read_held("SmApiBrepCopy", self, |k, held| {
+            if !wanted(&held.0) {
+                return Ok(Ok(None));
+            }
             let b: &Brep = held;
             let (copy, map) = brep_copy_mapped(k, b)?;
             let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
@@ -826,7 +950,7 @@ impl Body {
                     "copy record order names a vertex without a copy".to_owned(),
                 )));
             };
-            Ok(Ok((
+            Ok(Ok(Some((
                 copy,
                 Order {
                     split_edges: 0,
@@ -836,13 +960,16 @@ impl Body {
                 },
                 held.0.trusted_record,
                 held.0.edits,
-            )))
+            ))))
         })??;
+        let Some((copy, order, trusted_record, edits)) = copied else {
+            return Ok(None);
+        };
         let out = Body::new(copy);
         if trusted_record {
             out.lock().set_trusted_record();
         }
-        Ok((out, order, edits))
+        Ok(Some((out, order, edits)))
     }
 
     /// Moves this body by the affine `matrix` (`SmBrep::Transform(matrix, TRUE)`): rows 0-2 the
@@ -1100,6 +1227,8 @@ impl Body {
                 if trusted {
                     body.lock().set_trusted_record();
                 }
+                // last: a write after it would make the body look written to
+                body.lock().set_as_made();
                 Ok((body, order))
             }
             _ => Err(Error::Exception),
@@ -2499,6 +2628,93 @@ mod tests {
         );
     }
 
+    /// A point asked on a face over the B-rep lent copy on write, as [`Body::point_on_face`] and
+    /// [`Body::point_within_face_outline`] lend it, answers as over the B-rep snapshotted first
+    /// ([`Brep::with_rollback`], before #43728) and leaves it as that does, kept and refused.
+    /// Once every face has been asked, asking again writes nothing, so nothing is copied. The
+    /// body's own two questions go that way: they leave the structure its rays walk, which
+    /// [`crate::session::with_body`] drops.
+    #[test]
+    fn a_point_on_a_face_lent_copy_on_write_answers_as_one_snapshotted_first() {
+        use solidcore::query::face::p1::{point_on_face_edit, point_within_face_outline_edit};
+        use solidcore::topology::BrepEdit;
+        // the B-rep's value, its caches left out (a snapshot's start empty)
+        fn value(b: &Brep) -> String {
+            format!("{:?}", b.snapshot().unwrap())
+        }
+        fn ask(
+            k: &Kernel,
+            mut b: BrepEdit<'_>,
+            f: FaceId,
+            p: Vec3,
+            outline: bool,
+        ) -> solidcore::Result<(Option<Vec3>, bool)> {
+            let found = if outline {
+                point_within_face_outline_edit(k, b.reborrow(), f, p, 1e-6)?
+            } else {
+                point_on_face_edit(k, b.reborrow(), f, p, 1e-6)?
+            };
+            Ok((found, b.wrote()))
+        }
+        // a point of a plate with three blind holes, and how many faces it lies on and how many
+        // have it within their outline
+        let points = [
+            ("on the top", [30.0, 4.0, 8.0], 1, 1),
+            ("over the mouth of a hole", [6.0, 10.0, 8.0], 0, 1),
+            ("on the bottom of a hole", [6.0, 10.0, 3.0], 1, 1),
+            ("at a corner", [0.0, 0.0, 0.0], 3, 3),
+            ("beside the top", [70.0, 4.0, 8.0], 0, 0),
+        ];
+        let mut k = Kernel::default();
+        let plate = holed_plate(&mut k, 3);
+        let faces = plate.face_list().to_vec();
+        let mut wrote_some = false;
+        for (outline, keep) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut cow = plate.clone_standing_for_self().unwrap();
+            let mut snap = plate.clone_standing_for_self().unwrap();
+            let start = value(&cow);
+            for pass in 0..2 {
+                for (place, p, on, within) in points {
+                    let p = Vec3::new(p[0], p[1], p[2]);
+                    let at = format!("{place}, outline {outline}, keep {keep}, pass {pass}");
+                    let mut found = 0;
+                    for &f in &faces {
+                        let (lazy, wrote) = cow
+                            .with_rollback_on_write(|b| ask(&k, b, f, p, outline), |_| keep)
+                            .unwrap();
+                        let (first, _) = snap
+                            .with_rollback(|b| ask(&k, BrepEdit::new(b), f, p, outline), |_| keep)
+                            .unwrap();
+                        assert_eq!(lazy, first, "{at}, {f:?}");
+                        assert!(!(keep && pass == 1 && wrote), "{at}, {f:?}: wrote again");
+                        wrote_some |= wrote;
+                        found += usize::from(lazy.is_some());
+                    }
+                    assert_eq!(found, if outline { within } else { on }, "{at}");
+                    assert_eq!(value(&cow), value(&snap), "{at}: the B-reps differ");
+                    assert!(keep || value(&cow) == start, "{at}: not put back");
+                }
+            }
+        }
+        assert!(
+            wrote_some,
+            "no question made a lazy edit: that way is untested"
+        );
+
+        let body = Body::new(plate);
+        let order = body.own_order();
+        let hit = body.fire_ray(&order, [30.0, 4.0, 20.0], [0.0, 0.0, -1.0]);
+        assert!(hit.unwrap().is_some() && body.keeps_rays());
+        for f in 0..faces.len() {
+            body.point_on_face(&order, f, [6.0, 10.0, 8.0], 1e-6)
+                .unwrap();
+            assert!(body.keeps_rays(), "face {f}: point_on_face");
+            body.point_within_face_outline(&order, f, [6.0, 10.0, 8.0], 1e-6)
+                .unwrap();
+            assert!(body.keeps_rays(), "face {f}: point_within_face_outline");
+        }
+    }
+
     /// A ray whose solve makes trims or raises tolerances keeps the face caches of the faces
     /// whose [`FaceInputs`] it left as they were, and each later ray fire (`fire_ray`'s whole
     /// fire, `ray_fire_kept`) over them answers, and leaves the B-rep, as the same fire over a
@@ -3260,6 +3476,33 @@ mod tests {
                 "expected 2x scaled tol: {a:e} -> {b:e}"
             );
         }
+    }
+
+    /// A copy as made is the body its record gave, at the same tolerances. There is none once
+    /// something raised an edge tolerance of the B-rep, and none of a copy, which no record gave
+    /// (solidcraft#45447).
+    #[test]
+    fn a_copy_as_made_is_given_only_until_the_brep_is_written_to() {
+        let mut k = Kernel::default();
+        let src =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let (rec, _) = src.to_record().unwrap();
+        let (made, order) = Body::from_record(&rec, true).unwrap();
+        let tolerances = |body: &Body, order: &Order| -> Vec<u64> {
+            let guard = body.lock();
+            let edges = order.edges.iter().map(|&e| guard.edge(e).unwrap());
+            edges.map(|e| e.tolerance.to_bits()).collect()
+        };
+
+        let (copy, copy_order) = made.copy_as_made(&order).unwrap().expect("as made");
+        assert!(!order.edges.is_empty());
+        assert_eq!(tolerances(&copy, &copy_order), tolerances(&made, &order));
+        assert!(copy.copy_as_made(&copy_order).unwrap().is_none());
+        let again = made.copy_as_made(&order).unwrap();
+        assert!(again.is_some(), "copying writes nothing");
+
+        made.lock().edge_mut(order.edges[0]).unwrap().tolerance *= 2.0;
+        assert!(made.copy_as_made(&order).unwrap().is_none());
     }
 
     #[test]

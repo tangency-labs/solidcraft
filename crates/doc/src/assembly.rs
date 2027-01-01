@@ -349,9 +349,11 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
                 *placement = Some(captured);
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -379,9 +381,11 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
                 }
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -640,6 +644,7 @@ impl PlaneRef {
     pub fn make_origin_explicit(&mut self) {
         let mut base = self;
         while let PlaneRef::Offset { base: inner, .. }
+        | PlaneRef::Attached { base: inner, .. }
         | PlaneRef::ThroughPoint { base: inner, .. }
         | PlaneRef::AtAngle { base: inner, .. }
         | PlaneRef::Flipped { base: inner, .. } = base
@@ -684,6 +689,10 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             *at = apply_point(m, *at);
         }
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => map_plane_ref(m, base),
+        PlaneRef::Attached { base, attachment } => {
+            map_plane_ref(m, base);
+            attachment.transform_geometry(m);
+        }
         PlaneRef::ThroughPoint { base, point } => {
             map_plane_ref(m, base);
             map_geo_ref(m, point);
@@ -719,6 +728,15 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             for r in p.refs_mut() {
                 map_geo_ref(m, r);
             }
+        }
+    }
+}
+
+impl crate::construct::PlaneAttachment {
+    /// Reframe the picks independently of a support already expressed in the author's component.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        for g in self.refs_mut() {
+            map_geo_ref(m, g);
         }
     }
 }
@@ -890,6 +908,7 @@ impl FeatureKind {
                 | FeatureKind::SurfaceRuled { picks_on_bodies: true, .. }
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
                 | FeatureKind::Thicken { varying: Some(_), .. }
+                | FeatureKind::SurfaceMatch { .. }
         ) || self.edits_in_body_frame()
     }
 
@@ -926,6 +945,7 @@ impl FeatureKind {
             FeatureKind::Split { body, tool, .. } => std::iter::once(body.as_ref()).chain(tool.iter().map(|t| t.body.as_ref())).collect(),
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
             FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
+            FeatureKind::SurfaceMatch { body, target, .. } => vec![body.as_ref(), target.as_ref()],
             kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
@@ -946,9 +966,15 @@ impl FeatureKind {
     pub fn source_picks_mut(&mut self) -> Vec<&mut Vec3> {
         match self {
             FeatureKind::SurfaceOffset { faces, .. } => faces.iter_mut().map(|p| &mut p.0).collect(),
-            FeatureKind::SurfaceRuled { edges, face, far, .. } => {
+            FeatureKind::SurfaceRuled { edges, face, far, chain_side, .. } => {
                 let handles = far.iter_mut().flatten().flatten();
-                edges.iter_mut().chain(handles).map(|p| &mut p.0).chain(face.iter_mut().map(|p| &mut p.0)).collect()
+                edges
+                    .iter_mut()
+                    .chain(handles)
+                    .map(|p| &mut p.0)
+                    .chain(face.iter_mut().map(|p| &mut p.0))
+                    .chain(chain_side.iter_mut().map(|s| &mut s.point.0))
+                    .collect()
             }
             FeatureKind::SurfaceUntrim { face, holes, .. } => {
                 std::iter::once(&mut face.point).chain(holes.iter_mut().flatten()).map(|p| &mut p.0).collect()
@@ -959,8 +985,9 @@ impl FeatureKind {
 
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
-    /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
-    /// to the new component (re-expressed there), and stays as it is kept for one that does not.
+    /// #32918, or a Surface Match since #36313): each of those moves only with its body, by
+    /// `moved(body)` for a body that moves to the new component (re-expressed there), and stays as
+    /// it is kept for one that does not.
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
@@ -1039,44 +1066,63 @@ impl FeatureKind {
         }
         if let Some((body, kept)) = self.picks_on_source() {
             let delta = moved(&body);
+            let kept_tangent = match &*self {
+                FeatureKind::SurfaceRuled { chain_side: Some(s), picks_on_bodies: true, .. } => Some(s.tangent.0),
+                _ => None,
+            };
             self.transform_geometry(m);
             let points = kept.into_iter().map(|p| delta.as_ref().map_or(p, |d| apply_point(d, p)));
             for (slot, point) in self.source_picks_mut().into_iter().zip(points) {
                 *slot = point;
             }
-            return;
-        }
-        if let FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } = self
-        {
-            for face in [a, b] {
-                if let Some(d) = moved(&face.body) {
-                    face.point.0 = apply_point(&d, face.point.0);
-                }
+            if let (Some(tan), FeatureKind::SurfaceRuled { chain_side: Some(s), picks_on_bodies: true, .. }) = (kept_tangent, self) {
+                s.tangent.0 = delta.as_ref().map_or(tan, |d| apply_vector(d, tan));
             }
             return;
         }
-        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
-            return self.transform_geometry(m);
-        };
-        let sheet = moved(body);
-        if let Some(d) = sheet {
-            for e in edges.iter_mut() {
-                e.0 = apply_point(&d, e.0);
-            }
-        }
-        match up_to {
-            Some(crate::ExtendTo::Face(t)) => {
-                if let Some(d) = moved(&t.body) {
-                    t.point.0 = apply_point(&d, t.point.0);
+        match self {
+            FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } => {
+                for face in [a, b] {
+                    if let Some(d) = moved(&face.body) {
+                        face.point.0 = apply_point(&d, face.point.0);
+                    }
                 }
             }
-            Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
-            Some(crate::ExtendTo::Plane(p)) => {
+            FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } => {
+                let sheet = moved(body);
                 if let Some(d) = sheet {
-                    map_plane_ref(&d, p);
+                    for e in edges.iter_mut() {
+                        e.0 = apply_point(&d, e.0);
+                    }
+                }
+                match up_to {
+                    Some(crate::ExtendTo::Face(t)) => {
+                        if let Some(d) = moved(&t.body) {
+                            t.point.0 = apply_point(&d, t.point.0);
+                        }
+                    }
+                    Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
+                    Some(crate::ExtendTo::Plane(p)) => {
+                        if let Some(d) = sheet {
+                            map_plane_ref(&d, p);
+                        }
+                    }
+                    Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
                 }
             }
-            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+            FeatureKind::SurfaceMatch { body, faces, target, edges, .. } => {
+                if let Some(d) = moved(body) {
+                    for p in faces.iter_mut() {
+                        p.0 = apply_point(&d, p.0);
+                    }
+                }
+                if let Some(d) = moved(target) {
+                    for e in edges.iter_mut() {
+                        e.0 = apply_point(&d, e.0);
+                    }
+                }
+            }
+            _ => self.transform_geometry(m),
         }
     }
 
@@ -1884,13 +1930,7 @@ impl Document {
     /// [`MAX_PLACEMENTS`], and a branch past [`MAX_PLACEMENT_DEPTH`] levels, so a placement it
     /// holds may have occurrences it never walked; the walk is whole when none does.
     pub fn placements_complete(&self) -> bool {
-        let mut children = std::collections::HashMap::<u64, usize>::new();
-        for o in self.active_occurrences() {
-            *children.entry(o.parent).or_default() += 1;
-        }
-        let walk = self.placements();
-        let reached = walk.iter().fold(0usize, |n, (c, _, _)| n.saturating_add(children.get(c).copied().unwrap_or(0)));
-        walk.len() == reached.saturating_add(1)
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_complete()
     }
 
     /// The placement `path` of `component` at `world`, and every placement below it: (component,
@@ -2388,7 +2428,7 @@ pub const MAX_OCCURRENCES: usize = 100_000;
 /// Is `a` inside `b` (or `b` itself), following each component up to the one it was created in?
 /// `parent_of` gives that parent, `None` for an unknown component. The walk stops after 1000
 /// steps.
-fn created_within(a: u64, b: u64, parent_of: impl Fn(u64) -> Option<u64>) -> bool {
+pub fn created_within(a: u64, b: u64, parent_of: impl Fn(u64) -> Option<u64>) -> bool {
     let mut c = a;
     for _ in 0..1000 {
         if c == b {
@@ -2470,31 +2510,103 @@ impl Document {
         }
         let mut changed: std::collections::BTreeMap<usize, Mat> = std::collections::BTreeMap::new();
         for m in moves {
-            let delta = m.eval_delta(vals)?;
-            let Some(&idx) = by_id.get(&m.occurrence) else { continue };
-            let Some(occ) = self.occurrences.get(idx) else { continue };
-            let cur = transforms.get(idx).copied().unwrap_or(IDENTITY);
-            let local_delta = if m.space == MoveSpace::Local || occ.parent == 0 {
-                delta
-            } else {
-                let parent_world = m
-                    .path
-                    .as_deref()
-                    .and_then(|path| path_parent_world(&self.occurrences, &transforms, path, occ.id, occ.parent))
-                    .unwrap_or_else(|| transform_through_slice(occ.parent, &self.occurrences, &transforms, &first_of));
-                let inv = mat_inverse(&parent_world).ok_or_else(|| DocError::Invalid("parent placement is singular".into()))?;
-                mat_mul(&mat_mul(&inv, &delta), &parent_world)
-            };
-            let next = mat_mul(&local_delta, &cur);
-            if !is_placement(&next) {
-                return Err(DocError::Invalid("captured move placement is out of range".into()));
+            if let Some((idx, next)) = self.apply_captured_move(vals, m, &mut transforms, &by_id, &first_of)? {
+                changed.insert(idx, next);
             }
-            if let Some(slot) = transforms.get_mut(idx) {
-                *slot = next;
-            }
-            changed.insert(idx, next);
         }
         Ok(changed.into_iter().collect())
+    }
+
+    /// Replay one captured move on `transforms` (one per occurrence, in document order): the
+    /// occurrence moved and its new local transform, or `None` when the occurrence is gone.
+    fn apply_captured_move(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        m: &crate::CapturedOccurrenceMove,
+        transforms: &mut [Mat],
+        by_id: &std::collections::HashMap<u64, usize>,
+        first_of: &std::collections::HashMap<u64, usize>,
+    ) -> Result<Option<(usize, Mat)>> {
+        let delta = m.eval_delta(vals)?;
+        let Some(&idx) = by_id.get(&m.occurrence) else { return Ok(None) };
+        let Some(occ) = self.occurrences.get(idx) else { return Ok(None) };
+        let cur = transforms.get(idx).copied().unwrap_or(IDENTITY);
+        let local_delta = if m.space == MoveSpace::Local || occ.parent == 0 {
+            delta
+        } else {
+            let parent_world = self.captured_parent_world(m, occ, transforms, first_of);
+            let inv = mat_inverse(&parent_world).ok_or_else(|| DocError::Invalid("parent placement is singular".into()))?;
+            mat_mul(&mat_mul(&inv, &delta), &parent_world)
+        };
+        let next = mat_mul(&local_delta, &cur);
+        if !is_placement(&next) {
+            return Err(DocError::Invalid("captured move placement is out of range".into()));
+        }
+        if let Some(slot) = transforms.get_mut(idx) {
+            *slot = next;
+        }
+        Ok(Some((idx, next)))
+    }
+
+    /// Where the parent of a captured move's occurrence is placed, along the move's own path.
+    fn captured_parent_world(
+        &self,
+        m: &crate::CapturedOccurrenceMove,
+        occ: &Occurrence,
+        transforms: &[Mat],
+        first_of: &std::collections::HashMap<u64, usize>,
+    ) -> Mat {
+        m.path
+            .as_deref()
+            .and_then(|path| path_parent_world(&self.occurrences, transforms, path, occ.id, occ.parent))
+            .unwrap_or_else(|| transform_through_slice(occ.parent, &self.occurrences, transforms, first_of))
+    }
+
+    /// The frame `moves[index]` acts in and where the whole step takes its occurrence, for handles
+    /// that edit that move: `(frame, carried)`. A world motion `w` of the placed occurrence is the
+    /// same as `frame⁻¹ · w · frame` on top of the move's own delta, whatever the other moves of
+    /// the step do after it; `carried` takes a world point of the occurrence from before the step
+    /// to after it. `None` when there is no such move or occurrence.
+    pub fn captured_move_frame(
+        &self,
+        vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+        moves: &[crate::CapturedOccurrenceMove],
+        index: usize,
+    ) -> Result<Option<(Mat, Mat)>> {
+        if moves.len() > MAX_PLACEMENTS {
+            return Err(DocError::Invalid("too many captured occurrence moves".into()));
+        }
+        let mut by_id = std::collections::HashMap::with_capacity(self.occurrences.len());
+        let mut first_of = std::collections::HashMap::with_capacity(self.occurrences.len());
+        for (idx, occ) in self.occurrences.iter().enumerate() {
+            by_id.entry(occ.id).or_insert(idx);
+            first_of.entry(occ.component).or_insert(idx);
+        }
+        let Some(target) = moves.get(index) else { return Ok(None) };
+        let Some(occ_index) = by_id.get(&target.occurrence).copied() else { return Ok(None) };
+        let Some(occ) = self.occurrences.get(occ_index) else { return Ok(None) };
+        let singular = || DocError::Invalid("captured move placement is singular".into());
+        let mut transforms: Vec<Mat> = self.occurrences.iter().map(|o| o.transform).collect();
+        let parent = |transforms: &[Mat]| self.captured_parent_world(target, occ, transforms, &first_of);
+        let local = |transforms: &[Mat]| transforms.get(occ_index).copied().unwrap_or(IDENTITY);
+        let before = mat_mul(&parent(&transforms), &local(&transforms));
+        // The world delta's own frame (none for a local one) and the placement right after it.
+        let mut own = IDENTITY;
+        let mut after_own = IDENTITY;
+        for (i, m) in moves.iter().enumerate() {
+            self.apply_captured_move(vals, m, &mut transforms, &by_id, &first_of)?;
+            if i == index {
+                if m.space == MoveSpace::World && occ.parent != 0 {
+                    own = mat_inverse(&parent(&transforms)).ok_or_else(singular)?;
+                }
+                after_own = local(&transforms);
+            }
+        }
+        let parent_after = parent(&transforms);
+        let later = mat_mul(&local(&transforms), &mat_inverse(&after_own).ok_or_else(singular)?);
+        let frame = mat_mul(&mat_mul(&parent_after, &later), &own);
+        let carried = mat_mul(&mat_mul(&parent_after, &local(&transforms)), &mat_inverse(&before).ok_or_else(singular)?);
+        Ok(Some((frame, carried)))
     }
 
     /// Apply one `CapturePosition` step to `self.occurrences` atomically.
@@ -2517,7 +2629,7 @@ impl Document {
     pub fn replay_occurrence_transforms(
         &self,
     ) -> Result<(std::collections::BTreeMap<u64, Mat>, std::collections::BTreeMap<u64, crate::CapturedJoint>)> {
-        let (vals, _) = self.param_values();
+        let vals = self.evaluation_values();
         let mut working = self.clone();
         for o in &mut working.occurrences {
             if let Some(base) = o.base_transform {
@@ -2621,6 +2733,19 @@ impl crate::CapturedOccurrenceMove {
     }
 }
 
+/// The value of `e`, which the timeline keeps for degree of freedom `i` of a joint. The joint holds
+/// the same expression, so it is read as the joint reads it ([`crate::joints::expressed`]): a bare
+/// number is a millimetre, even when `vals` carries the design's unit (#43120).
+pub(crate) fn recorded_joint_value(
+    vals: &std::collections::BTreeMap<String, crate::expr::Value>,
+    joint: crate::joints::JointKind,
+    i: usize,
+    e: &str,
+) -> Result<f64> {
+    let kind = if joint.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
+    crate::expr::eval_with(e, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
+}
+
 /// Evaluate any parameter expressions on a [`crate::CapturedJoint`] against `vals`, updating its
 /// resolved DOF values while leaving non-expressed DOFs unchanged.
 pub fn eval_captured_joint(
@@ -2635,8 +2760,7 @@ pub fn eval_captured_joint(
         let dofs = joint.kind.dofs();
         for (i, expr) in out.exprs.iter_mut().enumerate().take(dofs.len()) {
             let Some(e) = expr.as_deref() else { continue };
-            let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
-            let v = crate::eval::val(vals, e, kind)?;
+            let v = recorded_joint_value(vals, joint.kind, i, e)?;
             if !v.is_finite() || v.abs() >= 1e9 {
                 return Err(DocError::Invalid(format!("captured joint {} expression `{e}` is out of range", joint.name)));
             }

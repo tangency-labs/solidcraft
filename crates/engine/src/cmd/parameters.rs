@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with};
+use solidcraft_sketch::{
+    Analysis, ConstraintKind, CurveKind, Hold, Sketch, angle_labels, joints_doubled_back, keep_angle_labels, keep_point_order, keep_sides_at_zero,
+    solve_with, turns_a_corner,
+};
 
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
@@ -50,7 +53,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "name, expression (number or text, including a signed diameter taper ratio such as -1:10 for a two-line sketch angle), value?: another name for expression (read when expression is not given as a number or text), \
          unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
-         docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
+         docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a \
+         sketch dimension keeps the one given, as a user parameter does; for a feature's size it goes with a plain number, and is refused \
+         where it would change another expression; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
@@ -292,7 +297,7 @@ fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
 
 // These edits participate in Session::execute's snapshot alongside the document.
 // Returning an error here restores all pending steps, joint bases and the name tree.
-fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
+pub(super) fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
     let mut n = 0;
     let mut rewrite = |input: &str| -> Result<Option<String>> {
         let updated = expr::rename_references(input, lookup);
@@ -327,6 +332,50 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
         super::edit::entry_params_renamed(entry, lookup)?;
     }
     Ok(n)
+}
+
+/// Whether the design has driven dimension parameters whose values come from `s.model`.
+/// When true, `parameters.change` rebuilds immediately so evaluated values are never stale.
+fn has_driven_params(s: &Session) -> bool {
+    !s.model.state().driven_params().is_empty() || !s.doc.driven_params().is_empty()
+}
+
+/// Whether changing any parameter in `names` leaves work for [`Session::settle_value_edit`]
+/// (rewriting thin-wall curves, component patterns, sketch solve history, or linked/projected
+/// sketch points): when true, `parameters.change` evaluates and settles immediately instead of
+/// deferring across a batch run.
+fn param_change_needs_settle(s: &Session, names: &[&str]) -> bool {
+    // A sketch an earlier edit moved and nothing stored yet: settling stores it, whatever changes now.
+    if s.model.edited_sketches(&s.doc).next().is_some() {
+        return true;
+    }
+    let doc = &s.doc;
+    let has_linked_sketch = doc.features.iter().any(|f| {
+        matches!(
+            &f.kind,
+            FeatureKind::Sketch { sketch, .. }
+                if !sketch.links.is_empty() || sketch.points.iter().any(|p| p.link.is_some())
+        )
+    });
+    if has_linked_sketch {
+        return true;
+    }
+    // So does one that reads an input of a feature edited earlier in the run.
+    let edited = s.deferred_edits.iter().filter_map(|id| doc.feature(*id)).flat_map(|f| f.param_names.iter().map(String::as_str));
+    names.iter().copied().chain(edited).any(|name| {
+        doc.features_using_param(name).into_iter().any(|fid| {
+            doc.feature(fid).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Sketch { .. }
+                        | FeatureKind::Pattern { .. }
+                        | FeatureKind::Mirror { .. }
+                        | FeatureKind::Move { .. }
+                        | FeatureKind::CapturePosition { .. }
+                )
+            })
+        })
+    })
 }
 
 /// A ratio can replace an existing sketch angle as well as edit a taper. An ordinary
@@ -417,15 +466,21 @@ pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
 
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
+    // The joints as they were before the deferred edits this one evaluates too.
+    let issues_before = s.joint_issues_before_a_change();
+    let driven = has_driven_params(s);
+    if driven {
+        s.flush_deferred_edits_checked()?;
+    }
+    let defer = s.defers_edit_refresh() && !driven;
     let solved = s.solved_sketches();
-    let issues_before = s.joint_issues().clone();
     if let Some(changes) = p.get("changes") {
-        return change_many(s, changes, &solved, &issues_before);
+        return change_many(s, changes, &solved, &issues_before, defer);
     }
     if let Some(n) = str_(p, "delete") {
         check_pending_move_delete(s, n.trim(), cmd)?;
         s.doc_mut().remove_param(n.trim())?;
-        s.settle_value_edit(&solved)?;
+        s.finish_deferred_edits(Some(&solved))?;
         let mate_warnings = broken_mates(s, &issues_before);
         return reply(
             cmd,
@@ -532,7 +587,39 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         keep_dimension_start(s, &name);
         keep_lines_at_rounds(s);
     }
-    s.settle_value_edit(&solved)?;
+    let plain_value = e.is_some() && renamed.is_none() && unit.is_none() && comment.is_none() && bool_(p, "favorite").is_none();
+    if defer && plain_value && switched.is_empty() && !param_change_needs_settle(s, &[name.as_str()]) {
+        let (vals, _) = s.doc.param_values();
+        let text = match text_now(s, cmd, &name, &vals) {
+            Err(why) if e.is_some() => return Err(why),
+            r => r.ok().flatten().or_else(|| s.doc.text_param(&name).map(|t| t.text.clone())),
+        };
+        s.defer_param_edit();
+        let one = ParamChangedOne {
+            renamed,
+            changed_through,
+            switched,
+            text,
+            value: vals.get(&name).map(|v| expr::round_reported(expr::reported_value(*v))),
+            display_value: s.doc.param_display_value(&vals, &name).map(expr::round_reported),
+            recomputed: 0,
+            restored: 0,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            name,
+            expression: e,
+        };
+        return reply(
+            cmd,
+            ParamChanged {
+                body: ParamChangedBody::One(Box::new(one)),
+                param_warnings: Vec::new(),
+                mate_warnings: Vec::new(),
+                lost_with_copies: Vec::new(),
+            },
+        );
+    }
+    s.finish_deferred_edits(Some(&solved))?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Only a new expression is refused for a text it can't make; a comment or a rename alone
@@ -721,6 +808,11 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         if s.doc.apply_dimension_values(&vals, &mut trial).is_err() {
             continue;
         }
+        // The solve holds every curve a released offset follows; the one this dimension names is
+        // not enough (#10658).
+        if trial.moves_released_offsets_only(&stored.driving_values()) {
+            continue;
+        }
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let offsets = !(trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty());
         let hold = Hold { points, radii: Vec::new() };
@@ -742,6 +834,23 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         if !solved {
             continue;
         }
+        // One jump can turn a corner over (a bevel beside the line, #41635): solved as an evaluation
+        // does, which walks to the new value, with the same points held.
+        if turns_a_corner(&trial, &reference) {
+            let mut walked = stored.clone();
+            for &i in &hold.points {
+                if let Some(p) = walked.points.get_mut(i) {
+                    p.fixed = true;
+                }
+            }
+            let keeps = s
+                .doc
+                .solve_sketch_with_analysis(&vals, &mut walked, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
+                .is_ok_and(|report| report.keeps_orientation());
+            if keeps && !turns_a_corner(&walked, &reference) {
+                trial = walked;
+            }
+        }
         if stored.points.len() == trial.points.len() {
             // Only the points move: the stored dimensions keep their own values, and the order of
             // the points of one this edit drives to zero, which keeps their sides (#15766).
@@ -750,6 +859,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
             for (p, q) in kept.points.iter_mut().zip(&trial.points) {
                 p.pos = q.pos;
             }
+            keep_angle_labels(&mut kept, &angle_labels(stored));
             for (c, t) in kept.constraints.iter_mut().zip(&trial.constraints) {
                 keep_point_order(&mut c.kind, &t.kind);
             }
@@ -805,12 +915,13 @@ fn keep_lines_at_rounds(s: &mut Session) {
         for (p, at) in kept.points.iter_mut().zip(places) {
             p.pos = at;
         }
+        keep_angle_labels(&mut kept, &angle_labels(stored));
         let _ = sketch_store::write(s.doc_mut(), *id, kept);
     }
 }
 
-/// The parameter of each driving radius or diameter of an arc, or of a curve an arc may take its
-/// radius from through Equal, and the value that curve has now.
+/// The parameter of each driving radius or diameter of an arc or a curvature-continuous round, or
+/// of a curve one may take its radius from through Equal, and the value that curve has now.
 fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
     let equal: std::collections::BTreeSet<usize> = sketch
         .constraints
@@ -826,15 +937,16 @@ fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
                 ConstraintKind::Diameter { c, .. } => (c, 2.0),
                 _ => return None,
             };
-            let arc = equal.contains(&curve) || matches!(sketch.curves.get(curve)?.kind, CurveKind::Arc { .. });
-            arc.then(|| Some((c.param.clone()?, times * sketch.radius(curve)?)))?
+            let kind = &sketch.curves.get(curve)?.kind;
+            let round = equal.contains(&curve) || matches!(kind, CurveKind::Arc { .. }) || kind.lead_in().is_some();
+            round.then(|| Some((c.param.clone()?, times * sketch.round_radius(curve)?)))?
         })
         .collect()
 }
 
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
 /// rebuilt once for all of them instead of once per parameter.
-fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, issues_before: &crate::JointIssues) -> Result<Value> {
+fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, issues_before: &crate::JointIssues, defer: bool) -> Result<Value> {
     let cmd = "parameters.change";
     let Some(map) = changes.as_object() else { return Err(bad(cmd, "`changes` must be an object of name: expression")) };
     if map.is_empty() {
@@ -867,7 +979,14 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         keep_dimension_start(s, name);
     }
     keep_lines_at_rounds(s);
-    s.settle_value_edit(solved)?;
+    if defer && switched.is_empty() && !param_change_needs_settle(s, &names) {
+        let (vals, _) = s.doc.param_values();
+        let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
+        s.defer_param_edit();
+        let body = ParamChangedBody::Many { changed, recomputed: 0, restored: 0, errors: Vec::new(), warnings: Vec::new(), switched };
+        return reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings: Vec::new(), lost_with_copies: Vec::new() });
+    }
+    s.finish_deferred_edits(Some(solved))?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
@@ -1305,11 +1424,32 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
     let solved = s.solved_sketches();
-    let issues_before = s.joint_issues().clone();
+    let issues_before = s.joint_issues_before_a_change();
+    let live_before = s.model.state().driven_params();
+    let before = s.doc.param_values_with(Some(&live_before)).0;
     let names = s.doc_mut().import_params(&text)?;
+    move_sketches_as_a_change(s, &names, &before);
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
     reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
+}
+
+/// Two sketch steps `parameters.change` takes before the rebuild, for the imported parameters
+/// whose value differs from `before`: a negative distance flips its side, and rounded corners
+/// keep their sides. A new parameter drives nothing yet.
+fn move_sketches_as_a_change(s: &mut Session, names: &[String], before: &std::collections::BTreeMap<String, expr::Value>) {
+    let after = s.doc.param_values().0;
+    let changed: std::collections::BTreeSet<&str> =
+        names.iter().map(String::as_str).filter(|n| before.get(*n).is_some_and(|old| after.get(*n) != Some(old))).collect();
+    if changed.is_empty() {
+        return;
+    }
+    for name in changed {
+        if let Some(expr) = s.doc.param(name).map(|p| p.expr.clone()) {
+            normalize_negative_dimension(s, name, &expr);
+        }
+    }
+    keep_lines_at_rounds(s);
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1421,9 +1561,11 @@ fn namespace_prefixes(s: &Session) -> Vec<String> {
 }
 
 /// Cache the full catalogue once per document revision. The public command's
-/// 200-row limit must not prevent typing a more specific prefix in a large design.
-pub fn completion_catalog(s: &Session) -> Vec<Completion> {
-    matching(&completion_rows(s), "", &namespace_prefixes(s), true).suggestions
+/// 200-row limit must not prevent typing a more specific prefix in a large design. With it come
+/// the parameters it was made from, for their values.
+pub fn completion_catalog(s: &Session) -> (Vec<Completion>, Vec<solidcraft_doc::ParamRow>) {
+    let rows = completion_rows(s);
+    (matching(&rows, "", &namespace_prefixes(s), true).suggestions, rows)
 }
 
 /// Trailing expression token before the caret, measured in the original text.

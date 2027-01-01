@@ -95,6 +95,8 @@ pub struct UserState {
 /// Trusted host state, never loaded from a design or supplied by guest code.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppState {
+    /// Latest window camera snapshot, never saved in the design.
+    pub view_camera: Option<solidcraft_viewport::Camera>,
     /// Listener failures are application state, displayed in Preferences, never design data.
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
@@ -110,6 +112,8 @@ pub struct AppState {
     pub(crate) link_reads: std::sync::Arc<BTreeSet<u64>>,
     /// Observations at the start of this evaluation, before any source reads or disk checks.
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
+    /// Restrict a panel opening hook to its own panel data.
+    pub(crate) on_show_panel: Option<String>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
     /// Window-owned set of plugins with an open panel or workspace.
@@ -1158,7 +1162,7 @@ fn run_package(
 pub mod check;
 mod events;
 mod export;
-pub use events::{LinkChange, design_changed, design_notifications};
+pub use events::{LinkChange, design_changed, design_notifications, panel_shown, view_notifications};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
@@ -1433,11 +1437,12 @@ impl PluginHost for SolidCraftHost {
                 // An input reader reaches folders granted for reading only, but never writes in
                 // them, whatever its parameters ask (a STEP insert's `split_to_files`): every file
                 // write, new folder and removal there is refused by the scope itself.
-                let read_only: Vec<PathBuf> = folders.iter().filter(|f| !self.file_folders.contains(f)).cloned().collect();
-                let own = solidcraft_io::vfs::PathScope::new(folders.iter().cloned()).without_hidden().with_read_only(read_only);
+                let (written, read): (Vec<PathBuf>, Vec<PathBuf>) = folders.iter().cloned().partition(|f| self.file_folders.contains(f));
+                // A person picked these folders: one that a link has taken to a network share since is left out.
+                let own = solidcraft_io::vfs::PathScope::of_agent([], written).and_read_only(read).without_hidden();
                 let scope = match solidcraft_io::vfs::current_scope() {
                     Some(caller) => own.intersect(&caller),
-                    None => own,
+                    None => own.for_plugin(),
                 };
                 (scope, Some(resolved))
             }

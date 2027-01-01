@@ -1,1 +1,0 @@
-blend: a side that dips up to 0.005 mm into an arched spline top is cut there (tangency-labs/solidcore#3802)
