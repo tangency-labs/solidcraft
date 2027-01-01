@@ -648,6 +648,35 @@ fn a_butt_weld_on_two_channels_back_to_back_lies_where_it_was_picked_w421() {
     }
 }
 
+/// W238: two stiffeners 50 long at a right angle on a plate, corner to corner or a little apart, one fillet of throat 3 picked on
+/// the bottom edges of both. It lies on those edges, each its stiffener's joint with the plate, and not up the corner between the two
+/// (450 mm3 up to z 50 it was). By hand 450 along each edge, less what the two share at the corner, (3 √2)³ / 3 with no gap. With
+/// no plate under them the same edges are the corner's.
+#[test]
+fn a_fillet_on_the_edges_of_two_stiffeners_lies_on_them_w238() {
+    let plate = block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]);
+    for gap in [0.0, 0.01, 0.5, 1.3, 3.0] {
+        let one = block([4.0 + gap, -4.0, 0.0], [54.0 + gap, 4.0, 50.0]);
+        let two = block([-4.0, 4.0 + gap, 0.0], [4.0, 54.0 + gap, 50.0]);
+        let (p, q) = ([30.0, 4.0, 0.0], [4.0, 30.0, 0.0]);
+        let edge = |body: &Body, at: [f64; 3]| body.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0;
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("one", edge(&one, p), p), edge_pick("two", edge(&two, q), q)])], |s| {
+            s.face = "flat".into();
+        });
+        let high = |beads: &[Body]| beads.iter().map(|b| b.exact_bounds().unwrap().max.z).fold(0.0, f64::max);
+        let beads = built(&s, &[("plate", &plate), ("one", &one), ("two", &two)]);
+        let shared = (3.0 * std::f64::consts::SQRT_2).det_powi(3) / 3.0;
+        let volume = volume_of(&beads);
+        assert!((high(&beads) - 3.0 * std::f64::consts::SQRT_2).abs() < 1e-6, "gap {gap}: up to {}", high(&beads));
+        assert!(volume > 900.0 - shared - 1e-3 && volume < 900.0 + 1e-3, "gap {gap}: {volume}");
+        assert!(gap > 0.0 || (volume - (900.0 - shared)).abs() < 1e-3, "corner to corner: {volume}");
+        if gap < 1.0 {
+            let beads = built(&s, &[("one", &one), ("two", &two)]);
+            assert!((high(&beads) - 50.0).abs() < 1e-6 && (volume_of(&beads) - 450.0).abs() < 1e-3, "gap {gap}, no plate: {}", volume_of(&beads));
+        }
+    }
+}
+
 /// W420 (B17-4): a 40 x 40 x 3 box section (corners r 6) lying 50 long on a plate, or on a wider box
 /// section, is a flare-bevel on both sides, whichever part is picked first, and by the tube's side wall
 /// as by its corner: 6² (1 - π/4) along the 50 in each lower corner, y from -20 to 20.
