@@ -12,7 +12,8 @@
 //! Only after the move refuses, and only for a plain hole: one cylinder wall (its seam may cut
 //! it into pieces) about an axis along the plane's normal, and one flat floor facing out
 //! along that normal below the plane, the floor bounded only by the wall and the wall only
-//! by the floor and the faces the hole opens on (the moved plane and the rounds on it). Any
+//! by the floor and the faces the hole opens on (the moved plane and the rounds on it). Neither the
+//! wall nor the floor is itself moved: such a hole drilled again would stand where it was. Any
 //! failure on the way leaves the move's first refusal standing.
 
 use super::{
@@ -267,7 +268,7 @@ fn hole_from(
 
 impl OffsetFacesExecutive {
     /// (not in the fork, #24675) The plain holes opening on the moved planes `moved` or on
-    /// their rounds, each once.
+    /// their rounds, each once; none whose own wall or floor is moved.
     ///
     /// # Errors
     ///
@@ -292,7 +293,10 @@ impl OffsetFacesExecutive {
                     if mouth.contains(&g) || holes.iter().any(|h| h.faces.contains(&g)) {
                         continue;
                     }
-                    if let Some(hole) = hole_from(k, b, g, &mouth, plane, tol)? {
+                    // (a hole whose wall or floor moves too is not drilled again as it was)
+                    if let Some(hole) = hole_from(k, b, g, &mouth, plane, tol)?
+                        .filter(|hole| !hole.faces.iter().any(|x| moved.contains(x)))
+                    {
                         holes.push(hole);
                     }
                 }

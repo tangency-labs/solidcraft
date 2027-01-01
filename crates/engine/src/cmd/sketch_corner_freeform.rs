@@ -15,6 +15,7 @@ use solidcraft_kernel::api::record::{Seg2, Vec2, Vec3};
 use solidcraft_sketch::{ConstraintKind, CurveKind, Nurbs, Sketch};
 
 use super::sketch::add_c;
+use super::sketch_modify::keep_guide_corner;
 use crate::Result;
 use crate::params::{bad, str_};
 
@@ -110,6 +111,7 @@ pub(super) fn round_freeform_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &st
     let ccw = (ta - cen).cross(tb - cen) > 0.0;
     let arc =
         if ccw { sk.add_arc(cen, ta, tb, [None, Some(na), Some(nb)], None)? } else { sk.add_arc(cen, tb, ta, [None, Some(nb), Some(na)], None)? };
+    keep_guide_corner(sk, arc, [ca, cb]);
     let cons = vec![add_c(sk, ConstraintKind::Tangent { a: ca, b: arc })?, add_c(sk, ConstraintKind::Tangent { a: cb, b: arc })?];
     let arc_id = id_of(sk, arc);
     // The corner and the points a cut-back side no longer uses go, unless another curve uses
@@ -163,6 +165,7 @@ pub(super) fn chamfer_freeform_corner(sk: &mut Sketch, p: &Value, da: f64, db: f
     gone.extend(cut_back(sk, ca, &sa, ua, q, na, cmd)?);
     gone.extend(cut_back(sk, cb, &sb, ub, q, nb, cmd)?);
     let chamfer = sk.add_line_pts(na, nb, None)?;
+    keep_guide_corner(sk, chamfer, [ca, cb]);
     let chamfer_id = id_of(sk, chamfer);
     // The corner and the points a cut-back side no longer uses go, unless another curve uses
     // them (never the origin).
@@ -199,7 +202,7 @@ fn setback(side: &Side, pc: Vec2, d: f64, id: &str, cmd: &str) -> Result<f64> {
     let pieces: Vec<usize> = if side.at_start { (0..side.segs.len()).collect() } else { (0..side.segs.len()).rev().collect() };
     for i in pieces {
         let Some(seg) = side.segs.get(i) else { continue };
-        let mut found: Vec<f64> = super::sketch_modify::support::hits_for(cmd, &circle, seg, &mut budget)?
+        let mut found: Vec<f64> = super::sketch_modify::support::hits_for(cmd, &circle, seg, &mut budget, solidcraft_sketch::intersections)?
             .into_iter()
             .map(|h| i as f64 + seg.closest_param(h))
             .filter(|u| (u - side.corner_u()).abs() > NEAR)

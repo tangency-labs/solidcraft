@@ -179,6 +179,54 @@ fn parse_transform(s: &str) -> Tf {
     t
 }
 
+/// The value an element's `style` gives `property`, else its attribute of that name.
+fn styled_or_attr<'a>(a: &'a [(String, String)], property: &str) -> Option<&'a str> {
+    let styled = attr(a, "style").and_then(|s| {
+        s.split(';').filter_map(|d| d.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case(property)).map(|(_, v)| v).next_back()
+    });
+    styled.map(|v| v.split('!').next().unwrap_or(v).trim()).or_else(|| attr(a, property).map(str::trim))
+}
+
+/// The point, in user units, an element's `transform` turns and grows about: its
+/// `transform-origin` (CSS Transforms 1, which SVG 2 takes), measured in the viewport it stands
+/// in, `viewBox` or not. `None`, the coordinates' own origin, where it gives none, one that can't
+/// be read, or one measured on its own box (`transform-box: fill-box`), which is not read.
+fn transform_origin(a: &[(String, String)], px_mm: f64, viewport: Viewport) -> Option<Vec2> {
+    if styled_or_attr(a, "transform-box").is_some_and(|b| !b.eq_ignore_ascii_case("view-box")) {
+        return None;
+    }
+    let value = styled_or_attr(a, "transform-origin")?.to_ascii_lowercase();
+    let mut words: Vec<&str> = value.split_whitespace().collect();
+    // A third value is the depth, which a flat drawing has none of.
+    words.truncate(if words.len() == 3 { 2 } else { words.len() });
+    let vertical = |w: &str| matches!(w, "top" | "bottom");
+    let (x, y) = match words[..] {
+        [w] if vertical(w) => ("center", w),
+        [w] => (w, "center"),
+        // Two keywords may stand in either order.
+        [first, second] if vertical(first) || matches!(second, "left" | "right") => (second, first),
+        [first, second] => (first, second),
+        _ => return None,
+    };
+    let along = |w: &str, start: &str, end: &str, whole: Option<f64>| -> Option<f64> {
+        let share = |s: f64| whole.map(|whole| s * whole);
+        match w {
+            "center" => share(0.5),
+            _ if w == start => Some(0.0),
+            _ if w == end => share(1.0),
+            _ => match w.strip_suffix('%') {
+                Some(percent) => share(percent.parse::<f64>().ok()? / 100.0),
+                None => match w.parse::<f64>() {
+                    Ok(user) => Some(user),
+                    Err(_) => length_mm(w, px_mm).map(|mm| mm / px_mm),
+                },
+            },
+        }
+    };
+    let origin = Vec2::new(along(x, "left", "right", viewport.width)?, along(y, "top", "bottom", viewport.height)?);
+    (origin.x.is_finite() && origin.y.is_finite()).then_some(origin)
+}
+
 /// The character a reference in a text stands for: a character reference (`&#65;`, `&#x41;`) or
 /// one of XML's five named ones (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`). `None` for another
 /// name: only a document type could say what it stands for, and that is not read.
@@ -1324,7 +1372,13 @@ impl SvgReader<'_> {
                 continue;
             }
             let mut tf = match attr(&a, "transform") {
-                Some(s) => parent.mul(parse_transform(s)),
+                Some(s) => {
+                    let own = parse_transform(s);
+                    parent.mul(match transform_origin(&a, self.px_mm, containing) {
+                        Some(o) => Tf([1.0, 0.0, 0.0, 1.0, o.x, o.y]).mul(own).mul(Tf([1.0, 0.0, 0.0, 1.0, -o.x, -o.y])),
+                        None => own,
+                    })
+                }
                 None => parent,
             };
             if is_root {
@@ -2754,6 +2808,43 @@ mod tests {
             };
             let res = reader.read_span(0..tiny.len(), Tf::ID, 0, None);
             assert_eq!(res.is_ok(), ok, "initial={initial}, span_len={span_len}, res={res:?}");
+        }
+    }
+
+    /// A `transform` turns about the element's `transform-origin`, given as an attribute or in
+    /// its style, in lengths, percentages of the viewport or keywords (CSS Transforms 1).
+    #[test]
+    fn a_transform_turns_about_its_origin() {
+        let near = |a: Vec2, x: f64, y: f64| a.dist(Vec2::new(x, y)) < 1e-9;
+        // The top side of a 10 x 2 box at the page's top left, turned half a turn: where its two
+        // ends land, in millimetres with Y up.
+        let ends = |origin: &str| {
+            let g = read_svg(&format!(
+                r#"<svg width="40mm" height="20mm" viewBox="0 0 40 20"><line x1="0" y1="0" x2="10" y2="0" transform="rotate(180)" {origin}/></svg>"#
+            ))
+            .unwrap();
+            let [Geom2::Line(a, b)] = g[..] else { panic!("{origin}: {g:?}") };
+            (a, b)
+        };
+        for (origin, x, y) in [
+            (r#"transform-origin="5 1""#, 10.0, 2.0),
+            (r#"style="transform-origin: 5px 1px""#, 10.0, 2.0),
+            (r#"transform-origin="center""#, 40.0, 20.0),
+            (r#"transform-origin="50% 50%""#, 40.0, 20.0),
+            (r#"transform-origin="bottom""#, 40.0, 40.0),
+            (r#"transform-origin="bottom right""#, 80.0, 40.0),
+            (r#"transform-origin="5 1 0" style="transform-origin: 10px 0""#, 20.0, 0.0),
+        ] {
+            let (a, b) = ends(origin);
+            assert!(near(a, x, -y) && near(b, x - 10.0, -y), "{origin}: {a:?} {b:?}");
+        }
+        // None, one that can't be read, and one measured on the element's own box, are left at
+        // the coordinates' origin.
+        for origin in
+            ["", r#"transform-origin="middle""#, r#"transform-origin="1em 1em""#, r#"style="transform-box: fill-box; transform-origin: center""#]
+        {
+            let (a, b) = ends(origin);
+            assert!(near(a, 0.0, 0.0) && near(b, -10.0, 0.0), "{origin}: {a:?} {b:?}");
         }
     }
 }

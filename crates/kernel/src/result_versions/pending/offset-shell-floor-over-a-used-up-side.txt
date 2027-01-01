@@ -1,1 +1,0 @@
-offset: a shell with an open face is refused, instead of leaving the straight side under a round or a dome solid with the hollow's floor too high above it (#43217)

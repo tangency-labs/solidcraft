@@ -96,6 +96,9 @@ macro_rules! sketch_preferences {
             select_hidden_edges: bool = false, PAGE_SKETCH;
             /// Include hidden geometry and a small pointer neighbourhood in Select Other.
             select_other_hidden: bool = true, PAGE_SKETCH;
+            /// How near the pointer must be to an edge or a sketch curve to pick it, in pixels at 100%
+            /// scaling (#42042). Points reach a little further and axes a little less, in proportion.
+            selection_distance: f32 = SELECTION_DISTANCE_DEFAULT, PAGE_SKETCH, accept(SELECTION_DISTANCE);
             /// When true: Shift+click adds without removing; Primary toggles.
             /// When false (default): Shift and Primary both toggle.
             selection_shift_add_only: bool = false, PAGE_SKETCH;
@@ -132,6 +135,10 @@ macro_rules! sketch_preferences {
             /// that component first, so the sketch belongs to it (`sketch.create` `activate_part`,
             /// #10215). Off (the default): the sketch belongs to the active component, as before.
             sketch_face_activates_part: bool = false, PAGE_SKETCH;
+            /// How thick sketch curves are drawn, as a multiple of their usual width, so they can be seen
+            /// on any screen (#12374). 1 (the default) is the width they always had. A curve that is
+            /// selected or under the pointer keeps its margin over the plain one.
+            sketch_line_scale: f32 = 1.0, PAGE_SKETCH, accept(SKETCH_LINE_SCALE);
             /// Use the only straight construction line in the preselection as Mirror's reference.
             sketch_mirror_auto_line: bool = true, PAGE_SKETCH;
             /// Move/Copy Sketch Entities has only its X Distance arrow, and a drawn 3D point clicked gets

@@ -1,1 +1,0 @@
-exchange: an imported edge raised to its proved gap from its trim is given 2e-9 mm more, so a moved copy of the part doesn't fail the check by its rounding (#42762)

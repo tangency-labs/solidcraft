@@ -228,7 +228,10 @@ fn hide(s: &mut Session, p: &Value) -> Result<Value> {
     }
     crate::drawing_view::check_centre_view(s.drawing(HIDE)?, id, "an automatic centre mark exclusion", HIDE)?;
     let at = cad_values::Vec2::new(request.at[0], request.at[1]);
-    let found = crate::drawing_scene::automatic_mark_at(s, id, at, band).map_err(|e| bad(HIDE, e.to_string()))?;
+    let found = crate::drawing_scene::automatic_mark_at(s, id, at, band).map_err(|e| match e {
+        EngineError::BadParams { msg, .. } => bad(HIDE, msg),
+        e => bad(HIDE, e.to_string()),
+    })?;
     let edge = found.map(|mark| mark.reference).ok_or_else(|| bad(HIDE, "no automatic centre mark or line of the view is drawn there"))?;
     let changed = s.edit_drawing(HIDE, |d| {
         let i = d.view_index(id).ok_or_else(|| bad(HIDE, "the drawing has no such view"))?;
@@ -253,7 +256,7 @@ pub(crate) fn start_new_views(d: &mut solidcraft_doc::drawing::Drawing, views: &
     for &id in views {
         let Some(view) = d.view(id) else { continue };
         let readable = view.breaks.is_none()
-            && crate::drawing_view::no_model_edges(view).is_none()
+            && crate::drawing_view::no_model_edges(d, id).is_none()
             && d.resolve_view(id).is_ok()
             && crate::drawing_view::unsupported_centre_view(d, id).is_none();
         let Some(marks) = d.auto_marks_for_new(id).filter(|_| readable) else { continue };

@@ -22,6 +22,9 @@ pub struct Threads;
 impl Workers for Threads {
     #[cfg(not(target_arch = "wasm32"))]
     fn run(&self, count: usize, work: &(dyn Fn() + Sync)) -> bool {
+        // The kernels the caller asks, on its threads too.
+        let kernels = solidcraft_kernel_api::asked::thread_kernels();
+        let work = || kernels.within(work);
         std::thread::scope(|scope| {
             let started: Vec<_> =
                 (0..count).filter_map(|_| std::thread::Builder::new().name("solidcraft-hlr".into()).spawn_scoped(scope, work).ok()).collect();
@@ -147,6 +150,15 @@ pub fn prepare(b: &Brep, opts: &Options) -> Result<Prepared, HlrError> {
     k::prepare(b, &kernel_options(opts)).map_err(error)
 }
 
+/// The body `b` prepared for the silhouettes of `face` alone, with what was prepared of it before
+/// ([`solidcore_ops::hlr::prepare_face`]).
+///
+/// # Errors
+/// As [`prepare`], or a `face` the body does not have.
+pub fn prepare_face(b: &Brep, face: usize, prior: Option<&Prepared>, opts: &Options) -> Result<Prepared, HlrError> {
+    k::prepare_face(b, face, prior, &kernel_options(opts)).map_err(error)
+}
+
 /// [`prepare`], polling `cancel` ([`solidcore_ops::hlr::prepare_cancellable`]).
 ///
 /// # Errors
@@ -263,8 +275,26 @@ pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -
 /// # Errors
 /// As [`silhouettes`].
 pub fn silhouettes_on(def: &Prepared, p: &Placement, view: &View, opts: &Options, workers: &dyn Workers) -> Result<Vec<Silhouette>, HlrError> {
-    let found = k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), &kernel_options(opts), &KernelWorkers(workers)).map_err(error)?;
-    Ok(found.into_iter().map(|s| Silhouette { face: s.face, geometry: s.geometry, accuracy: s.accuracy, points: s.points, exact: s.exact }).collect())
+    k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), &kernel_options(opts), &KernelWorkers(workers)).map(found).map_err(error)
+}
+
+/// [`silhouettes`] for face `face` alone, with the faces on its surface
+/// ([`solidcore_ops::hlr::face_silhouettes_on`]): the others `def` has are not traced.
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn face_silhouettes(def: &Prepared, face: usize, p: &Placement, view: &View, opts: &Options) -> Result<Vec<Silhouette>, HlrError> {
+    k::face_silhouettes_on(def, face, &kernel_placement(p), &kernel_view(view), &kernel_options(opts), &KernelWorkers(&Threads))
+        .map(found)
+        .map_err(error)
+}
+
+/// The kernel's silhouettes as the interface's.
+fn found(silhouettes: Vec<k::Silhouette>) -> Vec<Silhouette> {
+    silhouettes
+        .into_iter()
+        .map(|s| Silhouette { face: s.face, geometry: s.geometry, accuracy: s.accuracy, points: s.points, exact: s.exact })
+        .collect()
 }
 
 /// A curve's accuracy on a view's paper: its deviation scaled as the view scales the curve
@@ -335,5 +365,24 @@ mod tests {
         assert_eq!(got.report.edges, want.report.edges);
         let here = crate::record_reads().sites.into_iter().find(|s| s.file == file!() && s.line == line);
         assert!(here.is_some_and(|s| s.reads == 1), "the read is counted where it was asked");
+    }
+
+    /// A face asked for twice is prepared once, for clones too, and the whole record is used once
+    /// it is made. A mesh body has nothing to prepare.
+    #[test]
+    fn a_face_prepared_for_its_outline_is_kept_until_the_whole_is_made() {
+        use std::sync::Arc;
+        let solid = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let first = solid.outline_prepared_for(0).unwrap();
+        assert!(first.prepared_face(0) && !first.prepared_face(1));
+        assert!(Arc::ptr_eq(&first, &solid.clone().outline_prepared_for(0).unwrap()));
+        let both = solid.outline_prepared_for(1).unwrap();
+        assert!(both.prepared_face(0) && both.prepared_face(1) && !both.prepared_face(2));
+        let whole: *const super::Prepared = solid.outline_prepared().unwrap();
+        assert!(std::ptr::eq(whole, Arc::as_ptr(&solid.outline_prepared_for(2).unwrap())));
+        let corners = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)];
+        let corners = corners.map(|(x, y, z)| solidcore_record::Vec3::new(x, y, z));
+        let mesh = crate::meshbody::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]).unwrap();
+        assert!(mesh.is_mesh() && mesh.outline_prepared_for(0).is_none());
     }
 }

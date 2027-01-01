@@ -297,7 +297,9 @@ fn layered_source_text(entity: Ent, k: f64, bytes: &mut usize) -> Result<Option<
         "MTEXT" => crate::DxfTextRecordKind::MText,
         _ => return Ok(None),
     };
-    let first_anchor_mm = entity.get(10).zip(entity.get(20)).map(|(x, y)| scale_point(Vec2::new(x, y), k));
+    // As the shape's own anchor: a TEXT's point is in its OCS.
+    let side = if matches!(kind, crate::DxfTextRecordKind::Text) && source_import::reversed_x(&entity) { -1.0 } else { 1.0 };
+    let first_anchor_mm = entity.get(10).zip(entity.get(20)).map(|(x, y)| scale_point(Vec2::new(side * x, y), k));
     // Decoder work already charged these bytes; retained payload charges them
     // separately before adopting the record into the returned file.
     let raw_group1 = raw_text_value(&entity)?;
@@ -1554,13 +1556,17 @@ pub fn read_dxf_labels(text: &str) -> Result<Vec<DxfLabel>> {
 }
 
 /// The entities at the top of `file` that a sketch does not take, by DXF type name, with how many
-/// of each.
+/// of each: an INSERT of a block the file does not hold (not defined, or an external reference)
+/// among them.
 fn left_out(file: &DxfFile<DxfShape>) -> Vec<(String, usize)> {
     let mut left_out: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for entity in file.entities() {
-        if let DxfShape::SourceOmitted { kind } = entity.geometry() {
-            *left_out.entry(kind.clone()).or_insert(0) += 1;
-        }
+        let kind = match entity.geometry() {
+            DxfShape::SourceOmitted { kind } => kind,
+            DxfShape::Insert { block, .. } if file.source_block(block).is_none() => "INSERT (missing block)",
+            _ => continue,
+        };
+        *left_out.entry(kind.to_string()).or_insert(0) += 1;
     }
     left_out.into_iter().collect()
 }
@@ -2940,6 +2946,19 @@ mod tests {
         );
     }
 
+    /// An INSERT of a block that is not in the file draws nothing, so it is counted as left out: a
+    /// block never defined, or an external reference, whose geometry is in another file.
+    #[test]
+    fn an_insert_of_a_missing_block_is_counted_as_left_out() {
+        let text = "0~SECTION~2~BLOCKS~0~BLOCK~2~X~70~4~10~0~20~0~1~other.dwg~0~ENDBLK~0~BLOCK~2~E~70~0~10~0~20~0~0~ENDBLK~0~ENDSEC~\
+                    0~SECTION~2~ENTITIES~0~LINE~10~0~20~0~11~1~21~0~0~INSERT~2~X~10~0~20~0~0~INSERT~2~Gone~10~0~20~0~\
+                    0~INSERT~2~E~10~0~20~0~0~ENDSEC~0~EOF~";
+        let (geometry, left_out) = read_dxf_counting(&text.replace('~', "\n")).unwrap();
+        assert_eq!(geometry.len(), 1);
+        // The empty block E is in the file: nothing of it is lost.
+        assert_eq!(left_out, [("INSERT (missing block)".to_string(), 2)]);
+    }
+
     /// An entity whose group 60 is 1 is hidden: it is not drawn, in the drawing or in a block, and
     /// not counted as left out. A hidden polyline takes its vertices with it.
     #[test]
@@ -2955,6 +2974,23 @@ mod tests {
         let block = format!("0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~{}{}0~ENDBLK~0~ENDSEC~", line(0, 0), line(1, 3));
         assert_eq!(read(&block, "0~INSERT~2~B~10~0~20~0~"), shown);
         assert_eq!(read(&block, "0~INSERT~2~B~60~1~10~0~20~0~").0, []);
+    }
+
+    /// A TEXT's point and angle are in its own coordinate system too, an MTEXT's in the world's.
+    #[test]
+    fn sketch_import_places_reversed_ocs_text_in_world_xy() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let placed = |entities: &str| match read(entities).as_slice() {
+            [Geom2::Text { at, angle, .. }] => (at.x, at.y, angle.to_degrees().rem_euclid(360.0)),
+            other => panic!("{other:?}"),
+        };
+        let close = |got: (f64, f64, f64), want: (f64, f64, f64)| {
+            assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9 && (got.2 - want.2).abs() < 1e-9, "{got:?}, not {want:?}");
+        };
+        let reversed = "210~0~220~0~230~-1~";
+        close(placed(&format!("0~TEXT~10~-4~20~2~40~1~1~A~50~30~{reversed}")), (4.0, 2.0, 150.0));
+        close(placed("0~TEXT~10~-4~20~2~40~1~1~A~50~30~230~1~"), (-4.0, 2.0, 30.0));
+        close(placed(&format!("0~MTEXT~10~-4~20~2~40~1~1~A~{reversed}")), (-4.0, 2.0, 0.0));
     }
 
     /// The same reversed Z axis on the other entities that have one. An old-style polyline's

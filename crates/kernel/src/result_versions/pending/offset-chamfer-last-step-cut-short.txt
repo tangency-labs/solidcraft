@@ -1,1 +1,0 @@
-offset: a chamfer put back after a face move, whose last step along a rim is cut short at the edge of a face, keeps its size all along, where it could come out too large (#42199)

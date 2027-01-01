@@ -63,6 +63,7 @@ use crate::geom::context::{MarkLock, ALL_MARKS};
 use crate::heal::face_props::{HealerOpType, LoopObject, MixedLinkType, PropStage, SS_NONE};
 use crate::kernel::Kernel;
 use crate::math::BIG_DOUBLE;
+use crate::query::face::p2::CurveOnClassifyCache;
 use crate::topology::edge::NotifyEnv;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face_p2;
@@ -620,6 +621,9 @@ impl<O: LoopObject> HealData<O> {
 
         // Get AfterSplitEdges FaceProperties - run iter backwards because a face might
         // be removed from list
+        // One copy of the B-rep for the lazy queries of every face, for as long as the faces
+        // write only vertex/face gaps.
+        let mut cache = CurveOnClassifyCache::default();
         let mut ii = n;
         while ii > self.old_face_cnt {
             let id = tgt(&self.tgt_face_props, ii - 1)?;
@@ -650,13 +654,14 @@ impl<O: LoopObject> HealData<O> {
                     return Err(no_face());
                 };
                 let face_index = p.face_index;
-                let rtn = p.set_props_with_query_gaps(
+                let rtn = p.set_props_with_cache(
                     k,
                     b,
                     PropStage::Stage3,
                     face,
                     face_index,
                     done_heal_op,
+                    &mut cache,
                 );
 
                 match rtn {
@@ -884,6 +889,7 @@ fn no_face() -> SolidError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::heal::face_props::FaceProps;
     use crate::intersect::point_class::{ClassObject, ClassObjectKind};
     use crate::topology::{Face, LoopId, ShellId};
 
@@ -1006,6 +1012,110 @@ mod tests {
         // propagates (only the SmStatus failures are ignored)
         let r = h.make_uv_trim_curves(&k, &mut b, true, HealerOpType::MakeUvtrimcurves);
         assert!(matches!(r, Err(SolidError::NotFound { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn healing_a_trimmed_box_shares_one_classification_snapshot() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 3.0, 4.0, 5.0).unwrap();
+        k.work_counters.reset();
+        api_heal_brep(&mut k, Some(&mut b)).unwrap();
+        assert_eq!(b.face_list().len(), 6);
+        assert_eq!(k.work_counters.classification_snapshots(), 1);
+    }
+
+    /// A pass on one shared snapshot leaves what a pass with a new copy for each face leaves,
+    /// on a body with planes, periodic faces and holes. Half of its trims are missing, so some
+    /// faces make trims (their snapshot is not kept) and others write only gaps (theirs is).
+    #[test]
+    fn a_shared_snapshot_heals_as_a_new_copy_for_each_face_does() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::topology::brep::p1::HealLoopHandle;
+
+        // (each pass on a body and kernel of its own: a copy would share the surfaces' caches)
+        let pass = |shared: bool| {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 40.0, 30.0, 10.0).unwrap();
+            for x in [10.0, 25.0] {
+                let hole = create_cylinder(&mut k, Point3::new(x, 15.0, -1.0), 4.0, 12.0).unwrap();
+                b = boolean_difference(&mut k, b, hole).unwrap();
+            }
+            let vertexuses: Vec<_> = b.vertexuses().ids().collect();
+            for vu in vertexuses {
+                b.vertexuse_mut(vu).unwrap().vertex_face_gap.reset();
+            }
+            let trims: Vec<_> = b.edgeuses().ids().collect();
+            for &eu in trims.iter().skip(trims.len() / 2) {
+                b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+            }
+            let faces: Vec<_> = b.faces().ids().collect();
+            let mut props: Vec<FaceProps<HealLoopHandle>> = Vec::new();
+            for (i, &f) in faces.iter().enumerate() {
+                let mut p = FaceProps::for_face(f, i as u64);
+                p.set_props_with_query_gaps(
+                    &k,
+                    &mut b,
+                    PropStage::Stage2,
+                    f,
+                    i as u64,
+                    HealerOpType::All,
+                )
+                .unwrap();
+                props.push(p);
+            }
+            k.work_counters.reset();
+            let mut cache = CurveOnClassifyCache::default();
+            for (i, &f) in faces.iter().enumerate() {
+                if !shared {
+                    cache = CurveOnClassifyCache::default();
+                }
+                props[i]
+                    .set_props_with_cache(
+                        &k,
+                        &mut b,
+                        PropStage::Stage3,
+                        f,
+                        i as u64,
+                        HealerOpType::All,
+                        &mut cache,
+                    )
+                    .unwrap();
+            }
+            let left = (
+                b.vertexuses()
+                    .iter()
+                    .map(|(id, vu)| (id, vu.vertex_face_gap))
+                    .collect::<Vec<_>>(),
+                b.edgeuses()
+                    .iter()
+                    .map(|(id, eu)| (id, eu.max_edge_face_gap, format!("{:?}", eu.uv_trim_curve)))
+                    .collect::<Vec<_>>(),
+                b.edges()
+                    .iter()
+                    .map(|(id, e)| (id, e.tolerance))
+                    .collect::<Vec<_>>(),
+                b.vertices()
+                    .iter()
+                    .map(|(id, v)| (id, v.tolerance))
+                    .collect::<Vec<_>>(),
+            );
+            let copies = k.work_counters.classification_snapshots();
+            (left, format!("{props:?}"), copies, faces.len() as u64)
+        };
+        let (shared, shared_props, shared_copies, faces) = pass(true);
+        let (fresh, fresh_props, fresh_copies, _) = pass(false);
+        assert_eq!(shared, fresh);
+        assert_eq!(shared_props, fresh_props);
+        assert_eq!(fresh_copies, faces);
+        assert!(
+            1 < shared_copies && shared_copies < fresh_copies,
+            "{shared_copies} copies for {faces} faces"
+        );
     }
 
     #[test]
