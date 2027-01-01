@@ -1956,8 +1956,9 @@ impl ClosedLedges {
 
 /// Not upstream (tangency-labs/solidcraft#36820): whether a shell takes the pieces of an open dome's
 /// rim that goes all the way round for one rim, and joins the pieces of the dome on a sphere made
-/// exact to its poles, and whether either changed what it did. Only a shell asks for it: one that is
-/// refused where one did is made again without them.
+/// exact to its poles, and (#46125) takes a split whose other side is closed for an end of the rim,
+/// and whether any of these changed what it did. Only a shell asks for it: one that is refused where
+/// one did is made again without them.
 #[derive(Debug, Default)]
 pub struct WholeRims {
     taken: Cell<bool>,

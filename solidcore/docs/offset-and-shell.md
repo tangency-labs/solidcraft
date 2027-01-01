@@ -1765,6 +1765,15 @@ the answer, its refusal too: the ways tried next in `thin_features.rs` hang on t
 `a_bore_on_the_split_of_a_dome_is_shelled_as_with_its_halves_apart`,
 `solidcore-ops/src/offset/tests.rs`).
 
+Where only some of a split dome's pieces are open, the split is a side of the open piece's strip,
+beside which the dome goes on as a wall. The open piece holds the strip where that side runs from
+the rim to past the crossing, which is asked of the wall's offset: the side's two ends lie on
+different sides of it (`parted_by_the_offset`, `reach/opening_sides.rs`). The straight distance says
+less. The top of a half ball is r from its rim and the crossing sqrt(2 r t), so from t = r / 2 on the
+top reads as nearer, though it lies above. The side may start at any piece of the rim, as a seam of
+the wall parts it too (`one_open_half_of_a_split_dome_keeps_its_rim`). This too is asked for under
+`Kernel::whole_rims`, and a shell it gets refused is made again without.
+
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
 the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps
