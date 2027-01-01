@@ -1029,7 +1029,7 @@ const TOLERANCE_42861: f64 = 2e-5;
 /// `body` is a valid solid whose volume is `want` within its tolerance over `area`, an upper bound on the area of its
 /// cavity's revolved wall (the offset surface, the one surface made within the tolerance). The bound is what the
 /// tolerance allows, about 3.8e-3 mm^3 at the largest area here; the errors measured are far under it: 9.1e-6 (the
-/// hourglass cut at 28 and 29) and 3e-10 (the stem).
+/// hourglass cut at 28 and 29), 5e-6 (the dome) and 3e-10 (the stem).
 fn assert_volume_42861(what: &str, body: &Body, want: f64, area: f64) {
     assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
     let t = body.tolerance();
@@ -1115,4 +1115,31 @@ fn issue_42861_a_stem_thinner_than_the_wall_is_decided_after_the_merge() {
     let waisted = pin_42861(1.0, 1.0 / 15.0);
     let refused = shell(&waisted, &[Vec3::new(3.0, 1.0, 0.0)], 0.55).unwrap_err().to_string();
     assert!(refused.contains("could not tell whether"), "{refused}");
+}
+
+/// #42861's dome: the cubic Bezier (0, 10), (4, 10), (10, 4), (10, 0), from the axis (square to it, the pole) out to
+/// the rim, closed by the flat bottom z = 0 and the axis, revolved whole. Its least radius of curvature is 4, at the pole.
+fn dome_42861() -> Body {
+    let p = Vec2::new;
+    let segs = vec![
+        Seg2::Cubic { p0: p(0.0, 10.0), p1: p(4.0, 10.0), p2: p(10.0, 4.0), p3: p(10.0, 0.0) },
+        Seg2::Line { a: p(10.0, 0.0), b: Vec2::ZERO },
+        Seg2::Line { a: Vec2::ZERO, b: p(0.0, 10.0) },
+    ];
+    let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+    let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    build::revolve_whole_sides(&plane, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI, &|_, _| false).unwrap().pop().unwrap()
+}
+
+#[test]
+fn issue_42861_a_dome_shelled_from_its_pole_keeps_no_stretch_behind_the_axis() {
+    // shelled 2, under the least radius: the offset of the wall starts on the axis at the pole and leaves it at once, so
+    // the decision after the merge finds nothing behind the axis and the shell builds, with the bottom open and closed
+    // (as on main). Closed forms: the solid of revolution less the cavity, pi r^2 integrated along the profile and its
+    // offset by 2 (Gauss-Legendre, 20 points on 256 pieces); the cavity's revolved wall has an area of 357.800 and 254.949
+    let dome = dome_42861();
+    let open = shell(&dome, &[Vec3::new(3.0, 1.0, 0.0)], 2.0).unwrap();
+    assert_volume_42861("dome, bottom open", &open, 922.9850027244, 358.0);
+    let closed = shell(&dome, &[], 2.0).unwrap();
+    assert_volume_42861("dome, closed", &closed, 1303.5724228572, 255.0);
 }
