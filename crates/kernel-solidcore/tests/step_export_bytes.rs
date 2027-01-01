@@ -209,8 +209,15 @@ const NO_READ_BACK: &[&str] = &[];
 /// (0.9999999999999999, 0, 0) where it was exactly (1, 0, 0), a direction the writer had shared, so
 /// the text has one `DIRECTION` more and later entities move up by one. Every other line is the
 /// same text after that renumbering.
+///
 /// On this branch, `ring_arc_spline_10_digits.step` moves the same way with that change: 3
 /// `DIRECTION` lines, by at most 3.4e-16 a number.
+///
+/// Two balls with holes across their sphere's seam, `ball_through_hole_seams_in_two_and_three_edges.step`
+/// and `ball_two_holes_one_touching_the_seam.step`, move with #38427: the ball's face is written with
+/// a point at a pole and one boundary for each hole, where one boundary ran along the seam. The first
+/// moves with the `DIRECTION` lines above as well.
+///
 /// Four `tests/step-regressions` exports move with #36256, which proves an imported edge's gap from
 /// its trim by the composed bound where it was bisected. Measured as the exports' text with and
 /// without it, only line #8, the uncertainty (the widest tolerance, set from that gap), differs:
@@ -296,9 +303,9 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
     ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "8fa9511808789055"),
     ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "70d1d86a6bbc4119"),
-    ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "e02234a4dded18ac"),
+    ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "1f95500ef085d9de"),
     ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "18c3e31df9171ff2"),
-    ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "2f0c71cd65267387"),
+    ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "dd0b51919e32acc0"),
     ("tests/step-regressions/bar_side_hole_swept_walls.step", "95f94f77dd41b72f"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),

@@ -143,6 +143,7 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.socket_reach",
     "inspect.surface_types",
     "inspect.thickness",
+    "inspect.weld_check",
     "inspect.zebra",
     "joint.as_built",
     "joint.cam",
@@ -443,6 +444,7 @@ pub const DOCUMENTED: &[&str] = &[
     "view.tool",
     "view.visual_style",
     "weld.create",
+    "weld.part.place",
 ];
 
 /// The example pictures, by command id (sorted): original SVGs on the icon grid in

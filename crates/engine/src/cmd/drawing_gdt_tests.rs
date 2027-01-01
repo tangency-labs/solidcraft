@@ -486,6 +486,70 @@ fn a_bosss_rim_and_a_blind_holes_rim_are_their_axes() {
     }
 }
 
+/// A frame on the sheet writes its tolerance with the drawing's decimal mark, as the dimensions beside it do,
+/// and the open sheet draws it again when the mark or the units change. A drawing that prints as it was saved
+/// keeps the point. The record keeps the number it was given.
+#[test]
+fn a_frames_tolerance_has_the_drawings_decimal_mark() {
+    // The mark changes the general tolerances in a title block too, which draw the sheet again by themselves.
+    // Without a block the frame is all that changes.
+    for title_block in [true, false] {
+        a_frame_follows_the_decimal_mark(title_block);
+    }
+}
+
+fn a_frame_follows_the_decimal_mark(title_block: bool) {
+    use solidcraft_geom::paper::{Item, ObjectKind, Scene};
+    let (mut s, view, top, _) = fixture();
+    if !title_block {
+        s.edit_drawing("test", |d| {
+            let sheet = std::sync::Arc::make_mut(&mut d.sheets[0]);
+            sheet.title_block = None;
+            sheet.title_block_overrides.clear();
+            Ok(())
+        })
+        .unwrap();
+    }
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+    let frame = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
+    run(&mut s, FRAME_ADD, frame);
+    let frame_of =
+        |scene: &Scene| -> Vec<Item> { scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn").items.clone() };
+    // On the sheet as built, and on the open sheet once nothing on it waits.
+    let drawn = |s: &mut Session| -> Vec<Item> {
+        let d = s.drawing("test").unwrap().clone();
+        let sheet = d.sheets[0].id;
+        let mut open = crate::drawing_scene::extract(s, sheet).unwrap();
+        while crate::drawing_scene::step(s) || open.waiting_for_fonts {
+            open = crate::drawing_scene::extract(s, sheet).unwrap();
+        }
+        let open = frame_of(&crate::drawing_scene::extract(s, sheet).unwrap().scene);
+        assert_eq!(
+            open,
+            frame_of(&crate::drawing_scene::build(s, &d, sheet).unwrap().scene),
+            "title block {title_block}: the open sheet is the built one"
+        );
+        open
+    };
+    let point = drawn(&mut s);
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    assert_eq!(drawn(&mut s), point, "a point, as before");
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    let comma = drawn(&mut s);
+    // A comma is the point with a tail: one stroke more.
+    assert_eq!(comma.len(), point.len() + 1);
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(drawn(&mut s), point, "a drawing that prints as it was saved");
+    assert_eq!(s.drawing("test").unwrap().feature_frames[0].zone.value_mm, 0.05);
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    assert_ne!(drawn(&mut s), point, "0.002 in");
+}
+
 /// A frame on a hole's axis whose hole is cut open stays, needing attention, and its leader goes:
 /// it points at nothing it controls. Its rim is still there, whole.
 #[test]
@@ -509,7 +573,8 @@ fn a_frame_on_an_axis_whose_hole_is_cut_open_keeps_its_box_without_a_leader() {
         let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
         let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn");
         let f = d.feature_frame(id).unwrap();
-        let layout = crate::drawing_scene::gdt::frame_items_in(&f.frame(d.gdt_standard_in_use()), s.doc.drawing_units(&d)).unwrap();
+        let layout =
+            crate::drawing_scene::gdt::frame_items_in(&f.frame(d.gdt_standard_in_use()), s.doc.drawing_units(&d), d.decimal_marker()).unwrap();
         assert!(group.items.len() >= layout.items.len(), "the frame's box is drawn whole");
         let leader = &group.items[layout.items.len()..];
         let arrow = leader.iter().any(|i| matches!(i, Item::Fill { .. })) && leader.iter().any(|i| matches!(i, Item::Stroke { .. }));
@@ -6260,10 +6325,15 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     // Weld symbols are a kind of the folder too (RFC 0025 §4.6), so their key is taken.
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/welds"));
-    // and so is one weld's symbol, by its weld's id (W87)
-    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds/3"], "visible": false}));
-    assert!(s.folder_hidden("c0/annotations/welds/3"));
-    let wrong = ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames", "c0/annotations/welds/x", "c0/annotations/frames/3"];
+    // One weld's symbol goes by weld.symbol.visibility, its beads by a key of the Welds folder (W124).
+    let wrong = [
+        "c0/annotations/widgets",
+        "c0/annotations/frames/x",
+        "o:4/annotations/frames",
+        "c0/annotations/welds/x",
+        "c0/annotations/frames/3",
+        "c0/welds/x",
+    ];
     for key in wrong {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
     }

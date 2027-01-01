@@ -219,7 +219,7 @@ use crate::geom::global_solver::{
 };
 use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::solution_array::{ParameterDomains, Solution, SolutionObject, SolutionType};
-use crate::geom::tol::{xsect_tol_3d, zone_tol_3d, SmallTopoType};
+use crate::geom::tol::{contact_tol_3d, xsect_tol_3d, zone_tol_3d, SmallTopoType};
 use crate::geom::tree::{AuxDataType, NodeData, Tree, TreeNode};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{acos, Point3, Vec3};
@@ -4954,7 +4954,10 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// stretch beside it, where faces no farther apart than the limit read as lying on each other.
     /// Such a dip is noted, and is one solution unless the kernel's readings take thin dips
     /// ([`crate::kernel::ContactReadings::taking_thin_dips`]): an operation that fails with it as
-    /// one contact is done again with it as two crossings.
+    /// one contact is done again with it as two crossings. So is one with no reading past the
+    /// limit but one past the contact tolerance ([`contact_tol_3d`]): two bodies touch within
+    /// that and no farther, and at a depth of the limit itself no reading can pass it
+    /// (tangency-labs/solidcraft#34750).
     ///
     /// On a closed curve two crossings either side of its ends have parameters a whole interval
     /// apart and are never called identical, so the way between them never runs through the
@@ -4973,8 +4976,10 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
         };
         let (k, normal) = (self.kernel, self.opt(0)?);
         let bound = xsect_tol_3d(k, SmallTopoType::NormalSize).max(self.base.tolerance_3d);
+        let touch = contact_tol_3d(k).max(self.base.tolerance_3d);
         let (t1, t2) = (sol1.start.param(0)?, sol2.start.param(0)?);
         let mut past = 0;
+        let mut apart = false;
         for f in AT {
             let t = t1 + (t2 - t1) * f;
             let Some(point) = ignored(curve.evaluate_point(k, t))? else {
@@ -4992,8 +4997,9 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
             let along = normal.x.abs() + normal.y.abs() + normal.z.abs();
             let rounding = (error * along + gamma(4) * terms) * (1.0 + gamma(8));
             past += usize::from(gap.is_finite() && gap > bound + rounding);
+            apart |= gap.is_finite() && gap > touch + rounding;
         }
-        if (1..AT.len()).contains(&past) {
+        if apart && past < AT.len() {
             let readings = k.contact_readings();
             readings.note_thin_dip();
             return Ok(readings.takes_thin_dips());

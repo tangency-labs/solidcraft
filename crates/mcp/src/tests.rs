@@ -3122,6 +3122,26 @@ fn batch_report_sees_holes_moved_apart_symmetrically() {
     assert!(iyy("after") < iyy("before"), "the holes moved out: {report}");
 }
 
+/// The same symmetric edit with `delta`: the body is listed for its inertia alone. A step that
+/// rebuilds it where it was lists nothing.
+#[test]
+fn execute_delta_sees_holes_moved_apart_symmetrically() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "s", "value": "20 mm"}));
+    let hole = |x: &str| json!({"command": "solid.hole", "params": {"position": [x, "15 mm", "10 mm"], "diameter": 5, "depth": 10}});
+    let box_ = json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}});
+    tool(&mut s, "batch", json!({"commands": [box_, hole("20 mm - s / 2"), hole("20 mm + s / 2")]}));
+    let mut widen = |to: &str| {
+        let params = json!({"name": "s", "expression": to});
+        tool(&mut s, "execute", json!({"command": "parameters.change", "params": params, "delta": true}))
+    };
+    let r = widen("26 mm");
+    let changed = &r["delta"]["bodies"]["changed"];
+    assert_eq!(changed, &json!([{"name": "Body1", "inertia_changed": true}]), "{r}");
+    let r = widen("13 mm * 2");
+    assert_eq!(r["delta"]["bodies"]["changed"], json!([]), "{r}");
+}
+
 /// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
 /// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
 /// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
@@ -13688,8 +13708,16 @@ fn run_script_dry_run_refuses_every_command_that_writes_a_file() {
                 || crate::tools::dry_run_refusal(id, Some(&with_path)).is_some()
         })
         .collect();
-    for id in ["drawing.export", "drawing.print", "drawing.template.save", "drawing.save_file", "frame.export_cope_dxf", "render.start", "file.save"]
-    {
+    for id in [
+        "drawing.export",
+        "drawing.print",
+        "drawing.template.save",
+        "drawing.save_file",
+        "frame.export_cope_dxf",
+        "render.start",
+        "file.save",
+        "weld.library.delete",
+    ] {
         assert!(writers.contains(&id), "{id} is not seen as writing a file");
     }
     let mut s = server();

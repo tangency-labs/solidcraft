@@ -2427,12 +2427,14 @@ impl Annotation {
     /// Whether what it shows reads the document as well as the model, so it is read again after any
     /// change to it: a dimension that follows a sketch dimension reads its tolerance and role, a note's
     /// text with a field reads the drawing's and the design's fields, a hardware callout's its
-    /// drawing's unit and language, and a
-    /// balloon's number its parts list and the design's parts.
+    /// drawing's unit and language, a joint its drawing's language and a balloon its parts list and
+    /// the design's parts.
     fn reads_document(&self) -> bool {
         match self {
             Annotation::Dimension(dimension) => dimension.tolerance_from.is_some(),
-            Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
+            Annotation::Note(note, _) => {
+                note.hardware.is_some() || note.joint.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. }))
+            }
             Annotation::Balloon(_) => true,
         }
     }
@@ -2449,6 +2451,8 @@ struct Lettering {
     /// The second unit its dimensions' lengths show (#22084).
     alternate_unit: Option<solidcraft_doc::display_units::AlternateUnit>,
     number: solidcraft_doc::display_units::NumberFormat,
+    /// The decimal mark of its tolerances and frames ([`Drawing::decimal_marker`]).
+    marker: solidcraft_doc::display_units::DecimalMarker,
     language: String,
     font: String,
     text_direction: crate::drawing_dimension_paper::TextDirection,
@@ -2466,6 +2470,7 @@ impl Lettering {
             show_units: d.show_units,
             alternate_unit: d.alternate_unit.clone(),
             number: d.dimension_number_format(units),
+            marker: d.decimal_marker(),
             language: d.language.clone(),
             font: d.font.clone(),
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
@@ -3455,11 +3460,23 @@ fn drawn_notes(
     notes.iter().enumerate().map(|(at, note)| one(at, note, &mut tree)).collect()
 }
 
+/// The same callout for inspection, preview and plot. A joint uses words, without a standard symbol.
+pub(crate) fn callout_text(s: &Session, d: &Drawing, note: &Note) -> Option<String> {
+    use solidcraft_doc::drawing::note::JointKind;
+    let Some(kind) = note.joint else { return crate::drawing_hardware_callout::text(s, d, note) };
+    let [Part::Text(reference)] = note.content.0.as_slice() else { return None };
+    let id = match kind {
+        JointKind::Folded => "drawing.paper.callout.folded_seam",
+        JointKind::Pressed => "drawing.paper.callout.pressed_joint",
+    };
+    Some(format!("{} {reference}", crate::paper_words::word(d.words_language(), id)))
+}
+
 /// What `note` of `d` says on its sheet now, as the sheet sets it: a hardware callout what its hole's
 /// record says now on `from`, the design its view draws (lost, the text it had); any other note its
 /// content, its fields read for its sheet.
 fn note_text(s: &Session, from: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
-    crate::drawing_hardware_callout::text(from, d, note).unwrap_or_else(|| {
+    callout_text(from, d, note).unwrap_or_else(|| {
         d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
     })
 }
@@ -6228,6 +6245,8 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
             if !last.pending
                 && !pending
                 && (inputs.welds.is_empty() || last.lettering == lettering)
+                // A frame writes its tolerance in the drawing's units, with its decimal mark.
+                && (inputs.frames.is_empty() || (last.lettering.units == lettering.units && last.lettering.marker == lettering.marker))
                 && last.inputs == inputs
                 && last.cells == cells
                 // The block's text whole: a label's words or a date's hint can change with no cell's value.

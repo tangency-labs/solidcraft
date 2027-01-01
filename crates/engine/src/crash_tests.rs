@@ -1269,6 +1269,31 @@ fn startup_steps_survive_a_rebase_and_running_ends_startup() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// An old weld library given as a text may hold welders' certificates: nothing of them stands in the journal.
+#[test]
+fn an_old_weld_library_given_as_text_leaves_no_certificate_in_the_journal() {
+    use std::io::{Read, Seek, SeekFrom};
+    let d = fresh_dir("old-certificates");
+    fs::create_dir_all(d.join("sessions")).unwrap();
+    let mut j = Journal::open(&d, &build(), now());
+    let library = json!({"certificates": [{"welder_id": "W-07", "certificate_no": "C-1", "name": "Example Welder"}]});
+    j.run("solid.box", &json!({"length": 1, "name": "Welder cart"}));
+    j.done(&Ok(()), true);
+    j.run("weld.library.import", &json!({"text": library.to_string()}));
+    let mut file = j.file.as_ref().unwrap().try_clone().unwrap();
+    let mut text = String::new();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.read_to_string(&mut text).unwrap();
+    assert!(text.contains("Welder cart") && text.contains("weld.library.import"), "{text}");
+    assert_eq!(text.matches("params_omitted").count(), 1, "{text}");
+    for word in ["W-07", "C-1", "Example Welder"] {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
+    drop(file);
+    drop(j);
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_journal_reads_back_its_base_commands_and_the_one_in_flight() {
     let d = fresh_dir("journal");

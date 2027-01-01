@@ -437,6 +437,8 @@ fn case_grants(manifest: &Manifest, approval: &str, tests: &Path, work: &Path, c
     }
     let grants = Grants {
         package_hash: Some(approval.to_string()),
+        // What the install review would approve for namespace patterns.
+        commands: (!runtime.command_patterns.is_empty()).then(|| runtime.commands.clone()),
         command_groups: wanted.command_groups.clone(),
         folders,
         fuel: wanted.fuel,

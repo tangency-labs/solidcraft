@@ -83,6 +83,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIALOG_OK_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::DialogOkResult>)
         .params("Runs OK in the feature dialog open in the app, as Enter does; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
+    CommandSpec::new("ui.dialog_apply", "Dialog Apply", crate::checked!("ui.dialog_apply", dialog_apply))
+        .icon("finish")
+        .noundo()
+        .doc_only()
+        .contract(&DIALOG_APPLY_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::edit::DialogApplyResult>)
+        .params("Runs Apply in the feature dialog open in the app, which stays open for the next feature; bind it to a key in Preferences. Only the app has a dialog: called here it is refused, and changes nothing"),
     CommandSpec::new("edit.undo", "Undo", crate::checked!("edit.undo", undo))
         .any_part()
         .icon("undo")
@@ -317,6 +324,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BOUNDARY_CONTRACT)
         .output(output_schema_for::<crate::schema::select::BoundaryResult>)
         .params("body?: world body name, faces?: face indices of it (default: the selected faces, else the last selected body), holes?: bool, add?: bool → selects the edges that bound exactly one face of the set (exact topology), outer loops only unless holes (a hole: a walk of the faces' inner loops only); a body alone gives its free edges → selected, body, edges, loops, holes_left"),
+    CommandSpec::new("select.tangent_faces", "Select Tangent Faces", crate::checked!("select.tangent_faces", select_tangent_faces))
+        .icon("select")
+        .noundo()
+        .contract(&TANGENT_FACES_CONTRACT)
+        .output(output_schema_for::<crate::schema::select::TangentFacesResult>)
+        .params("body?: world body name and faces?: face indices of it, together (default: the selected faces), add?: bool → selects those faces and every face that runs on from them smoothly, across edges whose two faces meet tangentially all along (exact surfaces), stopping at sharp edges → selected, body, faces, undecided_edges? (edges it stopped at because the kernel could not tell whether they are smooth: the run may go on past them)"),
+    CommandSpec::new("select.region", "Select Region", crate::checked!("select.region", select_region))
+        .icon("select")
+        .noundo()
+        .contract(&REGION_CONTRACT)
+        .output(output_schema_for::<crate::schema::select::TangentFacesResult>)
+        .params("body?: world body name and faces?: face indices of it, together (default: the selected faces), add?: bool → selects those faces and every face reached from them across edges where the surface turns by less than 40° all along (exact surfaces), stopping at harsher edges: the whole inside or outside of a shell with a square rim → selected, body, faces, undecided_edges? (edges it stopped at because the kernel could not tell how far the surface turns there: the region may go on past them)"),
     CommandSpec::new("select.clear", "Clear Selection", crate::checked!("select.clear", select_clear))
         .for_viewing()
         .any_part()
@@ -410,6 +429,8 @@ pub static COMMANDS: &[CommandSpec] = &[
 const SELECT_SET_CONTRACT: TypedContract<SelectSetParams> = TypedContract::new();
 const SELECT_FILTER_CONTRACT: TypedContract<SelectFilterParams> = TypedContract::new();
 const BOUNDARY_CONTRACT: TypedContract<crate::schema::select::BoundaryParams> = TypedContract::new();
+const TANGENT_FACES_CONTRACT: TypedContract<crate::schema::select::TangentFacesParams> = TypedContract::new();
+const REGION_CONTRACT: TypedContract<crate::schema::select::RegionParams> = TypedContract::new();
 const SELECT_CLEAR_CONTRACT: TypedContract<SelectClearParams> = TypedContract::new();
 const SELECT_ALL_CONTRACT: TypedContract<SelectAllParams> = TypedContract::new();
 const SELECT_INVERT_CONTRACT: TypedContract<SelectInvertParams> = TypedContract::new();
@@ -542,6 +563,16 @@ fn toggle_visibility(_s: &mut Session, _p: &Value) -> Result<Value> {
     Err(EngineError::Other("ui.toggle_visibility acts on the app's selection; use browser.visibility in a headless session".into()))
 }
 
+const DIALOG_APPLY_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogApplyParams> = crate::schema::TypedContract::new();
+
+/// Dialog Apply (#24180) runs Apply in the app's open dialog, as [`dialog_ok`] runs OK: the app does so in
+/// `SolveApp::start` and it never reaches this.
+fn dialog_apply(_s: &mut Session, _p: &Value) -> Result<Value> {
+    Err(EngineError::Other(
+        "ui.dialog_apply runs Apply in the dialog open in the app; a headless session has no dialog: run the dialog's command itself".into(),
+    ))
+}
+
 const DIALOG_OK_CONTRACT: crate::schema::TypedContract<crate::schema::edit::DialogOkParams> = crate::schema::TypedContract::new();
 
 /// Dialog OK (#17416) confirms the app's open dialog, which only the app has: it does so in
@@ -600,6 +631,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
     // undoing it again) takes the results it has.
     let was = Snapshot {
+        plugin_owner: snap.plugin_owner.clone(),
         id: snap.id,
         part: snap.part,
         numbers: snap.numbers.clone(),
@@ -966,7 +998,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.marker.is_some() || s.deferred_dirty() {
         s.flush_deferred_edits_checked()?;
     }
-    let defer = s.defers_edit_refresh() && s.doc.marker.is_none();
+    let defer = s.defers_change_refresh() && s.doc.marker.is_none();
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
@@ -1011,6 +1043,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     for jid in cleanup_capture_position_bases(s.doc_mut(), &removed_capture_joints) {
         s.pending_joint_bases.remove(&jid);
     }
+    s.doc_mut().keep_placed(&placed_doc, &gone_ids);
     if !folders.is_empty() {
         s.doc_mut().timeline_groups.retain(|group| !folders.contains(&group.id));
         let gone_folders: Vec<ObjectId> = folders.iter().copied().collect();
@@ -1851,6 +1884,14 @@ fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<BodyNamePins> {
             Some((f.id, made(f), state.pattern_left_out(f.id).to_vec(), state.pattern_body_layout(f.id).cloned()))
         })
         .collect()
+}
+
+/// The names of the bodies feature `id` makes now, and the name slots it leaves empty.
+fn names_and_empty_slots(s: &Session, id: u64) -> (Vec<String>, Vec<usize>) {
+    let built = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped);
+    let made =
+        |r: &solidcraft_doc::FeatureResult| r.state.bodies.iter().filter(|b| b.feature == id && !b.kept_removed).map(|b| b.name.clone()).collect();
+    built.map(|r| (made(r), r.state.pattern_left_out(id).to_vec())).unwrap_or_default()
 }
 
 /// Whether an edit of the pattern `f` finds the names of its copies stored by their places
@@ -3779,6 +3820,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         nf.keep_pattern_names_with_sources(old);
     }
+    // Names the edit gives are those of the picks it gives.
+    if f.names_by_pick && set.get("body_names").is_none() && !nf.keeps_places_of_picks(&f) {
+        s.flush_deferred_edits();
+        let (made, left_out) = names_and_empty_slots(s, id);
+        nf.close_empty_pick_slots(&f, &made, &left_out, false);
+    }
     // Before the names: a point that keeps or loses its reference names a face or not.
     keep_object_refs(
         &f,
@@ -3992,6 +4039,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    refuse_later_face_plane(&s.doc, &f, &nf.kind, cmd)?;
     let worked = super::working_features(s);
     let old_pattern_occurrences = match &f.kind {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
@@ -4060,6 +4108,40 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// Refuses an edit of `old` into `new` that puts a feature on a plane on a body's face that comes
+/// after it in the timeline: it would be built where the plane was saved and stay there, not follow
+/// the plane. That is `old` itself, or, where `old` is a plane that now stands on a face, what uses
+/// it and comes before it. What a saved design has on such a plane already is not refused, so the
+/// rest of that feature can be edited.
+fn refuse_later_face_plane(doc: &Document, old: &Feature, new: &FeatureKind, cmd: &str) -> Result<()> {
+    let had = old.kind.referenced_features();
+    let picked = new.referenced_features().into_iter().filter(|used| !had.contains(used)).collect();
+    if let Some(plane) = doc.later_face_plane(picked, old.id) {
+        return Err(bad(cmd, format!("{plane} comes after {0} in the timeline and is on a face: move {0} after it first", old.name)));
+    }
+    if !matches!(new, FeatureKind::ConstructionPlane { .. }) {
+        return Ok(());
+    }
+    let mut edited = doc.clone();
+    if let Some(plane) = edited.feature_mut(old.id) {
+        plane.kind = new.clone();
+    }
+    for user in doc.features.iter().take_while(|f| f.id != old.id) {
+        let mut used = user.kind.referenced_features();
+        used.retain(|plane| doc.later_face_plane(vec![*plane], user.id).is_none());
+        if let Some(plane) = edited.later_face_plane(used, user.id) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{0} uses {1}, and {plane}, which would be on a face, comes after {0} in the timeline: move {0} after it first",
+                    user.name, old.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 type ConvertedBlend = (BlendTarget, BlendTarget, FeatureKind, Vec<String>);
@@ -4295,7 +4377,7 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
 
 /// The chord an edge pick reads a body's edges at: two thousandths of its size, at least 1 µm, as
 /// Fillet's edge picks read them.
-fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
+pub(super) fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
     (b.body.size() * 2e-3).max(1e-3)
 }
 
@@ -5071,6 +5153,84 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
     reply(CMD, result)
 }
 
+/// The most the surface may turn across an edge that `select.region` goes on past, in radians
+/// (40°): wide enough for walls that meet a few degrees off smooth and for shallow creases, and
+/// short of a 45° chamfer and of a square rim, which end the region.
+const REGION_TURN: f64 = 40.0 * std::f64::consts::PI / 180.0;
+
+/// `select.tangent_faces`: a set of faces with every face that runs on from them smoothly, on the
+/// body's exact surfaces (#18097). See [`crate::schema::select::TangentFacesParams`].
+fn select_tangent_faces(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.tangent_faces";
+    let request: crate::schema::select::TangentFacesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    select_face_run(s, CMD, (request.body, request.faces), request.add, solidcraft_geom::TANGENT_CHAIN)
+}
+
+/// `select.region`: as [`select_tangent_faces`], going on past creases up to [`REGION_TURN`]. See
+/// [`crate::schema::select::RegionParams`].
+fn select_region(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.region";
+    let request: crate::schema::select::RegionParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    select_face_run(s, CMD, (request.body, request.faces), request.add, REGION_TURN)
+}
+
+/// Select the faces `set` names (a body and faces of it; neither: the selected faces) with every
+/// face reached from them across edges where the two faces meet within `angle` all along.
+fn select_face_run(s: &mut Session, cmd: &'static str, set: (Option<String>, Option<Vec<usize>>), add: Option<bool>, angle: f64) -> Result<Value> {
+    let (name, picked): (String, Vec<usize>) = match set {
+        (Some(body), Some(faces)) => (body, faces),
+        (None, None) => {
+            let mut selected = s.selection.iter().filter_map(|x| match x {
+                Sel::Face { body, index, .. } => Some((body, *index)),
+                _ => None,
+            });
+            let (body, first) = selected.next().ok_or_else(|| bad(cmd, "select a face, or give body and faces"))?;
+            let mut faces = vec![first];
+            for (other, index) in selected {
+                if other != body {
+                    return Err(bad(cmd, "select faces of one body"));
+                }
+                faces.push(index);
+            }
+            (body.clone(), faces)
+        }
+        _ => return Err(bad(cmd, "give body and faces together")),
+    };
+    let state = s.world_state()?;
+    let body = state.body(&name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+    if body.body.is_mesh() {
+        return Err(bad(cmd, format!("`{name}` is a mesh body: the faces that run on from a face are found on solid and surface bodies")));
+    }
+    if picked.is_empty() {
+        return Err(bad(cmd, "faces is empty"));
+    }
+    let count = body.body.face_count();
+    if let Some(i) = picked.iter().find(|i| **i >= count) {
+        return Err(bad(cmd, format!("no face {i} of `{name}`")));
+    }
+    let (faces, undecided_edges) = solidcraft_kernel::tangent_face_chain_and_undecided(&body.body, &picked, angle)?;
+    drop(state);
+    // A face already selected stays as it was picked (its pick point is part of the selection).
+    let mut kept: std::collections::HashMap<usize, &Sel> = std::collections::HashMap::new();
+    for x in &s.selection {
+        if let Sel::Face { body, index, .. } = x
+            && *body == name
+        {
+            kept.entry(*index).or_insert(x);
+        }
+    }
+    let items: Vec<Value> = faces
+        .iter()
+        .map(|f| match kept.get(f) {
+            Some(kept) => json!(kept),
+            None => json!({"type": "face", "body": name, "index": f}),
+        })
+        .collect();
+    let set = select_set(s, &json!({"items": items, "add": add.unwrap_or(false)}))?;
+    let selected = set.get("selected").and_then(Value::as_u64).unwrap_or_default() as usize;
+    reply(cmd, crate::schema::select::TangentFacesResult { selected, body: name, faces, undecided_edges, param_warnings: Vec::new() })
+}
+
 /// Every use of an edge in the loops of a face set: (face, loop, place in the loop). One use is
 /// the boundary; two are an edge between two faces of the set, or a seam of one face.
 fn edge_uses(face_loops: &BTreeMap<usize, Vec<TopoLoop>>) -> BTreeMap<usize, Vec<(usize, usize, usize)>> {
@@ -5210,17 +5370,18 @@ fn newly_broken_in_history_with_left_out(
     include_left_out: bool,
 ) -> Vec<(String, String)> {
     // An Endplate Connector's empty name slots are the ends it skips (saying so) and the face
-    // plates it hasn't, and a Joint Plate's the plates and packers it doesn't make: not copies a
-    // pattern dropped.
+    // plates it hasn't, a Joint Plate's the plates and packers it doesn't make, and those of a feature
+    // that names its bodies by pick the picks that make none: not copies a pattern dropped.
     let include_left_out = |id: u64| {
         include_left_out
             && !after_doc.feature(id).is_some_and(|f| {
-                matches!(
-                    f.kind,
-                    solidcraft_doc::FeatureKind::FrameEndPlate { .. }
-                        | solidcraft_doc::FeatureKind::FrameJointPlate { .. }
-                        | solidcraft_doc::FeatureKind::FrameMember { .. }
-                )
+                f.names_by_pick
+                    || matches!(
+                        f.kind,
+                        solidcraft_doc::FeatureKind::FrameEndPlate { .. }
+                            | solidcraft_doc::FeatureKind::FrameJointPlate { .. }
+                            | solidcraft_doc::FeatureKind::FrameMember { .. }
+                    )
             })
     };
     if (before_doc.marker.is_none() && after_doc.marker.is_none()) || only_constraints_changed(before_doc, before, after_doc, after) {
@@ -6616,7 +6777,7 @@ fn rename_as_the_edit_does(s: &mut Session, p: &Value, id: u64, made: &[String])
     let mut edited = s.scratch();
     super::browser::set_marker(&mut edited, s.doc.feature_index(id).map(|at| at + 1));
     // The redefinition itself says why it is refused.
-    if redefine(&mut edited, p).is_err() {
+    if redefine(&mut edited, p, None).is_err() {
         return NotFollowed::default();
     }
     let found = same_bodies(s, &edited, id);
@@ -6728,8 +6889,12 @@ fn names_by_profile(s: &Session, before: &solidcraft_doc::ModelState, old: &Feat
     if made.is_empty() {
         made = old.body_names.iter().filter(|n| !n.trim().is_empty()).cloned().collect();
     }
+    // The names stored for the bodies there are, without those of picks that make none (#42077).
+    let slots = old.body_name_slots_left_out(made.len(), &names_and_empty_slots(s, old.id).1);
+    let of_made = |names: &[String]| -> Vec<String> { slots.iter().map(|slot| names.get(*slot).cloned().unwrap_or_default()).collect() };
+    let (had, had_asked) = (of_made(&old.body_names), of_made(&old.requested_body_names));
     let picked = picked_profiles(before, &old.kind, &new.kind).filter(|(was, now)| {
-        let stored = old.body_names.get(..was.len()).is_some_and(|names| names.iter().all(|n| !n.trim().is_empty()));
+        let stored = had.get(..was.len()).is_some_and(|names| names.iter().all(|n| !n.trim().is_empty()));
         stored && made.len() == was.len() && built.is_none_or(|built| built == now.len())
     });
     let Some((was, now)) = picked else {
@@ -6743,9 +6908,9 @@ fn names_by_profile(s: &Session, before: &solidcraft_doc::ModelState, old: &Feat
     }
     let first = old.body_names.first().map(|n| n.trim()).unwrap_or_default();
     let mut fresh = fresh_body_names(s, before, old.id, solidcraft_doc::disambiguated_body_name_base(first).unwrap_or(first));
-    let names = places.iter().map(|place| place.and_then(|at| old.body_names.get(at)).cloned().unwrap_or_else(&mut fresh)).collect();
-    let asked: Vec<String> = places.iter().map(|place| place.and_then(|at| old.requested_body_names.get(at)).cloned().unwrap_or_default()).collect();
-    let gone = old.body_names.iter().take(was.len()).enumerate().filter(|(at, _)| !places.contains(&Some(*at))).map(|(_, n)| n.clone());
+    let names = places.iter().map(|place| place.and_then(|at| had.get(at)).cloned().unwrap_or_else(&mut fresh)).collect();
+    let asked: Vec<String> = places.iter().map(|place| place.and_then(|at| had_asked.get(at)).cloned().unwrap_or_default()).collect();
+    let gone = had.iter().take(was.len()).enumerate().filter(|(at, _)| !places.contains(&Some(*at))).map(|(_, n)| n.clone());
     NamesByProfile::Move { names, requests: Feature::requests(&asked), gone: gone.collect() }
 }
 
@@ -7010,7 +7175,9 @@ fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // The selection follows a renamed body, and goes back when the edit is refused: the session
     // puts back the rest.
     let selection = s.selection.clone();
-    let done = rename_the_bodies_first(s, p).and_then(|told| Ok((told, redefine(s, p)?)));
+    // The names the edit was made with, before the bodies are renamed.
+    let named = feature_id(s, p.get("feature"), "timeline.redefine").ok().and_then(|id| s.doc.feature(id).cloned());
+    let done = rename_the_bodies_first(s, p).and_then(|told| Ok((told, redefine(s, p, named.as_ref())?)));
     let (NotFollowed { left, reused }, mut reply) = done.inspect_err(|_| s.selection = selection)?;
     let left = (!left.is_empty()).then(|| stays_with_the_names(&left));
     let reused = (!reused.is_empty()).then(|| {
@@ -7025,7 +7192,8 @@ fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
-fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
+/// `named` is the feature before its bodies were renamed for the edit, `None` where none were.
+fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let cid = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;
@@ -7882,6 +8050,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    refuse_later_face_plane(&s.doc, &old, &new.kind, cmd)?;
     // A session can keep an edit that fails: how many bodies it makes isn't known then.
     let failed = trial.model.result(made).is_some_and(|r| r.error.is_some());
     let built = (!failed).then(|| made_bodies_of(&trial, made).len());
@@ -8365,6 +8534,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             && slot.body_names.len() == old_bodies.len()
         {
             slot.keep_pattern_names_with_sources(old_bodies);
+        }
+        if matches!(by_profile, NamesByProfile::Move { .. }) {
+            // The names are those of the bodies there are, one after another.
+            slot.names_by_pick = false;
+        } else if old.names_by_pick {
+            let given = params.get("body_name").is_some() || params.get("body_names").is_some();
+            let (made, left_out) = names_and_empty_slots(s, id);
+            slot.close_empty_pick_slots(named.unwrap_or(&old), &made, &left_out, given);
         }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;

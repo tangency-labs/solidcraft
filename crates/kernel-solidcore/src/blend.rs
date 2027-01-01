@@ -1344,13 +1344,29 @@ fn carried_on_round(
     // the blend of the edge on a body the recipe made, with what each of its faces came from
     let blend = |carried: &Traced| carried.blended(&[pick], &[e], &blend);
     // A face that ends before the round does, with a hole in it or beside it: the round as it is
-    // without the hole, less the hole (solidcraft#39498).
+    // without the hole, less the hole (solidcraft#39498). Where SMLib refuses it without the hole too, at
+    // a face that ends in a thin wedge, the ball rolls on that end (solidcraft#41855).
     let mut keep_found = found;
     if rolls {
         let lost = std::cell::Cell::new(None);
         let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
         let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses, rolls: true };
-        match solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &keep_found, body.size(), &blend) {
+        // `blend_over_holes` takes any error of the blend for a refusal: work that was stopped is kept here.
+        let stop = std::cell::Cell::new(None);
+        let over_closed = |closed: &Traced| {
+            blend(closed).or_else(|refused| match rolled_over_closed(&steps, closed, (pick, reach)) {
+                Ok(rolled) => rolled.ok_or(refused),
+                Err(stopped) => {
+                    stop.set(Some(stopped));
+                    Err(refused)
+                }
+            })
+        };
+        let over_holes = solidcore_ops::blend_over_holes(&steps, &Traced::asked(body), &keep_found, body.size(), over_closed);
+        if let Some(stopped) = stop.take() {
+            return Err(stopped);
+        }
+        match over_holes {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(carried_over_body(c, body, e)));
             }
@@ -1374,18 +1390,85 @@ fn carried_on_round(
         no_ledge.extend(past_ledge);
         keep_found = no_ledge;
     }
-    // A ball that needs the ends of both faces: the face to carry on is the one that leaves no ledge,
-    // and with none the round is refused before anything is built (solidcraft#43591).
-    let keep_found = if rolls {
-        solidcore_ops::carried_without_ledge(ops, order, e, reach, keep_found)
-            .map_err(|err| crate::body::ops_failure("measuring the ends of the two faces", err))?
-    } else {
-        keep_found
-    };
-    if keep_found.is_empty() {
-        return Ok(None);
+    if !rolls {
+        return carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend);
     }
-    carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)
+    let measured = |err| crate::body::ops_failure("measuring the ends of the two faces", err);
+    // A ball that needs the ends of both faces: the face to carry on is the one that leaves no ledge,
+    // and with none nothing is built with a face carried on (solidcraft#43591).
+    let mut keep_found = solidcore_ops::carried_without_ledge(ops, order, e, reach, keep_found).map_err(measured)?;
+    // A face the ball never touches, since it ends before that along all of the edge: carried on, it
+    // leaves a ledge at its end too, so the round is not taken from there. The ball rolls on that end
+    // (solidcraft#41855).
+    let short = solidcore_ops::past_sharp_ends_ordered(ops, order, e, reach).map_err(measured)?;
+    if let Some(b) = rolled_on_end(body, &rec, e, short.iter().filter(|s| !s.both))? {
+        return Ok(Some(b));
+    }
+    let ledged = |c: &solidcore_ops::CarriedFace| short.iter().any(|s| !s.both && s.face == c.face);
+    if keep_found.iter().any(ledged) {
+        // Built all the same, for what stands in its way: where the round is refused for a boss or a hole
+        // beside the edge, that refusal stands, and none is made on the other face instead
+        // (solidcraft#38840). A body from here is not the round, or is made again below.
+        carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)?;
+        keep_found.retain(|c| !ledged(c));
+    }
+    if !keep_found.is_empty()
+        && let Some(b) = carried_on_found(body, (&keep_found, &rec, e), (reach, past_turn, beside, rolls), blend)?
+    {
+        return Ok(Some(b));
+    }
+    rolled_on_end(body, &rec, e, short.iter().filter(|s| s.both))
+}
+
+/// `body` with the round of its edge `e` whose ball rolls on the sharp edge one of the faces `short` ends
+/// in ([`solidcore_ops::roll_on_end`]), the first that builds. `Ok(None)` where none does.
+fn rolled_on_end<'a>(body: &Body, rec: &Faces, e: usize, short: impl Iterator<Item = &'a solidcore_ops::ShortFace>) -> Result<Option<Body>> {
+    let steps = CarryOn { body, faces: Some((rec, e)), beside: None, rolls: true };
+    for round in short.filter_map(|s| s.round.as_ref()) {
+        match solidcore_ops::roll_on_end(&steps, &Traced::asked(body), round) {
+            Ok(Some(c)) => return Ok(Some(carried_over_body(c, body, e))),
+            Ok(None) => {}
+            // Deliberate: a round that can't be joined is no answer, and the blend's own refusal stands.
+            Err(f) => only_stopped(step_error(f))?,
+        }
+    }
+    Ok(None)
+}
+
+/// Passes `e` on where it says that the work was stopped. Any other error is a round that can't be made.
+fn only_stopped(e: KernelError) -> Result<()> {
+    if crate::smlib_boolean::stopped(&e) { Err(e) } else { Ok(()) }
+}
+
+/// What a failed step of the kernel's recipe says, as it was said: [`carried_on_failure`]'s words would
+/// hide work that was stopped.
+fn step_error(f: solidcore_ops::StepFailure<KernelError>) -> KernelError {
+    let (_, why, cause) = failed_step(f);
+    cause.unwrap_or(KernelError::Failed(why))
+}
+
+/// `closed`, the body the blend was asked on with the holes beside its edge closed, with the round of
+/// `reach` of the edge at `pick` whose ball rolls on the sharp edge a face too low for it ends in
+/// ([`solidcore_ops::roll_on_end`]), where SMLib refuses the round (solidcraft#41855). `None` where that is
+/// not certainly the round asked for, and where it can't be joined: SMLib's refusal stands then. An error
+/// only where the work was stopped.
+fn rolled_over_closed(steps: &CarryOn<'_>, closed: &Traced, (pick, reach): (Vec3, f64)) -> Result<Option<Traced>> {
+    let picked = match crate::blend_smlib::picked_edges(&closed.body, &[pick]) {
+        Ok((picked, _)) => picked,
+        Err(e) => return only_stopped(e).map(|()| None),
+    };
+    let [e] = picked.as_slice() else { return Ok(None) };
+    let Some(form) = closed.body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let short = match solidcore_ops::past_sharp_ends_ordered(ops, order, *e, reach) {
+        Ok(short) => short,
+        Err(e) => return only_stopped(crate::body::ops_failure("measuring the ends of the two faces", e)).map(|()| None),
+    };
+    let Some(round) = short.iter().filter(|s| !s.both).find_map(|s| s.round) else { return Ok(None) };
+    match solidcore_ops::roll_on_end(steps, closed, &round) {
+        Ok(made) => Ok(made.map(|made| made.body)),
+        Err(f) => only_stopped(step_error(f)).map(|()| None),
+    }
 }
 
 thread_local! {
@@ -2349,6 +2432,11 @@ impl<'a> Tried<'a> {
 /// radius found, each size rounded by `rounds`.
 fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Option<f64>, rounds: &Tried<'_>) -> Result<(FitSearch, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
+    // The round before may have been refused because the work was stopped. With no round left to try
+    // the search below would not ask, and find that no size fits.
+    if crate::watch::cancelled() {
+        return Err(search_cancelled());
+    }
     // What each size that built removed, where it did: the search keeps the body alone.
     let removed = std::cell::RefCell::new(Vec::new());
     let blend = |r: f64| -> Result<Body> {
@@ -6765,6 +6853,53 @@ mod tests {
         let (out, _) = fillet_removing(&body, &[foot], r, FilletTurn::Mitre).unwrap();
         let added = crate::measure(&out).unwrap().volume - crate::measure(&body).unwrap().volume;
         assert!((added - 429.1042).abs() < 1e-3, "a bend of 0.05 degrees: added {added}");
+    }
+
+    /// A wall that leans 2 over the floor, 3.5 high, and ends in a wedge of 8 degrees (#41855). The largest
+    /// ball that fits on it touches it at its top edge, `|(2, 3.5)|` from the foot, so its radius is that
+    /// times the tangent of half the angle the faces open by, 2.339. Just under it the round is the
+    /// kernel's own to the byte. A ball of 5 on the top edge touches the floor 6.77 from the foot: on a
+    /// floor 6 wide it has to rest on the ends of both. That is refused, or built so: never with the wall
+    /// carried on.
+    #[test]
+    fn a_round_just_under_a_leaning_walls_limit_stays_as_it_was() {
+        let part = |floor: f64| {
+            let open = 3.5_f64.det_atan2(2.0);
+            let back = 3.5 - 12.0 * (open - 8.0_f64.to_radians()).det_tan();
+            let outline = [(-10.0, -30.0), (floor, -30.0), (floor, 0.0), (0.0, 0.0), (2.0, 3.5), (-10.0, back)];
+            let outline: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p.0, p.1)).collect();
+            crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap()
+        };
+        let foot = Vec3::new(0.0, 0.0, 10.0);
+        let limit = 2.0_f64.det_hypot(3.5) * (3.5_f64.det_atan2(2.0) / 2.0).det_tan();
+        let body = part(12.0);
+        for r in [limit - 1e-3, limit - 1e-2, 2.0] {
+            let plain = fillet(&body, &[foot], r).unwrap_or_else(|e| panic!("{r}: {e}"));
+            let (out, _) = fillet_removing(&body, &[foot], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{r}: {e}"));
+            assert_eq!(crate::encode_native_body(&out).unwrap(), crate::encode_native_body(&plain).unwrap(), "{r}");
+        }
+        let short = part(6.0);
+        match fillet_removing(&short, &[foot], 5.0, FilletTurn::Mitre) {
+            Ok((out, _)) => {
+                // the triangle of the foot and the two ends, less the ball's segment over their chord
+                let turned = 2.0 * (4.0_f64.det_hypot(3.5) / 10.0).det_asin();
+                let full = 20.0 * (0.5 * 6.0 * 3.5 - 12.5 * (turned - turned.det_sin()));
+                let added = crate::measure(&out).unwrap().volume - crate::measure(&short).unwrap().volume;
+                assert!((added - full).abs() < 1e-4, "added {added} of {full}");
+            }
+            Err(e) => assert!(matches!(e, KernelError::TooLarge(_)), "{e}"),
+        }
+    }
+
+    /// A round that can't be joined leaves the blend's own refusal, and work that was stopped is passed on.
+    #[test]
+    fn only_stopped_work_ends_the_tries_for_a_round() {
+        assert_eq!(only_stopped(KernelError::Failed("no".into())), Ok(()));
+        let stop = || KernelError::Stopped("out of fuel".into());
+        assert_eq!(only_stopped(stop()), Err(stop()));
+        let step = |cause| solidcore_ops::StepFailure { what: "joining the round on the face's end", cause };
+        assert_eq!(only_stopped(step_error(step(solidcore_ops::StepCause::Failed(stop())))), Err(stop()));
+        assert_eq!(only_stopped(step_error(step(solidcore_ops::StepCause::Nothing))), Ok(()));
     }
 
     /// Beside #43591: walls and floors both short of the round by so little that the round with the less

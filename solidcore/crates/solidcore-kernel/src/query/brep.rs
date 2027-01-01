@@ -1410,6 +1410,64 @@ pub fn face_hits_lent(
     ray: Ray,
     kept: &mut KeptRays,
 ) -> Result<Vec<FaceHit>> {
+    hits_with_ends(k, b, ray, kept, false)
+}
+
+/// [`face_hits_lent`], and also each place where a stretch of the ray along a face ends at an
+/// edge or a vertex, as a hit of that face: the free edge of a sheet, or the edge at a round the
+/// ray only touches, which no other face is crossed at.
+///
+/// # Errors
+///
+/// [`face_hits`]'.
+pub(crate) fn face_hits_and_ends(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    ray: Ray,
+) -> Result<Vec<FaceHit>> {
+    hits_with_ends(k, b, ray, &mut KeptRays::default(), true)
+}
+
+/// The parts of `segment` that lie on face `f`, cut where the face ends, as ranges of its
+/// parameter in order; parts that meet are one ([`curve_face_contacts`]).
+///
+/// # Errors
+///
+/// [`curve_face_contacts`]'.
+///
+/// [`curve_face_contacts`]: crate::intersect::api_intersectors::curve_face_contacts
+fn stretches_on_face(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    segment: &Curve,
+    f: FaceId,
+    tolerance: f64,
+) -> Result<Vec<[f64; 2]>> {
+    let contacts = crate::intersect::api_intersectors::curve_face_contacts(
+        k,
+        segment,
+        b.edit()?,
+        f,
+        tolerance,
+    )?;
+    let mut on: Vec<[f64; 2]> = Vec::new();
+    for [s, t] in contacts.into_iter().map(|c| c.t).filter(|[s, t]| t > s) {
+        match on.last_mut() {
+            Some([_, end]) if s <= *end => *end = end.max(t),
+            _ => on.push([s, t]),
+        }
+    }
+    Ok(on)
+}
+
+/// [`face_hits_lent`]; with `every_end`, [`face_hits_and_ends`].
+fn hits_with_ends(
+    k: &Kernel,
+    b: &mut BrepEdit<'_>,
+    ray: Ray,
+    kept: &mut KeptRays,
+    every_end: bool,
+) -> Result<Vec<FaceHit>> {
     let faces = bp1::faces(b, None)?;
     let body = b.value_identity();
     if kept.body.as_ref() != Some(&body) || kept.faces != faces {
@@ -1450,6 +1508,8 @@ pub fn face_hits_lent(
     // each stretch the ray lies along a face: the face and its range along the ray
     let mut stretches: Vec<(FaceId, f64, f64)> = Vec::new();
     let mut ends: Vec<(FaceId, Point3)> = Vec::new();
+    // the faces the solve at the zone tolerance was asked of
+    let mut solved_on: Vec<FaceId> = Vec::new();
     // how far from a face a point either solve gives can lie: the larger of their tolerances
     let solve_reach = tolerance.max(CURVE_TOLERANCE);
     let far_end = ray.origin + ray.direction * far;
@@ -1511,6 +1571,9 @@ pub fn face_hits_lent(
             )
         };
         let found = if within { solve(tolerance)? } else { None };
+        if within {
+            solved_on.push(f);
+        }
         if let Some(found) = found {
             for curve in &found.curves {
                 let interval = curve.natural_interval();
@@ -1531,6 +1594,24 @@ pub fn face_hits_lent(
         if plain {
             if let Some(found) = solve(CURVE_TOLERANCE)? {
                 points.extend(found.points.into_iter().map(|p| (f, p, false, None)));
+            }
+        }
+    }
+    // the solve runs a stretch on to the end of the face's surface, past the face's own edges, and
+    // leaves it out where its middle is off the face
+    if every_end {
+        stretches.clear();
+        ends.clear();
+        for f in solved_on {
+            for [s, t] in stretches_on_face(k, b, &segment, f, tolerance)? {
+                let (p, q) = (segment.evaluate_point(k, s)?, segment.evaluate_point(k, t)?);
+                let (s, t) = (along_ray(p), along_ray(q));
+                stretches.push((f, s.min(t), s.max(t)));
+                for (end, at) in [(p, s), (q, t)] {
+                    if at > tolerance && at < far - tolerance {
+                        ends.push((f, end));
+                    }
+                }
             }
         }
     }
@@ -1566,6 +1647,7 @@ pub fn face_hits_lent(
         } else {
             match entity {
                 Some(EntityRef::Face(g)) => g == f,
+                Some(EntityRef::Edge(_) | EntityRef::Vertex(_)) if every_end => true,
                 // a rim grazed: the face beyond the edge lies along the ray there too
                 Some(EntityRef::Edge(e)) => edge::faces(b, e, None)?
                     .into_iter()

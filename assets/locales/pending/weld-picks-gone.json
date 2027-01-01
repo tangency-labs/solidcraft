@@ -1,0 +1,32 @@
+{
+  "en": {
+    "forms.weld.picks": "Weld picks",
+    "ui.weld.notice.picks_gone": "No longer there, so taken out of the picks: {picks}. Pick the joint again, or Cancel to leave the weld as it was."
+  },
+  "ar": {
+    "forms.weld.picks": "تحديدات اللحام",
+    "ui.weld.notice.picks_gone": "لم يعد موجودًا فأُزيل من التحديدات: {picks}. حدّد الوصلة من جديد، أو ألغِ لترك اللحام كما كان."
+  },
+  "de": {
+    "forms.weld.picks": "Auswahl für die Schweißnaht"
+  },
+  "he": {
+    "forms.weld.picks": "בחירות הריתוך",
+    "ui.weld.notice.picks_gone": "כבר לא קיים ולכן הוסר מהבחירות: {picks}. יש לבחור שוב את החיבור, או לבטל כדי להשאיר את הריתוך כפי שהיה."
+  },
+  "ja": {
+    "forms.weld.picks": "溶接の選択",
+    "ui.weld.notice.picks_gone": "なくなったため選択から外しました：{picks}。継手を選び直すか、キャンセルすると溶接は元のまま残ります。"
+  },
+  "ko": {
+    "forms.weld.picks": "용접 선택"
+  },
+  "vi": {
+    "forms.weld.picks": "Phần chọn của mối hàn",
+    "ui.weld.notice.picks_gone": "Không còn nữa nên đã bỏ khỏi phần chọn: {picks}. Hãy chọn lại mối nối, hoặc Hủy để giữ mối hàn như cũ."
+  },
+  "zh": {
+    "forms.weld.picks": "焊缝所选项",
+    "ui.weld.notice.picks_gone": "已不存在，因此从所选中移除：{picks}。请重新选取接头，或取消以保持焊缝原样。"
+  }
+}

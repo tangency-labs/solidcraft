@@ -544,6 +544,37 @@ fn two_cones_two_tolerances_apart_join_as_one() {
     assert!((made - one).abs() < 0.05, "{made} for {one}");
 }
 
+/// Two boxes that share a side, one turned by 0.2 degrees about the middle line of that side, join
+/// in both orders and turned either way (#43110). They overlap on one half of the side, in a
+/// kite of area 2^2 tan(0.1 degrees), 60 mm long: 24000 - 240 tan(0.1 degrees) mm³ in all.
+#[test]
+fn a_box_turned_a_hair_about_the_side_it_shares_joins() {
+    let want = 24_000.0 - 240.0 * 0.1f64.to_radians().det_tan();
+    let mut wrong = Vec::new();
+    for angle in ["0.2 deg", "-0.2 deg"] {
+        for (target, tool) in [("A", "B"), ("B", "A")] {
+            let mut s = crate::session();
+            for (name, x) in [("A", -50), ("B", 0)] {
+                let size = json!({"corner": [x, 0, -2], "length": 50, "width": 60, "height": 4, "operation": "new", "body_name": name});
+                s.execute("solid.box", &size).unwrap();
+            }
+            s.execute("solid.move", &json!({"bodies": ["B"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": angle})).unwrap();
+            if let Err(e) = s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": "join"})) {
+                wrong.push(format!("{angle}, {target} + {tool}: {e}"));
+                continue;
+            }
+            let state = s.model.state();
+            let body = &state.body(target).unwrap().body;
+            let (made, bodies, found) = (volume(&s, target), state.bodies.len(), body.validity());
+            // the strip where the two cross can follow either box's face, 3e-6 mm³ at most
+            if (made - want).abs() > 1e-5 || bodies != 1 || body.shell_count() != 1 || !found.is_empty() {
+                wrong.push(format!("{angle}, {target} + {tool}: {bodies} bodies, {made} for {want}, {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A ring in a tube that touches it all round but for 0.000913 mm between their axes (#38841). Both
 /// seams run along the side where the ring stands out, so they cut the crossing round that sliver
 /// into four arcs, and those are traced from where the seams cross. The arcs found over the seam were
@@ -10461,6 +10492,85 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         let got = volumes(s);
         assert!(got.len() == expected.len(), "{what}: {got:?} for {expected:?}");
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
+    }
+}
+
+#[test]
+fn feature_body_selection_finger_joint_body_features() {
+    let mut s = crate::session();
+    let box_a = s.execute("solid.box", &json!({"length": 100, "width": 3, "height": 50, "body_name": "A", "operation": "new"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let box_b = s
+        .execute("solid.box", &json!({"corner": [20, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "B", "operation": "new"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    // 1. Pure body_features (no `bodies` key): joins A and B.
+    let fj = s.execute("solid.finger_joint", &json!({"body_features": [box_a, box_b], "count": 3})).unwrap()["feature"].as_u64().unwrap();
+    assert!(
+        matches!(
+            &s.doc.feature(fj).unwrap().kind,
+            solidcraft_doc::FeatureKind::FingerJoint { bodies, body_features, .. }
+                if bodies.is_empty() && body_features.iter().map(|id| id.0).collect::<Vec<_>>() == [box_a, box_b]
+        ),
+        "expected empty explicit bodies and both feature ids"
+    );
+    assert!(s.doc.feature(fj).unwrap().kind.has_feature_body_inputs());
+    assert_eq!(s.doc.feature(fj).unwrap().kind.feature_body_ids().iter().map(|id| id.0).collect::<Vec<_>>(), vec![box_a, box_b]);
+
+    // Save/reload round-trip preserves body_features.
+    let json_doc = serde_json::to_string(&s.doc).unwrap();
+    let loaded: solidcraft_doc::Document = serde_json::from_str(&json_doc).unwrap();
+    assert!(matches!(
+        &loaded.feature(fj).unwrap().kind,
+        solidcraft_doc::FeatureKind::FingerJoint { bodies, body_features, .. }
+            if bodies.is_empty() && body_features.iter().map(|id| id.0).collect::<Vec<_>>() == [box_a, box_b]
+    ));
+
+    // Suppressing one referenced feature leaves < 2 resolved bodies -> feature error naming it.
+    s.execute("timeline.suppress", &json!({"feature": box_b, "suppressed": true})).unwrap();
+    let err = s.model.result(fj).unwrap().error.clone().expect("expected error when < 2 bodies remain");
+    assert!(err.contains("suppressed"), "expected suppressed reason in error: {err}");
+    s.execute("timeline.suppress", &json!({"feature": box_b, "suppressed": false})).unwrap();
+    assert!(s.model.result(fj).unwrap().error.is_none(), "error should clear after unsuppress");
+
+    // 2. Mixed explicit body + upstream pattern feature: growing the pattern cuts the new copy too.
+    let mut s2 = crate::session();
+    s2.execute("solid.box", &json!({"length": 100, "width": 3, "height": 50, "body_name": "A", "operation": "new"})).unwrap();
+    s2.execute("solid.box", &json!({"corner": [20, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "B", "operation": "new"}))
+        .unwrap();
+    let pat = s2.execute("solid.pattern.rectangular", &json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let fj2 = s2.execute("solid.finger_joint", &json!({"bodies": ["A"], "body_features": [pat], "count": 3})).unwrap()["feature"].as_u64().unwrap();
+    assert!(s2.model.result(fj2).unwrap().error.is_none());
+    let vol_2 = solidcraft_kernel::measure(&s2.model.state().body("A").unwrap().body).unwrap().volume;
+    s2.execute("timeline.edit", &json!({"feature": pat, "set": {"pattern.count1": 3}})).unwrap();
+    assert!(s2.model.result(fj2).unwrap().error.is_none());
+    let vol_3 = solidcraft_kernel::measure(&s2.model.state().body("A").unwrap().body).unwrap().volume;
+    assert!(vol_3 < vol_2 - 1e-3, "expected 3rd patterned board to also cut A: before={vol_2}, after={vol_3}");
+
+    // 3. Three-plate anchor order: picking A by feature first before explicit bodies B and C cuts all three.
+    let mut s3 = crate::session();
+    let feat_a = s3.execute("solid.box", &json!({"length": 100, "width": 3, "height": 50, "body_name": "A", "operation": "new"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    s3.execute("solid.box", &json!({"corner": [20, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "B", "operation": "new"}))
+        .unwrap();
+    s3.execute("solid.box", &json!({"corner": [60, -48.5, 0], "length": 3, "width": 100, "height": 50, "body_name": "C", "operation": "new"}))
+        .unwrap();
+    let before: Vec<f64> =
+        ["A", "B", "C"].iter().map(|n| solidcraft_kernel::measure(&s3.model.state().body(n).unwrap().body).unwrap().volume).collect();
+    let fj3 = s3
+        .execute("solid.finger_joint", &json!({"bodies": ["B", "C"], "body_features": [feat_a], "features_first": true, "count": 3}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    assert!(s3.model.result(fj3).unwrap().error.is_none());
+    for (i, n) in ["A", "B", "C"].iter().enumerate() {
+        let after = solidcraft_kernel::measure(&s3.model.state().body(n).unwrap().body).unwrap().volume;
+        assert!(after < before[i] - 1e-3, "expected plate {n} to be cut when A is feature-first anchor: before={}, after={after}", before[i]);
     }
 }
 

@@ -36,6 +36,28 @@ pub struct NamingOrigin {
     pub mats: Vec<crate::Mat>,
 }
 
+impl NamingOrigin {
+    /// The bodies the feature makes faces with that its history does not hold, by name: those a Split
+    /// Body cuts with (a surface body, a body whose face is the tool, each whole body), the one a Solid
+    /// Sweep carries, and the plates of a Tab Slot, as a tab ends level with the plate it goes through.
+    /// None for any other feature, whose history names the faces of its tools.
+    pub(crate) fn tools_without_history(&self) -> Vec<&str> {
+        match &self.feature.kind {
+            FeatureKind::Split { tool, tool_bodies, tool_body_features, .. } => {
+                let named = tool.iter().map(|face| &face.body).chain(tool_bodies).map(AsRef::as_ref);
+                named.chain(tool_body_features.iter().flat_map(|made| self.before.feature_body_names(made.0))).collect()
+            }
+            FeatureKind::SolidSweep { tool, .. } => vec![tool.as_ref()],
+            FeatureKind::TabSlot { tab_plates, tab_plate_features, slot_plates, slot_plate_features, .. } => {
+                let named = tab_plates.iter().chain(slot_plates).map(|plate| plate.body.as_ref());
+                let made = tab_plate_features.iter().chain(slot_plate_features);
+                named.chain(made.flat_map(|made| self.before.feature_body_names(made.0))).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// Cached persistent edge names of a body, with an O(1) exact-name index.
 #[derive(Debug)]
 pub(crate) struct EdgeNameIndex {
@@ -1203,13 +1225,14 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
 }
 
 /// Whether a feature of this kind makes a new body on its own, so that the body, until a later
-/// feature changes it, carries only that feature's faces: a box, an extrusion or a solid loft
-/// (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
+/// feature changes it, carries only that feature's faces: a box, an extrusion, a revolve (#6870) or
+/// a solid loft (#25084). [`NameCell::cached_construction`] keeps it for a body the cache detaches.
 pub(crate) fn makes_body_alone(kind: &FeatureKind) -> bool {
     matches!(
         kind,
         FeatureKind::Box { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
+            | FeatureKind::Revolve { operation: crate::Operation::NewBody, .. }
             | FeatureKind::Loft { operation: crate::Operation::NewBody, .. }
     )
 }

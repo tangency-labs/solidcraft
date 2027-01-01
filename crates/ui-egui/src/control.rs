@@ -231,6 +231,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (app.design_properties.as_ref().is_some_and(|d| !d.edits_component()), "document.metadata"),
         (app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "component.metadata"),
         (app.sketch_report.is_some(), "sketch.inspect"),
+        (app.weld_import.is_some(), crate::weld_import::COMMAND),
         (app.design_report.is_some(), "document.inspect"),
         (app.bom.is_some(), "assembly.bom"),
         (app.material_card_review.is_some(), "material.properties.validate"),
@@ -370,7 +371,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
-    let r = app.run(id, params);
+    // (a program reads the answer: its command waits for no weld's bead in the queue, it builds it)
+    let r = app.run_now(id, params);
     // Update Links in a part edited in place reads the assembly around it too, as its button does.
     if r.is_ok() && is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
         crate::edit_in_place::refresh(app);
@@ -394,17 +396,17 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
 }
 
 /// A batch step's command id.
-fn command(step: &Value) -> Option<&str> {
+pub(crate) fn command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
-fn save_command(step: &Value) -> Option<&'static str> {
+pub(crate) fn save_command(step: &Value) -> Option<&'static str> {
     let id = solidcraft_engine::find_command(command(step)?)?.id;
     matches!(id, "file.save" | "file.save_as").then_some(id)
 }
 
 /// A batch step's parameters: missing or null is no parameters; text or a list is refused.
-fn step_params(step: &Value) -> Result<Value, String> {
+pub(crate) fn step_params(step: &Value) -> Result<Value, String> {
     let p = solidcraft_engine::step_params(step).map_err(|e| e.to_string())?;
     Ok(if p.is_null() { json!({}) } else { p })
 }
@@ -993,7 +995,7 @@ fn script(app: &mut SolveApp, p: &Value) -> Outcome {
 }
 
 /// A batch reply with `timings` and `total_ms` when they were asked for.
-fn with_timings(mut reply: Value, timed: bool, rows: Vec<Value>, total_ms: f64) -> Value {
+pub(crate) fn with_timings(mut reply: Value, timed: bool, rows: Vec<Value>, total_ms: f64) -> Value {
     if timed && let Some(o) = reply.as_object_mut() {
         o.insert("timings".into(), Value::Array(rows));
         o.insert("total_ms".into(), json!(timing::round_ms(total_ms)));
@@ -1798,8 +1800,9 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
-        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
-        "ui.rename" => with(p, |q: params::Rename| match crate::context_menu::finish_rename(app, q.text.as_deref(), q.commit) {
+        // (both answer that it is done: nothing of it waits for a weld's bead)
+        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(app.at_once(|app| crate::context_menu::pick(app, &q.item)))),
+        "ui.rename" => with(p, |q: params::Rename| match app.at_once(|app| crate::context_menu::finish_rename(app, q.text.as_deref(), q.commit)) {
             Ok(()) => ok(json!({"done": true})),
             Err(e) => err(e),
         }),
@@ -3398,10 +3401,72 @@ fn execute_background(
     };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
     // A line of the log, as the shown design's commands have.
-    crate::issue_report::ticket::log_command(id, &result, " on a background tab");
+    note_background_command(session, sketch_last_views, &bg.preferences.language, id, &result);
 
-    let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
-    match &result {
+    if let Ok(v) = &result {
+        if id.eq_ignore_ascii_case("plugin.inspect")
+            && let Some(pid) = v.pointer("/manifest/id").and_then(Value::as_str)
+        {
+            bg.inspection_versions.insert((session.uid, pid.to_owned()), crate::control_job::next_plugin_inspection());
+        }
+        if id.eq_ignore_ascii_case("plugin.revoke")
+            && v.get("revoked").and_then(Value::as_bool) == Some(true)
+            && let Some(pid) = v.get("id").and_then(Value::as_str)
+        {
+            bg.revoked_plugins.push(pid.to_owned());
+        }
+        if matches!(id, "file.save" | "file.save_as") {
+            let disk = session.disk.as_ref().map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
+            bg.saved_events.push(BackgroundSavedEvent {
+                document_id: session.document_id.clone(),
+                path: session.path.clone(),
+                previous_path: saved_from,
+                disk,
+            });
+            if let Some(path) = session.path.clone() {
+                bg.saved_recent_paths.push(path);
+            }
+        }
+        if id == "view.fit" {
+            fit_background_camera(session, cam, bg.view_fov);
+        } else if id == "view.home" {
+            match solidcraft_engine::view::home_view(session) {
+                Some(home) => *cam = home,
+                None => {
+                    cam.set_view(StandardView::Iso);
+                    fit_background_camera(session, cam, bg.view_fov);
+                }
+            }
+        } else if was_empty
+            && session.active_sketch.is_none()
+            && session.undo.len() <= 2
+            && crate::open_meshing::session_world(session).bodies.len() == 1
+        {
+            fit_background_camera(session, cam, bg.view_fov);
+        }
+        if let Some(mut to) = session.camera.take()
+            && to.is_valid()
+        {
+            to.up = cam.up;
+            *cam = to;
+        }
+        session.plugin_state.view_camera = Some(*cam);
+    }
+    result
+}
+
+/// Record ticket log, session console echo, and saved sketch view cleanup for a background-tab
+/// command result, shared between direct background execution and off-thread batch adoption.
+pub(crate) fn note_background_command(
+    session: &mut solidcraft_engine::Session,
+    sketch_last_views: &mut crate::SketchLastViews,
+    language: &str,
+    id: &str,
+    result: &Result<Value, String>,
+) {
+    crate::issue_report::ticket::log_command(id, result, " on a background tab");
+    let language = solidcraft_ui_text::Locale::for_language(language);
+    match result {
         Ok(v) => {
             if v.get("continuous").and_then(Value::as_bool) != Some(true) {
                 let label = crate::agent_label::name_in(language, id);
@@ -3416,59 +3481,9 @@ fn execute_background(
                 let doc = &session.doc;
                 sketch_last_views.retain_existing(|sketch| doc.feature(sketch).is_some());
             }
-            if id.eq_ignore_ascii_case("plugin.inspect")
-                && let Some(pid) = v.pointer("/manifest/id").and_then(Value::as_str)
-            {
-                bg.inspection_versions.insert((session.uid, pid.to_owned()), crate::control_job::next_plugin_inspection());
-            }
-            if id.eq_ignore_ascii_case("plugin.revoke")
-                && v.get("revoked").and_then(Value::as_bool) == Some(true)
-                && let Some(pid) = v.get("id").and_then(Value::as_str)
-            {
-                bg.revoked_plugins.push(pid.to_owned());
-            }
-            if matches!(id, "file.save" | "file.save_as") {
-                let disk = session.disk.as_ref().map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
-                bg.saved_events.push(BackgroundSavedEvent {
-                    document_id: session.document_id.clone(),
-                    path: session.path.clone(),
-                    previous_path: saved_from,
-                    disk,
-                });
-                if let Some(path) = session.path.clone() {
-                    bg.saved_recent_paths.push(path);
-                }
-            }
-            if id == "view.fit" {
-                fit_background_camera(session, cam, bg.view_fov);
-            } else if id == "view.home" {
-                match solidcraft_engine::view::home_view(session) {
-                    Some(home) => *cam = home,
-                    None => {
-                        cam.set_view(StandardView::Iso);
-                        fit_background_camera(session, cam, bg.view_fov);
-                    }
-                }
-            } else if was_empty
-                && session.active_sketch.is_none()
-                && session.undo.len() <= 2
-                && crate::open_meshing::session_world(session).bodies.len() == 1
-            {
-                fit_background_camera(session, cam, bg.view_fov);
-            }
-            if let Some(mut to) = session.camera.take()
-                && to.is_valid()
-            {
-                to.up = cam.up;
-                *cam = to;
-            }
-            session.plugin_state.view_camera = Some(*cam);
         }
-        Err(e) => {
-            session.echo(crate::friendly_error(id, e));
-        }
+        Err(e) => session.echo(crate::friendly_error(id, e)),
     }
-    result
 }
 
 fn batch_background(

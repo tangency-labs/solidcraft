@@ -2857,3 +2857,52 @@ fn a_tab_past_the_pick_fields_leaves_them_to_shift_tab() {
     draw(vec![back], false);
     assert_eq!(draw(vec![], false), (true, false));
 }
+
+/// Typed in place: a double click, F2 or Enter starts it, Enter takes the text and keeps that key from the dialog, Escape
+/// leaves the value; the text of an option picks that option.
+#[test]
+fn dropdown_typed_takes_text_in_the_same_box() {
+    registry::isolated(|| {
+        let ctx = context();
+        let state = std::cell::RefCell::new((0_usize, String::new()));
+        let widget = std::cell::Cell::new(egui::Id::NULL);
+        let (enter_left, escaped) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Length", |ui| {
+                widget.set(ui.make_persistent_id(egui::IdSalt::new("typed_test")));
+                let (selected, value) = &mut *state.borrow_mut();
+                escaped.set(dropdown_typed(ui, "typed_test", selected, &["20 mm", "25 mm"], value, false).1);
+            });
+            enter_left.set(ui.input(|input| input.key_pressed(egui::Key::Enter)));
+        };
+        let text = |text: &str| vec![egui::Event::Text(text.into())];
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Length").unwrap();
+        for pressed in [true, false, true, false] {
+            frame(&ctx, pointer(at, pressed), &mut draw);
+        }
+        frame(&ctx, vec![], &mut draw);
+        assert!(!egui::ComboBox::is_open(&ctx, widget.get()), "the list is closed again");
+        frame(&ctx, text("33 mm"), &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(*state.borrow(), (2, "33 mm".to_owned()));
+        assert!(!enter_left.get(), "that Enter is no OK");
+        for start in [egui::Key::F2, egui::Key::Enter] {
+            frame(&ctx, vec![], &mut draw);
+            ctx.memory_mut(|memory| memory.request_focus(widget.get()));
+            frame(&ctx, vec![], &mut draw);
+            frame(&ctx, key(start), &mut draw);
+            frame(&ctx, vec![], &mut draw);
+            frame(&ctx, text("25 MM"), &mut draw);
+            frame(&ctx, key(egui::Key::Escape), &mut draw);
+            assert!(escaped.get(), "{start:?}");
+            assert_eq!(*state.borrow(), (2, "33 mm".to_owned()), "{start:?}");
+        }
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, key(egui::Key::F2), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, text("25 MM"), &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(state.borrow().0, 1);
+    });
+}

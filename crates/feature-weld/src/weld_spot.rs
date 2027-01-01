@@ -17,6 +17,8 @@
 //! | [`spot_site_as_found`]     | The same, taking gaps, overlaps and tilts with a notice     |
 //! | [`spot_weld_fitted`]       | The spot's bodies on the sheets as found ([`SpotFit`])      |
 //! | [`spot_site_curved`]       | The same on curved sheets: each face single-valued round the line |
+//! | [`spot_site_curved_as_found`] | That, taking gaps and overlaps with a notice             |
+//! | [`spot_weld_found`]        | The spot's bodies on sheets as found, curved or flat        |
 //! | [`spot_weld_on`]           | The spot's bodies on the faces of its site, curved or flat  |
 //! | [`proposed_spot_diameter`] | The diameter a weld tool proposes, `5 √t`                   |
 //! | [`SpotRefusal`]            | Why a spot is refused                                       |
@@ -51,10 +53,10 @@
 //! back as a [`SpotNotice`] with its size, and [`spot_weld_fitted`] puts the marks on the faces as
 //! they are (a gap within the tolerance included, so no mark is buried).
 //!
-//! Provisional: ISO 14373:2024 (clauses 7 and 8.2, as far as its preview shows) asks for good
-//! contact between the sheets and no excessive parallelism error, but names no number, and no other
-//! standard value was found. Until one is, the silent band is the zone tolerance and no gap is too
-//! large to build.
+//! ISO 14373:2024 (clauses 7 and 8.2, as far as its preview shows) asks for good contact between the
+//! sheets and no excessive parallelism error, but names no number, and no other standard value was
+//! found: no gap is too large to build. Which of these notices the user is told is the weld tolerance's
+//! ([`crate::weld_tolerance`], its resistance rows): the weld's build applies it.
 //!
 //! # Curved sheets
 //!
@@ -85,23 +87,30 @@
 //! a tilted one with a notice; where the last sheet's outer face tilts, [`spot_weld_fitted`] draws
 //! its marks tilted on it, but a pin's end there stays square to the spot's line (off the face by
 //! at most its radius times the tilt's tangent). [`spot_site_curved`] keeps the rule of #21144: a
-//! gap or an overlap past the zone tolerance is refused there, as on [`spot_site`]. On curved
+//! gap or an overlap past the zone tolerance is refused there, as on [`spot_site`];
+//! [`spot_site_curved_as_found`] takes both, by the rule for flat sheets. On curved
 //! sheets the kernel's angle interval proves planes, cylinders, cones, spheres, ring tori, ball
 //! patches, B-spline faces and extrusions of a B-spline curve (#24081); a face it proves nothing
 //! on (a revolution, an offset, a blend, a swept wall kept as a fitted net) is refused as not
 //! proved, [`SpotRefusal::FaceNotSingleValued`] with no diameter that fits. A ball only for two
 //! sheets: in a stack every faying face has its own nugget, which no look draws.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::api::FaceHit;
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, Members, PointClass, affine, boolean, cylinder, offset_surface, point_closest, segment_closest,
-    split_body_by_sheet_where_it_cuts, thicken,
+    Body, BoolOp, CommonAxis, FaceSurface, KernelError, Members, PointClass, affine, boolean, common_axis, cylinder, face_surface, offset_surface,
+    point_closest, segment_closest, split_body_by_sheet_where_it_cuts, thicken,
 };
+
+use crate::weld_repeat;
+use crate::weld_rolled::{Round, dot, turned};
+use crate::weld_seam::{len, sub};
+use crate::weld_surfacing::{one_skin, whole_face};
+use crate::weld_tack::SQUARE;
 
 /// Why a spot is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -120,7 +129,8 @@ pub enum SpotRefusal {
     /// The spot's line misses listed sheet `sheet`.
     #[error("the spot's line misses sheet {sheet}")]
     SheetMissed { sheet: usize },
-    /// The spot's line crosses sheet `sheet` more than once (a hem or a folded sheet).
+    /// The spot's line crosses sheet `sheet`'s faces an odd number of times, three or more: it runs
+    /// through an edge, or along a face.
     #[error("the spot's line crosses sheet {sheet} more than once")]
     SheetCrossedAgain { sheet: usize },
     /// Along the spot's line, sheet `sheet` starts before the sheet before it ends.
@@ -128,16 +138,8 @@ pub enum SpotRefusal {
     SheetsOverlap { sheet: usize },
     /// Along the spot's line, sheet `sheet` starts `gap` past the end of the sheet before it,
     /// more than the zone tolerance.
-    #[error("sheet {sheet} lies {gap} from the sheet before it along the spot's line")]
+    #[error("sheet {sheet} lies {gap:.2} mm from the sheet before it along the spot's line")]
     SheetsApart { sheet: usize, gap: f64 },
-    /// On curved sheets, sheet `sheet` lies `gap` past the sheet before it along the weld's line:
-    /// a weld on sheets as found is built on flat sheets only (W24; [`apart_on_curved`]).
-    #[error("on curved sheets, sheet {sheet} lies {gap} from the sheet before it: close the gap, or flatten the face")]
-    CurvedApart { sheet: usize, gap: f64 },
-    /// On curved sheets, sheet `sheet` is pressed `overlap` into the sheet before it along the
-    /// weld's line: a weld on sheets as found is built on flat sheets only ([`apart_on_curved`]).
-    #[error("on curved sheets, sheet {sheet} is pressed {overlap} into the sheet before it: close the gap, or flatten the face")]
-    CurvedOverlap { sheet: usize, overlap: f64 },
     /// Record face `face` of sheet `sheet`, under the spot, is not flat. The fix: a curved spot
     /// (#21144).
     #[error("face {face} of sheet {sheet} under the spot is not flat: place a curved spot there")]
@@ -148,14 +150,18 @@ pub enum SpotRefusal {
     /// A spot of `diameter` passes the boundary of record face `face` of sheet `sheet`: an edge
     /// lies closer to the spot's line than half the diameter. `fits` is the largest diameter that
     /// fits on every face the spot crosses.
-    #[error("a spot of diameter {diameter} passes the edge of face {face} of sheet {sheet}; at most {fits} fits")]
+    #[error(
+        "a spot of diameter {} passes the edge of face {face} of sheet {sheet}; at most {} fits",
+        hundredth(.diameter),
+        hundredth(.fits)
+    )]
     PastFaceEdge { sheet: usize, face: usize, diameter: f64, fits: f64 },
     /// Record face `face` of sheet `sheet` is not proved single-valued over the footprint of a spot
     /// of `diameter` ([`spot_site_curved`]): the kernel does not prove its normals there within a
     /// quarter turn of the spot's line (it folds or turns away), or the footprint cuts it in pieces.
     /// `fits` is the largest diameter at which every face crossed is proved single-valued, if a
     /// search halving the footprint found one.
-    #[error("face {face} of sheet {sheet} is not proved single-valued over a spot of diameter {diameter}{}", fit_words(.fits))]
+    #[error("face {face} of sheet {sheet} is not proved single-valued over a spot of diameter {}{}", hundredth(.diameter), fit_words(.fits))]
     FaceNotSingleValued { sheet: usize, face: usize, diameter: f64, fits: Option<f64> },
     /// The marks of a spot of `diameter` on record face `face` of sheet `sheet` do not build: the
     /// kernel refuses to offset the face by the marks' thickness (it curves tighter than they are
@@ -163,7 +169,9 @@ pub enum SpotRefusal {
     /// the kernel's largest wall, where it names one, else the largest a search halving the
     /// diameter built.
     #[error(
-        "the marks of a spot of diameter {diameter} on face {face} of sheet {sheet} are thicker than the face curves, so its offset would fold; at most {fits} fits"
+        "the marks of a spot of diameter {} on face {face} of sheet {sheet} are thicker than the face curves, so its offset would fold; at most {} fits",
+        hundredth(.diameter),
+        hundredth(.fits)
     )]
     OffsetFolds { sheet: usize, face: usize, diameter: f64, fits: f64 },
     /// The dished marks of a spot of `diameter` on record face `face` of sheet `sheet` do not fit:
@@ -171,7 +179,11 @@ pub enum SpotRefusal {
     /// marks would dip under the face. `fits` is the largest diameter at which the face stays
     /// below the sphere by at least half the dish's middle height, if a search halving the
     /// diameter found one.
-    #[error("the dished marks of a spot of diameter {diameter} on face {face} of sheet {sheet} would dip under the face{}", fit_words(.fits))]
+    #[error(
+        "the dished marks of a spot of diameter {} on face {face} of sheet {sheet} would dip under the face{}",
+        hundredth(.diameter),
+        fit_words(.fits)
+    )]
     DishUnderFace { sheet: usize, face: usize, diameter: f64, fits: Option<f64> },
     /// How far the edges of record face `face` of sheet `sheet` lie from the spot was not found,
     /// so the footprint cannot be checked.
@@ -201,7 +213,18 @@ type Result<T> = std::result::Result<T, SpotRefusal>;
 
 /// The words a refusal ends with when it names a fit, or none.
 fn fit_words(fits: &Option<f64>) -> String {
-    fits.map(|f| format!("; at most {f} fits")).unwrap_or_default()
+    fits.map(|f| format!("; at most {} fits", hundredth(&f))).unwrap_or_default()
+}
+
+/// `v` cut down to a whole number of `parts` of 1, never up: a size said to fit does.
+pub fn cut_down(v: f64, parts: f64) -> f64 {
+    // (a millionth of a part: 7.8 worked out as 7.7999999999 is 7.8)
+    (v * parts + 1e-6).floor() / parts
+}
+
+/// A size in a refusal's words: to 0.01 mm, not a float's every digit.
+pub(crate) fn hundredth(v: &f64) -> f64 {
+    cut_down(*v, 100.0)
 }
 
 fn bad<T>(why: &'static str) -> Result<T> {
@@ -473,7 +496,7 @@ fn fitted_layout(spot: &SpotWeld, fit: &SpotFit) -> Result<(Layout, f64)> {
     }
     check_style(&spot.style)?;
     if spot.style.ball.is_some() && spot.thicknesses.len() > 2 {
-        return bad("a spot ball on more than two sheets");
+        return bad("a spot's ball is drawn between two sheets only: choose a look without a ball for more sheets");
     }
     let mut layout = Layout::of(spot, first, last, &fit.gaps);
     let tol = profiles::zone_tolerance()?;
@@ -580,6 +603,31 @@ impl Layout {
         }
     }
 
+    /// Every number [`curved_pieces`] reads of the layout.
+    fn numbers(&self) -> Vec<f64> {
+        let mut out = vec![self.t_u, self.t_l, self.ball_at, self.ball.unwrap_or(0.0)];
+        out.extend(self.zones.unwrap_or_default());
+        out.extend(match self.top {
+            None => [0.0; 3],
+            Some(Top::Flat(h)) => [1.0, h, 0.0],
+            Some(Top::Dish { rim, middle }) => [2.0, rim, middle],
+        });
+        out.extend(self.marks_on.map(|on| f64::from(u8::from(on))));
+        let (r, ends) = self.pin.unwrap_or_default();
+        out.push(r);
+        out.extend(ends.map(|c| c.unwrap_or(0.0)));
+        out
+    }
+
+    /// The widest footprint [`curved_pieces`] cuts from a face, its margins past the pin, the ball and
+    /// the marks included.
+    fn widest(&self) -> f64 {
+        let edge = self.zones.map_or(0.0, |z| z[2]);
+        let high = if let Some(Top::Flat(h)) = self.top { h } else { 0.0 };
+        let inside = self.ball.unwrap_or(0.0).max(self.pin.map_or(0.0, |p| p.0));
+        (edge + high).max(1.1 * edge.max(inside))
+    }
+
     /// Every length the spot builds with: its pieces' radii, heights, widths and depths.
     fn lengths(&self) -> Vec<f64> {
         let mut out = vec![self.t_l, self.thinnest];
@@ -641,23 +689,36 @@ fn placement(at: [f64; 3], normal: [f64; 3]) -> Result<affine::Matrix> {
 /// where `tilted` is given, made on the local `z = 0` and moved by it onto the tilted face.
 fn local_pieces(layout: &Layout, tol: f64, place: &affine::Matrix, tilted: Option<&affine::Matrix>) -> Result<Vec<SpotPiece>> {
     let (t_u, t_l) = (layout.t_u, layout.t_l);
+    // (the marks of the second face are the first's, moved, also where one spot is built alone)
+    let _repeats = weld_repeat::Repeats::start();
     let mut pieces = Vec::new();
     let inside = |body| SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through };
     if let Some(r) = layout.ball {
-        let mut ball = profiles::ball([0.0, 0.0, layout.ball_at], r, Some(place))?;
-        // held between the two outer faces, flush where it reaches them (guide SP16, SP02)
-        if r > t_u - layout.ball_at || r > t_l + layout.ball_at {
-            let (at, n) = (affine::apply_point(place, [0.0; 3]), [place[2][0], place[2][1], place[2][2]]);
-            ball = boolean(&ball, &column(at, n, 2.0 * r, [-t_l, t_u])?, BoolOp::Intersect)?
-                .ok_or(SpotRefusal::Invalid("a spot ball that came out empty between the outer faces"))?;
-        }
+        let ball = weld_repeat::body("spot ball", &[r, layout.ball_at, t_u, t_l], place, || {
+            let ball = profiles::ball([0.0, 0.0, layout.ball_at], r, Some(place))?;
+            // held between the two outer faces, flush where it reaches them (guide SP16, SP02)
+            if r > t_u - layout.ball_at || r > t_l + layout.ball_at {
+                let (at, n) = (affine::apply_point(place, [0.0; 3]), [place[2][0], place[2][1], place[2][2]]);
+                return boolean(&ball, &column(at, n, 2.0 * r, [-t_l, t_u])?, BoolOp::Intersect)?
+                    .ok_or(SpotRefusal::Invalid("a spot ball that came out empty between the outer faces"));
+            }
+            Ok(ball)
+        })?;
         pieces.push(inside(ball));
     }
     if let Some((r, [upper, lower])) = layout.pin {
-        pieces.push(inside(pin(r, t_u, t_l, upper, lower, tol, place)?));
+        let sizes = [r, t_u, t_l, upper.unwrap_or(0.0), lower.unwrap_or(0.0)];
+        pieces.push(inside(weld_repeat::body("spot pin", &sizes, place, || pin(r, t_u, t_l, upper, lower, tol, place))?));
     }
     if let (Some(zones), Some(top)) = (layout.zones, layout.top) {
         let _zones_span = solidcraft_profile::span("weld", "spot_zones");
+        let radii = [0.0, zones[0], zones[1], zones[2]];
+        // a zone is one body whatever face of whatever sheet it lies on: standing on z = 0 of its own
+        // frame, which is laid on the face
+        let (h, dish, shape) = match top {
+            Top::Flat(h) => (h, None, [h, 0.0, 0.0]),
+            Top::Dish { rim, middle } => (rim, Some(Dish::of(0.0, 1.0, zones[2], rim, middle, &radii, tol)?), [rim, middle, zones[2]]),
+        };
         let upper = tilted.map_or((t_u, place), |m| (0.0, m));
         for ((side, (face, place), sense), on) in
             [(SpotSide::Upper, upper, 1.0), (SpotSide::Lower, (-t_l, place), -1.0)].into_iter().zip(layout.marks_on)
@@ -665,34 +726,38 @@ fn local_pieces(layout: &Layout, tol: f64, place: &affine::Matrix, tilted: Optio
             if !on {
                 continue;
             }
-            let radii = [0.0, zones[0], zones[1], zones[2]];
-            let (h, dish) = match top {
-                Top::Flat(h) => (h, None),
-                Top::Dish { rim, middle } => (rim, Some(Dish::of(face, sense, zones[2], rim, middle, &radii, tol)?)),
-            };
+            let at = standing(place, face, sense);
             for (i, zone) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().enumerate() {
                 let (inner, outer) = (radii[i], radii[i + 1]);
                 // an edge zone held to the band's width (no room past it) is not drawn
                 if outer <= inner {
                     continue;
                 }
-                let mut curves = vec![line((inner, face), (outer, face))];
-                match &dish {
-                    Some(dish) => {
-                        curves.push(line((outer, face), (outer, dish.heights[i + 1])));
-                        curves.extend(profiles::curve_pieces(&dish.arc, [dish.at[i], dish.at[i + 1]])?);
-                        curves.push(line((inner, dish.heights[i]), (inner, face)));
+                let body = weld_repeat::body("spot mark", &[inner, outer, shape[0], shape[1], shape[2]], &at, || {
+                    let mut curves = vec![line((inner, 0.0), (outer, 0.0))];
+                    match &dish {
+                        Some(dish) => {
+                            curves.push(line((outer, 0.0), (outer, dish.heights[i + 1])));
+                            curves.extend(profiles::curve_pieces(&dish.arc, [dish.at[i], dish.at[i + 1]])?);
+                            curves.push(line((inner, dish.heights[i]), (inner, 0.0)));
+                        }
+                        None => curves.extend([line((outer, 0.0), (outer, h)), line((outer, h), (inner, h)), line((inner, h), (inner, 0.0))]),
                     }
-                    None => {
-                        let z = face + sense * h;
-                        curves.extend([line((outer, face), (outer, z)), line((outer, z), (inner, z)), line((inner, z), (inner, face))]);
-                    }
-                }
-                pieces.push(SpotPiece { body: revolve(&curves, place)?, zone, side });
+                    revolve(&curves, &at)
+                })?;
+                pieces.push(SpotPiece { body, zone, side });
             }
         }
     }
     Ok(pieces)
+}
+
+/// The frame of marks on the face at height `face` of the frame `place`: standing up along its z
+/// (`sense` 1), or turned half a turn about its x to stand down (-1).
+fn standing(place: &affine::Matrix, face: f64, sense: f64) -> affine::Matrix {
+    let [u, w, n, at] = *place;
+    let turned = |v: [f64; 4]| v.map(|c| sense * c);
+    [u, turned(w), turned(n), std::array::from_fn(|k| at[k] + face * n[k])]
 }
 
 /// A dished top on one face: the arc of its sphere through the rim and the middle, in the profile
@@ -794,8 +859,9 @@ pub struct SpotSite {
 /// sheets of the stack listed in `sheets` (any order, at least two).
 ///
 /// The spot's line runs from the point along the picked face's inward normal, through the stack.
-/// Each listed sheet must be crossed exactly once, the sheets must follow one another along the
-/// line without a gap or an overlap, every face crossed must be flat and square to the line, and
+/// Each listed sheet must be crossed (a folded one once for each of its layers in the stack, a
+/// hem), the sheets must follow one another along the line without a gap or an overlap, every face
+/// crossed must be flat and square to the line, and
 /// the spot's footprint must lie inside every such face. The sheets are read, never changed: the
 /// solves run on each body's kernel form, never on its record. [`spot_site_as_found`] builds where
 /// this refuses a gap, an overlap or a tilt.
@@ -894,35 +960,9 @@ fn flat_site(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diam
     Ok(SpotFound { site, fit: SpotFit { gaps, upper }, notices })
 }
 
-/// What a weld as found on curved sheets is refused with, where the sheets do not touch along the
-/// picked face's inward normal at `point` (on record face `face` of sheet `picked`):
-/// [`SpotRefusal::CurvedApart`] or [`SpotRefusal::CurvedOverlap`] with the first gap or overlap
-/// measured there past the zone tolerance; `None` where they touch.
-///
-/// # Errors
-/// [`spot_site`]'s input checks for a weld of `diameter`, [`SpotRefusal::PointOffFace`], and the
-/// refusals of a stack not crossed once by each sheet.
-pub fn apart_on_curved(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diameter: f64) -> Result<Option<SpotRefusal>> {
-    let body = picked_body(sheets, picked, face, point, diameter)?;
-    let tol = profiles::zone_tolerance()?;
-    let Some(n) = body.face_normal_at(face, v3(point))? else {
-        return Err(SpotRefusal::PointOffFace);
-    };
-    let out = [n.x, n.y, n.z];
-    let (_, _, notices) = crossed_sheets(sheets, body, face, point, out.map(|v| -v), out, tol, false)?;
-    Ok(notices.into_iter().find_map(|notice| match notice {
-        SpotNotice::Gap { sheet, gap } => Some(SpotRefusal::CurvedApart { sheet, gap }),
-        SpotNotice::Overlap { sheet, overlap } => Some(SpotRefusal::CurvedOverlap { sheet, overlap }),
-        SpotNotice::Tilted { .. } => None,
-    }))
-}
-
 /// The picked sheet, after the input checks [`spot_site`], [`spot_site_as_found`] and
 /// [`spot_site_curved`] share.
 fn picked_body<'a>(sheets: &[&'a Body], picked: usize, face: usize, point: [f64; 3], diameter: f64) -> Result<&'a Body> {
-    if sheets.len() < 2 {
-        return bad("fewer than two sheets");
-    }
     if !point.iter().all(|v| v.is_finite()) {
         return bad("a spot point that is not finite");
     }
@@ -938,9 +978,82 @@ fn picked_body<'a>(sheets: &[&'a Body], picked: usize, face: usize, point: [f64;
     Ok(body)
 }
 
+/// How far outside the picked face a ray into the stack starts (mm), as [`crate::weld_build`]'s
+/// other rays do: past the kernel's reach at a ray's end (its 0.001 curve tolerance).
+const RAY_BACK: f64 = 0.01;
+
+/// How many times the zone tolerance apart two pieces of one round face may be met by a line through the seam between
+/// them: the kernel tells one crossing by as much.
+const SEAM: f64 = 2.0;
+
+/// Where the line from `point`, on a face of the stack, along unit `normal` meets the faces of `b`,
+/// nearest first, each distance measured from the point. A point on a face is on it only to within
+/// rounding, and whether a ray started there meets that face is then left to the kernel's solve of
+/// the ray's end, which finds it or not by where the point is: the ray starts [`RAY_BACK`] outside.
+/// A round face parted along the line it closes on ([`whole_face`]) is met once there, not once a piece (SP17: a
+/// sheet clicked on that line read as 0 thick).
+///
+/// # Errors
+/// The kernel's.
+pub(crate) fn hits_from(b: &Body, point: [f64; 3], normal: [f64; 3], tol: f64) -> std::result::Result<Vec<FaceHit>, KernelError> {
+    let mut hits = b.face_hits_by_ray(along(point, normal, -RAY_BACK), normal)?;
+    for hit in &mut hits {
+        hit.distance -= RAY_BACK;
+    }
+    hits.retain(|hit| hit.distance >= -tol);
+    hits.dedup_by(|next, hit| next.distance - hit.distance <= SEAM * tol && one_skin(b, hit.face, next.face));
+    Ok(hits)
+}
+
+/// Whether the line in from `point` on record face `face` of `body` goes through more than one layer
+/// of the body itself, one on the other (a hem): a stack of one part.
+pub(crate) fn folded_under(body: &Body, face: usize, point: [f64; 3]) -> bool {
+    let (Ok(tol), Ok(Some(n))) = (profiles::zone_tolerance(), body.face_normal_at(face, v3(point))) else {
+        return false;
+    };
+    let out = [n.x, n.y, n.z];
+    crossed_sheets(&[body], body, face, point, out.map(|v| -v), out, tol, false).is_ok()
+}
+
+/// Whether a later wall of a sheet, starting at `near` along the line, is a layer of the stack on the
+/// layer `before` (its two ends): nearer it than that one is thick.
+fn is_layer(before: [f64; 2], near: f64, tol: f64) -> bool {
+    near - before[1] < before[1] - before[0] - tol
+}
+
+/// How far in from `point`, on record face `face` of the first of `sheets`, that sheet's next wall
+/// starts that is no layer of the stack: a tube's far wall. A part met past it is not lapped under
+/// the sheet. Infinite where there is none.
+pub(crate) fn far_wall(sheets: &[&Body], face: usize, point: [f64; 3]) -> f64 {
+    let normal = sheets.first().and_then(|top| top.face_normal_at(face, v3(point)).ok().flatten());
+    let (Ok(tol), Some(n)) = (profiles::zone_tolerance(), normal) else {
+        return f64::INFINITY;
+    };
+    let inward = [-n.x, -n.y, -n.z];
+    let mut walls = Vec::new();
+    for (sheet, b) in sheets.iter().enumerate() {
+        for (i, [near, far]) in hits_from(b, point, inward, tol).unwrap_or_default().as_chunks::<2>().0.iter().enumerate() {
+            walls.push((sheet, [near.distance, far.distance], i == 0));
+        }
+    }
+    walls.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+    let mut before: Option<[f64; 2]> = None;
+    for (sheet, wall, first) in walls {
+        if first || before.is_some_and(|before| is_layer(before, wall[0], tol)) {
+            before = Some(wall);
+        } else if sheet == 0 {
+            return wall[0];
+        }
+    }
+    f64::INFINITY
+}
+
 /// Each sheet the line from `point` along `normal` crosses (`out` the other way), with where it
 /// enters and leaves it, in stack order: the point on the picked face first, every sheet crossed
-/// once; and the gap along the line at each faying face. A gap or an overlap beyond the zone
+/// once, or once for each of its layers in the stack (a hem, a sheet held in one); and the gap
+/// along the line at each faying face. A later wall of a sheet is a layer where it lies nearer the
+/// layer before it than that one is thick, as a sheet past the stack's reach is one of it: a tube's
+/// far wall is not (SP30, its first wall is the sheet welded). A gap or an overlap beyond the zone
 /// tolerance `tol` between one sheet and the next is refused when `strict`, else a [`SpotNotice`].
 pub(crate) fn crossed_sheets(
     sheets: &[&Body],
@@ -952,28 +1065,40 @@ pub(crate) fn crossed_sheets(
     tol: f64,
     strict: bool,
 ) -> Result<(Vec<(usize, FaceHit, FaceHit)>, Vec<f64>, Vec<SpotNotice>)> {
-    let on_face = body.face_hits_by_ray(point, normal)?.first().is_some_and(|h| h.face == face && h.distance <= tol);
+    let on_face = hits_from(body, point, normal, tol)?.first().is_some_and(|h| h.distance <= tol && one_skin(body, face, h.face));
     if !on_face {
         return Err(SpotRefusal::PointOffFace);
     }
-    let mut crossed: Vec<(usize, FaceHit, FaceHit)> = Vec::new();
+    // every wall the line goes through, and whether it is its sheet's first
+    let mut walls: Vec<(usize, FaceHit, FaceHit, bool)> = Vec::new();
     for (sheet, b) in sheets.iter().enumerate() {
         // shortcut: a line through an edge meets both its faces at one distance and is refused as
         // crossed again, not as past the face's edge; merge hits at one distance if the app needs
         // the right name
-        match b.face_hits_by_ray(point, normal)?.as_slice() {
-            [near, far] => crossed.push((sheet, *near, *far)),
+        match hits_from(b, point, normal, tol)?.as_slice() {
             [] if b.face_hits_by_ray(point, out)?.is_empty() => return Err(SpotRefusal::SheetMissed { sheet }),
             [] => return Err(SpotRefusal::FaceNotOuter { sheet }),
             // one hit: the point lies inside that sheet
             [_] => return Err(SpotRefusal::SheetsOverlap { sheet }),
-            // a hollow section (a tube's walls, open space between them): its first wall is the
-            // sheet the spot welds (SP30); layers touching each other (a hem) are still refused
-            [near, far, next, rest @ ..] if rest.len() % 2 == 1 && next.distance - far.distance > tol => crossed.push((sheet, *near, *far)),
+            hits if hits.len().is_multiple_of(2) => {
+                for (i, [near, far]) in hits.as_chunks::<2>().0.iter().enumerate() {
+                    walls.push((sheet, *near, *far, i == 0));
+                }
+            }
             _ => return Err(SpotRefusal::SheetCrossedAgain { sheet }),
         }
     }
-    crossed.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
+    walls.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
+    let mut crossed: Vec<(usize, FaceHit, FaceHit)> = Vec::new();
+    for (sheet, near, far, first) in walls {
+        let layer = crossed.last().is_some_and(|(_, n, f)| is_layer([n.distance, f.distance], near.distance, tol));
+        if first || layer {
+            crossed.push((sheet, near, far));
+        }
+    }
+    if crossed.len() < 2 {
+        return bad("fewer than two sheets");
+    }
     let (mut gaps, mut notices) = (Vec::new(), Vec::new());
     for pair in crossed.windows(2) {
         let [(_, _, before), (sheet, next, _)] = pair else {
@@ -1021,6 +1146,44 @@ fn site_of(point: [f64; 3], normal: [f64; 3], crossed: Vec<(usize, FaceHit, Face
     }
 }
 
+/// The stack under `point` on record face `face` of the first of `sheets`, flat or curved, before a
+/// spot there has a size: the sheets the line crosses, the room to their faces' edges, and what is
+/// off between them. Nothing of the faces round the line is proved.
+///
+/// # Errors
+/// [`crossed_sheets`]'s, [`SpotRefusal::PointOffFace`] and the kernel's.
+pub(crate) fn crossed_site(sheets: &[&Body], face: usize, point: [f64; 3]) -> Result<(SpotSite, Vec<SpotNotice>)> {
+    let Some(&body) = sheets.first() else {
+        return bad("a picked sheet not in the list");
+    };
+    let Some(n) = body.face_normal_at(face, v3(point))? else {
+        return Err(SpotRefusal::PointOffFace);
+    };
+    let out = [n.x, n.y, n.z];
+    let normal = out.map(|v| -v);
+    let (crossed, _, notices) = crossed_sheets(sheets, body, face, point, normal, out, profiles::zone_tolerance()?, false)?;
+    let mut room = f64::INFINITY;
+    for &(sheet, near, far) in &crossed {
+        let Some(&b) = sheets.get(sheet) else {
+            continue;
+        };
+        let reach = reach(b, 0.0)?;
+        for hit in [near, far] {
+            let edges = b.rim_edges(&whole_face(b, hit.face))?;
+            if edges.is_empty() {
+                continue;
+            }
+            // (a hole in a tube's far wall is in the same face, but not by the spot)
+            let [low, high] = own_wall(b, Some(hit.face), hit.point, normal, [-reach, reach]);
+            let (from, to) = (along(hit.point, normal, low), along(hit.point, normal, high));
+            if let Some(c) = segment_closest(v3(from), v3(to), b, Members::Edges(&edges))? {
+                room = room.min(c.distance);
+            }
+        }
+    }
+    Ok((site_of(point, normal, crossed, room), notices))
+}
+
 /// The site of a spot of `diameter` picked at `point` on record face `face` of sheet `picked`, on
 /// sheets that may be curved: [`spot_site`]'s, with the line along the picked face's inward
 /// normal at the point, and in place of "flat and square" every face crossed single-valued over
@@ -1034,6 +1197,22 @@ fn site_of(point: [f64; 3], normal: [f64; 3], crossed: Vec<(usize, FaceHit, Face
 /// [`SpotRefusal::FaceNotFlat`] and [`SpotRefusal::FaceNotSquare`], and
 /// [`SpotRefusal::PastFaceEdge`] measured to the line.
 pub fn spot_site_curved(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diameter: f64) -> Result<SpotSite> {
+    curved_site(sheets, picked, face, point, diameter, true).map(|found| found.site)
+}
+
+/// [`spot_site_curved`] on sheets as found, by [`spot_site_as_found`]'s rule: a gap or an overlap
+/// between sheets builds and comes back as a [`SpotNotice`] past the zone tolerance, every gap
+/// measured in [`SpotFound::fit`]. For [`spot_weld_found`].
+///
+/// # Errors
+/// [`spot_site_curved`]'s, but for [`SpotRefusal::SheetsApart`] and [`SpotRefusal::SheetsOverlap`]
+/// between sheets crossed whole.
+pub fn spot_site_curved_as_found(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diameter: f64) -> Result<SpotFound> {
+    curved_site(sheets, picked, face, point, diameter, false)
+}
+
+/// [`spot_site_curved`] when `strict`, else [`spot_site_curved_as_found`].
+pub(crate) fn curved_site(sheets: &[&Body], picked: usize, face: usize, point: [f64; 3], diameter: f64, strict: bool) -> Result<SpotFound> {
     let _span = solidcraft_profile::span("weld", "spot_spot_site_curved");
     let body = picked_body(sheets, picked, face, point, diameter)?;
     let tol = profiles::zone_tolerance()?;
@@ -1042,7 +1221,7 @@ pub fn spot_site_curved(sheets: &[&Body], picked: usize, face: usize, point: [f6
     };
     let out = [n.x, n.y, n.z];
     let normal = out.map(|v| -v);
-    let (crossed, ..) = crossed_sheets(sheets, body, face, point, normal, out, tol, true)?;
+    let (crossed, gaps, notices) = crossed_sheets(sheets, body, face, point, normal, out, tol, strict)?;
 
     let r = diameter / 2.0;
     let mut tightest: Option<(f64, usize, usize)> = None;
@@ -1055,15 +1234,21 @@ pub fn spot_site_curved(sheets: &[&Body], picked: usize, face: usize, point: [f6
         };
         let reach = reach(b, diameter)?;
         for hit in [near, far] {
-            let edges = b.rim_edges(&[hit.face])?;
+            let edges = b.rim_edges(&whole_face(b, hit.face))?;
             if !edges.is_empty() {
-                let (from, to) = (along(hit.point, normal, -reach), along(hit.point, normal, reach));
+                // (a hole in a tube's far wall is in the same face, but not by the spot)
+                let [low, high] = own_wall(b, Some(hit.face), hit.point, normal, [-reach, reach]);
+                let (from, to) = (along(hit.point, normal, low), along(hit.point, normal, high));
                 let Some(c) = segment_closest(v3(from), v3(to), b, Members::Edges(&edges))? else {
                     return Err(SpotRefusal::EdgeNotMeasured { sheet, face: hit.face });
                 };
                 if tightest.is_none_or(|(room, ..)| c.distance < room) {
                     tightest = Some((c.distance, sheet, hit.face));
                 }
+            }
+            // a flat or a round face says so itself; the footprint of any other is cut to prove it
+            if told_by_surface(b, hit.face, hit.point, normal, r, tol)? {
+                continue;
             }
             let face_sheet = face_sheet(b, hit.face, tol)?;
             if !single_valued(&face_sheet, hit.point, normal, r)? {
@@ -1082,7 +1267,8 @@ pub fn spot_site_curved(sheets: &[&Body], picked: usize, face: usize, point: [f6
         let fits = (proved > 0.0).then_some(2.0 * proved.min(tightest.map_or(f64::INFINITY, |(room, ..)| room)));
         return Err(SpotRefusal::FaceNotSingleValued { sheet, face, diameter, fits });
     }
-    Ok(site_of(point, normal, crossed, tightest.map_or(f64::INFINITY, |(room, ..)| room)))
+    let site = site_of(point, normal, crossed, tightest.map_or(f64::INFINITY, |(room, ..)| room));
+    Ok(SpotFound { site, fit: SpotFit { gaps, upper: None }, notices })
 }
 
 /// The angle between the lines of the unit vectors `a` and `b` (`0` to a quarter turn), from the
@@ -1150,7 +1336,7 @@ pub fn along(p: [f64; 3], u: [f64; 3], s: f64) -> [f64; 3] {
 /// (the face itself, at a fitting tolerance the zone tolerance `tol`, kept in the call's range), a round one whole ([`whole_face`]).
 pub fn face_sheet(b: &Body, face: usize, tol: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("weld", "spot_face_sheet");
-    Ok(offset_surface(b, &[face], 0.0, tol.clamp(1e-6, 10.0))?)
+    Ok(offset_surface(b, &whole_face(b, face), 0.0, tol.clamp(1e-6, 10.0))?)
 }
 
 /// How far `b` reaches along the line through `at` along unit `u`, `[low, high]`, and `margin`
@@ -1169,23 +1355,89 @@ fn column(at: [f64; 3], u: [f64; 3], r: f64, [low, high]: [f64; 2]) -> Result<Bo
     Ok(cylinder(v3(along(at, u, low)), v3(u), r, high - low)?)
 }
 
-/// The part of the face sheet `sheet` within `r` of the line through `at` along `u`; `None`
-/// where there is none.
+/// The stretch of `whole`, along the line through `at` along unit `u`, that holds of face `face` of
+/// `b` (all of a face sheet's where `None`) only the wall by `at`, on that wall or near it: a whole
+/// tube is one face, which the line meets again on the tube's far side. It ends level with a
+/// cylinder's axis, on any other face half way to the next place the line meets it. All of `whole`
+/// where the face is met once.
+pub(crate) fn own_wall(b: &Body, face: Option<usize>, at: [f64; 3], u: [f64; 3], whole: [f64; 2]) -> [f64; 2] {
+    let [low, high] = whole;
+    // (the axis, not the next crossing: the line may leave through a hole in the far wall)
+    if let Some(FaceSurface::Cylinder { origin, axis, .. }) = face_surface(b, face.unwrap_or(0)) {
+        let (origin, axis): ([f64; 3], [f64; 3]) = (origin.into(), axis.vec().into());
+        if affine::distance_along([0.0; 3], u, axis).abs() <= SQUARE {
+            let level = affine::distance_along(at, u, along(origin, axis, affine::distance_along(origin, axis, at)));
+            return if level > 0.0 { [low, level.min(high)] } else { [level.max(low), high] };
+        }
+    }
+    let hits = b.face_hits_by_ray(along(at, u, low), u).unwrap_or_default();
+    let skin = face.map(|f| whole_face(b, f));
+    let levels: Vec<f64> = hits.iter().filter(|h| skin.as_ref().is_none_or(|skin| skin.contains(&h.face))).map(|h| low + h.distance).collect();
+    let Some(own) = levels.iter().copied().min_by(|a, b| a.abs().total_cmp(&b.abs())) else {
+        return whole;
+    };
+    // (the pieces of a round face are both met on the seam between them, a last digit apart)
+    let seam = SEAM * profiles::zone_tolerance().unwrap_or(0.0);
+    let before = levels.iter().copied().filter(|&l| l < own - seam).fold(f64::NEG_INFINITY, f64::max);
+    let after = levels.iter().copied().filter(|&l| l > own + seam).fold(f64::INFINITY, f64::min);
+    [if before.is_finite() { (before + own) / 2.0 } else { low }, if after.is_finite() { (own + after) / 2.0 } else { high }]
+}
+
+/// Whether `patch`, cut from a face by a column that runs over `ends` along the line through `at`
+/// along unit `u`, reaches an end of it: the face goes on there, and the patch is not all of it.
+pub(crate) fn cut_short(patch: &Body, at: [f64; 3], u: [f64; 3], ends: [f64; 2], tol: f64) -> bool {
+    let edges = patch.edge_faces_and_points();
+    edges.iter().flat_map(|(_, points)| points).any(|p| {
+        let level = affine::distance_along(at, u, [p.x, p.y, p.z]);
+        level <= ends[0] + tol || level >= ends[1] - tol
+    })
+}
+
+/// The part of the face sheet `sheet` within `r` of the line through `at` along `u`, of the wall by
+/// `at` alone ([`own_wall`]); `None` where there is none.
 fn footprint(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<Option<Body>> {
     let _span = solidcraft_profile::span("weld", "spot_footprint");
-    Ok(boolean(sheet, &column(at, u, r, span(sheet, at, u, r)?)?, BoolOp::Intersect)?)
+    let ends = own_wall(sheet, None, at, u, span(sheet, at, u, r)?);
+    Ok(boolean(sheet, &column(at, u, r, ends)?, BoolOp::Intersect)?)
+}
+
+/// Whether face `face` of `b` is single-valued within `r` of the line through `at`, a point on it,
+/// along unit `u` by its surface alone, as [`single_valued`] proves it from the face's footprint: a
+/// plane, or a cylinder or a ball that the line runs straight out from the axis or the middle of, its normals within an
+/// eighth of a turn of the line (nearer the quarter turn the kernel's proof decides); a whole tube's far side
+/// is not in the footprint. The caller checks the face's edges, as for [`single_valued`]. False where
+/// the surface does not say.
+pub(crate) fn told_by_surface(b: &Body, face: usize, at: [f64; 3], u: [f64; 3], r: f64, tol: f64) -> Result<bool> {
+    let lean = |v: [f64; 3]| affine::distance_along([0.0; 3], u, v).abs();
+    match face_surface(b, face) {
+        Some(FaceSurface::Plane { normal, .. }) => Ok(lean(normal.vec().into()) >= FRAC_1_SQRT_2),
+        Some(FaceSurface::Cylinder { origin, axis, radius }) => {
+            let (origin, axis): ([f64; 3], [f64; 3]) = (origin.into(), axis.vec().into());
+            // the axis' point level with `at`, which the line passes through
+            let middle = along(origin, axis, affine::distance_along(origin, axis, at));
+            let on_line = along(at, u, affine::distance_along(at, u, middle));
+            Ok(r <= FRAC_1_SQRT_2 * radius && lean(axis) <= SQUARE && len(sub(middle, on_line)) <= tol)
+        }
+        Some(FaceSurface::Sphere { center, radius }) => {
+            let center: [f64; 3] = center.into();
+            let on_line = along(at, u, affine::distance_along(at, u, center));
+            Ok(r <= FRAC_1_SQRT_2 * radius && len(sub(center, on_line)) <= tol)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Whether the face sheet `sheet` is proved single-valued within `r` of the line through `at`
-/// along `u` (module docs): one piece there, every face of it with its normals proved within a
-/// quarter turn of the line, all the same way. The caller has checked that the face's edges lie
-/// at least `r` from the line.
+/// along `u` (module docs): one piece there, that does not run on to a tube's far side, every face of
+/// it with its normals proved within a quarter turn of the line, all the same way. The caller has
+/// checked that the face's edges lie at least `r` from the line.
 fn single_valued(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<bool> {
     let _span = solidcraft_profile::span("weld", "spot_single_valued");
     let Some(patch) = footprint(sheet, at, u, r)? else {
         return Ok(false);
     };
-    if patch.lumps()?.len() != 1 {
+    let ends = own_wall(sheet, None, at, u, span(sheet, at, u, r)?);
+    if patch.lumps()?.len() != 1 || cut_short(&patch, at, u, ends, profiles::zone_tolerance()?) {
         return Ok(false);
     }
     let (mut toward, mut away) = (true, true);
@@ -1213,12 +1465,177 @@ fn single_valued(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<bool
 /// [`SpotRefusal::DishUnderFace`] for dished marks the face curves up into, and
 /// [`SpotRefusal::Invalid`] for a sheet of the site not in the list.
 pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: SpotStyle) -> Result<Vec<SpotPiece>> {
-    let _span = solidcraft_profile::span("weld", "spot_spot_weld_on");
-    let spot = SpotWeld { at: site.at, normal: site.normal, thicknesses: site.sheets.iter().map(|s| s.thickness).collect(), diameter, style };
     if flat_stack(sheets, site)? {
-        return spot_weld(&spot);
+        return spot_weld(&spot_at(site, diameter, style));
     }
-    let (layout, tol) = checked_layout(&spot)?;
+    on_faces(sheets, site, &SpotFit::default(), diameter, style)
+}
+
+/// The bodies of a spot of `diameter` and `style` on `found`, the site of its `sheets` as found
+/// ([`spot_site_as_found`] or [`spot_site_curved_as_found`]): [`spot_weld_fitted`]'s where every
+/// face crossed is a plane, else [`spot_weld_on`]'s on the outer faces where they are, across the
+/// gaps, a ball centred in the first gap.
+///
+/// # Errors
+/// [`spot_weld_fitted`]'s and [`spot_weld_on`]'s.
+pub fn spot_weld_found(sheets: &[&Body], found: &SpotFound, diameter: f64, style: SpotStyle) -> Result<Vec<SpotPiece>> {
+    if all_planes(sheets, &found.site.sheets)? {
+        return spot_weld_fitted(&spot_at(&found.site, diameter, style), &found.fit);
+    }
+    on_faces(sheets, &found.site, &found.fit, diameter, style)
+}
+
+/// The spot of `diameter` and `style` at `site`.
+fn spot_at(site: &SpotSite, diameter: f64, style: SpotStyle) -> SpotWeld {
+    SpotWeld { at: site.at, normal: site.normal, thicknesses: site.sheets.iter().map(|s| s.thickness).collect(), diameter, style }
+}
+
+/// Whether every face the stack `on` crosses is a plane, square to its line or not.
+pub(crate) fn all_planes(sheets: &[&Body], on: &[SpotSheet]) -> Result<bool> {
+    for s in on {
+        let Some(&b) = sheets.get(s.sheet) else {
+            return bad("a sheet of the site not in the list");
+        };
+        for face in [s.near, s.far] {
+            if b.face_plane_normal(face)?.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// [`spot_weld_on`]'s bodies cut from the faces, the sheets apart or pressed in as `fit` gives them.
+fn on_faces(sheets: &[&Body], site: &SpotSite, fit: &SpotFit, diameter: f64, style: SpotStyle) -> Result<Vec<SpotPiece>> {
+    let _span = solidcraft_profile::span("weld", "spot_spot_weld_on");
+    let (layout, tol) = fitted_layout(&spot_at(site, diameter, style), fit)?;
+    let build = || curved_pieces(sheets, site, diameter, &layout, tol);
+    match rolled_frame(sheets, site)?.filter(|_| site.room >= layout.widest()) {
+        Some((at, mut sizes)) => {
+            sizes.extend(layout.numbers());
+            weld_repeat::pieces("spot on rolled sheets", &sizes, &at, || match rolled_pieces(sheets, site, &layout, tol)? {
+                Some(pieces) => Ok(pieces),
+                None => build(),
+            })
+        }
+        None => build(),
+    }
+}
+
+/// The frame of a spot at `site` on rolled sheets, every face it crosses a cylinder about one axis:
+/// x along that axis, z along the spot's line. On the same faces, with room round it for what its look
+/// cuts from them, a spot comes out the same in this frame wherever it is; the numbers name the faces.
+/// `None` on any other sheets.
+fn rolled_frame(sheets: &[&Body], site: &SpotSite) -> Result<Option<(affine::Matrix, Vec<f64>)>> {
+    let (mut faces, mut names) = (Vec::new(), Vec::new());
+    for s in &site.sheets {
+        let Some(&b) = sheets.get(s.sheet) else {
+            return bad("a sheet of the site not in the list");
+        };
+        // (a sheet by its address: the weld being built holds the parts where they are)
+        names.push(std::ptr::from_ref(b) as usize as f64);
+        for face in [s.near, s.far] {
+            if !matches!(face_surface(b, face), Some(FaceSurface::Cylinder { .. })) {
+                return Ok(None);
+            }
+            faces.push((b, face));
+            names.push(face as f64);
+        }
+    }
+    let Ok(CommonAxis::About { axis, .. }) = common_axis(&faces) else {
+        return Ok(None);
+    };
+    let [n, x] = affine::orthonormal_axes(site.normal, axis)?;
+    let y = affine::apply_point(&affine::rotation([0.0; 3], n, FRAC_PI_2)?, x);
+    Ok(Some((weld_repeat::frame([x, y, n], site.at), names)))
+}
+
+/// [`curved_pieces`] on round sheets about one axis ([`rolled_frame`], with its room round the spot):
+/// each piece is the part of a plain tube wall in a plain column. `None` where that does not hold: dished
+/// marks, a spot that reaches past an eighth of a turn, the two outer faces on either side of the axis.
+fn rolled_pieces(sheets: &[&Body], site: &SpotSite, layout: &Layout, tol: f64) -> Result<Option<Vec<SpotPiece>>> {
+    let h = match layout.top {
+        Some(Top::Dish { .. }) => return Ok(None),
+        Some(Top::Flat(h)) => h,
+        None => 0.0,
+    };
+    let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
+        return bad("fewer than two sheets");
+    };
+    let (Some(&b_low), Some(&b_up)) = (sheets.get(lower.sheet), sheets.get(upper.sheet)) else {
+        return bad("a sheet of the site not in the list");
+    };
+    let (at, u) = (site.at, site.normal);
+    let down = u.map(|v| -v);
+    let (up_at, low_at) = (along(at, u, layout.t_u), along(at, u, -layout.t_l));
+    let (Some(up), Some(low)) = (Round::at(b_up, upper.far, up_at, u, tol), Round::at(b_low, lower.near, low_at, u, tol)) else {
+        return Ok(None);
+    };
+    let radii = [up.radius.min(low.radius), up.radius.max(low.radius)];
+    let widest = layout.widest();
+    if widest > FRAC_1_SQRT_2 * radii[0] || dot(up.way, low.way) < 0.0 {
+        return Ok(None);
+    }
+    // past the spot both ways: along the axis, and along the line past where the faces curve away
+    let ends = [-2.0 * widest, 2.0 * widest];
+    let mut pieces = Vec::new();
+    let inside = |body| SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through };
+    if let Some(r) = layout.ball {
+        let mut ball = profiles::ball(along(at, u, layout.ball_at), r, None)?;
+        // held between the two outer faces where it reaches them; one that only touches them is whole
+        if r > layout.t_u - layout.ball_at + tol || r > layout.t_l + layout.ball_at + tol {
+            ball = boolean(&ball, &up.wall(radii, ends)?, BoolOp::Intersect)?
+                .ok_or(SpotRefusal::Invalid("a spot ball that came out empty between the outer faces"))?;
+        }
+        pieces.push(inside(ball));
+    }
+    if let Some((r, [upper_end, lower_end])) = layout.pin {
+        let column = turned(at, u, up.askew(), [0.0, r], [ends[0] - layout.t_l, ends[1] + layout.t_u], TAU)?;
+        let pin = boolean(&column, &up.wall(radii, ends)?, BoolOp::Intersect)?
+            .ok_or(SpotRefusal::Invalid("a spot pin that came out empty between the outer faces"))?;
+        pieces.push(inside(dished_ends(pin, r, [(upper_end, up_at, u), (lower_end, low_at, down)])?));
+    }
+    if let Some(zones) = layout.zones {
+        let _zones_span = solidcraft_profile::span("weld", "spot_zones_rolled");
+        let radii = [0.0, zones[0], zones[1], zones[2]];
+        for ((side, face, p, out), on) in [(SpotSide::Upper, &up, up_at, u), (SpotSide::Lower, &low, low_at, down)].into_iter().zip(layout.marks_on) {
+            if !on {
+                continue;
+            }
+            let skin = face.skin(out, h, ends)?;
+            for (i, zone) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().enumerate() {
+                let (inner, outer) = (radii[i], radii[i + 1]);
+                // an edge zone held to the band's width (no room past it) is not drawn
+                if outer <= inner {
+                    continue;
+                }
+                let ring = turned(p, out, face.askew(), [inner, outer], ends, TAU)?;
+                let body = boolean(&skin, &ring, BoolOp::Intersect)?.ok_or(SpotRefusal::Invalid("a spot mark zone that came out empty"))?;
+                pieces.push(SpotPiece { body, zone, side });
+            }
+        }
+    }
+    Ok(Some(pieces))
+}
+
+/// `pin` of radius `r`, each of its `ends` (a depth, where the line crosses the face there, the way out)
+/// dished in by the flat look's sphere through the end's rim and its middle, that depth in.
+fn dished_ends(mut pin: Body, r: f64, ends: [(Option<f64>, [f64; 3], [f64; 3]); 2]) -> Result<Body> {
+    for (c, p, out) in ends {
+        let Some(c) = c else {
+            continue;
+        };
+        let radius = (r * r + c * c) / (2.0 * c);
+        let Some(cut) = boolean(&pin, &profiles::ball(along(p, out, radius - c), radius, None)?, BoolOp::Cut)? else {
+            return bad("a spot pin that its dished ends took away");
+        };
+        pin = cut;
+    }
+    Ok(pin)
+}
+
+/// [`spot_weld_on`]'s bodies on sheets that are not all flat and square to the spot's line.
+fn curved_pieces(sheets: &[&Body], site: &SpotSite, diameter: f64, layout: &Layout, tol: f64) -> Result<Vec<SpotPiece>> {
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
         return bad("fewer than two sheets");
     };
@@ -1236,29 +1653,19 @@ pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: Spo
     let inside = |body| SpotPiece { body, zone: SpotZone::Inside, side: SpotSide::Through };
     if let Some(r) = layout.ball {
         // held between the two outer faces, flush where it reaches them (guide SP16)
-        let mut ball = vec![profiles::ball(at, r, None)?];
+        let middle = along(at, u, layout.ball_at);
+        let mut ball = vec![profiles::ball(middle, r, None)?];
         for (face_sheet, p) in [(&up_sheet, up_at), (&low_sheet, low_at)] {
             if let Some(cutter) = footprint(face_sheet, p, u, 1.05 * r)? {
                 ball = split_by(ball, &cutter)?;
             }
         }
-        let ball = piece_holding(ball, at)?.ok_or(SpotRefusal::Invalid("a spot ball whose piece between the outer faces was not found"))?;
+        let ball = piece_holding(ball, middle)?.ok_or(SpotRefusal::Invalid("a spot ball whose piece between the outer faces was not found"))?;
         pieces.push(inside(ball));
     }
     if let Some((r, [upper_end, lower_end])) = layout.pin {
-        let mut pin = curved_pin(at, u, r, [(&up_sheet, up_at), (&low_sheet, low_at)])?;
-        // a dished end: the flat look's sphere through the end's rim and its middle, `c` in
-        for (c, p, out) in [(upper_end, up_at, u), (lower_end, low_at, down)] {
-            let Some(c) = c else {
-                continue;
-            };
-            let radius = (r * r + c * c) / (2.0 * c);
-            let Some(cut) = boolean(&pin, &profiles::ball(along(p, out, radius - c), radius, None)?, BoolOp::Cut)? else {
-                return bad("a spot pin that its dished ends took away");
-            };
-            pin = cut;
-        }
-        pieces.push(inside(pin));
+        let pin = curved_pin(at, u, r, [(&up_sheet, up_at), (&low_sheet, low_at)])?;
+        pieces.push(inside(dished_ends(pin, r, [(upper_end, up_at, u), (lower_end, low_at, down)])?));
     }
     if let (Some(zones), Some(top)) = (layout.zones, layout.top) {
         let _zones_span = solidcraft_profile::span("weld", "spot_zones_curved");
