@@ -10251,6 +10251,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // The fields of a window of its own and their keyboard are known in its pass alone.
             if own_window {
                 recess_typed |= crate::canvas::size_arrows::hole::note_field(ctx, &d);
+                // A first key pressed here is named here, as in the main window.
+                crate::keymap::show_first(app, ctx);
             }
             (response, card)
         };
@@ -10295,6 +10297,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 keep = true;
                 window_keys.typed = false;
             }
+        }
+        if window_keys.ends_wait {
+            crate::keymap::take_first(app);
         }
         // A click in the dialog's window, or the window holding the system's keyboard focus (with a
         // field focused or not: the OS switcher gives no press), takes the keyboard from the
@@ -10506,21 +10511,26 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // typed and its Escape would reach the dialog's window instead (#34244 review). The Custom
     // Opacity card, drawn in the root window, takes the keyboard the same way, and so do the weld
     // symbol's editor and the Fabrication Rules window, whose fields are typed in.
-    let prompt_open = crate::hole_presets::name_prompt_open(Some(&d))
-        || crate::personal_sheet_rules::name_prompt_open(Some(&d))
-        || crate::thread_sizes::name_prompt_open(Some(&d))
-        || matches!(&d.kind, Kind::Weld(weld) if weld.panel.symbol_open)
-        || rules_window
-        || opacity_card;
-    let prompt_focused = app.dialog_window.prompt_focused == Some(d.opened);
-    if own_window && prompt_open && !prompt_focused {
+    let prompts = [
+        crate::hole_presets::name_prompt_open(Some(&d)),
+        crate::personal_sheet_rules::name_prompt_open(Some(&d)),
+        crate::thread_sizes::name_prompt_open(Some(&d)),
+        crate::dialogs_weld::presets::name_prompt_open(Some(&d)),
+        matches!(&d.kind, Kind::Weld(weld) if weld.panel.symbol_open),
+        rules_window,
+        opacity_card,
+    ];
+    let prompt_open = prompts.contains(&true);
+    let prompt_focused = app.dialog_window.prompt_focused.filter(|(opened, _)| *opened == d.opened).map(|(_, prompts)| prompts);
+    let opens = prompts.iter().zip(prompt_focused.unwrap_or_default()).any(|(open, focused)| *open && !focused);
+    if own_window && opens {
         // The card is always drawn in the root window; a name prompt in the one that shows it.
         let to = if opacity_card { egui::ViewportId::ROOT } else { ctx.viewport_id() };
         ctx.send_viewport_cmd_to(to, egui::ViewportCommand::Focus);
     }
     if own_window && prompt_open {
-        app.dialog_window.prompt_focused = Some(d.opened);
-    } else if prompt_focused {
+        app.dialog_window.prompt_focused = Some((d.opened, prompts));
+    } else if prompt_focused.is_some() {
         app.dialog_window.prompt_focused = None;
     }
     // New Sketch: the dialog waits while its sketch is drawn.
@@ -10586,6 +10596,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // (set, not only added: with the keyboard in a value box the form's own Cancel has taken this
         // press above already)
         cancel = !cleared;
+        // An OK of the same input batch, from a key pressed in the dialog's own window, meets the emptied
+        // places, as a docked card's does: they are picked anew first (#34244 review).
+        ok &= !cleared;
     }
     // Keep the one-click start unless the user asked to position the local frame.
     let mut then_start = None;

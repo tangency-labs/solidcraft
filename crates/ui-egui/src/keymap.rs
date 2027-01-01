@@ -760,6 +760,32 @@ pub(crate) fn begun_by(app: &SolveApp, key: &str) -> Vec<(&'static str, String)>
         .collect()
 }
 
+/// The keys that, pressed where the view is now, wait for the second key of a shortcut of one of
+/// `commands`.
+pub(crate) fn firsts_of(app: &SolveApp, commands: &[&str]) -> Vec<String> {
+    let mut firsts: Vec<String> = commands.iter().flat_map(|id| keys(app, id)).filter_map(|key| first_of(&key).map(str::to_owned)).collect();
+    firsts.sort_unstable();
+    firsts.dedup();
+    firsts.retain(|first| begun_by(app, first).iter().any(|(id, _)| commands.contains(id)));
+    firsts
+}
+
+/// Every two-key shortcut whose first key waits now, or would wait for one of `commands`
+/// ([`firsts_of`]): what a window that reads its keyboard without the app goes by.
+pub(crate) fn two_keys_from(app: &SolveApp, commands: &[&str]) -> Vec<String> {
+    let firsts = firsts_of(app, commands);
+    let waits = waiting_first(app);
+    if firsts.is_empty() && waits.is_none() {
+        return Vec::new();
+    }
+    command_specs()
+        .into_iter()
+        .flat_map(|c| keys_for_spec(app, c))
+        .filter(|key| first_of(key).is_some_and(|first| Some(first) == waits || firsts.iter().any(|f| f == first)))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Wait for the second key of a two-key shortcut that `key` begins.
 pub(crate) fn wait_for_second(app: &mut SolveApp, key: String, now: f64) {
     app.keymap.first_key = Some(FirstKey { key, at: now });
@@ -786,14 +812,21 @@ pub(crate) fn take_first_from_before(app: &mut SolveApp, ctx: &egui::Context) {
 /// Stop waiting once the time is up, or the pointer or a text field takes over.
 pub(crate) fn drop_stale_first(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(at) = app.keymap.first_key.as_ref().map(|first| first.at) else { return };
-    let stale = ctx.input(|i| {
-        !(0.0..SECOND_KEY_SECONDS).contains(&(i.time - at))
-            || i.pointer.any_pressed()
-            || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))
-    });
-    if stale || capturing(app) || ctx.text_edit_focused() || ui_kit::Menu::any_open(ctx) || ui_kit::Container::modal_input_blocked(ctx) {
+    let late = ctx.input(|i| !(0.0..SECOND_KEY_SECONDS).contains(&(i.time - at)));
+    if late || capturing(app) || input_ends_wait(ctx) {
         app.keymap.first_key = None;
     }
+}
+
+/// Whether the input of `ctx`'s window ends the wait for a second key: a press of the pointer, the
+/// window left for another, a text field, a menu or a modal card. A text field counts while its
+/// window has the keyboard: the first key may have come from a dialog's own window (#34244 review).
+pub(crate) fn input_ends_wait(ctx: &egui::Context) -> bool {
+    let (left, focused) = ctx.input(|i| {
+        let left = i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)));
+        (left || i.pointer.any_pressed(), i.focused)
+    });
+    left || (focused && ctx.text_edit_focused()) || ui_kit::Menu::any_open(ctx) || ui_kit::Container::modal_input_blocked(ctx)
 }
 
 /// Name the first key that waits beside the pointer, or at the foot of the window while the pointer is

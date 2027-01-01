@@ -614,6 +614,12 @@ impl Documents {
         self.slots.get(index).and_then(Option::as_ref)
     }
 
+    /// The open dialogs of the designs the app does not hold now: each waits with its design, also while
+    /// that is shown in a window of its own.
+    pub(crate) fn beside_dialogs(&self) -> impl Iterator<Item = &crate::dialogs::Dialog> {
+        self.slots.iter().flatten().filter_map(|slot| slot.work.dialog.as_ref())
+    }
+
     /// [`Self::slot`], to change.
     pub(crate) fn slot_mut(&mut self, index: usize) -> Option<&mut DocSlot> {
         self.slots.get_mut(index).and_then(Option::as_mut)

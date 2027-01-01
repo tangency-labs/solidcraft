@@ -459,6 +459,8 @@ pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords
         commands,
         blocked,
         once: app.preferences.shortcut_again_ends_tool,
+        first: crate::keymap::waiting_first(app).map(str::to_owned),
+        pairs: crate::keymap::two_keys_from(app, &crate::dialog_window::COMMANDS),
     }
 }
 

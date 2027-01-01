@@ -319,6 +319,12 @@ impl Painter {
         self.surfaces.get(&viewport_id).is_some_and(|s| !s.config_failed)
     }
 
+    /// The window of `viewport_id` has a surface whose last configure was refused: the next paint
+    /// configures it again. A window with no surface is not meant, as a paint makes it none.
+    pub fn surface_refused(&self, viewport_id: ViewportId) -> bool {
+        self.surfaces.get(&viewport_id).is_some_and(|s| s.config_failed)
+    }
+
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
     /// given window via [`wgpu::Instance::create_surface`], then configure it.
     ///

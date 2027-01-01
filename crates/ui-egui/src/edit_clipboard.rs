@@ -876,9 +876,11 @@ pub fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> EditMenu {
 }
 
 /// Whether a text field or a table has the keyboard, in the dialog's own window while that has it and else in
-/// the main one: the menu bar's Undo and Redo are its own then ([`menu_edit`]).
+/// the main one: the menu bar's Undo and Redo are its own then ([`menu_edit`]). So are they, field or not,
+/// while that window's dialog is of a design shown beside the main window's.
 pub fn widget_has_keyboard(app: &SolveApp, ctx: &egui::Context) -> bool {
-    crate::dialog_window::edit_menu(app, ctx).map_or_else(|| ctx.egui_wants_keyboard_input(), |menu| menu.paste_text)
+    crate::dialog_window::edit_menu(app, ctx)
+        .map_or_else(|| ctx.egui_wants_keyboard_input(), |menu| menu.paste_text || crate::dialog_window::of_design_beside(app))
 }
 
 /// An Edit menu item chosen with the mouse (the macOS menu bar's).
@@ -907,6 +909,8 @@ pub fn menu_edit(app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInp
     let window = raw.viewports.iter().find(|(_, v)| v.focused == Some(true)).map_or(raw.viewport_id, |(id, _)| *id);
     let own = window == crate::dialog_window::viewport();
     let widget = if own { crate::dialog_window::field_has_keyboard(app) } else { ctx.egui_wants_keyboard_input() };
+    // The window's dialog may be of a design shown beside the main window's: its Undo is not this design's.
+    let beside = own && crate::dialog_window::of_design_beside(app);
     let mut press = |app: &mut SolveApp, key: egui::Key, shift: bool| {
         if own {
             crate::dialog_window::press_there(app, shortcut(key, shift));
@@ -921,6 +925,9 @@ pub fn menu_edit(app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInp
         MenuEdit::Undo if widget => press(app, egui::Key::Z, false),
         MenuEdit::Redo if widget => press(app, egui::Key::Z, true),
         MenuEdit::SelectAll if widget => press(app, egui::Key::A, false),
+        MenuEdit::Undo if beside => crate::dialog_window::choose_there(app, "edit.undo"),
+        MenuEdit::Redo if beside => crate::dialog_window::choose_there(app, "edit.redo"),
+        MenuEdit::SelectAll if beside => {}
         MenuEdit::Undo => crate::toolbar::FileAction::Undo.run(app),
         MenuEdit::Redo => crate::toolbar::FileAction::Redo.run(app),
         MenuEdit::SelectAll => app.start("select.all"),

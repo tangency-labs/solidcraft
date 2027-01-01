@@ -184,6 +184,44 @@ fn weld_symbol_editor_opens_in_the_main_window_while_the_dialog_is_in_its_own() 
     assert!(h.ctx.content_rect().contains_rect(editor), "and wholly on the screen: {editor:?}");
 }
 
+/// (#34244 review) The name of a weld preset is typed in the main window, also while the Weld dialog is in
+/// its own: the system's keyboard goes there with the prompt, once, also when Define weld is open there
+/// already, whose own time it was given is not the prompt's. Fails when the prompt is not among those
+/// that ask for it, and when one prompt's time counts for all.
+#[test]
+fn naming_a_weld_preset_takes_the_keyboard_from_the_dialogs_own_window() {
+    use crate::tool_form::presets::{NamePrompt, PersonalState};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    h.app.start("weld.create");
+    h.frames(2);
+    h.app.start("ui.dialog_pop_out");
+    h.frames(3);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&h.app.dialog_window, d)), "in its own window");
+    assert!(h.app.dialog_window.prompt_focused.is_none(), "no prompt yet");
+    let prompt = |h: &mut crate::scenario::Harness, name: Option<&str>| {
+        let prompt = name.map(|name| NamePrompt { name: name.into(), renaming: false, target: None });
+        h.app.dialog.as_mut().expect("the Weld dialog").personal_presets = Some(Box::new(PersonalState { prompt, ..Default::default() }));
+    };
+    let define = |h: &mut crate::scenario::Harness, open: bool| {
+        let Kind::Weld(state) = &mut h.app.dialog.as_mut().expect("the Weld dialog").kind else { panic!("the Weld dialog") };
+        state.panel.symbol_open = open;
+    };
+    prompt(&mut h, Some("Row"));
+    assert_eq!(h.focus_asked(egui::ViewportId::ROOT, 3), [1, 0, 0], "the system's keyboard moves to the main window, once");
+    prompt(&mut h, None);
+    assert_eq!(h.focus_asked(egui::ViewportId::ROOT, 2), [0, 0]);
+    assert!(h.app.dialog_window.prompt_focused.is_none(), "the next prompt asks again");
+    define(&mut h, true);
+    assert_eq!(h.focus_asked(egui::ViewportId::ROOT, 2), [1, 0], "Define weld asks for it");
+    prompt(&mut h, Some("Corner"));
+    assert_eq!(h.focus_asked(egui::ViewportId::ROOT, 3), [1, 0, 0], "and so does the prompt opened while it is open");
+    prompt(&mut h, None);
+    assert_eq!(h.focus_asked(egui::ViewportId::ROOT, 2), [0, 0], "the one left had it already");
+}
+
 /// W435 (B8-10): an edge clicked 15 mm from its middle is the weld's pick there; Fillet, as every other
 /// tool, still takes the edge's middle.
 #[test]

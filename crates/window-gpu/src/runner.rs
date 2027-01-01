@@ -439,6 +439,16 @@ impl Viewport {
         self.info.native_pixels_per_point = self.drawable.then_some(scale);
     }
 
+    /// What a paint left of a child window's surface: `ready` takes frames, and a `refused` one is
+    /// configured again by the next paint, which is asked for here, also once the window has shown
+    /// frames: nothing else paints it, and it would stay on its old picture (#34244 review).
+    fn surface_painted(&mut self, ready: bool, refused: bool, scale: f32) {
+        self.note_surface(ready, scale);
+        if refused {
+            self.ask_repaint_throttled(Instant::now() + SURFACE_RETRY);
+        }
+    }
+
     fn ask_repaint(&mut self, when: Instant) {
         self.repaint_at = Some(self.repaint_at.map_or(when, |at| at.min(when)));
     }
@@ -766,14 +776,10 @@ impl Shared {
                     viewport.say_waiting(&self.ctx);
                 }
             }
-            // Each paint configures a refused surface again: painted until one is taken.
-            if !viewport.drawable
+            if id != ViewportId::ROOT
                 && let Some(window) = viewport.window.clone()
             {
-                viewport.note_surface(self.painter.surface_ready(id), window.scale_factor() as f32);
-                if !viewport.drawable {
-                    viewport.repaint_at = Some(Instant::now() + SURFACE_RETRY);
-                }
+                viewport.surface_painted(self.painter.surface_ready(id), self.painter.surface_refused(id), window.scale_factor() as f32);
             }
         }
         if uploaded {
@@ -939,7 +945,13 @@ fn hold_click_after_typing(held: &mut Vec<egui::Event>, events: &mut Vec<egui::E
     let typing = |e: &egui::Event| {
         matches!(
             e,
-            egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_)
+            egui::Event::Text(_)
+                | egui::Event::Key { .. }
+                | egui::Event::Paste(_)
+                | egui::Event::MiddleClickPaste { .. }
+                | egui::Event::Copy
+                | egui::Event::Cut
+                | egui::Event::Ime(_)
         ) || matches!(e, egui::Event::AccessKitActionRequest(r) if spoken(r))
     };
     // The first button after the first typing: a release before the typing does not hide a press
@@ -1623,6 +1635,47 @@ mod tests {
         }
     }
 
+    /// (#34244 review) Text pasted with the middle button (X11, Wayland) reaches its field before a click
+    /// on OK of the same batch: what follows the paste waits for the next pass. Fails without the paste
+    /// among the typing: the field asks whether the pointer is over it, finds it at OK, and the text is lost.
+    #[test]
+    fn a_child_click_after_a_middle_click_paste_waits_one_pass() {
+        let ctx = egui::Context::default();
+        let mut value = "1".to_owned();
+        let mut pass = |events: Vec<egui::Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)));
+            let (mut field, mut clicked) = (egui::Rect::NOTHING, false);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                field = ui.add(egui::TextEdit::singleline(&mut value).id(egui::Id::unique("field"))).rect;
+                clicked = ui.put(egui::Rect::from_min_size(egui::pos2(300.0, 200.0), egui::vec2(60.0, 20.0)), egui::Button::new("OK")).clicked();
+            });
+            output.textures_delta.clear();
+            (field, clicked, value.clone())
+        };
+        let (field, ..) = pass(Vec::new());
+        let (at, ok) = (field.center(), egui::pos2(330.0, 210.0));
+        pass(vec![egui::Event::PointerMoved(at)]);
+        let button = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        let batch = vec![
+            button(at, egui::PointerButton::Middle, true),
+            egui::Event::MiddleClickPaste { pos: at, text: "2".into() },
+            button(at, egui::PointerButton::Middle, false),
+            egui::Event::PointerMoved(ok),
+            button(ok, egui::PointerButton::Primary, true),
+            button(ok, egui::PointerButton::Primary, false),
+        ];
+        let (mut held, mut events) = (Vec::new(), batch.clone());
+        assert!(super::hold_click_after_typing(&mut held, &mut events), "the release after the paste is held");
+        assert_eq!((events.as_slice(), held.as_slice()), batch.split_at(2));
+        let (_, clicked, pasted) = pass(events);
+        assert_eq!((clicked, pasted.len()), (false, 2), "pasted beside what was there: {pasted}");
+        let mut events = Vec::new();
+        assert!(!super::hold_click_after_typing(&mut held, &mut events));
+        assert_eq!((events.as_slice(), held.len()), (batch.split_at(2).1, 0), "the next pass reads the rest, in its order");
+        let (_, _, kept) = pass(events);
+        assert_eq!(kept, pasted, "and the click leaves the text as it is");
+    }
+
     /// Typing, a click on OK and the window's close button in one batch: the close waits with the
     /// click, and both come in the next pass (#34244 review). Fails when the close comes first: the
     /// window went with the click still held for it.
@@ -1668,6 +1721,29 @@ mod tests {
         assert_eq!(viewport.info.native_pixels_per_point, Some(1.5), "configured: open");
         viewport.note_surface(false, 1.25);
         assert_eq!(viewport.info.native_pixels_per_point, Some(1.25), "refused once later: still open");
+    }
+
+    /// (#34244 review) A surface refused again after the window has shown frames is painted again too: the
+    /// painter leaves such a paint without asking for another, and the window kept its old picture until
+    /// something else moved. Fails when only a window that never showed a frame is painted again.
+    #[test]
+    fn a_surface_refused_after_a_good_one_is_painted_again() {
+        let ids = ViewportIdPair::from_self_and_parent(ViewportId::from_hash_of("dialog"), ViewportId::ROOT);
+        let mut viewport = Viewport::new(ids, ViewportClass::Deferred, ViewportBuilder::default(), None);
+        let mut after = |ready: bool, refused: bool| {
+            viewport.repaint_at = None;
+            let before = Instant::now();
+            viewport.surface_painted(ready, refused, 1.5);
+            let wait = viewport.repaint_at.map(|at| at.saturating_duration_since(before));
+            (viewport.info.native_pixels_per_point, wait)
+        };
+        let (scale, wait) = after(false, true);
+        assert!(scale.is_none() && wait.is_some_and(|w| w >= super::SURFACE_RETRY), "never ready: not open, and tried again in {wait:?}");
+        assert_eq!(after(true, false), (Some(1.5), None), "ready: open, and nothing more to paint");
+        let (scale, wait) = after(false, true);
+        assert!(scale == Some(1.5) && wait.is_some_and(|w| w >= super::SURFACE_RETRY), "refused later: still open, and tried again in {wait:?}");
+        assert_eq!(after(true, false), (Some(1.5), None), "taken: the retries end");
+        assert_eq!(after(false, false), (Some(1.5), None), "a window whose surface is gone is not painted in a loop");
     }
 
     /// #20963: a pop-out is made with its owner's live window, so the owner's opens first, whatever
