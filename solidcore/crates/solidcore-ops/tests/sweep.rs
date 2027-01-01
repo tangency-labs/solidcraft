@@ -4084,6 +4084,92 @@ fn a_strengthened_loft_can_flare_past_the_cap_plane_outside_the_cap() {
     assert!(rel(body.volume(1e-8).unwrap(), want) < 1e-6);
 }
 
+/// An end at an angle a caller chose, `degrees` outward from square, with `weight`.
+fn turned_end(degrees: f64, weight: f64) -> LoftEnd {
+    LoftEnd::Drafted {
+        angle: degrees.to_radians(),
+        weight,
+        order: 1,
+        turned: true,
+    }
+}
+
+/// Between circles of radius `r0` at z = 0 and `r1` at z = 40, every point of the turned end
+/// leaves along its meridian with length a = w sqrt(1700), its straight way to the other circle:
+/// r = r0 + a sin(t) u + (r1 - r0 - a sin(t)) u² and z = a cos(t) u + (40 - a cos(t)) u².
+/// The wall is turned about the axis, so V = pi int(r² z') du. With r = p + q u + s u² and
+/// z' = b + 2 c u that is the sum of the powers' integrals below, closed in form. The last end
+/// is the same loft seen from its other section, so a positive angle turns outward there too.
+#[test]
+fn a_loft_end_leaves_its_section_at_the_angle_given() {
+    let ring = |z, r| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)];
+    let want = |r0: f64, r1: f64, degrees: f64, w: f64| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let a = w * 1700.0_f64.sqrt();
+        let (p, q) = (r0, a * sin);
+        let (s, b) = (r1 - r0 - q, a * cos);
+        let c = 40.0 - b;
+        let powers = [p * p, 2.0 * p * q, q * q + 2.0 * p * s, 2.0 * q * s, s * s];
+        let sum: f64 = powers
+            .iter()
+            .zip(1..)
+            .map(|(k, n)| k * (b / f64::from(n) + 2.0 * c / f64::from(n + 1)))
+            .sum();
+        PI * sum
+    };
+    // Square, the formula gives pi (76000/3 - 80 a) as above.
+    let square = PI * (76000.0 / 3.0 - 80.0 * 1700.0_f64.sqrt());
+    assert!(rel(want(20.0, 30.0, 0.0, 1.0), square) < 1e-12);
+    for (degrees, w) in [
+        (15.0, 1.0),
+        (-15.0, 1.0),
+        (40.0, 0.5),
+        (-30.0, 1.4),
+        (0.01, 1.0),
+    ] {
+        let end = turned_end(degrees, w);
+        for (r0, r1) in [(20.0, 30.0), (30.0, 20.0)] {
+            let first = lofted(&[ring(0.0, r0), ring(40.0, r1)], [end, LoftEnd::Free]);
+            let last = lofted(&[ring(0.0, r1), ring(40.0, r0)], [LoftEnd::Free, end]);
+            for body in [first, last] {
+                let got = body.volume(1e-8).unwrap();
+                let want = want(r0, r1, degrees, w);
+                assert!(
+                    rel(got, want) < 1e-6,
+                    "{degrees} at {w}, {r0} to {r1}: {got} for {want}"
+                );
+            }
+        }
+    }
+}
+
+/// Inward, with A = w sqrt(1700) sin(80), the meridian is r = 20 - A u + (10 + A) u². Its least
+/// radius, 20 - A²/(4 (10 + A)), is 0 at A = 40 + sqrt(2400), which is w = 2.19: past that the
+/// wall goes over the axis and through itself.
+///
+/// Outward at 10 degrees with w = 2.2, b = 2.2 sqrt(1700) cos(10) = 89.33 and z = b u + (40 - b) u²
+/// is back at 40 at u = 40/(b - 40) = 0.811. There r = 20 + 15.75 u - 5.75 u² = 28.99, inside the
+/// cap of radius 30, so the wall runs through the cap. Both are refused.
+#[test]
+fn a_loft_end_s_angle_that_runs_the_wall_through_itself_or_its_cap_is_refused() {
+    rig_fixes();
+    let sections = [
+        vec![circle([0.0, 0.0, 0.0], Z, [1.0, 0.0, 0.0], 20.0)],
+        vec![circle([0.0, 0.0, 40.0], Z, [1.0, 0.0, 0.0], 30.0)],
+    ];
+    for (degrees, weight, says) in [
+        (-80.0, 2.3, "walls pass through one point"),
+        (-80.0, 2.6, "walls pass through"),
+        (10.0, 2.2, "turn the angle back"),
+    ] {
+        let ends = [turned_end(degrees, weight), LoftEnd::Free];
+        let message = loft_with_ends(&sections, true, ends, false)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(says), "{degrees} at {weight}: {message}");
+    }
+}
+
 #[test]
 fn strengthened_lofts_keep_holes_tilted_sections_and_intermediate_sections() {
     rig_fixes();
@@ -5008,6 +5094,7 @@ fn an_open_planar_loft_sheet_with_square_ends_leaves_square_to_its_planes() {
         angle: 0.1,
         weight: 1.0,
         order: 1,
+        turned: false,
     };
     assert_eq!(
         refusal_reason(loft_sheet_with_ends(

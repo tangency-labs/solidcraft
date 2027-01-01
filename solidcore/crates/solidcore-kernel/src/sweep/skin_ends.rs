@@ -148,7 +148,9 @@ pub struct EndTangent {
     pub angle: f64,
     /// The speeds are measured between control points on circles too, as before
     /// tangency-labs/solidcraft#38055: for a caller that keeps the shape of a loft it made then.
-    /// No effect on other sections, nor with a draft.
+    /// With a draft, the one length's mean is over the distances between all control points, as
+    /// for the walls a body already has; `false` takes the mean of the speeds a square end has.
+    /// No effect on other sections without a draft.
     pub by_control_points: bool,
 }
 
@@ -288,6 +290,8 @@ pub enum SkinEnd {
         weight: f64,
         /// The derivatives across the section fixed, 1 to [`SQUARE_MOST_ORDER`].
         order: usize,
+        /// What the mean is taken over ([`EndTangent::by_control_points`]).
+        by_control_points: bool,
     },
     /// Today's derivative across the section turned and scaled ([`Leave`]). Where either end
     /// is a leave that is not the default, both ends are conditioned (a free end as the
@@ -329,6 +333,7 @@ pub(crate) fn end_tangents_of(
                 angle,
                 weight,
                 order,
+                ..
             } => (weight, order, angle),
             SkinEnd::Free | SkinEnd::Leave(_) => return Ok(None),
         };
@@ -360,6 +365,9 @@ pub(crate) fn end_tangents_of(
             by_control_points: matches!(
                 end,
                 SkinEnd::Square {
+                    by_control_points: true,
+                    ..
+                } | SkinEnd::Drafted {
                     by_control_points: true,
                     ..
                 }
@@ -583,6 +591,7 @@ pub(crate) fn open_end_tangents(
                 angle,
                 weight,
                 order,
+                ..
             } => (weight, order, angle),
             SkinEnd::Free | SkinEnd::Leave(_) => return Ok(None),
         };
@@ -629,6 +638,9 @@ pub(crate) fn open_end_tangents(
             by_control_points: matches!(
                 end,
                 SkinEnd::Square {
+                    by_control_points: true,
+                    ..
+                } | SkinEnd::Drafted {
                     by_control_points: true,
                     ..
                 }
@@ -1177,12 +1189,22 @@ pub(crate) fn skin_with_end_tangents(
             if rider.cpts().len() != section.cpts().len() {
                 return Err(bad("the sections are not compatible"));
             }
-            let mut sum = 0.0;
-            for (p, q) in section.cpts().iter().zip(neighbour.cpts()) {
-                sum += dist_pt_pt(p.to_euclid(), q.to_euclid());
-            }
-            #[allow(clippy::cast_precision_loss)] // a section's control points
-            let length = weight * sum / (dt * section.cpts().len() as f64);
+            let length = if by_control_points {
+                let mut sum = 0.0;
+                for (p, q) in section.cpts().iter().zip(neighbour.cpts()) {
+                    sum += dist_pt_pt(p.to_euclid(), q.to_euclid());
+                }
+                #[allow(clippy::cast_precision_loss)] // a section's control points
+                let count = section.cpts().len() as f64;
+                weight * sum / (dt * count)
+            } else {
+                // (a closed section's last point is its first, counted once)
+                let mut speeds = end_speeds(section, neighbour, dt, false)?;
+                speeds.pop();
+                #[allow(clippy::cast_precision_loss)] // a section's control points
+                let count = speeds.len() as f64;
+                weight * speeds.iter().sum::<f64>() / count
+            };
             if !(length > 0.0 && length.is_finite()) {
                 return Err(bad("an end derivative that is not a finite number"));
             }

@@ -1103,7 +1103,7 @@ fn loft_leave_schema(_: &mut SchemaGenerator) -> Schema {
         ]
     });
     json_schema!({
-        "description": "How the loft leaves its first section and arrives at its last: two entries, each null (as without it) or {angle, strength}. Planar sketch sections, both ends g0, no rails; an end of solid.loft above g0 takes a strength and no angle.",
+        "description": "How the loft leaves its first section and arrives at its last: two entries, each null (as without it) or {angle, strength}. Planar sketch sections, both ends g0, no rails; an end of solid.loft above g0 takes them too, its angle from square to the section or from the drafted walls beside it.",
         "type": ["array", "null"],
         "items": end,
         "minItems": 2,

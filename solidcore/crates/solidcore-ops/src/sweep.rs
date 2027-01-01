@@ -3297,14 +3297,15 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
     }
     let mut kernel_ends = [SkinEnd::Free; 2];
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
-        let (weight, order, angle) = match end {
+        let (weight, order, angle, turned) = match end {
             LoftEnd::Free => continue,
-            LoftEnd::Square { weight, order, .. } => (weight, order, 0.0),
+            LoftEnd::Square { weight, order, .. } => (weight, order, 0.0, false),
             LoftEnd::Drafted {
                 angle,
                 weight,
                 order,
-            } => (weight, order, angle),
+                turned,
+            } => (weight, order, angle, turned),
         };
         if !(weight > 0.0 && weight.is_finite())
             || !(1..=LOFT_END_MOST_ORDER).contains(&order)
@@ -3330,6 +3331,7 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
                 angle,
                 weight,
                 order,
+                by_control_points: !turned,
             }
         };
     }
@@ -3714,6 +3716,11 @@ pub enum LoftEnd {
         weight: f64,
         /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
         order: usize,
+        /// The angle is one a caller chose, and not only the draft of the walls beside the
+        /// section. The mean speed is then that of a [`LoftEnd::Square`] end's points, and not
+        /// of all control points, and the finished solid is checked for crossings, as for a
+        /// weight other than 1.
+        turned: bool,
     },
 }
 
@@ -3735,9 +3742,10 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
 /// plane, walls that cross or meet in one point between two sections); [`Error::Refused`] for
 /// walls that fold; [`Error::Empty`], [`Error::NotSolid`]. With a capped loft and a square or
-/// drafted end whose weight differs from 1, [`Error::Refused`] too for a crossing found between
-/// its trimmed faces or within a face, and for a result with no volume. Unit weights keep the
-/// existing acceptance unchanged.
+/// drafted end whose weight differs from 1, or a drafted one at a chosen angle (`turned`),
+/// [`Error::Refused`] too for a crossing found between its trimmed faces or within a face, and
+/// for a result with no volume. Unit weights at the walls' own draft keep the existing
+/// acceptance unchanged.
 pub fn loft_with_ends(
     sections: &[Vec<Curve>],
     cap: bool,
@@ -3765,13 +3773,20 @@ pub fn loft_with_ends(
     })
 }
 
-/// Whether an end's non-default strength needs the finished solid checked. Unit strengths
-/// retain the construction and acceptance of saved lofts, including closely spaced sections.
+/// Whether an end's non-default strength or chosen angle needs the finished solid checked.
+/// Unit strengths at the walls' own draft retain the construction and acceptance of saved
+/// lofts, including closely spaced sections.
 fn strengthened_end(end: LoftEnd) -> bool {
-    match end {
-        LoftEnd::Free => false,
-        LoftEnd::Square { weight, .. } | LoftEnd::Drafted { weight, .. } => weight != 1.0,
-    }
+    turned_end(end)
+        || match end {
+            LoftEnd::Free => false,
+            LoftEnd::Square { weight, .. } | LoftEnd::Drafted { weight, .. } => weight != 1.0,
+        }
+}
+
+/// Whether an end leaves at an angle a caller chose ([`LoftEnd::Drafted`]'s `turned`).
+fn turned_end(end: LoftEnd) -> bool {
+    matches!(end, LoftEnd::Drafted { turned: true, .. })
 }
 
 /// The accuracy [`has_volume`] asks for: the application's own measure's, so a loft it passes
@@ -3819,6 +3834,7 @@ pub(crate) fn finish_strengthened_loft(
         }
     }
     let reason = match changed {
+        _ if ends.into_iter().any(turned_end) => "the angle and strength at the loft's ends make its walls pass through a cap or themselves: turn the angle back, change the strength, or move the sections farther apart",
         [true, true] => "the strengths at the first section and last section make the loft's walls pass through a cap or themselves: lower the strengths, or move the sections farther apart",
         [true, false] => "the strength at the first section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
         _ => "the strength at the last section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",

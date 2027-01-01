@@ -12,7 +12,7 @@
 //! to the plane, `g2` with no bend across the section, `g3` with no change of that bend
 //! (solidcore's square ends, `solidcore_ops::sweep::LoftEnd::Square`).
 
-use solidcore_ops::sweep::{LoftEnd as OpsEnd, LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector};
+use solidcore_ops::sweep::{LOFT_END_MOST_DRAFT, LoftEnd as OpsEnd, LoftLeave as OpsLeave, LoftPointRefusal, LoftSectionPoint, LoftShownConnector};
 
 use crate::continuity_order::{Construction, Continuity};
 
@@ -29,33 +29,37 @@ fn leave_ops(leave: LoftLeave) -> OpsLeave {
 
 /// A loft's ends' continuity as solidcore takes it, in the order the loft is built (as
 /// [`leaves`]): `g0` free, `g1` to `g3` square to the section's plane (or along its extrusion
-/// drafted by the shape's `draft`) with that many derivatives across it, at the straight row's
-/// speed times the end's strength. Refused past `g3`, and beside an end angle, a strength at the
-/// end that is at `g0`, or connectors, which measure against the free loft.
+/// drafted by the shape's `draft` and the end's angle together) with that many derivatives across
+/// it, at the straight row's speed times the end's strength. Refused past `g3`, for a draft and
+/// an angle past 85 degrees together, and beside an angle or a strength at the end that is at
+/// `g0`, or connectors, which measure against the free loft.
 pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
     let mut ends = [OpsEnd::Free; 2];
-    for (((end, g), angle), leave) in ends.iter_mut().zip(shape.continuity).zip(shape.draft).zip(shape.leave) {
+    for (i, (((end, g), draft), leave)) in ends.iter_mut().zip(shape.continuity).zip(shape.draft).zip(shape.leave).enumerate() {
         let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
         if g != Continuity::G0 {
             let weight = leave.strength;
+            let angle = draft + leave_ops(leave).angle;
+            // (the largest angle in degrees can round past the kernel's largest in radians)
+            if angle.abs() > LOFT_END_MOST_DRAFT + 1e-12 {
+                let which = if i == 0 { "first" } else { "last" };
+                return Err(KernelError::Invalid(format!(
+                    "the angle at the loft's {which} section and the draft of the walls beside it come to more than 85 degrees: set a smaller angle"
+                )));
+            }
+            let angle = angle.clamp(-LOFT_END_MOST_DRAFT, LOFT_END_MOST_DRAFT);
             *end = if angle == 0.0 {
                 OpsEnd::Square { weight, order: g.order(), by_control_points: shape.control_point_ends }
             } else {
-                OpsEnd::Drafted { angle, weight, order: g.order() }
+                OpsEnd::Drafted { angle, weight, order: g.order(), turned: leave.angle != 0.0 }
             };
         }
     }
     if !shape.free_ends() {
-        if shape.leave.iter().any(|l| l.angle != 0.0) {
-            return Err(KernelError::Invalid(
-                "an end angle needs both ends of the loft at g0: set the continuity to g0, or set both ends' angle back to 0 (an end above g0 takes a strength)"
-                    .into(),
-            ));
-        }
-        if let Some(end) = shape.leave.iter().zip(shape.continuity).position(|(l, g)| g == Continuity::G0 && l.strength != 1.0) {
+        if let Some(end) = shape.leave.iter().zip(shape.continuity).position(|(l, g)| g == Continuity::G0 && !l.is_default()) {
             let (which, other) = if end == 0 { ("first", "last") } else { ("last", "first") };
             return Err(KernelError::Invalid(format!(
-                "the loft's {which} section is at g0 and its {other} above it: only the {other} takes a strength then; set the {which} section's strength back to 1, or its continuity above g0"
+                "the loft's {which} section is at g0 and its {other} above it: only the {other} takes an angle or strength then; set the {which} section back to angle 0 and strength 1, or its continuity above g0"
             )));
         }
         if !shape.connectors.is_empty() {
@@ -82,8 +86,8 @@ pub(crate) fn leaves(shape: &LoftShape, reversed: bool) -> Result<[OpsLeave; 2]>
     Ok(if reversed { [leave_ops(b), leave_ops(a)] } else { [leave_ops(a), leave_ops(b)] })
 }
 
-/// A solid loft's [`leaves`] and [`ends`] together. With an end above `g0` the strength is that
-/// end's weight, so nothing is left for the leaves, which are then at their default.
+/// A solid loft's [`leaves`] and [`ends`] together. With an end above `g0` the angle and the
+/// strength are that end's own, so nothing is left for the leaves, which are then at their default.
 pub(crate) fn solid_ends(shape: &LoftShape, reversed: bool) -> Result<([OpsLeave; 2], [OpsEnd; 2])> {
     let (leaves, ends) = (leaves(shape, reversed)?, ends(shape, reversed)?);
     Ok((if shape.free_ends() { leaves } else { [OpsLeave::default(); 2] }, ends))
@@ -323,6 +327,7 @@ pub fn loft_end_arrows(given: &LoftArrowsGiven) -> Option<(Vec3, Option<Vec3>)> 
         normal: given.normal.map(arr),
         tangent: given.tangent.map(arr),
         outward: given.outward.map(arr),
+        draft: given.draft,
         outline: given.outline.iter().map(|p| arr(*p)).collect(),
         lengths: given.lengths.to_vec(),
     };
