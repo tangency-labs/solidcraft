@@ -1921,6 +1921,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "select.boundary", "Select Boundary"));
         let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
         v.push(cmd(app, "select.same_surface", "Select Same Surface Type").on(!sel.iter().any(on_mesh)));
+        v.push(cmd(app, "select.tangent_faces", "Select Tangent Faces"));
+        v.push(cmd(app, "select.region", "Select Region"));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -3080,7 +3082,9 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
             v.push(act("ui.showAllBodies", "Show All Bodies", "eye"));
         }
     } else {
-        v.extend(show_bodies_in(app, &[first]));
+        // On a row among several picked components, every placement of each, as Show/Hide reaches them.
+        let paths = if several { picked.iter().flat_map(|c| doc.component_placement_paths(*c).unwrap_or_default()).collect() } else { vec![first] };
+        v.extend(show_bodies_in(app, &paths));
     }
     if id == 0 {
         v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
@@ -3365,8 +3369,8 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             if crate::dim_view::unnamed_driven(app, &dims[0]) {
                 v.push(act("ui.nameDimension", tr!("ui.name_dimension"), "rename").with(json!({ "constraint": dims[0] })));
             }
-            // A circle's or an arc's radius or diameter switches to the other one (#7499).
-            let round = |c: usize| matches!(ss.sketch.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+            // A circle's, an arc's or a round's radius or diameter switches to the other one (#7499).
+            let round = |c: usize| ss.sketch.curves.get(c).is_some_and(|c| c.kind.is_round());
             // So does a distance from a construction line, centreline or axis (#20660).
             let reference = |l: usize| {
                 ss.sketch.curves.get(l).is_some_and(|c| {
@@ -4871,8 +4875,7 @@ fn try_extract_beside(session: &solidcraft_engine::Session, id: u64) -> Option<s
     // The trial reads the design's links from its folder.
     copy.path = session.path.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("extract-trial".into())
+    solidcraft_engine::kernel::kernel_thread("extract-trial")
         .spawn(move || {
             let _ = tx.send(copy.extract_trial_refusal(id));
         })
@@ -5573,6 +5576,31 @@ mod tests {
         let faces: Vec<usize> =
             h.app.session.selection.iter().filter_map(|s| if let Sel::Face { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(faces, [1, 2, 3, 4, 5]);
+    }
+
+    /// #18097: the Select submenu of a face has Tangent Faces and Region beside Select Boundary, and
+    /// the menu has no row for them outside it. Tangent Faces on one wall of a block with a rounded
+    /// upright edge selects that wall, the round and the next wall.
+    #[test]
+    fn the_face_menu_selects_tangent_faces() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[0,0,5]],"radius":2})).unwrap();
+        h.app.run("select.set", json!({"items":[{"type":"face","body":"A","point":[6,0,5]}]})).unwrap();
+        let menu = shown(&h.app, &Target::Viewport);
+        assert!(!menu.iter().any(|i| i.id.starts_with("select.")), "only in the submenu");
+        let select = menu.iter().find(|i| i.id == "ui.menu.select").expect("a face offers Select");
+        let rows: Vec<_> = select.children.iter().map(|i| (i.id.as_str(), i.label.to_string(), i.enabled)).collect();
+        let at = rows.iter().position(|row| row.0 == "select.boundary").expect("Select Boundary");
+        let row = |id: &'static str, label: &str| (id, label.to_string(), true);
+        assert_eq!(
+            rows[at..at + 3],
+            [row("select.boundary", "Select Boundary"), row("select.tangent_faces", "Select Tangent Faces"), row("select.region", "Select Region")]
+        );
+        let item = select.children.iter().find(|i| i.id == "select.tangent_faces").expect("Select Tangent Faces");
+        run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+        let faces = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Face { body, .. } if body == "A")).count();
+        assert_eq!((faces, h.app.session.selection.len()), (3, 3));
     }
 
     /// #20660: a point's distance from a construction line offers Toggle Radius / Diameter; the
@@ -7894,6 +7922,21 @@ mod workspace_menu_tests {
         assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Radius { .. }));
         h.app.start("sketch.toggle_diameter");
         assert!(matches!(dim_for(&h, &pc).kind, ConstraintKind::Diameter { .. }));
+
+        // So does a curvature-continuous round, by its curve and by its dimension.
+        let corner = h.app.run("sketch.line", json!({"points": [[100, 0], [140, 0], [140, 40]]})).unwrap()["curves"].clone();
+        let fillet = json!({"a": corner[0], "b": corner[1], "radius": 5, "type": "curvature"});
+        let round = h.app.run("sketch.fillet", fillet).unwrap();
+        let pr = round["param"].as_str().unwrap().to_owned();
+        assert!(matches!(dim_for(&h, &pr).kind, ConstraintKind::Radius { .. }));
+        let by_curve = Sel::SketchCurve { id: round["curves"][0].as_str().unwrap().to_owned(), sketch: None };
+        let by_dimension = Sel::SketchConstraint { id: dim_for(&h, &pr).id };
+        for (selected, diameter) in [(by_curve, true), (by_dimension, false)] {
+            h.app.session.selection = vec![selected];
+            let offered = items(&h.app, &Target::Viewport).into_iter().find(|i| i.id == "sketch.toggle_diameter").expect("a round offers it too");
+            run_item(&mut h.app, &offered, egui::pos2(0.0, 0.0));
+            assert_eq!(matches!(dim_for(&h, &pr).kind, ConstraintKind::Diameter { .. }), diameter);
+        }
 
         // 1 radial dimension on arc: shortcut and menu toggle Radius <-> Diameter.
         let pa = h.app.run("sketch.dimension", json!({"entities": [a.clone()]})).unwrap()["param"].as_str().unwrap().to_owned();

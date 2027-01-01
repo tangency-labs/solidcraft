@@ -698,6 +698,12 @@ impl Writer {
         if !parted.is_empty() {
             record["parted"] = json!(parted);
         }
+        // The names other bodies lent faces in builds before (`FaceInfo::lent`), by face, beside
+        // `info` as well.
+        let lent: Vec<(usize, &String)> = names.info.iter().enumerate().filter_map(|(face, i)| Some((face, i.lent.as_ref()?))).collect();
+        if !lent.is_empty() {
+            record["lent"] = json!(lent);
+        }
         // The names faces had before a projected curve was laid out anew, beside `info` as well.
         let earlier: Vec<(usize, &std::collections::BTreeMap<String, bool>)> =
             names.info.iter().enumerate().filter(|(_, i)| !i.earlier.is_empty()).map(|(face, i)| (face, &i.earlier)).collect();
@@ -1193,6 +1199,10 @@ impl Model {
                         if let Some(code) = &r.error_code {
                             f["error_code"] = serde_json::to_value(code).map_err(|e| kernel::KernelError::Invalid(e.to_string()))?;
                         }
+                        // What was picked on its faces says so ([`FeatureResult::failed_itself`]).
+                        if r.failed_itself {
+                            f["failed_itself"] = json!(true);
+                        }
                         if let Some(w) = &r.warning {
                             f["warning"] = json!(w);
                         }
@@ -1274,8 +1284,8 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
                 records["rib_new_body_records"] = json!(1);
             }
-            if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
-                records["rib_draft_records"] = json!(1);
+            if let Some(needed) = rib_draft_records(doc) {
+                records["rib_draft_records"] = json!(needed);
             }
             if has_rim_source(doc) && !self.rim_anchors_missing {
                 records["rim_anchor_records"] = json!(rim_records(doc));
@@ -1366,6 +1376,18 @@ fn decode<'a, T: serde::Deserialize<'a>>(v: &'a Json) -> serde_json::Result<T> {
     T::deserialize(v)
 }
 
+/// What a build must know of drafted walls to have computed `doc`'s: 1 for the draft itself, 2
+/// where a wall has its thickness on its support ([`crate::RibThicknessAt`]). An older build keeps
+/// that choice in the file and builds the wall with its thickness at the sketch.
+fn rib_draft_records(doc: &Document) -> Option<u64> {
+    let needed = |f: &crate::Feature| match f.kind {
+        FeatureKind::Rib { draft: Some(_), thickness_at: crate::RibThicknessAt::Support, .. } => Some(2),
+        FeatureKind::Rib { draft: Some(_), .. } => Some(1),
+        _ => None,
+    };
+    doc.features.iter().filter_map(needed).max()
+}
+
 fn has_inclined_walls(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { growth: Some(_), .. }))
 }
@@ -1444,6 +1466,12 @@ impl SavedModel {
                 let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
                 for (face, roles) in parted {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
+            if let Some(lent) = n.get("lent") {
+                let lent: Vec<(usize, String)> = decode(lent).map_err(|_| bad("saved model: names"))?;
+                for (face, name) in lent {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.lent = Some(name);
                 }
             }
             if let Some(earlier) = n.get("earlier") {
@@ -2079,8 +2107,7 @@ impl SavedModel {
     }
 
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
-        self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
-            || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
+        rib_draft_records(doc).is_none_or(|needed| self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(needed))
     }
 
     /// Whether the build that computed this model reads the distances `doc`'s features have beside
@@ -2515,6 +2542,7 @@ impl Model {
                 name: f.name.clone(),
                 error: None,
                 error_code: None,
+                failed_itself: false,
                 internal: false,
                 warning: None,
                 unsettled_warning: None,
@@ -2793,10 +2821,7 @@ impl Model {
                 && prepared_states.insert(at)
             {
                 prepared_now = true;
-                let original = matches!(
-                    &f.kind,
-                    FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-                );
+                let original = crate::naming::makes_body_alone(&f.kind);
                 let current = states.get_mut(at).ok_or_else(|| bad("saved model: state"))?;
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
@@ -2838,6 +2863,7 @@ impl Model {
                 name: f.name.clone(),
                 error: error.filter(|_| failed),
                 error_code: error_code.filter(|_| failed),
+                failed_itself: failed && r.get("failed_itself").and_then(Json::as_bool).unwrap_or(false),
                 internal: false,
                 warning: r.get("warning").map(|w| text(Some(w))).transpose()?,
                 unsettled_warning: None,
@@ -3369,6 +3395,7 @@ fn cache_adopted_result(
     let whole = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: crate::eval::without_retained_notes(r.whole_warning().clone()),
         import_report: r.import_report.clone(),
         repair: r.repair.clone(),
