@@ -10384,6 +10384,33 @@ fn mirror_closed_rectangle_about_origin_y_preserves_both_profiles() {
     }
 }
 
+/// The copy of a centerline is a centerline (#46556): it does not split the area it crosses. A
+/// 40 x 30 mm rectangle with a centerline through it and its copy are two areas of 1200 mm².
+#[test]
+fn a_copied_centerline_stays_one_and_does_not_split_the_copied_area() {
+    for (cmd, params) in [
+        ("sketch.mirror", json!({"line": "y"})),
+        ("sketch.pattern.rectangular", json!({"count": 2, "spacing": 60, "dir": [-1, 0]})),
+        ("sketch.pattern.circular", json!({"count": 2, "center": "origin"})),
+        ("sketch.move", json!({"translate": [-60, 0], "copy": true})),
+    ] {
+        let mut s = new_sketch();
+        let mut all = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -15], "p1": [50, 15]}))["curves"]);
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [55, 0]], "ids": ["axis"]}));
+        run(&mut s, "sketch.centerline", json!({"curves": ["axis"]}));
+        all.push("axis".into());
+        let mut params = params;
+        params["entities"] = json!(all);
+        let copies = ids(&run(&mut s, cmd, params)["curves"]);
+        let sk = sketch(&s);
+        let centerlines: Vec<&str> = sk.curves.iter().filter(|c| c.centerline).map(|c| c.id.as_str()).collect();
+        assert_eq!(centerlines.len(), 2, "{cmd}: {centerlines:?}");
+        assert!(copies.iter().any(|id| id == centerlines[1]), "{cmd}: {centerlines:?} of {copies:?}");
+        let areas = profiles(&s);
+        assert!(areas.len() == 2 && areas.iter().all(|area| close(*area, 1200.0)), "{cmd}: {areas:?}");
+    }
+}
+
 #[test]
 fn mirror_origin_axes_keep_symmetry_and_fully_constrained_sources_driving_copies() {
     for axis in ["x", "y"] {

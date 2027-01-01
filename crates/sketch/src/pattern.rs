@@ -659,8 +659,8 @@ impl Sketch {
                 self.point(seed_o).ok_or_else(|| SketchError::Invalid("missing group origin".into()))?,
                 self.point(seed_x).ok_or_else(|| SketchError::Invalid("missing group axis end".into()))?,
             );
-            let copy_o = self.add_point(transform(pos_o), None)?;
-            let copy_x = self.add_point(transform(pos_x), None)?;
+            let copy_o = self.add_point_copy(transform(pos_o), seed_o)?;
+            let copy_x = self.add_point_copy(transform(pos_x), seed_x)?;
             let copy_axis_idx = self.add_curve(CurveKind::Line { a: copy_o, b: copy_x }, None)?;
             if let Some(axis_curve) = self.curves.get_mut(copy_axis_idx) {
                 axis_curve.construction = true;
@@ -702,7 +702,7 @@ impl Sketch {
                     Some(existing) => existing,
                     None => {
                         let pos = self.point(p).ok_or_else(|| SketchError::Invalid("missing seed point".into()))?;
-                        let n = self.add_point(transform(pos), None)?;
+                        let n = self.add_point_copy(transform(pos), p)?;
                         point_map.insert(p, n);
                         if let (Some(pid), Some(qid)) = (self.points.get(p).map(|x| x.id.clone()), self.points.get(n).map(|x| x.id.clone())) {
                             instance_points.push((pid, qid));
@@ -744,7 +744,7 @@ impl Sketch {
                         construction: cu.construction,
                         reversed: cu.reversed,
                         link: None,
-                        centerline: false,
+                        centerline: cu.centerline,
                         fixed: false,
                         infinite,
                         spline_handle_of: cu.spline_handle_of,
@@ -831,7 +831,7 @@ impl Sketch {
                     Some(existing) => existing,
                     None => {
                         let pos = self.point(p).ok_or_else(|| SketchError::Invalid("missing seed point".into()))?;
-                        let n = self.add_point(transform(pos), None)?;
+                        let n = self.add_point_copy(transform(pos), p)?;
                         point_map.insert(p, n);
                         if let (Some(pid), Some(qid)) = (self.points.get(p).map(|x| x.id.clone()), self.points.get(n).map(|x| x.id.clone())) {
                             instance_points.push((pid, qid));
@@ -876,7 +876,7 @@ impl Sketch {
                         construction: cu.construction,
                         reversed: cu.reversed,
                         link: None,
-                        centerline: false,
+                        centerline: cu.centerline,
                         fixed: false,
                         infinite,
                         spline_handle_of: cu.spline_handle_of,
@@ -2091,7 +2091,7 @@ fn copy_through(
             continue;
         }
         let pos = sk.point(*q).unwrap_or_default();
-        let n = sk.add_point(f(pos), None)?;
+        let n = sk.add_point_copy(f(pos), *q)?;
         map.push((*q, n));
     }
     let m = |q: usize| map.iter().find(|x| x.0 == end(q)).map(|x| x.1).unwrap_or(q);
@@ -2123,7 +2123,7 @@ fn copy_through(
             construction: cu.construction,
             reversed: cu.reversed,
             link: None,
-            centerline: false,
+            centerline: cu.centerline,
             fixed: false,
             infinite,
             spline_handle_of: cu.spline_handle_of,

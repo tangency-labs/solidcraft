@@ -88,6 +88,13 @@ impl SketchBatch<'_> {
         Ok(i)
     }
 
+    /// [`Sketch::add_point_copy`].
+    pub fn add_point_copy(&mut self, p: Vec2, of: usize) -> Result<usize> {
+        let i = self.add_point(p, None)?;
+        self.sketch.copy_construction(i, of);
+        Ok(i)
+    }
+
     /// [`Sketch::add_curve`].
     pub fn add_curve(&mut self, kind: CurveKind, id: Option<&str>) -> Result<usize> {
         let i = self.sketch.add_curve_with(kind, id, Some(&self.taken))?;
@@ -1534,6 +1541,23 @@ impl Sketch {
     /// Add a free point (or reuse an existing one within `merge_tol` of `p` when `merge_tol > 0`).
     pub fn add_point(&mut self, p: Vec2, id: Option<&str>) -> Result<usize> {
         self.add_point_with(p, id, None)
+    }
+
+    /// Add the copy of point `of` at `p` (a mirrored or patterned one, for example). The copy of a
+    /// construction point is construction too, as a copied curve's is (#46556).
+    pub fn add_point_copy(&mut self, p: Vec2, of: usize) -> Result<usize> {
+        let i = self.add_point(p, None)?;
+        self.copy_construction(i, of);
+        Ok(i)
+    }
+
+    /// Make the new point `copy` construction when point `of` is.
+    fn copy_construction(&mut self, copy: usize, of: usize) {
+        if self.points.get(of).is_some_and(|p| p.construction)
+            && let Some(p) = self.points.get_mut(copy)
+        {
+            p.construction = true;
+        }
     }
 
     /// [`Sketch::add_point`], with the ids a [`SketchBatch`] keeps when given.

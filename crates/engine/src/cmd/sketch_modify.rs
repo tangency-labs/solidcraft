@@ -7754,7 +7754,7 @@ fn copy_onto(
         let pos = batch.sketch().point(*q).unwrap_or_default();
         let n = match stand_in(*q, pos) {
             Some(point) => point,
-            None => batch.add_point(f(pos), None)?,
+            None => batch.add_point_copy(f(pos), *q)?,
         };
         map.push((*q, n));
         copy_of.entry(*q).or_insert(n);
@@ -7792,7 +7792,8 @@ fn copy_onto(
             }
         };
         let id = batch.fresh(prefix)?;
-        // A mirrored or patterned infinite line is an infinite line too (#1359).
+        // A mirrored or patterned infinite line is an infinite line too (#1359), and a centerline a
+        // centerline: as a plain line it would split the profile it crosses (#46556).
         let infinite = cu.infinite && matches!(kind, CurveKind::Line { .. });
         let clone = Curve {
             id,
@@ -7800,7 +7801,7 @@ fn copy_onto(
             construction: cu.construction,
             reversed: if flip { !cu.reversed } else { cu.reversed },
             link: None,
-            centerline: false,
+            centerline: cu.centerline,
             fixed: false,
             infinite,
             spline_handle_of: cu.spline_handle_of,
