@@ -12163,7 +12163,7 @@ fn joint_value_doc(value: f64, pair: bool) -> Document {
     let b = doc.add_component(Some("B"), 0).unwrap();
     let occ_a = doc.occurrences.iter().find(|o| o.component == a).unwrap().id;
     let occ_b = doc.occurrences.iter().find(|o| o.component == b).unwrap().id;
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     for (id, name) in [(77u64, "Slide 1"), (78, "Slide 2")].into_iter().take(if pair { 2 } else { 1 }) {
         doc.assembly.joints.push(crate::joints::Joint {
             id,
