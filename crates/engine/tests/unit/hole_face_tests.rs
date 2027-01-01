@@ -3028,8 +3028,8 @@ fn copies_of_a_hole_start_and_end_where_its_faces_are_now() {
     // the slot and clear of the copies made).
     let row = json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 12});
     let dots = s.pattern_marker_info("solid.pattern.rectangular", &row).unwrap().markers;
-    assert_eq!(dots.len(), 3, "{dots:?}");
-    assert!(dots.iter().skip(1).all(|dot| (dot.positions[0].z - 20.0).abs() < 1e-9), "{dots:?}");
+    assert_eq!(dots.len(), 2, "the copies have one each, the hole none: {dots:?}");
+    assert!(dots.iter().all(|dot| (dot.positions[0].z - 20.0).abs() < 1e-9), "{dots:?}");
     let mut s = block();
     run(&mut s, "solid.box", json!({"corner": [32, -1, "Height - 4"], "length": 30, "width": 32, "height": 30, "operation": "cut"}));
     drill_a_row(&mut s, json!({"to": [36, 20, 6]}));
@@ -3037,16 +3037,37 @@ fn copies_of_a_hole_start_and_end_where_its_faces_are_now() {
     block_is(&mut s, 24_000.0 - 8.0 * 30.0 * 4.0 - 3.0 * bore * 4.0, "down to the ledge");
 }
 
+/// #46521: the copy a mirror makes across the middle of a channel goes to its other wall when the
+/// channel gets wider or narrower (walls 2 thick, a hole through each).
+#[test]
+fn the_mirrored_hole_of_a_channel_stays_in_its_other_wall() {
+    for width in [50.0, 35.0] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "Width", "expression": "40 mm"}));
+        run(&mut s, "solid.box", json!({"length": "Width", "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"corner": [2, -1, 2], "length": "Width - 4", "width": 32, "height": 30, "operation": "cut"}));
+        run(&mut s, "solid.hole", json!({"position": [40, 15, 12], "direction": [-1, 0, 0], "diameter": 3, "depth": 2, "name": "Hole"}));
+        run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": {"origin": ["Width / 2", 0, 0], "normal": [1, 0, 0]}}));
+        change(&mut s, "Width", &format!("{width} mm"));
+        let channel = width * 30.0 * 20.0 - (width - 4.0) * 30.0 * 18.0;
+        block_is(&mut s, channel - 2.0 * std::f64::consts::PI * 1.5 * 1.5 * 2.0, &format!("Width {width}"));
+        assert!(!solid_at(&s, 1.0, 15.0, 12.0) && !solid_at(&s, width - 1.0, 15.0, 12.0), "Width {width}: a hole in each wall");
+    }
+}
+
 /// #46521: a copy away from the hole's own face starts on the body it cuts: on a step 4 under that
-/// face, with the Plate's top 2 above the step, and on a boss 5 high over the spot, with the
-/// Plate's top at the spot. Nothing changes size here.
+/// face, with the Plate's top 2 above the step or level with the hole's face, and on a boss 5 high
+/// over the spot, with the Plate's top at the spot.
 #[test]
 fn copies_of_a_hole_on_a_step_or_under_a_boss_start_on_the_part_they_cut() {
     let bore = std::f64::consts::PI * 1.5 * 1.5;
-    let mut s = block_beside_a_plate(8.0);
-    run(&mut s, "solid.box", json!({"corner": [12, -1, 6], "length": 30, "width": 32, "height": 10, "operation": "cut"}));
-    drill_a_row(&mut s, json!({"depth": 5}));
-    block_is(&mut s, 12_000.0 - 28.0 * 30.0 * 4.0 - 3.0 * bore * 5.0, "a step");
+    for (plate, height) in [(8.0, 10.0), (10.0, 10.0), (20.0, 20.0)] {
+        let mut s = block_beside_a_plate(plate);
+        run(&mut s, "solid.box", json!({"corner": [12, -1, "Height - 4"], "length": 30, "width": 32, "height": 10, "operation": "cut"}));
+        drill_a_row(&mut s, json!({"depth": 5}));
+        change(&mut s, "Height", &format!("{height} mm"));
+        block_is(&mut s, 1200.0 * height - 28.0 * 30.0 * 4.0 - 3.0 * bore * 5.0, &format!("a step: Plate {plate}, Height {height}"));
+    }
     let mut s = block_beside_a_plate(10.0);
     run(&mut s, "solid.box", json!({"corner": [12, 0, 10], "length": 20, "width": 30, "height": 5, "operation": "join"}));
     drill_a_row(&mut s, json!({"depth": 6}));
