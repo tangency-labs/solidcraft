@@ -8709,6 +8709,8 @@ struct DesignRest {
     /// What features read of the active configuration ([`suppressed_placements`]): a row that
     /// suppresses another placement changes their fingerprints, not the features.
     suppressed_placements: Vec<u64>,
+    /// The materials a joint plate reads ([`plate_materials`]); `None` in a design without one.
+    plate_materials: Option<(BTreeMap<String, String>, Vec<crate::UserMaterial>)>,
 }
 
 impl DesignRest {
@@ -8732,6 +8734,7 @@ impl DesignRest {
             body_offsets: doc.body_offsets.clone(),
             text_params: doc.text_params.clone(),
             suppressed_placements: suppressed_placements(doc),
+            plate_materials: plate_materials(doc).map(|(of_bodies, own)| (of_bodies.clone(), own.to_vec())),
         }
     }
 
@@ -8754,6 +8757,7 @@ impl DesignRest {
             && self.body_offsets == doc.body_offsets
             && self.text_params == doc.text_params
             && self.suppressed_placements == suppressed_placements(doc)
+            && self.plate_materials.as_ref().map(|(of_bodies, own)| (of_bodies, own.as_slice())) == plate_materials(doc)
     }
 }
 
@@ -12887,6 +12891,15 @@ fn suppressed_placements(doc: &Document) -> Vec<u64> {
         .collect();
     ids.sort_unstable();
     ids
+}
+
+/// The bodies' materials and the design's own ones, in a design with a joint plate: a plate asks
+/// which of its members are timber ([`Document::is_wood`]), so [`placement_digest`] reads them for
+/// it. No other feature does, and a new material leaves the [`Tail`] of any other design as it is.
+/// Pinned by `a_member_that_stops_being_timber_fails_the_plate`.
+fn plate_materials(doc: &Document) -> Option<(&BTreeMap<String, String>, &[crate::UserMaterial])> {
+    let plates = doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameJointPlate { .. }));
+    plates.then_some((&doc.materials, doc.user_materials.as_slice()))
 }
 
 /// [`placement_digest`] of the placements as the design has them, whatever the active
