@@ -2146,6 +2146,49 @@ mod weld_tests {
         assert_eq!((ids(&s).len(), &made["all"]), (3, &json!(ids(&s)[1..])), "{made}");
         assert!(s.doc.welds.iter().all(|w| w.settings.size["a"] == 4.0 && w.settings.face == "flat"));
     }
+    /// W219: a fillet on a torn corner of a folded tray and on the seam up from it is one weld, as an edge weld on the same picks is, whichever
+    /// is picked first. There a bend's end meets its own wall's end in an edge, which was read as a corner of its own: two welds were made, the
+    /// corner in both. Sheet 4, bends 5 inside, 0.2 apart: the walls end 4 + 0.1 √2 off the sharp corner, so up the seam 31 long the flat
+    /// section is (4.1414² - 0.1414²) / 2 = 8.566 mm², 265.54 mm³, and the corner under it comes on top.
+    #[test]
+    fn a_fillet_on_a_torn_corner_and_its_seam_is_one_weld_w219() {
+        let mut s = Session::default();
+        let rule =
+            json!({"name":"S4","thickness":"4 mm","k_factor":0.5,"bend_radius":"5 mm","corner_relief_shape":"tear","gap":"0.2 mm","active":true});
+        for (cmd, p) in [
+            ("sheet.manage_rules", rule),
+            ("sketch.create", json!({"plane":"XY","name":"Base"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0, 0],"p1":[60, 60]})),
+            ("sketch.finish", json!({})),
+            ("sheet.flange", json!({"sketch":"Base","body_name":"Tray"})),
+            ("sheet.flange", json!({"type":"edge","edges":[[30, 0, 4], [0, 30, 4]],"height":"40 mm","angle":"90 deg"})),
+        ] {
+            s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let wall = 4.0 + 0.1 * std::f64::consts::SQRT_2;
+        let world = s.world_state().unwrap();
+        let pick = |p: [f64; 3]| json!({"body":"Tray","index":world.body("Tray").unwrap().body.nearest_face(p.into()).unwrap().1,"face":p});
+        // halfway through the sheet: on each bend's end, halfway round it, and on each wall's end
+        let [corner, seam] =
+            [[[5.535_176_772, 4.050_252_532, 4.050_252_532], [4.050_252_532, 5.535_176_772, 4.050_252_532]], [[wall, 2.0, 24.5], [2.0, wall, 24.5]]]
+                .map(|on| on.map(pick));
+        let mut laid = |kind: &str, line: &[Value]| {
+            let p = json!({"weld_type":kind,"face":"flat","size":if kind == "fillet" { json!({"a":3}) } else { json!({}) },"picks":{"line":line}});
+            let made = s.execute("weld.create", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert!(s.doc.welds.len() == 1 && made.get("all").is_none(), "{kind}: {made}");
+            let beads: Vec<f64> = s.weld_beads().iter().map(|b| b.body.volume_at(1e-9).unwrap()).collect();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(beads.len(), 1, "{kind}: {beads:?}");
+            beads[0]
+        };
+        let edge = laid("edge", &[corner.as_slice(), seam.as_slice()].concat());
+        for line in [[corner.as_slice(), seam.as_slice()].concat(), [seam.as_slice(), corner.as_slice()].concat()] {
+            let fillet = laid("fillet", &line);
+            assert!((fillet - edge).abs() < 1e-6 * edge, "{fillet} as a fillet, {edge} as an edge weld");
+        }
+        let up = laid("fillet", &seam);
+        assert!((up - 265.54).abs() < 0.1 && edge > up + 1.0, "{up} up the seam, {edge} with the corner");
+    }
     /// SY26: one weld.create for fillets with four clicks: a web's foot, the end of a plate in a 2 mm gap, a stud's foot and the wall of a
     /// hole. What takes a fillet has one, and each click that takes none is told with the weld that goes there (#24180 W7); all of it was
     /// refused. The same with each click in a group of its own.

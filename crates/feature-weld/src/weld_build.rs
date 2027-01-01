@@ -2377,6 +2377,7 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     {
         // (or by any of its edges, by one pick, several corners at once, or with the walls' ends, W112)
         let mut built = built?;
+        corner_fill::no_ends_told(s, parts, &mut built.notices);
         // (it runs along no path a length could be laid on, but for one with the seam over it, which tells its own)
         if !built.notices.iter().any(|n| matches!(n, WeldNotice::PathCourse { .. })) {
             built.notices.push(WeldNotice::NoPath);
