@@ -521,6 +521,7 @@ fn bored_out(q: f64, c: f64, beside: f64) -> f64 {
 /// dome; less the hole in the pin, and with what the hole grown by the wall keeps of the hollow.
 #[test]
 fn a_pin_with_a_hole_across_and_its_dome_split_beside_the_middle_is_shelled() {
+    use solidcraft_doc::kernel::{FaceSurface, FaceSurfaceKind, face_surface_kind};
     // height, the hole's start, direction and radius, across the split, its distance, the wall
     for (height, base, along, hole, across, off, wall) in [
         (
@@ -608,6 +609,11 @@ fn a_pin_with_a_hole_across_and_its_dome_split_beside_the_middle_is_shelled() {
         let beside = along[0] * base[1] - along[1] * base[0];
         let whole = pi * (16.0 * height - inner * inner * (height - wall)) + 2.0 * pi * h * h * h / 3.0;
         check(&s, whole - bored_out(hole, 4.0, beside) + bored_out(hole + wall, inner, beside));
+        // the split stays: what is left of the dome is no single face
+        let b = &s.model.state().bodies[0].body;
+        let dome = (0..b.face_count()).filter(|&f| matches!(face_surface_kind(b, f), FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. })));
+        let left = dome.count();
+        assert!(left >= 2, "{left} faces left of the dome, split at {off}, wall {wall}");
     }
 }
 

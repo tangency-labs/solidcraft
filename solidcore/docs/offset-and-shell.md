@@ -1739,8 +1739,12 @@ keeps its split, and so does the result. The pieces of a sphere are first given 
 joined sphere is placed about the wall's axis, so that no pole lies beside its rim. The joined
 copy stands only where no wall loses a crossing it had and, where some lacked theirs, one gains
 it; where each edge keeps to ten times the body's tolerance (or its own, if larger); and where the
-joined face passes the trimming check. Otherwise the faces stay as they were. A shell refused with
-the pieces joined, and with the seams turned clear, is made again with the pieces apart
+joined face passes the trimming check. Otherwise the faces stay as they were. The seams of
+the joined copy are then turned clear of its holes once more: those turned on the pieces stand
+elsewhere than on a dome never split, and the joined face could be refused
+(`a_pin_with_a_hole_across_and_its_dome_split_beside_the_middle_is_shelled`,
+`crates/engine/tests/shell_opening_regressions.rs`). A shell refused so is made without that turn,
+and one refused with the pieces joined, and with the seams turned clear, again with them apart
 (`shell_brep_simple_reporting`): a block open at a round along one edge builds with the round in
 two pieces and is refused with it in one, as the two walls' insets meet before either reaches the
 opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)

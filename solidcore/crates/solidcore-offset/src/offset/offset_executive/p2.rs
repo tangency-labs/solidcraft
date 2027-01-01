@@ -6855,22 +6855,28 @@ fn taking_rims_whole(
 
 /// [`shell_trying_splits`], with the rims of open domes taken as the kernel says.
 ///
-/// (not upstream, solidcraft#46240) An inward shell open at pieces of one surface is made of the
-/// body with those made one face first, so that its seams are turned clear as on a body never
-/// split. Turned on the pieces, they come to stand elsewhere, and the joined face could be refused.
-/// Where that body is refused it is made as before.
+/// (not upstream, solidcraft#46240) An inward shell open at pieces of one surface is tried first
+/// with the seams of the cavity's body turned clear once more when the pieces are one face, so that
+/// they stand as on a body never split. Turned on the pieces alone, they come to stand elsewhere,
+/// and the joined face could be refused. Where that is refused it is made as before.
 ///
 /// # Errors
 ///
-/// Those of finding and joining the pieces and of the shells; a cancellation.
+/// Those of finding the pieces and of the shells; a cancellation.
 fn shell_joined_or_apart(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    if let Some((whole, open)) = with_open_pieces_joined(kernel, original, options, faces)? {
-        match shell_trying_clearances(kernel, &whole, options, &open, OpenSplits::Joined) {
+    let split = options.offset.distance < 0.0
+        && match super::open_splits::any(kernel, original, faces) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            // where even finding them fails, it fails the join too
+            r => r.unwrap_or(true),
+        };
+    if split {
+        match shell_trying_clearances(kernel, original, options, faces, OpenSplits::JoinedClear) {
             Err(e) if !e.is_cancelled() => {}
             r => return r,
         }
@@ -6880,45 +6886,12 @@ fn shell_joined_or_apart(
             Err(e) if !e.is_cancelled() => e,
             r => return r,
         };
-    if options.offset.distance >= 0.0 {
+    if !split {
         return Err(refused);
-    }
-    match super::open_splits::any(kernel, original, faces) {
-        Ok(false) => return Err(refused),
-        Err(e) if e.is_cancelled() => return Err(e),
-        // where even finding them fails, it fails the join too
-        Ok(true) | Err(_) => {}
     }
     match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
         Err(e) if !e.is_cancelled() => Err(refused),
         r => r,
-    }
-}
-
-/// A copy of `original` with the pieces of one surface among its open faces `faces` made one
-/// ([`super::open_splits::join`]), and the faces open there; `None` for an outward offset, and
-/// where there is nothing to join or it fails.
-///
-/// # Errors
-///
-/// That of copying `original`; a cancellation.
-fn with_open_pieces_joined(
-    kernel: &mut Kernel,
-    original: &Brep,
-    options: ShellOptions,
-    faces: &[FaceId],
-) -> Result<Option<(Brep, Vec<FaceId>)>> {
-    let wall = -options.offset.distance;
-    if wall <= 0.0 || faces.len() < 2 {
-        return Ok(None);
-    }
-    let mut whole = original.clone_standing_for_self_keeping_definitions()?;
-    let mut open = faces.to_vec();
-    match super::open_splits::join(kernel, &mut whole, &mut open, wall) {
-        Ok(true) => Ok(Some((whole, open))),
-        Err(e) if e.is_cancelled() => Err(e),
-        // the shell of the pieces says what is wrong with them
-        Ok(false) | Err(_) => Ok(None),
     }
 }
 
@@ -7487,6 +7460,18 @@ fn run_shell_offset_closing(
         // its surface, at a split from the next open face on that surface
         let joined = splits != OpenSplits::Apart
             && super::open_splits::join(kernel, &mut source, &mut open, t)?;
+        if splits == OpenSplits::JoinedClear {
+            use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
+            // where no seam turns, this is the shell of [`OpenSplits::Joined`], made next
+            if !joined
+                || seams_clear_of_loops(kernel, &mut source, &open, Clearance::Holes)?
+                    .turned
+                    .is_empty()
+            {
+                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
+            }
+        }
         let trims = super::cap_trims::defer(kernel, &mut source, &mut open, t)?;
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)

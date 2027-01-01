@@ -61,6 +61,9 @@ const GROWTH: f64 = 10.0;
 pub(super) enum OpenSplits {
     /// Makes them one face where a wall ends on their surface ([`join`]).
     Joined,
+    /// As [`Self::Joined`], and the seams of the joined copy are turned clear of its holes again:
+    /// those turned on the pieces stand elsewhere than on a face never split (solidcraft#46240).
+    JoinedClear,
     /// Takes them as they were picked.
     Apart,
     /// As [`Self::Joined`], the body completed first past the open faces its hollow does not reach
