@@ -588,3 +588,36 @@ fn line_on_two_equal_circles_with_extra_free_circles_keeps_free_dofs() {
     assert!(!rep.point_determined[p1], "free circle center 1 not determined");
     assert!(!rep.point_determined[p2], "free circle center 2 not determined");
 }
+
+/// A line from a held point where a held free-form curve ends, as two projections of one corner
+/// give, and `Tangent` between them (#44590). The two curves meet there without sharing a point,
+/// so the tangency is read at that end: as a touch anywhere along the curve it was a double root,
+/// which left one degree of freedom unexplained and a re-added tangent marked redundant.
+#[test]
+fn tangent_where_a_held_spline_ends_beside_the_line_start() {
+    for line_first in [true, false] {
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> =
+            [v(16.0, -72.0), v(9.0, -55.0), v(2.0, -30.0), v(0.0, -12.0), v(0.0, 0.0)].map(|at| sk.add_point(at, None).unwrap()).to_vec();
+        let end = pts[4];
+        let kind = CurveKind::Spline { pts: pts.clone(), control: true, degree: 3, periodic: false, handles: Vec::new(), nurbs: None };
+        let spline = sk.add_curve(kind, Some("s")).unwrap();
+        let corner = sk.add_point(v(-3e-13, 5e-13), None).unwrap();
+        for p in pts.iter().copied().chain([corner]) {
+            sk.points[p].fixed = true;
+        }
+        let line = sk.add_line(v(-3e-13, 5e-13), v(0.5, 11.9), Some(corner), None, Some("l")).unwrap();
+        sk.add_constraint(ConstraintKind::Length { l: line, value: 12.0 }, None).unwrap();
+        let (a, b) = if line_first { (line, spline) } else { (spline, line) };
+        sk.add_constraint(ConstraintKind::Tangent { a, b }, None).unwrap();
+
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{rep:?}");
+        assert_eq!(rep.dof, 0, "{rep:?}");
+        assert!(rep.redundant.is_empty(), "{rep:?}");
+        let CurveKind::Line { b: free_end, .. } = sk.curves[line].kind else { panic!("line") };
+        // The control polygon ends upwards, so the line runs straight on from the corner.
+        let at = sk.points[free_end].pos;
+        assert!(at.dist(v(0.0, 12.0)) < 1e-8, "{at:?} from {end}");
+    }
+}
