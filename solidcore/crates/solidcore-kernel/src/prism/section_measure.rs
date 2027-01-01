@@ -90,6 +90,7 @@ pub struct SectionRegion {
 /// positive, or whose centroid's enclosure does not narrow to a billionth of its size within its budget;
 /// [`SolidError::Cancelled`]; those of the length's bracket.
 pub fn region_measure(k: &Kernel, region: &Region2) -> Result<RegionMeasure> {
+    k.check_cancelled(OP)?;
     let area = region.signed_area()?;
     if area.sign() != Some(true) {
         return Err(refused("a region whose area is not proved positive"));
@@ -102,10 +103,15 @@ pub fn region_measure(k: &Kernel, region: &Region2) -> Result<RegionMeasure> {
     // the box of the loops' exact bounds or control points, and the free-form spans' reach
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     let mut free_reach = 0.0_f64;
+    let mut seen = 0_usize;
     for lp in region.loops() {
         let all_exact = lp.segs.iter().all(Seg2::is_line_or_arc);
         let mut curves = Vec::new();
         for seg in &lp.segs {
+            if seen % 64 == 0 {
+                k.check_cancelled(OP)?;
+            }
+            seen = seen.saturating_add(1);
             let len = if all_exact {
                 let (slo, shi) = exact_seg_bounds(seg).ok_or_else(malformed)?;
                 lo = [lo[0].min(slo[0]), lo[1].min(slo[1])];
@@ -154,7 +160,7 @@ pub fn region_measure(k: &Kernel, region: &Region2) -> Result<RegionMeasure> {
         return Err(malformed());
     }
     let width = CENTROID_SHARE * size;
-    let exact = exact_loops_moments(&exact_loops, about);
+    let (exact, exact_strip, exact_max_err) = exact_loops_moments(k, &exact_loops, about)?;
     let ([x, y], within) = if free_loops.is_empty() {
         enclose_centroid(exact, about, width)
             .ok_or_else(|| refused("a region whose centroid is not enclosed"))?
@@ -205,8 +211,17 @@ pub fn region_measure(k: &Kernel, region: &Region2) -> Result<RegionMeasure> {
     // interval evaluation directly and contribute no span-approximation error here.
     let free_perimeter = sum(&free_lengths);
     let off = gamma(32) * free_reach;
-    let moved = 2.0 * free_perimeter.value * off * size / area.value;
-    let centroid_bound = within + moved;
+    let free_strip = free_perimeter.value * off;
+    if exact_strip > 0.0
+        && !(exact_strip.is_finite()
+            && exact_max_err.is_finite()
+            && free_strip + exact_strip < 0.5 * area.value)
+    {
+        return Err(refused("a region whose centroid is not enclosed"));
+    }
+    let moved_free = 2.0 * free_strip * size / area.value;
+    let moved_exact = 2.0 * exact_strip * (size + exact_max_err) / area.value;
+    let centroid_bound = within + moved_free + moved_exact;
     if !(perimeter.value.is_finite() && perimeter.bound.is_finite() && centroid_bound.is_finite()) {
         return Err(refused("a region whose measures are not finite"));
     }
@@ -387,12 +402,35 @@ fn seg_moment_from_midpoint(half: Ivl) -> Ivl {
     Ivl::new(at(half.lo).lo, at(half.hi).hi)
 }
 
-/// Exact signed area and first moments of a single closed loop of lines and circular arcs, taken
-/// about the loop's own anchor and then shifted to `about`.
-fn exact_loops_moments(loops: &[&Loop2], about: [f64; 2]) -> [Ivl; 3] {
+struct SegEnds {
+    p: [Ivl; 2],
+    q: [Ivl; 2],
+    pf: Point2,
+    qf: Point2,
+    dp: f64,
+    dq: f64,
+}
+
+/// Exact signed area and first moments of closed loops of lines and circular arcs, taken about
+/// each loop's own anchor and then shifted to `about`. Multi-segment loops use the rounded
+/// `seg.start()`/`seg.end()` points for chords and closing joins so large-radius arc widths do
+/// not widen the centroid check; the returned `(strip_area, max_endpoint_err)` bounds the area
+/// swept by that endpoint perturbation (matching [`super::profile::Seg2::area_term`]).
+fn exact_loops_moments(
+    k: &Kernel,
+    loops: &[&Loop2],
+    about: [f64; 2],
+) -> Result<([Ivl; 3], f64, f64)> {
     let zero = Ivl::from(0.0);
     let mut total = [zero; 3];
+    let mut exact_strip = 0.0_f64;
+    let mut exact_max_err = 0.0_f64;
+    let mut seen = 0_usize;
     for lp in loops {
+        if seen % 64 == 0 {
+            k.check_cancelled(OP)?;
+        }
+        seen = seen.saturating_add(1);
         let Some(first) = lp.segs.first() else {
             continue;
         };
@@ -421,19 +459,33 @@ fn exact_loops_moments(loops: &[&Loop2], about: [f64; 2]) -> [Ivl; 3] {
         let lp_pt = first.start();
         let lp_about = [lp_pt.x, lp_pt.y];
         let mut local = [zero; 3];
-        let mut ends: Vec<([Ivl; 2], [Ivl; 2])> = Vec::new();
+        let mut ends: Vec<SegEnds> = Vec::new();
         for seg in &lp.segs {
-            let (m, p, q) = match *seg {
+            if seen % 64 == 0 {
+                k.check_cancelled(OP)?;
+            }
+            seen = seen.saturating_add(1);
+            let (m, end) = match *seg {
                 Seg2::Line { a, b } => {
                     let p = [
-                        Ivl::from(a.x) - Ivl::from(lp_about[0]),
-                        Ivl::from(a.y) - Ivl::from(lp_about[1]),
+                        Ivl::from(a.x).sub_ulp(Ivl::from(lp_about[0])),
+                        Ivl::from(a.y).sub_ulp(Ivl::from(lp_about[1])),
                     ];
                     let q = [
-                        Ivl::from(b.x) - Ivl::from(lp_about[0]),
-                        Ivl::from(b.y) - Ivl::from(lp_about[1]),
+                        Ivl::from(b.x).sub_ulp(Ivl::from(lp_about[0])),
+                        Ivl::from(b.y).sub_ulp(Ivl::from(lp_about[1])),
                     ];
-                    (line_moments(p, q), p, q)
+                    (
+                        line_moments(p, q),
+                        SegEnds {
+                            p,
+                            q,
+                            pf: a,
+                            qf: b,
+                            dp: 0.0,
+                            dq: 0.0,
+                        },
+                    )
                 }
                 Seg2::Arc {
                     center,
@@ -442,15 +494,28 @@ fn exact_loops_moments(loops: &[&Loop2], about: [f64; 2]) -> [Ivl; 3] {
                     sweep,
                 } => {
                     let c = [
-                        Ivl::from(center.x) - Ivl::from(lp_about[0]),
-                        Ivl::from(center.y) - Ivl::from(lp_about[1]),
+                        Ivl::from(center.x).sub_ulp(Ivl::from(lp_about[0])),
+                        Ivl::from(center.y).sub_ulp(Ivl::from(lp_about[1])),
                     ];
-                    let r = Ivl::from(radius);
-                    let t0 = Ivl::from(start);
-                    let (s0, c0) = sin_cos_certified(t0);
-                    let (s1, c1) = sin_cos_certified(t0 + Ivl::from(sweep));
-                    let p = [c[0] + r * c0, c[1] + r * s0];
-                    let q = [c[0] + r * c1, c[1] + r * s1];
+                    // Endpoint rounding bounds matching `profile.rs` (`Seg2::area_term`).
+                    let sx = gamma(4) * (center.x.abs() + radius);
+                    let sy = gamma(4) * (center.y.abs() + radius);
+                    let turn = gamma(1) * radius * (start + sweep).abs();
+                    let dp = det::hypot(sx, sy);
+                    let dq = det::hypot(sx + turn, sy + turn);
+                    let p_f64 = seg.start();
+                    let q_f64 = seg.end();
+                    let p = [
+                        Ivl::from(p_f64.x).sub_ulp(Ivl::from(lp_about[0])),
+                        Ivl::from(p_f64.y).sub_ulp(Ivl::from(lp_about[1])),
+                    ];
+                    let q = [
+                        Ivl::from(q_f64.x).sub_ulp(Ivl::from(lp_about[0])),
+                        Ivl::from(q_f64.y).sub_ulp(Ivl::from(lp_about[1])),
+                    ];
+                    let chord_len = p_f64.distance(q_f64) + dp + dq;
+                    exact_strip += 0.5 * chord_len * (dp + dq) + 0.5 * dp * dq;
+                    exact_max_err = exact_max_err.max(dp).max(dq);
                     let chord = line_moments(p, q);
                     let seg_m = arc_segment_moments(c, radius, start, sweep);
                     (
@@ -459,21 +524,31 @@ fn exact_loops_moments(loops: &[&Loop2], about: [f64; 2]) -> [Ivl; 3] {
                             chord[1] + seg_m[1],
                             chord[2] + seg_m[2],
                         ],
-                        p,
-                        q,
+                        SegEnds {
+                            p,
+                            q,
+                            pf: p_f64,
+                            qf: q_f64,
+                            dp,
+                            dq,
+                        },
                     )
                 }
-                _ => return [Ivl::whole(); 3],
+                _ => return Ok(([Ivl::whole(); 3], 0.0, 0.0)),
             };
             for (t, v) in local.iter_mut().zip(m) {
                 *t = *t + v;
             }
-            ends.push((p, q));
+            ends.push(end);
         }
         // straight closing chords for joins left open within tolerance
-        for ((_, q), (p, _)) in ends.iter().zip(ends.iter().cycle().skip(1)) {
-            for (t, v) in local.iter_mut().zip(line_moments(*q, *p)) {
+        for (cur, next) in ends.iter().zip(ends.iter().cycle().skip(1)) {
+            for (t, v) in local.iter_mut().zip(line_moments(cur.q, next.p)) {
                 *t = *t + v;
+            }
+            if cur.dq > 0.0 || next.dp > 0.0 {
+                let join_len = cur.qf.distance(next.pf) + cur.dq + next.dp;
+                exact_strip += 0.5 * join_len * (cur.dq + next.dp) + 0.5 * cur.dq * next.dp;
             }
         }
         let shift = [
@@ -484,7 +559,7 @@ fn exact_loops_moments(loops: &[&Loop2], about: [f64; 2]) -> [Ivl; 3] {
         total[1] = total[1] + local[1] + local[0] * shift[0];
         total[2] = total[2] + local[2] + local[0] * shift[1];
     }
-    total
+    Ok((total, exact_strip, exact_max_err))
 }
 
 /// The centroid interval `[mx / area, my / area]` when `total` is finite, `area` excludes zero,
@@ -914,5 +989,49 @@ mod tests {
         ] {
             assert!(region_measure(&k, &bad).is_err(), "{bad:?}");
         }
+
+        // 100 x 5 strip with a nearly flat top arc (radii 4e5 and 1e6), exercising the
+        // multi-segment arc endpoint path and its radius-scaled strip bound.
+        for radius in [4e5_f64, 1e6_f64] {
+            let half = det::asin(50.0 / radius);
+            let y_end = 5.0 - 2500.0 / (radius + (radius * radius - 2500.0).sqrt());
+            let strip = region(vec![
+                line(p(-50.0, 0.0), p(50.0, 0.0)),
+                line(p(50.0, 0.0), p(50.0, y_end)),
+                Seg2::Arc {
+                    center: p(0.0, 5.0 - radius),
+                    radius,
+                    start: FRAC_PI_2 - half,
+                    sweep: 2.0 * half,
+                },
+                line(p(-50.0, y_end), p(-50.0, 0.0)),
+            ]);
+            let m = region_measure(&k, &strip).unwrap_or_else(|e| panic!("radius {radius}: {e}"));
+            let rect_area = 100.0 * y_end;
+            let t = 2.0 * half;
+            let t2 = t * t;
+            let seg_area = 0.5 * radius * radius * t * t2 / 6.0 * (1.0 - t2 / 20.0);
+            let strip_area = rect_area + seg_area;
+            let seg_my = seg_area * 5.0
+                - radius * radius * radius * seg_moment_from_midpoint(Ivl::from(half)).mid();
+            let strip_cy = (rect_area * 0.5 * y_end + seg_my) / strip_area;
+            holds(
+                &m,
+                strip_area,
+                100.0 + 2.0 * y_end + radius * t,
+                p(0.0, strip_cy),
+                1e-4,
+            );
+        }
+
+        // Cancelled kernel stops the exact line/arc path and propagates `Cancelled`.
+        let mut cancelled = Kernel::new(&KernelOptions::default());
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        cancelled.set_cancel_token(token);
+        assert!(matches!(
+            region_measure(&cancelled, &disc),
+            Err(SolidError::Cancelled { .. })
+        ));
     }
 }
