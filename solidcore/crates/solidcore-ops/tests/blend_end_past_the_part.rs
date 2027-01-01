@@ -520,3 +520,55 @@ fn a_chamfer_too_large_for_a_sliced_shafts_slanted_end_names_one_that_builds() {
         assert!((got - want).abs() < 1e-5 * want, "{got} against {want}");
     }
 }
+
+/// A reconstruction of #45556 with perpendicular slice normals at -30 and 60 degrees about Z.
+/// The chosen edge is the long arc through -X. The short arc between the cuts stays sharp.
+#[test]
+fn the_long_edge_of_a_shaft_with_two_slices_keeps_its_chamfer_size() {
+    all_fixes();
+    let r = 36.183;
+    let tilt = 60.0_f64.to_radians();
+    let z = 4.0 * r;
+    let shaft = make_cylinder([0.0; 3], r, 8.0 * r).unwrap();
+    shaft
+        .transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], 0.6131).unwrap())
+        .unwrap();
+    let top = make_box([-10.0 * r, -10.0 * r, 0.0], [20.0 * r; 3]).unwrap();
+    let lean = rotation([0.0; 3], [0.0, 1.0, 0.0], tilt).unwrap();
+    top.transform(&then(&lean, &translation([0.0, 0.0, z]).unwrap()).unwrap())
+        .unwrap();
+    let mut shaft = boolean(shaft, top, BooleanOp::Subtract).unwrap().unwrap();
+    for (angle, distance) in [(-30.0_f64, 30.167), (60.0, 33.627)] {
+        let slice = make_box([distance, -2.0 * r, -r], [3.0 * r, 4.0 * r, 10.0 * r]).unwrap();
+        slice
+            .transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], angle.to_radians()).unwrap())
+            .unwrap();
+        shaft = boolean(shaft, slice, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let long = edge_at(&shaft, [-r, 0.0, z + r * tilt.tan()]);
+    let picked = tangent_chain(&shaft, None, &[long], &[], 2.0_f64.to_radians()).unwrap();
+    let before = volume(&shaft);
+    blend(
+        &shaft,
+        Blend::Chamfer,
+        &picked.members,
+        &[8.9016],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(shaft.check(CheckLevel::All).unwrap().is_valid());
+
+    // Integrate the height below the slanted plane and above the chords between the feet of
+    // the ball d*tan(w/2), clipping every chord to both flats. Reserve the unpicked arc between
+    // the vertical planes through its two end chords. The whole band is 8271.832 mm³ and the
+    // reserved part is 478.75 mm³.
+    let removed = before - volume(&shaft);
+    assert!((removed - 7_793.08).abs() < 0.1, "removed {removed} mm³");
+    let (sin, cos) = 20.0_f64.to_radians().sin_cos();
+    let x = r * cos;
+    let sharp = [x, r * sin, z - x * tilt.tan()];
+    assert!(solidcore_ops::pick::edges(&shaft, &[sharp], 1e-4)
+        .unwrap()
+        .is_ok_and(|edges| !edges.is_empty()));
+}
