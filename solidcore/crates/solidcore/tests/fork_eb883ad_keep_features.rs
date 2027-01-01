@@ -535,11 +535,12 @@ fn a_conical_pin_keeps_its_taper_beside_a_chamfer_or_fillet_in_either_order() {
     for (round, want) in [(false, chamfer), (true, fillet)] {
         let before = tapered_pin_plate(round, true, false, 0.0804391);
         let after = tapered_pin_plate(round, false, false, 0.0804391);
-        for (volume, faces, edges) in [before, after] {
+        // A chamfered/rounded box has seven faces and fifteen edges. Add
+        // the cone wall and cap, two closed rims and one seam edge. Where the blend
+        // carried the wall down, its foot is in three edges, as an upright pin's.
+        for ((volume, faces, edges), count) in [(before, 20), (after, 18)] {
             assert_near_closed_form(volume, want);
-            // A chamfered/rounded box has seven faces and fifteen edges. Add
-            // the cone wall and cap, two closed rims and one seam edge.
-            assert_eq!((faces, edges), (9, 18));
+            assert_eq!((faces, edges), (9, count));
         }
         assert_near_closed_form(before.0, after.0);
     }
@@ -560,9 +561,9 @@ fn a_pin_widening_upward_keeps_its_shrinking_continuation_in_either_order() {
     for (round, want) in [(false, chamfer), (true, fillet)] {
         let before = tapered_pin_plate(round, true, false, top);
         let after = tapered_pin_plate(round, false, false, top);
-        for (volume, faces, edges) in [before, after] {
+        for ((volume, faces, edges), count) in [(before, 20), (after, 18)] {
             assert_near_closed_form(volume, want);
-            assert_eq!((faces, edges), (9, 18));
+            assert_eq!((faces, edges), (9, count));
         }
         assert_near_closed_form(before.0, after.0);
     }
@@ -582,11 +583,13 @@ fn four_drafted_sides_keep_their_taper_beside_a_chamfer_in_either_order() {
     let want = 6320.0 + 4.0 / (3.0 * q) * (oblique_pyramid - tip);
     let before = tapered_pin_plate(false, true, true, 0.0804391);
     let after = tapered_pin_plate(false, false, true, 0.0804391);
-    for (volume, faces, edges) in [before, after] {
+    // Seven plate faces plus four walls and a cap; fifteen plate edges plus
+    // four at the foot, four at the top and four joining them. Where the blend
+    // carried the walls down, each of the four at the foot is in three, as an
+    // upright square pin's.
+    for ((volume, faces, edges), count) in [(before, 35), (after, 27)] {
         assert_near_closed_form(volume, want);
-        // Seven plate faces plus four walls and a cap; fifteen plate edges plus
-        // four at the foot, four at the top and four joining them.
-        assert_eq!((faces, edges), (12, 27));
+        assert_eq!((faces, edges), (12, count));
     }
     assert_near_closed_form(before.0, after.0);
 }
