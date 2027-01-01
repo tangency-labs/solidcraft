@@ -574,8 +574,58 @@ fn a_tool_that_is_computing_is_not_drawn_over() {
     assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Finish the open tool first, then draw on the view"));
 }
 
-/// The key for Dialog OK presses the drawing's first button. The Extrude under it is not applied, then
-/// or later.
+/// So does one whose OK waits for a weld's bead: it would be applied once the drawing closed.
+#[test]
+fn a_tool_whose_ok_waits_is_not_drawn_over() {
+    let mut h = extruding();
+    h.app.dialog.as_mut().unwrap().op_auto.ok_waiting = Some(false);
+    h.app.start(COMMAND);
+    assert!(!markup::drawing(&h.app));
+    h.app.dialog.as_mut().unwrap().op_auto.ok_waiting = None;
+    h.app.start(COMMAND);
+    assert!(markup::drawing(&h.app));
+}
+
+/// The Undo and Redo buttons, menu items and commands take back a mark, never a pick or a drag of the
+/// Extrude that waits under the drawing.
+#[test]
+fn undo_takes_back_a_mark_and_not_a_step_of_the_tool_under_it() {
+    use crate::toolbar::FileAction;
+    let mut h = extruding();
+    let dialog = h.app.dialog.as_mut().unwrap();
+    crate::dialog_drag_undo::before_change(dialog);
+    if let Kind::Extrude { distance, .. } = &mut dialog.kind {
+        *distance = "12.5".into();
+    }
+    let before = tool(&h);
+    assert!(FileAction::Undo.enabled(&h.app), "the Extrude has a step to take back");
+    h.app.start(COMMAND);
+    h.frames(2);
+    arrives(&mut h);
+    assert!(!FileAction::Undo.enabled(&h.app) && !FileAction::Redo.enabled(&h.app), "no mark yet");
+    FileAction::Undo.run(&mut h.app);
+    h.app.start("edit.undo");
+    assert_eq!(tool(&h), before);
+    for by_command in [false, true] {
+        let step = |h: &mut Harness, action: FileAction, id: &str| if by_command { h.app.start(id) } else { action.run(&mut h.app) };
+        click(&mut h, "annotate:pen");
+        h.frames(2);
+        drag(&mut h, [0.4, 0.4], [0.6, 0.6]);
+        let drawn = marks(&h);
+        assert!(drawn > 0 && FileAction::Undo.enabled(&h.app));
+        step(&mut h, FileAction::Undo, "edit.undo");
+        assert_eq!(marks(&h), drawn - 1);
+        step(&mut h, FileAction::Redo, "edit.redo");
+        assert_eq!(marks(&h), drawn);
+    }
+    assert_eq!(tool(&h), before);
+    close(&mut h.app);
+    FileAction::Undo.run(&mut h.app);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Extrude { distance, .. } if distance == "37.5"), "its own step is still there");
+}
+
+/// The key for Dialog OK presses the drawing's first button, and the one for Dialog Apply nothing. The
+/// Extrude under it is not applied, then or later.
 #[test]
 fn dialog_ok_finishes_the_drawing_and_not_the_tool_under_it() {
     let mut h = extruding();
@@ -586,6 +636,9 @@ fn dialog_ok_finishes_the_drawing_and_not_the_tool_under_it() {
     h.frames(2);
     assert!(waiting(&h.app), "there is no picture yet");
     arrives(&mut h);
+    h.app.start("ui.dialog_apply");
+    h.frames(2);
+    assert!(markup::drawing(&h.app), "the drawing has no Apply");
     h.app.start("ui.dialog_ok");
     h.frames(4);
     assert!(!markup::drawing(&h.app));

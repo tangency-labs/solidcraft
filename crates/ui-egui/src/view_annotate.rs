@@ -146,9 +146,10 @@ pub(crate) fn start(app: &mut SolveApp, to: To) {
     app.set_status(why, true);
 }
 
-/// The open tool can't wait: it is computing its OK, or an edit is still opening.
+/// The open tool can't wait: it is computing its OK or holds it for a weld's bead, or an edit is still
+/// opening.
 pub(crate) fn busy(app: &SolveApp) -> bool {
-    app.applying.is_some() || app.pending_feature_edit.is_some()
+    app.applying.is_some() || app.pending_feature_edit.is_some() || app.dialog.as_ref().is_some_and(crate::weld_wait::ok_held)
 }
 
 /// The open drawing's window.
@@ -203,11 +204,13 @@ pub(crate) fn before_start(app: &mut SolveApp, id: &str) {
     }
 }
 
-/// Dialog OK: while drawing it is the first button of the drawing, not the OK of the tool that waits.
-/// False when nothing is being drawn.
-pub(crate) fn accept(app: &mut SolveApp) -> bool {
-    let Some(markup) = markup::open_mut(app) else { return false };
-    if markup.offers(markup.to) == Some(true) {
+/// Dialog OK and Dialog Apply (`id`) while drawing: OK is the first button of the drawing, which has no
+/// Apply. Neither is the tool's that waits. False for another command, or when nothing is being drawn.
+pub(crate) fn accept(app: &mut SolveApp, id: &str) -> bool {
+    let Some(markup) = markup::open_mut(app).filter(|_| matches!(id, "ui.dialog_ok" | "ui.dialog_apply")) else { return false };
+    if id == "ui.dialog_apply" {
+        app.set_status(tr!("ui.dialog_apply_none"), false);
+    } else if markup.offers(markup.to) == Some(true) {
         markup.send = Some(markup.to);
     }
     true

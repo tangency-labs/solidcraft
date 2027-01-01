@@ -1,0 +1,1 @@
+offset: Offset Surface joins the flat top and ends of an open ring sector where a corner on the curved rim used to leave the faces apart (#41742)

@@ -216,6 +216,30 @@ fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
     assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
 }
 
+/// #38677: `loft-through-its-axis-0.72.0.sc`, saved by SolidCraft 0.72.0: circles of radius 8, 3 and 4
+/// about the z axis at 0, 10 and 12, lofted with a g3 end. The wall that meets that end runs its radius
+/// through 0 between the last two circles, so it passes through its own axis; 0.72.0 built it without a
+/// word, with 9861.150196 mm3 (its own number: no solid has this shape).
+///
+/// A new loft of these circles is refused. A saved one keeps its old end speeds, so the design opens
+/// as saved, nothing is said, and it rebuilds to the same body.
+#[test]
+fn a_loft_through_its_own_axis_saved_by_0_72_0_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-through-its-axis-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let saved = 9861.150196360668;
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shown = volume(&mut s);
+    assert!(rel(shown, saved) < 1e-9, "shown as saved: {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(s.kept_as_saved().is_empty(), "no saved body is kept in its place");
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!(again.model.results.iter().all(|r| r.error.is_none()), "{:?}", again.model.results);
+    let rebuilt = volume(&mut again);
+    assert!(rel(rebuilt, saved) < 1e-9, "rebuilt: {rebuilt}");
+}
+
 /// Both fixtures were written by the release CLI of the version in their name: the two
 /// cubic-Bezier sides in `a_single_rail_airfoil_loft_keeps_the_equal_sections_span`, 100 mm apart,
 /// followed by a section scaled by 0.8 and shifted over the last 20 mm: by 20 mm in 0.71.0's, and
