@@ -3754,6 +3754,9 @@ pub struct EvalCache {
     ancestry: ancestry::Ancestry,
     /// The digest of each state a feature's cache key started from, worked out once per state.
     digests: StateDigests,
+    /// Where `changes` holds what a modelled thread made of its targets, by those targets alone
+    /// ([`ThreadCut`]).
+    thread_cuts: std::collections::HashMap<u64, u64>,
     /// The display units the session's model held when the kept results were last charged for
     /// them ([`Model::charge_display`]), counted per state. `None` while a charge reads the
     /// states that joined the model.
@@ -3772,6 +3775,7 @@ impl Default for EvalCache {
             release_passes: 0,
             ancestry: ancestry::Ancestry::default(),
             digests: StateDigests::default(),
+            thread_cuts: std::collections::HashMap::new(),
             display_held: Some(release::HeldDisplay::default()),
         }
     }
@@ -4000,6 +4004,16 @@ impl EvalCache {
                 self.changes.put_with_display(old.key, old.change, old.bytes, ms, &display);
             }
         }
+    }
+
+    /// Notes that the change under `change` is what the modelled thread known as `cut` makes
+    /// ([`ThreadCut::key`]), first dropping the notes whose change is gone once they are many.
+    fn note_thread_cut(&mut self, cut: u64, change: u64) {
+        if self.thread_cuts.len() > 2 * self.changes.map.len() + 1024 {
+            let held = &self.changes.map;
+            self.thread_cuts.retain(|_, change| held.contains_key(change));
+        }
+        self.thread_cuts.insert(cut, change);
     }
 
     /// Charges the whole-model results and the changes kept for the display units they hold
@@ -4915,6 +4929,8 @@ struct CacheEntry {
     /// A replay is already cached as its change; only an ahead-run result needs the whole state.
     cache_whole: bool,
     change: Option<(u64, CachedEval<Change>)>,
+    /// A modelled thread's own key for `change` ([`ThreadCut::key`]).
+    thread_cut: Option<u64>,
 }
 
 /// The model a feature computed again starts from: `state`, with the names the design must not
@@ -5049,6 +5065,9 @@ impl CacheEntry {
                 } else {
                     let display = change.state.display_units();
                     m.changes.put_with_display(k, change, bytes, ms, &display);
+                    if let Some(cut) = self.thread_cut {
+                        m.note_thread_cut(cut, k);
+                    }
                 }
             }
             let total_bytes = self.bytes.saturating_add(pinned_bytes);
@@ -10307,11 +10326,28 @@ impl Feature {
                     }
                     return bodies(read);
                 }
-                if !no_face_names(self) {
+                // Legacy thread without `target_bodies`. A face name is looked for on every body: what
+                // it comes to goes into the key, whatever body it was found on.
+                let found = if no_face_names(self) {
+                    None
+                } else if st.merged_mirror_pieces.is_empty() {
+                    with_named_face_points(doc, vals, st, self).ok()?
+                } else {
                     return None;
-                }
-                // Legacy thread without `target_bodies`: `thread_on_in` only inspects bodies not
-                // rejected by `beyond_cylinder_reach`.
+                };
+                let extra = match &found {
+                    Some((g, notes)) => {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        (serde_json::to_string(&g.kind).ok()?, notes).hash(&mut h);
+                        h.finish()
+                    }
+                    None => 0,
+                };
+                let (face, additional_faces) = match found.as_ref().map(|(g, _)| &g.kind) {
+                    Some(FeatureKind::Thread { face, additional_faces, .. }) => (face, additional_faces),
+                    _ => (face, additional_faces),
+                };
+                // `thread_on_in` only inspects bodies not rejected by `beyond_cylinder_reach`.
                 let mut read = Vec::new();
                 for p in std::iter::once(face.0).chain(additional_faces.iter().map(|q| q.0)) {
                     let before_len = read.len();
@@ -10322,7 +10358,10 @@ impl Feature {
                 }
                 read.sort_unstable();
                 read.dedup();
-                bodies(read)
+                if matches!(self.kind, FeatureKind::Thread { modeled: true, .. }) {
+                    read = with_overlapping_bodies(st, read, |prev| thread_naming_box(self, prev))?;
+                }
+                bodies(read).map(|read| Reads { extra, ..read })
             }
             FeatureKind::Shell { body: Some(n), .. }
             | FeatureKind::OffsetFace { body: Some(n), .. }
@@ -10510,6 +10549,8 @@ enum Change {
 #[derive(Clone, Debug)]
 struct ModelChange {
     bodies: Arc<[Changed]>,
+    /// The bodies a modelled thread cut, as they were before it ([`ThreadCut::targets`]).
+    thread_targets: Arc<[Body]>,
     sketch: Option<Arc<SolvedSketch>>,
     body_counter: usize,
     /// The joined mirror pieces it recorded as absorbed ([`ModelState::merged_mirror_pieces`]).
@@ -10612,7 +10653,9 @@ impl Change {
                         Changed::Kept(_) => 0,
                     })
                     .sum();
-                made + c.bodies.len() * 64
+                let targets: usize = c.thread_targets.iter().map(Body::retained_bytes).sum();
+                made + targets
+                    + c.bodies.len() * 64
                     + c.sketch.as_ref().map_or(0, |s| s.retained_bytes())
                     + c.added_threads.len() * 128
                     + c.modelled_threads.as_ref().map_or(0, |t| t.len()) * 128
@@ -11001,6 +11044,79 @@ fn with_bodies_meeting(st: &ModelState, mut read: Vec<usize>, boxes: &[solidcraf
     read
 }
 
+/// The bodies of `st`, by index, that say what the modelled Thread `f` cuts, its faces where they
+/// are found now: its targets, or, for one saved without them, every body with a cylinder at a
+/// picked point ([`thread::cylinders_at`]). `None` for any other feature, or where there is none.
+fn thread_targets(st: &ModelState, f: &Feature) -> Option<Vec<usize>> {
+    let FeatureKind::Thread { modeled: true, face, additional_faces, target_bodies, .. } = &f.kind else { return None };
+    let mut targets: Vec<usize> = if target_bodies.is_empty() {
+        let points = std::iter::once(face).chain(additional_faces).map(|q| q.0);
+        points.flat_map(|p| thread::cylinders_at(st, Some(f.component), p)).map(|(i, _)| i).collect()
+    } else {
+        target_bodies.iter().map(|n| st.bodies.iter().position(|b| b.name == n.as_ref())).collect::<Option<_>>()?
+    };
+    targets.sort_unstable();
+    targets.dedup();
+    (!targets.is_empty()).then_some(targets)
+}
+
+/// What a modelled thread cuts, whatever bodies stand around it. The cut reads its target bodies
+/// alone ([`thread_targets`]); the other bodies in its box only take part in naming the
+/// faces, which is done again on every state the cut is made to. So where a neighbour changed (a
+/// pocket that follows a joint, in the housing the screws stand in) the kernel need not cut again:
+/// the solid is the one made before, and [`EvalKey::relative`], which holds the neighbours, is
+/// still the key of the body (#33792).
+struct ThreadCut {
+    /// Of the thread as its named faces are found now, and of its targets: solid, names, place.
+    key: u64,
+    /// The solids it cuts. The key holds their addresses, so they are compared too.
+    targets: Vec<Body>,
+}
+
+impl ThreadCut {
+    /// `found` is what [`with_named_face_points`] gave for `f` on `st`.
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        doc: &Document,
+        vals: &BTreeMap<String, Value>,
+        f: &Feature,
+        found: Option<&(Feature, Vec<String>)>,
+        st: &ModelState,
+        key: &EvalKey,
+        shared: u64,
+        steps: &ImportDigests,
+        components: &ComponentDigests,
+    ) -> Option<ThreadCut> {
+        let bodies = thread_targets(st, found.map_or(f, |(found, _)| found))?;
+        let targets: Vec<&ModelBody> = bodies.iter().filter_map(|&i| st.bodies.get(i)).collect();
+        let (_, local, _, _) = key.parts;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        "thread cut".hash(&mut h);
+        own_inputs(doc, vals, f, local, shared, steps, &mut h);
+        // Its picks where their names find them, and what it says of how they were found.
+        if let Some((found, notes)) = found {
+            serde_json::to_string(&found.kind).ok()?.hash(&mut h);
+            notes.hash(&mut h);
+        }
+        components.reads_digest(doc, f, st, &Reads { bodies, ..Reads::default() }).hash(&mut h);
+        let mat = |m: &Mat, h: &mut std::collections::hash_map::DefaultHasher| m.iter().flatten().for_each(|x| x.to_bits().hash(h));
+        for b in &targets {
+            b.body.solid_id().hash(&mut h);
+            // What the cut body takes over from it ([`ModelBody::remade`]), and who owns it.
+            (&b.name, b.feature, b.component, doc.model_body_component(b), b.transferred, b.kept_removed).hash(&mut h);
+            (&b.source_name, b.sheet || b.is_closed_sheet()).hash(&mut h);
+            mat(&b.source_transform, &mut h);
+            b.support_frame.is_some().hash(&mut h);
+            mat(&b.support_frame(), &mut h);
+            // Where a groove starts is read from its face's name.
+            if matches!(f.kind, FeatureKind::Thread { start_on_face: true, .. }) {
+                crate::naming::face_names(b).hash(&mut h);
+            }
+        }
+        Some(ThreadCut { key: h.finish(), targets: targets.into_iter().map(|b| b.body.clone()).collect() })
+    }
+}
+
 /// The box a mesh's face names are looked for in: the mesh's own, `bounds`, grown past what
 /// [`naming_bounds`] grows its body's by.
 fn mesh_naming_box(bounds: solidcraft_geom::Aabb3) -> solidcraft_geom::Aabb3 {
@@ -11173,6 +11289,7 @@ impl ModelState {
         let clear_read_indices: Arc<[usize]> = if clear_boxes.is_empty() { Arc::from([]) } else { Arc::from(read.bodies.as_slice()) };
         Some(Change::Model(Box::new(ModelChange {
             bodies: bodies.into(),
+            thread_targets: Arc::from([]),
             sketch,
             body_counter: self.body_counter,
             merged_mirror_pieces: self
@@ -11300,6 +11417,39 @@ impl ModelState {
         }
         bodies.extend(relative.made.iter().cloned());
         Some(self.with_changed_bodies(change, feature, bodies, self.body_counter.max(relative.counter)))
+    }
+
+    /// This state with what the modelled thread `cut` found cut before ([`ThreadCut`]) made to it:
+    /// its targets as `change` left them, every other body where it stands. Their faces are named
+    /// again from this state when it is stamped, as a new cut's are. `None` unless `change` is a
+    /// cut of these very targets and changed nothing else.
+    fn with_thread_cut(&self, change: &Change, feature: u64, cut: &ThreadCut) -> Option<ModelState> {
+        let Change::Model(change) = change else {
+            return None;
+        };
+        let relative = change.relative.as_deref().filter(|r| r.made.is_empty())?;
+        let same_targets = change.thread_targets.len() == cut.targets.len() && change.thread_targets.iter().zip(&cut.targets).all(|(a, b)| a.same(b));
+        if !same_targets {
+            return None;
+        }
+        let mut changed = std::collections::HashMap::new();
+        for (name, fate) in &relative.read {
+            match fate {
+                Fate::Kept => {}
+                // One without a lineage (from a saved model) could not be named again.
+                Fate::Changed(b) if b.lineage().is_some() => {
+                    changed.insert(name.as_str(), b.as_ref());
+                }
+                Fate::Changed(_) | Fate::Removed => return None,
+            }
+        }
+        let count = changed.len();
+        let bodies: Vec<ModelBody> = self
+            .bodies
+            .iter()
+            .map(|b| changed.remove(b.name.as_str()).cloned().unwrap_or_else(|| ModelBody { made: crate::lineage::Made::Before, ..b.clone() }))
+            .collect();
+        (count > 0 && changed.is_empty()).then(|| self.with_changed_bodies(change, feature, bodies, self.body_counter))
     }
 
     /// This state with `bodies` and the rest of `change` (feature `feature`'s) made to it.
@@ -15347,8 +15497,15 @@ impl Model {
                                 results: r.results,
                             };
                             // Held while a check before it, or its own, runs.
-                            let entry =
-                                CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), cache_whole: true, whole, change: None };
+                            let entry = CacheEntry {
+                                key: key.whole,
+                                feature: f.id,
+                                bytes: next.added_bytes(&state),
+                                cache_whole: true,
+                                whole,
+                                change: None,
+                                thread_cut: None,
+                            };
                             checks.store(i, entry, &self.cache, &self.kept);
                         }
                         restored += 1;
@@ -15473,14 +15630,6 @@ impl Model {
                     .as_ref()
                     .filter(|_| !self.no_cache && checks.refused_at(i).is_none() && param_names(f).iter().all(|n| !perr.contains_key(n)));
                 let relative = reads.and(key.relative);
-                let prefetched_use = if reused.is_none() {
-                    relative.and_then(|k| prefetched.get(f.id, k)).and_then(|p| state.with_relative(&p.cached.state, f.id).map(|next| (next, p)))
-                } else {
-                    None
-                };
-                if prefetched_use.is_some() {
-                    hit_relative = true;
-                }
                 // Each feature computed is a profiler span named after its kind, with its id and
                 // name: the spans it runs (a STEP import's) are inside it on this thread (#22473).
                 let _feature_span = solidcraft_profile::span("feature", f.kind.type_name()).arg("feature", f.id).arg("name", &f.name);
@@ -15489,6 +15638,37 @@ impl Model {
                 kernel::failure::clear();
                 let _ = kernel::result_versions::take_used();
                 let t0 = now();
+                // A modelled thread whose targets stand as they were, among other neighbours: its cut.
+                let mut found_faces = None;
+                let thread_cut = if reused.is_none() && relative.is_some() && matches!(f.kind, FeatureKind::Thread { modeled: true, .. }) {
+                    let found = with_named_face_points(eval_doc, vals, &state, f);
+                    let cut = match &found {
+                        Ok(found) if state.merged_mirror_pieces.is_empty() => {
+                            ThreadCut::of(eval_doc, vals, f, found.as_ref(), &state, &key, shared_ctx, &self.import_digests, &component_digests)
+                        }
+                        _ => None,
+                    };
+                    found_faces = Some(found);
+                    cut
+                } else {
+                    None
+                };
+                if let Some(cut) = &thread_cut {
+                    let change = self.cache.lock().ok().and_then(|mut m| {
+                        let at = m.thread_cuts.get(&cut.key).copied()?;
+                        m.change(at)
+                    });
+                    reused = change.and_then(|c| state.with_thread_cut(&c.state, f.id, cut).map(|next| (next, c)));
+                    hit_relative |= reused.is_some();
+                }
+                let prefetched_use = if reused.is_none() {
+                    relative.and_then(|k| prefetched.get(f.id, k)).and_then(|p| state.with_relative(&p.cached.state, f.id).map(|next| (next, p)))
+                } else {
+                    None
+                };
+                if prefetched_use.is_some() {
+                    hit_relative = true;
+                }
                 let (mut next, cached, prefetched_change) = match (reused, prefetched_use) {
                     (Some((next, c)), _) => {
                         restored += 1;
@@ -15524,7 +15704,12 @@ impl Model {
                 // A body it names that merged into another is that body, where its faces are now.
                 let merged = if cached.is_some() { None } else { merged_pieces_resolved(eval_doc, &state, f) };
                 let f = merged.as_ref().unwrap_or(f);
-                let f = match if cached.is_some() { Ok(None) } else { with_named_face_points(eval_doc, vals, &state, f) } {
+                let found_faces = match found_faces.filter(|_| merged.is_none()) {
+                    _ if cached.is_some() => Ok(None),
+                    Some(found) => found,
+                    None => with_named_face_points(eval_doc, vals, &state, f),
+                };
+                let f = match found_faces {
                     Ok(Some((g, notes))) => {
                         if !notes.is_empty() {
                             warning = Some(notes.join("; "));
@@ -15878,6 +16063,12 @@ impl Model {
                     (None, Some((_, read))) if r.is_ok() => next.change_from(&state, f, read),
                     _ => None,
                 });
+                let change = match (change, &thread_cut) {
+                    (Some(Change::Model(c)), Some(cut)) => {
+                        Some(Change::Model(Box::new(ModelChange { thread_targets: Arc::from(cut.targets.as_slice()), ..*c })))
+                    }
+                    (change, _) => change,
+                };
                 // A change that holds whatever the bodies it did not read is known by the key
                 // without them, and so are the bodies it made.
                 let relative = relative.filter(|_| hit_relative || change.as_ref().is_some_and(|c| c.relative().is_some()));
@@ -16035,8 +16226,15 @@ impl Model {
                         reads.zip(change).map(|((k, _), change)| (relative.unwrap_or(*k), CachedEval { unchecked: None, ..whole.with(change) }));
                     // Replay costs no whole-model store. An ahead run still keeps its result and
                     // charges the bodies it adds against that run's separate memory budget.
-                    let entry =
-                        CacheEntry { key: key.whole, feature: f.id, bytes: state.added_bytes(&before), cache_whole: !replayed, whole, change };
+                    let entry = CacheEntry {
+                        key: key.whole,
+                        feature: f.id,
+                        bytes: state.added_bytes(&before),
+                        cache_whole: !replayed,
+                        whole,
+                        change,
+                        thread_cut: thread_cut.filter(|_| error.is_none()).map(|cut| cut.key),
+                    };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }

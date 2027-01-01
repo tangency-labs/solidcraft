@@ -9993,7 +9993,8 @@ fn unrelated_earlier_edits_and_deletes_skip_downstream_modeled_threads() {
     assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&edited_b)));
 
     // 5. Soundness: adding an unread body overlapping PartB must invalidate PartB's geometric
-    //    face-naming clearance and match a cold evaluation identically.
+    //    face-naming clearance and match a cold evaluation identically. Its shafts are as they were,
+    //    so the cut is kept and its faces are named again.
     let mut overlapping = doc.clone();
     model.evaluate(&overlapping);
     let comp_o = overlapping.add_component(Some("Overlap"), 0).unwrap();
@@ -10019,7 +10020,7 @@ fn unrelated_earlier_edits_and_deletes_skip_downstream_modeled_threads() {
     overlapping.features.rotate_right(1);
     let work = counted(|| model.evaluate(&overlapping));
     assert!(model.results.iter().all(|r| r.error.is_none()));
-    assert_eq!(work.thread_cuts, 1, "overlapping unread body must invalidate PartB's thread clearance: {work:?}");
+    assert_eq!(work.thread_cuts, 0, "a body beside PartB's shafts changes no cut: {work:?}");
     assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&overlapping)));
 }
 
@@ -18653,6 +18654,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
     let kept: Vec<Changed> = (0..CARRIED).map(Changed::Kept).chain(std::iter::once(Changed::Made(Box::new(made.clone())))).collect();
     let model_change = Change::Model(Box::new(ModelChange {
         bodies: Arc::from(kept),
+        thread_targets: Arc::from([]),
         sketch: None,
         body_counter: CARRIED + 1,
         merged_mirror_pieces: Vec::new(),
@@ -23742,16 +23744,17 @@ fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
     }
 
     // Soundness: what a thread reads is still read. The plate it stands in changing (thinner, so it
-    // no longer reaches the screw's base) builds the thread again, and the result is the fresh one.
+    // no longer reaches the screw's base) names the thread's faces again, on the same cut, and the
+    // result is the fresh one.
     let mut thinner = (*doc).clone();
     if let FeatureKind::Box { height, .. } = &mut thinner.feature_mut(plate).unwrap().kind {
         *height = "1".into();
     }
     let work = counted(|| model.evaluate(&thinner));
     assert!(model.results.iter().all(|r| r.error.is_none()));
-    assert!(work.thread_cuts >= 1, "a changed plate cuts the thread again: {work:?}");
+    assert_eq!(work.thread_cuts, 0, "a changed plate changes no cut: {work:?}");
     assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&thinner)));
-    // A body made to stand in the thread's box builds it again too.
+    // So does a body made to stand in the thread's box.
     let mut crowded = thinner.clone();
     block(&mut crowded, fixed, Vec3::new(318.0, -2.0, 6.0), [6.0, 4.0, 2.0], "Washer");
     // Before the thread, so that the thread has it to read.
@@ -23760,7 +23763,7 @@ fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
     crowded.features.insert(at, moved);
     let work = counted(|| model.evaluate(&crowded));
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
-    assert!(work.thread_cuts >= 1, "a body in the thread's box cuts it again: {work:?}");
+    assert_eq!(work.thread_cuts, 0, "a body in the thread's box changes no cut: {work:?}");
     assert_eq!(full_eval_snapshot(&model), full_eval_snapshot(&cold_model(&crowded)));
 }
 
@@ -24577,6 +24580,163 @@ fn moving_the_part_that_holds_the_plates_cuts_no_thread_again() {
         assert_eq!(work.thread_cuts, 0, "deg={deg}, after the edit: {work:?}");
         twin_same(&format!("deg {deg}, after the edit"), &doc, &model);
     }
+}
+
+/// Every body of `model` holds, number for number, the solid a fresh evaluation makes.
+fn same_solids(label: &str, model: &Model, fresh: &Model) {
+    let (kept, fresh) = (model.state(), fresh.state());
+    assert_eq!(kept.bodies.len(), fresh.bodies.len(), "{label}");
+    for (a, b) in kept.bodies.iter().zip(&fresh.bodies) {
+        assert!(a.name == b.name && a.body.same_content(&b.body), "{label}: the solid of `{}` differs from a fresh evaluation's", a.name);
+    }
+}
+
+/// `model` is what a fresh evaluation of `doc` makes: notes, solids, face names and former names.
+fn twin_same_fully(label: &str, doc: &Document, model: &Model) {
+    let fresh = TwinFresh::of(doc);
+    fresh.same(label, model);
+    fresh.same_formers(label, model);
+    same_solids(label, model, &cold_model(doc));
+}
+
+/// A turned arm the root part cuts a pocket into (another one at each pose), with threaded parts
+/// that stand in it and turn with it: two screws, and a base with two threads, one after the
+/// other. A third screw stands in the still part, far from all of them. Last, a chamfer picks a
+/// rim of a threaded screw by name.
+fn threads_in_a_turned_housing() -> Document {
+    let (mut doc, fixed, turned) = grounded_and_turned_parts("threads in a turned housing");
+    let block = |corner: Vec3, size: [&str; 3], operation: Operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size[0].into(),
+        width: size[1].into(),
+        height: size[2].into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let arm = seed.state().bodies.iter().find(|b| doc.model_body_component(b) == turned).map(|b| b.name.clone()).unwrap();
+    twin_add(&mut doc, 0, block(Vec3::new(2.0, -102.0, 53.0), ["4", "4", "4"], Operation::Cut), "Pocket", None, Some(&arm));
+    let screw = |at: Vec3| twin_cyl(at, 3.0, 12.0, Operation::NewBody);
+    twin_add(&mut doc, turned, screw(Vec3::new(150.0, -100.0, 50.0)), "Screw", Some("Screw"), None);
+    twin_add(&mut doc, turned, screw(Vec3::new(170.0, -100.0, 50.0)), "Screw2", Some("Screw2"), None);
+    twin_add(&mut doc, fixed, screw(Vec3::new(600.0, 0.0, 0.0)), "FarScrew", Some("FarScrew"), None);
+    twin_add(&mut doc, turned, block(Vec3::new(100.0, -106.0, 54.0), ["30", "12", "4"], Operation::NewBody), "Base", Some("Base"), None);
+    for (k, x) in [108.0, 122.0].into_iter().enumerate() {
+        let stud = twin_cyl(Vec3::new(x, -100.0, 57.0), 3.0, 9.0, Operation::Join);
+        twin_add(&mut doc, turned, stud, &format!("Stud{k}"), None, Some("Base"));
+    }
+    twin_add_thread(&mut doc, turned, Vec3::new(153.0, -100.0, 58.0), "Screw", "Thread");
+    twin_add_thread(&mut doc, turned, Vec3::new(173.0, -100.0, 58.0), "Screw2", "Thread2");
+    twin_add_thread(&mut doc, fixed, Vec3::new(603.0, 0.0, 6.0), "FarScrew", "FarThread");
+    twin_add_thread(&mut doc, turned, Vec3::new(111.0, -100.0, 62.0), "Base", "BaseThread");
+    twin_add_thread(&mut doc, turned, Vec3::new(125.0, -100.0, 62.0), "Base", "BaseThread2");
+    let rim = Vec3::new(153.0, -100.0, 62.0);
+    let name = twin_edge(&doc, rim);
+    twin_chamfer(&mut doc, turned, rim, name);
+    doc
+}
+
+/// #33792: at each new angle of a joint the housing that turns is another body, as a pocket the
+/// root part cuts into it follows the angle. The threads of the parts standing in it were cut
+/// again, though the housing only takes part in naming their faces. They keep their cuts and are
+/// named again: each pose, also one come back to, is the model a fresh evaluation makes.
+#[test]
+fn a_new_angle_cuts_no_thread_in_a_housing_it_changes() {
+    drive_cuts_no_thread(threads_in_a_turned_housing());
+}
+
+/// The same with threads that name the face they are cut on but not its body, as a script's
+/// `face` and older designs have them: none of their results was kept, and every drive cut all of
+/// them again, the one in the still part too.
+#[test]
+fn a_new_angle_cuts_no_thread_that_names_only_its_face() {
+    drive_cuts_no_thread(without_thread_targets(threads_in_a_turned_housing()));
+}
+
+/// `doc` with each thread's target bodies left out.
+fn without_thread_targets(mut doc: Document) -> Document {
+    for f in &mut doc.features {
+        if let FeatureKind::Thread { target_bodies, .. } = &mut f.kind {
+            target_bodies.clear();
+        }
+    }
+    doc
+}
+
+fn drive_cuts_no_thread(doc: Document) {
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    let first = counted(|| assert!(model.evaluate_shared(&doc)));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert_eq!(first.thread_cuts, 5, "{first:?}");
+    twin_same_fully("start", &doc, &model);
+    for deg in [20.0, 45.0, -20.0, 0.0, 30.0, 20.0] {
+        let housing = |m: &Model| m.state().bodies[0].body.clone();
+        let was = housing(&model);
+        let work = counted(|| assert!(turn_joint(&mut doc, &mut model, deg), "deg={deg}"));
+        assert!(!was.same_content(&housing(&model)), "deg={deg}: the pocket follows the angle");
+        assert_eq!(work.thread_cuts, 0, "deg={deg}: {work:?}");
+        twin_same_fully(&format!("deg {deg}"), &doc, &model);
+    }
+}
+
+/// What a kept thread cut reads is still read: the threaded part changed is cut again, and a body
+/// put into the thread's box, moved there or taken away names its faces as a fresh evaluation
+/// does, also after going back and after the design was saved and opened.
+#[test]
+fn a_kept_thread_cut_follows_its_part_and_is_named_beside_its_neighbours() {
+    kept_cuts_follow(threads_in_a_turned_housing(), 0);
+}
+
+/// The same with threads that name only the face they are cut on. Such a thread chooses among the
+/// bodies with a round wall near its point, so one more of them cuts it again.
+#[test]
+fn a_kept_cut_of_a_thread_that_names_only_its_face_follows_its_part() {
+    kept_cuts_follow(without_thread_targets(threads_in_a_turned_housing()), 1);
+}
+
+/// `beside_cuts`: the threads cut when another round body comes to stand at a thread's point.
+fn kept_cuts_follow(doc: Document, beside_cuts: usize) {
+    let at = |d: &Document, name: &str| d.features.iter().position(|f| f.name == name).unwrap();
+    let mut model = Model::new();
+    let step = |label: &str, d: &Document, cuts: usize, model: &mut Model| {
+        let work = counted(|| model.evaluate(d));
+        assert_eq!(work.thread_cuts, cuts, "{label}: {work:?}");
+        twin_same_fully(label, d, model);
+    };
+    step("start", &doc, 5, &mut model);
+    // The same shaft in the same place, before the screw: its face lends the thread's faces names.
+    let mut beside = doc.clone();
+    let turned = beside.features[at(&beside, "Screw")].component;
+    twin_add(&mut beside, turned, twin_cyl(Vec3::new(150.0, -100.0, 50.0), 2.8, 12.0, Operation::NewBody), "Core", Some("Core"), None);
+    let core = beside.features.pop().unwrap();
+    let screw = at(&beside, "Screw");
+    beside.features.insert(screw, core);
+    step("a body put into the box", &beside, beside_cuts, &mut model);
+    let mut away = beside.clone();
+    let core = at(&away, "Core");
+    if let FeatureKind::Cylinder { base, .. } = &mut away.features[core].kind {
+        *base = point_expr(Vec3::new(150.0, 300.0, 50.0));
+    }
+    step("moved away", &away, 0, &mut model);
+    step("taken out", &doc, 0, &mut model);
+    step("put back", &beside, 0, &mut model);
+    let mut longer = beside.clone();
+    let screw = at(&longer, "Screw");
+    if let FeatureKind::Cylinder { base, .. } = &mut longer.features[screw].kind {
+        *base = point_expr(Vec3::new(150.0, -100.0, 50.25));
+    }
+    step("the screw moved", &longer, 1, &mut model);
+    step("the screw back", &doc, 0, &mut model);
+    // A saved model holds no history to name a cut from: the first change cuts again, once.
+    let saved = model.saved(&doc).unwrap();
+    let mut opened = Model::adopt(&doc, &saved).unwrap();
+    step("opened", &doc, 0, &mut opened);
+    opened.evaluate(&beside);
+    twin_same_fully("opened, a body put into the box", &beside, &opened);
+    step("opened, moved away", &away, 0, &mut opened);
 }
 
 /// A design with a cosmetic thread on each of many screws, edited many times, keeps nothing of its

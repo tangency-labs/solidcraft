@@ -390,11 +390,9 @@ fn face_seam(doc: &Document, name: &str) -> Option<f64> {
     }
 }
 
-/// [`thread_on`] for a feature of `component`: a cylindrical face of one of that component's own
-/// bodies is the one meant, when it has one at `p`. Bodies of other components are in their own
-/// coordinates, so two parts built alike (two screws of one size) each have a face at the same
-/// point, and without this the second part's thread went on the first part's body.
-pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
+/// The cylindrical faces at `p` that [`thread_on_in`] chooses from, each with the index of its
+/// body: those of the bodies of `component`, else those of the others.
+pub(super) fn cylinders_at(st: &ModelState, component: Option<u64>, p: Vec3) -> Vec<(usize, kernel::CylinderFace)> {
     // The component's own bodies are searched first; the others only when none of its own has
     // a face there (each body searched uses exact trimmed-face distances).
     let own = |b: &ModelBody| component.is_some_and(|c| b.component == c);
@@ -410,11 +408,16 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             })
             .collect()
     };
-    let mut found = search(true);
-    if found.is_empty() {
-        found = search(false);
-    }
-    let (bi, cyl) = found
+    let found = search(true);
+    if found.is_empty() { search(false) } else { found }
+}
+
+/// [`thread_on`] for a feature of `component`: a cylindrical face of one of that component's own
+/// bodies is the one meant, when it has one at `p`. Bodies of other components are in their own
+/// coordinates, so two parts built alike (two screws of one size) each have a face at the same
+/// point, and without this the second part's thread went on the first part's body.
+pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
+    let (bi, cyl) = cylinders_at(st, component, p)
         .into_iter()
         .min_by(|a, b| {
             let dist = |c: &kernel::CylinderFace| ((p - c.axis_point - c.axis * (p - c.axis_point).dot(c.axis)).len() - c.radius).abs();
