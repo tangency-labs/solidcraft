@@ -11,8 +11,8 @@ use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
     offset_faces, offset_faces_with, offset_sheet, offset_sheet_with, offset_solid, shell,
-    shell_with, thicken, thicken_closed, thicken_with, transform_face, transform_face_with, Motion,
-    ShellRules,
+    shell_noted, shell_with, thicken, thicken_closed, thicken_with, transform_face,
+    transform_face_with, Motion, ShellRules,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
@@ -6072,8 +6072,13 @@ fn a_dome_split_through_its_axis_shells_the_same_in_any_pick_order() {
 
 /// A pin of radius `r` and height 10 closed by a half ball, the pin turned `turn` degrees about its
 /// axis first, so that the seam of its side lies there and the ball's at 0.
-#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
 fn turned_pin(r: f64, turn: f64) -> Body {
+    pin_closed_by(make_sphere([0.0, 0.0, 10.0], r).unwrap(), r, turn)
+}
+
+/// [`turned_pin`] with `ball`, of radius `r` about the middle of its end, in any position.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn pin_closed_by(ball: Body, r: f64, turn: f64) -> Body {
     let side = make_cylinder([0.0; 3], r, 10.0).unwrap();
     let (s, c) = det::sin_cos(turn * PI / 180.0);
     side.transform(&[
@@ -6083,7 +6088,6 @@ fn turned_pin(r: f64, turn: f64) -> Body {
         [0.0, 0.0, 0.0, 1.0],
     ])
     .unwrap();
-    let ball = make_sphere([0.0, 0.0, 10.0], r).unwrap();
     crate::boolean::boolean(side, ball, crate::BooleanOp::Union)
         .unwrap()
         .unwrap()
@@ -6361,9 +6365,23 @@ fn part_open(r: f64, t: f64, part: f64) -> (f64, f64) {
 
 /// What is wrong with the pin `b` of radius `r` shelled `t` inward and open at its dome between
 /// the angles `from` and `to` ([`part_open`]); `None` where it keeps its rim.
-fn wrong_part_of_a_rim(b: &Body, r: f64, t: f64, (from, to): (f64, f64)) -> Option<String> {
+fn wrong_part_of_a_rim(b: &Body, r: f64, t: f64, between: (f64, f64)) -> Option<String> {
+    wrong_part_of_a_laid_rim(b, None, r, t, between)
+}
+
+/// [`wrong_part_of_a_rim`] of the pin moved by `laid` first, its faces picked before.
+fn wrong_part_of_a_laid_rim(
+    b: &Body,
+    laid: Option<&[[f64; 4]; 4]>,
+    r: f64,
+    t: f64,
+    (from, to): (f64, f64),
+) -> Option<String> {
+    let open = dome_between(b, &order(b), r, from, to);
+    if let Some(motion) = laid {
+        b.transform(motion).unwrap();
+    }
     let o = order(b);
-    let open = dome_between(b, &o, r, from, to);
     let (want, flat) = part_open(r, t, (to - from) * PI / 180.0);
     if let Err(e) = shell(b, &o, &open, -t) {
         return Some(format!("{} faces, refused: {e:?}", open.len()));
@@ -6429,6 +6447,130 @@ fn one_open_half_of_a_split_dome_keeps_its_rim() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// [`one_open_half_of_a_split_dome_keeps_its_rim`] on pins that lie along X or Y or lean. A ball's
+/// poles are along Z wherever the pin points, so here they are on the rim of its dome or near it,
+/// where on an upright pin they are as far from it as can be: the steps beside the open half then
+/// failed the body check, and the shell was refused. Each pin is made and split upright, its ball
+/// turned the other way, and is then laid down.
+#[test]
+fn one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans() {
+    all_fixes();
+    let r = 4.0;
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for (along, beside) in [
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0.6, 0.0, 0.8], [0.0, 1.0, 0.0]),
+    ] {
+        // where X, Y and Z of the upright pin come to lie, and the way back
+        let [[a, b, c], [d, e, f]] = [beside, along];
+        let across = [e * c - f * b, f * a - d * c, d * b - e * a];
+        let [p, q, s] = across;
+        let laid = [
+            [a, b, c, 0.0],
+            [p, q, s, 0.0],
+            [d, e, f, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let raised = [
+            [a, p, d, 0.0],
+            [b, q, e, 0.0],
+            [c, s, f, 0.0],
+            [0.0, 0.0, 10.0, 1.0],
+        ];
+        for (from, t) in [
+            (0.0, 1.0),
+            (20.0, 1.0),
+            (45.0, 1.0),
+            (110.0, 1.0),
+            (225.0, 1.0),
+            (20.0, 2.5),
+            (45.0, 2.5),
+            (90.0, 2.5),
+            (200.0, 2.5),
+            (290.0, 2.5),
+        ] {
+            let ball = make_sphere([0.0; 3], r).unwrap();
+            ball.transform(&raised).unwrap();
+            let pin = dome_split(pin_closed_by(ball, r, 0.0), upright_plane(from, 0.0));
+            tried += 1;
+            let part = (from, from + 180.0);
+            if let Some(what) = wrong_part_of_a_laid_rim(&read_back(&pin), Some(&laid), r, t, part)
+            {
+                wrong.push(format!(
+                    "along {along:?}, open from {from}, wall {t}: {what}"
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {tried}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Where a split does not end a rim that an open part can keep, the shell is the one made before
+/// any split did (#46125), with as many faces: a dome split beside its axis, where the split runs
+/// past the end of the side's offset (#46154), and a whole dome with the half of the side below it
+/// open too, where nothing past the split bounds the dome.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own picks, not ops geometry
+fn a_split_that_ends_no_rim_is_shelled_as_before() {
+    all_fixes();
+    let at = |lift: f64, turn: f64| {
+        let (sl, cl) = det::sin_cos(lift * PI / 180.0);
+        let (sa, ca) = det::sin_cos(turn * PI / 180.0);
+        [4.0 * cl * ca, 4.0 * cl * sa, 10.0 + 4.0 * sl]
+    };
+    let mut cases = Vec::new();
+    for off in [0.1, 0.5, 1.0] {
+        for from in [45.0, 225.0] {
+            for t in [1.0, 2.0, 2.5] {
+                let b = dome_split(turned_pin(4.0, 35.1), upright_plane(45.0, off));
+                let picks: Vec<_> = [30.0, 90.0, 150.0]
+                    .iter()
+                    .map(|w| at(20.0, from + w))
+                    .collect();
+                cases.push((format!("{off} beside, from {from}, wall {t}"), b, picks, t));
+            }
+        }
+    }
+    let b = split_by_plane(
+        &turned_pin(4.0, 35.1),
+        [0.0, 4.0, 5.0],
+        upright_plane(45.0, 0.0),
+    );
+    let b = dome_split(b, upright_plane(45.0, 0.0));
+    let mut picks: Vec<_> = (0..8)
+        .map(|i| at(20.0, 22.0 + 45.0 * f64::from(i)))
+        .collect();
+    picks.push([0.0, 4.0, 5.0]);
+    cases.push(("whole dome and half the side".into(), b, picks, 2.5));
+    for (what, b, picks, t) in cases {
+        let shelled = |by: &dyn Fn(&Body, &Order, &[usize]) -> super::Result<()>| {
+            let b = read_back(&b);
+            let o = order(&b);
+            let mut open: Vec<usize> = picks.iter().map(|&p| through(&b, &o, p)).collect();
+            open.sort_unstable();
+            open.dedup();
+            by(&b, &o, &open).unwrap();
+            (b.counts().unwrap(), volume(&b))
+        };
+        // outside `session::settling_split_rims` no split is taken for the end of a rim
+        let before = shelled(&|b, o, open| {
+            shell_noted(b, o, open, -t, Contract::Proved, ShellRules::Usual).map(|_| ())
+        });
+        let now = shelled(&|b, o, open| shell(b, o, open, -t));
+        assert_eq!(now.0, before.0, "{what}");
+        assert!(rel(now.1, before.1) < 1e-12, "{what}: {now:?} {before:?}");
+    }
 }
 
 /// A dome split into quarters, one or three of them open, and one split by the plane that splits

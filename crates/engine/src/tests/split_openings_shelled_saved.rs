@@ -124,6 +124,29 @@ fn a_shell_open_at_one_half_of_a_dome_saved_by_0_79_0_gets_its_rim_back() {
     holds(&mut s, "rebuilt", &[("P", flat + PI * 4.0 * 12f64.sqrt(), 8)]);
 }
 
+/// #46125: `shell-half-of-a-lying-split-dome-0.80.0.sc`, saved by SolidCraft 0.80.0, is the part
+/// laid along -X, its dome split at 45 degrees and shelled 1 inward, open at one half. The ball's
+/// poles, along Z, are on its rim there. The hollow of the closed part leaves
+/// `pi (160 + 128 / 3 - 81 - 18)`, the open half takes away `37 pi / 3` of it, and 0.80.0 cut its rim
+/// flat with that. The inner side of the wall meets the ball `sqrt 7` past the edge, so
+/// `pi 7 sqrt 7 / 3` of it stays.
+///
+/// The design opens as saved, the note names the part, and Undo shows it with its rim.
+#[test]
+fn a_shell_open_at_one_half_of_a_lying_dome_saved_by_0_80_0_gets_its_rim_back() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-half-of-a-lying-split-dome-0.80.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let flat = PI * (160.0 + 128.0 / 3.0 - 99.0 - 37.0 / 3.0);
+    holds(&mut s, "shown as saved", &[("P", flat, 9)]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &[("P", flat, 9)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("P", flat + PI * 7.0 * 7f64.sqrt() / 3.0, 8)]);
+}
+
 /// #36820: `shell-split-dome-four-rim-pieces-0.78.0.sc`, saved by SolidCraft 0.78.0, is the same
 /// part split at 135 degrees. The seam of its side, the ball's and the split's two ends cut the
 /// edge below the dome in four, and 0.78.0 cut the rim flat at z = 10, `128 pi`.

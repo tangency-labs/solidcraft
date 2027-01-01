@@ -33,6 +33,39 @@ fn a_panic_is_an_error_and_the_kernel_is_fresh_after() {
     assert!(inside);
 }
 
+/// A shell that has a dome's rim ended at a split and does not stand is made once more without, and
+/// that is the answer, a refusal too; no other shell is made twice (tangency-labs/solidcraft#46125).
+#[test]
+fn a_shell_with_a_split_rim_is_made_again_only_where_it_does_not_stand() {
+    // what each try is asked for, and the answer, for a shell that is refused with such a rim
+    // (`with`) and without (`plain`), and has one or not
+    let tries = |has_one: bool, with: bool, plain: bool| {
+        let mut asked = Vec::new();
+        let answer = settling_split_rims(
+            || {
+                let taken = takes_split_rims();
+                asked.push(taken);
+                if taken && has_one {
+                    note_split_rims();
+                }
+                let refused = if taken { with } else { plain };
+                if refused {
+                    Err(taken)
+                } else {
+                    Ok(taken)
+                }
+            },
+            std::result::Result::is_ok,
+        );
+        assert!(!takes_split_rims(), "left on");
+        (asked, answer)
+    };
+    assert_eq!(tries(true, false, false), (vec![true], Ok(true)));
+    assert_eq!(tries(true, true, false), (vec![true, false], Ok(false)));
+    assert_eq!(tries(true, true, true), (vec![true, false], Err(false)));
+    assert_eq!(tries(false, true, false), (vec![true], Err(true)));
+}
+
 /// After a panic the kernel is replaced (a mark the panicking call left on it is gone, and the
 /// tolerance it changed is the default again) and its fixes are the application's.
 #[test]
