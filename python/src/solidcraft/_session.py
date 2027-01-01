@@ -93,6 +93,7 @@ class Session(Tools):
             parts = {b: c["name"] for c in comps if c.get("parent") is not None for b in c.get("bodies", [])}
         except (SolidCraftError, AttributeError):
             pass
+        inertia = self._inertia()
         out = {}
         for b in (m or {}).get("bodies", []):
             bb = b.get("bbox") or {}
@@ -102,9 +103,24 @@ class Session(Tools):
                 "faces": b.get("faces"),
                 # As measured: rounding first would hide a small move. See :func:`_moved`.
                 "com": b.get("center_of_mass"),
+                "inertia": inertia.get(b["name"]),
                 "part": parts.get(b["name"]),
             }
         return out
+
+    def _inertia(self) -> dict[str, list]:
+        """Each body's inertia per unit mass, for the names one placement only has."""
+        try:
+            rows = self._command("component.properties", {"component": "root"}, {}).get("bodies", [])
+        except (SolidCraftError, AttributeError):
+            return {}
+        names = [b.get("name") for b in rows]
+        # The tensor scales with the mass, which a material or ``body.mass`` changes without moving anything.
+        return {
+            b["name"]: [[x / b["mass_g"] for x in row] for row in b["inertia_g_mm2"]]
+            for b in rows
+            if b.get("inertia_g_mm2") and b.get("mass_g") and names.count(b.get("name")) == 1
+        }
 
     def mark(self) -> None:
         """Start :meth:`changes` from now."""
@@ -156,6 +172,14 @@ def _moved(a: list | None, b: list | None) -> bool:
     return any(abs(x - y) > 1e-6 for x, y in zip(a, b))
 
 
+def _respread(a: list | None, b: list | None) -> bool:
+    """Whether an inertia tensor moved by more than 1e-6 of its trace (as a batch report)."""
+    if a is None or b is None:
+        return False
+    limit = 1e-6 * max(abs(sum(t[i][i] for i in range(3))) for t in (a, b))
+    return any(abs(x - y) > limit for p, q in zip(a, b) for x, y in zip(p, q))
+
+
 def _line(n: str, a: dict) -> str:
     bb = f"{a['bbox'][0]}..{a['bbox'][1]}" if a.get("bbox") else "None..None"
     part = f"  part {a['part']}" if a.get("part") else ""
@@ -181,12 +205,16 @@ def _summary(before: dict, after: dict) -> str:
         if b is None:
             continue
         moved = _moved(b.get("com"), a.get("com"))
-        if moved or {**b, "com": None} != {**a, "com": None}:
+        respread = _respread(b.get("inertia"), a.get("inertia"))
+        if moved or respread or {**b, "com": None, "inertia": None} != {**a, "com": None, "inertia": None}:
             line = f"~ {n}: vol {b['volume']} -> " + _line(n, a).split(": vol ", 1)[1]
             # A hole or boss moved inside a body changes nothing else.
             if moved:
                 was, now = ([round(x, 6) for x in c] if c else c for c in (b.get("com"), a.get("com")))
                 line += f"  centre of mass {was} -> {now}"
+            # Holes moved apart evenly change nothing else.
+            elif respread:
+                line += "  inertia changed"
             lines.append(line)
     gone = [n for n in before if n not in after]
     lines += [f"- {n} (gone)" for n in gone] if len(gone) <= 4 else [f"- {len(gone)} bodies gone: {', '.join(gone)}"]

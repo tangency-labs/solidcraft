@@ -424,6 +424,13 @@ SolidCraft closes. To place several, choose **Apply** instead of **Done**: the t
 stays open with its settings, and the next click in the sketch places another text with the words
 selected, ready to be typed over. **Esc** ends the run and keeps the texts already applied.
 
+To lay a text out in a box, press and drag with the **Text** tool instead of clicking. The first line
+goes at the top of the box, the lines break between words to fit its width, and **Left**, **Center** and
+**Right** under **Alignment** set them inside it. A word wider than the box stays whole and sticks out.
+**Width** in **Edit Text** changes the box, or gives one to a text that has none; it takes expressions,
+and `0` takes the box away. The text takes as many lines as it needs, so the box has no height of its own.
+A text on a path has no box. In scripts it is the `width` of `sketch.text` and `sketch.edit_text`.
+
 To work on the letters' shapes themselves, right-click the text and choose **Explode Text**
 (`sketch.break_link` with the text's `link`). Its outlines stay where they are as ordinary
 lines, arcs and curves that can be picked, trimmed, dimensioned and extruded one by one; the
@@ -601,6 +608,12 @@ Other chains of lines and arcs, such as an L with a small fillet in its inside c
 open chain, get a sharp corner too where the offset uses up a fillet. There the arc is left
 out for good: the corner follows a new distance, but a distance that would leave the arc
 room again is refused, and the offset has to be deleted and made again.
+
+**Ends** closes an offset of an open chain, with straight lines (**Line**) or half circles
+(**Arc**) at both ends. A one-sided offset is joined to the curves you picked, a symmetric or
+two-sided one to its other side. The new curves are ordinary sketch geometry and follow the
+distance. **Open** leaves the ends as they are. With **Free endpoints**, a half circle keeps
+the two ends it joins straight across from each other; a line lets them slide.
 
 An offset's distance dimension can be made driven, as any other dimension
 (`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one

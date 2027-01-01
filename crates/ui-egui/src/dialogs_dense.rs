@@ -212,7 +212,10 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Frame(_) => Some("frame.member"),
         Kind::EndCap(_) => Some("frame.end_cap"),
         Kind::EndPlate(_) => Some("frame.end_plate"),
+        Kind::WeldLibrary(k) => Some(crate::dialogs_weld_library::command_id(k)),
         Kind::Dogbone(_) => Some("solid.dogbone"),
+        Kind::WeldPart(k) => Some(if k.editing.is_some() { "weld.part.edit" } else { "weld.part.place" }),
+        Kind::WeldsEdit(_) => Some(crate::dialogs_weld_several::EDIT),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
         Kind::CellGrid(_) => Some("solid.cell_grid"),
         Kind::LivingHinge(_) => Some("solid.living_hinge"),
@@ -2789,8 +2792,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 // Ticked at first, as the Browser's move captured.
                 d.extra.entry("capture").or_insert(json!(true));
                 let capture = ("Capture All Positions", "capture");
-                let options: &[(&str, &str)] = if pasted { &[capture] } else { &[("Create Copy", "copy"), capture] };
-                extra_options(host, "move_options", &mut d.extra, options);
+                let mut options = if pasted { vec![capture] } else { vec![("Create Copy", "copy"), capture] };
+                // Captured with a timeline entry or without one: the tool remembers which (#42112).
+                if d.extra.get("capture").and_then(Value::as_bool) == Some(true) {
+                    d.extra.entry("capture_in_timeline").or_insert(json!(app.preferences.capture_in_timeline));
+                    options.push(("Add to Timeline", "capture_in_timeline"));
+                }
+                extra_options(host, "move_options", &mut d.extra, &options);
+                if let Some(entry) = d.extra.get("capture_in_timeline").and_then(Value::as_bool) {
+                    app.preferences.capture_in_timeline = entry;
+                }
                 let mut revert = false;
                 if !revertible.is_empty() {
                     render(host, [Field::action("revert_position", solidcraft_ui_text::tr_label("Revert Position"), true, &mut revert)]);
@@ -2991,12 +3002,17 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Frame(_) => enter |= crate::dialogs_frame::rows(app, host, d),
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, host, k, &d.inputs),
         Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
+        Kind::WeldLibrary(k) => {
+            enter |= crate::dialogs_weld_library::rows(app, host, k);
+        }
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k, &mut d.inputs),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
+        Kind::WeldPart(k) => enter |= crate::dialogs_weld_part::rows(app, host, k, &d.inputs),
+        Kind::WeldsEdit(k) => enter |= crate::dialogs_weld_several::rows(host, k),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
         Kind::LivingHinge(k) => enter |= crate::dialogs_living_hinge::rows(app, host, k, &mut d.inputs),
@@ -4313,6 +4329,64 @@ mod tests {
         let scripted = h.app.session.doc.features.last().unwrap().id;
         h.app.edit_feature(scripted);
         assert_ne!(redefined(&h)["tangent_chain"], json!(false));
+    }
+
+    /// #35655: Edit Fillet and Edit Chamfer show Tangent Chain as it was saved, and list the saved
+    /// edge alone. A 40 x 30 x 20 box with its uprights rounded, then one of its top edges with the
+    /// seven others that run on from it: OK changes nothing, the edge picked again goes, and with
+    /// Tangent Chain unticked that edge is rounded alone.
+    #[test]
+    fn an_edited_fillet_or_chamfer_shows_tangent_chain_as_saved() {
+        use solidcraft_engine::doc::FeatureKind;
+        use solidcraft_engine::geom::MeshGeom;
+        let volume = |h: &Harness| crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().mesh().measure().volume;
+        let shown = |h: &Harness| matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Fillet { chain: true, .. });
+        let listed = |h: &Harness| h.app.dialog.as_ref().unwrap().items().len();
+        for (command, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+            for saved in [true, false] {
+                let mut h = Harness::new();
+                h.call("ui.resize", json!({"width":1400,"height":1000}));
+                h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+                h.app.run("solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": "6"})).unwrap();
+                let mut p = json!({"edges": [[20, 0, 20]], "tangent_chain": saved});
+                p[size] = json!("2");
+                h.app.run(command, p).unwrap();
+                let (made, id) = (volume(&h), h.app.session.doc.features.last().unwrap().id);
+                let edit = |h: &mut Harness| {
+                    h.app.edit_feature(id);
+                    h.frames(2);
+                    assert_eq!((shown(h), listed(h)), (saved, 1), "{command}");
+                };
+                edit(&mut h);
+                h.step(&json!({"key": "Enter"})).unwrap();
+                h.frames(3);
+                assert!(h.app.dialog.is_none(), "{command}: closed");
+                assert!((volume(&h) - made).abs() < 1e-6, "{command}, {saved}");
+                let (FeatureKind::Fillet { edges, tangent_chain, .. } | FeatureKind::Chamfer { edges, tangent_chain, .. }) =
+                    &h.app.session.doc.features.last().unwrap().kind
+                else {
+                    panic!("{command}");
+                };
+                assert_eq!((edges.len(), *tangent_chain), (1, saved), "{command}");
+                edit(&mut h);
+                let session = &h.app.session;
+                let d = h.app.dialog.as_mut().unwrap();
+                let edge = d.items()[0].clone();
+                d.pick(session, edge.clone());
+                assert!(d.items().is_empty(), "{command}, {saved}");
+                d.pick(session, edge);
+                assert_eq!(d.items().len(), if saved { 8 } else { 1 }, "{command}");
+                h.step(&json!({"widget":"Cancel"})).unwrap();
+                if saved {
+                    edit(&mut h);
+                    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
+                    h.frames(2);
+                    assert_eq!((shown(&h), listed(&h)), (false, 1), "{command}");
+                    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+                    assert_eq!(sent[0].1["params"]["tangent_chain"], json!(false), "{command}");
+                }
+            }
+        }
     }
 
     /// #26245: an upstream edit removed two of a round's edges (a lug's rectangle deleted from its

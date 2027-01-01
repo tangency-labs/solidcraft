@@ -9,6 +9,7 @@ pub mod pull;
 pub use kernel::bridge::MAX_SEGMENTS as MAX_BRIDGE_SEGMENTS;
 pub use kernel::chain_curve::MAX_HANDLES as MAX_CURVE_HANDLES;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
+pub use kernel::inset::{InsetCut, InsetWay, InsetWidth, NoRoom};
 pub use kernel::projection::Projection;
 pub use kernel::smooth::{SmoothLevel, Smoothing};
 pub use kernel::{Primitive, MAX_FACES, MAX_POINTS};
@@ -85,6 +86,21 @@ pub fn smooth_points(
         .into_iter()
         .map(|(id, point)| (id, record_vec3(point)))
         .collect())
+}
+
+/// Inset: the new point of each of `cuts`, in their order, the width along its edge or in from
+/// both sides of its corner; or [`NoRoom`] with the width that would close the narrowest place.
+///
+/// # Errors
+/// As the kernel's.
+pub fn inset_points(
+    points: &[Vec3],
+    cuts: &[InsetCut],
+    width: InsetWidth,
+) -> solidcore::Result<Result<Vec<Vec3>, NoRoom>> {
+    let points = checked_controls(points)?;
+    let placed = kernel::inset::inset_points(&points, cuts, width)?;
+    Ok(placed.map(|points| points.into_iter().map(record_vec3).collect()))
 }
 
 /// Where interpolated points end ([`interpolate`]).

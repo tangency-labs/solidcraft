@@ -1386,8 +1386,12 @@ fn a_selected_run_out_keeps_its_build_failure() {
         Err(Error::NotSolid)
     ));
     assert!(matches!(
-        run_out_if_planned(Ok(Some(())), |()| Ok(Some(vec![3]))),
-        Ok(Some(made)) if made == [3]
+        run_out_if_planned(Ok(Some(())), |()| Ok(Some(Blended {
+            dropped: vec![false],
+            holes: Vec::new(),
+            made: vec![3],
+        }))),
+        Ok(Some(blend)) if blend.made == [3]
     ));
 }
 

@@ -544,6 +544,37 @@ fn two_cones_two_tolerances_apart_join_as_one() {
     assert!((made - one).abs() < 0.05, "{made} for {one}");
 }
 
+/// Two boxes that share a side, one turned by 0.2 degrees about the middle line of that side, join
+/// in both orders and turned either way (#43110). They overlap on one half of the side, in a
+/// kite of area 2^2 tan(0.1 degrees), 60 mm long: 24000 - 240 tan(0.1 degrees) mm³ in all.
+#[test]
+fn a_box_turned_a_hair_about_the_side_it_shares_joins() {
+    let want = 24_000.0 - 240.0 * 0.1f64.to_radians().det_tan();
+    let mut wrong = Vec::new();
+    for angle in ["0.2 deg", "-0.2 deg"] {
+        for (target, tool) in [("A", "B"), ("B", "A")] {
+            let mut s = crate::session();
+            for (name, x) in [("A", -50), ("B", 0)] {
+                let size = json!({"corner": [x, 0, -2], "length": 50, "width": 60, "height": 4, "operation": "new", "body_name": name});
+                s.execute("solid.box", &size).unwrap();
+            }
+            s.execute("solid.move", &json!({"bodies": ["B"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": angle})).unwrap();
+            if let Err(e) = s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": "join"})) {
+                wrong.push(format!("{angle}, {target} + {tool}: {e}"));
+                continue;
+            }
+            let state = s.model.state();
+            let body = &state.body(target).unwrap().body;
+            let (made, bodies, found) = (volume(&s, target), state.bodies.len(), body.validity());
+            // the strip where the two cross can follow either box's face, 3e-6 mm³ at most
+            if (made - want).abs() > 1e-5 || bodies != 1 || body.shell_count() != 1 || !found.is_empty() {
+                wrong.push(format!("{angle}, {target} + {tool}: {bodies} bodies, {made} for {want}, {found:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A ring in a tube that touches it all round but for 0.000913 mm between their axes (#38841). Both
 /// seams run along the side where the ring stands out, so they cut the crossing round that sliver
 /// into four arcs, and those are traced from where the seams cross. The arcs found over the seam were
