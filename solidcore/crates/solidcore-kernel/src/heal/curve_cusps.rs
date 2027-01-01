@@ -2824,8 +2824,9 @@ fn rebuild_smooth_uv_trim(
         }
     }
 
-    // Fallback: when `edge_curve` has non-uniform knot spans, fit a C2 cubic with matching
-    // interior breaks and dense per-span samples along the projected trace.
+    // Fallback: fit a C2 cubic with the interior breaks of `edge_curve` and dense per-span samples
+    // along the projected trace, then halve every span until such a fit is proved: its error
+    // falls sixteenfold each time (#20595).
     if let CurveKind::BSpline(edge_bs) = edge_curve.kind() {
         if let Ok((raw_knots, _)) = edge_bs.knots(None) {
             let scaled_zero = EFF_ZERO_PARAM * (1.0 + t0.abs().max(t1.abs()));
@@ -2839,7 +2840,8 @@ fn rebuild_smooth_uv_trim(
                 }
             }
             breaks.push(t1);
-            if breaks.len() >= 3 && breaks.len() <= 65 {
+            while (3..=MOST_BREAKS).contains(&breaks.len()) {
+                k.check_cancelled(OP)?;
                 let mut nu_params = Vec::new();
                 let mut nu_p3s = Vec::new();
                 for pair in breaks.windows(2) {
@@ -2903,12 +2905,31 @@ fn rebuild_smooth_uv_trim(
                         }
                     }
                 }
+                let halved = halve_spans(&breaks, 2.0 * scaled_zero);
+                if best.is_some() || halved.len() == breaks.len() {
+                    break;
+                }
+                breaks = halved;
             }
         }
     }
 
     let _ = UNDEF_DOUBLE;
     Ok(best)
+}
+
+/// The most breaks [`rebuild_smooth_uv_trim`] fits a trim on: an edge of 30 to 65 breaks of its own
+/// has two halvings or more left.
+const MOST_BREAKS: usize = 257;
+
+/// `breaks` with the middle added of each span wider than `least`.
+fn halve_spans(breaks: &[f64], least: f64) -> Vec<f64> {
+    let spans = breaks.iter().zip(breaks.iter().skip(1));
+    spans
+        .flat_map(|(&a, &b)| [Some(a), (b - a > least).then_some(0.5 * (a + b))])
+        .flatten()
+        .chain(breaks.last().copied())
+        .collect()
 }
 
 /// Fits a clamped cubic B-spline (`dim == 2` or `3`) over explicit knot slice `knots`.
@@ -2962,6 +2983,17 @@ fn fit_clamped_cubic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The finer breaks a trim is fitted on again: the middle of every span wide enough, the breaks
+    /// that were there kept in place, and nothing new once no span is wide enough to halve.
+    #[test]
+    fn halved_spans_keep_their_breaks_and_end_at_the_least_width() {
+        let halved = halve_spans(&[0.0, 1.0, 1.5, 4.0], 0.75);
+        assert_eq!(halved, [0.0, 0.5, 1.0, 1.5, 2.75, 4.0]);
+        let again = halve_spans(&halved, 0.75);
+        assert_eq!(again, [0.0, 0.5, 1.0, 1.5, 2.125, 2.75, 3.375, 4.0]);
+        assert_eq!(halve_spans(&again, 0.75), again);
+    }
 
     /// A trim whose first step is a millionth of the edge and whose start is off by a ten-millionth
     /// turns there on a radius the check refuses. Without the knot of that step it starts at the

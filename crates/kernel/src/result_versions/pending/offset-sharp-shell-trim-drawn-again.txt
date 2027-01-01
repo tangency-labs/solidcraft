@@ -1,0 +1,1 @@
+offset: a shell whose walls meet in a curve that turns too sharply has that curve drawn again instead of the whole shell (#20595)

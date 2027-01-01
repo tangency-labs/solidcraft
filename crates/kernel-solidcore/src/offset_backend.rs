@@ -260,11 +260,75 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
         }),
         _ => None,
     };
-    if step == Step::Check {
-        check_result(name, b, sb, &body, &history)?;
+    if step == Step::Check
+        && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
+    {
+        if let Some(healed) = cusps_healed(name, &body, &detail)? {
+            return Ok((healed, history));
+        }
+        refused_unless_inherited(name, b, sb, &body, &history, detail)?;
     }
     let body = if step == Step::Defer { body.left_unchecked(&format!("SMLib {name}"), &[b]) } else { body };
     Ok((body, history))
+}
+
+/// The shell's result with its curves that turn too sharply drawn again within their edges' own
+/// tolerance ([`crate::tolerance_heal::heal_curve_cusps`], as STEP import does), where SMLib's check
+/// refused it for such a curve (its tests #13 and #14). The heal raises no tolerance and keeps the
+/// body only when the check then accepts it. Without it the evaluation makes the whole shell a
+/// second time, certified: a loft from a rounded rectangle over a circle to a rounded square took
+/// several times as long for two trims. Only a heal that keeps the result's numbering is taken
+/// ([`keeps_numbering`]), so the step's history read from it stays as the shell made it.
+/// A stop of the heal is the shell's stop ([`KernelError::Stopped`]), the one kind the shell's
+/// other tries pass on at once. `None` for another operation or refusal, or where the heal keeps
+/// nothing; a heal that cannot run leaves the refusal as it was.
+/// Pinned by `a_sharp_trim_of_a_shell_is_drawn_again_not_the_shell`.
+pub(crate) fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Option<Body>> {
+    if name != "shell" || !detail.contains("Bad CurveCusp") {
+        return Ok(None);
+    }
+    match crate::tolerance_heal::heal_curve_cusps(body) {
+        Ok(healed) => Ok(healed.filter(|(made, heal)| keeps_numbering(body, made, heal) && heal.check.is_none()).map(|(healed, _)| healed)),
+        Err(KernelError::Heal(crate::tolerance_heal::HealFailure::CouldNotRun(_))) => Ok(None),
+        Err(e @ KernelError::Heal(crate::tolerance_heal::HealFailure::Stopped)) => Err(KernelError::Stopped(format!("SMLib {name}: {e}"))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the cusp-healed body `made` keeps the numbering of `body`, the shell's
+/// result, so the history read from that result names the same faces, edges and vertices of
+/// it: no edge split, every face where it was (the heal's `face_source` the identity), and
+/// every edge and vertex where it was ([`records_keep_numbering`]). The healed body is written
+/// by solidcore's canonical walk of a copy, and the shell's result by SMLib's export: equal
+/// counts do not show that the two walks met the edges in the same order, so each edge's and
+/// vertex's place is compared. A heal that renumbers anything is not taken.
+fn keeps_numbering(body: &Body, made: &Body, heal: &crate::tolerance_heal::CurveCuspHeal) -> bool {
+    heal.split_edges == 0
+        && heal.face_source.len() == body.face_count()
+        && heal.face_source.iter().enumerate().all(|(i, &f)| i == f)
+        && records_keep_numbering(body.kernel_record(), made.kernel_record())
+}
+
+/// Whether record `made` numbers its edges and vertices as `body` does, over the
+/// same faces: as many of each, every edge with the same end vertices and the same uses (face,
+/// loop, place in the loop, side), and every vertex within its tolerance of where it was. An
+/// edge's uses are its place in the faces' loops, so two edges swapped, or a loop walked from
+/// another start, differ here even where the counts agree.
+fn records_keep_numbering(body: &solidcore_record::brep::Brep, made: &solidcore_record::brep::Brep) -> bool {
+    body.faces.len() == made.faces.len()
+        && body.edges.len() == made.edges.len()
+        && body.vertices.len() == made.vertices.len()
+        && body.edges.iter().zip(&made.edges).all(|(a, b)| a.vertices == b.vertices && a.uses == b.uses)
+        && body
+            .vertices
+            .iter()
+            .zip(&made.vertices)
+            .all(|(a, b)| cad_geom::loop_flatten::within(a.point.into(), b.point.into(), a.tolerance.max(b.tolerance)))
+}
+
+#[cfg(test)]
+pub(crate) fn records_keep_numbering_for_tests(body: &solidcore_record::brep::Brep, made: &solidcore_record::brep::Brep) -> bool {
+    records_keep_numbering(body, made)
 }
 
 /// SMLib's check of `body`, the result of `name` on `b` with `history`: an error with its
@@ -273,6 +337,12 @@ fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<H
     let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())? else {
         return Ok(());
     };
+    refused_unless_inherited(name, b, sb, body, history, detail)
+}
+
+/// An error with `detail`, what SMLib's check refuses `body` for (the result of `name` on `b`
+/// with `history`), unless `sb`, the input, already fails it the same way.
+fn refused_unless_inherited(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>, detail: String) -> Result<()> {
     // as the boolean checks its operands: `sb` is the body's kept form, which later operations share
     let input = crate::validation::operand_check(crate::validation::Judged::Open(sb), &detail);
     // With its history, so what the step carried over untouched may keep the warnings its

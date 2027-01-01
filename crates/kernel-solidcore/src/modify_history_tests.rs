@@ -18,6 +18,22 @@ use crate::history::BodyHistory;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude};
 
+/// #34749 review: a shell's cusp heal is taken only where it keeps the result's numbering, and
+/// equal counts do not show that. A cube's record keeps its own numbering; the same record with
+/// two edges swapped, or with two vertices swapped, has every count equal and is refused.
+#[test]
+fn a_cusp_heal_that_renumbers_edges_or_vertices_with_equal_counts_is_not_taken() {
+    let cube = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let record = cube.kernel_record().as_ref().clone();
+    assert!(crate::offset_backend::records_keep_numbering_for_tests(&record, &record));
+    let mut edges = record.clone();
+    edges.edges.swap(0, 1);
+    assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &edges), "two edges swapped");
+    let mut vertices = record.clone();
+    vertices.vertices.swap(0, 1);
+    assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &vertices), "two vertices swapped");
+}
+
 const TOL: f64 = 0.05;
 
 const fn face(face: usize) -> FaceOrigin {
@@ -1793,6 +1809,60 @@ mod smlib {
         let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], 8.8).unwrap_err();
         assert!(e.to_string().contains("no room"), "{e}");
         assert!(e.to_string().contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body"), "{e}");
+    }
+
+    /// (#34749 review) A stop while the shell's cusp heal runs reaches the shell as its own stop
+    /// (`KernelError::Stopped`), the one kind the second try with mated edges and the search for a
+    /// thinner wall pass on at once, not as the heal's `Heal(Stopped)`, which the second try's
+    /// catch-all replaced with the first wall's refusal and the search took for a wall that fails.
+    /// The stop is set before the call, so the heal's run is refused at its start.
+    #[test]
+    fn a_stop_in_the_cusp_heal_reaches_the_shell_as_a_stop() {
+        let b = ell();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let e = stop.within(|| offset_backend::cusps_healed("shell", &b, "SmBSplineCurve::Test #13 Bad CurveCusp")).unwrap_err();
+        assert!(matches!(e, crate::KernelError::Stopped(_)), "{e:?}");
+    }
+
+    /// (#20595) A loft from a rounded rectangle over a circle to a rounded square, its bottom open,
+    /// shelled by 1 mm: two trims of the inner walls turn too sharply for SMLib's check. They are
+    /// drawn again within their edges' tolerance, so the fast run's own result stands. Before, it was
+    /// refused and the evaluation made the whole shell a second time. The volume is worked out
+    /// without the kernel, from the walls' control points: at each height the area inside the walls
+    /// moved 1 mm along their normals, added up over the height.
+    #[test]
+    fn a_sharp_trim_of_a_shell_is_drawn_again_not_the_shell() {
+        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let rounded = |x: f64, y: f64, r: f64| {
+            let corners = [(x, -y, 0.0), (x, y, 1.0), (-x, y, 2.0), (-x, -y, 3.0)];
+            let sides = [[(r - x, -y), (x - r, -y)], [(x, r - y), (x, y - r)], [(x - r, y), (r - x, y)], [(-x, y - r), (-x, r - y)]];
+            let segs = sides.into_iter().zip(corners).flat_map(|([a, b], (cx, cy, k))| {
+                let center = Vec2::new(cx - r.copysign(cx), cy - r.copysign(cy));
+                [
+                    Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) },
+                    Seg2::Arc { center, radius: r, start: (k - 1.0) * quarter, sweep: quarter },
+                ]
+            });
+            Loop2 { segs: segs.collect() }
+        };
+        let sections = [
+            (Plane::XY, rounded(30.0, 20.0, 8.0)),
+            (Plane::XY.offset(20.0), Loop2::circle(Vec2::ZERO, 14.0)),
+            (Plane::XY.offset(40.0), rounded(22.0, 22.0, 6.0)),
+        ];
+        // as the program lofts sketches of lines and arcs: no piece joins the one before it
+        let joins = vec![false; sections.iter().map(|(_, l)| l.segs.len()).sum()];
+        let sections = sections.map(|(plane, outer)| (plane, Region2 { outer, holes: vec![] }));
+        let solid = crate::loft_regions_shaped(&sections, &joins, &crate::LoftShape::default()).unwrap();
+        let retry = CertifiedRetry::follows(true);
+        let made = with_rigor(Rigor::Fast, || offset_backend::shell(&solid, &[Vec3::ZERO], 1.0)).unwrap();
+        drop(retry);
+        assert!(made.validity().is_empty(), "{:?}", made.validity());
+        assert_eq!((made.shell_count(), made.face_count()), (1, 2 * (solid.face_count() - 1) + 1), "each face but the open one twice, and the rim");
+        let (got, want) = (volume(&made), 7_110.190_785);
+        assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
     }
 
     /// A hole's wall is stored as two halves; a pick on the line between them opens the whole
