@@ -924,6 +924,21 @@ impl PathCorner {
         matches!(self.left_behind(side, section), Some(Behind::Ends { .. }))
     }
 
+    /// `section` turned through the corner, about its axis by the angle the path turns there: a
+    /// section square to the way in comes to stand square to the way out. `None` where the way out
+    /// is not known.
+    #[must_use]
+    pub fn turned(&self, section: &Plane) -> Option<Plane> {
+        let out = self.steps(CornerSide::After).first()?.ways[0];
+        let angle = crate::det::atan2(out.y, out.x);
+        let way = |v: Vec3| crate::path::rotate_about(v, Vec3::ZERO, self.axis, angle);
+        Some(Plane {
+            origin: crate::path::rotate_about(section.origin, self.at(), self.axis, angle),
+            x: way(section.x),
+            y: way(section.y),
+        })
+    }
+
     /// Whether every segment of `path` is a line or an arc in the corner's plane.
     #[must_use]
     pub fn holds(&self, path: &[PathSpan]) -> bool {
@@ -1861,6 +1876,20 @@ mod tests {
                 "{section:?}"
             );
         }
+        // Turned 60 degrees to the right at the same corner, a section on +x with its origin 1 to
+        // the right of the path stands on (cos 60, -sin 60), its origin 1 that way from the corner.
+        let right = PathCorner::new(&up, &[line([0.0, 20.0], [5.0 * h, 22.5])]).unwrap();
+        let section = Plane {
+            origin: at(1.0, 20.0),
+            x: Vec3::X,
+            y: Vec3::Z,
+        };
+        let turned = right.turned(&section).unwrap();
+        assert!(turned.origin.dist(at(0.5, 20.0 - h)) < 1e-12, "{turned:?}");
+        assert!(turned.x.dist(at(0.5, -h)) < 1e-12, "{turned:?}");
+        assert!(turned.y.dist(Vec3::Z) < 1e-12, "{turned:?}");
+        assert!(right.is_square(&section, CornerSide::Before));
+        assert!(right.is_square(&turned, CornerSide::After));
         // Both sides lie in the corner's plane, a line out of it does not.
         assert!(short.holds(&up));
         let out = PathSpan::Line {
