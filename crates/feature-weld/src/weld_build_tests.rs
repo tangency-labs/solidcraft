@@ -166,6 +166,144 @@ fn a_from_to_past_the_end_of_a_ring_is_refused_not_built_whole() {
     assert!(refused.contains("starts past the end of its joint"), "{refused}");
 }
 
+/// W208: a fillet round a cone standing square on a flat plate is one exact section turned round the axis
+/// (`cone_fillet`), with faces of 0.5 mm, against the same section by hand. Cones of foot radius 20, 15 mm tall, narrowing up at 10 and 40 degrees and widening up at 10 degrees,
+/// legs 3 along the plate. Flat face by hand: the wedge's cosine is grow / sqrt(1 + grow^2) (grow: the cone's radius per mm
+/// up), the cone leg rises 3 sin(wedge), the section is a triangle of area 3 x (3 sin(wedge)) / 2 with its centroid at
+/// (20 + 23 + (20 + grow x 3 sin(wedge))) / 3 from the axis, and Pappus gives 2 pi times that. The section has three faces.
+/// A plate of half width 22 is too small for the toe at 23: no bead from this arm.
+#[test]
+fn a_fillet_round_a_cone_is_turned_by_hand_w208() {
+    use crate::weld_fillet::{FilletFace, FilletPick, FilletSize};
+    let r0 = 20.0;
+    let legs = 3.0;
+    let cone = |grow: f64| {
+        let frame = solidcraft_kernel::api::Plane {
+            origin: solidcraft_kernel::api::Vec3::from([0.0, 0.0, 8.0]),
+            x: solidcraft_kernel::api::Vec3::from(UP),
+            y: solidcraft_kernel::api::Vec3::from([1.0, 0.0, 0.0]),
+        };
+        let v = |x: f64, y: f64| solidcraft_kernel::api::Vec2::new(x, y);
+        let profile = solidcraft_kernel::api::Region2 {
+            outer: solidcraft_kernel::api::Loop2::polygon(&[v(0.0, 0.0), v(0.0, r0), v(15.0, r0 + grow * 15.0), v(15.0, 0.0)]),
+            holes: Vec::new(),
+        };
+        let mut made = solidcraft_kernel::revolve(&frame, &[profile], v(0.0, 0.0), v(1.0, 0.0), TAU).unwrap();
+        made.pop().unwrap()
+    };
+    let plate = block([-60.0, -60.0, 0.0], [60.0, 60.0, 8.0]);
+    let small = block([-22.0, -22.0, 0.0], [22.0, 22.0, 8.0]);
+    let faces = [FilletFace::Flat, FilletFace::Convex { height: 0.5 }, FilletFace::Concave { depth: 0.5 }];
+    for (name, grow) in [
+        ("narrowing 10", -(10f64.to_radians().det_tan())),
+        ("narrowing 40", -(40f64.to_radians().det_tan())),
+        ("widening 10", 10f64.to_radians().det_tan()),
+    ] {
+        let part = cone(grow);
+        let parts = [("plate", &plate), ("cone", &part)];
+        let pair = [[r0 + 1.0, 0.0, 8.0], [r0 + grow, 0.0, 9.0]];
+        let (pair, on) = super::joint_faces(&FilletPick::Faces(pair), &parts).unwrap_or_else(|| panic!("{name}: no joint"));
+        // the flat face by hand (Pappus)
+        let wedge = 1.0f64.det_atan2(grow);
+        let up = legs * wedge.det_sin();
+        for face in faces {
+            let bead = super::cone_fillet(pair, on, &parts, FilletSize::Legs([legs, legs]), face, None, None)
+                .unwrap_or_else(|| panic!("{name}, {face:?}: the arm refused a whole ring"));
+            assert_eq!(bead.face_count(), 3, "{name}, {face:?}: faces");
+            let v = bead.volume_at(1e-9).unwrap();
+            // by hand: the section's face an arc of sagitta h (convex) or -d (concave) between the toes, the walls straight
+            let sag = match face {
+                FilletFace::Flat => 0.0,
+                FilletFace::Convex { height } => height,
+                FilletFace::Concave { depth } => -depth,
+            };
+            let root = [0.0, r0];
+            let plate_toe = [0.0, r0 + legs];
+            let cone_toe = [up, r0 + grow * up];
+            let mut pts = vec![root, plate_toe];
+            pts.extend(face_arc(plate_toe, cone_toe, sag, root).into_iter().skip(1));
+            let by_hand = turned_by_hand(&pts);
+            assert!((v - by_hand).abs() < 1e-5 * by_hand, "{name}, {face:?}: {v} for {by_hand} by hand");
+        }
+        // a convex face 1 mm high is past the kernel's bound at a widening cone's toes (the kernel draws it 0.9 high): not this arm
+        if grow > 0.0 {
+            assert!(
+                super::cone_fillet(pair, on, &parts, FilletSize::Legs([legs, legs]), FilletFace::Convex { height: 1.0 }, None, None).is_none(),
+                "{name}: a convex face past its bound"
+            );
+        }
+        // no run out, and a plate too small for the toe: this arm does not build them
+        assert!(super::cone_fillet(pair, on, &parts, FilletSize::Legs([legs, legs]), FilletFace::Flat, Some(2.0), None).is_none());
+        let small_parts = [("plate", &small), ("cone", &part)];
+        let (pair_s, on_s) = super::joint_faces(&FilletPick::Faces(pair), &small_parts).unwrap_or_else(|| panic!("{name}: no small joint"));
+        assert!(
+            super::cone_fillet(pair_s, on_s, &small_parts, FilletSize::Legs([legs, legs]), FilletFace::Flat, None, None).is_none(),
+            "{name}: small plate"
+        );
+    }
+}
+
+/// The volume (mm3) of a section turned round the axis `y = 0` of x: the section is the closed polyline `pts` (x up, y
+/// out), its moment `integral y dA` is the boundary's `integral x y dy` (Green's theorem, midpoints of each short
+/// piece), and Pappus gives `2 pi` times it.
+fn turned_by_hand(pts: &[[f64; 2]]) -> f64 {
+    // (each piece cut into 2000 along its line, so that the midpoint rule is exact to 1e-7 of the moment)
+    let n = pts.len();
+    let moment: f64 = (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            (0..2000)
+                .map(|k| {
+                    let t0 = k as f64 / 2000.0;
+                    let t1 = (k + 1) as f64 / 2000.0;
+                    let p = |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    let (p0, p1) = (p(t0), p(t1));
+                    0.5 * (p0[0] + p1[0]) * 0.5 * (p0[1] + p1[1]) * (p1[1] - p0[1])
+                })
+                .sum::<f64>()
+        })
+        .sum();
+    TAU * moment.abs()
+}
+
+/// Points of the circle of `radius` about `c` from the point `from` to `to` the short way, through `via` (the arc's middle).
+fn arc_between(c: [f64; 2], radius: f64, from: [f64; 2], to: [f64; 2], via: [f64; 2], steps: usize) -> Vec<[f64; 2]> {
+    let angle = |p: [f64; 2]| (p[1] - c[1]).det_atan2(p[0] - c[0]);
+    let wrap = |t: f64| (t + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+    let (a0, a1, av) = (angle(from), angle(to), angle(via));
+    let mut sweep = wrap(a1 - a0);
+    // (the way through the middle point)
+    if wrap(av - a0).abs() > sweep.abs() + 1e-12 || wrap(av - a0) * sweep < 0.0 {
+        sweep = sweep - sweep.signum() * TAU;
+    }
+    (0..=steps)
+        .map(|k| {
+            let t = a0 + sweep * k as f64 / steps as f64;
+            [c[0] + radius * t.det_cos(), c[1] + radius * t.det_sin()]
+        })
+        .collect()
+}
+
+/// The points of a face arc from `from` to `to`, `sag` high away from `away` (concave when negative): a circle through
+/// both ends, its middle `sag` off the chord, the points from `from` to `to`.
+fn face_arc(from: [f64; 2], to: [f64; 2], sag: f64, away: [f64; 2]) -> Vec<[f64; 2]> {
+    let mid = [0.5 * (from[0] + to[0]), 0.5 * (from[1] + to[1])];
+    let chord = [to[0] - from[0], to[1] - from[1]];
+    let len = (chord[0] * chord[0] + chord[1] * chord[1]).sqrt();
+    if sag == 0.0 {
+        return (0..=400).map(|k| [from[0] + chord[0] * k as f64 / 400.0, from[1] + chord[1] * k as f64 / 400.0]).collect();
+    }
+    let perp = [-chord[1] / len, chord[0] / len];
+    // the normal pointing away from `away`
+    let side = (mid[0] - away[0]) * perp[0] + (mid[1] - away[1]) * perp[1];
+    let n = if side >= 0.0 { perp } else { [-perp[0], -perp[1]] };
+    let half = 0.5 * len;
+    let radius = (half * half + sag * sag) / (2.0 * sag.abs());
+    let apex = [mid[0] + n[0] * sag, mid[1] + n[1] * sag];
+    let centre = [apex[0] - sag.signum() * n[0] * radius, apex[1] - sag.signum() * n[1] * radius];
+    arc_between(centre, radius, from, to, apex, 4000)
+}
+
 /// W948: of a bar's stretches on a frame, by hand along x, those of the bearer it was welded at, 60 wide: alone, with a slot of
 /// 20 under the bar, drawn wider since, and beside another at each side. A floor cut since, or a longer bar past a rib, keeps all.
 /// The next bearer only 40 on, its name kept: told by there being nothing between them (W948d).

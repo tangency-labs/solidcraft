@@ -454,6 +454,16 @@ pub(super) fn rests_round(body: &Body, line: &Track, radius: f64, runs: &[[f64; 
     Some(held.iter().any(|h| runs.iter().any(|r| shared(h, r))))
 }
 
+/// Whether the whole circle `line` of `radius` lies on `body`: the stretches of [`rests_round`] held all the way
+/// round, with no opening under it. `None` where an edge cannot be read.
+pub(super) fn whole_round(body: &Body, line: &Track, radius: f64) -> Option<bool> {
+    use std::f64::consts::TAU;
+    let least = LEAST / radius;
+    let pieces = track::pieces(places(body, line)?, None, least);
+    let held = track::stretches(&pieces, &lying(body, line, &pieces)?, true, least);
+    Some(held.iter().map(|&[a, b]| b - a).sum::<f64>() >= TAU - 1e-9)
+}
+
 /// How far face `face` of `body` reaches all round from the foot of `ring` on it, notches in its outline apart.
 /// `None` for a bead inside the ring.
 pub(super) fn room_round(body: &Body, face: usize, ring: &Ring) -> Option<f64> {
@@ -836,6 +846,18 @@ pub(super) fn told(
             }
             let (at, stopped) = laid.unwrap_or((middle, cut_short.then_some((1, hi - lo))));
             (-dot(n, m), at, path.unwrap_or(hi - lo), stopped)
+        }
+        (FaceSurface::Plane { .. }, FaceSurface::Cone { .. }) | (FaceSurface::Cone { .. }, FaceSurface::Plane { .. }) => {
+            // a cone standing square on the flat face: its foot is the joint, 2 pi of its radius long, at the angle
+            // between the faces (cos = the normals' minus dot)
+            let ring = super::cone_ring(pair, on, parts)?;
+            let (flat, round) = (ring.flat, 1 - ring.flat);
+            let lean = -dot(on[flat].2, on[round].2);
+            let length = std::f64::consts::TAU * ring.radius;
+            let line = Track::OnFlat { centre: ring.centre, n: ring.n, y: ring.y, radius: ring.radius };
+            let laid = laid_along(bead, &line, length).filter(|(_, stopped)| stopped.is_some());
+            let (at, stopped) = laid.unwrap_or((vadd(ring.centre, vscale(ring.y, ring.radius)), None));
+            (lean, at, length, stopped)
         }
         (flat, round) => {
             let (i, origin, axis, radius) = match (flat, round) {

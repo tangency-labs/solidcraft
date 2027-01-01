@@ -11555,6 +11555,144 @@ fn bare_places(ring: &Ring, bodies: [&Body; 2], slits: &[[f64; 2]]) -> usize {
     missing + bare(bodies[1 - ring.flat], above)
 }
 
+/// A cone standing square on the flat face of a joint: its axis meets the face at `centre`, its foot's radius is
+/// `radius`, and its radius grows by `grow` for each mm up from the face (negative where it narrows up).
+struct ConeRing {
+    /// The flat face's normal.
+    n: [f64; 3],
+    centre: [f64; 3],
+    radius: f64,
+    grow: f64,
+    /// Two directions in the flat face, square to each other.
+    y: [f64; 3],
+    z: [f64; 3],
+    /// Which of the joint's two faces is the flat one.
+    flat: usize,
+}
+
+/// The cone the joint `pair` (its two points, each on the part, face and normal `on`) runs round, standing square on
+/// the flat face of the joint, with the bead outside it. `None` for any other joint, and for a cone not standing
+/// square on the face, or whose foot lies off the nappe or is not outside.
+fn cone_ring(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<ConeRing> {
+    let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
+    let (flat, apex, axis, half) = match (surface(0)?, surface(1)?) {
+        (FaceSurface::Plane { .. }, FaceSurface::Cone { apex, axis, half_angle }) => (0, apex, axis, half_angle),
+        (FaceSurface::Cone { apex, axis, half_angle }, FaceSurface::Plane { .. }) => (1, apex, axis, half_angle),
+        _ => return None,
+    };
+    let round = 1 - flat;
+    let n = on[flat].2;
+    let (o, a) = (arr(apex), arr(axis.vec()));
+    // the cone stands square on the face, as a cylinder does; its half angle is a true cone's
+    let an = dot(a, n);
+    let tan = half.det_tan();
+    if an.abs() < 1.0 - 1e-6 || !(half > 1e-6 && half < std::f64::consts::FRAC_PI_2 - 1e-6) {
+        return None;
+    }
+    // where its axis meets the face's plane, and the foot's radius (the cone's radius grows by `grow` per mm up)
+    let centre = vadd(o, vscale(a, dot(vsub(pair[flat], o), n) / an));
+    let along = dot(vsub(centre, o), a);
+    let radius = along * tan;
+    if along <= 1e-6 || radius <= 1e-6 {
+        return None;
+    }
+    // outside the cone: its outward normal at the foot points away from the axis
+    let v = vsub(pair[round], centre);
+    let radial = vsub(v, vscale(n, dot(v, n)));
+    if dot(on[round].2, radial) <= 0.0 {
+        return None;
+    }
+    let y = vunit(cross(n, [1.0, 0.0, 0.0])).or_else(|| vunit(cross(n, [0.0, 1.0, 0.0])))?;
+    Some(ConeRing { n, centre, radius, grow: an * tan, y, z: cross(n, y), flat })
+}
+
+/// A fillet round a cone standing square on the flat face of its joint, as one exact section turned round the axis
+/// ([`cone_ring`]): one leg along the face, the other up the cone's ruling. `None` where the joint is not a whole
+/// ring of its two parts (a leg off either part, the plate too small), with blended toes or penetration, and
+/// otherwise where the kernel's builder takes it.
+fn cone_fillet(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+    run_out: Option<f64>,
+    deep: Option<f64>,
+) -> Option<Body> {
+    if run_out.is_some() || deep.is_some() {
+        return None;
+    }
+    let ring = cone_ring(pair, on, parts)?;
+    let (flat, round) = (ring.flat, 1 - ring.flat);
+    let (n, centre, r0, grow, y, z) = (ring.n, ring.centre, ring.radius, ring.grow, ring.y, ring.z);
+    // the wedge between the face and the cone's ruling: its cosine is grow / sqrt(1 + grow^2)
+    let wedge = 1.0f64.det_atan2(grow);
+    let legs = match size {
+        FilletSize::Legs(legs) => legs,
+        FilletSize::Throat(a) => {
+            let sagitta = match face {
+                FilletFace::Flat => 0.0,
+                FilletFace::Convex { height } => height,
+                FilletFace::Concave { depth } => -depth,
+            };
+            solidcraft_kernel::bead::legs_and_throat(
+                solidcraft_kernel::bead::Size::Throat(a),
+                wedge,
+                solidcraft_kernel::bead::BeadFace::Arc(sagitta),
+            )?
+            .0
+        }
+    };
+    let (on_flat, on_round) = (legs[flat], legs[round]);
+    if !(on_flat > 0.0 && on_round > 0.0) {
+        return None;
+    }
+    // the cone's toe: its height up the face and its radius there
+    let up = on_round * wedge.det_sin();
+    let toe_radius = r0 + grow * up;
+    if toe_radius <= 1e-6 {
+        return None;
+    }
+    let body = |i: usize| parts[on[i].0].1;
+    // both toe circles lie on their faces all the way round
+    let plate_line = Track::OnFlat { centre, n, y, radius: r0 + on_flat };
+    let cone_line = Track::OnWall { centre, n, y, radius: toe_radius, up };
+    if direct::whole_round(body(flat), &plate_line, r0 + on_flat) != Some(true)
+        || direct::whole_round(body(round), &cone_line, toe_radius) != Some(true)
+    {
+        return None;
+    }
+    // no bare place round the foot: eight places, on the face beside it and up the cone at 2 TOUCH
+    let feet: Vec<([f64; 3], [f64; 3])> = (0..8).map(|k| ring_foot(centre, r0, y, z, std::f64::consts::TAU * f64::from(k) / 8.0)).collect();
+    let beside: Vec<Vec3> = feet.iter().map(|&(foot, radial)| Vec3::from(vadd(foot, vscale(radial, 0.02)))).collect();
+    let above: Vec<Vec3> =
+        feet.iter().map(|&(_, radial)| Vec3::from(vadd(centre, vadd(vscale(n, 2.0 * TOUCH), vscale(radial, r0 + grow * 2.0 * TOUCH))))).collect();
+    let bare = |b: &Body, points: &[Vec3]| b.points_within_faces(points, TOUCH).map_or(points.len(), |on| on.iter().filter(|on| !**on).count());
+    if bare(body(flat), &beside) + bare(body(round), &above) > 0 {
+        return None;
+    }
+    // the kernel's bound on a convex or a concave face's height at its toes (from the root, as its straight joint has it):
+    // past it the kernel names the height that fits, so this arm leaves the joint to it
+    let toes_3d = [vscale(y, on_flat), vadd(vscale(n, up), vscale(y, toe_radius - r0))];
+    let (height, convex) = match face {
+        FilletFace::Flat => (0.0, true),
+        FilletFace::Convex { height } => (height, true),
+        FilletFace::Concave { depth } => (depth, false),
+    };
+    if !matches!(face, FilletFace::Flat) && !direct::height_room(toes_3d, convex).is_some_and(|room| height <= direct::BOUND_SHARE * room) {
+        return None;
+    }
+    // the section: x up the axis from the face, y the distance from the axis
+    let toes = [Vec2::new(0.0, r0 + on_flat), Vec2::new(up, toe_radius)];
+    let region = straight_section(Vec2::new(0.0, r0), toes, face, None)?;
+    let frame = Plane { origin: Vec3::from(centre), x: Vec3::from(n), y: Vec3::from(y) };
+    let mut made = revolve(&frame, &[region], Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), std::f64::consts::TAU).ok()?;
+    match (made.pop(), made.is_empty()) {
+        (Some(body), true) => Some(body),
+        _ => None,
+    }
+}
+
 /// Eight places evenly round the circle of `radius` about `centre` in the plane of `y` and `z`, each
 /// with the way out from the centre there.
 fn ring_feet(centre: [f64; 3], radius: f64, y: [f64; 3], z: [f64; 3]) -> [([f64; 3], [f64; 3]); 8] {
@@ -12238,6 +12376,10 @@ fn quick_run(
                 (Some(ring), true) => Some(Ok((ring, run_outs))),
                 _ => None,
             }
+        }
+        // a cone standing square on the flat face: one exact section turned round the axis (W208)
+        (FaceSurface::Plane { .. }, FaceSurface::Cone { .. }) | (FaceSurface::Cone { .. }, FaceSurface::Plane { .. }) => {
+            cone_fillet(pair, on, parts, size, face, run_out, deep).map(|body| Ok((body, [None; 2])))
         }
         _ => None,
     }
