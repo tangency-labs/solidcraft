@@ -384,3 +384,20 @@ fn nearest_boxes_meets_the_items_as_sorting_every_gap_does() {
     let one = [Aabb3 { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 1.0) }];
     assert_eq!(Bvh::new(&one).nearest_boxes(&one, Aabb3::EMPTY).next_within(f64::INFINITY), None);
 }
+
+/// The corner nearest where a ray meets the mesh, and the next one when that is not preferred.
+#[test]
+fn a_ray_finds_the_nearest_corner_of_the_triangle_it_meets() {
+    let mesh = Mesh {
+        positions: vec![Vec3::new(0.0, 0.0, 1.0), Vec3::new(4.0, 0.0, 1.0), Vec3::new(0.0, 3.0, 1.0)],
+        triangles: vec![[0, 1, 2]],
+        ..Mesh::default()
+    };
+    let index = MeshIndex::new(&mesh);
+    let (at, down) = (Vec3::new(0.5, 0.5, 9.0), Vec3::new(0.0, 0.0, -1.0));
+    assert_eq!(index.corner_hit(&mesh, at, down, |_| true), Some(0));
+    // From (0.5, 0.5) corner 2 lies √6.5 away and corner 1 √12.5.
+    assert_eq!(index.corner_hit(&mesh, at, down, |i| i != 0), Some(2));
+    assert_eq!(index.corner_hit(&mesh, at, down, |_| false), Some(0), "none preferred: the nearest of all");
+    assert_eq!(index.corner_hit(&mesh, Vec3::new(9.0, 9.0, 9.0), down, |_| true), None, "past the mesh");
+}

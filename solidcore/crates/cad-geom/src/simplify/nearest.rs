@@ -248,6 +248,37 @@ fn finite(b: &Aabb3) -> bool {
         .all(|v| v.is_finite())
 }
 
+/// The point of triangle `t` of `triangles`, whose corners are of `positions`, nearest `p`
+/// ([`closest_on_triangle`]). None when there is no such triangle or corner.
+#[must_use]
+pub fn closest_on_indexed(
+    p: Vec3,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    t: usize,
+) -> Option<Vec3> {
+    let [a, b, c] = triangles
+        .get(t)?
+        .map(|i| positions.get(i as usize).copied());
+    Some(closest_on_triangle(p, a?, b?, c?))
+}
+
+/// The corner of triangle `t` of `triangles` nearest `p`, of those `wanted` takes: its place in
+/// `positions`. Of corners equally near, the first. None when there is none.
+pub fn nearest_corner(
+    p: Vec3,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    t: usize,
+    wanted: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    let corners = triangles.get(t)?.iter().filter(|i| wanted(**i));
+    crate::vec_geom::nearest_point(
+        corners.filter_map(|i| Some((*i, *positions.get(*i as usize)?))),
+        p,
+    )
+}
+
 /// The point of triangle `abc` nearest `p` (Ericson, Real-Time Collision Detection, 5.1.5).
 /// Two corners at one point leave a segment, and the answer is the nearest point of that segment.
 ///

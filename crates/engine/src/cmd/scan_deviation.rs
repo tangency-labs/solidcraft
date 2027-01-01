@@ -121,8 +121,7 @@ pub(super) fn measure_reverse(cmd: &str, scan: &ModelBody, body: &Body, faces: O
     let every: Vec<usize> = (0..count).collect();
     let measure = |p: Vec3| {
         let (distance, triangle) = tree.nearest(p)?;
-        let [a, b, c] = scan.tri(scan.triangles.get(triangle as usize)?)?;
-        let closest = cad_geom::simplify::closest_on_triangle(p, a, b, c);
+        let closest = cad_geom::simplify::closest_on_indexed(p, &scan.positions, scan.triangle_indices(), triangle as usize)?;
         let back = solidcraft_kernel::point_closest(closest, body, Members::Faces(&every)).ok()??.distance;
         (distance.is_finite() && back.is_finite()).then_some(ToScan { distance, closest, back })
     };
@@ -328,17 +327,10 @@ impl ScanMap {
     /// triangle it meets, with its place on the scan. A measured corner is preferred.
     #[must_use]
     pub fn probe(&self, origin: Vec3, dir: Vec3) -> Option<(Vec3, ScanVertex)> {
-        let (along, triangle) = self.index.raycast(&self.mesh, origin, dir)?;
-        let at = origin + dir * along;
-        let corners = self.mesh.triangles.get(triangle)?.map(|i| {
-            let vertex = *self.vertices.get(*self.vertex_at.get(i as usize)? as usize)?;
-            Some((*self.mesh.positions.get(i as usize)?, vertex))
-        });
-        let nearest = |measured: bool| {
-            let corners = corners.iter().flatten().filter(|(_, v)| !measured || matches!(v, ScanVertex::Measured { .. }));
-            cad_geom::vec_geom::nearest_point(corners.map(|c| (*c, c.0)), at)
-        };
-        nearest(true).or_else(|| nearest(false))
+        let vertex = |corner: u32| self.vertices.get(*self.vertex_at.get(corner as usize)? as usize).copied();
+        let measured = |corner: u32| matches!(vertex(corner), Some(ScanVertex::Measured { .. }));
+        let corner = self.index.corner_hit(&self.mesh, origin, dir, measured)?;
+        Some((*self.mesh.positions.get(corner as usize)?, vertex(corner)?))
     }
 
     /// Whether it is the map `asked` of two bodies that stand as in `now`.

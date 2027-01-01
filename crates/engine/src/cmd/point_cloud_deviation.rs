@@ -205,7 +205,7 @@ impl Target<'_> {
                 return Err(stopped());
             }
             let solved = solidcraft_kernel::map_on_threads(chunk, THREADS, |&i| match point(i) {
-                Some(point) => self.solve(point),
+                Some(point) => self.closest(point),
                 None => Outcome::Failed("the point is missing from the scan".to_string()),
             });
             outcomes.extend(solved.into_iter().map(|o| o.unwrap_or_else(|| Outcome::Failed("the closest-point solve stopped".to_string()))));
@@ -222,7 +222,7 @@ impl Target<'_> {
     }
 
     /// The distance of `point` without its side.
-    fn solve(&self, point: Vec3) -> Outcome {
+    fn closest(&self, point: Vec3) -> Outcome {
         if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
             return Outcome::Failed("the point's coordinates are not finite".to_string());
         }
