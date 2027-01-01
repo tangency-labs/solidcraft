@@ -925,7 +925,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             };
             let (mut dragged, mut released) = (false, false);
             // An entity pick comes first, except when the anchor is being placed, and except on an
-            // arrow the curve runs along: that arrow would have no place left to drag it by.
+            // arrow the curve runs along: a line under the whole arrow would leave no place to drag it by.
             let picked = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
             let unpicked = match &app.viewport.hover {
                 Some(crate::viewport::Hit::SketchCurve { sketch, id, .. }) => {
@@ -1188,8 +1188,9 @@ pub(crate) fn sketch_move_triad(app: &SolveApp, d: &Dialog, pivot: Vec3) -> Opti
 /// How near a curve of the sketch being edited the pointer picks it (screen points).
 const SKETCH_CURVE_REACH: f32 = 8.0;
 
-/// Whether the curve `id` under the pointer runs so close to the direction of the arrow there that
-/// its picks would take the whole arrow. A curve that crosses the arrow takes only a part of it.
+/// Whether the curve `id` under the pointer runs along the arrow there, however long it is: so near
+/// the arrow's direction that, going on, its picks would take the arrow from end to end. A curve
+/// that crosses the arrow takes only a part of it.
 fn covers_arrow(app: &SolveApp, ui: &egui::Ui, proj: &Proj, t: &crate::gizmo::Triad, sketch: u64, id: &str) -> bool {
     use solidcraft_kernel::form_maths::{pixel_component, pixel_distance};
     // Where the handles take a press: where it began, else under the pointer.
