@@ -3423,9 +3423,9 @@ impl SolveApp {
             // The choice is the user's, for every open design.
             if id == "inspect.colored_components"
                 && let Some(keep) = v.get("keep_original").and_then(Value::as_bool)
-                && keep != self.preferences.keep_unmarked_appearance
             {
-                self.preferences.keep_unmarked_appearance = keep;
+                // Cancel in an open Preferences keeps it, as it does `view.quick_measure`.
+                prefs::remember_send_choice(self, |p| p.keep_unmarked_appearance = keep);
                 prefs::sync_surface_analysis(self);
             }
             if id == "view.isolate_others" {
