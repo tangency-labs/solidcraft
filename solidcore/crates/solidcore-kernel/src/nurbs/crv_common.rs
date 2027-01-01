@@ -827,7 +827,7 @@ mod tests {
 
     /// The failure a routine reports when the input defeats it (the goldens'
     /// `cov_quartic_circ_arc_tiny_sweep_*` cases): a typed NURBS failure, with the
-    /// failing routine's path, kind `Failed`, the `SM_ERR` its `Sm*` callers report and
+    /// failing routine's path, kind `InvalidInput`, the `SM_ERR` its `Sm*` callers report and
     /// the `NL_INP_ERR` number the C++ stores.
     #[test]
     fn parallel_tangents_fail_as_typed_input_failures() {
@@ -847,7 +847,7 @@ mod tests {
             assert_eq!(e.nurbs_failure(), Some(&NurbsFailure::Input), "{e}");
             assert!(e.is_nurbs_failure());
             assert_eq!(e.operation(), "nurbs::crv_common::quartic_arc_tol");
-            assert_eq!(e.kind(), ErrorKind::Failed);
+            assert_eq!(e.kind(), ErrorKind::InvalidInput);
             assert!(!e.is_port_failure());
             assert!(e.is_status_answer());
             assert_eq!(e.sm_status(), Some(SM_ERR));

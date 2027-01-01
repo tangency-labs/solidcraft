@@ -100,7 +100,10 @@ fn options(create_offset_solid: bool) -> ShellOptions {
 /// relative error is 3.2e-8, within the volume integrator's accuracy (1e-6). It was
 /// 9655.150697869625 (2.6e-8) before the certified offset became the default (#13827):
 /// the shell's non-analytic offsets are certified nets, not `N_SrfOffset`'s fits, and the
-/// volume moves by 5.5e-9 relative with the same faces, edges and vertices.
+/// volume moves by 5.5e-9 relative with the same faces, edges and vertices. Since the
+/// offset of a surface of revolution is its base's circles turned (#28775), the shell's one
+/// such offset is within 1e-14 of exact rather than a general net within its tolerance, and
+/// the volume is the closed form's to 6e-16 relative (it was 9655.150509633053, 6.8e-9).
 #[test]
 fn shell_open_at_the_top_is_valid_on_the_default_split_path() {
     let mut k = Kernel::default();
@@ -121,7 +124,7 @@ fn shell_open_at_the_top_is_valid_on_the_default_split_path() {
         (16, 36, 24)
     );
     // 9655.150751213405 until `brep_volume` closed tolerant edges' gaps (#16735)
-    let (old, new) = (9655.150751213405, 9655.150509633053);
+    let (old, new) = (9655.150751213405, 9655.150444016754);
     volume_leak::assert_moved_by_the_old_leak(&k, &mut r, old, new, 1e-6);
     let label = "1795 shell 2 open at z 27.5";
     assert!(report(&k, label, Ok(r), Some(new), 1e-9));

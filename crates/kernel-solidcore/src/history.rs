@@ -73,21 +73,29 @@ pub(crate) use solidcraft_kernel_api::history::faces_of;
 /// (`counts`: each operand's faces and edges, in order): every face and edge of the part is its
 /// operand's own, kept.
 pub(crate) fn of_part(part: &Part, counts: &[(usize, usize)]) -> History {
-    // Operand and local index of an item numbered across the operands one after another.
-    let locate = |mut i: usize, pick: fn(&(usize, usize)) -> usize| {
-        for (operand, c) in counts.iter().enumerate() {
-            if i < pick(c) {
-                return (operand, i);
-            }
-            i -= pick(c);
-        }
-        (counts.len(), i)
+    // Where each operand's items end in the numbering that runs across the operands.
+    let ends = |pick: fn(&(usize, usize)) -> usize| -> Vec<usize> {
+        counts
+            .iter()
+            .scan(0, |end, c| {
+                *end += pick(c);
+                Some(*end)
+            })
+            .collect()
+    };
+    let (face_ends, edge_ends) = (ends(|c| c.0), ends(|c| c.1));
+    // Operand and local index of an item numbered so, looked up: a join of many bodies asks this
+    // for each of their faces and edges.
+    let locate = |ends: &[usize], i: usize| {
+        let operand = ends.partition_point(|&end| end <= i);
+        let start = operand.checked_sub(1).and_then(|before| ends.get(before)).copied().unwrap_or(0);
+        (operand, i - start)
     };
     let faces = part
         .faces
         .iter()
         .map(|&f| {
-            let (operand, face) = locate(f as usize, |c| c.0);
+            let (operand, face) = locate(&face_ends, f as usize);
             FaceProv { origins: vec![FaceOrigin::Face { operand, face }], change: Change::Kept }
         })
         .collect();
@@ -96,7 +104,7 @@ pub(crate) fn of_part(part: &Part, counts: &[(usize, usize)]) -> History {
         .iter()
         .zip(edge_faces(&part.brep))
         .map(|(&e, faces)| {
-            let (operand, edge) = locate(e as usize, |c| c.1);
+            let (operand, edge) = locate(&edge_ends, e as usize);
             EdgeProv { faces, origins: vec![EdgeOrigin::Edge { operand, edge }] }
         })
         .collect();

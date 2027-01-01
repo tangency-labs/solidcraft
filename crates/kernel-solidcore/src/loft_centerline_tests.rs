@@ -52,7 +52,7 @@ fn off(b: &crate::Body, p: Vec3) -> f64 {
 #[test]
 fn equal_circles_along_a_quarter_circle_make_a_quarter_torus() {
     let sections = [(standing(Vec3::new(R, 0.0, 0.0), Vec3::X), circle(5.0)), (standing(Vec3::new(0.0, R, 0.0), Vec3::Y), circle(5.0))];
-    let b = loft_along_centerline(&sections, &bend(PI / 2.0)).unwrap();
+    let b = loft_along_centerline(&sections, &bend(PI / 2.0), false).unwrap();
     let m = measure(&b).unwrap();
     assert!(close(m.volume, 250.0 * PI * PI, 1e-3), "volume {} vs {}", m.volume, 250.0 * PI * PI);
     let s = std::f64::consts::FRAC_1_SQRT_2;
@@ -68,7 +68,7 @@ fn equal_circles_along_a_quarter_circle_make_a_quarter_torus() {
 fn circles_on_one_plane_joined_by_a_half_circle_make_half_a_torus() {
     let sections = [(standing(Vec3::new(R, 0.0, 0.0), Vec3::X), circle(5.0)), (standing(Vec3::new(-R, 0.0, 0.0), Vec3::X), circle(5.0))];
     assert!(loft(&sections).is_err());
-    let b = loft_along_centerline(&sections, &bend(PI)).unwrap();
+    let b = loft_along_centerline(&sections, &bend(PI), false).unwrap();
     let m = measure(&b).unwrap();
     assert!(close(m.volume, 500.0 * PI * PI, 1e-3), "volume {} vs {}", m.volume, 500.0 * PI * PI);
     // The top of the bend, the farthest point from both sections.
@@ -84,7 +84,7 @@ fn a_straight_centerline_leaves_the_plain_loft() {
     let at = |z: f64| Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y };
     let sections = [(at(0.0), circle(10.0)), (at(40.0), circle(5.0))];
     let line = [PathSeg::Line { a: Vec3::new(3.0, 0.0, -5.0), b: Vec3::new(3.0, 0.0, 50.0) }];
-    let m = measure(&loft_along_centerline(&sections, &line).unwrap()).unwrap();
+    let m = measure(&loft_along_centerline(&sections, &line, false).unwrap()).unwrap();
     let plain = measure(&loft(&sections).unwrap()).unwrap();
     let cone = PI * 40.0 * 175.0 / 3.0;
     assert!(close(m.volume, cone, 1e-3), "volume {} vs {cone}", m.volume);
@@ -96,7 +96,7 @@ fn a_straight_centerline_leaves_the_plain_loft() {
 #[test]
 fn a_centerline_the_loft_cannot_follow_is_refused() {
     let sections = [(standing(Vec3::new(R, 0.0, 0.0), Vec3::X), circle(5.0)), (standing(Vec3::new(0.0, R, 0.0), Vec3::Y), circle(5.0))];
-    let said = |centerline: &[PathSeg]| match loft_along_centerline(&sections, centerline) {
+    let said = |centerline: &[PathSeg]| match loft_along_centerline(&sections, centerline, false) {
         Err(KernelError::Invalid(why)) => why,
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("the loft was built"),

@@ -13,7 +13,7 @@ use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_feature_sheet_metal::{Bent, Development, Fold, Rigid3};
+use solidcraft_feature_sheet_metal::{Bent, Development, Fold, JointKind, Rigid3, Sheet, Surface};
 use solidcraft_geom::LINEAR_TOL;
 use solidcraft_kernel::{self as kernel, Body, EdgeSpec, FaceSpec, SurfSpec};
 
@@ -47,14 +47,34 @@ const MAX_CHAIN_PIECES: usize = (kernel::MAX_CHAIN_POINTS - 1) / CHAIN_DEGREE;
 const FIT_POINTS: usize = 32;
 /// The step (a fraction of a chain's piece) a folded edge's direction is measured over.
 const STEP: f64 = 1e-4;
+/// How far (rad) a run's way may turn at a joint and still be one curve's way there: the spans of
+/// one spline turn by rounding alone, far less, and separate curves that all but line up, as an
+/// imported outline's do, by more.
+const TURNS: f64 = 1e-8;
 
 /// A run of a cell's loop folded as one edge, and so walled by one face: a line or an arc on its
 /// own, or free-form segments that join with no corner, such as a torn end's spline spans.
 type Run = Vec<Seg2>;
 
+/// The drawn curves each segment of a run came from.
+type Sources = Vec<Option<Vec<ConvertedEdge>>>;
+
+/// A run as the sheet is built with it: the drawn curves it came from, and it folded to the
+/// surface and to a thickness into the material.
+struct Walled {
+    run: Run,
+    source: Option<Vec<ConvertedEdge>>,
+    edges: [EdgeSpec; 2],
+}
+
+/// How far apart (mm) two faces may lie and still be one face to the kernel's booleans (its zone
+/// tolerance, 10⁻⁵ mm, and a rounding of the fold): a body sewn with both of them there bounds no
+/// material to a boolean where they overlap.
+const ONE_FACE: f64 = 1.001e-5;
+
 /// A loop's runs (see [`Run`]), none wrapping round where the loop starts. A loop that is all
 /// one smooth curve is two.
-fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Vec<(Run, Option<Vec<ConvertedEdge>>)> {
+fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Vec<(Run, Sources)> {
     let source = if charge_sources(work, source, 2, false) { source } else { &[] };
     let free = |s: &Seg2| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
     let smooth = |a: &Seg2, b: &Seg2| free(a) && free(b) && a.end_tangent().dot(b.start_tangent()) > 1.0 - 1e-9;
@@ -65,14 +85,11 @@ fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWor
         return [(head, 0), (tail, n / 2)]
             .into_iter()
             .filter(|(r, _)| !r.is_empty())
-            .map(|(r, start)| {
-                let tags = (start..start + r.len()).map(|k| source.get(k).cloned().flatten()).collect::<Vec<_>>();
-                (r.to_vec(), union_sources(&tags, work))
-            })
+            .map(|(r, start)| (r.to_vec(), (start..start + r.len()).map(|k| source.get(k).cloned().flatten()).collect()))
             .collect();
     };
     let mut out: Vec<Run> = Vec::new();
-    let mut tags: Vec<Vec<Option<Vec<ConvertedEdge>>>> = Vec::new();
+    let mut tags: Vec<Sources> = Vec::new();
     for k in 0..n {
         let i = (first + k) % n;
         let Some(seg) = segs.get(i) else { continue };
@@ -89,7 +106,7 @@ fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWor
             }
         }
     }
-    out.into_iter().zip(tags).map(|(run, tags)| (run, union_sources(&tags, work))).collect()
+    out.into_iter().zip(tags).collect()
 }
 
 /// The point of a run `s` along it, from its start (0) to its end (1), each of its segments an
@@ -244,6 +261,197 @@ pub(crate) fn solid(
     solid_of(&Folded { dev, fold: Some(fold), flat: None, t }, pieces, forms, perforations, work, name)
 }
 
+/// The pairs of `sheet`'s flat panels that lie face to face where `fold` puts them, as a lap's tab
+/// on its wall: the two panels, and how deep the second's two faces lie from the first's surface.
+pub(crate) fn face_to_face(
+    sheet: &Sheet,
+    fold: &Fold,
+    dev: &Development,
+    pieces: &[(Piece, Region2)],
+    t: f64,
+    work: &mut FlatWork,
+) -> Result<Vec<(usize, usize, [f64; 2])>> {
+    // Each flat panel's material, in its own chart, and where the fold puts that chart.
+    let mut flat: Vec<(usize, Rigid3, Region2)> = Vec::new();
+    for (piece, region) in pieces {
+        let Piece::Panel(i) = *piece else { continue };
+        if !sheet.panels.get(i).is_some_and(|p| matches!(p.surface, Surface::Plane)) {
+            continue;
+        }
+        let (Some(Some(place)), Some(Some(at))) = (fold.places.get(i), dev.placements.get(i)) else { continue };
+        flat.push((i, *place, at.inverse().region(region)));
+    }
+    work.charge(flat.len().saturating_mul(flat.len()))?;
+    let mut lying = Vec::new();
+    for (k, (i, a, own)) in flat.iter().enumerate() {
+        for (j, b, other) in flat.iter().skip(k + 1) {
+            if i == j {
+                continue;
+            }
+            // The other panel's two faces, as depths from this one's surface.
+            let Some([s0, s1]) = cad_geom::plane_geom::slab_depths((a.shift, a.z), (b.shift, b.z), t) else { continue };
+            if (s0.min(s1) - t).abs() > ONE_FACE && s0.max(s1).abs() > ONE_FACE {
+                continue;
+            }
+            let inverse = a.inverse();
+            let onto = crate::sheet_surface_convert::rigid_region(other, |q| {
+                let w = inverse.point(b.point(Vec3::new(q.x, q.y, 0.0)));
+                Vec2::new(w.x, w.y)
+            });
+            let shared = kernel::planar_regions_boolean(std::slice::from_ref(own), std::slice::from_ref(&onto), kernel::BoolOp::Intersect, 1e-7);
+            if shared.is_ok_and(|r| r.iter().map(Region2::area).sum::<f64>() > 1e-6) {
+                // The depths are from the surface of the pair's first panel here, `i`.
+                lying.push((*i, *j, [s0, s1]));
+            }
+        }
+    }
+    Ok(lying)
+}
+
+/// How the panels of `sheet` part into pieces to sew, each on its own, so that no sewn body has
+/// one of its flat panels' faces on another's: the group of each panel and of each of the fold's
+/// zones, or `None` where no two panels lie face to face (the sheet is sewn as one).
+///
+/// Of two such panels the later one is parted from the earlier, with all that hangs from it, at
+/// the first bend or seam on the way from it to the earlier one.
+fn lying_apart(sheet: &Sheet, f: &Folded<'_>, pieces: &[(Piece, Region2)], work: &mut FlatWork) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
+    let Some(fold) = f.fold else { return Ok(None) };
+    let lying = face_to_face(sheet, fold, f.dev, pieces, f.t, work)?;
+    if lying.is_empty() {
+        return Ok(None);
+    }
+    let mut group = vec![0usize; sheet.panels.len()];
+    let mut cut = vec![false; sheet.joints.len()];
+    let mut groups = 0usize;
+    for (i, j, _) in lying {
+        let (earlier, later) = (i.min(j), i.max(j));
+        // Each round cuts one more joint, so a ring of them ends too.
+        while group.get(earlier) == group.get(later) {
+            work.charge(sheet.joints.len().saturating_mul(sheet.panels.len()))?;
+            let reached = reach(sheet, &cut, later);
+            // Back from the earlier panel to the joint that leaves the later one.
+            let mut at = earlier;
+            let mut first = None;
+            while let Some(Some((from, joint))) = reached.get(at) {
+                first = Some(*joint);
+                at = *from;
+            }
+            // Not held together by any joint: two loose sheets, which are apart already.
+            let Some(first) = first else { break };
+            if let Some(c) = cut.get_mut(first) {
+                *c = true;
+            }
+            let reached = reach(sheet, &cut, later);
+            if reached.get(earlier).is_some_and(Option::is_some) {
+                continue;
+            }
+            groups += 1;
+            for (panel, g) in group.iter_mut().enumerate() {
+                if panel == later || reached.get(panel).is_some_and(Option::is_some) {
+                    *g = groups;
+                }
+            }
+        }
+    }
+    if groups == 0 {
+        return Ok(None);
+    }
+    // A zone goes with its bend's panel; a parted bend's, with the side parted off.
+    let zones = f.dev.zones.iter().map(|z| z.panels.iter().filter_map(|&p| group.get(p).copied()).max().unwrap_or(0)).collect();
+    Ok(Some((group, zones)))
+}
+
+/// The panels the bends and seams of `sheet` not yet `cut` hold to `start`: for each, the panel
+/// and the joint it was reached by (`None` for `start` and for a panel not reached).
+fn reach(sheet: &Sheet, cut: &[bool], start: usize) -> Vec<Option<(usize, usize)>> {
+    let mut held = vec![Vec::new(); sheet.panels.len()];
+    for (k, joint) in sheet.joints.iter().enumerate() {
+        if matches!(joint.kind, JointKind::Rip(_)) || cut.get(k) != Some(&false) {
+            continue;
+        }
+        let (a, b) = (joint.a.panel, joint.b.panel);
+        if let Some(v) = held.get_mut(a) {
+            v.push((b, k));
+        }
+        if let Some(v) = held.get_mut(b) {
+            v.push((a, k));
+        }
+    }
+    let mut reached: Vec<Option<(usize, usize)>> = vec![None; sheet.panels.len()];
+    let mut next = vec![start];
+    while let Some(panel) = next.pop() {
+        for &(other, joint) in held.get(panel).into_iter().flatten() {
+            if other != start && reached.get(other).is_some_and(Option::is_none) {
+                if let Some(r) = reached.get_mut(other) {
+                    *r = Some((panel, joint));
+                }
+                next.push(other);
+            }
+        }
+    }
+    reached
+}
+
+/// [`solid`] of a whole `sheet`, as its body. Where one flat panel lies face to face on another,
+/// as a lap's tab on its wall, the two are sewn apart and joined by the boolean that joins two
+/// bodies, which merges the faces they share (see [`lying_apart`]). Where that boolean refuses them
+/// or its result fails its check or has no volume that can be measured, as a hem closed to a few
+/// millionths of a millimetre, the sheet is sewn whole, as one with no panel on another.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lapped_solid(
+    sheet: &Sheet,
+    dev: &Development,
+    fold: &Fold,
+    t: f64,
+    pieces: PieceSource<'_>,
+    forms: &[crate::sheet_surface_bead::Form],
+    perforations: &[ModelledHole],
+    work: &mut FlatWork,
+    name: &dyn Fn(Piece, FaceRole) -> Option<String>,
+) -> Result<(Body, Vec<Option<String>>)> {
+    let folded = Folded { dev, fold: Some(fold), flat: None, t };
+    let Some((panel_of, zone_of)) = lying_apart(sheet, &folded, pieces.geometry, work)? else {
+        return solid_of(&folded, pieces, forms, perforations, work, name);
+    };
+    let group_of = |piece: Piece| match piece {
+        Piece::Panel(i) | Piece::Tab(_, i) => panel_of.get(i).copied(),
+        Piece::Zone(z) => zone_of.get(z).copied(),
+    };
+    let mut joined: Option<(Body, Vec<Option<String>>)> = None;
+    for group in 0..=panel_of.iter().copied().max().unwrap_or(0) {
+        let mut geometry = Vec::new();
+        let mut origins = Vec::new();
+        for (k, (piece, region)) in pieces.geometry.iter().enumerate() {
+            if group_of(*piece) == Some(group) {
+                geometry.push((*piece, region.clone()));
+                origins.push(pieces.origins.get(k).cloned().unwrap_or_else(|| RegionOrigins::unknown(region)));
+            }
+        }
+        if geometry.is_empty() {
+            continue;
+        }
+        let mine = |panel: usize| panel_of.get(panel) == Some(&group);
+        let pressed: Vec<_> = forms.iter().filter(|f| mine(f.panel)).cloned().collect();
+        let holes: Vec<_> = perforations.iter().filter(|h| mine(h.panel)).cloned().collect();
+        let (body, names) = solid_of(&folded, PieceSource { geometry: &geometry, origins: &origins }, &pressed, &holes, work, name)?;
+        joined = Some(match joined {
+            None => (body, names),
+            Some((before, had)) => {
+                // Checked at once: a check left for the end of the feature would be made on the
+                // sheet sewn whole too, after a union that was refused.
+                let union = kernel::validating(kernel::Validation::EachStep, || kernel::boolean(&before, &body, kernel::BoolOp::Union)).0;
+                // The check can pass a body whose volume can't be measured, which nothing after it can use.
+                let Some(one) = union.ok().flatten().filter(|one| one.volume_at(0.0).is_some()) else {
+                    return solid_of(&folded, pieces, forms, perforations, work, name);
+                };
+                let names = crate::sheet::carried_joined(&had, &names, &one);
+                (one, names)
+            }
+        });
+    }
+    joined.ok_or_else(|| DocError::Invalid("the sheet has no material".into()))
+}
+
 /// [`solid`] laid flat in the plane of the frame `flat` (the flat's): each piece a face of its own
 /// on either side and its walls, as the folded solid has them, so the flat's faces are the folded
 /// sheet's faces laid flat and keep what they were made for (#7990: an unfold merges no faces, and
@@ -302,26 +510,22 @@ fn solid_of(
     let mut names = Vec::new();
     for (ci, c) in cells.iter().enumerate() {
         // Each run at both depths, once.
-        let runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> =
-            c.loops().enumerate().map(|(li, l)| runs(l, c.origins.loop_at(li).unwrap_or(&[]), work)).collect();
-        let edges: Vec<Vec<[EdgeSpec; 2]>> =
-            runs.iter().map(|l| l.iter().map(|(r, _)| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
+        let runs: Vec<Vec<Walled>> =
+            c.loops().enumerate().map(|(li, l)| f.walled(c.piece, l, c.origins.loop_at(li).unwrap_or(&[]), work)).collect::<Result<_>>()?;
         let samples: Vec<Vec2> = c.loops().flatten().flat_map(|e| (0..SAMPLES).map(|k| e.point_at(k as f64 / SAMPLES as f64))).collect();
         let curved = c.loops().flatten().any(|e| !matches!(e, Seg2::Line { .. }));
         let center = c.outer.iter().map(Seg2::start).fold(Vec2::ZERO, |a, b| a + b) * (1.0 / c.outer.len().max(1) as f64);
         // The holes of perforations cut into the solid: their runs and edges at both depths.
         let holes: Vec<&ModelledHole> = c.perforations.iter().filter_map(|&k| perforations.get(k)).collect();
-        let hole_runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> = holes.iter().map(|h| self::runs(&h.outline.segs, &[], work)).collect();
-        let hole_edges: Vec<Vec<[EdgeSpec; 2]>> =
-            hole_runs.iter().map(|l| l.iter().map(|(r, _)| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
+        let hole_runs: Vec<Vec<Walled>> = holes.iter().map(|h| f.walled(c.piece, &h.outline.segs, &[], work)).collect::<Result<_>>()?;
         // The face a thickness into the material (its loops as the flat's, about the normal
         // toward the material), and the surface (the other way round).
         for (side, depth, inside) in [(1, t, t * (1.0 - 1e-3)), (0, 0.0, t * 1e-3)] {
-            let loops: Vec<Vec<EdgeSpec>> = edges
+            let loops: Vec<Vec<EdgeSpec>> = runs
                 .iter()
-                .chain(&hole_edges)
+                .chain(&hole_runs)
                 .map(|l| -> Vec<EdgeSpec> {
-                    let v = l.iter().filter_map(|pair| pair.get(side).cloned());
+                    let v = l.iter().filter_map(|w| w.edges.get(side).cloned());
                     if side == 0 { v.rev().map(|e| e.reversed()).collect() } else { v.collect() }
                 })
                 .collect();
@@ -332,7 +536,7 @@ fn solid_of(
         }
         // Walls along runs no other cell shares; none round an open loop.
         let walled = 1 + c.holes.len();
-        for ((run, source), [bottom, top]) in runs.iter().take(walled).flatten().zip(edges.iter().take(walled).flatten()) {
+        for Walled { run, source, edges: [bottom, top] } in runs.iter().take(walled).flatten() {
             if let [e] = run.as_slice()
                 && twins.shared(|piece, p| f.at(piece, p, 0.0), ci, c, e)?
             {
@@ -352,8 +556,8 @@ fn solid_of(
             names.push(name(c.piece, FaceRole::Wall { a, b, mid, source: source.clone() }));
         }
         // A perforation's hole touches nothing else: each of its runs has a wall.
-        for ((hole, runs), edges) in holes.iter().zip(&hole_runs).zip(&hole_edges) {
-            for (k, ((run, _), [bottom, top])) in runs.iter().zip(edges).enumerate() {
+        for (hole, runs) in holes.iter().zip(&hole_runs) {
+            for (k, Walled { run, edges: [bottom, top], .. }) in runs.iter().enumerate() {
                 let (a, b) = (run_at(run, 0.0), run_at(run, 1.0));
                 let up_b = EdgeSpec::Line { a: f.at(c.piece, b, 0.0)?, b: f.at(c.piece, b, t)? };
                 let down_a = EdgeSpec::Line { a: f.at(c.piece, a, t)?, b: f.at(c.piece, a, 0.0)? };
@@ -632,6 +836,42 @@ impl Folded<'_> {
             (None, Piece::Zone(z)) => self.bent(z).map(|b| b.point(p, depth)),
         };
         got.filter(|q| q.is_finite()).ok_or_else(|| DocError::Invalid("a piece of the flat pattern has no place on the folded sheet".into()))
+    }
+
+    /// The runs of one loop of a piece, folded.
+    fn walled(&self, piece: Piece, segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Result<Vec<Walled>> {
+        let mut out = Vec::new();
+        for (run, source) in runs(segs, source, work) {
+            self.follow(piece, &run, &source, work, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Folds a run into `out`: as one edge where one can follow it, else as one for each part of
+    /// it that turns nowhere, and where that can't be followed either, for each of its segments.
+    /// An edge turns no corner, however small, so no number of pieces brings it near a run that
+    /// does; and a run may have more segments than an edge may have pieces.
+    fn follow(&self, piece: Piece, run: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork, out: &mut Vec<Walled>) -> Result<()> {
+        match self.edges(piece, run) {
+            Ok(edges) => {
+                out.push(Walled { run: run.to_vec(), source: union_sources(source, work), edges });
+                return Ok(());
+            }
+            Err(e) if run.len() < 2 => return Err(e),
+            Err(_) => {}
+        }
+        let turns = |a: &Seg2, b: &Seg2| a.end_tangent().dist(b.start_tangent()) > TURNS;
+        let mut corners: Vec<usize> = (1..run.len()).filter(|&i| run.get(i - 1).zip(run.get(i)).is_some_and(|(a, b)| turns(a, b))).collect();
+        if corners.is_empty() {
+            corners.extend(1..run.len());
+        }
+        corners.push(run.len());
+        let mut from = 0;
+        for to in corners {
+            self.follow(piece, run.get(from..to).unwrap_or_default(), source.get(from..to).unwrap_or_default(), work, out)?;
+            from = to;
+        }
+        Ok(())
     }
 
     /// A run of a piece's flat edges folded to the surface and to a thickness into the material: a
@@ -921,6 +1161,7 @@ mod tests {
             tails: (Tail::Keep, Tail::Trim),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         Sheet {
             thickness: 2.0,
@@ -991,6 +1232,24 @@ mod tests {
         let f = Folded { dev: &dev, fold: Some(&folded), flat: None, t: 2.0 };
         let e = f.edges(Piece::Zone(0), &run).err().map(|e| e.to_string()).unwrap_or_default();
         assert_eq!(e, "an edge of the folded sheet bends too much to follow");
+    }
+
+    /// Such a run is folded segment by segment instead, each to an edge of its own, end to end.
+    #[test]
+    fn a_run_too_long_for_one_chain_folds_segment_by_segment() {
+        let sheet = bracket();
+        let dev = develop(&sheet, &[(0, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).expect("the bracket develops");
+        let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).expect("the bracket folds");
+        let [zone] = dev.zones.as_slice() else { panic!("one zone: {:?}", dev.zones) };
+        let (a, b) = (zone.near[0] + (zone.near[1] - zone.near[0]) * 0.2, zone.far[0] + (zone.far[1] - zone.far[0]) * 0.35);
+        let run: Vec<Seg2> = (0..500).map(|k| Seg2::Line { a: a.lerp(b, k as f64 / 500.0), b: a.lerp(b, (k + 1) as f64 / 500.0) }).collect();
+        let f = Folded { dev: &dev, fold: Some(&folded), flat: None, t: 2.0 };
+        let mut out = Vec::new();
+        f.follow(Piece::Zone(0), &run, &vec![None; run.len()], &mut FlatWork::new(), &mut out).expect("each segment folds");
+        assert_eq!(out.len(), 500);
+        for (k, w) in out.iter().enumerate() {
+            assert_eq!(w.run, run[k..=k]);
+        }
     }
 
     // Finding a cell edge's twin (#28138): [`Twins::shared`] goes through the lines that start in

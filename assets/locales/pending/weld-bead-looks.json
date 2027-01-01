@@ -15,7 +15,7 @@
     "ui.weld.process.group.other": "Other"
   },
   "ar": {
-    "prefs.process_textures": "إظهار نسيج عملية اللحام على الدرزات",
+    "prefs.process_textures": "إظهار خامة عملية اللحام على الدرزات",
     "prefs.process_textures_help": "تموجات وألوان عملية كل لحام مرسومة على درزته. يبقى الشكل كما هو.",
     "prefs.weld_bead_colour": "لون درزة اللحام القياسي",
     "prefs.weld_bead_colour_help": "لون درزات اللحام التي ليس لها لون خاص بها.",

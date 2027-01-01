@@ -30,7 +30,7 @@ fn paint(h: &mut Harness, textures: &mut HashMap<TextureId, ColorImage>, events:
                 let dest_width = dest.width();
                 for row in 0..image.height() {
                     for col in 0..image.width() {
-                        dest.pixels[(y + row) * dest_width + x + col] = image.pixels[row * image.width() + col];
+                        dest.pixels_mut()[(y + row) * dest_width + x + col] = image.pixels()[row * image.width() + col];
                     }
                 }
             } else {
@@ -71,7 +71,7 @@ fn save(h: &mut Harness, textures: &HashMap<TextureId, ColorImage>, out: egui::F
                     let tx = (uv.x * texture.width() as f32 - 0.5).clamp(0.0, texture.width() as f32 - 1.0);
                     let ty = (uv.y * texture.height() as f32 - 0.5).clamp(0.0, texture.height() as f32 - 1.0);
                     let (ix, iy) = (tx.floor() as usize, ty.floor() as usize);
-                    let get = |x: usize, y: usize| texture.pixels[y * texture.width() + x].to_array().map(|v| v as f32 / 255.0);
+                    let get = |x: usize, y: usize| texture.pixels()[y * texture.width() + x].to_array().map(|v| v as f32 / 255.0);
                     let samples = [
                         get(ix, iy),
                         get((ix + 1).min(texture.width() - 1), iy),

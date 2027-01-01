@@ -143,6 +143,8 @@ thread_local! {
     static PENDING: RefCell<Vec<Panic>> = const { RefCell::new(Vec::new()) };
     /// The running command, or one it ran, failed with an internal error the kernel caught.
     static KERNEL_CAUGHT: Cell<bool> = const { Cell::new(false) };
+    /// Which panic messages the running [`expected`] call catches and handles.
+    static EXPECTED: Cell<Option<fn(&str) -> bool>> = const { Cell::new(None) };
 }
 
 /// A command on this thread failed with an internal error the kernel caught (`guard`, or a
@@ -582,6 +584,8 @@ fn device_lost_report(reason: &str, recovered: bool) -> Option<String> {
 /// The startup steps that are the graphics coming up (egui-wgpu's and the app's): a run that died
 /// in one died in the graphics driver, as far as anyone can tell.
 pub const GRAPHICS_STEPS: &[&str] = &[
+    // The app's own step around eframe making the window, its surface, adapter and device.
+    "window",
     "graphics instance",
     "window surface",
     "adapter request",
@@ -726,6 +730,20 @@ pub fn graphics(environment: &str) -> Option<Graphics> {
     Some(Graphics { api: api.to_string(), adapter: adapter.trim().to_string(), device_type, driver: driver.filter(|d| !d.is_empty()) })
 }
 
+/// Run `f`, which may panic with a message `is_expected` knows: a failure the caller catches and
+/// tells the user about itself (a system dialog that cannot be made), so no crash report is
+/// written for it. Any other panic is reported as usual.
+pub fn expected<T>(is_expected: fn(&str) -> bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<fn(&str) -> bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPECTED.with(|e| e.set(self.0));
+        }
+    }
+    let _restore = Restore(EXPECTED.with(|e| e.replace(Some(is_expected))));
+    f()
+}
+
 /// The panic hook. Returns true when the panic was recorded for a command or the kernel (which
 /// will catch it), so the default "thread panicked" message is not printed.
 fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
@@ -735,6 +753,11 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
     }
     let message = limited(info.payload_as_str().unwrap_or("(not a text message)"), MAX_MESSAGE);
     let location = info.location().map_or_else(|| "(unknown)".to_string(), |l| format!("{}:{}", l.file(), l.line()));
+    if EXPECTED.with(Cell::get).is_some_and(|known| known(&message)) {
+        solidcraft_geom::note!("SolidCraft: {message} ({location})");
+        IN_HOOK.store(false, Ordering::SeqCst);
+        return true;
+    }
     if graphics_device_lost(&message, &location, std::thread::current().name()) {
         // What met the loss survives it (the window's painter, a command), and the app starts
         // again as for any lost device: not a crash to report.
@@ -855,7 +878,9 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
     // thread that releases a lost device (#27752): that thread survives it and goes on releasing
     // (`window-gpu`'s `survive_lost_poll`). The same panic anywhere else ends the app and is a
     // crash to report.
-    let released = thread == Some(LOST_DEVICE_THREAD)
+    // The startup anti-aliasing check survives the same panic on the thread that builds the
+    // viewport pipelines (#35617).
+    let released = matches!(thread, Some(LOST_DEVICE_THREAD | PIPELINES_THREAD))
         && location.contains("wgpu_core.rs")
         && message.starts_with("Error in Device::poll:")
         && message.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some("Parent device is lost");
@@ -866,11 +891,24 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
         && location.contains("wgpu-hal")
         && location.contains("swapchain")
         && message.starts_with("Trying to destroy a SwapchainAcquireSemaphore that is still in use");
-    unwrapped || released || dropped
+    // egui-wgpu gets no staging buffer for a frame of the UI: the device is lost, or is given up
+    // for a new one. The window's painter catches it on the thread that draws the windows and
+    // skips the frame (`window-gpu`'s `upload_buffers`, #42766).
+    let skipped = thread == Some(WINDOW_THREAD)
+        && location.contains("egui-wgpu")
+        && location.contains("renderer.rs")
+        && message.starts_with("Failed to create staging buffer for ");
+    unwrapped || released || dropped || skipped
 }
+
+/// The name Rust gives the thread the program starts on, which draws the windows.
+const WINDOW_THREAD: &str = "main";
 
 /// The name of `window-gpu`'s thread that releases a lost device (`Painter::reset_device`).
 const LOST_DEVICE_THREAD: &str = "lost device";
+
+/// The name of `viewport-gpu`'s thread that builds the pipelines and runs the startup check.
+const PIPELINES_THREAD: &str = "viewport pipelines";
 
 /// Marks a command running on this thread; panics inside it wait for [`command_done`].
 pub(crate) struct Scope(bool);
@@ -909,7 +947,7 @@ pub(crate) fn command_begin(s: &Session, id: &str, params: &Value) {
     let ptr = std::sync::Arc::as_ptr(&s.doc) as usize;
     if ptr != j.last_doc {
         // The design changed outside commands (opened, a new tab, a dialog): what is it now?
-        j.rebase(&journal_base(s), ptr, Some(s.ids.seed()));
+        j.rebase(&journal_base(s), &s.doc, Some(s.ids.seed()));
     }
     j.run(id, params);
 }
@@ -944,11 +982,11 @@ pub(crate) fn accepted_command(
     if ptr != j.last_doc {
         let at_session = std::sync::Arc::ptr_eq(&s.doc, before);
         let base = if at_session { journal_base(s) } else { json!("unknown") };
-        j.rebase(&base, ptr, at_session.then(|| s.ids.seed()));
+        j.rebase(&base, before, at_session.then(|| s.ids.seed()));
     }
     j.run(id, params);
     j.done(&Ok(()), changed);
-    j.last_doc = std::sync::Arc::as_ptr(after) as usize;
+    j.follow(after);
 }
 
 /// A top-level command ended: the journal records how, and panics caught inside it are reported
@@ -965,7 +1003,7 @@ pub(crate) fn command_done(
     let Some(state) = STATE.get() else { return };
     if journaled && let Ok(mut j) = state.journal.lock() {
         j.done(&outcome, changed);
-        j.last_doc = std::sync::Arc::as_ptr(after) as usize;
+        j.follow(after);
     }
     if IN_COMMAND.with(Cell::get) > 0 {
         return;
@@ -999,7 +1037,7 @@ pub(crate) fn command_done(
             fields: [("run".to_string(), json!({ "pid": std::process::id(), "start": utc(state.started) }))].into_iter().collect(),
             attach: Vec::new(),
         };
-        write_report(state, kind, Some(&p), extra);
+        before.runs_on.run(|| write_report(state, kind, Some(&p), extra));
     }
 }
 
@@ -1018,7 +1056,7 @@ pub(crate) fn rebased(s: &Session, file: Option<&Path>, autosave: bool) {
         (None, _) if s.doc.features.is_empty() => json!("new"),
         _ => json!("unknown"),
     };
-    j.rebase(&base, std::sync::Arc::as_ptr(&s.doc) as usize, Some(s.ids.seed()));
+    j.rebase(&base, &s.doc, Some(s.ids.seed()));
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -1043,6 +1081,8 @@ impl Compute {
 
 struct ComputeTrace {
     base: Option<ComputeBase>,
+    /// The kernel of its own the design ran on at the `base`.
+    base_kernel: Option<Value>,
     doc: std::sync::Weak<Document>,
     commands: Vec<Value>,
     bytes: u64,
@@ -1094,8 +1134,10 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
         (j.path.as_ref()?.with_extension(format!("compute-{seq}")), base)
     };
     let doc = std::sync::Arc::downgrade(&s.doc);
+    let kernel = own_kernel(&s.doc);
     let compute = s.crash_compute.as_mut()?;
-    let trace = compute.trace.get_or_insert_with(|| Box::new(ComputeTrace { base, doc: doc.clone(), commands: Vec::new(), bytes: 0 }));
+    let new = || Box::new(ComputeTrace { base, base_kernel: kernel.clone(), doc: doc.clone(), commands: Vec::new(), bytes: 0 });
+    let trace = compute.trace.get_or_insert_with(new);
     if !trace.doc.ptr_eq(&doc) {
         trace.forget_replay();
     }
@@ -1114,7 +1156,15 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
         trace.forget_replay();
     }
     let thread = std::thread::current().name().map(|name| limited(name, 63));
-    let record = json!({"base": trace.base, "commands": trace.commands, "running": command, "thread": thread}).to_string();
+    let record = json!({
+        "base": trace.base,
+        "base_kernel": trace.base_kernel,
+        "commands": trace.commands,
+        "running": command,
+        "thread": thread,
+        "kernel": kernel,
+    })
+    .to_string();
     // One small file per active command keeps concurrent copies separate. A file cut short
     // during the write does not name a command that had yet to start.
     let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) else {
@@ -1148,6 +1198,46 @@ pub(crate) fn compute_done(s: &mut Session, mut run: ComputeCommand, succeeded: 
 // ---------------------------------------------------------------------------------------------
 // The journal
 
+/// The kernel `doc` runs on when it has one of its own, as a report records it; `None` for a
+/// design on the program's, which the journal's first line names.
+fn own_kernel(doc: &Document) -> Option<Value> {
+    doc.runs_on.name()?;
+    serde_json::to_value(doc.runs_on.run(solidcraft_kernel::kernel_route)).ok()
+}
+
+/// The kernel a report's `kernel` says all the work ran on; `None` for one that asks another first.
+fn only_kernel(kernel: &Value) -> Option<&str> {
+    kernel.get("route")?.as_str()?.strip_prefix("all ")
+}
+
+/// Puts the design a report is replayed on, `s`, on the kernel it ran on at the start of the replay, for
+/// a design that ran on one of its own: built again there, unless opening it here did so. A command that
+/// put the design on another kernel, the one it crashed on, does so again where designs run on that one.
+///
+/// # Errors
+/// This build doesn't have one of the two: the replay would say nothing about the crash.
+pub fn replay_on_its_kernel(s: &mut Session, report: &Value) -> std::result::Result<(), String> {
+    use solidcraft_kernel::held_kernel::{WorkKernel, for_designs};
+    let program = serde_json::to_value(solidcraft_kernel::kernel_route()).ok();
+    let here = own_kernel(&s.doc).or_else(|| program.clone());
+    let then = report.get("base_kernel").or_else(|| report.get("kernel"));
+    let crashed_on = report.get("kernel").and_then(only_kernel);
+    let by_a_command = crashed_on.filter(|name| ![then, program.as_ref()].iter().any(|k| k.and_then(only_kernel) == Some(name)));
+    if let Some(name) = by_a_command.filter(|name| for_designs().is_none_or(|kernel| kernel.name() != *name)) {
+        return Err(format!("the design crashed on the kernel {name}, and this build runs no designs on it"));
+    }
+    let Some(name) = then.and_then(only_kernel).filter(|name| here.as_ref().and_then(only_kernel) != Some(name)) else {
+        return Ok(());
+    };
+    let kernel = match for_designs().filter(|kernel| kernel.name() == name) {
+        Some(kernel) => kernel,
+        None => WorkKernel::named(name).map_err(|e| format!("the design ran on a kernel this build can't replay it on: {e}"))?,
+    };
+    s.opened_on(solidcraft_doc::kernel_stamp::RunsOn::only(kernel));
+    s.rebuild_on_kernel();
+    Ok(())
+}
+
 struct Journal {
     path: Option<PathBuf>,
     file: Option<File>,
@@ -1155,6 +1245,8 @@ struct Journal {
     full: bool,
     generation: u64,
     last_doc: usize,
+    /// The kernel of its own the design runs on, as the journal's last line about it says.
+    kernel: Option<&'static str>,
     header: String,
     /// Where the running command's line starts (to take it back when it changed nothing).
     running_at: Option<u64>,
@@ -1187,6 +1279,7 @@ impl Journal {
             full: false,
             generation: 0,
             last_doc: 0,
+            kernel: None,
             header,
             running_at: None,
             phase: None,
@@ -1194,7 +1287,7 @@ impl Journal {
             running: false,
             environment: None,
         };
-        j.rebase(&json!("new"), 0, None);
+        j.start_at(&json!("new"), 0, None, None);
         j
     }
 
@@ -1210,9 +1303,25 @@ impl Journal {
         self.write(&v.to_string());
     }
 
-    /// A new base: `base`, the design the commands after it start from, and `ids`, the session's
-    /// id seed there.
-    fn rebase(&mut self, base: &Value, doc: usize, ids: Option<u64>) {
+    /// A new base: `base`, the design `doc` the commands after it start from, and `ids`, the
+    /// session's id seed there. It names the kernel of a design that has one of its own.
+    fn rebase(&mut self, base: &Value, doc: &std::sync::Arc<Document>, ids: Option<u64>) {
+        self.start_at(base, std::sync::Arc::as_ptr(doc) as usize, ids, own_kernel(doc));
+        self.kernel = doc.runs_on.name();
+    }
+
+    /// The design is `doc` after a command: says so where that put it on another kernel, as opening a
+    /// design does. A full journal takes this line too: a crash is told apart by its kernel.
+    fn follow(&mut self, doc: &std::sync::Arc<Document>) {
+        self.last_doc = std::sync::Arc::as_ptr(doc) as usize;
+        let name = doc.runs_on.name();
+        if name != self.kernel {
+            self.record(&json!({ "kernel": own_kernel(doc) }));
+        }
+        self.kernel = name;
+    }
+
+    fn start_at(&mut self, base: &Value, doc: usize, ids: Option<u64>, kernel: Option<Value>) {
         if let Some(f) = &self.file
             && f.set_len(0).is_err()
         {
@@ -1228,6 +1337,9 @@ impl Journal {
         let mut line = json!({ "base": base, "generation": self.generation });
         if let Some(ids) = ids {
             line["ids"] = json!(ids);
+        }
+        if let Some(kernel) = kernel {
+            line["kernel"] = kernel;
         }
         self.record(&line);
         for line in [self.phase.clone(), self.environment.clone()].into_iter().flatten() {
@@ -1283,6 +1395,10 @@ struct JournalRead {
     generation: Option<u64>,
     /// The session's id seed at the base, when it was kept.
     ids: Option<u64>,
+    /// The kernel of the design, when it had one of its own.
+    kernel: Option<Value>,
+    /// The same at the base, where the replay starts.
+    base_kernel: Option<Value>,
     /// Commands since the base that changed something or did nothing wrong, in order.
     replay: Vec<Value>,
     /// The command that was running, if one was.
@@ -1310,6 +1426,8 @@ struct UnfinishedCompute {
     commands: Vec<Value>,
     running: Value,
     thread: Option<String>,
+    kernel: Option<Value>,
+    base_kernel: Option<Value>,
 }
 
 impl JournalRead {
@@ -1338,6 +1456,8 @@ impl JournalRead {
         let Some((_, work)) = latest else { return };
         self.in_flight = Some(work.running);
         self.computing = true;
+        self.kernel = work.kernel;
+        self.base_kernel.clone_from(&self.kernel);
         self.replay.clear();
         self.ids = None;
         self.base = json!("unknown");
@@ -1345,6 +1465,7 @@ impl JournalRead {
         match work.base {
             Some(ComputeBase::Fresh { ids }) => {
                 self.base = json!("new");
+                self.base_kernel = work.base_kernel;
                 self.ids = Some(ids);
             }
             Some(ComputeBase::Journal { generation, bytes }) if self.generation == Some(generation) && bytes <= MAX_JOURNAL_BYTES => {
@@ -1355,6 +1476,7 @@ impl JournalRead {
                 }
                 self.base = prefix.base;
                 self.ids = prefix.ids;
+                self.base_kernel = prefix.base_kernel;
                 self.replay = prefix.replay;
             }
             _ => return,
@@ -1401,9 +1523,13 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             r.base = b.clone();
             r.generation = v.get("generation").and_then(Value::as_u64);
             r.ids = v.get("ids").and_then(Value::as_u64);
+            r.kernel = v.get("kernel").cloned();
+            r.base_kernel.clone_from(&r.kernel);
             r.replay.clear();
             r.recent.clear();
             running = None;
+        } else if let Some(kernel) = v.get("kernel") {
+            r.kernel = Some(kernel.clone()).filter(|kernel| !kernel.is_null());
         } else if let Some(id) = v.get("run") {
             let c = match v.get("params") {
                 Some(p) => json!({ "command": id, "params": p }),
@@ -1665,11 +1791,18 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             Some(ProcessExit::Signal(i32::try_from(n.get("number")?.as_i64()?).ok()?))
         });
     let class = if native.is_some() { "native exception" } else { "unclean exit" };
+    // The same command that ends the app on two kernels is two faults. One on solidcore keeps the
+    // signature it always had.
+    let route = j.kernel.as_ref().or_else(|| j.header.get("kernel")).and_then(|kernel| kernel.get("route")).and_then(Value::as_str);
+    let class = match route.filter(|route| *route != "all solidcore") {
+        Some(route) => format!("{class} on {route}"),
+        None => class.to_owned(),
+    };
     let (message, sig) = match exit {
         // The signature ignores digits in its second argument. Keep the status in the first
         // so two different exits in the same command do not get counted as the same report.
         Some(status) => (format!("{message} ({status})"), signature(&format!("{class} {status}"), &signature_text)),
-        None => (message, signature(class, &signature_text)),
+        None => (message, signature(&class, &signature_text)),
     };
     // A temporary state just for this report (the app's own is not set up yet).
     let state = State {
@@ -1683,6 +1816,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             full: true,
             generation: 0,
             last_doc: 0,
+            kernel: None,
             header: String::new(),
             running_at: None,
             phase: None,
@@ -1783,9 +1917,15 @@ fn from_journal(j: JournalRead) -> Extra {
     if let Some((what, ms)) = j.stuck {
         fields.insert("window_stuck".into(), json!({ "in": what, "ms": ms }));
     }
-    // The kernel the run that crashed had, not this run's.
-    if let Some(kernel) = j.header.get("kernel") {
+    // The kernel of the design it worked on, else the one the run that crashed had, not this run's.
+    if let Some(kernel) = j.kernel.as_ref().or_else(|| j.header.get("kernel")) {
         fields.insert("kernel".into(), kernel.clone());
+    }
+    // A command since the base, such as opening a design, put it on another.
+    if j.base_kernel != j.kernel
+        && let Some(kernel) = j.base_kernel.as_ref().or_else(|| j.header.get("kernel"))
+    {
+        fields.insert("base_kernel".into(), kernel.clone());
     }
     Extra {
         // A copy may have opened a file the live design never knew about. Its exact command
@@ -1886,8 +2026,8 @@ fn write_report(state: &State, kind: &str, p: Option<&Panic>, extra: Extra) -> O
             for (k, v) in extra.fields {
                 r.entry(k).or_insert(v);
             }
-            // Which kernel made the bodies (the crashed run's, from its journal, when it was an
-            // earlier run), so triage replays on the route the report names.
+            // Which kernel made the bodies (the design's own; the crashed run's, from its journal,
+            // when it was an earlier run), so triage replays on the route the report names.
             r.entry("kernel").or_insert_with(|| serde_json::to_value(solidcraft_kernel::kernel_route()).unwrap_or(Value::Null));
         }
         let bytes = serde_json::to_vec_pretty(&report).ok()?;

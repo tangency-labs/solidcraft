@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/leaning-walls-joined-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: two generated walls joined, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

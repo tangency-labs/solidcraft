@@ -297,7 +297,7 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, key: Key) {
     let (geometry_tx, geometry) = std::sync::mpsc::channel();
     let (command_tx, command) = std::sync::mpsc::channel();
     let wake = ctx.clone();
-    match std::thread::Builder::new().name("form-loop-preview".into()).spawn(move || {
+    match solidcraft_engine::kernel::kernel_thread("form-loop-preview").spawn(move || {
         let _permit = permit;
         let (curves, prepared) = compute(copy, parameters, &stopped);
         let _ = geometry_tx.send((curves, measure(&prepared, seed)));
@@ -368,7 +368,7 @@ pub(in crate::forms_prototype) fn wait_for_worker(app: &mut SolveApp) {
         crate::forms_prototype::wait_for_answer(&mut pending.geometry);
     }
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(in crate::forms_prototype) fn in_flight(app: &SolveApp) -> bool {
     let state = &app.forms_prototype.tools.loop_preview;
     state.waiting || state.pending.as_ref().is_some_and(|pending| !pending.finished)

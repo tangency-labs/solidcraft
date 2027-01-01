@@ -34,36 +34,40 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("boss")
         .contract(&BOSS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face; direction? (default: out of the face); diameter, height; hole_diameter?, hole_depth? (default: to the face); \
              draft? (angle), fillet? (root radius); ribs? (count), rib_thickness?, rib_length? (out from the wall), rib_offset? (below the top); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.lip", "Lip", crate::checked!("plastic.lip", lip)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("lip")
         .contract(&LIP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "face: [x,y,z] on the rim face of a shelled body; width, height; type?: lip|groove; gap? (groove clearance); side?: inside|outside (which rim edge); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.snap_fit", "Snap Fit", crate::checked!("plastic.snap_fit", snap_fit)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("snap_fit")
         .contract(&SNAP_FIT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face; direction? (default: out of the face); hook: [x,y,z] (the catch's direction); length, thickness, width, catch_depth, catch_length; \
              base_height? (extends the base below the face); new_body?: bool (make a separate body instead of joining); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.rest", "Rest", crate::checked!("plastic.rest", rest)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("rest")
         .contract(&REST_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face (the rest's centre); direction? (default: out of the face); width (round: the diameter); length? (a rectangle, along `along`); along?: [x,y,z]; \
              height; draft? (angle; default: the body's plastic rule); thickness? (wall of a hollow rest); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.manage_rules", "Manage Plastic Rules", crate::checked!("plastic.manage_rules", manage_rules))
         .at("PLASTIC", "SETUP")
         .icon("plastic_rule")
@@ -110,7 +114,12 @@ fn typed_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 
 fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plastic.manage_rules";
-    let name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or_else(|| bad(cmd, "`name` is required"))?.to_string();
+    let given = str_(p, "name");
+    let name = given
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.len() <= 128)
+        .ok_or_else(|| bad(cmd, crate::schema::plastic::rule_name_refusal(given)))?
+        .to_string();
     if bool_(p, "delete").unwrap_or(false) {
         let doc = s.doc_mut();
         let before = doc.plastic.rules.len();
@@ -142,7 +151,11 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(e) = expr(p, k) {
             // `Thickness` is the rule's own: check the others with it standing in.
             let probe = e.replace("Thickness", "(1 mm)");
+            // The text the rule was saved with in this field stays, given again too (#38118).
+            let saved = before.iter().find(|(at, _)| *at == k).map(|(_, old)| old.replace("Thickness", "(1 mm)"));
+            let kept = super::features::SavedValues::keep(&s.doc, saved.as_deref());
             check_expr(s, &probe, kind, cmd, k)?;
+            drop(kept);
             // A bare length is in the design's unit: `0.1` is `0.1 in` in an inch design.
             if let Some(slot) = rule.field_mut(k) {
                 *slot = s.doc.with_design_unit(&e, kind);
@@ -647,6 +660,36 @@ mod tests {
         }
     }
 
+    /// #11436: a lip on the rim of a tube cut at a slope of 20 degrees, whose edges are ellipses. In the
+    /// cut's plane the bore of radius 25 is an ellipse with half axes 25 / cos 20° and 25, and the
+    /// lip beside it has its length times 1.5 and π·1.5² more, 3 high: 750.9227 mm³. Made again from
+    /// the saved design it is the same.
+    #[test]
+    fn a_lip_on_a_tube_cut_at_a_slope_follows_its_ellipse() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 40, "body_name": "Tube"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 40, "operation": "cut"}));
+        let slope = 20f64.to_radians();
+        let (sin, cos) = slope.det_sin_cos();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 25], "x_dir": [cos, 0, sin], "y_dir": [0, 1, 0]}, "name": "Above"}));
+        run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [100, 100]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Above", "distance": 100, "operation": "cut"}));
+        let before = volume(&mut s);
+        run(&mut s, "plastic.lip", json!({"face": [-27.0, 0.0, 25.0 - 27.0 * sin / cos], "width": 1.5, "height": 3, "side": "inside"}));
+        let (a, b, n) = (25.0 / cos, 25.0, 2000);
+        let speed = |i: i32| (2.0 * PI * f64::from(i) / f64::from(n)).det_sin_cos();
+        let length: f64 = (0..n).map(speed).map(|(s, c)| ((a * s).det_powi(2) + (b * c).det_powi(2)).sqrt()).sum::<f64>() * 2.0 * PI / f64::from(n);
+        let want = (length * 1.5 + PI * 2.25) * 3.0;
+        assert!((want - 750.9227).abs() < 1e-4, "{want}");
+        for mut s in [Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), s] {
+            let after = volume(&mut s);
+            assert!((after - before - want).abs() < 1e-3, "{} vs {want}", after - before);
+            assert_eq!(s.model.state().bodies.len(), 1);
+            assert!(s.model.state().body("Tube").is_some_and(|b| b.body.validity().is_empty()));
+        }
+    }
+
     /// An outside lip on a shelled cylinder of radius 40 (#20625) left a body SMLib's check
     /// refused ("Edge endpoints within face domain"), so the next join failed. The join under
     /// the floor builds and adds its 20 × 10 × 1.
@@ -783,6 +826,37 @@ mod tests {
         p["fillet"] = json!(0);
         run(&mut b, "plastic.boss", p);
         assert!(rel(volume(&mut b) - 6400.0, PI * 9.0 * 5.0) < 1e-3, "{}", volume(&mut b));
+    }
+
+    /// A rule's name is 1 to 128 bytes once spaces at either end are dropped. A name over that says
+    /// how long it is and what the limit is.
+    #[test]
+    fn a_rule_name_over_the_limit_says_how_long_it_is() {
+        let mut s = Session::default();
+        for (name, bytes) in [("n".repeat(129), 129), ("é".repeat(65), 130), (format!("  {}  ", "n".repeat(200)), 200)] {
+            let error = s.execute("plastic.manage_rules", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains(&format!("is {bytes} bytes")) && error.contains("at most 128"), "{bytes} bytes: {error}");
+        }
+    }
+
+    /// A name that is empty, only spaces, or not text is still a name that was not given.
+    #[test]
+    fn an_empty_or_untextual_rule_name_is_still_required() {
+        let mut s = Session::default();
+        for name in [json!(""), json!("   "), json!(null), json!(true)] {
+            let error = s.execute("plastic.manage_rules", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains("`name` is required"), "{name}: {error}");
+        }
+    }
+
+    /// 128 bytes are taken, as 128 letters or as 64 letters of two bytes each.
+    #[test]
+    fn a_rule_name_of_128_bytes_is_taken() {
+        let mut s = Session::default();
+        for name in ["n".repeat(128), "é".repeat(64)] {
+            run(&mut s, "plastic.manage_rules", json!({"name": name}));
+            assert!(s.doc.plastic_rule(&name).is_some(), "{name}");
+        }
     }
 
     #[test]

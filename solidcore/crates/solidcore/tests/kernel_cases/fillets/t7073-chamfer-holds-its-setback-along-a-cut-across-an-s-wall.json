@@ -1,0 +1,150 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b73": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b73"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b75"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b75"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b78"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 23
+            },
+            {
+              "at": [],
+              "index": 24
+            },
+            {
+              "at": [],
+              "index": 25
+            },
+            {
+              "at": [],
+              "index": 26
+            },
+            {
+              "at": [],
+              "index": 27
+            }
+          ]
+        },
+        "kind": "chamfer",
+        "sizes": [
+          3.0,
+          3.0,
+          3.0,
+          3.0,
+          3.0
+        ],
+        "turn": "mitre"
+      }
+    }
+  ],
+  "case": "t7073-chamfer-holds-its-setback-along-a-cut-across-an-s-wall",
+  "expected": {
+    "body_count": 1,
+    "method": "Bound by hand from the operand (the body before the chamfer, V0 = 696551.457 mm3, rebuilt by the recipe without its last step). The chain's edge, 129.0 mm long, was sampled at 400 stations on the operand's faces (1 um chord); its wedge runs from 57.8 to 139.6 degrees. A chamfer with setback d = 3 on both faces at every station removes the section triangle (1/2) d^2 sin(wedge) along the edge, integral 529.3 mm3, corrected by the second-order terms (the edge's curvature, about 1/65 mm-1 to 1/50 mm-1, and the faces' bulge beyond the chord on the R5 and R10 fillets), bounded together at -7% to +5% (the same terms move the built band's own triangle integral by -2.2%). Removed volume in [492, 556] mm3, so V in [V0 - 556, V0 - 492]. The ends are trimmed by the side face of Extrude2 at a sharp vertex, where the section is under 3 mm2: less than 1 mm3 either way.",
+    "source": "analytic",
+    "sources": [
+      "https://tickets.solidcraft.io/t/7073"
+    ],
+    "volume_mm3": [
+      695995.5,
+      696059.5
+    ],
+    "what": "an equal 3 mm chamfer on the open S-shaped chain a 65 mm round cut leaves on a filleted spline wall holds its 3 mm setback on both faces all along (main builds one constant offset for the chain, so its setback runs 0.55 to 4.2 mm)"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 106,
+      "faces": 43,
+      "vertices": 65
+    }
+  },
+  "records": "t7073-chamfer-holds-its-setback-along-a-cut-across-an-s-wall.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b78"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": "t7073-chamfer-holds-its-setback-along-a-cut-across-an-s-wall an open equal-chamfer chain takes one wedge and constant offsets, so its setback runs 0.55 to 4.2 mm for 3 (T-7073)",
+    "measured": {
+      "area_mm2": 86427.06925105277,
+      "body_count": 1,
+      "edges": 105,
+      "faces": 42,
+      "vertices": 65,
+      "volume_mm3": 696108.8969608827
+    },
+    "refused_with": null,
+    "status": "fail"
+  },
+  "sources": [
+    "https://tickets.solidcraft.io/t/7073"
+  ],
+  "traced_ops": [
+    "extrude",
+    "tagged",
+    "blend_dropping",
+    "tagged",
+    "blend_dropping",
+    "tagged",
+    "blend_dropping",
+    "tagged",
+    "blend_dropping",
+    "tagged",
+    "blend_dropping",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "an equal 3 mm chamfer on the open S-shaped chain a 65 mm round cut leaves on a filleted spline wall holds its 3 mm setback on both faces all along (main builds one constant offset for the chain, so its setback runs 0.55 to 4.2 mm)",
+  "why_not": []
+}
