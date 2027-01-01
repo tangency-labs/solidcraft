@@ -198,6 +198,14 @@ fn hollow(at: f64) -> (Vec<V3>, Vec<Tri>) {
     (points, vec![[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
 }
 
+/// A bar 10 mm thick and 5 mm high with one of its upright edges at x = `at` in the plane y = 0,
+/// on the side of it that `to` says: left (1) or right (-1).
+fn bar(sides: u32, to: f64, at: f64) -> (Vec<V3>, Vec<Tri>) {
+    let (points, triangles) = cylinder(sides, 5.0, 5.0);
+    let moved = |[x, y, z]: V3| [to * (x - 5.0) + at, to * y, z];
+    (points.into_iter().map(moved).collect(), triangles)
+}
+
 /// The mesh turned inside out.
 fn inside_out((points, triangles): (Vec<V3>, Vec<Tri>)) -> (Vec<V3>, Vec<Tri>) {
     let turned = triangles.iter().map(|[a, b, c]| [*a, *c, *b]).collect();
@@ -275,6 +283,12 @@ fn solids_that_share_an_edge_are_not_closed_by_taking_facets_off_it() {
             together(&[plate, upper, cuboid([10.0, 10.0, 0.0], [20.0, 20.0, 1.0])]),
             4,
             false,
+        ),
+        (
+            "two bars of six sides",
+            together(&[bar(6, 1.0, 0.0), bar(6, -1.0, 0.0)]),
+            0,
+            true,
         ),
         (
             "a cube and a hollow in it",
@@ -509,10 +523,38 @@ fn repaired_parts(parts: &[(Vec<V3>, Vec<Tri>)]) -> Repaired {
 }
 
 #[test]
+fn round_solids_that_touch_along_a_line_are_still_closed() {
+    // Two cylinders side by side, and two bores, of 24 sides each. The edge they share can lose
+    // two facets: 0.367 mm³ of the 776.457 and 903.543 by hand, where the 24 sides leave out 8.9
+    // of the circles' 785.398. Exactly on one line, a millionth of a millimetre from it, and
+    // without a facet at the edge.
+    let left = || bar(24, 1.0, 0.0);
+    let block = || cuboid([-12.0, -7.0, 0.0], [12.0, 7.0, 5.0]);
+    for (name, parts, volume) in [
+        ("cylinders", vec![left(), bar(24, -1.0, 0.0)], 776.0897),
+        ("a hair apart", vec![left(), bar(24, -1.0, 1e-6)], 776.0897),
+        (
+            "a facet missing",
+            vec![left(), without(bar(24, -1.0, 0.0), 26)],
+            776.0897,
+        ),
+        (
+            "bores",
+            vec![block(), inside_out(left()), inside_out(bar(24, -1.0, 0.0))],
+            903.9103,
+        ),
+    ] {
+        let r = repaired_parts(&parts);
+        assert!(r.report.closed(), "{name}: {:?}", r.report);
+        assert_solid(&r, volume, 1e-3);
+    }
+}
+
+#[test]
 fn facets_round_an_edge_are_read_in_order_without_the_walls() {
     // Facets on the edge from corner 0 to corner 1, by where their third corner lies round it
     // and whether they run from 0 to 1.
-    let read = |facets: &[([f64; 2], bool)]| {
+    let read = |facets: &[([f64; 2], bool)]| -> Option<Vec<(usize, bool)>> {
         let mut points = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 10.0]];
         let mut on = Vec::new();
         for (number, ([x, y], forth)) in facets.iter().enumerate() {
@@ -520,7 +562,8 @@ fn facets_round_an_edge_are_read_in_order_without_the_walls() {
             points.push([*x, *y, 3.0]);
             on.push((number, if *forth { [0, 1, c] } else { [1, 0, c] }));
         }
-        round_edge(&points, (0, 1), &on)
+        let round = round_edge(&points, (0, 1), &on)?;
+        Some(round.iter().map(|(n, way, _)| (*n, *way)).collect())
     };
     let (east, north, west, south) = ([10.0, 0.0], [0.0, 10.0], [-10.0, 0.0], [0.0, -10.0]);
     assert_eq!(
