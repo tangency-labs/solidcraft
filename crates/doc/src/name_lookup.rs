@@ -140,18 +140,21 @@ impl BodyEdges {
 
 /// The point that stands on `b` for the edge `hit`, found by its name for a pick at `near`: the hit's
 /// own, but never a corner of that edge. A change can leave the old point where two edges meet, and
-/// there it picks either (#38231), so the edge's middle stands for it.
-pub(crate) fn off_corners(b: &ModelBody, hit: &EdgeHit, near: Vec3) -> Vec3 {
+/// there it picks either (#38231), so the edge's middle stands for it. An edge between two faces gets
+/// its middle only with `between_faces` (#45351).
+pub(crate) fn off_corners(b: &ModelBody, hit: &EdgeHit, near: Vec3, between_faces: bool) -> Vec3 {
     let topology = b.body.topology();
-    // Only a free edge: at a seam's end the point stands for the free edge it meets there.
+    // Not a seam, whose uses are all on one face: at its end the point stands for the free edge it
+    // meets there.
     let free = topology.edge_uses(hit.edge).into_iter().flatten().count() == 1;
+    let own = free || (between_faces && topology.edge_faces(hit.edge).len() > 1);
     // A closed edge's ends are its seam, which no other edge of it meets.
     let open = || {
         let ends = topology.edge_vertices(hit.edge);
         ends.and_then(|[first, last]| Some(b.body.vertex_point(first as usize)?.dist(b.body.vertex_point(last as usize)?)))
             .is_some_and(|apart| apart > pick_reach(b))
     };
-    if hit.on_point && free && open() && !clear_of_ends(b, hit.edge, near) {
+    if hit.on_point && own && open() && !clear_of_ends(b, hit.edge, near) {
         return LookupEdges::of(b).middle(hit.edge).unwrap_or(hit.point);
     }
     hit.point
@@ -1482,6 +1485,20 @@ pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
     numbered.then_some(whole)
 }
 
+/// The B-rep's edges between the two faces the saved edge name `name` holds, each face answering
+/// exactly (see [`exactly`]): the edge, or what later features cut it into. None for a numbered name
+/// (`~k`), which already names one of several edges ([`resuffixed_edge`] reads those), and on a mesh.
+pub(crate) fn edges_between_named_faces(b: &ModelBody, name: &str) -> Vec<usize> {
+    if b.body.is_mesh() || strip_edge_number(name).len() != name.len() {
+        return Vec::new();
+    }
+    let faces = naming::names(b);
+    let topology = b.body.topology();
+    let read = WantedEdge::read(name);
+    let between = |i: &usize| topology.edge_face_pair(*i).is_some_and(|[p, q]| read.matches(&faces, p as usize, q as usize).is_some_and(exactly));
+    (0..topology.edge_count()).filter(between).collect()
+}
+
 /// The names of the faces edge name `name` separates, as they are written now: a name in the older
 /// form can hold the bar of an edge inside a face's name.
 fn sides_of_edge(name: &str) -> Vec<String> {
@@ -1548,21 +1565,8 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
-    // A numbered name (`~k`) already names one of several edges: [`resuffixed_edge`] reads those.
-    if strip_edge_number(name).len() != name.len() {
-        return None;
-    }
-    let faces = naming::names(b);
     let topology = b.body.topology();
-    // The B-rep's edges between the name's faces, each face answering exactly (see [`exactly`]).
-    let read = WantedEdge::read(name);
-    let mut cands: Vec<usize> = Vec::new();
-    for i in 0..topology.edge_count() {
-        let Some([p, q]) = topology.edge_face_pair(i) else { continue };
-        if read.matches(&faces, p as usize, q as usize).is_some_and(exactly) {
-            cands.push(i);
-        }
-    }
+    let cands = edges_between_named_faces(b, name);
     let reach = pick_reach(b);
     let on_curve = |i: usize| solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach);
     // Exact face names identify the complete chain even when a parameter edit moves it
@@ -4465,6 +4469,8 @@ fn split_face_piece(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
 /// split into two or more pieces on `body`) that `p` lies on, else the nearest of them when they
 /// are flat and on one plane; the face and the point on it. A joint on a linked part's face that a
 /// cut in that part splits stands on the piece holding its origin, or on the face's plane (#32313).
+/// On a round wall cut along its axis, where the cut took the point, it stands on the nearest piece
+/// ([`one_round_wall`]).
 pub(crate) fn split_face_piece_on(body: &ModelBody, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
     if !p.is_finite() {
         return None;
@@ -4473,7 +4479,31 @@ pub(crate) fn split_face_piece_on(body: &ModelBody, name: &str, p: Vec3) -> Opti
     if pieces.is_empty() {
         return None;
     }
-    piece_for_point(body, pieces, p).map(|(face, point, _)| (face, point))
+    if let Some((face, point, _)) = piece_for_point(body, pieces.clone(), p) {
+        return Some((face, point));
+    }
+    if !one_round_wall(body, &pieces) {
+        return None;
+    }
+    let face = nearest_piece(body, &pieces, p)?;
+    let point = body.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?.to.into();
+    Some((face, point))
+}
+
+/// Whether `pieces` (faces of `b`) are one cylinder cut along its axis (a keyway, a slot): of one
+/// radius, all between the same two ends. Any of them then gives the same axis and the same ends.
+/// Pieces of a wall a groove runs round end at other heights, so none of them stands for the others.
+fn one_round_wall(b: &ModelBody, pieces: &[usize]) -> bool {
+    let tolerance = (b.body.size() * 1e-9).max(1e-6);
+    let wall = |&face: &usize| {
+        let c = solidcraft_kernel::cylinder_between_rims(&b.body, face)?;
+        Some((c.axis_point + c.axis * c.start, c.axis_point + c.axis * c.end, c.radius))
+    };
+    let Some((start, end, radius)) = pieces.first().and_then(wall) else { return false };
+    let near = |p: Vec3, q: Vec3| p.dist(q) <= tolerance;
+    pieces.iter().all(|face| {
+        wall(face).is_some_and(|(s, e, r)| (r - radius).abs() <= tolerance && ((near(s, start) && near(e, end)) || (near(s, end) && near(e, start))))
+    })
 }
 
 /// The faces of `body` that are pieces of the face named `name` (the whole face's name), when

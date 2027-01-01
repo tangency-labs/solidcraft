@@ -202,7 +202,8 @@ pub struct NameCell {
     /// The body this one is a moved copy of (its names are that body's).
     copy_of: Option<Arc<ModelBody>>,
     /// The motion from that body, where it is known.
-    copy_moved: Option<crate::Mat>,
+    /// Share the matrix across timeline snapshots. An unknown motion differs from a known identity.
+    copy_moved: Option<Arc<crate::Mat>>,
     /// How deep the chain of features that named it is, for names taken from a saved model
     /// (which has no origin): see [`NameCell::depth`].
     saved_depth: Option<usize>,
@@ -259,17 +260,17 @@ impl NameCell {
     }
     /// These names of a copy, which its source moved by `m` is.
     pub(crate) fn moved_by(mut self, m: &crate::Mat) -> Self {
-        self.copy_moved = Some(*m);
+        self.copy_moved = Some(Arc::new(*m));
         self
     }
     /// These names of a copy, moved from its source as the copy named by `before` was.
     pub(crate) fn moved_as(mut self, before: &NameCell) -> Self {
-        self.copy_moved = before.copy_moved;
+        self.copy_moved.clone_from(&before.copy_moved);
         self
     }
     /// The body this one is a moved copy of, with the motion from it.
     pub(crate) fn moved_source(&self) -> Option<(&ModelBody, &crate::Mat)> {
-        Some((self.copy_of.as_deref()?, self.copy_moved.as_ref()?))
+        Some((self.copy_of.as_deref()?, self.copy_moved.as_deref()?))
     }
     /// The body whose names a moved copy has.
     pub(crate) fn copied(&self) -> Option<&ModelBody> {
@@ -349,7 +350,7 @@ impl NameCell {
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
         cell.copy_of = self.copy_of.clone();
-        cell.copy_moved = self.copy_moved;
+        cell.copy_moved = self.copy_moved.clone();
         cell.saved_depth = self.saved_depth;
         cell.chain = self.chain;
         cell
@@ -2777,6 +2778,27 @@ mod tests {
     fn same_hit(a: &FaceHit, b: &FaceHit) {
         assert_eq!((a.body, a.face, a.point), (b.body, b.face, b.point));
         assert_eq!((a.verified, a.on_point), (b.verified, b.on_point));
+    }
+
+    #[test]
+    fn copied_names_share_the_exact_motion_across_snapshots_and_renames() {
+        let body = ModelBody::new("Box".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
+        let unknown = NameCell::same(&body);
+        assert!(unknown.moved_source().is_none());
+        let mut shifted = crate::IDENTITY;
+        shifted[3][0] = 12.5;
+        shifted[3][1] = -0.0;
+        for motion in [crate::IDENTITY, shifted] {
+            let names = unknown.clone().moved_by(&motion);
+            let (_, original) = names.moved_source().unwrap();
+            assert_eq!(original.map(|col| col.map(f64::to_bits)), motion.map(|col| col.map(f64::to_bits)));
+            for snapshot in [names.clone(), names.renamed("Box", "Plate"), unknown.clone().moved_as(&names)] {
+                let (source, kept) = snapshot.moved_source().unwrap();
+                assert_eq!(source.name, "Box");
+                assert!(std::ptr::eq(original, kept));
+            }
+        }
+        assert!(unknown.moved_source().is_none());
     }
 
     #[test]

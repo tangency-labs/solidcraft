@@ -5309,7 +5309,7 @@ fn a_seam_can_refuse(refused: &Error) -> bool {
             class: solidcore::error::ErrorKind::Unsupported,
             ..
         } => false,
-        Error::NotSolid | Error::NotSolidBecause(_) => true,
+        Error::NotSolid | Error::NotSolidBecause(..) => true,
         Error::TooLarge { why, .. } => matches!(
             why,
             None | Some(
@@ -5958,7 +5958,7 @@ fn blend_impl_tried(
                 && (refused.is_generic_kernel_failure()
                     || matches!(
                         refused,
-                        Error::BlendFailed { .. } | Error::NotSolidBecause(_) | Error::NotSolid
+                        Error::BlendFailed { .. } | Error::NotSolidBecause(..) | Error::NotSolid
                     )) =>
         {
             // the refusal stands as it was, its failure code too, where the question itself failed
@@ -7421,7 +7421,10 @@ fn apart_at_a_corner(e: &Error) -> bool {
             class: solidcore::error::ErrorKind::CornerEdgesNotComputed,
             ..
         } | Error::NotSolid
-            | Error::NotSolidBecause(crate::SolidTest::PointersInvalid | crate::SolidTest::Invalid)
+            | Error::NotSolidBecause(
+                crate::SolidTest::PointersInvalid | crate::SolidTest::Invalid,
+                _
+            )
     )
 }
 
@@ -8433,7 +8436,7 @@ fn blend_routes(
         // valid body (its pointer check failing): built again with an End across a notch split
         // along the notch's line, each part of its cap on its own face. Only here, so that a
         // round the first construction builds keeps its result.
-        Err(refused @ Error::NotSolidBecause(crate::SolidTest::PointersInvalid))
+        Err(refused @ Error::NotSolidBecause(crate::SolidTest::PointersInvalid, _))
             if kind == Blend::Round && split == SplitEnds::No =>
         {
             let note = crate::session::note();
@@ -20767,7 +20770,7 @@ fn fillet_variable_once(
                                         error,
                                         Error::BlendFailed { .. }
                                             | Error::NotSolid
-                                            | Error::NotSolidBecause(_)
+                                            | Error::NotSolidBecause(..)
                                     ) =>
                             {
                                 closing

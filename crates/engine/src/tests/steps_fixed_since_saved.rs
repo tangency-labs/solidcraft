@@ -54,3 +54,26 @@ fn a_notched_post_0_70_0_rounded_on_both_stretches_has_one_round_when_the_step_r
     let now = measured(&mut s, "volume_mm3");
     assert!(is(now, 631.418_593, 13), "the rebuild: {now:?}");
 }
+
+/// `square-side-past-its-corner-0.76.0.sc`, saved by SolidCraft 0.76.0, extrudes by 5 a square of
+/// side 10 whose top side ends on its left side, 0.00003 short of the left side's end (#44850).
+/// SolidCraft 0.76.0 joined the two ends and put the corner between them, at (0, 10.000015): the
+/// design holds a block of (100 + 10 × 0.000015 / 2) × 5 = 500.000375 mm³. The corner now is
+/// where the top side ends on the left one, and the block is the square's, 10 × 10 × 5 = 500 mm³.
+/// That is within the saved block's tolerance of it: the design is first shown as saved, then the
+/// rebuild takes its place and nothing is said. Extruded 6 deep, the block is 10 × 10 × 6 = 600 mm³.
+#[test]
+fn a_square_0_76_0_whose_side_runs_past_its_corner_is_rebuilt_as_the_square() {
+    let mut s = opened("square-side-past-its-corner-0.76.0.sc");
+    let is = |(volume, faces): (f64, u64), want: f64| rel(volume, want) < 1e-9 && faces == 6;
+    let shown = measured(&mut s, "volume_mm3");
+    assert!(is(shown, 500.000375), "shown as 0.76.0 saved it: {shown:?}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let now = measured(&mut s, "volume_mm3");
+    assert!(is(now, 500.0), "the rebuild: {now:?}");
+    run(&mut s, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": "6"}}));
+    let deeper = measured(&mut s, "volume_mm3");
+    assert!(is(deeper, 600.0), "6 deep: {deeper:?}");
+}

@@ -17,6 +17,8 @@ mod state_steps;
 pub use state_steps::BodyStep;
 #[path = "eval_plane_trim.rs"]
 mod plane_trim;
+#[path = "eval_step_solves.rs"]
+mod step_solves;
 
 pub(crate) use placed_mesh::MeshCell;
 use placed_mesh::MeshRead;
@@ -1863,8 +1865,8 @@ fn check_feature_body(body: &Body) -> kernel::Result<()> {
 }
 
 thread_local! {
-    /// Whether a chamfer refused on this thread has its refusal thrown away ([`RefusalUnread`]).
-    static REFUSAL_UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What becomes of the refusal of a chamfer made on this thread ([`RefusalUnread`]).
+    static REFUSAL_READ: std::cell::Cell<RefusalRead> = const { std::cell::Cell::new(RefusalRead::Told) };
 }
 
 #[cfg(test)]
@@ -1873,27 +1875,49 @@ thread_local! {
     static CHAMFER_FIT_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What becomes of a chamfer's refusal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefusalRead {
+    /// It is the feature's.
+    Told,
+    /// Another way follows, and a note quotes the refusal at most.
+    Quoted,
+    /// Another way follows, and the refusal is thrown away.
+    Never,
+}
+
 /// While it lives, a chamfer that fails on this thread fails without the search for the largest
 /// size that fits: up to 22 more chamfers of the same edges, built only to word the refusal. For a
 /// try whose refusal nobody reads, because another way follows it.
-struct RefusalUnread(bool);
+struct RefusalUnread(RefusalRead);
 
 impl RefusalUnread {
     fn new() -> Self {
-        Self(REFUSAL_UNREAD.replace(true))
+        Self::at(RefusalRead::Never)
+    }
+
+    /// For a try whose refusal a note may quote: refused as too large, the chamfer says so without
+    /// the search, as the kernel worded it; failed inside the blend, only the search can say so.
+    fn quoted() -> Self {
+        Self::at(RefusalRead::Quoted)
+    }
+
+    fn at(read: RefusalRead) -> Self {
+        Self(REFUSAL_READ.replace(read))
     }
 }
 
 impl Drop for RefusalUnread {
     fn drop(&mut self) {
-        REFUSAL_UNREAD.set(self.0);
+        REFUSAL_READ.set(self.0);
     }
 }
 
-/// Whether a chamfer that fails now looks for the largest size that fits, to name it in its
-/// refusal: not with validation off, nor where the refusal is thrown away ([`RefusalUnread`]).
+/// Whether a chamfer refused as too large now looks for the largest size that fits, to name it in
+/// its refusal: not with validation off, nor where the refusal isn't the feature's
+/// ([`RefusalUnread`]).
 fn refusal_names_fit() -> bool {
-    EVAL_VALIDATION.get() != kernel::Validation::Off && !REFUSAL_UNREAD.get()
+    EVAL_VALIDATION.get() != kernel::Validation::Off && REFUSAL_READ.get() == RefusalRead::Told
 }
 
 /// Runs `f`, chamfers tried to name a size, at the design's own rigor, also in the certified run
@@ -5790,6 +5814,8 @@ pub struct Model {
     heal_off: bool,
     /// Inputs proven to describe placement-independent geometry, and the state they produced.
     placement_inputs: Option<placement_reuse::Inputs>,
+    /// The joint solves of the last evaluation's timeline with captured positions, for the next.
+    step_solves: Option<Arc<step_solves::StepSolves>>,
     /// All evaluated features use supported local inputs; computed with the existing owner index.
     placement_local: bool,
     /// What each feature changed of the bodies in the last evaluation's proof that it was
@@ -6410,7 +6436,7 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // could take both layers along the entire hem (#41841).
         "hem-cut-keeps-both-layers-41841".hash(&mut h);
     }
-    if let FeatureKind::SheetContour { orientation, .. } = &f.kind {
+    if let FeatureKind::SheetContour { orientation, sketch, curves, .. } = &f.kind {
         // Saved contour flanges predating a chain that runs the same way in whatever order its
         // curves were picked rebuild once, so a design that comes out differently says so.
         "sheet-contour-chain-as-drawn".hash(&mut h);
@@ -6418,6 +6444,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             // At zero depth a saved arc could carry the sheet past its axis (#42981).
             // Recheck it once on open, as no kernel family covers the profile check.
             "sheet-contour-side1-arc-radius-42981".hash(&mut h);
+        }
+        // Only two lines meet at a bend. A saved flange with a line too short for its bends, which
+        // ran through each other (#44468), is refused now: the ones with a bend are checked once,
+        // and such a design keeps its saved body and says so.
+        let drawn = doc.feature(sketch.0).and_then(|s| match &s.kind {
+            FeatureKind::Sketch { sketch, .. } => Some(sketch),
+            _ => None,
+        });
+        let is_line = |id: &str| {
+            drawn.is_none_or(|sk| sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_none_or(|c| matches!(c.kind, CurveKind::Line { .. })))
+        };
+        if curves.iter().filter(|id| is_line(id.as_str())).nth(1).is_some() {
+            "sheet-contour-line-shorter-than-its-bends-44468".hash(&mut h);
         }
     }
     if matches!(f.kind, FeatureKind::SheetFlange { profile: Some(_), .. }) {
@@ -14920,6 +14959,10 @@ impl Model {
         let mut checks = overlap::Checks::new(validation);
         let has_capture = doc.has_capture_position_timeline();
         let mut stepper = CaptureStepper::new(doc, &base_vals);
+        let last_solves = self.step_solves.take();
+        if let Some(stepper) = stepper.as_mut().filter(|_| !self.no_cache) {
+            stepper.follow_solves(last_solves, &state);
+        }
         let mut resolved_joints: BTreeMap<u64, crate::CapturedJoint> = BTreeMap::new();
         let mut start = 0;
         let mut back: Option<overlap::Refused> = None;
@@ -14981,6 +15024,7 @@ impl Model {
                 // no longer holds what the feature was built from (see `replay`).
                 before_states.insert(f.id, state.clone());
                 if let Some(s) = stepper.as_mut() {
+                    s.reach(&state);
                     s.flush_for_feature(f, &state);
                 }
                 let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
@@ -16034,6 +16078,7 @@ impl Model {
                         // A window opening the design can show what is built so far.
                         watched.offer_with(i + 1, || {
                             if let Some(s) = stepper.as_mut() {
+                                s.reach(&state);
                                 s.flush(&state);
                             }
                             let preview_doc = stepper.as_ref().map_or(doc, CaptureStepper::doc);
@@ -16241,6 +16286,7 @@ impl Model {
         self.last_recomputed = recomputed;
         self.recomputed += recomputed;
         self.last_restored = restored;
+        self.step_solves = stepper.as_mut().and_then(|s| s.take_solves(&state));
         self.resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&state)).unwrap_or_default();
         self.resolved_joints = resolved_joints;
     }
@@ -16262,6 +16308,10 @@ fn bodies_changed(a: &ModelState, b: &ModelState) -> bool {
         || a.bodies.iter().zip(&b.bodies).any(|(x, y)| x.name != y.name || x.component != y.component || !x.body.same_shape(&y.body))
 }
 
+/// Solves the joints of `d` on `state`. Returns whether every joint was resolved, and whether the
+/// same solve comes to the same again: not one cut short, nor one that placed copies of linked parts,
+/// which [`step_solves`] does not note.
+///
 /// `stood`: in a design with welds, where the joints last had every occurrence, kept up to date.
 fn solve_step_joints_with(
     d: &mut Document,
@@ -16269,13 +16319,13 @@ fn solve_step_joints_with(
     has_base_joints: bool,
     moved_occs: &std::collections::BTreeSet<u64>,
     stood: &mut Option<BTreeMap<u64, Mat>>,
-) -> bool {
+) -> (bool, bool) {
     if !d.assembly.joints.iter().any(|j| !j.suppressed) {
         // No joint to put a part back: every move so far is kept.
         if let Some(stood) = stood {
             *stood = crate::joints::worlds_by_id(d);
         }
-        return true;
+        return (true, true);
     }
     #[cfg(test)]
     cost_tests::count(|c| c.step_joint_solves += 1);
@@ -16287,6 +16337,7 @@ fn solve_step_joints_with(
         None => crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement),
     };
     let all_resolved = sol.errors.is_empty();
+    let repeatable = sol.placed.is_empty() && !sol.loop_work_ran_out && !crate::name_lookup::lookup_stopped();
     // Before the captured moves below are kept: a part they keep where its joints do not have it
     // is still put back in the next solve, and must not take what is welded to it along then.
     if let Some(stood) = stood {
@@ -16301,7 +16352,7 @@ fn solve_step_joints_with(
     if !sol.world.is_empty() || !sol.values.is_empty() {
         d.apply_joint_solution(&sol);
     }
-    all_resolved
+    (all_resolved, repeatable)
 }
 
 /// The occurrences that `doc`'s active rigid joints and rigid groups join, directly or through
@@ -16531,6 +16582,9 @@ pub(super) struct CaptureStepper {
     /// Joints held from a marker later in the timeline (`Joint::starts_at`): by marker, its index
     /// in the timeline and the joints it starts. They are left out of the solve until then.
     late: Vec<(u64, usize, Vec<u64>)>,
+    /// The last evaluation's solves, followed while this one's are the same (`None`: every one is
+    /// solved).
+    follower: Option<step_solves::Follower>,
 }
 
 /// What a joint side on a plane or axis reads, as [`CaptureStepper::new`] notes it.
@@ -16772,8 +16826,30 @@ impl CaptureStepper {
                 joints_dirty: has_active_joints,
                 all_joints_resolved: !has_active_joints,
                 late,
+                follower: None,
             }
         })
+    }
+
+    /// Follow the solves `last` kept, on a timeline that starts from the empty state `first`, and
+    /// keep this one's. The evaluation then says which state it has reached ([`Self::reach`]).
+    fn follow_solves(&mut self, last: Option<Arc<step_solves::StepSolves>>, first: &Arc<ModelState>) {
+        if self.has_active_joints {
+            self.follower = step_solves::Follower::new(last, &self.doc, &self.moved_occs, &self.late, first);
+        }
+    }
+
+    fn reach(&mut self, state: &Arc<ModelState>) {
+        if let Some(follower) = self.follower.as_mut() {
+            follower.reach(state);
+        }
+    }
+
+    /// The solves kept for the next evaluation, after the last of them on `state`.
+    fn take_solves(&mut self, state: &Arc<ModelState>) -> Option<Arc<step_solves::StepSolves>> {
+        self.reach(state);
+        self.flush(state);
+        self.follower.take().map(step_solves::Follower::finish)
     }
 
     /// The late joints a marker starts join the solve from it on.
@@ -16793,7 +16869,18 @@ impl CaptureStepper {
             return;
         }
         self.joints_dirty = false;
-        self.all_joints_resolved = solve_step_joints_with(&mut self.doc, state, self.has_base_joints, &self.moved_occs, &mut self.stood);
+        if let Some(resolved) = self.follower.as_mut().and_then(|follower| follower.follow(&mut self.doc, state)) {
+            self.all_joints_resolved = resolved;
+            return;
+        }
+        let before = self.follower.as_ref().and_then(|follower| follower.before(&self.doc));
+        let ((resolved, repeatable), read_parameters) = crate::params::reads_named_inputs(|| {
+            solve_step_joints_with(&mut self.doc, state, self.has_base_joints, &self.moved_occs, &mut self.stood)
+        });
+        self.all_joints_resolved = resolved;
+        if let (Some(follower), Some(before)) = (self.follower.as_mut(), before) {
+            follower.solved(state, &before, &self.doc, repeatable.then_some(step_solves::Solved { resolved, read_parameters }));
+        }
     }
 
     pub(super) fn flush_for_feature(&mut self, f: &Feature, state: &ModelState) {
@@ -16814,6 +16901,7 @@ impl CaptureStepper {
             // `apply_capture_position_step` composes deltas onto `doc.occurrences`, so any
             // pending joint solve from earlier geometry must land before applying the capture.
             self.flush(before);
+            let places = self.follower.as_ref().and_then(|follower| follower.before(&self.doc));
             let _ = self.doc.apply_capture_position_step(vals, moves);
             for cj in joints {
                 let resolved = crate::assembly::eval_captured_joint(&self.doc, vals, cj).unwrap_or_else(|_| cj.clone());
@@ -16830,6 +16918,9 @@ impl CaptureStepper {
                     }
                 }
                 resolved_joints.insert(resolved.joint, resolved);
+            }
+            if let (Some(follower), Some(places)) = (self.follower.as_mut(), places) {
+                follower.captured(f.id, &places, &self.doc);
             }
             if self.has_active_joints {
                 self.joints_dirty = true;
@@ -16897,6 +16988,8 @@ impl CaptureStepper {
         joints_dirty: bool,
         all_joints_resolved: bool,
     ) {
+        // The steps kept so far include ones that are made again now.
+        self.follower = None;
         // Going back to feature `start`: the late joints of the markers from there on wait again.
         for (_, at, ids) in &self.late {
             for j in self.doc.assembly.joints.iter_mut().filter(|j| ids.contains(&j.id)) {
@@ -43091,7 +43184,8 @@ fn off_its_face(st: &ModelState, bi: usize, face: usize, at: Vec3, n: Vec3, off:
 /// follows this fast run ([`kernel::rigor::CertifiedRetry`]): the proofs may build the chamfer
 /// the fast run failed (#25210), and a refusal as too large would end the feature without that
 /// run. A fast run's search for the distance that fits is worded by its rigor, so its refusal is
-/// not the feature's final one either way.
+/// not the feature's final one either way. Asked also where the failure is thrown away
+/// ([`RefusalUnread`]): another way that follows it may be refused as too large (#44307).
 fn fit_left_to_certified_run() -> bool {
     if kernel::rigor::rigor() != kernel::rigor::Rigor::Fast {
         return false;
@@ -43136,8 +43230,8 @@ fn chamfer_with(
             // the blend as an operation instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
             // read from the wrapper's error, never from the words (#25053).
-            Err(e) if e.wrapper_operation_failed() && refusal_names_fit() => {
-                if fit_left_to_certified_run() {
+            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                if fit_left_to_certified_run() || REFUSAL_READ.get() == RefusalRead::Never {
                     return Err(e.into());
                 }
                 match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
@@ -43208,7 +43302,7 @@ fn chamfer_with(
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
             Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
-            Err(kernel::KernelError::TooLarge(why)) if !REFUSAL_UNREAD.get() => {
+            Err(kernel::KernelError::TooLarge(why)) if REFUSAL_READ.get() == RefusalRead::Told => {
                 let hint = kernel::named_fit(&why);
                 return Err(with_largest_fit(why, "distance", || chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, hint))).into());
             }
@@ -43216,8 +43310,8 @@ fn chamfer_with(
             // (a window's rim in a wall thinner than the chamfer) can fail inside the blend,
             // naming no size (#12906). Where a smaller distance builds, it is refused as
             // too large naming that distance; where none does, the failure stands.
-            Err(e) if e.wrapper_operation_failed() && refusal_names_fit() => {
-                if fit_left_to_certified_run() {
+            Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                if fit_left_to_certified_run() || REFUSAL_READ.get() == RefusalRead::Never {
                     return Err(e.into());
                 }
                 match chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, None)) {
@@ -44071,7 +44165,7 @@ fn eval_feature_on_any(
     // shallow, as the one above.)
     let extending = matches!(&f.kind, FeatureKind::SurfaceFillet { extend: true, .. } | FeatureKind::SurfaceChamfer { extend: true, .. });
     let before_every_side = extending.then(|| (st.clone(), warning.clone()));
-    let sides = surface::SeamSides::new(kernel::ShortSides::Every);
+    let sides = if extending { surface::SeamSides::then_the_nearest() } else { surface::SeamSides::new(kernel::ShortSides::Every) };
     // A rib's step beside a hole's edge stays where it is found wherever the rib builds with it,
     // and goes off the edge only where it does not (#43908). (The snapshot is shallow, as above.)
     let ribs = matches!(&f.kind, FeatureKind::Rib { .. } | FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. });
@@ -45726,62 +45820,26 @@ fn eval_feature_kind(
             });
             Ok(())
         }
-        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, operation, remove_tools } => {
+        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, cell_sides, operation, remove_tools } => {
             let resolved_tools = resolve_body_inputs(doc, st, f, tools, tool_features, warning)?;
             if resolved_tools.is_empty() || resolved_tools.len() + planes.len() > 64 || cells.is_empty() || cells.len() > 1000 {
                 return Err(DocError::Invalid("Boundary Fill needs 1…64 tool bodies and 1…1000 cells".into()));
             }
-            // The cell points are in the frame of the first tool, where they were picked, so they
-            // move with that tool's part. The other tools and the planes are brought into it, and
-            // the cells come back to the feature's own frame: the one captured when the fill was
-            // made of another component's tools or planes, so it moves with its component (#27764).
-            let frames = crate::frame_source::FillFrames::of(doc, st, f);
-            let frame = frames.cells;
-            let placed = |b: &ModelBody| {
-                if doc.model_body_component(b) == f.component {
-                    doc.model_body_offset(b).map_or(frames.own, |offset| crate::mat_mul(&frames.own, offset))
-                } else {
-                    body_world(doc, b)
-                }
-            };
-            let base = resolved_tools.first().and_then(|t| st.body(t)).map_or(frame, placed);
-            let inverse = crate::mat_inverse(&base).ok_or_else(|| DocError::Invalid("the first tool's placement cannot be inverted".into()))?;
-            let back = crate::mat_inverse(&frame)
-                .map(|m| crate::mat_mul(&m, &base))
-                .ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
-            let tb: Vec<ModelBody> = resolved_tools
-                .iter()
-                .map(|t| {
-                    let b = st.body(t).ok_or_else(|| DocError::Unknown(format!("body `{t}`")))?;
-                    let world = placed(b);
-                    let moved = if world == base { crate::IDENTITY } else { crate::mat_mul(&inverse, &world) };
-                    st.body_in_frame(b, &moved).map_err(|e| DocError::Invalid(format!("body `{t}` cannot be moved into the frame: {e}")))
-                })
-                .collect::<Result<_>>()?;
-            // This construction combines solid interiors; open sheets do not define one.
-            if tb.iter().any(|b| b.body.is_mesh() || b.body.is_surface()) {
-                return Err(DocError::Invalid("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported".into()));
-            }
+            let inputs = crate::fill_cells::FillInputs::of(doc, vals, st, f, resolved_tools.clone(), planes)?;
+            let (tb, back) = (&inputs.tools, inputs.back);
             // A plane tool cuts space like an infinite plane: a cell lies on the side of it its point
             // is on. The region a plane and the bodies close off may hold no body at all (the
             // bore of an open tube), so with planes the cells are cut from a box (exact) that
             // covers every tool and cell point with a margin; a cell that reaches that box is
             // not enclosed.
-            let mut cut_planes: Vec<Plane> = Vec::new();
-            for pr in planes {
-                // A construction plane of another component is stored in that component's frame.
-                let pl = doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, pr)?, 0, f.component, Some(&*st))?;
-                let from = frames.plane(doc, f.component, pr);
-                cut_planes.push(if base == from { pl } else { placed_plane(&crate::mat_mul(&inverse, &from), &pl)? });
-            }
             let universe = match cells.first() {
-                Some(first) if !cut_planes.is_empty() => {
+                Some(first) if !inputs.planes.is_empty() => {
                     let (mut lo, mut hi) = (first.0, first.0);
                     for c in cells {
                         lo = lo.min(c.0);
                         hi = hi.max(c.0);
                     }
-                    for b in &tb {
+                    for b in tb {
                         let bb = b.body.exact_bounds()?;
                         lo = lo.min(bb.min);
                         hi = hi.max(bb.max);
@@ -45794,23 +45852,33 @@ fn eval_feature_kind(
             };
             let mut made = Vec::new();
             for p in cells {
-                // The cell: inside the tools that hold the point, outside the others.
-                let inside: Vec<bool> = tb
-                    .iter()
-                    .map(|b| match b.body.classify_point(p.0)? {
-                        kernel::PointClass::Inside => Ok(true),
-                        kernel::PointClass::Outside => Ok(false),
-                        kernel::PointClass::OnBoundary => {
-                            Err(DocError::Invalid("Boundary Fill cell points must be away from tool boundaries".into()))
-                        }
+                // The cell: inside the tools that held the point when it was picked, outside the others.
+                // The point alone lies in another cell once a tool has grown over it (#45357).
+                let kept = cell_sides.iter().find(|c| c.at == *p);
+                let sides = inputs.sides(p.0, kept)?;
+                if sides.unsure {
+                    append_warning(warning, format!("the cell picked at {} may be another one now: pick it again", p.0));
+                }
+                let empty = || {
+                    DocError::Invalid(match kept {
+                        Some(_) => format!("the cell picked at {} is gone: the tools and planes enclose nothing there now. Pick another", p.0),
+                        None => "a cell came out empty".into(),
                     })
+                };
+                let inside: Vec<bool> = sides
+                    .tools
+                    .iter()
+                    .map(|side| side.ok_or_else(|| DocError::Invalid("Boundary Fill cell points must be away from tool boundaries".into())))
                     .collect::<Result<_>>()?;
                 let mut acc: Option<Traced> = None;
                 for (b, _) in tb.iter().zip(&inside).filter(|(_, i)| **i) {
-                    acc = match acc {
-                        None => Some(b.traced()),
-                        Some(a) => kernel::boolean(&a.body, &b.body, BoolOp::Intersect)?.map(|r| Traced::step(r, &[&a, &b.traced()])),
-                    };
+                    acc = Some(match acc {
+                        None => b.traced(),
+                        Some(a) => {
+                            let both = kernel::boolean(&a.body, &b.body, BoolOp::Intersect)?.ok_or_else(empty)?;
+                            Traced::step(both, &[&a, &b.traced()])
+                        }
+                    });
                 }
                 let mut cell = match (acc, &universe) {
                     (Some(a), _) => a,
@@ -45819,38 +45887,73 @@ fn eval_feature_kind(
                         return Err(DocError::Invalid(format!("the point {} is outside every tool: no enclosed cell there", p.0)));
                     }
                 };
-                for pl in &cut_planes {
-                    let side = pl.height(p.0);
-                    if side.abs() <= 1e-7 * (1.0 + cell.body.size()) {
-                        return Err(DocError::Invalid("Boundary Fill cell points must be away from tool planes".into()));
-                    }
-                    cell = half_traced(&cell, pl, side > 0.0)?.ok_or_else(|| DocError::Invalid("a cell came out empty".into()))?;
+                for (pl, side) in inputs.planes.iter().zip(&sides.planes) {
+                    let above = match side {
+                        Some(above) => *above,
+                        None => {
+                            let height = pl.height(p.0);
+                            if height.abs() <= 1e-7 * (1.0 + cell.body.size()) {
+                                return Err(DocError::Invalid("Boundary Fill cell points must be away from tool planes".into()));
+                            }
+                            height > 0.0
+                        }
+                    };
+                    cell = half_traced(&cell, pl, above)?.ok_or_else(empty)?;
                 }
                 for (b, _) in tb.iter().zip(&inside).filter(|(_, i)| !**i) {
-                    let cut = kernel::boolean(&cell.body, &b.body, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("a cell came out empty".into()))?;
+                    let cut = kernel::boolean(&cell.body, &b.body, BoolOp::Cut)?.ok_or_else(empty)?;
                     cell = Traced::step(cut, &[&cell, &b.traced()]);
                 }
                 if let Some((_, lo, hi, margin)) = &universe {
-                    // The planes can split a cell's region in pieces: the cell is the one holding the point.
+                    let reach = *margin * 0.5;
+                    let closed = |piece: &Body| -> Result<bool> {
+                        let bb = piece.exact_bounds()?;
+                        Ok(!(bb.min.x < lo.x - reach
+                            || bb.min.y < lo.y - reach
+                            || bb.min.z < lo.z - reach
+                            || bb.max.x > hi.x + reach
+                            || bb.max.y > hi.y + reach
+                            || bb.max.z > hi.z + reach))
+                    };
+                    // The planes can split a cell's region in pieces: the cell is the one holding the
+                    // point. Where the point has left it, the only closed piece, else the nearest.
                     let lumps = cell.body.lumps()?;
                     let lineages = crate::lineage::Lineage::lumps(&cell.body, cell.lineage.as_ref(), &lumps);
                     let mut picked = None;
+                    let mut near: Vec<(f64, Traced)> = Vec::new();
                     for (lump, lineage) in lumps.into_iter().zip(lineages) {
-                        if matches!(lump.classify_point(p.0), Ok(kernel::PointClass::Inside)) {
-                            picked = Some(Traced { body: lump, lineage, recipe: None });
+                        let holds = matches!(lump.classify_point(p.0), Ok(kernel::PointClass::Inside));
+                        let piece = Traced { body: lump, lineage, recipe: None };
+                        if holds {
+                            picked = Some(piece);
                             break;
                         }
+                        if kept.is_some() && closed(&piece.body)? {
+                            let faces: Vec<usize> = (0..piece.body.face_count()).collect();
+                            let off = kernel::point_closest(p.0, &piece.body, kernel::Members::Faces(&faces))?;
+                            near.push((off.map_or(f64::INFINITY, |c| c.distance), piece));
+                        }
                     }
-                    cell = picked.ok_or_else(|| DocError::Invalid(format!("the point {p:?} is not inside a cell the tools and planes enclose")))?;
-                    let bb = cell.body.exact_bounds()?;
-                    let reach = *margin * 0.5;
-                    if bb.min.x < lo.x - reach
-                        || bb.min.y < lo.y - reach
-                        || bb.min.z < lo.z - reach
-                        || bb.max.x > hi.x + reach
-                        || bb.max.y > hi.y + reach
-                        || bb.max.z > hi.z + reach
-                    {
+                    if picked.is_none() {
+                        if near.len() > 1 {
+                            append_warning(
+                                warning,
+                                format!(
+                                    "the cell picked at {} is in {} pieces now: the nearest is filled. Pick it again if it is another",
+                                    p.0,
+                                    near.len()
+                                ),
+                            );
+                        }
+                        picked = near.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, piece)| piece);
+                    }
+                    cell = picked.ok_or_else(|| {
+                        if kept.is_some() {
+                            return empty();
+                        }
+                        DocError::Invalid(format!("the point {p:?} is not inside a cell the tools and planes enclose"))
+                    })?;
+                    if !closed(&cell.body)? {
                         return Err(DocError::Invalid(format!(
                             "the point {p:?} is in a region the tools and planes leave open: no enclosed cell there"
                         )));
