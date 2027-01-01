@@ -2043,7 +2043,12 @@ pub fn fit_of_end_into_the_part(
 ///
 /// # Errors
 /// Those of the vertex lookup.
-fn leaving_vertex(k: &Kernel, target: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>> {
+pub(crate) fn leaving_vertex(
+    k: &Kernel,
+    target: &Brep,
+    e: EdgeId,
+    v: VertexId,
+) -> Result<Option<Vec3>> {
     let at_start = edge::start_vertex(target, e)? == Some(v);
     let Ok(tangent) = edge::end_tangent(k, target, e, at_start) else {
         return Ok(None);
@@ -4436,8 +4441,10 @@ pub fn calc_end_edge_geom(
         Some(&e) => pseudo.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::FilletXSideFace,
         None => false,
     };
+    // (an End on a ridge has its rib in two pieces, on the two end faces: SolidCraft #15509)
+    let on_ridge = corner.seam_cap.is_some_and(|c| c.seam_vertex.is_some());
     if end == super::BlendEnd::OnEndFace
-        && corner.edges.len() == 3
+        && (corner.edges.len() == 3 || on_ridge)
         && corner.foot_ribs.is_empty()
         && first_is_side
         && corner.vertices.len() >= 2

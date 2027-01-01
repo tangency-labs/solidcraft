@@ -1706,6 +1706,59 @@ pub enum OffsetRefusal {
     },
 }
 
+impl OffsetRefusal {
+    /// Whether a face moved past one beside it can be refused so: an edge beside it closes to
+    /// nothing on the way or crosses another, its new surface and a neighbour's meet nowhere near
+    /// their edge, or the faces beside it come to no solid. A caller that can make such a move
+    /// without the faces passed tries that after these reasons only.
+    ///
+    /// Every reason is sorted here by name, so a new one does not compile until it is: one that took
+    /// the place of a reason on the first list went unnoticed, and the moves it is given for were
+    /// refused (solidcraft#41831).
+    #[must_use]
+    pub const fn may_pass_a_neighbour(&self) -> bool {
+        match self {
+            Self::EdgeVanishes { .. }
+            | Self::FacesApart
+            | Self::LoopsCross { .. }
+            | Self::LoopGapUncertified
+            | Self::ReachUncertified
+            | Self::Unsound { .. } => true,
+            Self::NotCertified { .. }
+            | Self::Collapses { .. }
+            | Self::HollowNotKept { .. }
+            | Self::NarrowerThanWall { .. }
+            | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. }
+            | Self::DistanceUnresolved { .. }
+            | Self::ToleranceUnresolved { .. }
+            | Self::SeamOpened
+            | Self::ExactCurveUncut
+            | Self::PastSide { .. }
+            | Self::FaceCloses { .. }
+            | Self::SectionOrderLost { .. }
+            | Self::DraftClosesWall { .. }
+            | Self::DraftConeCloses
+            | Self::DraftNeutralPlanePastApex
+            | Self::DraftBeyondHinge { .. }
+            | Self::DraftLeansPastSquare { .. }
+            | Self::LoopGapOpen { .. }
+            | Self::SideMissesFace { .. }
+            | Self::TangentGapUncertified
+            | Self::FeatureOverhangsOpening { .. }
+            | Self::VoidsTouch { .. }
+            | Self::SeamIncidence { .. }
+            | Self::SheetFaceVanishes { .. }
+            | Self::SheetOffsetEmpty { .. }
+            | Self::SheetNonManifold { .. }
+            | Self::SheetClosedBesideOpen
+            | Self::SheetNotJoined { .. }
+            | Self::NotExtended { .. }
+            | Self::Phrase { .. } => false,
+        }
+    }
+}
+
 /// Which edge of a moved face's body closes to nothing first, and how much of the move it
 /// takes ([`OffsetRefusal::EdgeVanishes`]), as `local_events` finds it on the input. The
 /// lengths and turns are the kernel's (`FaceMotion::reach`).
@@ -2073,6 +2126,8 @@ pub enum Unsoundness {
     },
     /// The body's pointer check failed, so its geometry was not checked.
     GeometryUnchecked,
+    /// A boundary loop of a face crosses itself.
+    LoopCrossesItself,
     /// A loop's certified area leaves its orientation undecided.
     LoopOrientationUndecided,
     /// A gap in a loop cannot be closed within the tolerances its certificates allow.
@@ -2113,6 +2168,7 @@ impl std::fmt::Display for Unsoundness {
         let kernel = match *self {
             Unsoundness::Check { failures, first } => K::Check { failures, first },
             Unsoundness::GeometryUnchecked => K::GeometryUnchecked,
+            Unsoundness::LoopCrossesItself => K::LoopCrossesItself,
             Unsoundness::LoopOrientationUndecided => K::LoopOrientationUndecided,
             Unsoundness::LoopGapNotClosable => K::LoopGapNotClosable,
             Unsoundness::NotManifoldSolid => K::NotManifoldSolid,

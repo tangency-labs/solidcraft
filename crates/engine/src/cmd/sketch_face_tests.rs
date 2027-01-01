@@ -970,6 +970,41 @@ fn a_side_face_of_a_thickened_surface_takes_an_extrude() {
     }
 }
 
+/// Extruding a surface's face with Join to the side the face points to lost that face without a
+/// word, and left an open body with no volume (#11296); to the other side it gave the solid. Both
+/// give the same block now, 30 x 20 x 11. On a surface with a second wall, square to the first, the
+/// block keeps its own faces too: 2300 mm² of block, and of the wall what the block doesn't cover,
+/// all 25 x 20 of it on one side and 14 x 20 on the other.
+#[test]
+fn a_surface_face_extruded_with_join_keeps_its_wall_on_either_side() {
+    let extruded = |points: serde_json::Value, curves: serde_json::Value, distance: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points, "ids": curves}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": 1, "curves": curves, "distance": 20}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"face": [15, 0, 10], "face_body": "Body1", "distance": distance, "direction": "positive", "operation": "join"}),
+        );
+        assert!(timeline_errors(&s).is_empty(), "{distance}: {:?}", timeline_errors(&s));
+        let r = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(r["bodies"].as_array().unwrap().len(), 1, "{distance}: {r}");
+        r["bodies"][0].clone()
+    };
+    for distance in ["11 mm", "-11 mm"] {
+        let block = extruded(json!([[0, 0], [30, 0]]), json!(["l1"]), distance);
+        assert_eq!(block["faces"], 6, "{distance}: {block}");
+        assert_eq!(block["closed"], true, "{distance}: {block}");
+        assert!((block["volume_mm3"].as_f64().unwrap() - 6600.0).abs() < 1e-6, "{distance}: {block}");
+    }
+    for (distance, area) in [("11 mm", 2300.0 + 500.0), ("-11 mm", 2300.0 + 280.0)] {
+        let bent = extruded(json!([[0, 0], [30, 0], [30, 25]]), json!(["l1", "l2"]), distance);
+        assert!((bent["area_mm2"].as_f64().unwrap() - area).abs() < 1e-6, "{distance}: {bent}");
+    }
+}
+
 /// Attaching a sketch to a flat face of a large imported body with many B-spline faces meshed
 /// the whole body twice, at a tenth of the chord the model meshes it at, to find where the point
 /// lies: tens of seconds a click. The capture reads the model's own mesh of the body, which a
