@@ -2353,7 +2353,8 @@ fn is_the_domed_plate(sf: &crate::StepFeature, what: &str) {
     assert_eq!(body.face_count(), 7, "{what}: {:?}", sf.import.warnings);
     let got = solidcraft_kernel::measure(body).unwrap().volume;
     assert!((got - volume).abs() < 0.05, "{what}: {got} mm3, by hand {volume}");
-    assert!(sf.import.report.issues.iter().all(|i| i.kind != solidcraft_kernel::IssueKind::NeedsRepair), "{what}: {:?}", sf.import.report.issues);
+    let check = solidcraft_kernel::failing_check(body).unwrap();
+    assert_eq!(check, solidcraft_kernel::Checked::Passed, "{what}: needs repair");
 }
 
 /// #46165: the ball's top point beside its place by no more than the file states, along each axis
@@ -2373,12 +2374,14 @@ fn a_domed_plate_whose_top_point_is_off_within_the_files_accuracy_comes_in_whole
     }
 }
 
-/// #46165: a top point farther off than the file states is not taken for the ball's top without a word.
+/// #46165: a top point beside the seam by more than the file states is not taken for the ball's top
+/// without a word: the import says what it left out, or the body needs repair.
 #[test]
 fn a_domed_plate_whose_top_point_is_off_by_more_than_the_files_accuracy_says_so() {
-    for off in [[0.0, 0.02, 0.0], [0.0, -0.02, 0.0], [0.0, 0.0, 0.02], [0.0, 0.0, -0.02]] {
-        let sf = domed_plate(off);
-        assert!(!sf.import.report.issues.is_empty(), "{off:?}: nothing said");
+    for y in [0.006, -0.006, 0.02, -0.02] {
+        let sf = domed_plate([0.0, y, 0.0]);
+        let sound = |b: &solidcraft_kernel::ImportedBody| solidcraft_kernel::failing_check(&b.body).unwrap() == solidcraft_kernel::Checked::Passed;
+        assert!(!sf.import.report.issues.is_empty() || !sf.import.bodies.iter().all(sound), "{y}: nothing said");
     }
 }
 

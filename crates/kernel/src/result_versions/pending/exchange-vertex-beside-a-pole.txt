@@ -1,0 +1,1 @@
+exchange: a vertex beside a pole of its face within the accuracy the file states, or within its own tolerance from a FreeCAD file, is put on the pole, so a dome whose top point was off comes in with its round face; a vertex within the stated accuracy of its edge and face passes the kernel's check (#46165, #46169)
