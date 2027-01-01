@@ -320,6 +320,35 @@ fn rebuild_as_timeline_puts_the_result_beside_the_body() {
     assert_eq!(h.app.session.doc, before);
 }
 
+/// A part a joint has moved is rebuilt where it shows, as it was checked, and not where the design
+/// has it.
+#[test]
+fn rebuild_as_timeline_puts_the_result_where_the_part_shows() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name": "Slide", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    let body = plate(&mut h, 10.0, false);
+    let design = h.app.session.doc.clone();
+    let shift = solidcraft_engine::doc::rigid(Vec3::X * 25.0, Vec3::ZERO, Vec3::Z, 0.0);
+    h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design, moves: [(part, shift)].into() });
+    opened(&mut h, &body);
+    edit_form(&mut h, |f| f.into = HERE);
+    let (_, params) = form(&h).here(&h.app).unwrap().unwrap();
+    assert_eq!(params["digest"], *form(&h).proposal().unwrap().record.digest);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    for _ in 0..2_000 {
+        h.frames(1);
+        if h.app.dialog.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.dialog.is_none(), "{:?} {:?}", h.app.status, h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let state = h.app.session.world_state().unwrap();
+    let new = state.bodies.iter().find(|b| b.name != body).unwrap();
+    let low = new.mesh().bounds().min;
+    assert!((low.x - 25.0).abs() < 1e-6 && low.y.abs() < 1e-6, "{low:?}");
+}
+
 /// Enter in a value that has just changed waits for its reading: what was read before does not go
 /// into the design in its place.
 #[test]

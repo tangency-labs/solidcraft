@@ -253,9 +253,8 @@ impl Straight {
 
     /// Its direction, plane and outline into `reply`, as a blank's.
     pub(super) fn shown(&self, reply: &mut ProposedTimeline) {
-        let (p, d) = (&self.profile, self.profile.direction());
-        let ends = [p.frame.origin, p.frame.origin + d * p.depth()];
-        reply.axis = Some(super::play::along(p.frame.origin, d, 1.0, ends));
+        let p = &self.profile;
+        reply.axis = Some(super::play::along(p.frame.origin, p.direction(), 1.0, p.run()));
         reply.plane = Some(SectionPlane { origin: xyz(p.frame.origin), x_dir: xyz(p.frame.x), y_dir: xyz(p.frame.y) });
         reply.profile = p.drawn().iter().map(|l| l.iter().map(|p| flat(*p)).collect()).collect();
     }
@@ -365,7 +364,7 @@ pub(super) struct Place {
 pub(super) fn drawing(p: &Profile, rules: &Rules, place: &Place, value: &dyn Fn(&Dimension) -> Option<Held>) -> Vec<(String, Value)> {
     let mut out: Vec<(String, Value)> = Vec::new();
     let mut run = |command: &str, params: Value| out.push((command.to_owned(), params));
-    let put = |p: Vec2| flat(p + place.corner);
+    let p = &p.clone().shifted(place.corner);
     let id = |(l, k): At| format!("s{l}_{k}");
     let of = |l: usize| p.loops.get(l).map_or(1, Vec::len).max(1);
     // Lines first: an arc then takes its ends from them.
@@ -374,16 +373,16 @@ pub(super) fn drawing(p: &Profile, rules: &Rules, place: &Place, value: &dyn Fn(
     for (at, s) in lines.into_iter().chain(rounds) {
         let n = of(at.0);
         let (before, after) = ((at.0, (at.1 + n - 1) % n), (at.0, (at.1 + 1) % n));
-        let end = |o: At, which: &str, p: Vec2| if drawn.contains(&o) { json!(format!("{}.{which}", id(o))) } else { json!(put(p)) };
+        let end = |o: At, which: &str, p: Vec2| if drawn.contains(&o) { json!(format!("{}.{which}", id(o))) } else { json!(flat(p)) };
         let (a, b) = (end(before, "end", s.a), end(after, "start", s.b));
         match s.curve {
             Curve::Line => run("sketch.line", json!({"points": [a, b], "ids": [id(at)], "infer": false, "connect": false})),
             Curve::Arc { centre, turn, .. } => run(
                 "sketch.arc.center_point",
-                json!({"center": put(centre), "start": a, "end": b, "clockwise": turn < 0.0, "id": id(at), "connect": false}),
+                json!({"center": flat(centre), "start": a, "end": b, "clockwise": turn < 0.0, "id": id(at), "connect": false}),
             ),
             Curve::Circle { centre, radius } => {
-                run("sketch.circle.center", json!({"center": put(centre), "radius": format!("{radius} mm"), "id": id(at), "connect": false}));
+                run("sketch.circle.center", json!({"center": flat(centre), "radius": format!("{radius} mm"), "id": id(at), "connect": false}));
             }
         }
         drawn.push(at);
@@ -406,10 +405,8 @@ pub(super) fn drawing(p: &Profile, rules: &Rules, place: &Place, value: &dyn Fn(
         *from = match on(axis) {
             Some(at) => id(at),
             None => {
-                let far = p.size();
-                let to = if axis == 0 { Vec2::new(0.0, far[1]) } else { Vec2::new(far[0], 0.0) };
                 let guide = format!("{own}_side");
-                run("sketch.line", json!({"points": [put(Vec2::new(0.0, 0.0)), put(to)], "ids": [guide], "infer": false, "connect": false}));
+                run("sketch.line", json!({"points": p.box_side(axis).map(flat), "ids": [guide], "infer": false, "connect": false}));
                 run("sketch.construction", json!({"curves": [guide], "value": true}));
                 guide
             }

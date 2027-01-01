@@ -79,16 +79,26 @@ pub fn suggest_runs(faces: &[Face], tol: &Tolerance) -> Vec<Run> {
             found.push((run, area));
         }
     }
-    found.sort_by(|(a, x), (b, y)| {
-        let same = (a.share - b.share).abs() <= tol.area;
-        let by = if same {
-            y.total_cmp(x)
-        } else {
-            b.share.total_cmp(&a.share)
-        };
-        by.then(std::cmp::Ordering::Equal)
-    });
-    found.into_iter().map(|(r, _)| r).collect()
+    ranked(found, tol.area)
+}
+
+/// `found`, each with the area of its ends, the best first.
+fn ranked(mut found: Vec<(Run, f64)>, near: f64) -> Vec<Run> {
+    found.sort_by(|(a, _), (b, _)| b.share.total_cmp(&a.share));
+    // Those that explain as much as the best of what is left are one group: near each other is no
+    // order by itself, as a run of small steps leads anywhere.
+    let mut out = Vec::with_capacity(found.len());
+    let mut rest = found.into_iter().peekable();
+    while let Some(best) = rest.next() {
+        let least = best.0.share - near;
+        let mut alike = vec![best];
+        while let Some(next) = rest.next_if(|(r, _)| r.share >= least) {
+            alike.push(next);
+        }
+        alike.sort_by(|(a, x), (b, y)| y.total_cmp(x).then(b.share.total_cmp(&a.share)));
+        out.extend(alike.into_iter().map(|(r, _)| r));
+    }
+    out
 }
 
 /// The part along `direction`; `None` without a plane square to it at each end.
@@ -408,6 +418,15 @@ pub struct Profile {
     pub ends: [usize; 2],
     /// The faces it does not explain, by index.
     pub unresolved: Vec<(usize, Why)>,
+}
+
+/// What an outline reaches furthest back with along one of its axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lowest {
+    /// A straight side square to the axis, by its first face.
+    Wall(usize),
+    /// A round one's edge, by its first face.
+    Round(usize),
 }
 
 /// Why no profile could be made.
@@ -892,6 +911,52 @@ impl Profile {
         ]
     }
 
+    /// Where its axis, through the corner its outline is measured from, comes out at each end.
+    #[must_use]
+    pub fn run(&self) -> [Vec3; 2] {
+        let start = self.frame.origin;
+        [start, start + self.direction() * self.depth()]
+    }
+
+    /// Its straight sides square to x (0) or y (1) within `tol`, each with which and where it is.
+    #[must_use]
+    pub fn square_sides(&self, tol: f64) -> Vec<(At, &Side, usize, f64)> {
+        let lines = self.sides().filter(|(_, s)| matches!(s.curve, Curve::Line));
+        lines
+            .flat_map(|(at, s)| [(at, s, 0, [s.a.x, s.b.x]), (at, s, 1, [s.a.y, s.b.y])])
+            .filter(|(.., [a, b])| (b - a).abs() <= tol)
+            .map(|(at, s, axis, [a, _])| (at, s, axis, a))
+            .collect()
+    }
+
+    /// What its outer loop reaches furthest back with along x (0) or y (1).
+    #[must_use]
+    pub fn lowest(&self, axis: usize) -> Option<Lowest> {
+        let spread = |s: &Side| {
+            let along = |p: &Vec2| if axis == 0 { p.x } else { p.y };
+            reach(s.drawn().iter().map(along)).unwrap_or([f64::INFINITY, f64::NEG_INFINITY])
+        };
+        let outer: Vec<(&Side, [f64; 2])> = self
+            .sides()
+            .filter(|(at, _)| at.0 == 0)
+            .map(|(_, s)| (s, spread(s)))
+            .collect();
+        let low = outer
+            .iter()
+            .map(|(_, [a, _])| *a)
+            .fold(f64::INFINITY, f64::min);
+        let face = |is: &dyn Fn(&Side, [f64; 2]) -> bool| {
+            let there = outer.iter().filter(|(_, [a, _])| a - low <= 1e-4);
+            let mut of = there.filter(|(s, at)| is(s, *at));
+            of.next().and_then(|(s, _)| s.faces.first().copied())
+        };
+        let line = |s: &Side| matches!(s.curve, Curve::Line);
+        let wall = face(&|s, [a, b]| line(s) && b - a <= 1e-4 * (1.0 + s.a.dist(s.b)));
+        let round = || face(&|s, _| !line(s));
+        wall.map(Lowest::Wall)
+            .or_else(|| round().map(Lowest::Round))
+    }
+
     /// A side's number among all sides, from 0.
     #[must_use]
     pub fn number(&self, at: At) -> usize {
@@ -1084,9 +1149,10 @@ pub fn support(profile: &Profile, corners: &[Vec3], tol: f64) -> Vec<(At, Suppor
 pub struct LevelCut {
     /// How far from the first end.
     pub at: f64,
-    /// How far the cut runs from the outline, at most; infinite for no cut.
+    /// How far the cut runs from the outline, at most, looked at where each triangle's piece of it
+    /// starts, is half way and ends; infinite for no cut.
     pub off: f64,
-    /// Its length as a share of the outline's.
+    /// Its length as a share of the outline's: a cut along another line of that length has it too.
     pub covered: f64,
 }
 

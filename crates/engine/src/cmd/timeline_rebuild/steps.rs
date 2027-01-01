@@ -11,12 +11,11 @@ use cad_geom::blank::{self, Blank as Frame};
 use cad_geom::circle_points::{HoleRing, hole_ring};
 use cad_geom::peel::{self, Blend, BlendSize, Boss, Cut, Hole, Seat};
 use cad_geom::plane_geom::PlaneGeom;
-use cad_geom::prism::{self, Curve, Profile};
+use cad_geom::prism::{self, Lowest, Profile};
 use cad_geom::prism_rules::{Measure, Size};
 use cad_geom::repeats::{self, Row, Rows};
 use cad_geom::shell::Shell;
 use cad_geom::turned::{self, Axis, HalfSection, Shape, Tolerance};
-use cad_geom::vec_geom::Vec2Geom;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_kernel::Body;
@@ -584,7 +583,7 @@ impl Writer<'_> {
 
     /// What lies at the origin of the blank's coordinate along `way`: a face, else the place.
     fn zero(&self, way: Vec3) -> PlanPlace {
-        let here = |l: &&Level| blank::parallel(l.way, way) && l.at.abs() <= self.tol.length;
+        let here = |l: &&Level| blank::parallel(l.way, way, self.tol.angle) && l.at.abs() <= self.tol.length;
         self.levels.iter().find(here).map_or(PlanPlace::At(plain(self.frame.zero(way))), |l| PlanPlace::Face(l.face))
     }
 
@@ -598,22 +597,15 @@ impl Writer<'_> {
             self.levels.push(Level { face, way: d, at, says });
         }
         let far = p.size();
-        for (at, side) in p.sides().filter(|(_, s)| matches!(s.curve, Curve::Line)) {
-            let v = side.b - side.a;
-            for (way, along, own, whole, wall) in
-                [(x, v.x, side.a.x, (Measure::Width, far[0]), Measure::X), (y, v.y, side.a.y, (Measure::Height, far[1]), Measure::Y)]
-            {
-                if along.abs() > self.tol.length {
-                    continue;
-                }
-                let says = if (own - whole.1).abs() <= self.tol.length {
-                    s.rules.dimensions.iter().find(|d| d.size.what == whole.0 && d.drives).map(|d| straight::id_of(p, Some(d.size)))
-                } else {
-                    of(Size { what: wall, on: at })
-                };
-                for &face in &side.faces {
-                    self.levels.push(Level { face, way, at: own, says: says.clone().filter(|_| own.abs() > self.tol.length) });
-                }
+        for (at, side, axis, own) in p.square_sides(self.tol.length) {
+            let (way, whole, size, wall) = if axis == 0 { (x, Measure::Width, far[0], Measure::X) } else { (y, Measure::Height, far[1], Measure::Y) };
+            let says = if (own - size).abs() <= self.tol.length {
+                s.rules.dimensions.iter().find(|d| d.size.what == whole && d.drives).map(|d| straight::id_of(p, Some(d.size)))
+            } else {
+                of(Size { what: wall, on: at })
+            };
+            for &face in &side.faces {
+                self.levels.push(Level { face, way, at: own, says: says.clone().filter(|_| own.abs() > self.tol.length) });
             }
         }
         for mut d in s.dimensions() {
@@ -690,7 +682,7 @@ impl Writer<'_> {
     /// The plane `at` from the blank's origin along `way`, seen from `out`, one way or the other
     /// along it.
     fn sheet(&self, out: Vec3, way: Vec3, at: f64, says: Option<&str>) -> Sheet {
-        let on = self.frame.sheet(out, way, at);
+        let on = self.frame.sheet(out, way, at, self.tol.angle);
         let origin = match says {
             None => json!(xyz(on.origin).map(plain)),
             Some(says) => self.spot(&[(way, says)]),
@@ -809,7 +801,7 @@ impl Writer<'_> {
         let mut commands = vec![create(&format!("{label} profile"), &sheet.plane)];
         commands.extend(drawn);
         commands.push(("solid.extrude".into(), extrude));
-        let sides = || std::iter::once(first).chain(&first.or).map(|c| c.normal).filter(|n| !blank::one_way(*n, out));
+        let sides = || std::iter::once(first).chain(&first.or).map(|c| c.normal).filter(|n| !blank::one_way(*n, out, self.tol.angle));
         let directions = sides().map(|n| xyz(n).map(plain)).collect();
         let step = self.step(id, label, kind, commands, faces.to_vec(), &cut.mouth.into_iter().collect::<Vec<_>>());
         let ends = if cut.floor.is_none() && !cut.beyond { vec![TimelineEnd::ThroughAll, TimelineEnd::Distance] } else { Vec::new() };
@@ -908,14 +900,17 @@ impl Writer<'_> {
         let (id, n) = self.next("hole");
         let label = format!("Hole {n}");
         let out = h.axis.direction * -1.0;
+        // On a round face it starts where that is highest over the hole, and is as deep as from
+        // where its axis meets the face.
+        let wide = h.opening() / 2.0;
+        let crest = |f: usize| blank::crest(&self.frame, &self.source.shape(f), &h.axis, wide, out, self.tol.angle).map(|c| (f, c));
+        let round = self.source.beside(&h.faces).into_iter().find_map(crest).filter(|_| h.mouth.is_none());
+        let begins = self.frame.along(h.axis.origin, out);
+        let over = round.map_or(0.0, |(_, c)| c.enters - begins);
         let start = h.mouth.and_then(|m| self.level(m)).unwrap_or_else(|| {
-            // On a round face: from where that is highest over the hole.
-            let crest = |f: usize| blank::crest(&self.frame, &self.source.shape(f), out).map(|at| (f, at));
-            let round = self.source.beside(&h.faces).into_iter().find_map(crest);
-            let known = round.filter(|(_, [_, axis])| axis.abs() <= self.tol.length);
+            let known = round.filter(|(_, c)| c.axis.is_some_and(|a| a.abs() <= self.tol.length));
             let says = known.and_then(|(f, _)| self.rounds.iter().find(|(r, _)| *r == f)).map(|(_, d)| format!("{d} / 2"));
-            let at = round.filter(|_| h.mouth.is_none()).map_or(self.frame.along(h.axis.origin, out), |(_, [at, _])| at);
-            Level { face: usize::MAX, way: out, at, says }
+            Level { face: usize::MAX, way: out, at: round.map_or(begins, |(_, c)| c.at), says }
         });
         let sheet = self.sheet(out, start.way, start.at, start.says.as_deref());
         let diameter = self.dimension(&id, &id, DimensionKind::Bore, h.diameter, bores(holes), Some(PlanMeasure::Diameter(h.bore)));
@@ -954,7 +949,14 @@ impl Writer<'_> {
                         w.dimension(&id, &own("counterbore"), DimensionKind::SeatDiameter, diameter, vec![wall], Some(PlanMeasure::Diameter(wall)));
                     let mouth = h.mouth.filter(|_| !far);
                     let measure = mouth.map(|m| PlanMeasure::Between { from: PlanPlace::Face(floor), to: PlanPlace::Face(m), along: xyz(out) });
-                    let deep = w.dimension(&id, &own("counterbore_depth"), DimensionKind::SeatDepth, depth, vec![floor], measure);
+                    let deep = w.dimension(
+                        &id,
+                        &own("counterbore_depth"),
+                        DimensionKind::SeatDepth,
+                        if far { depth } else { depth + over },
+                        vec![floor],
+                        measure,
+                    );
                     json!({"type": "counterbore", "cb_diameter": wide, "cb_depth": deep})
                 }
                 Seat::Sink { diameter, angle, face } => {
@@ -977,7 +979,7 @@ impl Writer<'_> {
             let floor = h.floor.zip(h.mouth);
             let measure = floor.map(|(f, m)| PlanMeasure::Between { from: PlanPlace::Face(f), to: PlanPlace::Face(m), along: xyz(out) });
             hole["depth"] =
-                json!(self.dimension(&id, &format!("{id}_depth"), DimensionKind::HoleDepth, h.depth, h.floor.into_iter().collect(), measure));
+                json!(self.dimension(&id, &format!("{id}_depth"), DimensionKind::HoleDepth, h.depth + over, h.floor.into_iter().collect(), measure));
         }
         commands.push(("solid.hole".into(), hole));
         if let Some(repeat) = pattern {
@@ -1041,7 +1043,7 @@ impl Writer<'_> {
 
     /// The blank's far side along `way`, if its near one is where its measures start.
     fn across(&self, way: Vec3) -> Option<Level> {
-        let along = |l: &&Level| blank::one_way(l.way, way);
+        let along = |l: &&Level| blank::one_way(l.way, way, self.tol.angle);
         let far = self.levels.iter().filter(along).max_by(|a, b| a.at.total_cmp(&b.at))?;
         (far.at > self.tol.length).then(|| far.clone())
     }
@@ -1083,7 +1085,7 @@ impl Writer<'_> {
                 Some((round.clone(), By::Ring(axis, round.len())))
             };
             let rows = || {
-                let sheet = self.frame.sheet(seen(own)?, self.frame.axes[2], 0.0);
+                let sheet = self.frame.sheet(seen(own)?, self.frame.axes[2], 0.0, self.tol.angle);
                 let found: Rows = repeats::in_rows_of(self.source, &all, &sheet, near)?;
                 let first = all.get(found.first)?;
                 let one = |r: &Row| (*r, all.get(r.next).and_then(|to| repeats::apart(self.source, first, to, r, near)));
@@ -1224,19 +1226,10 @@ fn create(name: &str, plane: &Value) -> (String, Value) {
 
 /// The side an outline ends on at its left (0) or below (1), as a place, and its face.
 fn low_side(p: &Profile, axis: usize) -> (PlanPlace, Option<usize>) {
-    let least = |s: &prism::Side| s.drawn().into_iter().map(|p| if axis == 0 { p.x } else { p.y }).fold(f64::INFINITY, f64::min);
-    let line = |s: &prism::Side| matches!(s.curve, Curve::Line);
-    let most = |s: &prism::Side| s.drawn().into_iter().map(|p| if axis == 0 { p.x } else { p.y }).fold(f64::NEG_INFINITY, f64::max);
-    let flat = |s: &prism::Side| line(s) && most(s) - least(s) <= 1e-4 * (1.0 + s.a.dist(s.b));
-    let outer = || p.sides().filter(|(at, _)| at.0 == 0).map(|(_, s)| s);
-    let lowest = outer().map(least).fold(f64::INFINITY, f64::min);
-    let there = |s: &&prism::Side| least(s) - lowest <= 1e-4;
-    let straight = outer().filter(there).find(|s| flat(s)).and_then(|s| s.faces.first());
-    let round = || outer().filter(there).find(|s| !line(s)).and_then(|s| s.faces.first());
-    match (straight, round()) {
-        (Some(&f), _) => (PlanPlace::Face(f), Some(f)),
-        (None, Some(&f)) => (PlanPlace::Before(f), Some(f)),
-        (None, None) => (PlanPlace::At(0.0), None),
+    match p.lowest(axis) {
+        Some(Lowest::Wall(f)) => (PlanPlace::Face(f), Some(f)),
+        Some(Lowest::Round(f)) => (PlanPlace::Before(f), Some(f)),
+        None => (PlanPlace::At(0.0), None),
     }
 }
 

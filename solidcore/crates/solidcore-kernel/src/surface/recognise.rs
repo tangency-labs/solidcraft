@@ -47,11 +47,12 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::matrix::Matrix;
 use crate::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
-use crate::math::{Point2, Vec3};
+use crate::math::{det, Point2, Vec3};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::bezier::{degree_reduce_coefs, reduce_degree};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
+use crate::nurbs::srf_attach::field::cone_apex;
 use crate::nurbs::srf_tool::p1::decompose_to_bez;
 use crate::surface::implicit::{lies_on, plane_of_net, AnalyticSupport, Implicit, SupportKind};
 use crate::surface::surface::Surface;
@@ -156,6 +157,32 @@ pub fn analytic_of(k: &Kernel, s: &Surface, tol: f64) -> Result<Option<Recognise
         Some(form) => analytic_of_form(k, &form, tol),
         None => Ok(None),
     }
+}
+
+/// A cone by its apex.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConeFromApex {
+    /// Where its radius is 0.
+    pub apex: Vec3,
+    /// The unit axis, the way the radius grows from the apex.
+    pub axis: Vec3,
+    /// The angle between the axis and the surface, radians, more than 0.
+    pub half_angle: f64,
+}
+
+/// The cone of an [`Implicit::Cone`]'s numbers from its apex; `None` for a cylinder.
+#[must_use]
+pub fn cone_from_apex(
+    origin: Vec3,
+    axis: Vec3,
+    radius: f64,
+    tan_angle: f64,
+) -> Option<ConeFromApex> {
+    Some(ConeFromApex {
+        apex: cone_apex(origin, axis, radius, tan_angle)?,
+        axis: if tan_angle < 0.0 { -axis } else { axis },
+        half_angle: det::atan(tan_angle.abs()),
+    })
 }
 
 /// The plane, cylinder, cone, sphere or torus the NURBS `form` is, proved on it: exactly
@@ -807,4 +834,22 @@ fn solve(n: usize, m: &[f64], rhs: &[f64]) -> Result<Option<Vec<f64>>> {
         Ok(sol) if !sol.near_singular && sol.x.iter().all(|x| x.is_finite()) => Some(sol.x),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Radius 10 at the origin and half a millimetre less, or more, for each one up: the apex is
+    /// 20 above, or below, and the radius grows away from it.
+    #[test]
+    fn a_cone_is_given_from_its_apex() {
+        let (none, up) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        for (slope, apex, axis) in [(-0.5, 20.0, -up), (0.5, -20.0, up)] {
+            let cone = cone_from_apex(none, up, 10.0, slope).unwrap();
+            assert_eq!((cone.apex, cone.axis), (up * apex, axis));
+            assert!((det::tan(cone.half_angle) - 0.5).abs() < 1e-15);
+        }
+        assert_eq!(cone_from_apex(none, up, 10.0, 0.0), None);
+    }
 }

@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_geom::det::DetMath;
 use cad_geom::shell::{Gauge, Place, Region, Shell};
 use cad_geom::turned::{self, Axis, Face, Tolerance, Triangles};
 use cad_values::{Plane, Vec3};
@@ -269,10 +268,11 @@ impl Names {
     }
 }
 
-/// The names of a plan's sketches, features and body, each with the one that is free.
+/// The names of a plan's sketches, features and bodies, each with the one that is free.
 pub(super) fn names(plan: &TimelinePlan, feature: &dyn Fn(&str) -> String, body: &dyn Fn(&str) -> String) -> BTreeMap<String, String> {
-    let given = plan.steps.iter().flat_map(|s| &s.commands).filter_map(|c| c.params.get("name").and_then(Value::as_str));
-    let mut out: BTreeMap<String, String> = given.map(|n| (n.to_owned(), feature(n))).collect();
+    let given = |key: &'static str| plan.steps.iter().flat_map(|s| &s.commands).filter_map(move |c| c.params.get(key).and_then(Value::as_str));
+    let mut out: BTreeMap<String, String> = given("name").map(|n| (n.to_owned(), feature(n))).collect();
+    out.extend(given("body_name").map(|n| (n.to_owned(), body(n))));
     // One that is kept has its name already.
     if plan.steps.first().is_none_or(|s| s.status != StepStatus::Read) {
         out.insert(plan.result.clone(), body(&plan.result));
@@ -354,11 +354,9 @@ impl Steps {
         for (f, r) in regions.iter().enumerate() {
             enough &= r.count() > 0;
             let Some(radius) = self.shell.measure(&Gauge::Radius(f), &self.tol) else { continue };
-            // The angle a facet's side spans, by how far its middle is inside.
-            let gap = 2.0 * (1.0 - (r.sag / radius).min(1.0)).det_acos();
             enough &= r.sag <= FACET_SAG * radius + self.tol.length;
             let dimension = reply.dimensions.iter().find(|d| d.faces.contains(&f)).map(|d| d.id.clone()).unwrap_or_default();
-            lands.push(MeshLand { dimension, directions: r.count(), largest_gap_deg: gap.to_degrees(), rms_mm: r.rms, max_mm: r.most });
+            lands.push(MeshLand { dimension, directions: r.count(), largest_gap_deg: r.widest(radius).to_degrees(), rms_mm: r.rms, max_mm: r.most });
         }
         MeshSupport { triangle_count: mesh.count(), lands, cuts: Vec::new(), enough }
     }
@@ -423,6 +421,12 @@ impl Steps {
             let gauged = self.plan.dimensions.iter().any(|p| p.id == d.id && p.measure.is_some());
             if keep.contains(&d.id) && measure.map_or(gauged, |v| (v - before).abs() > EXACT.length) {
                 out.broken.push(d.id.clone());
+            }
+            let says = trial.set.get(&d.id).filter(|says| measure.is_some_and(|v| (v - **says).abs() > EXACT.length));
+            if let (Some(says), Some(now)) = (says, measure) {
+                let id = &d.id;
+                let why = format!("the edit cannot be made: with `{id}` at {says} mm the part would measure {now:.6} mm there");
+                return Ok(TriedEdit { set: out.set, why: Some(why), ..TriedEdit::default() });
             }
             if let Some(after) = measure {
                 out.dimensions.push(TriedDimension { id: d.id.clone(), before, after });
@@ -501,6 +505,9 @@ impl Steps {
                 *failed = Some(step.id.clone());
                 return Err(bad(cmd, format!("`{}`: {e}", step.label)));
             }
+        }
+        if made.active_sketch.is_some() {
+            return Err(bad(cmd, "the steps leave a sketch open"));
         }
         let state = made.model.state();
         let own = usize::from(self.onto.is_none());

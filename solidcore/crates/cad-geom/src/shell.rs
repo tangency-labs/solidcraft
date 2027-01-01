@@ -4,7 +4,7 @@
 //! Faces are told apart by the surface they lie on and by where their edges run, never by totals:
 //! a bore moved by a millimetre has the same volume, area and count, and another place.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use cad_values::{Vec2, Vec3};
 
@@ -456,7 +456,7 @@ impl Shell {
                     return false;
                 }
                 let Some((origin, axis)) = shape.axis() else {
-                    return true;
+                    return on_edge() || self.left_of_edges(f, p);
                 };
                 let within = |[lo, hi]: [f64; 2]| {
                     let at = (p - origin).dot(axis);
@@ -472,6 +472,38 @@ impl Shell {
                 along.is_some_and(within) && turns_past(&face.rim, origin, axis, p, near)
             }
         }
+    }
+
+    /// Whether a point of a sphere is on the side of every edge loop of `f` that the face is on:
+    /// its loops run with it on their left, seen from outside the part.
+    fn left_of_edges(&self, f: usize, p: Vec3) -> bool {
+        let Shape::Sphere { centre, radius, .. } = self.shape(f) else {
+            return false;
+        };
+        let Some(out) = self.shape(f).normal_at(p) else {
+            return false;
+        };
+        let from = (p - centre) * (1.0 / radius);
+        let x = out.any_perp();
+        let y = out.cross(x);
+        // Drawn from the point across, `p` in the middle: circles stay circles and sides sides.
+        let flat = |q: &Vec3| {
+            let d = (*q - centre) * (1.0 / radius);
+            Vec2::new(d.dot(x), d.dot(y)) * (1.0 / (1.0 + d.dot(from)).max(1e-12))
+        };
+        self.loops.get(f).into_iter().flatten().all(|l| {
+            let drawn: Vec<Vec2> = l.iter().flat_map(|s| s.points.iter().map(flat)).collect();
+            let next = || drawn.iter().cycle().skip(1);
+            let turn = |(a, b): (&Vec2, &Vec2)| a.cross(*b).det_atan2(a.dot(*b));
+            let round: f64 = drawn.iter().zip(next()).map(turn).sum();
+            let area: f64 = drawn.iter().zip(next()).map(|(a, b)| a.cross(*b)).sum();
+            // Round `p` once to the left; or not round it, and then to the right about the rest.
+            if round.abs() > PI {
+                round > 0.0
+            } else {
+                area <= 1e-9
+            }
+        })
     }
 
     /// The face here that face `f` of `of` lies in: on the same surface, and round all of it.
@@ -743,13 +775,23 @@ impl Shell {
     /// faces reach furthest.
     #[must_use]
     pub fn bounds(&self) -> Option<[Vec3; 2]> {
+        self.bounds_of(0..self.faces.len())
+    }
+
+    /// The same of some of its faces. Where a file splits their edges, and how finely they are
+    /// drawn, makes no difference to it.
+    #[must_use]
+    pub fn bounds_of(&self, faces: impl IntoIterator<Item = usize>) -> Option<[Vec3; 2]> {
         let ways = [
             Vec3::new(1.0, 0.0, 0.0),
             Vec3::new(0.0, 1.0, 0.0),
             Vec3::new(0.0, 0.0, 1.0),
         ];
         let mut points: Vec<Vec3> = Vec::new();
-        for (i, face) in self.faces.iter().enumerate() {
+        let own = faces
+            .into_iter()
+            .filter_map(|i| Some((i, self.faces.get(i)?)));
+        for (i, face) in own {
             points.extend(face.rim.iter().copied());
             for e in ways.into_iter().flat_map(|w| [w, w * -1.0]) {
                 let furthest = match face.shape {
@@ -886,6 +928,17 @@ impl Region {
     #[must_use]
     pub fn count(&self) -> usize {
         self.triangles.len()
+    }
+
+    /// The angle the coarsest facet spans on a round of `radius`, by how far its middle is inside:
+    /// a half turn at most, and none on a round of no size.
+    #[must_use]
+    pub fn widest(&self, radius: f64) -> f64 {
+        if radius > 0.0 {
+            2.0 * (1.0 - (self.sag / radius).clamp(0.0, 1.0)).det_acos()
+        } else {
+            0.0
+        }
     }
 
     /// The triangles' numbers in runs of one after the other, each as its first and last.

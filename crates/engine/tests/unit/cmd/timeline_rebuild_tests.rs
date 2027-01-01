@@ -630,7 +630,7 @@ fn a_rebuild_beside_the_body_keeps_to_names_and_component() {
     let reply = run(&mut s, "import.rebuild_timeline", json!({"here": true}));
     assert!(reply["parameters"].as_array().unwrap().contains(&json!("depth_2")), "{reply}");
     assert_eq!(s.active_component, own);
-    let failed = super::in_new_component(&mut s, "Never", |s| {
+    let failed = super::here::in_new_component(&mut s, "Never", |s| {
         assert_ne!(s.active_component, own);
         s.execute("solid.extrude", &json!({"sketch": "none", "distance": 1}))
     });
@@ -709,7 +709,8 @@ fn a_shafts_edit_is_tried_first() {
     let check = run(&mut s, "inspect.check_timeline", json!({"trials": [{"set": {"diameter_2": 10}, "keep": ["diameter_1"]}]}));
     let tried = &check["trials"][0];
     let after: Vec<f64> = tried["dimensions"].as_array().unwrap().iter().map(|d| d["after"].as_f64().unwrap()).collect();
-    assert!(after.iter().zip([12.0, 10.0, 4.0, 10.0, 18.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{tried}");
+    let want = [12.0, 10.0, 4.0, 10.0, 18.0];
+    assert!(after.len() == want.len() && after.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{tried}");
     assert!(
         tried["moved"].as_array().unwrap().len() == 1 && tried["moved"][0]["dimension"] == "diameter_2" && tried["broken"] == json!([]),
         "{tried}"

@@ -2,6 +2,7 @@
 //! and a bore of ⌀6 at (12, 12), and others.
 
 use super::*;
+use crate::plane_geom::PlaneGeom;
 
 pub(crate) const TOL: Tolerance = Tolerance {
     length: 1e-6,
@@ -399,6 +400,77 @@ fn a_mesh_shows_how_far_round_its_corners_go() {
         1e-6,
     );
     assert!(few.iter().all(|(_, s)| !s.enough()), "{few:?}");
+}
+
+/// An arc of 20° spans less than a facet may, so its ends alone would look like enough.
+#[test]
+fn a_short_arc_needs_corners_of_its_own() {
+    let at = |deg: f64| Vec2::from_angle(deg.to_radians()) * 9.0;
+    let (a, b) = (at(0.0), at(20.0));
+    let mut p = plate_profile(3.0, 6.0);
+    p.loops = vec![vec![
+        arc([a.x, a.y], [b.x, b.y], [0.0, 0.0], 1.0),
+        line([b.x, b.y], [0.0, 0.0]),
+        line([0.0, 0.0], [a.x, a.y]),
+    ]];
+    let shown = |corners: &[Vec2]| {
+        let up: Vec<Vec3> = corners.iter().map(|c| p.frame.to_world(*c)).collect();
+        support(&p, &up, 1e-6)[0].1.enough()
+    };
+    assert!(!shown(&[]) && !shown(&[v(3.0, 0.0)]) && shown(&[a, b]));
+}
+
+/// Each explains as much as the next within the tolerance, and the first not as much as the last:
+/// one order, whichever they are found in, and the larger ends first only among those alike.
+#[test]
+fn runs_near_each_other_have_one_order() {
+    let run = |share: f64| Run {
+        axis: Axis::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0)).unwrap(),
+        share,
+        ends: [Vec::new(), Vec::new()],
+        walls: Vec::new(),
+        at: [0.0, 1.0],
+    };
+    let all = [(0.8, 300.0), (0.800_007_5, 200.0), (0.800_015, 100.0)];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let found = order.map(|k| (run(all[k].0), all[k].1)).to_vec();
+        let shares: Vec<f64> = ranked(found, 1e-5).iter().map(|r| r.share).collect();
+        assert_eq!(shares, [0.800_007_5, 0.800_015, 0.8], "{order:?}");
+    }
+}
+
+/// The plate's left and lower wall, and the round that a disc ends on.
+#[test]
+fn an_outline_says_what_it_is_lowest_at() {
+    let p = plate_profile(3.0, 6.0);
+    let wall = |axis: usize| {
+        let own = p.square_sides(1e-6).into_iter();
+        let mut there =
+            own.filter(|(at, _, k, place)| at.0 == 0 && *k == axis && place.abs() < 1e-9);
+        there.next().unwrap().1.faces[0]
+    };
+    for axis in [0, 1] {
+        assert_eq!(p.lowest(axis), Some(Lowest::Wall(wall(axis))));
+    }
+    let places: Vec<(usize, f64)> = p.square_sides(1e-6).iter().map(|s| (s.2, s.3)).collect();
+    assert_eq!(places.len(), 4, "{places:?}");
+    for want in [(1, 0.0), (0, 40.0), (1, 24.0), (0, 0.0)] {
+        let is = |(k, at): &(usize, f64)| *k == want.0 && (at - want.1).abs() < 1e-9;
+        assert!(places.iter().any(is), "{want:?} {places:?}");
+    }
+    let disc = vec![vec![circle([7.0, 7.0], 7.0)]];
+    let disc = read(&part(&disc, &[5.0], &Plane::XY), &Plane::XY).unwrap();
+    let face = disc.loops[0][0].faces[0];
+    assert_eq!(disc.lowest(0), Some(Lowest::Round(face)));
+    let [a, b] = p.run();
+    assert!((a.dist(b) - 10.0).abs() < 1e-9 && a.dist(p.frame.origin) < 1e-12);
 }
 
 #[test]

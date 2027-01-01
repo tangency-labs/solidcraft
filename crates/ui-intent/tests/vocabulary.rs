@@ -920,6 +920,44 @@ fn registration_checks_nested_members_and_every_finite_mode() {
     assert!(check(recursive).unwrap_err().contains("recursive"));
 }
 
+/// An input whose members the schema cannot list is one slot where the modes name it, and only
+/// there. One that can be listed is listed all the same, and a wrong schema is still refused.
+#[test]
+fn registration_names_an_open_ended_input_as_one() {
+    use form::Field;
+    use form::registration::{Input, Mode, Registration, Route, audit};
+
+    fn named<const N: usize>(names: [&'static str; N]) -> Result<Registration, String> {
+        let mut text = String::new();
+        let inputs = names.map(|name| Input { parameter: Some(name), route: Route::System { reason: "From a script" } });
+        let shown = Input { parameter: None, route: Route::Panel(id("tool/note")) };
+        let fields = [Field::text("note", "Note", &mut text, "")];
+        let modes =
+            vec![Mode::bind(id("default"), &id("tool"), &fields, &[vec![shown], Vec::from(inputs)].into_iter().flatten().collect::<Vec<_>>(), None)?];
+        Ok(Registration::Interactive { command: "test.open", boundary: id("tool"), modes, inventory: None })
+    }
+    let schema = json!({
+        "$defs":{"part":{"properties":{"of":{"$ref":"#/$defs/part"},"size":{"type":"number"}}}},
+        "properties":{
+            "values":{"type":"object","additionalProperties":{"type":"number"}},
+            "steps":{"type":"array","items":{"properties":{"params":true}}},
+            "part":{"$ref":"#/$defs/part"},
+            "origin":{"properties":{"x":{"type":"number"}}}
+        }
+    });
+    let check = |definition: form::registration::Definition, schema: &serde_json::Value| {
+        audit(["test.open"], "", &[definition], |_| Some(schema.clone()), |_| true)
+    };
+    check(|| named(["values", "steps", "part", "origin.x"]), &schema).unwrap();
+    assert!(check(|| named(["steps", "part", "origin.x"]), &schema).unwrap_err().contains("cannot enumerate inputs at values"));
+    assert!(check(|| named(["values", "part", "origin.x"]), &schema).unwrap_err().contains("steps[].params"));
+    assert!(check(|| named(["values", "steps", "origin.x"]), &schema).unwrap_err().contains("recursive"));
+    assert!(check(|| named(["values", "steps", "part", "origin"]), &schema).unwrap_err().contains("origin.x"));
+    let mut wrong = schema;
+    wrong["properties"]["values"] = json!({"$ref":"#/$defs/missing"});
+    assert!(check(|| named(["values", "steps", "part", "origin.x"]), &wrong).unwrap_err().contains("unresolved"));
+}
+
 #[test]
 fn registration_consumes_each_field_and_command_slot_exactly_once() {
     use form::Field;

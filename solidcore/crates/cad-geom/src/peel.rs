@@ -517,6 +517,17 @@ pub struct Hole {
     pub faces: Vec<usize>,
 }
 
+impl Hole {
+    /// How wide it is where it starts.
+    #[must_use]
+    pub fn opening(&self) -> f64 {
+        match self.seat {
+            Some(Seat::Bore { diameter, .. } | Seat::Sink { diameter, .. }) => diameter,
+            None => self.diameter,
+        }
+    }
+}
+
 /// A stretch of a hole along its axis: from where to where, and how wide at each.
 #[derive(Clone, Debug)]
 struct Stretch {
@@ -551,38 +562,14 @@ pub fn holes(shell: &Shell, tol: &Tolerance) -> Vec<Hole> {
     // Through two walls and a gap: one hole.
     let mut one: Vec<Hole> = Vec::new();
     for h in out {
-        let same = |g: &&mut Hole| {
-            let d = g.axis.direction;
-            g.through
-                && h.through
-                && g.far.is_none()
-                && h.far.is_none()
-                && (g.seat.is_none() || h.seat.is_none())
-                && (g.diameter - h.diameter).abs() <= tol.length
-                && d.cross(h.axis.direction).len() <= tol.angle
-                && (g.axis.origin - h.axis.origin).cross(d).len() <= tol.length
-        };
-        let Some(g) = one.iter_mut().find(same) else {
-            one.push(h);
-            continue;
-        };
-        let d = g.axis.direction;
-        let ahead = |h: &Hole| (h.axis.origin - g.axis.origin).dot(d);
-        let flipped = h.axis.direction.dot(d) < 0.0;
-        let far = ahead(&h) + if flipped { 0.0 } else { h.depth };
-        let near = ahead(&h) - if flipped { h.depth } else { 0.0 };
-        if h.seat.is_some() || (g.seat.is_none() && near < 0.0 && !flipped) {
-            let first = g.faces.clone();
-            let end = if flipped { -near } else { -near + g.depth };
-            *g = h;
-            g.depth = g.depth.max(end.abs());
-            g.faces.extend(first);
-        } else {
-            g.depth = g.depth.max(far);
-            g.faces.extend(h.faces);
+        let joined = one
+            .iter()
+            .enumerate()
+            .find_map(|(k, g)| Some((k, over_a_gap(g, &h, tol)?)));
+        match joined.and_then(|(k, whole)| Some((one.get_mut(k)?, whole))) {
+            Some((g, whole)) => *g = whole,
+            None => one.push(h),
         }
-        g.beyond = false;
-        g.faces.sort_unstable();
     }
     one.retain(|h| {
         let wide = h.through || h.seat.is_some() || h.tip.is_some();
@@ -597,6 +584,35 @@ pub fn holes(shell: &Shell, tol: &Tolerance) -> Vec<Hole> {
             .then(a.faces.cmp(&b.faces))
     });
     one
+}
+
+/// The one hole that two through walls on one axis are: started at the mouth that all of both is
+/// ahead of, the seat's if one has one. `None` where there is no such mouth.
+fn over_a_gap(g: &Hole, h: &Hole, tol: &Tolerance) -> Option<Hole> {
+    let d = g.axis.direction;
+    let alike = g.through
+        && h.through
+        && g.far.is_none()
+        && h.far.is_none()
+        && (g.diameter - h.diameter).abs() <= tol.length
+        && d.cross(h.axis.direction).len() <= tol.angle
+        && (g.axis.origin - h.axis.origin).cross(d).len() <= tol.length;
+    let from = |first: &Hole, next: &Hole| {
+        let along = |p: Vec3| (p - first.axis.origin).dot(first.axis.direction);
+        let end = next.axis.origin + next.axis.direction * next.depth;
+        let [near, far] = reach([along(next.axis.origin), along(end)].into_iter())?;
+        (next.seat.is_none() && near >= -tol.length).then(|| {
+            let mut faces = [first.faces.as_slice(), &next.faces].concat();
+            faces.sort_unstable();
+            Hole {
+                depth: first.depth.max(far),
+                beyond: false,
+                faces,
+                ..first.clone()
+            }
+        })
+    };
+    alike.then(|| from(g, h).or_else(|| from(h, g))).flatten()
 }
 
 /// Whether a flat face lies across the axis past the hole's end.
@@ -1379,6 +1395,18 @@ impl Profile {
     #[must_use]
     pub fn corner(&self) -> Vec2 {
         lowest(&self.loops).unwrap_or(Vec2::new(0.0, 0.0))
+    }
+
+    /// The left (0) or lower (1) side of that box.
+    #[must_use]
+    pub fn box_side(&self, axis: usize) -> [Vec2; 2] {
+        let (from, [wide, high]) = (self.corner(), self.size());
+        let along = if axis == 0 {
+            Vec2::new(0.0, high)
+        } else {
+            Vec2::new(wide, 0.0)
+        };
+        [from, from + along]
     }
 
     /// It with its outline moved by `by` in its plane.
