@@ -100,3 +100,79 @@ fn frame_after_a_change_on_large_assemblies() {
         println!("RESTFRAME bodies={bodies} frame_ms={frame:.1} rest_ms={rest:.1}");
     }
 }
+
+#[test]
+#[ignore = "PERF: cargo test --release -p solidcraft-ui-egui --lib browser::change_perf_tests::bench_batch_sketch_off_window -- --exact --ignored --nocapture --test-threads 1"]
+fn bench_batch_sketch_off_window() {
+    // A large assembly held by many joints: what the window thread had to work through again.
+    let mut h = assembly(1000);
+    for i in 0..150 {
+        exec(
+            &mut h,
+            "joint.create",
+            json!({
+                "type": "rigid",
+                "a": {"occurrence": "Base", "point": [i * 30, 200, 5], "z": [0, 0, 1]},
+                "b": {"occurrence": format!("U{i}"), "point": [0, 0, 5], "z": [0, 0, 1]},
+                "flip": true
+            }),
+        );
+    }
+    exec(&mut h, "component.activate", json!({"component": "root"}));
+    exec(&mut h, "solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 160, "height": 12, "operation": "new_body", "body_name": "Plate"}));
+    exec(&mut h, "sketch.create", json!({"plane": "XY", "offset": 12, "name": "Profile"}));
+    exec(
+        &mut h,
+        "sketch.line",
+        json!({"points": [[20, 20], [100, 20], [100, 100], [20, 100]], "closed": true, "ids": ["s1", "s2", "s3", "s4"], "infer": false}),
+    );
+    exec(&mut h, "sketch.finish", json!({}));
+    exec(&mut h, "solid.extrude", json!({"sketch": "Profile", "distance": 20, "operation": "join"}));
+    // Heavy downstream solid features that rebuild when `Profile` is edited and finished.
+    for row in 0..4 {
+        for col in 0..6 {
+            let x = 15.0 + f64::from(col) * 24.0;
+            let y = 120.0 + f64::from(row) * 9.0;
+            exec(&mut h, "solid.cylinder", json!({"base": [x, y, -1], "axis": [0, 0, 1], "radius": 2.5, "height": 14, "operation": "cut"}));
+        }
+    }
+    exec(&mut h, "solid.box", json!({"corner": [0, 0, 32], "length": 12, "width": 12, "height": 8, "operation": "new_body", "body_name": "Tag"}));
+    h.app.session.settle_feature_checks(true);
+    h.frames(2);
+
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let bg_tab = h.app.docs.current_tab();
+    crate::documents::new_tab(&mut h.app);
+    exec(&mut h, "solid.sphere", json!({"diameter": 12}));
+    h.app.session.settle_feature_checks(true);
+    h.frames(2);
+
+    let payload = json!({
+        "commands": [
+            {"command": "sketch.edit", "params": {"sketch": "Profile"}},
+            {"command": "sketch.delete", "params": {"entities": ["s1", "s2", "s3", "s4"]}},
+            {"command": "sketch.line", "params": {"points": [[20, 20], [120, 20], [120, 110], [20, 110]], "closed": true, "ids": ["n1", "n2", "n3", "n4"], "infer": false}},
+            {"command": "sketch.fillet", "params": {"point": "n1.end", "radius": 5}},
+            {"command": "sketch.finish", "params": {}}
+        ]
+    });
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", payload);
+    h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
+
+    let mut longest_ms = 0.0_f64;
+    let start = Instant::now();
+    loop {
+        let t = Instant::now();
+        h.frame();
+        longest_ms = longest_ms.max(t.elapsed().as_secs_f64() * 1e3);
+        if let Ok(got) = reply.try_recv() {
+            assert_eq!(got["ok"], true, "{got}");
+            assert_eq!(got["result"]["completed"], 5, "{got}");
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 120, "background sketch batch bench timed out");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    println!("BENCH batch_sketch_off_window {longest_ms:.2}");
+}

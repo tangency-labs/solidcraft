@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "ui.weld.notice.said_bar_far_off": "هذا القضيب بعيد عن منتصف الجزء المستدير لدرجة أن جانبه البعيد مفتوح بكامل عرضه تقريبًا: شكّل طرف القضيب على الجزء المستدير، أو ضعه أقرب إلى المنتصف، والحمه بلحام زاوي",
+    "ui.weld.notice.said_gap_kept": "فجوة الجذر المطلوبة {asked} محفوظة من طرف إلى طرف: حتى {off} بعيدًا عن كل لوح أو داخله عند طرفي الوصلة",
+    "ui.weld.notice.said_step_whole": "يُرسم اللحام قطعة واحدة فوق الدرجة: لا تمريرات ولا تمريرة خلفية هناك"
+  },
+  "de": {
+    "ui.weld.notice.said_bar_far_off": "dieser Stab steht so weit neben der Mitte des runden Teils, dass seine abgewandte Seite fast über die ganze Breite offen ist: den Stab an das runde Teil anpassen (ausklinken) oder näher zur Mitte setzen und mit einer Kehlnaht schweißen",
+    "ui.weld.notice.said_gap_kept": "der verlangte Stegabstand von {asked} wird von Ende zu Ende gehalten: an den Enden des Stoßes bis zu {off} neben jedem Blech oder in ihm",
+    "ui.weld.notice.said_step_whole": "die Naht ist über der Stufe in einem Stück gezeichnet: dort keine Lagen und keine Gegenlage"
+  },
+  "en": {
+    "ui.weld.notice.said_bar_far_off": "this bar stands so far off the middle of the round part that its far side is open nearly all the way across: cope the bar to the round part, or set it nearer the middle, and weld it with a fillet",
+    "ui.weld.notice.said_gap_kept": "the root gap of {asked} asked is kept from end to end: up to {off} off each plate, or into it, at the joint's ends",
+    "ui.weld.notice.said_step_whole": "the weld is drawn in one piece over the step: no passes and no backing run there"
+  },
+  "he": {
+    "ui.weld.notice.said_bar_far_off": "המוט הזה עומד כל כך רחוק מאמצע החלק העגול, שהצד הרחוק שלו פתוח כמעט לכל הרוחב: התאם את קצה המוט לחלק העגול, או קרב אותו לאמצע, ורתך אותו בריתוך מילאת",
+    "ui.weld.notice.said_gap_kept": "מרווח השורש המבוקש {asked} נשמר מקצה לקצה: עד {off} מחוץ לכל לוח, או בתוכו, בקצות החיבור",
+    "ui.weld.notice.said_step_whole": "הריתוך מצויר כמקשה אחת מעל המדרגה: אין שם מעברים ואין מעבר גב"
+  },
+  "ja": {
+    "ui.weld.notice.said_bar_far_off": "この丸棒は丸い部品の中央から大きく外れているため、遠い側がほぼ全幅で開いています。棒の端を丸い部品に合わせて加工するか、中央に近づけて、すみ肉溶接してください",
+    "ui.weld.notice.said_gap_kept": "指定したルート間隔 {asked} を端から端まで保ちます。継手の端では各板から最大 {off} 離れるか、板に入ります",
+    "ui.weld.notice.said_step_whole": "段の部分の溶接は一体で描かれます。そこにはパスも裏溶接もありません"
+  },
+  "ko": {
+    "ui.weld.notice.said_bar_far_off": "이 봉은 둥근 부품의 중앙에서 너무 벗어나 먼 쪽이 거의 전체 폭에 걸쳐 열려 있습니다. 봉 끝을 둥근 부품에 맞게 가공하거나 중앙에 더 가깝게 놓고 필릿 용접하십시오",
+    "ui.weld.notice.said_gap_kept": "지정한 루트 간격 {asked}을(를) 끝에서 끝까지 유지합니다. 이음 끝에서 각 판에서 최대 {off} 떨어지거나 판 안으로 들어갑니다",
+    "ui.weld.notice.said_step_whole": "단차 위의 용접은 한 덩어리로 그려집니다. 그곳에는 패스도 이면 용접도 없습니다"
+  },
+  "vi": {
+    "ui.weld.notice.said_bar_far_off": "thanh này đứng lệch khỏi giữa chi tiết tròn nhiều đến mức phía xa của nó hở gần hết bề ngang: khoét đầu thanh theo chi tiết tròn, hoặc đặt gần giữa hơn, rồi hàn góc",
+    "ui.weld.notice.said_gap_kept": "khe hở chân yêu cầu {asked} được giữ từ đầu đến cuối: tại hai đầu liên kết, cách mỗi tấm tới {off} hoặc lấn vào tấm",
+    "ui.weld.notice.said_step_whole": "mối hàn được vẽ liền một khối qua bậc: ở đó không có lớp hàn và không có đường hàn lót"
+  },
+  "zh": {
+    "ui.weld.notice.said_bar_far_off": "该圆棒偏离圆形零件中心过多，远侧几乎整个宽度都是敞开的：请将棒端加工成与圆形零件贴合，或将其移近中心，然后用角焊缝焊接",
+    "ui.weld.notice.said_gap_kept": "要求的根部间隙 {asked} 从一端到另一端保持不变：在接头两端，距每块板最多 {off}，或进入板内",
+    "ui.weld.notice.said_step_whole": "台阶处的焊缝画为一个整体：那里没有焊道，也没有封底焊道"
+  }
+}

@@ -1203,6 +1203,8 @@ impl<'a> SketchPointVisibility<'a> {
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         }
+        // A lead-in round's helper points lie off it, beside and at the corner it rounds.
+        hidden.extend(sk.lead_in_own_points().into_iter().filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         // The points of a projected curve that pieces were cut from (#8979), where no other curve
         // uses them: the trimmed-away end of a projected edge is not there to snap to.
         let sources = sk.cut_sources();
@@ -1725,6 +1727,10 @@ fn build_scene(
         let shown = if preview.is_some() { 1.0 } else { s.display_opacity(&body.name) as f32 };
         let selected = selected_occurrences.contains(&body.name) || selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
         let mesh = picture_mesh(body)?;
+        // A weld's bead (no feature makes one) is one skin, with lines across it and none along it.
+        // shortcut: made again for each picture, keep it with the bead if long animations get slow
+        let skin = s.weld_of_body(&body.name).is_some().then(|| Arc::new(solidcraft_doc::weld_contact::bead_mesh(&mesh, true)));
+        let shown_mesh = skin.as_ref().unwrap_or(&mesh);
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1739,8 +1745,14 @@ fn build_scene(
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
+        // Weld Check: a weld's bead in its grade's colour, whatever else colours the view.
+        let checked = if selected { None } else { s.weld_bead_grade(&body.name) };
+        let color = checked.map_or(color, |grade| {
+            let [r, g, b] = grade.colour(&p.analysis).map(to8);
+            Rgb(r, g, b)
+        });
         let mut all_faces_opaque: Option<bool> = None;
-        let face_colors = if selected {
+        let face_colors = if selected || checked.is_some() {
             Vec::new()
         } else if s.surface_types {
             // Surface Types: each face in its kind's colour, whatever look the design gives it.
@@ -1783,7 +1795,7 @@ fn build_scene(
             .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
         let (drawn_mesh, values) = match thickness {
             Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
-            None => (Arc::clone(&mesh), None),
+            None => (Arc::clone(shown_mesh), None),
         };
         let turns = brushed_turns(&body.body, finish.as_ref(), &face_colors);
         sc.meshes.push(SceneMesh {
@@ -1811,9 +1823,9 @@ fn build_scene(
         }
         // Drawn solid, the body hides the edges behind it, which the pictures leave out.
         let solid = body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH && (selected || all_faces_opaque != Some(false));
-        let sides = if solid { cad_geom::edge_sides::edge_sides(&mesh) } else { Vec::new() };
-        for (i, e) in mesh.edges.iter().enumerate() {
-            if !mesh.shaded_edge_visible(i) {
+        let sides = if solid { cad_geom::edge_sides::edge_sides(shown_mesh) } else { Vec::new() };
+        for (i, e) in shown_mesh.edges.iter().enumerate() {
+            if !shown_mesh.shaded_edge_visible(i) {
                 continue;
             }
             sc.lines.push(SceneLine {
@@ -2583,6 +2595,44 @@ mod tests {
         assert_eq!(mesh.triangles.len(), 12);
         assert!(Arc::ptr_eq(&mesh, &body.cached_mesh().unwrap()));
         assert!(Arc::ptr_eq(&mesh, &crate::product_scene::extract(&s).unwrap().meshes[0].mesh));
+    }
+
+    /// A picture shows a weld's bead as the view does: lines at its toes and across it, none along
+    /// it between the strips its convex face is built of.
+    #[test]
+    fn a_convex_nozzle_bead_is_pictured_without_lines_along_its_face() {
+        let mut s = Session::default();
+        // a nozzle 40 across along X at Z 60, on a shell 200 across round Z
+        for cylinder in [
+            json!({"base": [0, 0, 0], "diameter": 200, "height": 120, "axis": [0, 0, 1], "operation": "new_body", "body_name": "Sh"}),
+            json!({"base": [0, 0, -1], "diameter": 190, "height": 122, "axis": [0, 0, 1], "operation": "cut", "targets": ["Sh"]}),
+            json!({"base": [50, 0, 60], "diameter": 40, "height": 80, "axis": [1, 0, 0], "operation": "cut", "targets": ["Sh"]}),
+            json!({"base": [75, 0, 60], "diameter": 40, "height": 65, "axis": [1, 0, 0], "operation": "new_body", "body_name": "Noz"}),
+            json!({"base": [74, 0, 60], "diameter": 32, "height": 67, "axis": [1, 0, 0], "operation": "cut", "targets": ["Noz"]}),
+        ] {
+            s.execute("solid.cylinder", &cylinder).unwrap();
+        }
+        let picks = json!({"line": [{"edge": [98.6531127, -16.3573639, 48.4918878], "body": "Sh", "index": 3}]});
+        s.execute("weld.create", &json!({"weld_type": "fillet", "size": {"a": 3, "h": 1}, "face": "convex", "picks": picks})).unwrap();
+        // Of a line in the bead's face, clear of both parts: whether it runs round the nozzle. The
+        // first line beside a toe is 0.42 mm off its part, a toe and the root lie on theirs.
+        let along = |line: &[Vec3]| {
+            let (p, q) = (line[line.len() / 2 - 1], line[line.len() / 2]);
+            let from_nozzle = Vec3::new(0.0, q.y, q.z - 60.0);
+            if from_nozzle.len() < 20.1 || Vec3::new(q.x, q.y, 0.0).len() < 100.1 {
+                return None;
+            }
+            Some(Vec3::X.cross(from_nozzle).normalized()?.dot((q - p).normalized()?).abs() > 0.5)
+        };
+        let drawn = s.drawn_world_state().unwrap();
+        let bead = drawn.bodies.last().unwrap();
+        assert!(s.weld_of_body(&bead.name).is_some(), "{} is no bead", bead.name);
+        assert!(bead.mesh().edges.iter().any(|e| along(e) == Some(true)), "the bead has no strips: this test shows nothing");
+        let bare = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT };
+        let lines = scene_with_guides(&s, &home_camera(&s).unwrap(), &[], bare).unwrap().lines;
+        let pictured: Vec<bool> = lines.iter().filter_map(|l| along(&l.points)).collect();
+        assert!(pictured.contains(&false), "the lines across the bead are drawn");
+        assert_eq!(pictured.iter().filter(|along| **along).count(), 0, "lines along the bead's face");
     }
 
     /// A render can leave out the ground grid and the origin's axes (a box straddling Z 0 is cut

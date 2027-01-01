@@ -1,0 +1,1 @@
+blend: a round or chamfer that ends in the valley between two sloped end faces, or at the inside corner of a chamfered notch, is closed on both of them and split where they cross, where it was closed on one with a slightly wrong volume

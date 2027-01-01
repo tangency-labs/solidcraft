@@ -53,10 +53,10 @@ const EMPTY_PRT: &[u8] = include_bytes!("fixtures/creo/empty_part.prt");
 
 /// cadmpeg's example model, a 10 mm cube from the origin to (10, 10, 10), written by cadmpeg's
 /// writer for `codec` at `target`.
-fn cube_written(codec: cadmpeg_registry::Format, target: &str) -> Vec<u8> {
+fn cube_written(codec: &dyn cadmpeg_ir::codec::write::Encoder, target: &str) -> Vec<u8> {
     use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
     let ir = cadmpeg_ir::examples::unit_cube().unwrap();
-    let plan = cadmpeg_registry::build_encoder(codec).plan(EncodeInput::new(&ir, None).with_target(TargetRequest::Explicit(target))).unwrap();
+    let plan = codec.plan(EncodeInput::new(&ir, None).with_target(TargetRequest::Explicit(target))).unwrap();
     let mut out = Vec::new();
     plan.write_to(&mut out).unwrap();
     out
@@ -73,7 +73,7 @@ fn box_iges() -> Vec<u8> {
 }
 
 fn cube_usda() -> Vec<u8> {
-    cube_written(cadmpeg_registry::Format::Usd, "usda")
+    cube_written(&cadmpeg_codec_usd::UsdCodec, "usda")
 }
 
 /// The bodies `imported`'s records build, each with its volume and its faces, edges and vertices.
@@ -170,7 +170,7 @@ fn detects_each_format_from_its_contents() {
     assert_eq!(detect(&cube_usda()), Some(Format::Usd));
     assert_eq!(detect(TETRA_PRT), Some(Format::Creo));
     assert_eq!(detect(MEMBERS_ASM), Some(Format::Creo));
-    let step = cube_written(cadmpeg_registry::Format::Step, "ap242e1");
+    let step = cube_written(&cadmpeg_codec_step::StepCodec::default(), "ap242e1");
     assert_eq!(detect(&step), None, "STEP is read by our own reader");
     assert_eq!(detect(b"not a CAD file"), None);
     assert_eq!(detect(&[]), None);
@@ -784,10 +784,8 @@ const PLATE_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/plat
 /// compare with the records: cadmpeg's STEP writer (AP214), then SolidCraft's STEP reader. Returns the
 /// import, or why there is none, and the writer's losses.
 fn by_step_text(ir: &cadmpeg_ir::document::CadIr) -> (Result<solidcraft_kernel::StepImport, String>, Vec<String>) {
-    use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
-    let plan = match cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step)
-        .plan(EncodeInput::new(ir, None).with_target(TargetRequest::Explicit("ap214")))
-    {
+    use cadmpeg_ir::codec::write::{EncodeInput, Encoder, target::TargetRequest};
+    let plan = match cadmpeg_codec_step::StepCodec::default().plan(EncodeInput::new(ir, None).with_target(TargetRequest::Explicit("ap214"))) {
         Ok(plan) => plan,
         Err(e) => return (Err(e.to_string()), Vec::new()),
     };
