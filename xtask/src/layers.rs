@@ -89,6 +89,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // tolerance analysis on plain numbers: no kernel, no document
     ("feature-tolerance", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),
+    // Stretch (#20512): a part made longer, wider or taller, its details kept their size
+    ("feature-stretch", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
     // the curved-face weld bead builder feature-weld calls, through the kernel adapter (welds #35311: its maths
@@ -211,6 +213,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["weld-curved", "feature-weld"],
     &["kernel", "feature-shaft-spline"],
     &["kernel", "feature-sheet-metal"],
+    &["kernel", "feature-stretch"],
     &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],

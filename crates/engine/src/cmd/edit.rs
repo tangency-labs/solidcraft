@@ -6889,6 +6889,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::construct::COMMANDS)
         .chain(super::surface::COMMANDS)
         .chain(super::surface_boundary::COMMANDS)
+        .chain(super::stretch::COMMANDS)
         .chain(super::surface_morph::COMMANDS)
         .chain(super::surface_match::COMMANDS)
         .chain(super::net_edits::COMMANDS)

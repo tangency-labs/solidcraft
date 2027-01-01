@@ -234,6 +234,7 @@ pub mod point_path;
 mod polybool;
 mod polyhedron;
 mod prism;
+mod prism_band;
 mod prism_curve;
 mod prism_measure;
 pub mod profile;
@@ -680,6 +681,9 @@ pub use prism::{
     plane_section_regions, plane_section_regions_within, region_place, region_reach_lower, regions_overlap, section_measure,
 };
 pub use prism::{BridgedWalls, ChannelFill, Contour, FillFailure, FillNote, FillOptions, FillRefusal, FillSide};
+pub use prism_band::PrismCrossing;
+pub use prism_band::longest_run_middle;
+pub use prism_band::prism_band;
 pub use prism_curve::PlanarPiece;
 pub use prism_curve::PlanarSpline;
 pub use prism_measure::PrismSection;

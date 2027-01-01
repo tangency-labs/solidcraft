@@ -399,6 +399,7 @@ star	false
 status_error	false
 status_pin	false
 status_recovery	false
+stretch	false
 style	false
 style_faint_tangents	false
 style_hidden_edges	false

@@ -26,6 +26,7 @@ pub mod end_move;
 pub mod extrude;
 pub mod fill;
 pub mod fit;
+pub use solidcore_kernel::prism::band;
 pub use solidcore_kernel::prism::inset;
 pub use solidcore_kernel::prism::measure;
 pub use solidcore_kernel::prism::placement;

@@ -590,6 +590,8 @@ mod solid_sweep;
 mod split_files;
 pub(crate) mod split_picks;
 pub mod state;
+mod stretch;
+mod stretch_sketch;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
@@ -1140,6 +1142,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(solid_sweep::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
+    v.extend(stretch::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());
     v.extend(net_edits::COMMANDS.iter());
