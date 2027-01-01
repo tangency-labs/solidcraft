@@ -99,9 +99,9 @@ pub(crate) fn saved(app: &SolveApp, target: &RenderBodyTarget) -> bool {
 }
 
 /// Opens the window for the surface saved on `target` in the open shot, or else the one of the
-/// selected body, or the shot's only one. An axis or a plane selected before is used.
-pub(crate) fn start(app: &SolveApp, target: Option<&RenderBodyTarget>) -> Result<Dialog, String> {
-    let picked = app.session.selection.iter().find_map(|sel| match sel {
+/// body in `selected`, or the shot's only one. An axis or a plane in `selected` is used.
+pub(crate) fn start(app: &SolveApp, target: Option<&RenderBodyTarget>, selected: &[Sel]) -> Result<Dialog, String> {
+    let picked = selected.iter().find_map(|sel| match sel {
         Sel::Body { name } | Sel::Face { body: name, .. } => solidcraft_engine::render_body_target(&app.session, name),
         _ => None,
     });
@@ -144,7 +144,7 @@ pub(crate) fn start(app: &SolveApp, target: Option<&RenderBodyTarget>) -> Result
     d.active = ORIGIN_INPUT;
     // The Render workspace has no Browser to pick an axis or a plane from: one selected before
     // goes into its field.
-    for sel in app.session.selection.iter() {
+    for sel in selected {
         let field = match sel {
             Sel::Axis { .. } => ALONG_INPUT,
             Sel::Plane { .. } => PLANE_INPUT,

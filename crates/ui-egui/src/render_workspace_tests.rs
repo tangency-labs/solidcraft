@@ -17567,7 +17567,7 @@ fn edges_are_picked_in_the_render_workspace_only_while_a_surface_is_placed() {
     let rim = [80.0, 60.0, 4.0];
     assert!(!edge_at(&mut h, rim), "a click in Render takes a face");
     let target = h.app.session.doc.render.setups["Cover"].surfaces.iter().next().unwrap().target.clone();
-    h.app.dialog = Some(crate::dialogs_surface_place::start(&h.app, Some(&target)).unwrap());
+    h.app.dialog = Some(crate::dialogs_surface_place::start(&h.app, Some(&target), &[]).unwrap());
     h.settle();
     assert!(edge_at(&mut h, rim));
     h.app.dialog = None;
@@ -17589,7 +17589,10 @@ fn a_surface_placement_has_the_design_s_unit_and_says_when_there_is_nothing_to_p
     assert!((placing(&h).1.len() - 50.8).abs() < 1e-9);
     h.app.dialog = None;
     // An axis and a plane selected before the command are in their fields: the Render workspace has
-    // no Browser to pick them from.
+    // no Browser to pick them from, and entering it puts its own selection in place.
+    enter(&mut h.app, false).unwrap();
+    h.settle();
+    assert!(!active(&h.app));
     h.app.session.selection =
         vec![solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }, solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
     h.app.start("render.surface.place");
@@ -17601,5 +17604,5 @@ fn a_surface_placement_has_the_design_s_unit_and_says_when_there_is_nothing_to_p
     let target = h.app.session.doc.render.setups["Cover"].surfaces.iter().next().unwrap().target.clone();
     h.app.run("render.library.surface.unbind", json!({"name": "Cover", "target": target})).unwrap();
     h.settle();
-    assert!(crate::dialogs_surface_place::start(&h.app, None).is_err());
+    assert!(crate::dialogs_surface_place::start(&h.app, None, &[]).is_err());
 }

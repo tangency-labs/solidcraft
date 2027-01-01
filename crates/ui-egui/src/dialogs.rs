@@ -2064,7 +2064,7 @@ impl Dialog {
                 d
             }
             "scan.align" => crate::dialogs_scan_align::start(s),
-            crate::dialogs_surface_place::COMMAND => return crate::dialogs_surface_place::start(app, None).ok(),
+            crate::dialogs_surface_place::COMMAND => return crate::dialogs_surface_place::start(app, None, &app.session.selection).ok(),
             "solid.remove" => Dialog::new(Kind::Remove, vec![SelInput::new("Bodies", selection::BODY_OR_FEATURE, true)]),
             "solid.pattern.path" => Dialog::new(
                 Kind::PathPattern {
