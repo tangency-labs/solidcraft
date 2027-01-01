@@ -2613,7 +2613,13 @@ fn a_late_cranelift_compile_never_replaces_another_components_code() {
     let first: Arc<[u8]> = Arc::from(importer_component());
     let (engine, component) = compile_with(&first, stack_bytes, Tier::Baseline).unwrap();
     cache().compiled.lock().unwrap().clear();
-    cache().compiled.lock().unwrap().push(Compiled { bytes: first, stack_bytes, engine: engine.clone(), component: component.clone(), tier: Tier::Baseline });
+    cache().compiled.lock().unwrap().push(Compiled {
+        bytes: first,
+        stack_bytes,
+        engine: engine.clone(),
+        component: component.clone(),
+        tier: Tier::Baseline,
+    });
     let gate = cache().gate.lock().unwrap();
     let worker = optimize_in_background().unwrap();
     // Another component (the same bytes in another allocation stand in for one) replaces the
@@ -4200,7 +4206,6 @@ fn panel_describe_is_cached_per_component_and_preserves_entry_fuel_budget() {
     }
 }
 
-
 #[test]
 fn alternating_two_components_stays_cached_and_evicts_past_capacity() {
     cache().compiled.lock().unwrap().clear();
@@ -4226,4 +4231,3 @@ fn alternating_two_components_stays_cached_and_evicts_past_capacity() {
     drop(compiled);
     cache().compiled.lock().unwrap().clear();
 }
-
