@@ -6382,6 +6382,7 @@ impl Session {
             self.doc_mut().reserved_body_names.clear();
         }
         let mut pins: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut requests: Vec<(u64, Vec<String>)> = Vec::new();
         let mut by_place: Vec<(u64, bool)> = Vec::new();
         let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut split_pins: Vec<(u64, Vec<String>)> = Vec::new();
@@ -6463,6 +6464,28 @@ impl Session {
             let left_out = r.state.pattern_left_out(f.id);
             // While some of a Join's copies touch, each copy's name waits in its place.
             if f.pieces_touch(made.len(), layout) {
+                continue;
+            }
+            // A Web with a body for each group of walls keeps its names by curve, those of the walls
+            // that share a body included.
+            if f.kind.grouped_walls().is_some() {
+                let made: Vec<String> = made.iter().map(|n| n.to_string()).collect();
+                let mut pinned = f.clone();
+                pinned.pin_body_names(&made, left_out, None);
+                let pinned_len = pinned.body_names.len();
+                // A name a configuration alternative has now is still this body's.
+                for (stored, was) in pinned.body_names.iter_mut().zip(&f.body_names) {
+                    let taken = |holder: &solidcraft_doc::ModelBody| self.configuration_alternatives(f.id, holder.feature);
+                    if f.body_names.len() == pinned_len && !was.trim().is_empty() && r.state.body(was).is_some_and(taken) {
+                        stored.clone_from(was);
+                    }
+                }
+                if pinned.requested_body_names != f.requested_body_names {
+                    requests.push((f.id, pinned.requested_body_names));
+                }
+                if pinned.body_names != f.body_names {
+                    pins.push((f.id, pinned.body_names));
+                }
                 continue;
             }
             if layout.is_some() || f.pins_every_body_name() && (f.pattern_names_in_order || made.len() != f.body_names.len() || !left_out.is_empty())
@@ -6558,6 +6581,11 @@ impl Session {
                 f.body_names = names;
                 // Stored as the copies have them now: read source by source from here on (#12114).
                 f.pattern_names_in_order = false;
+            }
+        }
+        for (id, names) in requests {
+            if let Some(f) = doc.feature_mut(id) {
+                f.requested_body_names = names;
             }
         }
         for (id, placed) in by_place {

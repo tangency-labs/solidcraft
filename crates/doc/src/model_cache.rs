@@ -1280,6 +1280,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
                 records["rib_new_body_records"] = json!(1);
             }
+            if doc.features.iter().any(|f| f.kind.grouped_walls().is_some()) {
+                records["web_group_records"] = json!(1);
+            }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
@@ -1775,7 +1778,8 @@ impl SavedModel {
                 let invalid = || bad("saved model: pattern layouts");
                 for layout in layouts.as_object().ok_or_else(invalid)?.values() {
                     let slots = layout.get("made_slots").and_then(Json::as_array).ok_or_else(invalid)?;
-                    held = held.saturating_add(1).saturating_add(slots.len());
+                    let walls = ["shared", "webs"].iter().filter_map(|key| layout.get(*key)?.as_array()).map(Vec::len).sum::<usize>();
+                    held = held.saturating_add(1).saturating_add(slots.len()).saturating_add(walls);
                 }
             }
             if held > MAX_HELD {
@@ -2088,6 +2092,11 @@ impl SavedModel {
     pub fn supports_rib_new_body(&self, doc: &Document) -> bool {
         self.records.get("rib_new_body_records").and_then(Json::as_u64) == Some(1)
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. }))
+    }
+
+    /// An older editor keeps the choice of a body for each group of a Web's walls, but builds one.
+    pub fn supports_web_groups(&self, doc: &Document) -> bool {
+        self.records.get("web_group_records").and_then(Json::as_u64) == Some(1) || !doc.features.iter().any(|f| f.kind.grouped_walls().is_some())
     }
 
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
@@ -2491,6 +2500,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("rib_new_body_records") {
             records["rib_new_body_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("web_group_records") {
+            records["web_group_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
         }
@@ -2642,6 +2654,9 @@ impl Model {
         }
         if !saved.supports_rib_new_body(doc) {
             return Err(bad("saved model: separate walls need reevaluation"));
+        }
+        if !saved.supports_web_groups(doc) {
+            return Err(bad("saved model: the bodies of a web's walls need reevaluation"));
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));

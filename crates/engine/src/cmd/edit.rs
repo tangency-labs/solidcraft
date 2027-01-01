@@ -3083,8 +3083,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
         // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
-        // extrudes, frame members, captured positions and copies read it throughout, so they do, and
-        // so does an Emboss, whose result is checked (`refuse_emboss_apart`).
+        // extrudes, frame members, captured positions, webs with bodies of their own and copies read
+        // it throughout, so they do, and so does an Emboss, whose result is checked
+        // (`refuse_emboss_apart`).
         matches!(
             f.kind,
             FeatureKind::Extrude { .. }
@@ -3094,6 +3095,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 | FeatureKind::Mirror { .. }
                 | FeatureKind::Move { .. }
                 | FeatureKind::Emboss { .. }
+                | FeatureKind::Rib { new_body: true, web: true, .. }
         )
     };
     let defer = s.defers_edit_refresh() && !reads_model_throughout;
@@ -3773,6 +3775,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     super::split_picks::after_edit(s, &f, &mut nf);
     edit_pattern_names(s, &f, &mut nf, set.get("body_names").is_some());
+    let web_before = f.kind.names_walls_by_curve(&nf.kind).then(|| model_with_webs(s, &[id]));
+    if let Some(model) = web_before.as_ref().filter(|_| set.get("body_names").is_none()) {
+        nf.follow_web_curves(&f.kind, &model.walls_of_one_body(&f, &f.kind));
+    }
     if let FeatureKind::Mirror { bodies: old, combine: false, .. } = &f.kind
         && set.get("body_names").is_none()
         && nf.body_names.len() == old.len()
@@ -3999,6 +4005,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
+        if let Some(model) = &web_before {
+            s.doc_mut().follow_web_copies(&[(id, f.kind.clone())], model);
+        }
         super::piece_names::touching_chosen(s.doc_mut(), &f);
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
@@ -5210,8 +5219,8 @@ fn newly_broken_in_history_with_left_out(
     include_left_out: bool,
 ) -> Vec<(String, String)> {
     // An Endplate Connector's empty name slots are the ends it skips (saying so) and the face
-    // plates it hasn't, and a Joint Plate's the plates and packers it doesn't make: not copies a
-    // pattern dropped.
+    // plates it hasn't, a Joint Plate's the plates and packers it doesn't make, and a Web's the walls
+    // that share a body: not copies a pattern dropped.
     let include_left_out = |id: u64| {
         include_left_out
             && !after_doc.feature(id).is_some_and(|f| {
@@ -5220,6 +5229,7 @@ fn newly_broken_in_history_with_left_out(
                     solidcraft_doc::FeatureKind::FrameEndPlate { .. }
                         | solidcraft_doc::FeatureKind::FrameJointPlate { .. }
                         | solidcraft_doc::FeatureKind::FrameMember { .. }
+                        | solidcraft_doc::FeatureKind::Rib { .. }
                 )
             })
     };
@@ -5246,6 +5256,20 @@ fn whole_history(doc: &solidcraft_doc::Document, model: &solidcraft_doc::Model) 
     copy.keep(model.kept());
     copy.evaluate(&doc);
     copy
+}
+
+/// The design of `s` built up to the last of the Webs `webs` and of what copies them, also where the
+/// marker is before them: which of their walls share a body decides whose name each body has.
+pub(super) fn model_with_webs(s: &Session, webs: &[u64]) -> solidcraft_doc::Model {
+    let mut doc = (*s.doc).clone();
+    let end = doc.end_of_webs(webs);
+    if doc.marker.is_some_and(|marker| marker < end) {
+        doc.marker = Some(end).filter(|end| *end < doc.features.len());
+    }
+    let mut model = s.model.clone();
+    model.keep(s.model.kept());
+    model.evaluate(&doc);
+    model
 }
 
 /// Whether `after_doc` differs from `before_doc` only in sketch constraints and dimensions (and
@@ -7073,6 +7097,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && (cid == "solid.rib" || cid == "solid.web")
         && let Some(parameters) = params.as_object_mut()
     {
+        // An edit that knows nothing of the choice keeps the bodies the web makes.
+        let stays_new = parameters.get("operation").and_then(Value::as_str).is_some_and(|op| op.eq_ignore_ascii_case("new"));
+        if cid == "solid.web" && stays_new && old.kind.grouped_walls().is_some() {
+            parameters.entry("body_per_group").or_insert_with(|| json!(true));
+        }
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
         parameters.entry("copies_keep_side").or_insert_with(|| json!(copies_keep_side));
     }
@@ -8236,6 +8265,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
         }
+    }
+    if trial.doc.feature(id).is_some_and(|web| old.kind.names_walls_by_curve(&web.kind)) {
+        let model = model_with_webs(s, &[id]);
+        let doc = trial.doc_mut();
+        if !names_given && let Some(web) = doc.feature_mut(id) {
+            web.follow_web_curves(&old.kind, &model.walls_of_one_body(&old, &old.kind));
+        }
+        doc.follow_web_copies(&[(id, old.kind.clone())], &model);
     }
     super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =

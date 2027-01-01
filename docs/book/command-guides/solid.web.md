@@ -13,6 +13,7 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | Curves | The open sketch lines, one wall per line. | Two crossing lines over a pocket. |
 | Direction | **In plane** fills in the sketch plane. **Normal** grows along its normal. **Axis or edge** and **Vector** set a common direction for straight lines. | Normal for walls standing in a pocket. |
 | Operation | Join adds the walls to the part. New Body trims them to the supporting solids and keeps the result separate. | Use New Body for a removable divider. |
+| Bodies (New Body only) | **One body** keeps all walls together as one body, even walls that don't touch. **One per group** makes a body for each wall, and one body of walls that cross or share a face. | Choose One per group for two dividers you want to take out one at a time. |
 | Thickness | How thick each wall is. It starts at 2 mm. | 0.080 in for the ribs of a lightened pocket. |
 | Depth | How far each wall fills from the sketch. Empty means to the next face of the part. | Leave it empty to run the walls down to the floor. |
 | Start and End | Choose where each selected curve stops without changing the sketch. Automatic follows Extend ends. Sketch end keeps the original endpoint. | Set both to Distance to shorten a divider. |
@@ -44,6 +45,14 @@ With a fixed **Depth**, every wall travels the specified distance. A wall that m
 Drag the arrow across the wall to change Thickness. Drag the arrow toward the part to set Depth. Double-click the depth arrow to reverse a one-sided wall. Click either arrow and type an exact value in the box. Leave Depth empty for an automatic stop. In a Web the first line shows the controls for all the walls.
 
 The handles are there with Direction on **In plane** and **Normal**. For **Axis or edge** and **Vector**, type the values in the window. The handles change the preview and the dialog together. Cancel discards the edits. Click OK to apply them as one feature.
+
+#### Separate dividers
+
+With **Operation** on **New Body**, set **Bodies** to **One per group** to get a body for each divider.
+
+- Walls that cross, or that share a face where they meet, are one body. Walls that only touch along an edge are not. The walls are compared as they are after they're trimmed to the part, so two lines that cross inside a post give separate walls.
+- One line always gives one body, also when a post splits its wall into two pieces.
+- Each body keeps the name of its first line's wall. Draw a line that connects two dividers and they become one body with the first one's name. Remove that line and the second divider gets its own name back.
 
 #### Tips and common mistakes
 

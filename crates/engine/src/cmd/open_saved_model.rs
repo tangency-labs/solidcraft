@@ -1539,8 +1539,7 @@ impl Session {
         if saved.is_unchecked() {
             return Vec::new();
         }
-        let built = saved.built_features();
-        let Ok(saved) = saved.final_state() else { return Vec::new() };
+        let Ok((saved, built)) = saved_beside_web_groups(saved, &self.doc, &self.model) else { return Vec::new() };
         let rebuilt = self.model.state();
         let Otherwise { changed, hardware, new } = rebuilt_otherwise(self, &saved, &built);
         let line = |(name, why, still_built): &(String, String, bool)| {
@@ -1603,8 +1602,7 @@ fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> 
 /// differently, shown as rebuilt, the press-in hardware of the others, and each body the saved model
 /// does not have ([`shown_new`]).
 fn said_as_rebuilt(s: &Session, saved: &SavedModel) -> Vec<String> {
-    let Ok(state) = saved.final_state() else { return Vec::new() };
-    let built = saved.built_features();
+    let Ok((state, built)) = saved_beside_web_groups(saved, &s.doc, &s.model) else { return Vec::new() };
     let Otherwise { changed, hardware, new } = rebuilt_otherwise(s, &state, &built);
     let changed = changed.iter().map(|(name, why, still_built)| {
         let shown = if *still_built { "it is shown as rebuilt" } else { "the design is used without it" };
@@ -1652,10 +1650,15 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
     if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) || !saved.reads_own_distances(&s.doc) {
         return Keeping { said: said_as_rebuilt(s, saved), ..Keeping::default() };
     }
-    let Ok(saved_state) = saved.final_state() else { return Keeping::default() };
+    if saved.final_state().is_err() {
+        return Keeping::default();
+    }
     let settled = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
+    let Ok((saved_state, built)) = saved_beside_web_groups(saved, &s.doc, &s.model) else {
+        return Keeping { said: settled, ..Keeping::default() };
+    };
     let now_built = NowBuilt::find(s, saved, &saved_state);
-    let (built, rebuilt) = (saved.built_features(), s.model.state());
+    let rebuilt = s.model.state();
     let mut new = new_bodies(&s.doc, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
     new.retain(|name| !now_built.made.contains(name));
     let mut kept = keep_but_now_built(s, now_built, |s, left| {
@@ -1842,6 +1845,45 @@ fn push_as_saved(s: &mut Session, mut as_saved: Document) {
     step.doc = Arc::new(as_saved);
     s.undo.push(step);
     s.trim_undo_history();
+}
+
+/// The final state of `saved`, the saved model of `doc`, and the features it has built, to compare
+/// `model`, the rebuild of `doc`, with. An older version makes one body of the walls of a Web that
+/// now has a body for each group of them: what follows from that is no difference between the
+/// versions' shapes, so those bodies are as rebuilt, and a step that fails for it was not built. The
+/// design is evaluated as that version read it to tell which they are. The other bodies stay as saved.
+fn saved_beside_web_groups(
+    saved: &SavedModel,
+    doc: &Document,
+    model: &solidcraft_doc::Model,
+) -> solidcraft_doc::Result<(Arc<ModelState>, BTreeSet<u64>)> {
+    let (state, mut built) = (saved.final_state()?, saved.built_features());
+    // A version without separate walls joined them all to the part: each of them is a new body.
+    if saved.supports_web_groups(doc) || !saved.supports_rib_new_body(doc) {
+        return Ok((state, built));
+    }
+    let mut older = doc.clone();
+    for f in &mut older.features {
+        if let FeatureKind::Rib { body_per_group, .. } = &mut f.kind {
+            *body_per_group = false;
+        }
+    }
+    let mut read = model.clone();
+    read.keep(model.kept());
+    read.evaluate(&older);
+    let (now, was) = (model.state(), read.state());
+    let mut state = (*state).clone();
+    for name in now.bodies.iter().chain(&was.bodies).map(|b| &b.name).collect::<BTreeSet<_>>() {
+        let same = was.body(name).is_some_and(|body| difference(body, now.body(name)).is_none());
+        if same {
+            continue;
+        }
+        state.bodies.retain(|b| b.name != *name);
+        state.bodies.extend(now.body(name).cloned());
+    }
+    let fails = |model: &solidcraft_doc::Model, id: u64| model.result(id).is_some_and(|r| r.error.is_some());
+    built.retain(|id| !fails(model, *id) || fails(&read, *id));
+    Ok((Arc::new(state), built))
 }
 
 /// The bodies of `rebuilt`, the rebuild of `doc`, that the saved model `saved` does not have. One that
@@ -2521,7 +2563,9 @@ fn one_more_of_its_step(saved: &ModelState, body: &ModelBody) -> bool {
 /// as rebuilt. Returns what to say, the rebuilt bodies from before the edit, by the base feature
 /// each kept body got, and the edited design before any body is kept ([`KeptDesign::before`]).
 fn keep_edited(s: &mut Session, early: &Early, now_built: &NowBuilt) -> Keeping {
-    let Ok(original) = early.saved.final_state() else { return Keeping { before: Some(s.doc.clone()), ..Keeping::default() } };
+    let Ok((original, _)) = saved_beside_web_groups(&early.saved, &early.opened, &early.model) else {
+        return Keeping { before: Some(s.doc.clone()), ..Keeping::default() };
+    };
     let doubled = super::kept_body::settle_built_again(s, &early.saved, &early.opened);
     // With a body there twice, what later features make had other names than in the saved model: one
     // that made as many bodies there made none that is new.
@@ -3475,11 +3519,14 @@ impl Recheck {
             // A cancelled rebuild may have been cut short: it is never taken.
             let rebuilt = (healed && !watched.is_cancelled()).then(|| {
                 let state = model.state();
-                let built = against.as_ref().map(|saved| saved.built_features()).unwrap_or_default();
+                let beside = against.as_ref().and_then(|saved| saved_beside_web_groups(saved, &design, &model).ok());
+                let (saved_state, built) = beside.map_or_else(
+                    || (None, against.as_ref().map(|saved| saved.built_features()).unwrap_or_default()),
+                    |(state, built)| (Some(state), built),
+                );
                 let refused = refused_ids(&model.results, &built);
                 // Adopting a thinned file can already have rebuilt its missing steps in
                 // the window. Compare with the file, even if the window now matches (#41946).
-                let saved_state = against.as_ref().and_then(|saved| saved.final_state().ok());
                 let original = saved_state.as_deref().unwrap_or(&shown);
                 let spent = all_used_up(&design, refused.iter().copied(), original, &state);
                 let (changes, unsaved) = differing_and_unsaved(original, (&model, &state), &design, &built, &spent);
