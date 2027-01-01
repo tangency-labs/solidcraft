@@ -269,7 +269,7 @@ pub struct OffsetExecutive {
     /// relation named them before the merge cleared it. The merge carries each offset face's
     /// [`ids::OFFSET_REVOLVED_SOURCE`] tag to the faces it leaves of it, and the tags are read
     /// into this and removed as soon as it returns.
-    pub(super) revolved_of_result: Vec<(FaceId, Vec<(FaceId, FaceuseId)>)>,
+    pub(super) revolved_of_result: Vec<RevolvedSources>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
     pub(super) edgeuse_to_edgeuses: Relation<EdgeuseId, EdgeuseId>,
     pub(super) edge_to_faces: Relation<EdgeId, FaceId>,
@@ -3431,10 +3431,7 @@ impl OffsetExecutive {
     /// # Errors
     ///
     /// Those of the faces and their uses.
-    fn revolved_offset_sources(
-        &self,
-        original: &Brep,
-    ) -> Result<Vec<(FaceId, Vec<(FaceId, FaceuseId)>)>> {
+    fn revolved_offset_sources(&self, original: &Brep) -> Result<Vec<RevolvedSources>> {
         let Some(offset) = self.offset_brep.as_ref() else {
             return Ok(Vec::new());
         };
@@ -5885,6 +5882,10 @@ fn removed_faces_edgeuses(result: &Brep, faces: &[FaceId]) -> Result<BTreeSet<Ed
     Ok(gone)
 }
 
+/// Not upstream (#42739): a face of the offset that offsets faces of the input on surfaces of
+/// revolution, with those faces and their uses.
+pub(super) type RevolvedSources = (FaceId, Vec<(FaceId, FaceuseId)>);
+
 /// Not upstream (#42739): tags each face of `offset` in `revolved`
 /// ([`OffsetExecutive::revolved_offset_sources`]) with [`ids::OFFSET_REVOLVED_SOURCE`], its
 /// index there, with `Behavior::Copy`, so every face the merge leaves of it carries it.
@@ -5894,7 +5895,7 @@ fn removed_faces_edgeuses(result: &Brep, faces: &[FaceId]) -> Result<BTreeSet<Ed
 /// Those of the attribute store.
 pub(super) fn tag_revolved_sources(
     offset: &Brep,
-    revolved: &[(FaceId, Vec<(FaceId, FaceuseId)>)],
+    revolved: &[RevolvedSources],
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
     clear_revolved_sources(notifications.attributes)?;
@@ -5915,9 +5916,9 @@ pub(super) fn tag_revolved_sources(
 /// with the sources in `revolved` the tag names.
 pub(super) fn read_revolved_sources(
     brep: &Brep,
-    revolved: &[(FaceId, Vec<(FaceId, FaceuseId)>)],
+    revolved: &[RevolvedSources],
     notifications: &OffsetNotifications<'_>,
-) -> Vec<(FaceId, Vec<(FaceId, FaceuseId)>)> {
+) -> Vec<RevolvedSources> {
     let mut found = Vec::new();
     for &f in brep.face_list() {
         let key = (notifications.result_key_of)(EntityRef::Face(f)).key;

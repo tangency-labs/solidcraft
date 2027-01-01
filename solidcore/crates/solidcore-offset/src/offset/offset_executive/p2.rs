@@ -1102,8 +1102,7 @@ pub(crate) fn refuse_kept_past_axis(
             continue;
         };
         let better = match (&refused, &fold) {
-            (None, _) => true,
-            (Some((_, _, None)), Some(_)) => true,
+            (None, _) | (Some((_, _, None)), Some(_)) => true,
             (Some((_, _, Some((least, _)))), Some((wall, _))) => wall < least,
             _ => false,
         };
@@ -1202,13 +1201,12 @@ fn kept_past_axis_fold(
                 distance,
                 approx_tol_3d,
             )?;
-            let (src_own, src_whole) = match source {
-                Some(found) => found,
-                None => {
-                    let found = own_trim_box(kernel, original, face)?;
-                    source = Some(found);
-                    found
-                }
+            let (src_own, src_whole) = if let Some(found) = source {
+                found
+            } else {
+                let found = own_trim_box(kernel, original, face)?;
+                source = Some(found);
+                found
             };
             let bx = box_on_stretch(kernel, rev, src_own, src_whole, src)?;
             under = Some(match under {
