@@ -51929,6 +51929,198 @@ fn a_loft_s_whole_foot_chamfered_keeps_its_setback_on_every_edge() {
     }
 }
 
+/// Independent volume removed by an equal chamfer of setback `d` along both the round edge and
+/// straight edge of a half-shaft of radius `r` (`y >= 0`, `x^2 + y^2 <= r^2`) whose top end lies
+/// on the slanted plane `z = y tan(slant)` (outward normal `(0, -sin(slant), cos(slant))`).
+///
+/// The straight edge's chamfer plane passes through `(0, 0, -d)` and
+/// `(0, d cos(slant), d sin(slant))`: `z = -d + y (1 + sin(slant)) / cos(slant)`.
+/// Along the round edge at azimuth `theta`, the wedge cosine is `cos(w) = sin(theta) sin(slant)`,
+/// the rolling-ball offset holding setback `d` is `rho(theta) = d sqrt((1 - cos w) / (1 + cos w))`,
+/// the cylinder foot is `(r cos theta, r sin theta, ((r - rho) sin theta sin(slant) - rho) / cos(slant))`,
+/// and the top-plane foot is `((r - rho) cos theta, (r - rho) sin theta - rho sin(slant), z_m + rho cos(slant))`.
+/// Integrating `z_top - min(z_flat, z_round)` over the half-disk gives the volume removed without
+/// calling the kernel.
+#[allow(clippy::disallowed_methods)] // independent reference integral, not ops computing geometry
+fn slanted_half_shaft_chamfer_volume(r: f64, slant: f64, d: f64) -> f64 {
+    let (sa, ca) = det::sin_cos(slant);
+    let ta = sa / ca;
+    let z_round = |x: f64, y: f64| -> Option<f64> {
+        let mut t = det::atan2(y, x);
+        let station = |t: f64| {
+            let (s, ct) = det::sin_cos(t);
+            let cw = s * sa;
+            let rho = d * ((1.0 - cw) / (1.0 + cw)).sqrt();
+            let pcx = r * ct;
+            let pcy = r * s;
+            let ptx = (r - rho) * ct;
+            let pty = (r - rho) * s - rho * sa;
+            let mz = ((r - rho) * s * sa - rho) / ca;
+            (pcx, pcy, ptx - pcx, pty - pcy, mz, rho)
+        };
+        for _ in 0..10 {
+            let (pcx, pcy, vx, vy, mz, rho) = station(t);
+            let u = ((x - pcx) * vx + (y - pcy) * vy) / (vx * vx + vy * vy);
+            let fx = pcx + u * vx - x;
+            let fy = pcy + u * vy - y;
+            if fx * fx + fy * fy < 1e-22 {
+                return (-1e-9..=1.0 + 1e-9)
+                    .contains(&u)
+                    .then_some(mz + u * rho * ca);
+            }
+            let dt = 1e-7;
+            let (pcx2, pcy2, vx2, vy2, _, _) = station(t + dt);
+            let dfx = (pcx2 + u * vx2 - (pcx + u * vx)) / dt;
+            let dfy = (pcy2 + u * vy2 - (pcy + u * vy)) / dt;
+            let denom = dfx * vy - dfy * vx;
+            if denom.abs() < 1e-18 {
+                break;
+            }
+            t -= (fx * vy - fy * vx) / denom;
+        }
+        None
+    };
+    let (nr, nt) = (180_u32, 180_u32);
+    let hr = r / f64::from(nr);
+    let ht = (0.5 * PI) / f64::from(nt);
+    let mut half_vol = 0.0;
+    for i in 0..nr {
+        let rad = (f64::from(i) + 0.5) * hr;
+        for j in 0..nt {
+            let th = (f64::from(j) + 0.5) * ht;
+            let (s, c) = det::sin_cos(th);
+            let (x, y) = (rad * c, rad * s);
+            let zt = y * ta;
+            let mut zb = zt.min(-d + y * (1.0 + sa) / ca);
+            if let Some(zr) = z_round(x, y) {
+                zb = zb.min(zr);
+            }
+            if zb < zt {
+                half_vol += (zt - zb) * rad * hr * ht;
+            }
+        }
+    }
+    2.0 * half_vol
+}
+
+/// #45797: half a shaft of radius `r`, its cylinder seamed at `seam` (0.6131 rad as SolidCraft
+/// places it) and its top end cut at `slant` lowest at the flat (`z = y tan(slant)`). The seam
+/// and the ellipse apex split the round edge into three pieces of one whole edge, so its middle
+/// piece shares no vertex directly with the straight edge. Picked together in one Chamfer, the
+/// round edge previously fell back to one offset and removed 12-14 % too little with no message.
+/// It now keeps its requested setback in one step, matching two steps and the independent volume
+/// integral [`slanted_half_shaft_chamfer_volume`].
+#[test]
+fn a_slanted_half_shaft_s_split_round_and_straight_edges_keep_their_chamfer_size() {
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let cases = [
+        // issue #45797: R=10, 30 deg, d=2 (and 3), both pick orders, plus shifted seams
+        (10.0, 30.0_f64, 0.6131, 2.0, false),
+        (10.0, 30.0_f64, 0.6131, 2.0, true),
+        (10.0, 30.0_f64, 0.6131, 3.0, false),
+        (10.0, 30.0_f64, 0.15, 2.0, false),
+        // independent repro on #45797: R=13, 35 deg, d=2.6
+        (13.0, 35.0_f64, 0.6131, 2.6, false),
+        // steeper slant: R=10, 45 deg, d=2
+        (10.0, 45.0_f64, 0.6131, 2.0, false),
+    ];
+    for (r, deg, seam, d, reverse_order) in cases {
+        let slant = deg.to_radians();
+        let cyl = make_cylinder([0.0, 0.0, -2.5 * r], r, 5.0 * r).unwrap();
+        let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], seam).unwrap();
+        cyl.transform(&turn).unwrap();
+        let half_box = make_box(
+            [-r - 1.0, -r - 1.0, -2.5 * r - 1.0],
+            [2.0 * r + 2.0, r + 1.0, 5.0 * r + 2.0],
+        )
+        .unwrap();
+        let half = boolean(cyl, half_box, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let cut = make_cylinder([0.0; 3], 5.0 * r, 5.0 * r).unwrap();
+        let lean = rotation([0.0; 3], [1.0, 0.0, 0.0], slant).unwrap();
+        cut.transform(&lean).unwrap();
+        let one_step = boolean(half, cut, BooleanOp::Subtract).unwrap().unwrap();
+        let two_step = one_step.copy().unwrap();
+
+        let before = volume(&one_step);
+        let crown_z = r * det::tan(slant);
+        let round_pick = edge_at(&one_step, [0.0, r, crown_z]);
+        let flat = edge_at(&one_step, [0.5 * r, 0.0, 0.0]);
+        let round_chain = tangent_chain(&one_step, None, &[round_pick], &[], HALF_DEGREE)
+            .unwrap()
+            .members;
+        assert_eq!(
+            round_chain.len(),
+            3,
+            "R={r} deg={deg} seam={seam}: expected 3 split round pieces, got {round_chain:?}"
+        );
+        let picked = if reverse_order {
+            let mut v = vec![flat];
+            v.extend_from_slice(&round_chain);
+            v
+        } else {
+            let mut v = round_chain.clone();
+            v.push(flat);
+            v
+        };
+        let label = format!("R={r} deg={deg} seam={seam} d={d} rev={reverse_order}");
+        let made = blend(
+            &one_step,
+            Blend::Chamfer,
+            &picked,
+            &[d],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{label}: one-step failed: {e:?}"));
+        assert!(made.dropped.iter().all(|&x| !x), "{label}: dropped");
+        assert!(
+            one_step.check(CheckLevel::All).unwrap().is_valid(),
+            "{label}"
+        );
+        let record = one_step.to_record().unwrap().0;
+        Body::from_record(&record, true)
+            .unwrap_or_else(|e| panic!("{label}: record round-trip failed: {e:?}"));
+
+        // Two steps: round chain first, then straight edge.
+        blend(
+            &two_step,
+            Blend::Chamfer,
+            &round_chain,
+            &[d],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let flat_after = nearest_edge(&two_step, [0.5 * r, 0.0, 0.0]);
+        blend(
+            &two_step,
+            Blend::Chamfer,
+            &[flat_after],
+            &[d],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let taken_one = before - volume(&one_step);
+        let taken_two = before - volume(&two_step);
+        let taken_ref = slanted_half_shaft_chamfer_volume(r, slant, d);
+        assert!(
+            rel(taken_one, taken_two) < 1e-4,
+            "{label}: one-step {taken_one} vs two-step {taken_two}"
+        );
+        assert!(
+            rel(taken_one, taken_ref) < 1e-3,
+            "{label}: one-step {taken_one} vs independent integral {taken_ref}"
+        );
+    }
+}
+
 /// A curved blade that leans, lofted through four corners at y = 10, 14 and 18, standing in the
 /// plane z = 0 (#41144).
 fn leaning_blade() -> Body {
