@@ -4160,8 +4160,10 @@ fn narrow_sides(
 /// than a face beside it: asked to keep the far edge, it then either ends on that edge
 /// ([`plan_past_narrow_side`]) or cuts past it. A face is narrower whose far side is, or that
 /// reaches nowhere as far in from the edge as the chamfer does, where no one edge is its far side:
-/// under a sloping top the foot runs askew to the edge. `false` for a chamfer that fits its faces,
-/// and for any other edge.
+/// under a sloping top the foot runs askew to the edge. Where the face goes on with no corner to
+/// keep, past a line that splits it ([`goes_on_in_its_plane`]) or into a round
+/// ([`ends_on_a_round`]), the chamfer cuts past nothing there. `false` for a chamfer that fits its
+/// faces, and for any other edge.
 ///
 /// # Errors
 /// The kernel's errors from the wedge, the topology walks and the bounding box.
@@ -4183,7 +4185,11 @@ pub fn chamfer_wider_than_a_face(k: &Kernel, b: &mut Brep, e: EdgeId, d: f64) ->
     ) {
         return Ok(true);
     }
-    for (&face, &into) in w.faces.iter().zip(&w.into) {
+    let ([f0, f1], [i0, i1], [n0, n1]) = (w.faces, w.into, w.normals);
+    let (first, second) = ((f0, i0, n0), (f1, i1, n1));
+    let mut narrow = Vec::new();
+    for sides in [[first, second], [second, first]] {
+        let [(face, into, _), _] = sides;
         let Some(regions) = regions_from_edge(k, b, &w, face, into, tolerance)? else {
             continue;
         };
@@ -4197,8 +4203,198 @@ pub fn chamfer_wider_than_a_face(k: &Kernel, b: &mut Brep, e: EdgeId, d: f64) ->
             })
         };
         let mut outlines = regions.iter().flat_map(|r| &r.outer.segs);
-        if !regions.is_empty() && !outlines.any(reaches) {
+        if !regions.is_empty()
+            && !outlines.any(reaches)
+            && !goes_on_in_its_plane(k, b, &w, face, into, d, tolerance)?
+        {
+            narrow.push(sides);
+        }
+    }
+    match narrow.as_slice() {
+        [] => Ok(false),
+        [sides] => Ok(!ends_on_a_round(k, b, &w, *sides, d, tolerance)?),
+        _ => Ok(true),
+    }
+}
+
+/// The flat `face` of `w`, `into` from its edge, and the faces that carry it on in its own plane,
+/// each past an edge it shares with one before it: a line that splits one flat face in two.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+fn with_faces_split_off(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    face: FaceId,
+    into: Vec3,
+    tolerance: f64,
+) -> Result<Vec<FaceId>> {
+    let frame = Frame {
+        origin: [w.start.x, w.start.y, w.start.z],
+        x_axis: [w.along.x, w.along.y, w.along.z],
+        y_axis: [into.x, into.y, into.z],
+    };
+    let level = faces_in_plane(k, b, &frame, tolerance)?;
+    let mut found = vec![face];
+    let mut next = 0;
+    while let Some(&f) = found.get(next) {
+        next += 1;
+        for e in face_edges(b, f)? {
+            let beside = edge::faces(b, e, None)?;
+            // more than two faces meet where blocks touch along an edge
+            if beside.len() > 2 {
+                continue;
+            }
+            for g in beside {
+                if level.contains(&g) && !found.contains(&g) {
+                    found.push(g);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a face that carries the flat `face` of `w` on in its plane ([`with_faces_split_off`])
+/// reaches `d` in from the edge, anywhere over it. One past the edge's ends does not count: a
+/// step's side can go on deeper there.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+fn goes_on_in_its_plane(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    face: FaceId,
+    into: Vec3,
+    d: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let length = (w.end - w.start).length();
+    let low = Vec2::new(tolerance, d);
+    let high = Vec2::new(length - tolerance, f64::INFINITY);
+    let mut faces = with_faces_split_off(k, b, w, face, into, tolerance)?;
+    faces.retain(|&f| f != face);
+    for f in faces {
+        // a face that reaches so far in has its outline there
+        let there = loops_in_box(k, b, w, f, into, low, high, tolerance)?;
+        if there.is_some_and(|l| l.outer) {
             return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A flat face beside an edge, its unit direction in from the edge and its outward unit normal.
+type FlatSide = (FaceId, Vec3, Vec3);
+
+/// Whether the chamfer `d` of the convex `w`, wider than the flat face `near` beside it, ends on a
+/// round or a cove that face runs into smoothly, and so cuts past no edge on that side.
+///
+/// The chamfer ends where the ball that touches both its faces does, `d` in on two flat ones. Past
+/// the smooth edge the ball touches the round and the `other` face: its centre lies its radius
+/// from each. Counted is only a round straight along the edge that holds the end all along, with
+/// no corner of it or of the flat face over the edge, where the other face holds the other end.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+fn ends_on_a_round(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    [near, other]: [FlatSide; 2],
+    d: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let (near, into, out) = near;
+    let (other, along_other, out_of_other) = other;
+    let length = (w.end - w.start).length();
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    let ball = d * (into - along_other).length() / (into + along_other).length();
+    let mut beside = Vec::new();
+    for f in with_faces_split_off(k, b, w, near, into, tolerance)? {
+        if has_corner_over_edge(b, w, f, into, zone)? {
+            return Ok(false);
+        }
+        for e in face_edges(b, f)? {
+            beside.extend(edge::faces(b, e, None)?);
+        }
+    }
+    for face in beside {
+        let Some(Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        }) = exact_implicit_of(k, b, face)?
+        else {
+            continue;
+        };
+        if tan_angle != 0.0 || axis.cross(w.along).length() * length > tolerance {
+            continue;
+        }
+        let to_origin = origin - w.start;
+        let to_axis = to_origin - w.along * to_origin.dot(w.along);
+        // a round has its axis inside the part, a cove outside; the flat face is tangent to either
+        let bulge = if to_axis.dot(out) < 0.0 { 1.0 } else { -1.0 };
+        let apart = radius - bulge * ball;
+        if (to_axis.dot(out) + bulge * radius).abs() > zone || apart <= zone {
+            continue;
+        }
+        // from the axis to the ball's centre: a radius under the other face, `reach` in along it
+        let under = out_of_other * -ball - to_axis;
+        let level = under.dot(along_other);
+        let square = level * level - under.dot(under) + apart * apart;
+        if square.is_nan() || square < 0.0 {
+            continue;
+        }
+        let reach = -level - bulge * square.sqrt();
+        let to_centre = under + along_other * reach;
+        let end = w.start + to_axis + to_centre * (radius / apart);
+        let mut held = !has_corner_over_edge(b, w, face, into, zone)?;
+        for at in [0.0, 0.5, 1.0] {
+            let p = end + w.along * (length * at);
+            held = held && point_on_face(k, b, face, p, zone)?.is_some();
+        }
+        // the part lies on the ball's side of the round
+        held = held
+            && face_normal_at(k, b, face, end, zone)?
+                .is_some_and(|n| n.dot(to_centre) * bulge > 0.0);
+        if !held {
+            continue;
+        }
+        for f in with_faces_split_off(k, b, w, other, along_other, tolerance)? {
+            let run = [zone, length - zone];
+            if holds_contact_line(k, b, w, f, along_other, run, reach, tolerance)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a corner of `face` lies over `w`'s edge: more than `near` in along `into`, and from the
+/// planes square to the edge at its ends.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+fn has_corner_over_edge(
+    b: &Brep,
+    w: &StraightWedge,
+    face: FaceId,
+    into: Vec3,
+    near: f64,
+) -> Result<bool> {
+    let length = (w.end - w.start).length();
+    for e in face_edges(b, face)? {
+        let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+        for v in ends.into_iter().flatten() {
+            let p = vertex::point(b, v)? - w.start;
+            let at = p.dot(w.along);
+            if p.dot(into) > near && at > near && at < length - near {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

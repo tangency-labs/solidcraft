@@ -1611,11 +1611,21 @@ Such a chamfer ends with its edge: it takes nothing past a flat face that the ed
 (`RunOut::knows_its_ends`). A lower part of the step past that face keeps its foot, and what stands at
 a pad's end stays whole. An end that is not flat, as on a round plate, ends with the part. What stands
 against the swallowed face keeps what lies behind it, as what stands on the wider one does
-(`RunOut::bands`). Tests: `blend_room.rs`
+(`RunOut::bands`).
+
+A chamfer that is wider than a face beside its edge and does not end on that face's far edge cuts
+past it, and is counted (`chamfers_cut_past`), so that SolidCraft can say so. What the face goes on
+into with no corner to keep counts with it (`run_out::chamfer_wider_than_a_face`): in its own plane,
+past a line that splits it, over the edge; or a round or a cove along the edge that the chamfer ends
+on. It ends where the ball that touches the other face and the round touches the round.
+
+Tests: `blend_room.rs`
 `a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`,
 `blend_chamfer_keeps_foot.rs` `a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on`,
 `a_chamfer_keeping_a_step_s_foot_ends_with_its_edge_beside_a_lower_part`,
-`a_chamfer_keeping_a_step_s_foot_stops_at_what_stands_against_its_side`.
+`a_chamfer_keeping_a_step_s_foot_stops_at_what_stands_against_its_side`,
+`a_chamfer_past_a_line_or_onto_a_round_cuts_past_nothing`,
+`a_chamfer_past_a_line_or_onto_a_round_still_notes_a_corner_behind_it`.
 
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane
