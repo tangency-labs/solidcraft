@@ -769,7 +769,7 @@ pub(super) fn shell_growing_pockets(
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Option<SimpleShell>> {
-    match as_it_came(k, |k| growing(k, b, options, open, None)) {
+    match as_it_came(k, |k| growing(k, b, options, open, Before::Refused)) {
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
         ok => ok,
@@ -792,7 +792,8 @@ pub(super) fn shell_keeping_the_dome(
     open: &[FaceId],
     now: Option<&Brep>,
 ) -> Result<Option<SimpleShell>> {
-    match as_it_came(k, |k| growing(k, b, options, open, Some(now))) {
+    let before = now.map_or(Before::DomeRefused, Before::FlatRim);
+    match as_it_came(k, |k| growing(k, b, options, open, before)) {
         Err(e) if e.is_cancelled() || no_room(&e) => Err(e),
         Err(_) => Ok(None),
         ok => ok,
@@ -807,16 +808,27 @@ fn no_room(e: &SolidError) -> bool {
     )
 }
 
+/// What came of a shell before its pockets are grown.
+#[derive(Clone, Copy)]
+enum Before<'a> {
+    /// Refused, for pockets that break out ([`shell_growing_pockets`]).
+    Refused,
+    /// Refused, open at a dome ([`shell_keeping_the_dome`]).
+    DomeRefused,
+    /// Built, with the rim at the open dome cut off flat.
+    FlatRim(&'a Brep),
+}
+
 /// [`shell_growing_pockets`], any failure of a step its own.
 fn growing(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-    at_the_dome: Option<Option<&Brep>>,
+    before: Before<'_>,
 ) -> Result<Option<SimpleShell>> {
     let wall = -options.offset.distance;
-    let dome = at_the_dome.is_some();
+    let dome = !matches!(before, Before::Refused);
     let sharp = options.offset.extend_convex_edges && options.create_offset_solid;
     if !(wall.is_finite() && wall > 0.0 && sharp && is_manifold_solid(b)?) {
         return Ok(None);
@@ -901,7 +913,7 @@ fn growing(
     let mut made = boolean_difference(k, whole, hollow)?;
     made.refresh_cached_topology();
     let mut whole = is_manifold_solid(&made)? && wall_kept(k, b, &made, open, wall)?;
-    if let Some(Some(now)) = at_the_dome.filter(|_| whole) {
+    if let (true, Before::FlatRim(now)) = (whole, before) {
         let volume = |b: &Brep| brep_volume_default(k, &mut b.clone_standing_for_self()?, ACCURACY);
         let (is, was) = (volume(&made)?, volume(now)?);
         whole = is - was > 2.0 * ACCURACY * is.abs().max(was.abs());
