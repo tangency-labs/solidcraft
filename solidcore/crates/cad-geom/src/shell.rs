@@ -438,9 +438,17 @@ impl Shell {
                 let x = normal.any_perp();
                 let y = normal.cross(x);
                 let flat = |q: Vec3| Vec2::new((q - p).dot(x), (q - p).dot(y));
-                let crossings = lines()
-                    .flat_map(|l| l.iter().zip(l.iter().skip(1)))
-                    .map(|(a, b)| (flat(*a), flat(*b)))
+                // Round each loop as a whole: where two edges meet, their points differ by rounding,
+                // and a point just as high as that corner would slip through between them.
+                let round = |l: &Vec<Step>| -> Vec<Vec2> {
+                    let points = l.iter().flat_map(|s| s.points.iter());
+                    points.map(|q| flat(*q)).collect()
+                };
+                let loops: Vec<Vec<Vec2>> =
+                    self.loops.get(f).into_iter().flatten().map(round).collect();
+                let crossings = loops
+                    .iter()
+                    .flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)))
                     .filter(|(a, b)| (a.y > 0.0) != (b.y > 0.0))
                     .filter(|(a, b)| a.x - a.y * (b.x - a.x) / (b.y - a.y) > 0.0);
                 crossings.count() % 2 == 1 || on_edge()

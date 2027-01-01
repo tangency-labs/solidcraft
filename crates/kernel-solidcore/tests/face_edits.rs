@@ -119,6 +119,14 @@ fn a_ball_corner_read_from_a_file_is_named_a_ball() {
     assert!((radius - 2.0).abs() < 1e-9, "{radius}");
 }
 
+/// A point on each edge round the top of the block of 60 x 40 x 10 mm with corners of R5.
+fn top_edges() -> Vec<Vec3> {
+    let in_by = 5.0 - 5.0 * 0.5_f64.sqrt();
+    let sides = [(30.0, 0.0), (60.0, 20.0), (30.0, 40.0), (0.0, 20.0)];
+    let corners = [(in_by, in_by), (60.0 - in_by, in_by), (60.0 - in_by, 40.0 - in_by), (in_by, 40.0 - in_by)];
+    sides.into_iter().chain(corners).map(|(x, y)| Vec3::new(x, y, 10.0)).collect()
+}
+
 /// A chamfer round the top of a block with a rounded corner leaves the corner in two pieces when it
 /// comes off, one of them a spline (#37827). That one is named the cylinder it is, so the corner
 /// can be taken as a whole, and the block is back: 60·40·10 mm³.
@@ -127,7 +135,7 @@ fn a_cylinder_run_on_as_a_spline_is_named_a_cylinder() {
     let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
     let corners = [(0.0, 0.0), (60.0, 0.0), (60.0, 40.0), (0.0, 40.0)].map(|(x, y)| Vec3::new(x, y, 5.0));
     let round = fillet(&block, &corners, 5.0).unwrap();
-    let read = through_step(&chamfer(&round, &[Vec3::new(30.0, 0.0, 10.0)], 1.5).unwrap());
+    let read = through_step(&chamfer(&round, &top_edges(), 1.5).unwrap());
     let slanted = |b: &Body, f: usize| match face_surface(b, f) {
         Some(FaceSurface::Plane { normal, .. }) => (normal.z.abs() - 0.5_f64.sqrt()).abs() < 1e-6,
         Some(FaceSurface::Cone { .. }) => true,

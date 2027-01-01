@@ -323,6 +323,29 @@ fn what_no_step_makes_is_named_or_kept_as_it_is() {
     near(&mut opened, whole + 50.0 * PI);
 }
 
+/// An edge blended with a curvature no Fillet step is proposed for: it is named, nothing is taken
+/// for a fillet, and kept as a base it is there to the last face, with the pocket cut into it.
+#[test]
+fn a_blend_no_step_makes_is_kept_without_losing_material() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = pocketed();
+    run(&mut made, "solid.fillet", json!({"edges": [[40, 24, 5]], "radius": 3, "type": "curvature"}));
+    let whole = volume(&mut made);
+    assert!(whole < 8904.0 - 10.0, "the edge is blended: {whole}");
+    let mut s = as_step(&mut made, dir.path());
+    let found = check(&mut s, json!({"kinds": ["features"]}));
+    assert_eq!(found["status"], "not_checked", "{found}");
+    assert!(found["proposal"]["plan"]["unresolved"].to_string().contains("of a surface no feature here makes"), "{found}");
+    let kept = json!({"kinds": ["features"], "partial": true});
+    let found = check(&mut s, kept.clone());
+    assert_eq!(steps("kept", &found, whole), ["base", "pocket_1", "opening_1"]);
+    assert_eq!(step(&found, "base")["status"], "base");
+    let (_, mut opened) = rebuild(&mut s, dir.path(), kept);
+    near(&mut opened, whole);
+    change(&mut opened, "pocket_1_depth", "5 mm");
+    near(&mut opened, whole - 224.0);
+}
+
 #[test]
 fn a_step_left_out_stays_in_the_base() {
     let dir = tempfile::tempdir().unwrap();

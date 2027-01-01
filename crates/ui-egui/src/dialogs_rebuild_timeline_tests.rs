@@ -208,12 +208,20 @@ fn a_host_can_refuse_rebuild_as_timeline() {
 /// #37754's plate: 40 x 24 x 10 mm, one corner rounded at R3, a 6 mm bore at (12, 12) as deep as
 /// `deep`. Where `mesh`, read back from an STL.
 fn plate(h: &mut Harness, deep: f64, mesh: bool) -> String {
+    plate_with(h, deep, mesh, None)
+}
+
+/// The same with a hollow of a ball about `ball` besides.
+fn plate_with(h: &mut Harness, deep: f64, mesh: bool, ball: Option<[f64; 3]>) -> String {
     h.app.home.open = false;
     let path = h.dir.join("plate.stl");
     let r = &mut h.app;
     r.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 24, "height": 10, "operation": "new"})).unwrap();
     r.run("solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 3})).unwrap();
     r.run("solid.cylinder", json!({"base": [12, 12, 10], "axis": [0, 0, -1], "radius": 3, "height": deep, "operation": "cut"})).unwrap();
+    if let Some(center) = ball {
+        r.run("solid.sphere", json!({"center": center, "radius": 3, "operation": "cut"})).unwrap();
+    }
     if mesh {
         let stl = json!({"path": path.to_str().unwrap()});
         r.run("file.export_stl", stl.clone()).unwrap();
@@ -351,13 +359,17 @@ fn rebuild_as_timeline_reads_a_moved_part_again() {
     assert!(form(&h).shown.as_ref().unwrap().placed == Placed::of(&h.app.session) && form(&h).ready(&h.app));
 }
 
-/// A bore that stops at 6 mm is no hole through the part: OK waits, and the window offers the
-/// section tool for the body, with the body picked in it.
+/// A bore that stops at 6 mm is a hole of that depth. With a hollow beside it that no step makes,
+/// OK waits, and the window offers the section tool for the body, with the body picked in it.
 #[test]
 fn rebuild_as_timeline_offers_the_section_tools_for_a_blind_bore() {
     for (mesh, button, inputs) in [(true, "mesh.section_stack", "Mesh body"), (false, "inspect.section", "")] {
         let mut h = Harness::new();
         let body = plate(&mut h, 6.0, mesh);
+        opened(&mut h, &body);
+        assert!(form(&h).ready(&h.app), "{button}: {:?}", form(&h).proposal());
+        let mut h = Harness::new();
+        let body = plate_with(&mut h, 6.0, mesh, Some([28.0, 12.0, 10.0]));
         opened(&mut h, &body);
         assert!(!form(&h).ready(&h.app), "{button}");
         let proposal = form(&h).proposal().unwrap();

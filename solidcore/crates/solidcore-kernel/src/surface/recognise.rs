@@ -132,6 +132,11 @@ const SCREEN_REL: f64 = 1e-9;
 /// with it is false for NaN and infinite, which a run-away fit also produces.
 const NUMBERS_REL: f64 = 1e6;
 
+/// The share of the trace of the normals' line complex up to which an eigenvalue counts as 0. The
+/// matrix is summed from 169 samples and solved in doubles, so a null one comes out within some
+/// hundred ulps of the trace; a cone's second is the square of its slope's sine.
+const NULL_REL: f64 = 1e-12;
+
 /// The analytic surface `s` is within `tol`: its own kind and numbers when it is a plane,
 /// cylinder, cone, sphere or torus, else the one its NURBS form is ([`analytic_of_form`]).
 /// `None` for a surface of no such shape, or with no NURBS form.
@@ -659,13 +664,30 @@ impl Samples {
                 }
             }
         }
+        let trace: f64 = (0..6).map(|i| at(&m, i * 7)).sum();
         let Ok(eig) = Matrix::from_row_major(6, 6, m.to_vec())?.eigen_system_jacobi() else {
             return Ok(None);
         };
-        // the eigenvalues ascend: column 0 is the least's
-        let v = |r| eig.vectors.at(r, 0);
-        let a = Vec3::new(v(0)?, v(1)?, v(2)?);
-        let b = Vec3::new(v(3)?, v(4)?, v(5)?);
+        // the eigenvalues ascend: column 0 is the least's, its rows 0 to 2 the turn about the
+        // axis and 3 to 5 the moment
+        let of = |r: usize, c: usize| -> Result<Vec3> {
+            Ok(Vec3::new(
+                eig.vectors.at(r, c)?,
+                eig.vectors.at(r + 1, c)?,
+                eig.vectors.at(r + 2, c)?,
+            ))
+        };
+        let (mut a, mut b) = (of(0, 0)?, of(3, 0)?);
+        // A cylinder's normals are also square to its axis, so the slide along it is an
+        // eigenvector of eigenvalue 0 too, and the two columns are any two mixes of the turn and
+        // the slide. One that is nearly all slide has no direction to read, only its rounding
+        // (a corner of R5 run on by 120 mm, #37827): the mix with the most turn has it.
+        if eig.values.get(1).is_some_and(|x| *x <= NULL_REL * trace) {
+            let (a1, b1) = (of(0, 1)?, of(3, 1)?);
+            let most = if a1.length() > a.length() { a1 } else { a };
+            let (s, t) = (a.dot(most), a1.dot(most));
+            (a, b) = (a * s + a1 * t, b * s + b1 * t);
+        }
         let Some((len, axis)) = a.length_and_unit() else {
             return Ok(None);
         };

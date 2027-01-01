@@ -104,6 +104,75 @@ fn off_axis(p: Vec3, origin: Vec3) -> f64 {
     (d - z * d.dot(z)).length()
 }
 
+/// A cylinder's normals are square to its axis as well as through it, so a slide along the axis
+/// fits them as well as the turn about it, and the two come out of the solver in any mix (#37827).
+/// The axis is read at every height, from a tenth of the radius to forty times it, and on a form
+/// whose arc runs on by a sliver, as an extended corner's does: a quarter of R5 about
+/// (5, 35), from z 9 to z 130.
+#[test]
+fn a_cylinder_form_of_any_height_has_its_axis() {
+    let k = Kernel::default();
+    for i in 1..=400 {
+        let h = 0.5 * f64::from(i);
+        let form = revolve(
+            Vec3::new(0.0, 0.0, 0.0),
+            &[(5.0, 0.0, 1.0), (5.0, h, 1.0)],
+            1,
+        );
+        let r = analytic_of_form(&k, &form, 0.0).unwrap();
+        let Some(Implicit::Cone {
+            axis,
+            radius,
+            tan_angle,
+            ..
+        }) = r.map(|r| r.implicit)
+        else {
+            panic!("height {h}: no cylinder");
+        };
+        assert!(
+            tan_angle == 0.0 && axis_along(axis) && close(radius, 5.0, h),
+            "height {h}"
+        );
+    }
+
+    // The sliver's arc: from (0, 35) on along the circle by about 2e-4 mm.
+    let (x1, y1) = (1.999_999_999_98e-9, 35.000_268_636_522_68);
+    let (w1, w2) = (1.000_005_857_864_376_2, 1.000_011_715_963_067);
+    let columns = [
+        (5.0, 40.0, 1.0),
+        (0.0, 40.0 * W, W),
+        (0.0, 35.0, 1.0),
+        (0.0, 35.000_134_314_575_05, w1),
+        (x1, y1, w2),
+    ];
+    let rows = [9.0, 130.0].map(|z: f64| {
+        let point = |&(x, y, w): &(f64, f64, f64)| CPoint::new(x, y, z * w, w);
+        columns.iter().map(point).collect::<Vec<_>>()
+    });
+    let nurb = solidcore::nurbs::srf_basic::Surface::new(
+        rows.to_vec(),
+        1,
+        2,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.000_02, 1.000_02, 1.000_02],
+    )
+    .unwrap();
+    let form = BSplineSurface::from_nurb(nurb, true);
+    let r = analytic_of_form(&k, &form, 1e-6).unwrap().unwrap();
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = r.implicit
+    else {
+        panic!("{r:?}");
+    };
+    assert!(tan_angle == 0.0 && (axis.z.abs() - 1.0).abs() <= 1e-9);
+    assert!((radius - 5.0).abs() <= 1e-6);
+    assert!((origin.x - 5.0).abs() <= 1e-6 && (origin.y - 35.0).abs() <= 1e-6);
+}
+
 #[test]
 fn a_cylinder_form_is_its_cylinder_far_from_the_origin() {
     let k = Kernel::default();

@@ -269,6 +269,48 @@ fn a_point_is_held_by_the_face_round_it() {
     assert!(!s.holds(6, p(12.0, 15.0, 11.0), 1e-6));
 }
 
+/// Where two edges meet, their points differ by rounding. A point just as high as such a corner is
+/// still inside, or outside: the outline is counted round as a whole.
+#[test]
+fn a_point_as_high_as_a_corner_is_held_all_the_same() {
+    let outline = [
+        (5.0, 0.0),
+        (35.0, 0.0),
+        (40.0, 5.0),
+        (40.0, 19.0),
+        (35.0, 24.0),
+        (5.0, 24.0),
+        (0.0, 19.0),
+        (0.0, 5.0),
+    ]
+    .map(|(x, y)| p(x, y, 0.0));
+    let mut made = Made::default();
+    made.flat(p(0.0, 0.0, 1.0), vec![corners(&outline)]);
+    let mut s = made.shell();
+    for off in [4e-15, -4e-15] {
+        for step in s.loops[0].iter_mut().flatten() {
+            let n = step.points.len();
+            step.points[0] = step.points[0] + p(off, off, 0.0);
+            step.points[n - 1] = step.points[n - 1] - p(off, off, 0.0);
+        }
+        for (x, y) in [5.0, 12.0, 19.0, 20.0, 35.0]
+            .iter()
+            .flat_map(|x| [5.0, 12.0, 19.0].map(|y| (*x, y)))
+        {
+            assert!(s.holds(0, p(x, y, 0.0), 1e-6), "({x}, {y}) is inside");
+        }
+        for (x, y) in [
+            (-9.0, 5.0),
+            (-9.0, 19.0),
+            (49.0, 5.0),
+            (5.0, -9.0),
+            (35.0, 33.0),
+        ] {
+            assert!(!s.holds(0, p(x, y, 0.0), 1e-6), "({x}, {y}) is outside");
+        }
+    }
+}
+
 #[test]
 fn a_box_reaches_as_far_as_its_rounds() {
     // Half a disc: its edges alone end short of where the round reaches.
