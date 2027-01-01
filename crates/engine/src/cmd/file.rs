@@ -193,7 +193,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "cache_level?: 1..9 (how hard the saved model is compressed, for this save: 1 is fastest, 9 is smallest; default: the design's own level, the `cache_level` of document.metadata.set, else 6; a container only); ",
             "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
-            "preview?: bool (saved display meshes, default: false); ",
+            "preview?: bool (saved display meshes of the bodies the design shows, for a 3D preview in a file browser; default: false; a save makes no mesh for them, so they are left out when a shown body was not drawn yet → preview_not_saved: why they were left out, also in warnings); ",
             "overwrite?: bool (replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused); ",
             "create_folders?: bool (default false: refuse when the parent folder does not exist; true: create any missing parent folders under `path` inside the allowed folders); ",
             "sign?: bool (the app's own Save only: sign the save with GnuPG, appending a provenance record; container only; a script or agent is refused); ",
@@ -214,7 +214,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "cache_level?: 1..9 (how hard the saved model is compressed, for this save: 1 is fastest, 9 is smallest; default: the design's own level, the `cache_level` of document.metadata.set, else 6; a container only); ",
             "cache?: bool (the evaluated model, so the design opens without rebuilding; default: true; left out, without waiting, while an imported file's check of its parts still runs); ",
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
-            "preview?: bool (saved display meshes, default: false); ",
+            "preview?: bool (as file.save → preview_not_saved); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
             "create_folders?: bool (default false: refuse when the parent folder does not exist; true: create any missing parent folders under `path` inside the allowed folders); ",
             "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save); ",
@@ -4164,6 +4164,20 @@ fn write_file(
     write_bytes(s, path, format, compression, preview, cache, create_folders, sign, signing_key, expected)
 }
 
+/// Why the display meshes asked for are not in the file just written; `None` when they are, or
+/// when the design has no bodies to show. `reason`: what [`shown_meshes`] said when the save began.
+fn missing_save_preview(s: &Session, format: &str, reason: Option<String>, reader: Option<&DesignContainerReader<Cursor<&[u8]>>>) -> Option<String> {
+    if s.model.state().bodies.is_empty() || reader.is_some_and(DesignContainerReader::has_preview) {
+        return None;
+    }
+    let why = if format == "container" {
+        reason.unwrap_or_else(|| "its meshes could not be written".into())
+    } else {
+        "plain JSON has no room for it".into()
+    };
+    Some(format!("The 3D preview for file browsers was not saved: {why}."))
+}
+
 /// Report a requested model cache missing from the file just written. Inspecting the
 /// container directory avoids decoding the large model a second time (#18815). `skip_reason`:
 /// why [`solidcraft_doc::Model::saved_if_checked`] skipped building a cache when the save began
@@ -4398,6 +4412,8 @@ fn write_bytes(
     let cache = cache && !s.rechecking();
     // Before the bytes are made: a check that ends meanwhile leaves this save without the cache.
     let skip_reason = cache.then(|| s.model.cache_skip_reason(&s.design_saved(Some(path)))).flatten();
+    // Before the bytes as well: the picture a save draws meshes bodies after the preview is decided.
+    let no_preview = if preview { shown_meshes(s).err() } else { None };
     let chain = s.provenance_chain.clone().unwrap_or_default();
     let mut signature = None;
     // Signing never refuses a save: whatever stops it (no GnuPG, no key, a wrong passphrase, a
@@ -4515,6 +4531,7 @@ fn write_bytes(
     if let Some(note) = partial_save_cache_note(s, cache, reader.as_ref()) {
         notes.push(note);
     }
+    let preview_not_saved = if preview { missing_save_preview(s, format, no_preview, reader.as_ref()) } else { None };
     s.provenance_chain = reader.and_then(|mut r| r.provenance_chain());
     s.provenance = None;
     s.mark_saved();
@@ -4528,6 +4545,7 @@ fn write_bytes(
         warnings: cache_not_saved.as_ref().filter(|_| s.active_sketch.is_none()).map(|message| vec![message.clone()]),
         link_warning: None,
         cache_not_saved,
+        preview_not_saved: preview_not_saved.clone(),
         drawings_moved_in,
         // The file's copy left them out (`design_at`); the session keeps them (#11512).
         print_faces_left_out: if s.keep_print_faces { Vec::new() } else { super::print_face::bodies_with_print_faces(s) },
@@ -4557,6 +4575,7 @@ fn write_bytes(
     if !host_save && let Some(temp) = solidcraft_io::vfs::agent_path_in_temp_dir(path) {
         notes.insert(0, crate::recovery::saved_in_temp_dir_warning(&temp));
     }
+    notes.extend(preview_not_saved);
     if !notes.is_empty() {
         out.warnings.get_or_insert_with(Vec::new).extend(notes);
     }
@@ -5560,38 +5579,64 @@ fn kept_copy(s: &Session, design: &Document, limit: usize) -> Option<(solidcraft
     s.model.saved_now(design)
 }
 
-/// Cache only warm display geometry. A save never waits for an unevaluated mesh.
-fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
+/// The most bodies a file keeps display meshes of.
+const MAX_PREVIEW_BODIES: usize = 1024;
+
+/// The bodies the design shows, by their place in the model, with their display meshes, or why a
+/// save keeps none. Only warm display geometry: a save never waits for an unevaluated mesh. A hidden
+/// body, or one at 0 % display opacity, is left out, and its mesh is not asked for (it is not drawn,
+/// so it may have none).
+#[allow(clippy::type_complexity)]
+fn shown_meshes(
+    s: &Session,
+) -> std::result::Result<(std::sync::Arc<solidcraft_doc::ModelState>, Vec<(usize, std::sync::Arc<solidcraft_geom::Mesh>)>), String> {
     // Nor while a joint drag shows a frame, or a motion preview shows its poses: the world
     // placed for them is not the design's.
-    if s.active_sketch.is_some()
-        || !s.pending_moves.is_empty()
-        || s.pending_poses.is_some()
-        || !s.drag_moves().is_empty()
-        || s.model.results.iter().any(|r| r.error.is_some())
-    {
-        return None;
+    if s.active_sketch.is_some() {
+        return Err("a sketch is being edited".into());
     }
-    let world = s.cached_world_state()?;
-    if world.bodies.is_empty() || world.bodies.len() > 1024 {
-        return None;
+    if !s.pending_moves.is_empty() || s.pending_poses.is_some() || !s.drag_moves().is_empty() {
+        return Err("a component is not where the design keeps it".into());
     }
-    let mut preview = solidcraft_io::DesignPreview::default();
+    if s.model.results.iter().any(|r| r.error.is_some()) {
+        return Err("a feature has an error".into());
+    }
+    let not_drawn = |what: &str| format!("{what} was not drawn yet. Take a picture of the model, then save again");
+    let world = s.cached_world_state().ok_or_else(|| not_drawn("the model"))?;
+    let shown: Vec<(usize, &solidcraft_doc::ModelBody)> = crate::view::visible_body_meshes(s, &world).collect();
+    if shown.is_empty() {
+        return Err("the design shows no body".into());
+    }
+    if shown.len() > MAX_PREVIEW_BODIES {
+        return Err(format!("the design shows {} bodies, and at most {MAX_PREVIEW_BODIES} are saved", shown.len()));
+    }
     let mut bytes = 0usize;
     let mut triangles = 0usize;
-    // The bodies kept in full so far, by the feature that made them and their mesh's size: a part
-    // placed again is one of them, moved, and is kept as its placement (#31607). The budget above
-    // counts every body's whole mesh all the same, so the same designs keep a preview.
-    type Full<'a> = (usize, &'a solidcraft_doc::ModelBody, std::sync::Arc<solidcraft_geom::Mesh>);
-    let mut full: std::collections::HashMap<(u64, usize, usize), Vec<Full<'_>>> = std::collections::HashMap::new();
-    for body in &world.bodies {
-        let mesh = body.cached_mesh()?;
+    let mut meshes = Vec::with_capacity(shown.len());
+    for (at, body) in shown {
+        let mesh = body.cached_mesh().ok_or_else(|| not_drawn(&body.name))?;
         bytes =
             bytes.saturating_add(mesh.positions.len().saturating_mul(24)).saturating_add(mesh.triangles.len().saturating_mul(84)).saturating_add(32);
         triangles = triangles.saturating_add(mesh.triangles.len());
         if bytes > 8 << 20 || triangles > 100_000 {
-            return None;
+            return Err("the meshes are over the 8 MB or 100,000 triangles allowed".into());
         }
+        meshes.push((at, mesh));
+    }
+    Ok((world, meshes))
+}
+
+/// The display meshes a save keeps ([`shown_meshes`]).
+fn saved_preview(s: &Session) -> Option<solidcraft_io::DesignPreview> {
+    let (world, meshes) = shown_meshes(s).ok()?;
+    let mut preview = solidcraft_io::DesignPreview::default();
+    // The bodies kept in full so far, by the feature that made them and their mesh's size: a part
+    // placed again is one of them, moved, and is kept as its placement (#31607). The budget of
+    // [`shown_meshes`] counts every body's whole mesh all the same, so the same designs keep a preview.
+    type Full<'a> = (usize, &'a solidcraft_doc::ModelBody, std::sync::Arc<solidcraft_geom::Mesh>);
+    let mut full: std::collections::HashMap<(u64, usize, usize), Vec<Full<'_>>> = std::collections::HashMap::new();
+    for (at, mesh) in meshes {
+        let body = world.bodies.get(at)?;
         let alike = full.entry((body.feature, mesh.positions.len(), mesh.triangle_count())).or_default();
         let copy = alike.iter().find_map(|(of, shown, shown_mesh)| placed_copy(*of, shown, shown_mesh, body, &mesh));
         match copy {
@@ -13615,10 +13660,17 @@ Shape { geometry Box { size 2 2 2 } }",
             ("file.export", json!({"path": stl})),
             ("inspect.minimum_radius", json!({})),
             ("selection.get", json!({})),
+            ("view.save", json!({"name": "Here", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100}})),
         ] {
             let refused = provisional.execute(command, &params).unwrap_err().to_string();
             assert!(refused.contains(crate::PROVISIONAL_REFUSAL), "{command}: {refused}");
         }
+        // A view command that changes the design waits, or its change goes with the design shown
+        // (#45421). Those are the ones that make an undo step.
+        for spec in crate::cmd::command_specs().into_iter().filter(|spec| spec.id.starts_with("view.")) {
+            assert_eq!(crate::waits_for_rebuild(spec.id), spec.undoable, "{}", spec.id);
+        }
+        assert!(provisional.execute("view.apply", &json!({"view": "front"})).is_ok(), "looking at it is fine");
         assert!(!copy.exists() && !stl.exists());
         assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
     }
@@ -14892,13 +14944,31 @@ Shape { geometry Box { size 2 2 2 } }",
         // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
         let saved = plates(&[b, c]);
         assert_eq!(rounded(&saved), [30.0, 20.0]);
-        let (mut opened, _) = open("one-more.sc", &now, &saved);
+        // The new one has a saved body's name: it is told from that by where it is (#44718).
+        let (mut opened, said) = open("one-more.sc", &now, &saved);
         assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
+        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
+        assert!(said.contains("another Body1 (100") && said.contains("the Body1 of the saved design is kept"), "{said}");
         for body in &saved.model.state().bodies {
             assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
         }
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
+
+        // The plate called Body2 now is the saved Body1, 1 mm wider: the new one is the first all the same.
+        let (opened, said) = open("one-more-and-one-wider.sc", &plates(&[a, (20.0, 6.0, 6.0), c]), &saved);
+        assert_eq!(rounded(&opened).iter().sum::<f64>(), 50.0, "{:?}", volumes(&opened));
+        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
+        assert!(said.contains("another Body1 (100.000 mm³) (from Extrude1), which the saved design didn't have"), "{said}");
+
+        // It is elsewhere, so that it could be the new one as well as the first: both are left out, and
+        // neither is said to be new.
+        let (opened, said) = open("one-more-and-one-moved.sc", &plates(&[a, (12.0, 5.0, 6.0), c]), &saved);
+        assert_eq!(rounded(&opened).iter().sum::<f64>(), 50.0, "{:?}", volumes(&opened));
+        for other in ["another Body1 (100.000 mm³) (from Extrude1). It is left out", "another Body2 (30.000 mm³) (from Extrude1). It is left out"] {
+            assert!(said.contains(other), "{other}: {said}");
+        }
+        assert!(!said.contains("didn't have"), "{said}");
 
         // Saved without the last, the first wider: the last is no saved body, and is left out. It is
         // named, and Undo brings it in.
@@ -14907,6 +14977,7 @@ Shape { geometry Box { size 2 2 2 } }",
         kept.sort_by(f64::total_cmp);
         assert_eq!(kept, [30.0, 120.0]);
         assert!(said.contains("This version also builds Body3") && said.contains("left out with Body1"), "{said}");
+        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
     }
@@ -15340,6 +15411,65 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!((measured["bodies"][0]["volume_mm3"].as_f64().unwrap() - 6000.0).abs() < 1e-6);
         assert_eq!(*reopened.doc, *s.doc);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// #45847: a save that was asked for display meshes and has none to write says why, and a hidden
+    /// body, which is not drawn and so may have no mesh, does not keep the others out.
+    #[test]
+    fn a_save_says_why_it_has_no_preview_and_a_hidden_body_does_not_block_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Shown","operation":"new"})).unwrap();
+        // Without the cache a save draws no picture, so nothing meshes a body but the test.
+        let save_with = |s: &mut Session, name: &str, preview: bool, cache: bool| {
+            let path = dir.path().join(name);
+            let reply = s.execute("file.save_as", &json!({"path": path, "preview": preview, "cache": cache})).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            // What the file itself holds: a reader can also make a preview from the saved model.
+            let meshes = DesignContainerReader::from_written_bytes(&bytes)
+                .ok()
+                .and_then(|mut r| r.stored_preview())
+                .map(|p| p.meshes.iter().map(|m| m.name.clone()).collect::<Vec<_>>());
+            let said = reply.get("preview_not_saved").and_then(Value::as_str).map(str::to_string);
+            let warned = reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str() == said.as_deref()));
+            assert_eq!(said.is_some(), warned, "the reason is one of the warnings: {reply}");
+            (meshes, said)
+        };
+        let save = |s: &mut Session, name: &str, preview: bool| save_with(s, name, preview, false);
+        let (meshes, said) = save(&mut s, "cold.sc", true);
+        assert!(meshes.is_none() && said.as_deref().is_some_and(|w| w.contains("not drawn yet")), "{said:?}");
+        assert_eq!(save(&mut s, "not_asked.sc", false).1, None);
+        let (_, said) = save(&mut s, "plain.json", true);
+        assert!(said.as_deref().is_some_and(|w| w.contains("plain JSON")), "{said:?}");
+
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Hidden","operation":"new"})).unwrap();
+        s.execute("browser.visibility", &json!({"items":["Hidden"],"visible":false})).unwrap();
+        let draw = |s: &Session, name: &str| {
+            s.world_state().unwrap().bodies.iter().find(|b| b.name == name).unwrap().mesh();
+        };
+        draw(&s, "Shown");
+        let only_shown = (Some(vec!["Shown".to_string()]), None);
+        assert_eq!(save(&mut s, "hidden_cold.sc", true), only_shown);
+        // Drawn once and hidden after: still not in the file, as the design does not show it.
+        draw(&s, "Hidden");
+        assert_eq!(save(&mut s, "hidden_warm.sc", true), only_shown);
+        // At 0 % display opacity a body is not drawn either.
+        s.execute("browser.visibility", &json!({"items":["Hidden"],"visible":true})).unwrap();
+        s.execute("browser.opacity", &json!({"percent":0,"bodies":["Hidden"]})).unwrap();
+        assert_eq!(save(&mut s, "faded.sc", true), only_shown);
+
+        s.execute("browser.visibility", &json!({"items":["Shown"],"visible":false})).unwrap();
+        let (meshes, said) = save(&mut s, "all_hidden.sc", true);
+        assert!(meshes.is_none() && said.as_deref().is_some_and(|w| w.contains("shows no body")), "{said:?}");
+        // Nothing to show is nothing to report.
+        assert_eq!(save(&mut Session::default(), "empty.sc", true), (None, None));
+        // The picture that a save draws meshes the body too late for that save's preview: the reason
+        // is the one from before it, and the next save has the preview.
+        let mut fresh = Session::default();
+        fresh.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Fresh","operation":"new"})).unwrap();
+        let (meshes, said) = save_with(&mut fresh, "picture.sc", true, true);
+        assert!(meshes.is_none() && said.as_deref().is_some_and(|w| w.contains("Fresh was not drawn yet")), "{said:?}");
+        assert_eq!(save_with(&mut fresh, "again.sc", true, true), (Some(vec!["Fresh".to_string()]), None));
     }
 
     #[test]
