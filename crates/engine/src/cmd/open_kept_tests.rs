@@ -487,6 +487,49 @@ fn a_new_body_beside_two_of_one_step_is_no_piece_of_the_first() {
     }
 }
 
+/// A round so small that the block has the volume it had is told by its face alone: the one volume
+/// given twice read as a mistake (#46203). Where the volume did change, it is given with as many
+/// decimals as show that. A design in inches says the same, in mm³ like every such message.
+#[test]
+fn a_volume_is_told_where_it_changed_and_with_the_decimals_that_show_it() {
+    // A block of `size` (length, width, height) with one upright edge rounded by `radius`, or sharp.
+    let block = |units: &str, size: [f64; 3], radius: Option<f64>| {
+        let mut s = Session::default();
+        s.execute("document.units", &json!({"units": units})).unwrap();
+        let [length, width, height] = size.map(|d| format!("{d} {units}"));
+        s.execute("solid.box", &json!({"body_name": "Block", "corner": [0, 0, 0], "length": length, "width": width, "height": height})).unwrap();
+        if let Some(radius) = radius {
+            let mm = if units == "in" { 25.4 } else { 1.0 };
+            let edge = [size[0] * mm, size[1] * mm, size[2] * mm / 2.0];
+            s.execute("solid.fillet", &json!({"edges": [edge], "radius": format!("{radius} {units}")})).unwrap();
+        }
+        s
+    };
+    // Each round takes (1 - pi / 4) r² of its edge's length away.
+    for (units, size, radius, volumes) in [
+        // 6000 mm³ less 0.00014, which is as good as nothing
+        ("mm", [20.0, 30.0, 10.0], 0.008, ""),
+        // 1 x 1 x 0.5 in = 8193.532 mm³, less 0.00028
+        ("in", [1.0, 1.0, 0.5], 0.0004, ""),
+        // 20 mm³ less 0.00011, more than a millionth of it
+        ("mm", [2.0, 2.0, 5.0], 0.01, "; volume 20.0000 mm³ saved, 19.9999 mm³ rebuilt"),
+        // 0.1 x 0.1 x 0.2 in = 32.77413 mm³, less 0.00011
+        ("in", [0.1, 0.1, 0.2], 0.0004, "; volume 32.7741 mm³ saved, 32.7740 mm³ rebuilt"),
+        // 6000 mm³ less 8.584
+        ("mm", [20.0, 30.0, 10.0], 2.0, "; volume 6000.000 mm³ saved, 5991.416 mm³ rebuilt"),
+        // 8193.532 mm³ less 17.583 (2.54 mm round on a 12.7 mm edge)
+        ("in", [1.0, 1.0, 0.5], 0.1, "; volume 8193.532 mm³ saved, 8175.949 mm³ rebuilt"),
+    ] {
+        let (sharp, rounded) = (block(units, size, None), block(units, size, Some(radius)));
+        let lines = rounded.rebuilt_differently(&sharp.model.saved(&sharp.doc).unwrap());
+        let want = format!(
+            "Block came out differently when this version of SolidCraft rebuilt the design \
+             (6 faces saved, 7 rebuilt, 12 edges saved, 15 rebuilt, 8 vertices saved, 10 rebuilt{volumes}): the rebuilt body is used"
+        );
+        assert_eq!(lines, [want], "{size:?} {units}, {radius}");
+    }
+}
+
 /// The model another build saved for the design of `this_build`, where it made what `older` has:
 /// as many steps, with the results of `older`.
 fn saved_by_another_build(this_build: &Session, older: &Session) -> solidcraft_doc::SavedModel {
