@@ -1031,7 +1031,8 @@ impl SecondRule {
 /// patches); else, when the other's faces lie on several surfaces (an extrude of several
 /// segments, a sheet with a bent extension), by the other's whole sheet as it is, as Trim by a
 /// cutting sheet cuts ([`trim_sheet_keep`]). Such a sheet that meets a surface only inside it,
-/// without parting it, is refused. A surface that stops short of the other is extended to meet it
+/// without parting it, cuts it by the one surface, extended, of the faces that come to it, and is
+/// refused where those lie on several ([`cut_by_face_inside`]). A surface that stops short of the other is extended to meet it
 /// when `extend` is set, else that is an error: naturally, its side nearest the other, up to the
 /// other's surface, or up to the other's sheet as it is once that is extended itself; and with
 /// it every other side that comes to the other, chosen by how the surface cuts:
@@ -1732,10 +1733,16 @@ fn mutual_trim_faces(
 /// coplanar stitched patches), by the exact surfaces: the same analytic surface within a
 /// millionth of its size inside its box, or the same exact surface definition.
 fn on_one_surface(x: &Body) -> bool {
+    lie_on_surface_of(x, 0, 1..x.face_count())
+}
+
+/// Whether the faces `others` of `x` lie on the surface of its face `face`, as [`on_one_surface`]
+/// tells it.
+fn lie_on_surface_of(x: &Body, face: usize, others: impl IntoIterator<Item = usize>) -> bool {
     let tol = touch_of(x);
     let region = x.outline_bounds();
-    let first = (crate::face_surface_kind(x, 0), x.face_exact(0));
-    (1..x.face_count()).all(|k| match (&first, crate::face_surface_kind(x, k)) {
+    let first = (crate::face_surface_kind(x, face), x.face_exact(face));
+    others.into_iter().all(|k| match (&first, crate::face_surface_kind(x, k)) {
         // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as it was
         // before it was read as a torus.
         ((crate::FaceSurfaceKind::Analytic(s0), _), crate::FaceSurfaceKind::Analytic(sk)) if !s0.is_lemon() && !sk.is_lemon() => {
@@ -1779,8 +1786,9 @@ fn meet(x: &Body, other: &Body, one: bool, keep: TrimKeep, name: &str) -> Result
 /// where the whole sheet parts it, keeping what `keep` says. Where it parts nothing, their
 /// faces' exact closest points say whether they touch. Touching, the sheet either meets `x` only
 /// inside it (a face of the sheet touches `x` off its boundary edges, [`touches_inside`]), which
-/// is refused, or `x` ends on it (every face of the sheet touches `x` only on its boundary, at a
-/// corner or along an edge). Apart, `x` stops short, unless it reaches the surface (extended) of
+/// is refused unless one surface of the sheet, extended, cuts `x` there ([`cut_by_face_inside`]),
+/// or `x` ends on it (every face of the sheet touches `x` only on its boundary, at a corner or
+/// along an edge). Apart, `x` stops short, unless it reaches the surface (extended) of
 /// the sheet's face nearest it, where the sheet is the one short of `x`.
 fn sheet_meet(x: &Body, sheet: &Body, keep: TrimKeep, name: &str) -> Result<Meet> {
     if let Some(cut) = sheet_trim(x, sheet, keep)? {
@@ -1792,6 +1800,9 @@ fn sheet_meet(x: &Body, sheet: &Body, keep: TrimKeep, name: &str) -> Result<Meet
     let mut nearest: Option<(f64, usize)> = None;
     for (face, (gap, on_x)) in gaps.iter().enumerate() {
         if *gap <= touch && touches_inside(x, &rim, sheet, face, *on_x)? {
+            if let Some(cut) = cut_by_face_inside(x, &rim, sheet, &gaps, keep)? {
+                return Ok(Meet::Cut(Box::new(cut)));
+            }
             return Err(KernelError::Invalid(format!(
                 "the other surface meets the {name} surface only inside it and does not cut it through: make it reach across the {name} surface, or end on its edge"
             )));
@@ -1808,6 +1819,33 @@ fn sheet_meet(x: &Body, sheet: &Body, keep: TrimKeep, name: &str) -> Result<Meet
         FaceMeet::Short => Meet::Short,
         FaceMeet::Split(_) | FaceMeet::Ends => Meet::Reaches,
     })
+}
+
+/// `x` cut by a sheet of several surfaces that ends inside it, where only faces on one surface of
+/// the sheet come to `x` (`gaps`, each face's from `x`), each of them inside it: the sheet's other
+/// faces have no part in how the two meet, so `x` is cut by that surface, extended, as it is by a
+/// sheet of those faces alone (#46226: a plate narrower than the wall it crosses, stitched to the
+/// walls of a pocket beside that). `keep` picks connected regions, as it does where the whole sheet
+/// cuts. `None` where faces on several surfaces come to `x` (none of them alone says where the cut
+/// runs on), where one comes only to its boundary, or where the surface does not part `x`.
+fn cut_by_face_inside(x: &Body, rim: &Boundary, sheet: &Body, gaps: &[(f64, Vec3)], keep: TrimKeep) -> Result<Option<Body>> {
+    let touch = touch_of(x);
+    let met: Vec<(usize, Vec3)> = gaps.iter().enumerate().filter(|(_, (gap, _))| *gap <= touch).map(|(face, (_, on_x))| (face, *on_x)).collect();
+    let Some(&(face, _)) = met.first() else { return Ok(None) };
+    if !lie_on_surface_of(sheet, face, met.iter().skip(1).map(|(k, _)| *k)) {
+        return Ok(None);
+    }
+    for &(k, on_x) in &met {
+        if !touches_inside(x, rim, sheet, k, on_x)? {
+            return Ok(None);
+        }
+    }
+    let tool = SplitTool::Face { body: sheet, face };
+    let FaceMeet::Split(split) = face_meet(x, &tool, false)? else { return Ok(None) };
+    if cut_regions(x, &split, &tool)?.1 < 2 {
+        return Ok(None);
+    }
+    keep_cut(x, &split, &tool, TrimKeep::Regions(keep.points())).map(Some)
 }
 
 /// Whether face `face` of `sheet`, which touches `x` (at `on_x`, its exact closest point on `x`),
@@ -5162,6 +5200,51 @@ mod tests {
     /// The corners of the rectangle x `x0`…`x1`, y `y0`…`y1`.
     fn corners(x0: f64, y0: f64, x1: f64, y1: f64) -> [[f64; 2]; 4] {
         [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    /// A flat sheet stitched to the walls of a pocket cuts a wider wall beside the pocket as the flat
+    /// sheet alone does (#46226): only its flat faces come to the wall. The square with a hole x
+    /// 5…15, y 10…20, four walls 4 deep round the hole and, in turn, no floor, a floor, or a floor
+    /// and a strip y 40…44 more of the square's plane, two faces on one surface then; the wall x = 25
+    /// runs past it at both ends, y -8…48, z -12…12. Left of the wall the square keeps 25 × 40 - 10 ×
+    /// 10 = 900, the walls are 40 × 4 = 160, the floor 100 and the strip 25 × 4 = 100; the wall's top
+    /// half is 56 × 12 = 672. Either way round, with `extend` and without. A wall through the pocket,
+    /// x = 10, meets the square, two of the pocket's walls and its floor, on no one surface: refused
+    /// as before.
+    #[test]
+    fn a_flat_sheet_with_a_pocket_beside_the_cut_trims_a_wider_wall() {
+        let square = holed(&[&corners(5.0, 10.0, 15.0, 20.0)]);
+        let at = |x, y| Vec2::new(x, y);
+        let round = [at(5.0, 10.0), at(15.0, 10.0), at(15.0, 20.0), at(5.0, 20.0), at(5.0, 10.0)];
+        let chain: Vec<Seg2> = round.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
+        let walls = extrude_sheet(&Plane::XY, &[chain], -4.0, 0.0).unwrap();
+        let low = Plane::new(Vec3::new(0.0, 0.0, -4.0), Vec3::X, Vec3::Y).unwrap();
+        let (floor, strip) = (rect(&low, 5.0, 10.0, 15.0, 20.0), rect(&Plane::XY, 0.0, 40.0, 40.0, 44.0));
+        let (ks, kw) = (TrimKeep::Side(Vec3::new(2.0, 2.0, 0.0)), TrimKeep::Side(Vec3::new(25.0, 20.0, 6.0)));
+        let wide = wall_at(25.0, -8.0, 48.0, -12.0, 12.0);
+        for (parts, faces, kept) in [
+            (vec![&square], 1, 900.0),
+            (vec![&square, &walls], 5, 1060.0),
+            (vec![&square, &walls, &floor], 6, 1160.0),
+            (vec![&square, &walls, &floor, &strip], 7, 1260.0),
+        ] {
+            let sheet = if parts.len() == 1 { square.clone() } else { stitch(&parts, 0.0).unwrap() };
+            assert_eq!(sheet.face_count(), faces);
+            for extend in [false, true] {
+                let (ts, tw) = mutual_trim(&sheet, &wide, ks, kw, extend).unwrap();
+                let (tw2, ts2) = mutual_trim(&wide, &sheet, kw, ks, extend).unwrap();
+                for (ts, tw) in [(&ts, &tw), (&ts2, &tw2)] {
+                    assert_eq!((ts.face_count(), tw.face_count()), (faces, 1));
+                    assert!(rel(area(ts), kept) < 1e-9 && rel(area(tw), 672.0) < 1e-9, "{faces} {extend}: {} {}", area(ts), area(tw));
+                    assert!((measure(ts).unwrap().bbox.max.x - 25.0).abs() < 1e-9 && measure(tw).unwrap().bbox.min.z.abs() < 1e-9);
+                    assert_eq!((pieces_of(ts), pieces_of(tw)), ((0..faces).collect(), vec![0]));
+                }
+            }
+        }
+        let pocketed = stitch(&[&square, &walls, &floor], 0.0).unwrap();
+        let through = wall_at(10.0, -8.0, 48.0, -12.0, 12.0);
+        let e = mutual_trim(&pocketed, &through, ks, TrimKeep::Side(Vec3::new(10.0, 30.0, 6.0)), false).unwrap_err().to_string();
+        assert!(e.contains("meets the second surface only inside it and does not cut it through"), "{e}");
     }
 
     /// A wall that ends on the rim where its cut parts nothing is still continued. In the square with a
