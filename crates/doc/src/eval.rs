@@ -15686,7 +15686,7 @@ impl Model {
                                     warning: split_input_warning.clone().unwrap_or_else(|| warning.clone()),
                                     import_report: import_report.clone(),
                                     repair: repair.clone(),
-                                    ms: ms_since(t0),
+                                    ms: ms_since(t0) + solid_ms,
                                 };
                                 let name = f.name.clone();
                                 let pool = checks.threads();
