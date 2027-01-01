@@ -60,6 +60,7 @@ pub mod plugin;
 pub mod point_cloud_pick;
 pub mod product_scene;
 pub mod recovery;
+pub mod render_decals;
 pub mod render_jobs;
 pub mod render_lights;
 pub mod render_preparation;
@@ -463,6 +464,11 @@ pub enum Sel {
     },
     /// A constraint or dimension (by id) of the active sketch.
     SketchConstraint {
+        id: String,
+    },
+    /// A pattern (by id) of the active sketch, picked from its row when it has no copies to
+    /// select (a count of 1). Deleting it removes the pattern, never its sources (#12081).
+    SketchPattern {
         id: String,
     },
     /// A closed profile of a sketch (by index).
@@ -1386,10 +1392,18 @@ pub(crate) struct SketchEntry {
 
 /// A copy of a session that evaluates commands ahead of it ([`Session::ahead`]), and the
 /// checkpoint it goes back to when one of them fails, if any ([`Session::ahead_for_batch`]), and
-/// whether it leaves a run of sketch moves to its last one ([`Ahead::with_moves_together`]).
-pub struct Ahead(Session, Option<u64>, bool);
+/// whether it leaves a run of sketch moves to its last one ([`Ahead::with_moves_together`]), and
+/// which steps leave the design to the next one where the caller says so
+/// ([`Ahead::with_deferred_steps`]).
+pub struct Ahead(Session, Option<u64>, bool, Option<Vec<bool>>);
 
 impl Ahead {
+    /// Set per-step edit-deferral flags matching `commands` (two edits defer only when their
+    /// original positions in the batch plan are adjacent).
+    pub fn with_deferred_steps(mut self, deferred: Vec<bool>) -> Self {
+        self.3 = Some(deferred);
+        self
+    }
     /// What the evaluation computes, kept for the run that follows here whatever the evaluation
     /// cache drops meanwhile: hand it to [`solidcraft_doc::Model::keep`] for that run.
     pub fn kept(&self) -> Arc<solidcraft_doc::KeptResults> {
@@ -1452,10 +1466,10 @@ impl Ahead {
         step: &std::sync::atomic::AtomicUsize,
         display: bool,
     ) -> Result<(Arc<Document>, Evaluated, Vec<Value>)> {
-        let Ahead(mut copy, rollback, moves_together) = self;
+        let Ahead(mut copy, rollback, moves_together, deferred) = self;
         let stop = copy.stop.clone();
         stop.within(|| {
-            let replies = match copy.run_in_place(commands, Some(step), moves_together) {
+            let replies = match copy.run_in_place(commands, Some(step), moves_together, deferred.as_deref()) {
                 Ok(replies) => replies,
                 Err(e) => {
                     // A batch goes back to its checkpoint when a step fails: the copy too, so the
@@ -1620,6 +1634,18 @@ pub struct ComputedCommands {
     step_undo: Option<usize>,
 }
 
+/// Output of evaluating a multi-step `engine.batch` off the window thread via
+/// [`Session::compute_batch`].
+pub struct ComputedBatch {
+    pub prepared: ComputedCommands,
+    pub failing_before: batch_failing::Before,
+    pub results: Vec<Value>,
+    pub timings: Vec<Value>,
+    pub total_ms: f64,
+    pub completed: usize,
+    pub failed: Option<(usize, Option<String>, String)>,
+}
+
 struct ComputedCommand {
     id: String,
     params: Value,
@@ -1700,6 +1726,11 @@ impl ComputedCommands {
             }
         }
         Ok(reply)
+    }
+
+    /// Replies produced by the steps completed in this transaction, in order.
+    pub fn replies(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.steps.iter().map(|step| (step.id.as_str(), &step.reply))
     }
 
     /// Run one more command on the computed copy, after the ones it holds, as a step and an undo step
@@ -2258,13 +2289,16 @@ pub struct Session {
     /// control request). `None` (the default for CLI / scripts / standalone sessions) waits until the
     /// check finishes or is stopped.
     import_check_wait_limit: Option<std::time::Duration>,
-    /// `timeline.edit` leaves the design to be evaluated with the edits after it
-    /// ([`Session::set_defer_edit_refreshes`]): a batch's run of edits evaluates once.
+    /// `timeline.edit`, `parameters.change`, and `timeline.delete` leave the design to be
+    /// evaluated with the edits after them ([`Session::set_defer_edit_refreshes`]): a batch's
+    /// run of edits evaluates once.
     defer_edit_refresh: bool,
     /// The features edits changed without evaluating the design (in the order edited), and
     /// whether the model is still older than the design they left.
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
+    /// With `deferred_dirty`: a run of moves of sketch points left it, not the other edits.
+    deferred_moves: bool,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
@@ -3606,6 +3640,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            deferred_moves: false,
             saved: doc.clone(),
             forms_prototype: None,
             doc,
@@ -5207,6 +5242,33 @@ impl Session {
             self.deferred_edits.push(id);
         }
         self.deferred_dirty = true;
+        self.deferred_moves = false;
+    }
+
+    /// A plain `parameters.change` changed parameters (with nothing to settle) and left
+    /// evaluation to a later step in the run.
+    pub(crate) fn defer_param_edit(&mut self) {
+        self.deferred_dirty = true;
+        self.deferred_moves = false;
+    }
+
+    /// A `timeline.delete` removed features and left evaluation to a later step in the run. Only
+    /// where no body it removed has a shown state of its own to forget
+    /// ([`Session::has_display_of`]).
+    pub(crate) fn defer_delete(&mut self) {
+        self.deferred_dirty = true;
+        self.deferred_moves = false;
+    }
+
+    /// Whether any deferred edit in the current run has not been evaluated yet.
+    pub(crate) fn deferred_dirty(&self) -> bool {
+        self.deferred_dirty
+    }
+
+    /// Forget all deferred edit bookkeeping (used after restoring a checkpoint or flushing).
+    pub(crate) fn clear_deferred_edits(&mut self) {
+        self.deferred_edits.clear();
+        self.deferred_dirty = false;
     }
 
     /// A move of sketch points changed the design and left it to be evaluated later. A move keeps
@@ -5214,6 +5276,7 @@ impl Session {
     /// ([`Session::take_deferred_edit_error`]).
     pub(crate) fn defer_sketch_move(&mut self) {
         self.deferred_dirty = true;
+        self.deferred_moves = true;
     }
 
     /// Evaluate the design deferred edits left, before something reads the model.
@@ -5221,6 +5284,32 @@ impl Session {
         if self.deferred_dirty {
             self.refresh();
         }
+    }
+
+    /// Evaluate deferred edits before a model-reading step and surface any deferred sketch or
+    /// feature failure so a batch can restore its run checkpoint and replay step by step.
+    pub(crate) fn flush_deferred_edits_checked(&mut self) -> Result<()> {
+        if self.deferred_dirty {
+            self.refresh();
+            if let Some(e) = self.take_deferred_edit_error() {
+                return Err(EngineError::Other(e));
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish a deferred run (or evaluate a standalone non-deferred edit): settles a
+    /// `parameters.change` edit (or refreshes the model) and checks any deferred feature edits
+    /// for errors.
+    pub(crate) fn finish_deferred_edits(&mut self, value_edit: Option<&SketchValues>) -> Result<()> {
+        match value_edit {
+            Some(before) => self.settle_value_edit(before)?,
+            None => self.refresh(),
+        }
+        if let Some(e) = self.take_deferred_edit_error() {
+            return Err(EngineError::Other(e));
+        }
+        Ok(())
     }
 
     /// After the design was evaluated: the first feature a deferred edit changed that now fails,
@@ -5560,6 +5649,7 @@ impl Session {
 
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
+        self.deferred_dirty = false;
         let mut solved = None;
         // Outside a command the design is as its joints left it, until its captured moves are replayed.
         let outside = self.stood.is_none();
@@ -7380,6 +7470,10 @@ impl Session {
         // A command refused or cancelled applies nothing: not what it found in rows either.
         let found = (self.row_checks.clone(), self.row_failures.clone());
         let replacements = self.replacements;
+        // Selected edges are followed through whatever this command does to the model. Not on a
+        // copy: a plugin's own commands run on one, and the live session follows its whole run.
+        let edges_picked = !self.is_copy && self.selection.iter().any(|x| matches!(x, Sel::Edge { .. }));
+        let picked_on = edges_picked.then(|| self.world_state().ok()).flatten().map(|world| (world, cmd::edge_picks(self)));
         let mut out = if keeps { self.keeping_row_checks(switches, run) } else { run(self) };
         // Refused on bodies another build saved: tried once more on those this build makes (#33240).
         let refused = matches!(&out, Err(EngineError::Feature(_) | EngineError::RefusedFaces(_) | EngineError::Other(_)));
@@ -7395,6 +7489,9 @@ impl Session {
         if out.is_err() && self.replacements == replacements {
             (self.row_checks, self.row_failures) = found;
         }
+        if let Some((before, picked)) = picked_on.filter(|_| out.is_ok()) {
+            cmd::follow_edge_picks(self, &before, &picked);
+        }
         out
     }
 
@@ -7406,18 +7503,20 @@ impl Session {
         // Before anything is evaluated or written.
         cmd::export_guard::refuse(self, spec.id, params)?;
         // Only edits run on a design deferred edits left unevaluated, and only on one left by
-        // their own kind: moves of sketch points leave no feature in `deferred_edits`.
+        // their own kind: moves of sketch points are a run of their own. Restoring a checkpoint
+        // discards them without wasting a rebuild.
         let continues_run = match spec.id {
-            "timeline.edit" => !self.deferred_dirty || !self.deferred_edits.is_empty(),
-            "sketch.move_point" | "sketch.move_points" => self.deferred_edits.is_empty(),
+            "timeline.edit" | "parameters.change" | "timeline.delete" => !self.deferred_dirty || !self.deferred_moves,
+            "sketch.move_point" | "sketch.move_points" => self.deferred_edits.is_empty() && (!self.deferred_dirty || self.deferred_moves),
+            "edit.restore_checkpoint" => !params.get("forget").and_then(Value::as_bool).unwrap_or(false),
             _ => false,
         };
         if !continues_run {
             if self.deferred_dirty {
-                self.flush_deferred_edits();
+                self.flush_deferred_edits_checked()?;
                 self.settle_pattern_names();
             }
-            self.deferred_edits.clear();
+            self.clear_deferred_edits();
         }
         // welded parts move as one: the parts each weld's beads touch are those of the model as it
         // is before a command moves or solves parts, also with no view to build the beads (the
@@ -7521,6 +7620,7 @@ impl Session {
             && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch)
             && !(spec.id == "selection.delete" && cmd::delete::in_drawing(self, params));
         let leaves_evaluation = self.leaves_evaluation.contains(&spec.id);
+        let had_deferred = self.deferred_dirty;
         // What an import's SMLib check found since it was shown is in the model a command reads.
         self.model.settle_import_checks();
         if live.is_none() {
@@ -8017,6 +8117,15 @@ impl Session {
                     self.undo.push(before);
                     self.trim_undo_history();
                     self.redo.retain(|step| step.part != part);
+                } else if had_deferred
+                    && !self.deferred_dirty
+                    && outermost
+                    && self.replacements == replacements
+                    && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+                {
+                    self.settle_pattern_names();
+                    self.pin_body_names();
+                    self.pin_dropped_link_names();
                 }
                 if let Some((before_doc, before)) = &rolled_back_before {
                     let failing = cmd::newly_failing_in_history(self, before_doc, before);
@@ -8171,8 +8280,9 @@ impl Session {
         }
         // The design as the command leaves it, with what its refresh and body-name pinning stored.
         // One refused, or given the value it had, evaluated the design again and left it as it was.
+        // One a batch defers changes the design without evaluating it.
         if let Some((before, revision)) = parameters_before
-            && self.revision != revision
+            && (self.revision != revision || !Arc::ptr_eq(&before, &self.doc))
         {
             self.parameter_edits.note(&before, &self.doc);
         }
@@ -8404,6 +8514,7 @@ impl Session {
             self.checkpoints.drain(i..).next()
         };
         let Some(c) = c else { return Err(missing()) };
+        self.clear_deferred_edits();
         let before = Snapshot::of(self, "");
         let restored_form = c.form.is_some_and(|form| {
             let restored = form.is_some() || self.forms_prototype.is_some();
@@ -8575,6 +8686,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            deferred_moves: false,
             doc: self.doc.clone(),
             model: self.model.clone(),
             undo: Vec::new(),
@@ -8898,6 +9010,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            deferred_moves: false,
             doc: Arc::clone(&self.doc),
             model: Model::default(),
             undo: Vec::new(),
@@ -9257,6 +9370,127 @@ impl Session {
         // What the source was primed with stays out of the session that is adopted (#6901).
         computed.unprime();
         Ok(ComputedCommands { source: self, computed, steps, editor_original, start, editor_rollback: None, step_undo: None })
+    }
+
+    /// Whether this session is free of interactive/window-only state that a scratch copy cannot
+    /// replicate when adopting off-thread computed batches (`active_sketch`, live previews, active
+    /// section analysis, etc.).
+    pub fn takes_computed_context(&self) -> bool {
+        self.active_sketch.is_none()
+            && self.forms_prototype.is_none()
+            && self.open_drawing.is_none()
+            && self.active_sheet_sketch.is_none()
+            && self.mode.is_none()
+            && !self.provisional
+            && self.recheck.is_none()
+            && self.command_check.is_none()
+            && self.pending_poses.is_none()
+            && self.drag_preview.is_none()
+            && self.play_preview.is_none()
+            && self.study_model_baseline.is_none()
+            && self.live_links.is_none()
+            && !self.live_drag
+            && !self.defer_edit_refresh
+            && self.deferred_edits.is_empty()
+            && !self.model.checking_features()
+            && !self.model.has_pending_import_checks()
+            && self.doc.assembly.traces.is_empty()
+            && self.thickness_limits.iter().all(Option::is_none)
+            && self.section.is_empty()
+            && self.section_hidden.is_empty()
+            && self.section_slices.is_empty()
+            && self.section_sources.is_empty()
+    }
+
+    /// Evaluate a multi-step `engine.batch` payload (`commands`) on a scratch copy, returning both
+    /// the completed prefix in `prepared` and any first failing step so callers can adopt the
+    /// result (or reply after rollback) without re-evaluating on the window thread.
+    pub fn compute_batch(
+        mut self,
+        steps: &[Value],
+        coalesce: bool,
+        timed: bool,
+        profile: bool,
+        progress: &std::sync::atomic::AtomicUsize,
+    ) -> ComputedBatch {
+        let stop = self.stop.clone();
+        let failing_before = batch_failing::Before::read(&self);
+        stop.within(|| {
+            let mut computed = self.scratch();
+            computed.path.clone_from(&self.path);
+            computed.plugin_state.defer_user_settings();
+            self.plugin_state.user.dialog_folders = None;
+            let start = Snapshot::of(&computed, "");
+            let clock = timing::Clock::start();
+            let mut state = (computed, Vec::with_capacity(steps.len()), Vec::with_capacity(steps.len()), Vec::new(), 0usize);
+
+            let failed = batch_params::run_planned(
+                &mut state,
+                steps,
+                coalesce,
+                |_, idx| progress.store(idx + 1, std::sync::atomic::Ordering::Relaxed),
+                |(computed, _, _, timings, _), indices, changes| {
+                    let combined = batch_params::combined_params(changes);
+                    let (r, took) = timing::time(profile, || ComputedCommand::run(computed, "parameters.change", &combined));
+                    match r {
+                        Ok(step) => {
+                            if timed {
+                                timings.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
+                            }
+                            Ok(step)
+                        }
+                        Err(_) => Err(()),
+                    }
+                },
+                |(_, prepared_steps, results, _, completed), indices, step| {
+                    let reply = step.reply.clone();
+                    prepared_steps.push(step);
+                    results.extend(batch_params::step_results(steps, indices, &reply));
+                    *completed += indices.len();
+                },
+                |(computed, _, _, timings, _), i, cmd_raw, step| {
+                    let (r, took) = timing::time(profile, || match cmd_raw {
+                        Some(raw) => {
+                            let id = find_command(raw).map_or(raw, |spec| spec.id);
+                            let params = step_params(step).map_err(|e| e.to_string())?;
+                            let params = if params.is_null() { serde_json::json!({}) } else { params };
+                            ComputedCommand::run(computed, id, &params).map_err(|e| e.to_string())
+                        }
+                        None => Err("missing `command`".to_string()),
+                    });
+                    if timed {
+                        timings.push(took.to_json(i, cmd_raw.unwrap_or_default()));
+                    }
+                    r
+                },
+                |(_, prepared_steps, results, _, completed), _, done_step| {
+                    results.push(done_step.reply.clone());
+                    prepared_steps.push(done_step);
+                    *completed += 1;
+                },
+            );
+
+            let (mut computed, prepared_steps, results, timings, completed) = state;
+            computed.unprime();
+            let total_ms = clock.ms();
+            ComputedBatch {
+                prepared: ComputedCommands {
+                    source: self,
+                    computed,
+                    steps: prepared_steps,
+                    editor_original: None,
+                    start,
+                    editor_rollback: None,
+                    step_undo: None,
+                },
+                failing_before,
+                results,
+                timings,
+                total_ms,
+                completed,
+                failed,
+            }
+        })
     }
 
     /// Adopt evaluated commands only if their document and authoring context are still current.
@@ -10200,7 +10434,7 @@ impl Session {
         copy.redo.clone_from(&self.redo);
         copy.sketch_entry.clone_from(&self.sketch_entry);
         copy.model.keep(Some(Arc::default()));
-        Ahead(copy, None, false)
+        Ahead(copy, None, false, None)
     }
 
     /// Give this copy the checkpoints of `of` that `commands` restore or inspect, and the number of
@@ -10247,7 +10481,7 @@ impl Session {
 
     fn preview_in_place(mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<(Self, Vec<Value>)> {
         // A preview shows only the design the commands end with.
-        let replies = self.run_in_place(commands, step, true)?;
+        let replies = self.run_in_place(commands, step, true, None)?;
         Ok((self, replies))
     }
 
@@ -10259,6 +10493,7 @@ impl Session {
         commands: &[(String, Value)],
         step: Option<&std::sync::atomic::AtomicUsize>,
         moves_together: bool,
+        deferred: Option<&[bool]>,
     ) -> Result<Vec<Value>> {
         self.plugin_state.defer_user_settings();
         if commands.is_empty() {
@@ -10271,10 +10506,13 @@ impl Session {
             }
             // A run of edits evaluates once, as a window's batch runs it.
             let this = (id.as_str(), params);
-            let defers = commands.get(i + 1).is_some_and(|(next, next_params)| {
-                let next = (next.as_str(), next_params);
-                batch_params::evaluate_together(this, next) && (moves_together || !batch_params::moves_together(this, next))
-            });
+            let defers = match deferred {
+                Some(flags) => flags.get(i).copied().unwrap_or(false),
+                None => commands.get(i + 1).is_some_and(|(next, next_params)| {
+                    let next = (next.as_str(), next_params);
+                    batch_params::evaluate_together(this, next) && (moves_together || !batch_params::moves_together(this, next))
+                }),
+            };
             self.set_defer_edit_refreshes(defers);
             let r = self.execute(id, params);
             self.set_defer_edit_refreshes(false);
@@ -10906,6 +11144,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         faces_renumbered: _,
         pieces_named_before: _,
         rounds_named_before: _,
+        unstitch_names_unsettled: _,
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
@@ -10951,6 +11190,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         materials,
         file_materials,
         kept_faces,
+        kept_pieces,
         print_faces,
         plugin_screens,
         collision_shapes,
@@ -11040,6 +11280,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *materials == b.materials
         && *file_materials == b.file_materials
         && *kept_faces == b.kept_faces
+        && *kept_pieces == b.kept_pieces
         && *print_faces == b.print_faces
         && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes

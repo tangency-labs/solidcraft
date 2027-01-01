@@ -348,6 +348,11 @@ fn yes() -> bool {
     true
 }
 
+/// How far a point so far from the cloud's first can be off by its single precision.
+fn rounding(p: [f64; 3]) -> f64 {
+    f64::from(f32::EPSILON) * p.iter().fold(0.0_f64, |m, v| m.max(v.abs()))
+}
+
 impl PointCloud {
     pub fn len(&self) -> usize {
         self.points.len()
@@ -374,6 +379,40 @@ impl PointCloud {
         let p = self.points.get(i)?;
         let local = self.origin + Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
         Some(crate::apply_point(&self.transform, local))
+    }
+    /// Where the `i`th point is in the cloud's file, in its own units and up axis, and how far off
+    /// that can be: the points are single precision from the cloud's first. Changing the cloud's
+    /// units, up axis or placement leaves both alone.
+    pub fn file_place(&self, i: usize) -> Option<(Vec3, f64)> {
+        let [x, y, z] = self.points.get(i)?.map(f64::from);
+        let per_mm = 1.0 / unit_scale(&self.units).unwrap_or(1.0);
+        let p = (self.origin + Vec3::new(x, y, z)) * per_mm;
+        let within = rounding([x, y, z]) * per_mm;
+        let [x, y, z] = self.up.lay([p.x, p.y, p.z]);
+        Some((Vec3::new(x, y, z), within))
+    }
+    /// The points at `places` of the cloud's file ([`Self::file_place`]), by index: `None` where
+    /// the cloud has no point there now. A point read again from another first point can differ by
+    /// what rounding took from it then and now, which is allowed for, and no more.
+    pub fn points_at(&self, places: &[(Vec3, f64)]) -> Vec<Option<usize>> {
+        let scale = unit_scale(&self.units).unwrap_or(1.0);
+        let far = self.origin.x.abs().max(self.origin.y.abs()).max(self.origin.z.abs());
+        let wanted: Vec<([f64; 3], f64)> = places
+            .iter()
+            .map(|(p, within)| {
+                let [x, y, z] = self.up.stand([p.x * scale, p.y * scale, p.z * scale]);
+                let at = [x - self.origin.x, y - self.origin.y, z - self.origin.z];
+                (at, 2.0 * (rounding(at) + within * scale) + 4.0 * f64::EPSILON * far)
+            })
+            .collect();
+        cad_geom::near_points::points_at(self.points.iter().map(|p| p.map(f64::from)), &wanted)
+    }
+    /// The shown point nearest each of `at` (design positions), by index; `None` when none is
+    /// shown.
+    pub fn nearest_shown(&self, at: &[Vec3]) -> Vec<Option<usize>> {
+        let filter = self.point_filter();
+        let shown = (0..self.len()).map(|i| self.world_point(i).filter(|p| filter.is_empty() || filter.keeps(i, *p)).map(|p| [p.x, p.y, p.z]));
+        cad_geom::near_points::nearest_points(shown, &at.iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>())
     }
     /// Transform a world-space ray `(o, d)` into the raw `points` frame (before `origin` and
     /// `transform`). Because `transform` is rigid, distances along and perpendicular to the ray
@@ -615,11 +654,12 @@ type Corners = Option<([f32; 3], [f32; 3])>;
 pub struct Points {
     values: Arc<[f32]>,
     bounds: Arc<std::sync::OnceLock<Corners>>,
+    digest: Arc<std::sync::OnceLock<u64>>,
 }
 
 impl Points {
     pub fn new(values: Arc<[f32]>) -> Points {
-        Points { values, bounds: Default::default() }
+        Points { values, bounds: Default::default(), digest: Default::default() }
     }
     /// x, y, z per point.
     pub fn values(&self) -> &Arc<[f32]> {
@@ -650,6 +690,17 @@ impl Points {
                 }
                 (lo, hi)
             }))
+        })
+    }
+    /// A hash of the points, worked out once: what is built on them is built again when it changes.
+    pub fn digest(&self) -> u64 {
+        *self.digest.get_or_init(|| {
+            use std::hash::Hasher;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for v in self.values.iter() {
+                h.write_u32(v.to_bits());
+            }
+            h.finish()
         })
     }
     /// The points as stored: little-endian f32, x, y, z per point.

@@ -309,6 +309,19 @@ impl AppState {
         }
     }
 
+    /// Forget what was kept about the package of plugin `id` once it is replaced or removed: its
+    /// last failed run, its listeners' failures and what they returned. None of it is true of what
+    /// is installed afterwards.
+    pub fn forget_package_results(&mut self, id: &str) {
+        self.run_failures.clear(id);
+        self.listener_failures.remove(id);
+        self.listener_entry_failures.remove(id);
+        let of_it = |key: &str| key.split_once('.').is_some_and(|(plugin, _)| plugin == id);
+        if self.listener_data.keys().any(|key| of_it(key)) {
+            std::sync::Arc::make_mut(&mut self.listener_data).retain(|key, _| !of_it(key));
+        }
+    }
+
     /// Discovery must not replace a package path explicitly selected by inspection.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn register_discovered(&mut self, id: String, path: String) {
@@ -1392,6 +1405,14 @@ impl PluginHost for SolidCraftHost {
             .collect()
     }
     fn run_command(&mut self, name: &str, params: &Value) -> craft_plugin::Result<Value> {
+        // Directory browsing (`file.list`) and folder creation (`create_folders: true`) stay outside
+        // the plugin host, including workspace hooks, whatever folder grants the plugin holds.
+        if name.trim().eq_ignore_ascii_case("file.list") {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
+        }
+        if params.get("create_folders").and_then(Value::as_bool) == Some(true) {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} cannot create folders from a plugin") });
+        }
         // A deviation sweep starts its own parallel work, outside the guest's fuel/deadline.
         // It remains a read command for explicit invocations, but never starts from a listener.
         if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {
