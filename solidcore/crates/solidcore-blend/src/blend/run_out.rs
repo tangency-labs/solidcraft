@@ -233,6 +233,12 @@ pub struct RunOut {
     /// The faces its picks end on, each pick's start and end, for a strip's blends whose
     /// volume is not known ([`plan_past_overlapping_strips`]).
     pick_ends: [Option<[PickEnd; 2]>; 2],
+    /// On which of a concave edge's two faces, in the section's order, the blend's contact line
+    /// crosses the seam where the wall the edge ends on bends away ([`crosses_seams`]).
+    /// Where it does on one, only the part behind that face shows the bend, so that face alone
+    /// backs the fill: behind the other the wall is still flat, and the fill would end in its
+    /// plane carried on.
+    across_seam: [bool; 2],
     /// How near an end face's plane a vertex is on it ([`Takes::on_end`]).
     on_end: f64,
     /// Where set, the edge is a whole circle about this axis ([`crate::blend::rim_run_out`]), or
@@ -697,10 +703,17 @@ pub struct BackingSlab {
 
 impl RunOut {
     /// The slabs behind a concave edge's two faces ([`BackingSlab`]), the first face's first;
-    /// none for a convex edge, and none for a face whose normal is not found.
+    /// none for a convex edge, and none for a face whose normal is not found. Only the slab of the
+    /// face that shows the end wall's bend, where the blend crosses one on that face alone.
     #[must_use]
     pub fn backing_slabs(&self) -> Vec<BackingSlab> {
-        self.slabs(2.0 * self.reach)
+        let slabs = self.slabs(2.0 * self.reach);
+        let [first, second] = self.across_seam;
+        if first == second {
+            return slabs;
+        }
+        let shown = slabs.into_iter().zip(self.across_seam);
+        shown.filter_map(|(s, shows)| shows.then_some(s)).collect()
     }
 
     /// [`RunOut::backing_slabs`] only as deep as the blend needs (tangency-labs/solidcraft#38494):
@@ -877,9 +890,16 @@ impl RunOut {
     /// from the exact surfaces and edges. A face with an opening of its own beside the edge
     /// ([`RunOut::opening_clear_of_edge`]) is `false` too: the fill would cover that one without it.
     ///
+    /// Where the blend crosses a bend of the end wall on one of the two faces only, the other is
+    /// `true`: moved out, it would carry the wall's flat part on past the bend.
+    ///
     /// # Errors
     /// Those of the topology walks and of reading the surfaces, the normals and the vertices.
     pub fn backs_close_an_opening(&self, k: &Kernel, b: &mut Brep) -> Result<[bool; 2]> {
+        let [first, second] = self.across_seam;
+        if first != second {
+            return Ok([second, first]);
+        }
         let mut closes = [false; 2];
         let slabs = self.backing_slabs();
         let normals: Vec<Vec3> = slabs
@@ -4631,6 +4651,7 @@ pub fn plan_sized_chamfer_cut(
         cut_together: false,
         takes: None,
         pick_ends: [None; 2],
+        across_seam: [false; 2],
         on_end: tolerance,
         about: None,
         wall: None,
@@ -5299,13 +5320,19 @@ fn plan_ending(
     let mut plans = Vec::new();
     let mut narrow = false;
     for (w, &d) in wedges.iter().zip(each) {
-        let Some(p) = one(w, kind, d, size, tolerance) else {
+        let Some(mut p) = one(w, kind, d, size, tolerance) else {
             return Ok(None);
         };
+        let across = if narrow_only {
+            crosses_seams(k, b, w, p.reach, tolerance)?
+        } else {
+            [false; 2]
+        };
+        p.across_seam = in_section_order(w, across);
         let crosses = narrow_only
             && match kind {
                 RunOutKind::Chamfer => narrow_end(k, b, w, p.reach, tolerance)?,
-                RunOutKind::Round => round_crosses_seam(k, b, w, p.reach, tolerance)?,
+                RunOutKind::Round => across != [false; 2],
             };
         if !fits(k, b, w, p.reach, tolerance, crosses)? {
             return Ok(None);
@@ -5875,6 +5902,16 @@ fn one_prism([a, c]: [&StraightWedge; 2], d: [f64; 2], apart: f64, tolerance: f6
 /// The most two unit directions may differ by for [`one_prism`] to take them as one.
 const ONE_PRISM_ANGLE: f64 = 1e-9;
 
+/// `of`, one for each of the faces of `w`, in the order the section takes them ([`one`]).
+fn in_section_order<T>(w: &StraightWedge, of: [T; 2]) -> [T; 2] {
+    let [first, second] = of;
+    if w.along.dot(w.into[0].cross(w.into[1])) < 0.0 {
+        [second, first]
+    } else {
+        [first, second]
+    }
+}
+
 /// [`plan`] for one wedge `w`, `d` the distance or radius, `size` the part's.
 pub(crate) fn one(
     w: &StraightWedge,
@@ -5889,11 +5926,7 @@ pub(crate) fn one(
     // the frame: x into one face, y square to it on the other face's side, x × y along the
     // edge, so the section runs counterclockwise in it: the face whose direction in turns
     // counterclockwise about the edge into the other's is taken first
-    let [i0, i1] = if w.along.dot(w.into[0].cross(w.into[1])) < 0.0 {
-        [w.into[1], w.into[0]]
-    } else {
-        w.into
-    };
+    let [i0, i1] = in_section_order(w, w.into);
     let y = w.along.cross(i0);
     // the direction into the second face, in the frame
     let (c, s) = (i1.dot(i0), i1.dot(y));
@@ -5984,6 +6017,7 @@ pub(crate) fn one(
         cut_together: false,
         takes: None,
         pick_ends: [None; 2],
+        across_seam: [false; 2],
         on_end: tolerance,
         about: None,
         wall: None,
@@ -6522,21 +6556,23 @@ fn clear_of_line(span: Vec<H2>, a: Vec2, b: Vec2, near: f64) -> Option<bool> {
     Some(true)
 }
 
-/// A side of the inside corner runs across a flat end wall and on around
-/// a tangent bend. The rail is parallel to the picked edge, so its setback
-/// is the projection onto `into`, even when the wall cuts the edge obliquely.
-/// Past the seam a single planar cap would leave the rib and side disconnected.
-/// Require the continuation on the same support, at the actual end of this
-/// side, so an unrelated curved neighbour of the wall cannot trigger a fill.
-fn round_crosses_seam(
+/// For each face of the concave edge `w`, whether a blend's contact line on it, `reach` in from the
+/// edge, crosses the seam where the flat wall the edge ends on turns smoothly into a curved one.
+/// The rail is parallel to the picked edge, so its setback is the projection onto `into`, even when
+/// the wall cuts the edge obliquely. Past the seam a cap in the wall's plane would leave the bend: it
+/// would stand out over a wall that bends away, and stop short of one that bends out.
+/// Require the continuation on the same support, at the actual end of this side, so an unrelated
+/// curved neighbour of the wall cannot trigger a fill.
+fn crosses_seams(
     k: &Kernel,
     b: &mut Brep,
     w: &StraightWedge,
     reach: f64,
     tolerance: f64,
-) -> Result<bool> {
+) -> Result<[bool; 2]> {
+    let mut across = [false; 2];
     if !w.concave {
-        return Ok(false);
+        return Ok(across);
     }
     for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
         for side in vertex::edges(b, v, None)? {
@@ -6544,11 +6580,12 @@ fn round_crosses_seam(
                 continue;
             }
             let faces = edge::faces(b, side, None)?;
-            let Some((_, into)) = w
+            let Some(((_, into), crosses)) = w
                 .faces
                 .into_iter()
                 .zip(w.into)
-                .find(|(f, _)| faces.contains(f))
+                .zip(&mut across)
+                .find(|((f, _), _)| faces.contains(f))
             else {
                 continue;
             };
@@ -6565,13 +6602,7 @@ fn round_crosses_seam(
             let Some(&wall) = faces.iter().find(|f| !w.faces.contains(f)) else {
                 continue;
             };
-            let Some(normal) = plane_normal(k, b, wall, tolerance)? else {
-                continue;
-            };
-            // A square end can keep its cap on the plane, even when it
-            // touches another round. Only an oblique side leaves that plane
-            // when the rail crosses the straight seam of the end wall.
-            if normal.dot(into).abs() <= IN_PLANE {
+            if plane_normal(k, b, wall, tolerance)?.is_none() {
                 continue;
             }
             // At a three-edge vertex the remaining face meets both the
@@ -6610,12 +6641,12 @@ fn round_crosses_seam(
                     )?
                     .0
                 {
-                    return Ok(true);
+                    *crosses = true;
                 }
             }
         }
     }
-    Ok(false)
+    Ok(across)
 }
 
 /// Whether a hole, a pocket, a boss or a rib stands in the band of the round of `radius` along
@@ -6719,6 +6750,153 @@ pub fn beside_outline(
         }
     }
     Ok(points)
+}
+
+/// Where a flat face beside a concave edge has outlines nearer the edge than a blend's reach, those
+/// of holes and pockets in it or its own, notched ([`openings_beside`]).
+#[derive(Debug, Clone)]
+pub struct Openings {
+    /// The face's plane, z its outward normal.
+    pub frame: Frame,
+    /// From just behind the face to past the blend, along z.
+    pub levels: [f64; 2],
+    /// What each of the face's inner outlines encloses, read exactly, less the flat faces that
+    /// stand in it in the same plane. Empty where that is not read.
+    pub mouths: Vec<Region2>,
+    /// Points on both sides of the outlines.
+    pub points: Vec<BesideOutline>,
+}
+
+/// A point beside an outline of a flat face, just behind the face and just in front of it: both
+/// are in the open where it is in an opening's mouth or past the face's own outline, and the one in
+/// front ends up inside a fill that covers the opening. Both are much nearer the face than the
+/// outline, so a countersunk mouth shows too.
+#[derive(Debug, Clone, Copy)]
+pub struct BesideOutline {
+    /// Behind the face.
+    pub behind: Point3,
+    /// In front of it.
+    pub front: Point3,
+    /// Which of [`Openings::mouths`] it is in.
+    pub mouth: Option<usize>,
+}
+
+/// The [`Openings`] nearer the edge `e` than `reach` in each of its two flat faces that has any.
+/// None where `e` is not a straight edge between flat faces.
+///
+/// # Errors
+/// The kernel's errors from the topology lookups and evaluations.
+pub fn openings_beside(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    reach: f64,
+    tolerance: f64,
+) -> Result<Vec<Openings>> {
+    /// Places looked at along each edge of an outline, in the middle of as many equal parts.
+    const PLACES: u32 = 8;
+    let mut openings = Vec::new();
+    let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+        return Ok(openings);
+    };
+    let by = BESIDE * reach;
+    for ((face, normal), into) in w.faces.into_iter().zip(w.normals).zip(w.into) {
+        let mut points = Vec::new();
+        let loops = face_get_boundary_loops(b, face)?;
+        let mut rest = loops.edges.as_slice();
+        for n in loops.edge_counts {
+            let (own, after) = rest.split_at_checked(n).unwrap_or((rest, &[]));
+            rest = after;
+            for &side in own {
+                if side == e {
+                    continue;
+                }
+                let Some(curve) = edge::curve(b, side)? else {
+                    continue;
+                };
+                let interval = edge::interval(b, side)?;
+                for i in 0..PLACES {
+                    let t = interval.evaluate((f64::from(i) + 0.5) / f64::from(PLACES));
+                    let read = curve.evaluate(k, t, 1, true, true)?;
+                    let (Some(&p), Some(&d)) = (read.first(), read.get(1)) else {
+                        continue;
+                    };
+                    let p = Point3::new(p.x, p.y, p.z);
+                    let across = normal.cross(d);
+                    let length = across.length();
+                    if !(length > EFF_ZERO && length.is_finite())
+                        || edge_closest_point(k, b, e, p)?.closest.distance >= reach
+                    {
+                        continue;
+                    }
+                    let across = across * (by / length);
+                    for at in [p + across, p - across] {
+                        points.push(at);
+                    }
+                }
+            }
+        }
+        if points.is_empty() {
+            continue;
+        }
+        let y = normal.cross(into);
+        let frame = Frame {
+            origin: [w.start.x, w.start.y, w.start.z],
+            x_axis: [into.x, into.y, into.z],
+            y_axis: [y.x, y.y, y.z],
+        };
+        let mouths = mouths_of(k, b, face, &frame, tolerance).unwrap_or_default();
+        let beside = |at: Point3| {
+            let flat = Vec2::new((at - w.start).dot(into), (at - w.start).dot(y));
+            let within = |m: &Region2| {
+                m.outer.holds(flat) == Some(true)
+                    && m.holes.iter().all(|h| h.holds(flat) == Some(false))
+            };
+            BesideOutline {
+                behind: at - normal * (0.1 * by),
+                front: at + normal * (0.1 * by),
+                mouth: mouths.iter().position(within),
+            }
+        };
+        openings.push(Openings {
+            points: points.into_iter().map(beside).collect(),
+            levels: [-by, 2.0 * reach],
+            frame,
+            mouths,
+        });
+    }
+    Ok(openings)
+}
+
+/// What each inner outline of the flat `face` encloses in `frame`, less the flat faces in the same
+/// plane that stand in it. An outline with a face in it that has an opening of its own is left out.
+///
+/// # Errors
+/// The kernel's errors from the read of the faces.
+fn mouths_of(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    frame: &Frame,
+    tolerance: f64,
+) -> Result<Vec<Region2>> {
+    let level = regions_in_plane(k, b, frame, tolerance)?;
+    let own = planar_face_regions(k, b, frame, tolerance, |f, _| Ok(f == face))?.regions;
+    let mut mouths = Vec::new();
+    for outline in own.into_iter().flat_map(|r| r.holes) {
+        let right = outline.signed_area()?.sign() == Some(false);
+        let outer = if right { outline.reversed() } else { outline };
+        let within = |r: &&Region2| {
+            let from = r.outer.segs.first().map(|s| s.point_at(0.5));
+            from.is_some_and(|p| outer.holds(p) == Some(true))
+        };
+        let standing: Vec<&Region2> = level.iter().filter(within).collect();
+        if standing.iter().all(|r| r.holes.is_empty()) {
+            let holes = standing.iter().map(|r| r.outer.reversed()).collect();
+            mouths.push(Region2 { outer, holes });
+        }
+    }
+    Ok(mouths)
 }
 
 /// Whether a flat face at an end of `w` is narrower than its band of `reach` and turns into a

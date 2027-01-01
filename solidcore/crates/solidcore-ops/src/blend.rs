@@ -15609,6 +15609,22 @@ struct PlannedRunOut {
     /// For a round past a narrow end, the points beside the edge's outline that stay open if they
     /// are ([`solidcore::blend::run_out::beside_outline`]).
     beside: Vec<[f64; 3]>,
+    /// For the chamfer of a concave edge, the holes, pockets and notches in its faces that it
+    /// reaches over ([`solidcore::blend::run_out::openings_beside`]).
+    openings: Vec<Opening>,
+}
+
+/// The holes, pockets and notches in one flat face that a concave edge's chamfer reaches over.
+struct Opening {
+    /// The face's plane, z out of the material.
+    plane: solidcore_record::Plane,
+    /// From just behind the face to past the chamfer.
+    levels: [f64; 2],
+    /// What the outlines of the holes and pockets enclose.
+    mouths: Vec<solidcore_record::Region2>,
+    /// Points just in front of the face, beside its outlines and not over its material, each with
+    /// the mouth it is in.
+    points: Vec<([f64; 3], Option<usize>)>,
 }
 
 fn run_out_kind(kind: Blend) -> Option<solidcore::blend::run_out::RunOutKind> {
@@ -15630,7 +15646,7 @@ fn planned_run_out(
     which: RunOutPlan,
 ) -> Result<Option<PlannedRunOut>> {
     use solidcore::blend::run_out::{
-        beside_outline, plan, plan_chamfer_cut, plan_chamfer_cut_past_sides,
+        beside_outline, openings_beside, plan, plan_chamfer_cut, plan_chamfer_cut_past_sides,
         plan_chamfer_fill_to_square_ends, plan_chamfer_through_walls, plan_past_narrow_ends,
         plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
         plan_past_swallowed_strip, plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
@@ -15661,6 +15677,7 @@ fn planned_run_out(
         }
         let mut separation = None;
         let mut beside = Vec::new();
+        let mut openings = Vec::new();
         let planned = match which {
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             // bands that overlap on a strip are the strip plans' to hold to what they take
@@ -15706,22 +15723,51 @@ fn planned_run_out(
                 plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?
             }
         };
-        if which == RunOutPlan::PastNarrowEnds && kind == RunOutKind::Round {
-            for (&e, p) in picked.iter().zip(planned.iter().flatten()) {
+        for (&e, p) in picked.iter().zip(planned.iter().flatten()) {
+            if which == RunOutPlan::PastNarrowEnds && kind == RunOutKind::Round {
                 let points = beside_outline(k, b, e, p.reach, p.tolerance)?;
                 beside.extend(points.into_iter().map(|p| [p.x, p.y, p.z]));
             }
+            if p.concave && kind == RunOutKind::Chamfer {
+                openings.extend(openings_beside(k, b, e, p.reach, p.tolerance)?);
+            }
         }
         Ok(Ok::<_, Error>(
-            planned.map(|plans| (plans, separation, beside)),
+            planned.map(|plans| (plans, separation, beside, openings)),
         ))
     })??;
-    Ok(planned.map(|(plans, separation, beside)| PlannedRunOut {
+    let Some((plans, separation, beside, found)) = planned else {
+        return Ok(None);
+    };
+    let mut openings = Vec::new();
+    for o in found {
+        let mut points = Vec::new();
+        for at in o.points {
+            let [behind, front] = [at.behind, at.front].map(|p| [p.x, p.y, p.z]);
+            if snapshot.classify_point(behind)? == crate::PointClass::Outside
+                && snapshot.classify_point(front)? == crate::PointClass::Outside
+            {
+                points.push((front, at.mouth));
+            }
+        }
+        openings.push(Opening {
+            plane: solidcore_convert::record_plane(&o.frame),
+            levels: o.levels,
+            mouths: o
+                .mouths
+                .iter()
+                .map(solidcore_convert::record_region2)
+                .collect(),
+            points,
+        });
+    }
+    Ok(Some(PlannedRunOut {
         snapshot,
         seen,
         plans,
         separation,
         beside,
+        openings,
     }))
 }
 
@@ -15745,6 +15791,7 @@ fn build_run_out(
         plans,
         separation,
         beside,
+        openings,
     } = plan;
     let expect = with_body("blend_running_out", &snapshot, |k, b| {
         Ok(Ok::<_, Error>(
@@ -15868,6 +15915,11 @@ fn build_run_out(
                     return Ok(None);
                 };
                 pieces = blend_pieces(&limited, p)?;
+            }
+        }
+        for piece in &mut pieces {
+            if !openings_kept(piece, &openings)? {
+                return Ok(None);
             }
         }
         if pieces.is_empty() {
@@ -17526,6 +17578,38 @@ fn backed_fill(
         },
         None => moved_faces_fill(original, prism, p),
     }
+}
+
+/// Takes out of a chamfer's `fill` what it covers of the `openings` in the edge's faces: a fill
+/// backed by the part behind one of the faces knows nothing of a hole in the other. The mouth of
+/// each hole and pocket it covers is carried on through it square to the face. Whether that leaves
+/// nothing covered: a notch, which has no outline of its own, stays covered.
+///
+/// # Errors
+/// The kernel's errors from the prisms, the booleans and the point classifications.
+fn openings_kept(fill: &mut Body, openings: &[Opening]) -> Result<bool> {
+    for o in openings {
+        let [from, to] = o.levels;
+        for &(at, mouth) in &o.points {
+            if fill.classify_point(at)? != crate::PointClass::Inside {
+                continue;
+            }
+            let Some(mouth) = mouth.and_then(|m| o.mouths.get(m)) else {
+                return Ok(false);
+            };
+            let mouth = std::slice::from_ref(mouth);
+            let column = crate::prism::extrude_planar_regions(&o.plane, mouth, from, to)?;
+            let left = crate::boolean::boolean(fill.copy()?, column, crate::BooleanOp::Subtract)?;
+            let Some(left) = left else {
+                return Ok(false);
+            };
+            *fill = left;
+            if fill.classify_point(at)? == crate::PointClass::Inside {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// [`backed_fill`]'s air within `prism` backed by each of the edge's faces moved out

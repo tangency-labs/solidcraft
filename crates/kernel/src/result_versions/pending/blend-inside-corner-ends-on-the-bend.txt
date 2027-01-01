@@ -1,0 +1,1 @@
+blend: an inside edge's round or equal chamfer wider than the wall below its bend ends on the bend (solidcore#3816)
