@@ -48,10 +48,12 @@ If main's engine passes one of these, the test is wrong.
 | Angle whose panels are drawn with a 45° side across the bend, its end marked "follows" | Rules 2, 4 | 1 mm from the sharp edge, the side is 38.66° around the bend |
 | Same side on the flat | Rules 7, 8 | that point is 2.522 mm from the start line, into the bend |
 | Square angle, then a 45° tool straight down through the bend. The plate gets narrower away from the edge | Rule 5 | 38.66° around the bend, the side is 3.13 mm along the bend from where the tool crosses the sharp edge |
-| Square angle, panels 100 and 50 mm long, 60 mm wide. A level tool takes everything below 2.5 mm, and with it the edge of the bend | Rule 5 | the bend is gone. The other panel is straight from 2.5 to 50 mm: 5,700 mm³ |
+| Square angle, panels 100 and 50 mm long, 60 mm wide. A level tool takes everything below 2.5 mm, and with it the edge of the bend | Rule 5 | what is left of the round stays bent: 30° of it. 5,651.33 mm³ |
 | Same, the tool takes everything below 0.5 mm | Rule 5 | the edge stays, so the bend stays: 64.16° of its round. 5,937.49 mm³ |
 | Same, everything below 2.5 mm, but only for 31 of the 60 mm along the bend | Rule 5 | the bend stays. Above the cut, there is still 30° of its round: 11,404.28 mm³ |
 | Same, both panels divided by a seam at 30 mm | 4.5 | the same part: 11,404.28 mm³ |
+| Square tube 40 x 40 mm, 100 mm long, all measured on the outside, a bend on each of its four edges. A slot square through one bend, from 30° to 60° of its round, along all 100 mm | Rule 5, 7.7 | one piece, and both sides stay bent: 28,607.67 mm³. The warning says that 100 of the 100 mm are not held |
+| Same, the slot is only 99 mm long | Rule 5, 4.8, 7.7 | 28,611.86 mm³. The warning says 99 of the 100 mm |
 | Tube 100 mm long, surface on its inside face, radius 50 mm at one end and 50 + 0, 0.02, 0.1, 0.5 and 2 mm at the other | 4.8 | 64,088.49, 64,101.06, 64,151.35, 64,403.44, 65,357.94 mm³ |
 | Closed tube, radius 30 mm, 100 mm long, a rod of radius 8 mm square through one side, at every 15° around it | 4.1 | 36,021.60 mm³ each |
 | Same tube, a 16 x 16 mm window, then a slit 1 mm wide along its whole length | 7.4 | no flat until the slit. Then 181.177 x 100 mm, with a window of 16.806 x 16 mm in it |

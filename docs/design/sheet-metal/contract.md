@@ -296,7 +296,8 @@ These lines all follow from the rules. They are tests. If you change one of thes
 
 1. **What is saved.** The engine saves only the surface, its marks and its sheet rule. CI saves each part in this way.
    Then it opens the part in a new program and builds it. Only a cut takes anything away from the saved surface. It takes
-   the places where its tool goes into metal, and the places in a gap where the panel would have metal. Rips, laps,
+   the places where its tool goes into metal, and the places in a gap where the panel would have metal. If it takes the
+   full edge of a bend, what is left of the round is saved as a rolled panel, with a seam at the start line. Rips, laps,
    bends, tears, slots, reliefs and gaps are made from the marks each time the part is built.
 2. **The flat decides nothing on the 3D part:** no position, size, name or refusal. Only a size that a person gives on
    the blank is measured on the blank.
@@ -329,7 +330,13 @@ These lines all follow from the rules. They are tests. If you change one of thes
    - a slot that is narrower than the laser can cut;
    - a finger that is thinner than the metal;
    - a flange that is too short for the press brake, or too short for its full round;
+   - a part of a bend that the press brake cannot hold;
    - a bend that stops where the metal continues, with no relief. It will crack there.
+
+   **What a press brake can hold.** It can hold a place on a bend only if the metal goes from one panel to the other there,
+   with no rim between. This one line is for a hole, a slot and a cut of any other shape. The warning shows each part of
+   the bend that is not held, and gives its length. The sheet rule can give the width of the die. Then the metal must also
+   go half of that width to each side of the bend line, measured on the blank.
 
    One separate routine removes slivers. It works anywhere on a sheet, for a sliver from any cause. No bend, rip, tear,
    relief or cut removes slivers.
@@ -390,9 +397,10 @@ These lines add nothing. They show the answer where a rule can be read in two wa
   the sharp edge, and it stopped short only because of the metal that is now gone. But a cut adds nothing, so it stays
   where it was. Where the cut took the edge itself, the rim that stays is now a free edge, and a later change of the rip
   does not move it.
-- If a cut takes the full edge of a bend, the bend is gone. The panel that stays is not bent there. The same tool then
-  cuts it as it is. The full edge goes from one end of the bend to its other end. In a row of bends and rips, each bend
-  has its own edge.
+- What a cut leaves of a bend stays bent. This is also so if only one panel still holds it, and if the cut takes the full
+  edge of the bend.
+- If a cut takes the full edge of a bend, there is no join left to change (7.1). The full edge goes from one end of the
+  bend to its other end. In a row of bends and rips, each bend has its own edge.
 - On a curved panel, a hole is wider on one side. A rod of radius 10 goes through the shell of a ball, 58 to 60. The
   hole has radius 10.345 on the outside, because the cut removes full fibers.
 - If a cut leaves no metal, refuse the cut.
