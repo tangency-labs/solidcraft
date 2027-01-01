@@ -312,27 +312,29 @@ fn off_faces(faces: &[Patch], points: &[P3], middle: P3, slack: f64) -> bool {
 pub(super) struct Under {
     planes: Vec<(P3, f64)>,
     rounds: Vec<(Line, f64)>,
+    /// The balls the whole part lies in: a dome's own.
+    balls: Vec<(P3, f64)>,
     part: Body,
     /// Its faces, read the first time a cell has them on more than one side.
     faces: OnceLock<Option<Vec<Patch>>>,
 }
 
 impl Under {
-    /// `None` for a part with a face that is not flat or round, whose edges do not bound how far it
-    /// reaches.
+    /// `None` for a part with a face that is not flat, round or a ball's, whose edges do not bound how far it
+    /// reaches (a ball's face bulges past its edges too: it is held only whole).
     pub(super) fn of(part: &Body) -> Option<Self> {
         let skin = Skin::of(part)?;
         let ruled = |s: &FaceSurface| matches!(s, FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. });
-        if !skin.faces.iter().all(|(s, _)| ruled(s)) {
+        if !skin.faces.iter().all(|(s, _)| ruled(s) || matches!(s, FaceSurface::Sphere { .. })) {
             return None;
         }
         // a flat or round face reaches farthest on its edges; an edge is held itself, or by a face it
         // lies on whose whole surface is (a cope's foot, on the tube's skin)
         let held = |face: &dyn Fn(&FaceSurface) -> bool, edge: &dyn Fn(&Rim) -> bool| {
             let beside = |rim: &Rim| skin.faces.iter().any(|(s, rims)| face(s) && rims.iter().any(|r| r.points == rim.points));
-            skin.faces.iter().all(|(s, rims)| face(s) || rims.iter().all(|rim| edge(rim) || beside(rim)))
+            skin.faces.iter().all(|(s, rims)| face(s) || (ruled(s) && rims.iter().all(|rim| edge(rim) || beside(rim))))
         };
-        let (mut planes, mut rounds) = (Vec::new(), Vec::new());
+        let (mut planes, mut rounds, mut balls) = (Vec::new(), Vec::new(), Vec::new());
         for (surface, _) in &skin.faces {
             match *surface {
                 FaceSurface::Plane { normal, point } => {
@@ -343,6 +345,7 @@ impl Under {
                         FaceSurface::Cylinder { origin, axis, radius } => {
                             dot(arr(axis.vec()), n).abs() < 1e-9 && dot(arr(origin), n) + radius <= level + SLACK
                         }
+                        FaceSurface::Sphere { center, radius } => dot(arr(center), n) + radius <= level + SLACK,
                         _ => false,
                     };
                     if held(&face, &|rim: &Rim| rim.reach(n) <= level + SLACK) {
@@ -353,16 +356,30 @@ impl Under {
                     let line = Line { at: arr(origin), way: arr(axis.vec()) };
                     let face = |s: &FaceSurface| match *s {
                         FaceSurface::Cylinder { origin, axis, radius: r } => line.along(arr(origin), arr(axis.vec())) && r <= radius + SLACK,
+                        FaceSurface::Sphere { center, radius: r } => line.off(arr(center)) + r <= radius + SLACK,
                         _ => false,
                     };
                     if held(&face, &|rim: &Rim| rim.radii(&line)[0] <= radius + SLACK) {
                         rounds.push((line, radius));
                     }
                 }
+                // (how far a place lies from the centre grows towards an end of each straight line: a flat or round face is
+                // farthest on its edges here too)
+                FaceSurface::Sphere { center, radius } => {
+                    let (at, long) = (arr(center), |v: P3| dot(v, v).sqrt());
+                    let face = |s: &FaceSurface| match *s {
+                        FaceSurface::Sphere { center, radius: r } => long(vsub(arr(center), at)) + r <= radius + SLACK,
+                        _ => false,
+                    };
+                    let edge = |rim: &Rim| rim.points.iter().map(|&p| long(vsub(p, at))).fold(0.0, f64::max) + rim.off <= radius + SLACK;
+                    if held(&face, &edge) {
+                        balls.push((at, radius));
+                    }
+                }
                 _ => {}
             }
         }
-        Some(Self { planes, rounds, part: part.clone(), faces: OnceLock::new() })
+        Some(Self { planes, rounds, balls, part: part.clone(), faces: OnceLock::new() })
     }
 
     /// Whether a bead that lies in `cells` (each the corners of a piece of it) shares nothing with the
@@ -401,6 +418,13 @@ impl Under {
                 let cell: Vec<P3> = cell.iter().map(|p| arr(*p)).collect();
                 // touching the skin under the cell's nearest corners
                 line.towards(&cell, 2.0 * slack).is_some_and(|out| cell.iter().all(|&p| dot(line.across(p), out) >= radius - slack))
+            })
+            || self.balls.iter().any(|&(at, radius)| {
+                let cell: Vec<P3> = cell.iter().map(|p| vsub(arr(*p), at)).collect();
+                let off = |p: P3| dot(p, p).sqrt();
+                let nearest = cell.iter().map(|&p| off(p)).fold(f64::INFINITY, f64::min);
+                let close = cell.iter().filter(|&&p| off(p) <= nearest + 2.0 * slack).filter_map(|&p| vunit(p));
+                vunit(close.fold([0.0; 3], vadd)).is_some_and(|out| cell.iter().all(|&p| dot(p, out) >= radius - slack))
             })
     }
 }
@@ -594,7 +618,7 @@ fn along_a_curve(bead: &Body, part: &Body) -> Option<bool> {
         return None;
     }
     let cells: Vec<Vec<Vec3>> = read.windows(2).map(|two| two.iter().flatten().map(|&p| p.into()).collect()).collect();
-    let under = Under { planes: Vec::new(), rounds: Vec::new(), part: part.clone(), faces: OnceLock::new() };
+    let under = Under { planes: Vec::new(), rounds: Vec::new(), balls: Vec::new(), part: part.clone(), faces: OnceLock::new() };
     // (with the bow under twice `slack` in all, which is still no hundredth of the bead)
     Some(under.clear_of(&cells, 1.5 * slack))
 }
