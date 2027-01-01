@@ -34021,10 +34021,10 @@ fn a_thread_moved_in_part_or_with_a_cross_hole_is_built_right_or_refused() {
 
 /// The work of moving a thread with its chamfers, in fuel (a count of the kernel's work, not a
 /// time), grows no faster than the thread: from 16 to 24 mm a millimetre costs at most 1.3 times
-/// what it costs from 12 to 16 mm. It is 6,788 to 5,805, 1.17 times. Work that grew with the square
+/// what it costs from 12 to 16 mm. It is 6,869 to 5,754, 1.19 times. Work that grew with the square
 /// of the length would cost (24^2 - 16^2) / 8 = 40 to (16^2 - 12^2) / 4 = 28, 1.43 times. The limit
-/// of 150,000 keeps all of it from getting dearer together: 24 mm costs 125,388, and a fifth more
-/// is 150,466. Moving every turn by itself costs 3,702,544.
+/// of 150,000 keeps all of it from getting dearer together: 24 mm costs 128,254, and 17 % more
+/// reaches it. Moving every turn by itself costs 3,702,544.
 #[test]
 fn moving_a_chamfered_thread_costs_work_in_proportion_to_its_length() {
     use crate::fuel::{counting, within, Fuel};
