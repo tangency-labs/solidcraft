@@ -273,6 +273,14 @@ pub struct Stock {
 /// sides the block it starts on reaches, in its radii ([`EarlierRound::stock`]).
 const ROUND_ROOM: f64 = 4.0;
 
+/// How near to square to the round, and how bowed, an edge must be to be its section
+/// ([`turns_before_face`]), in its radii.
+const SECTION: f64 = 1e-3;
+
+/// How far past the chord of the round's section the corner of [`EarlierRound::parted`] reaches, in
+/// the round's radii: past the round, and no further into the material than that.
+const PAST_CHORD: f64 = 0.05;
+
 impl EarlierRound {
     /// Whether a blend of `size` at the picked edge ends on this round. A round always does, and
     /// on the wall as well where its line on the face the walls stand on is further from that edge
@@ -322,6 +330,45 @@ impl EarlierRound {
             Stock {
                 corners: square(corner, 2.0 * reach),
                 length: reach + far,
+            },
+        ]
+    }
+
+    /// Two blocks that meet in the section square to the round at `start` along its sharp edge
+    /// ([`turns_before_face`]), the second swept against [`Self::along`]. The first is the corner
+    /// the round took off, from there to past the face with the outward normal `up`: it lies between
+    /// the sharp edge and the lines the round touches its two faces along, and holds nothing else
+    /// but material just under the round. The second holds all of the round behind that section
+    /// that [`Self::stock`] makes.
+    pub fn parted(&self, up: Vec3, start: f64) -> [Stock; 2] {
+        let [across, down] = self.sides;
+        let section = self.at + self.along * start;
+        // the ball touches a face this far from the sharp edge: more than its radius where the
+        // edge is sharper than square
+        let touch = self.radius * (1.0 + across.dot(down)) / across.cross(down).length();
+        let bisector = across + down;
+        let inner = touch * 0.5 + self.radius * PAST_CHORD / bisector.length();
+        let slant = across.dot(up).abs() + down.dot(up).abs();
+        let side = 2.0 * self.radius + touch;
+        let from = section - bisector * self.radius;
+        [
+            Stock {
+                corners: [
+                    section,
+                    section + across * touch,
+                    section + bisector * inner,
+                    section + down * touch,
+                ],
+                length: self.radius - start + touch * slant / -self.along.dot(up),
+            },
+            Stock {
+                corners: [
+                    from,
+                    from + across * side,
+                    from + bisector * side,
+                    from + down * side,
+                ],
+                length: self.radius * (2.0 * ROUND_ROOM + 1.0) + start,
             },
         ]
     }
@@ -1362,6 +1409,48 @@ pub fn carried_round_edges(
         return Ok(on_line);
     }
     tangent_chain(k, b, &on_line, BAND_CHAIN_TANGENCY)
+}
+
+/// Not the fork's: where along its sharp edge ([`EarlierRound::along`], from
+/// [`EarlierRound::at`]) the round `earlier`, carried on in `b`, turns before it reaches the face
+/// with the outward normal `up`. The ball touches the next face there while part of its section
+/// is still in front of the wall. The round on the part runs on straight to the wall, so the two
+/// differ from there on. The section is told by its shape: an arc square to the round, past the
+/// block it starts on ([`EarlierRound::stock`]). A round the kernel makes in steps has a fitted
+/// arc there, so it is told to [`SECTION`]. `None` where the round turns behind the face, or
+/// not at all.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+pub fn turns_before_face(
+    k: &Kernel,
+    b: &Brep,
+    earlier: &EarlierRound,
+    up: Vec3,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let block = -2.0 * ROUND_ROOM * earlier.radius;
+    let mut first: Option<f64> = None;
+    for &e in b.edge_list() {
+        if edge::curve(b, e)?.is_none() {
+            continue;
+        }
+        let [s, m, t] = [
+            edge_point(k, b, e, 0.0)? - earlier.at,
+            edge_point(k, b, e, 0.5)? - earlier.at,
+            edge_point(k, b, e, 1.0)? - earlier.at,
+        ];
+        let at = s.dot(earlier.along);
+        let square = [m, t]
+            .iter()
+            .all(|d| (d.dot(earlier.along) - at).abs() <= SECTION * earlier.radius);
+        let bowed = (m - (s + t) * 0.5).length() > SECTION * earlier.radius;
+        let in_front = [s, m, t].iter().any(|d| d.dot(up) > tolerance);
+        if square && bowed && in_front && at > block + tolerance {
+            first = Some(first.map_or(at, |f| f.min(at)));
+        }
+    }
+    Ok(first)
 }
 
 /// Whether edge `q` is straight: every control point of its curve over its interval on the

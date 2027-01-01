@@ -42970,6 +42970,10 @@ fn chamfer_with(
                     return Err(e.into());
                 }
                 match chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, None)) {
+                    // A larger one builds, so no size is the largest.
+                    Ok(kernel::FitSearch { found: None, smallest_refused: None, tried: 1.. }) => {
+                        return Err(kernel::KernelError::TooLarge("the chamfer is larger than the faces beside its edges allow".into()).into());
+                    }
                     Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
                         let fits = kernel::largest_fit_note("distance", largest);
                         return Err(

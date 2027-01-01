@@ -6628,6 +6628,44 @@ pub fn chamfers_cut_past() -> u64 {
 /// wider than a face beside it ([`solidcore::blend::run_out::chamfer_wider_than_a_face`]), read
 /// on a copy of `body`. `false` where that cannot be read: the blend itself reports why.
 fn wider_than_a_face(body: &Body, order: Option<&crate::Order>, edge: usize, d: f64) -> bool {
+    let wider = solidcore::blend::run_out::chamfer_wider_than_a_face;
+    of_a_chamfer("chamfer_wider_than_a_face", wider, body, order, edge, d)
+}
+
+/// Whether the equal chamfer `d` of one of `edges` of `body` passes an edge over which the face
+/// beside it runs on smoothly ([`solidcore::blend::run_out::chamfer_passes_a_smooth_edge`]).
+/// Where it is refused, a wider one can build again, so no smaller size is the largest.
+/// `false` where that cannot be read.
+#[must_use]
+pub fn chamfer_passes_a_smooth_edge(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    d: f64,
+) -> bool {
+    let passes = solidcore::blend::run_out::chamfer_passes_a_smooth_edge;
+    edges.iter().any(|&edge| {
+        of_a_chamfer(
+            "chamfer_passes_a_smooth_edge",
+            passes,
+            body,
+            Some(order),
+            edge,
+            d,
+        )
+    })
+}
+
+/// The answer of `ask`, called `name`, for the chamfer `d` of `edge`, on a copy of `body`:
+/// `false` where it cannot be read.
+fn of_a_chamfer(
+    name: &'static str,
+    ask: fn(&Kernel, &mut Brep, EdgeId, f64) -> solidcore::Result<bool>,
+    body: &Body,
+    order: Option<&crate::Order>,
+    edge: usize,
+    d: f64,
+) -> bool {
     let read = || -> Result<bool> {
         let (copy, mapped) = if let Some(o) = order {
             let (copy, mapped, _) = body.copy_counted_with_order(o)?;
@@ -6635,7 +6673,7 @@ fn wider_than_a_face(body: &Body, order: Option<&crate::Order>, edge: usize, d: 
         } else {
             (body.copy_counted()?.0, None)
         };
-        with_body("chamfer_wider_than_a_face", &copy, |k, b| {
+        with_body(name, &copy, |k, b| {
             let picked = mapped
                 .as_ref()
                 .map_or_else(|| b.edge_list(), |o| o.edges.as_slice())
@@ -6644,9 +6682,7 @@ fn wider_than_a_face(body: &Body, order: Option<&crate::Order>, edge: usize, d: 
             let Some(e) = picked.filter(|e| b.edge_list().contains(e)) else {
                 return Ok(Ok(false));
             };
-            Ok(Ok::<_, Error>(
-                solidcore::blend::run_out::chamfer_wider_than_a_face(k, b, e, d)?,
-            ))
+            Ok(Ok::<_, Error>(ask(k, b, e, d)?))
         })?
     };
     read().unwrap_or(false)

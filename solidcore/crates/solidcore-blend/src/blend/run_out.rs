@@ -3517,6 +3517,62 @@ pub fn chamfer_wider_than_a_face(k: &Kernel, b: &mut Brep, e: EdgeId, d: f64) ->
     Ok(!w.concave && !matches!(narrow_sides(k, b, &w, d, tolerance)?, NarrowSides::Fits))
 }
 
+/// The widest angle, in degrees, between two faces that run on into each other smoothly, as
+/// [`crate::blend::fillet_removal`] takes it.
+const SMOOTH_DEG: f64 = 2.0;
+
+/// Whether the equal chamfer `d` of `e`, a straight convex edge between flat faces, passes a
+/// straight edge beside and parallel to `e`, over which a face runs on smoothly into another. A
+/// chamfer refused there says nothing about a wider one, which can end on the face beyond. `false`
+/// for any other edge.
+///
+/// # Errors
+/// The kernel's errors from the wedge, the topology walks, the tangency test and the bounding box.
+pub fn chamfer_passes_a_smooth_edge(k: &Kernel, b: &mut Brep, e: EdgeId, d: f64) -> Result<bool> {
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(false);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    // a recess's rim ends at concave edges
+    let Some(w) = flat_wedge(k, b, e, tolerance)?.filter(|w| !w.concave) else {
+        return Ok(false);
+    };
+    let length = (w.end - w.start).length();
+    for (&face, &into) in w.faces.iter().zip(&w.into) {
+        for o in face_edges(b, face)? {
+            let (Some(s), Some(t)) = (edge::start_vertex(b, o)?, edge::end_vertex(b, o)?) else {
+                continue;
+            };
+            if o == e || s == t {
+                continue;
+            }
+            let [s, t] = [vertex::point(b, s)?, vertex::point(b, t)?];
+            let (near, far) = ((s - w.start).dot(into), (t - w.start).dot(into));
+            let [s0, s1] = [s, t].map(|p| (p - w.start).dot(w.along));
+            let beside = s0.min(s1) < length - tolerance && s0.max(s1) > tolerance;
+            if !beside
+                || near <= tolerance
+                || near >= d - tolerance
+                || (far - near).abs() > tolerance
+            {
+                continue;
+            }
+            let run = t - s;
+            let straight = match edge::curve(b, o)? {
+                Some(c) => straight_along(c, s, run * (1.0 / run.length()), tolerance)?,
+                None => false,
+            };
+            if straight && edge::is_tangent_edge(k, b, o, SMOOTH_DEG, false)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// [`plan_past_narrow_side`] for one edge `w` chamfered `d` keeping the far edge (`plain` its
 /// plain run-out, for the frame and the prism's extent): the chamfer runs from `d` in along the
 /// edge's wider face to the narrow face's far edge, the triangle of the edge, that contact and

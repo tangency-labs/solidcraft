@@ -69,8 +69,8 @@ use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
     any_on_an_edge, carried_round_edges, edge_samples, end_points, join_pieces, on_feet, on_picked,
-    picked_points, plan, plan_on_spheres, run_no_further, sphere_faces, turns, EarlierRound,
-    SphereWall, WallColumn, WallPiece,
+    picked_points, plan, plan_on_spheres, run_no_further, sphere_faces, turns, turns_before_face,
+    EarlierRound, SphereWall, WallColumn, WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, EdgeId, VertexId};
@@ -1016,36 +1016,129 @@ enum Built {
 
 /// The walls' material `over`, carried on through the face of `column`, with the rounds made
 /// earlier along those walls ([`WallColumn::rounds`]) carried on too where the blend ends on them
-/// ([`EarlierRound::ends_blend`]). A chamfer past them ends on the wall alone, and there the
-/// material stays sharp. Each round starts back on a block put against the material,
-/// as it did on the part; what it takes off there is cut from the material. `None` where such a
-/// round cannot be carried on.
+/// ([`EarlierRound::ends_blend`]), and `under`, the part in front of that face. A chamfer past
+/// them ends on the wall alone, and there the material stays sharp. `None` where such a round
+/// cannot be carried on.
+///
+/// Where a round turns before the face, the part's own round is replaced from there on
+/// ([`rounds_in_one_piece`]). Where that does not build, the two rounds meet at the face, a hair
+/// apart.
 fn with_rounds_carried_on(
     mut over: Body,
+    under: Option<Body>,
     column: &WallColumn,
     steps: Steps<'_>,
-) -> Result<Option<Body>> {
+) -> Result<Option<(Body, Option<Body>)>> {
+    let mut turning = Vec::new();
     for earlier in &column.rounds {
         if !earlier.ends_blend(steps.size, steps.kind == Blend::Round, column.tolerance) {
             continue;
         }
-        over = match carried_round(&over, earlier, column, steps) {
+        let carried = match carried_round(&over, earlier, column, steps) {
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Ok(Some(rounded)) => rounded,
+            Ok(Some(carried)) => carried,
             Ok(None) | Err(_) => return Ok(None),
         };
+        if carried.turns.is_some() && under.is_some() {
+            turning.push((earlier, carried));
+            continue;
+        }
+        let Some(rounded) = boolean_or_none(over, carried.taken, BooleanOp::Subtract)? else {
+            return Ok(None);
+        };
+        over = rounded;
     }
-    Ok(Some(over))
+    if let Some(under) = under.as_ref().filter(|_| !turning.is_empty()) {
+        if let Some(whole) = rounds_in_one_piece(&over, under, &turning, column)? {
+            return Ok(Some((whole, None)));
+        }
+        for (_, carried) in turning {
+            let Some(rounded) = boolean_or_none(over, carried.taken, BooleanOp::Subtract)? else {
+                return Ok(None);
+            };
+            over = rounded;
+        }
+    }
+    Ok(Some((over, under)))
 }
 
-/// `over` with the round `earlier` carried on through it, as [`with_rounds_carried_on`] says.
-/// `None` where a step gives nothing.
+/// `over` and `under` of [`with_rounds_carried_on`] joined, with the rounds `turning`, which turn
+/// before the face ([`turns_before_face`]), each in one piece. The part's own rounds run on
+/// straight to the face, and the ball does not. So from the section where each turns, its corner is
+/// filled sharp again, and all of them are then cut as carried on: there is no seam at the face,
+/// where the two differ by a hair. `None` where a step does not build.
+///
+/// # Errors
+/// A cancel and a spent budget, and a body that can't be copied.
+fn rounds_in_one_piece(
+    over: &Body,
+    under: &Body,
+    turning: &[(&EarlierRound, CarriedRound)],
+    column: &WallColumn,
+) -> Result<Option<Body>> {
+    let front = swept(&rectangle(column.box_corners), column.up, column.below)?;
+    let Some(mut whole) = boolean_or_none(under.copy()?, over.copy()?, BooleanOp::Union)? else {
+        return Ok(None);
+    };
+    let mut cuts = Vec::new();
+    for (earlier, carried) in turning {
+        let Some(start) = carried.turns else {
+            continue;
+        };
+        let [corner, behind] = earlier.parted(column.up, start);
+        let corner = swept(&rectangle(corner.corners), earlier.along, corner.length)?;
+        let behind = swept(&rectangle(behind.corners), -earlier.along, behind.length)?;
+        let corner = boolean_or_none(corner, front.copy()?, BooleanOp::Intersect)?;
+        let behind = boolean_or_none(behind, front.copy()?, BooleanOp::Intersect)?;
+        let (Some(corner), Some(behind)) = (corner, behind) else {
+            return Ok(None);
+        };
+        // the part keeps its own round behind the section
+        let cut = boolean_or_none(carried.taken.copy()?, behind, BooleanOp::Subtract)?;
+        let filled = boolean_or_none(whole, corner, BooleanOp::Union)?;
+        let (Some(cut), Some(filled)) = (cut, filled) else {
+            return Ok(None);
+        };
+        cuts.push(cut);
+        whole = filled;
+    }
+    for cut in cuts {
+        let Some(rounded) = boolean_or_none(whole, cut, BooleanOp::Subtract)? else {
+            return Ok(None);
+        };
+        whole = rounded;
+    }
+    Ok(Some(whole))
+}
+
+/// The boolean of `a` and `b`; `None` where it fails: it does not build this way.
+///
+/// # Errors
+/// A cancel and a spent budget.
+fn boolean_or_none(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
+    match crate::boolean::boolean(a, b, op) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        made => Ok(made.unwrap_or(None)),
+    }
+}
+
+/// An earlier round carried on ([`carried_round`]).
+struct CarriedRound {
+    /// What the round takes off the walls' material and the block it starts on.
+    taken: Body,
+    /// Where it turns before the face ([`turns_before_face`]).
+    turns: Option<f64>,
+}
+
+/// The round `earlier` carried on through `over`, as [`with_rounds_carried_on`] says. It starts
+/// back on a block put against the material, as it did on the part. `None` where a step gives
+/// nothing.
 fn carried_round(
     over: &Body,
     earlier: &EarlierRound,
     column: &WallColumn,
     steps: Steps<'_>,
-) -> Result<Option<Body>> {
+) -> Result<Option<CarriedRound>> {
     let [block, window] = earlier
         .stock(column.up, steps.size, steps.kind == Blend::Round)
         .map(|part| swept(&rectangle(part.corners), earlier.along, part.length));
@@ -1087,10 +1180,19 @@ fn carried_round(
         InTurn::Yes,
         SplitEnds::No,
     )?;
+    let turns = with_body("blend_into_walls", &round, |k, b| {
+        Ok(Ok::<_, Error>(turns_before_face(
+            k,
+            b,
+            earlier,
+            column.up,
+            column.tolerance,
+        )?))
+    })??;
     let Some(taken) = crate::boolean::boolean(sharp, round, BooleanOp::Subtract)? else {
         return Ok(None);
     };
-    crate::boolean::boolean(over.copy()?, taken, BooleanOp::Subtract)
+    Ok(Some(CarriedRound { taken, turns }))
 }
 
 /// The rectangle through `corners` as a sweep's profile.
@@ -1238,24 +1340,8 @@ fn build_once(
             })
             .collect();
         let boxed = swept(&rect, column.up, column.below)?;
-        if let Some(under) =
-            crate::boolean::boolean(snapshot.copy()?, boxed.copy()?, BooleanOp::Intersect)?
-        {
-            if column.half_spaces.is_empty() {
-                back.push(under);
-            } else {
-                leaning = match leaning {
-                    None => Some(under),
-                    Some(acc) => {
-                        let Some(joined) = crate::boolean::boolean(acc, under, BooleanOp::Union)?
-                        else {
-                            return Ok(None);
-                        };
-                        Some(joined)
-                    }
-                };
-            }
-        }
+        let mut under =
+            crate::boolean::boolean(snapshot.copy()?, boxed.copy()?, BooleanOp::Intersect)?;
         let Some(cut) = crate::boolean::boolean(without, boxed, BooleanOp::Subtract)? else {
             return Ok(None);
         };
@@ -1321,18 +1407,45 @@ fn build_once(
             };
             above = ring;
         }
-        if let Some(over) = crate::boolean::boolean(snapshot.copy()?, above, BooleanOp::Intersect)?
-        {
-            let over = if carry {
-                let Some(rounded) = with_rounds_carried_on(over, column, steps)? else {
+        let mut over = crate::boolean::boolean(snapshot.copy()?, above, BooleanOp::Intersect)?;
+        let mut joined = false;
+        if carry {
+            if let Some(sharp) = over {
+                let under_given = under.is_some();
+                let Some((rounded, before)) = with_rounds_carried_on(sharp, under, column, steps)?
+                else {
                     return Ok(None);
                 };
-                rounded
+                joined = under_given && before.is_none();
+                (over, under) = (Some(rounded), before);
+            }
+        }
+        if let Some(under) = under {
+            if column.half_spaces.is_empty() {
+                back.push(under);
             } else {
-                over
-            };
+                leaning = match leaning {
+                    None => Some(under),
+                    Some(acc) => {
+                        let Some(joined) = crate::boolean::boolean(acc, under, BooleanOp::Union)?
+                        else {
+                            return Ok(None);
+                        };
+                        Some(joined)
+                    }
+                };
+            }
+        }
+        if let Some(over) = over {
             if square_only {
-                whole.push(over.copy()?);
+                // joined to the part in front of the face: what lies behind it, alone
+                let behind = if joined {
+                    let front = swept(&rect, column.up, column.below)?;
+                    crate::boolean::boolean(over.copy()?, front, BooleanOp::Subtract)?
+                } else {
+                    Some(over.copy()?)
+                };
+                whole.extend(behind);
             }
             if column.half_spaces.is_empty() {
                 back.push(over);

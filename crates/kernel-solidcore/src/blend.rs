@@ -2496,9 +2496,13 @@ pub fn chamfer_max(body: &Body, edges: &[Vec3], distance: f64) -> Result<Option<
 }
 
 /// [`chamfer_max`], with what the search found when nothing builds ([`FitSearch`]). `hint` as
-/// for [`fillet_max_why`].
+/// for [`fillet_max_why`]. Where a larger chamfer builds ([`builds_larger`]), none below `distance`
+/// is the largest: neither a size nor a refusal is given, only how many were tried.
 pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_max");
+    if let Some(tried) = builds_larger(body, edges, distance)? {
+        return Ok(FitSearch { found: None, smallest_refused: None, tried });
+    }
     let blend = |d| chamfer(body, edges, d);
     let search = || {
         let blend = |d| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || blend(d));
@@ -2607,6 +2611,34 @@ fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
     let form = body.ops_body()?;
     let (ops, order) = &*form;
     solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()
+}
+
+/// The sizes [`builds_larger`] tries, over the one refused. A chamfer that just passes a smooth edge
+/// is refused where one a few hundredths larger builds.
+const LARGER: [f64; 4] = [1.05, 1.25, 1.5, 2.0];
+
+/// How many sizes over `distance` were tried until one built, `None` where none of [`LARGER`] does.
+/// Asked only of a chamfer that passes a smooth edge beside its own
+/// ([`solidcore_ops::chamfer_passes_a_smooth_edge`]): a larger one can end on the face beyond.
+fn builds_larger(body: &Body, edges: &[Vec3], distance: f64) -> Result<Option<usize>> {
+    let (Ok((picked, _)), Some(form)) = (crate::blend_smlib::picked_edges(body, edges), body.ops_body()) else { return Ok(None) };
+    let passes = {
+        let (ops, order) = &*form;
+        solidcore_ops::chamfer_passes_a_smooth_edge(ops, order, &picked, distance)
+    };
+    if !passes {
+        return Ok(None);
+    }
+    for (tried, larger) in (1..).zip(LARGER) {
+        let made = solidcore_ops::with_estimated_sizes(|| fit_candidate(distance * larger, |d| chamfer_carrying_face(body, edges, d)));
+        if cancelled() {
+            return Err(search_cancelled());
+        }
+        if made.is_ok() {
+            return Ok(Some(tried));
+        }
+    }
+    Ok(None)
 }
 
 /// The largest scale below 1 (to three significant digits) of both of a two-sided chamfer's
@@ -8090,6 +8122,41 @@ mod tests {
         // no estimate for an edge between other faces
         let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         assert_eq!(chamfer_estimate(&block, &[Vec3::new(0.5, 0.0, 1.0)]), None);
+    }
+
+    /// solidcraft#43349: a plate's edge at x = 0 whose top runs on at x = 2 into a concave round up a
+    /// wall. A chamfer wider than those 2 mm ends on the round. Where one is refused and a wider one
+    /// builds, no size is the largest and none is named. Within the 2 mm, and for a wall without a
+    /// round, the largest is named.
+    ///
+    /// The plate alone, its far edge rounded by 3 so that its top runs on over that from x = 7:
+    /// refused at 10, it builds at 15, where the whole top is cut off. From 20 up the
+    /// chamfer takes all of the plate, 10 wide and 10 high, so there the largest is named: 7 or a
+    /// little more, onto the round.
+    #[test]
+    fn a_chamfer_past_a_smooth_edge_names_a_size_only_where_no_larger_one_builds() {
+        let plate = crate::box_solid(Vec3::new(0.0, 0.0, -10.0), Vec3::new(10.0, 20.0, 0.0)).unwrap();
+        let wall = crate::box_solid(Vec3::new(7.0, 0.0, -10.0), Vec3::new(12.0, 20.0, 20.0)).unwrap();
+        let sharp = crate::boolean(&plate, &wall, crate::BoolOp::Union).unwrap().unwrap();
+        let round = crate::fillet(&sharp, &[Vec3::new(7.0, 10.0, 0.0)], 5.0).unwrap();
+        let edge = [Vec3::new(0.0, 10.0, 0.0)];
+        chamfer_carrying_face(&round, &edge, 2.1 * LARGER[0]).unwrap();
+        let past = chamfer_max_why(&round, &edge, 2.1, None).unwrap();
+        assert!(past.found.is_none() && past.smallest_refused.is_none() && past.tried == 1, "{} tried", past.tried);
+        for (body, asked) in [(&round, 2.0), (&round, 1.9), (&sharp, 2.1)] {
+            let search = chamfer_max_why(body, &edge, asked, None).unwrap();
+            assert!(search.found.is_some_and(|(size, _)| size < asked), "{asked}");
+        }
+
+        let convex = crate::fillet(&plate, &[Vec3::new(10.0, 10.0, 0.0)], 3.0).unwrap();
+        for asked in [10.0, 20.0] {
+            assert!(matches!(chamfer_carrying_face(&convex, &edge, asked), Err(KernelError::TooLarge(_))), "{asked}");
+        }
+        chamfer_carrying_face(&convex, &edge, 15.0).unwrap();
+        let past = chamfer_max_why(&convex, &edge, 10.0, None).unwrap();
+        assert!(past.found.is_none() && past.smallest_refused.is_none() && past.tried == 3, "{} tried", past.tried);
+        let largest = chamfer_max_why(&convex, &edge, 20.0, None).unwrap().found.unwrap().0;
+        assert!((7.0..7.1).contains(&largest), "{largest}");
     }
 
     /// #2695: a 32 x 22 pocket 16 deep in a block 20 high, one long edge of its floor chamfered. Past
