@@ -4033,7 +4033,7 @@
   "render.aging_empty": "Ei vanhenemiskerroksia: alkuperäiset pinnat pysyvät ennallaan.",
   "render.aging_fading": "Haalistunut pinnoite",
   "render.aging_grime": "Lika ja tahrat",
-  "render.aging_help": "Yhdistä enintään kahdeksan optista kerrosta järjestyksessä. Ruoste ja patina ovat laadittuja ulkoasuja, eivät ikääntymis- tai korroosiosimulaatioita. Mittakaava on maailman millimetreinä. Geometriaa, massaa tai teknisiä ominaisuuksia ei muuteta; lasi ja passiiviset näyttämöt jätetään pois.",
+  "render.aging_help": "Yhdistä enintään kahdeksan optista kerrosta järjestyksessä. Ruoste ja patina ovat laadittuja ulkoasuja, eivät ikääntymis- tai korroosiosimulaatioita. Geometriaa, massaa tai teknisiä ominaisuuksia ei muuteta; lasi ja passiiviset näyttämöt jätetään pois.",
   "render.aging_metallic": "Kerroksen metallisuusosuus",
   "render.aging_origin": "Kentän origo · maailman mm",
   "render.aging_patina": "Kuparinvihreä patina",

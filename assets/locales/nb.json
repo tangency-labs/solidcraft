@@ -2386,7 +2386,7 @@
   "render.aging_empty": "Ingen aldringslag: de opprinnelige flatene forblir uendret.",
   "render.aging_fading": "Falmet belegg",
   "render.aging_grime": "Smuss og flekker",
-  "render.aging_help": "Kombiner opptil åtte optiske lag, i rekkefølge. Rust og patina er utformede utseender, ikke simuleringer av aldring eller korrosjon. Skalaen er i verdensmillimeter. Ingen geometri, masse eller teknisk egenskap endres; glass og passive dekor er utelatt.",
+  "render.aging_help": "Kombiner opptil åtte optiske lag, i rekkefølge. Rust og patina er utformede utseender, ikke simuleringer av aldring eller korrosjon. Ingen geometri, masse eller teknisk egenskap endres; glass og passive dekor er utelatt.",
   "render.aging_metallic": "Metallfraksjon for lag",
   "render.aging_origin": "Feltets origo · mm i verden",
   "render.aging_patina": "Kobbergrønn patina",

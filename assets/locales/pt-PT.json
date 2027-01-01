@@ -1597,7 +1597,7 @@
   "render.aging_empty": "Sem camadas de envelhecimento: as superfícies originais mantêm-se inalteradas.",
   "render.aging_fading": "Revestimento desbotado",
   "render.aging_grime": "Sujidade e manchas",
-  "render.aging_help": "Combine até oito camadas óticas, por ordem. A ferrugem e a pátina são aparências criadas, não simulações de envelhecimento/corrosão. A escala está em milímetros do mundo. Não são alteradas geometria, massa nem propriedades de engenharia; o vidro e os cenários passivos ficam excluídos.",
+  "render.aging_help": "Combine até oito camadas óticas, por ordem. A ferrugem e a pátina são aparências criadas, não simulações de envelhecimento/corrosão. Não são alteradas geometria, massa nem propriedades de engenharia; o vidro e os cenários passivos ficam excluídos.",
   "render.aging_metallic": "Fração metálica da camada",
   "render.aging_origin": "Origem do campo · mm do mundo",
   "render.aging_patina": "Pátina verde do cobre",

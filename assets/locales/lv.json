@@ -4887,7 +4887,7 @@
   "render.aging_empty": "Nav novecošanas slāņu: sākotnējās virsmas paliek nemainītas.",
   "render.aging_fading": "Izbalējis pārklājums",
   "render.aging_grime": "Netīrumi un traipi",
-  "render.aging_help": "Apvienojiet līdz astoņiem optiskiem slāņiem secīgi. Rūsa un patina ir veidoti izskati, nevis novecošanas vai korozijas simulācijas. Mērogs ir pasaules milimetros. Netiek mainīta ne ģeometrija, ne masa, ne inženiertehniskās īpašības; stikls un pasīvās skatuves ir izslēgtas.",
+  "render.aging_help": "Apvienojiet līdz astoņiem optiskiem slāņiem secīgi. Rūsa un patina ir veidoti izskati, nevis novecošanas vai korozijas simulācijas. Netiek mainīta ne ģeometrija, ne masa, ne inženiertehniskās īpašības; stikls un pasīvās skatuves ir izslēgtas.",
   "render.aging_metallic": "Slāņa metāliskuma daļa",
   "render.aging_origin": "Lauka sākumpunkts · pasaules mm",
   "render.aging_patina": "Vara zaļā patina",

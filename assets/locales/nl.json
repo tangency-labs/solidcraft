@@ -2393,7 +2393,7 @@
   "render.aging_empty": "Geen verouderingslagen: de oorspronkelijke oppervlakken blijven ongewijzigd.",
   "render.aging_fading": "Verbleekte coating",
   "render.aging_grime": "Vuil en vlekken",
-  "render.aging_help": "Combineer tot acht optische lagen, in volgorde. Roest en patina zijn ontworpen uiterlijken, geen simulaties van veroudering of corrosie. De schaal is in wereldmillimeters. Er wordt geen geometrie, massa of technische eigenschap gewijzigd; glas en passieve decors zijn uitgesloten.",
+  "render.aging_help": "Combineer tot acht optische lagen, in volgorde. Roest en patina zijn ontworpen uiterlijken, geen simulaties van veroudering of corrosie. Er wordt geen geometrie, massa of technische eigenschap gewijzigd; glas en passieve decors zijn uitgesloten.",
   "render.aging_metallic": "Metaalfractie van laag",
   "render.aging_origin": "Veldoorsprong · wereld, mm",
   "render.aging_patina": "Groene koperpatina",

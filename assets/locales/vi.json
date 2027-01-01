@@ -4887,7 +4887,7 @@
   "render.aging_empty": "Không có lớp lão hóa: các bề mặt ban đầu được giữ nguyên.",
   "render.aging_fading": "Lớp phủ bạc màu",
   "render.aging_grime": "Cáu bẩn và vết ố",
-  "render.aging_help": "Kết hợp tối đa tám lớp quang học theo thứ tự. Rỉ sét và gỉ đồng là diện mạo được thiết kế thủ công, không phải mô phỏng ăn mòn/lão hóa vật lý. Tỷ lệ tính theo milimét thế giới thực. Không làm thay đổi hình học, khối lượng hay đặc tính kỹ thuật; loại trừ thủy tinh và sân khấu thụ động.",
+  "render.aging_help": "Kết hợp tối đa tám lớp quang học theo thứ tự. Rỉ sét và gỉ đồng là diện mạo được thiết kế thủ công, không phải mô phỏng ăn mòn/lão hóa vật lý. Không làm thay đổi hình học, khối lượng hay đặc tính kỹ thuật; loại trừ thủy tinh và sân khấu thụ động.",
   "render.aging_metallic": "Tỷ lệ kim loại của lớp",
   "render.aging_origin": "Gốc trường tọa độ · mm thế giới",
   "render.aging_patina": "Gỉ đồng xanh (Patina)",

@@ -2376,7 +2376,7 @@
   "render.aging_empty": "Niciun strat de îmbătrânire: suprafețele originale rămân neschimbate.",
   "render.aging_fading": "Acoperire decolorată",
   "render.aging_grime": "Murdărie și pete",
-  "render.aging_help": "Combinați până la opt straturi optice, în ordine. Rugina și patina sunt aspecte definite de autor, nu simulări de îmbătrânire sau de coroziune. Scara este exprimată în milimetri în sistemul de coordonate al lumii. Nu se modifică nicio geometrie, masă sau proprietate tehnică; sticla și decorurile pasive sunt excluse.",
+  "render.aging_help": "Combinați până la opt straturi optice, în ordine. Rugina și patina sunt aspecte definite de autor, nu simulări de îmbătrânire sau de coroziune. Nu se modifică nicio geometrie, masă sau proprietate tehnică; sticla și decorurile pasive sunt excluse.",
   "render.aging_metallic": "Fracția metalică a stratului",
   "render.aging_origin": "Originea câmpului · mm în lume",
   "render.aging_patina": "Patină verde de cupru",

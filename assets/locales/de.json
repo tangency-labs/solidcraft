@@ -4833,7 +4833,7 @@
   "render.aging_empty": "Keine Alterungsschichten: Die ursprünglichen Oberflächen bleiben unverändert.",
   "render.aging_fading": "Ausgeblichene Beschichtung",
   "render.aging_grime": "Schmutz und Verfärbungen",
-  "render.aging_help": "Bis zu acht optische Schichten der Reihe nach kombinieren. Rost und Patina sind gestaltete Erscheinungsbilder, keine Simulationen von Alterung oder Korrosion. Die Mustergröße wird in Weltmillimetern angegeben. Geometrie, Masse und technische Eigenschaften bleiben unverändert; Glas und passive Bühnenflächen sind ausgenommen.",
+  "render.aging_help": "Bis zu acht optische Schichten der Reihe nach kombinieren. Rost und Patina sind gestaltete Erscheinungsbilder, keine Simulationen von Alterung oder Korrosion. Geometrie, Masse und technische Eigenschaften bleiben unverändert; Glas und passive Bühnenflächen sind ausgenommen.",
   "render.aging_metallic": "Metallanteil der Schicht",
   "render.aging_origin": "Feldursprung · Weltkoordinaten (mm)",
   "render.aging_patina": "Kupfergrüne Patina",

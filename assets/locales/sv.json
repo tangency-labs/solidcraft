@@ -2377,7 +2377,7 @@
   "render.aging_empty": "Inga åldringsskikt: de ursprungliga ytorna förblir oförändrade.",
   "render.aging_fading": "Blekt ytskikt",
   "render.aging_grime": "Smuts och fläckar",
-  "render.aging_help": "Kombinera upp till åtta optiska skikt, i ordning. Rost och patina är utformade utseenden, inte simuleringar av åldring eller korrosion. Skalan anges i världsmillimeter. Ingen geometri, massa eller teknisk egenskap ändras; glas och passiva dekorer är undantagna.",
+  "render.aging_help": "Kombinera upp till åtta optiska skikt, i ordning. Rost och patina är utformade utseenden, inte simuleringar av åldring eller korrosion. Ingen geometri, massa eller teknisk egenskap ändras; glas och passiva dekorer är undantagna.",
   "render.aging_metallic": "Skiktets metallandel",
   "render.aging_origin": "Fältets origo · värld mm",
   "render.aging_patina": "Koppargrön patina",

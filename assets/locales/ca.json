@@ -4887,7 +4887,7 @@
   "render.aging_empty": "Sense capes d'envelliment: les superfícies originals es mantenen igual.",
   "render.aging_fading": "Recobriment descolorit",
   "render.aging_grime": "Brutícia i taques",
-  "render.aging_help": "Combineu fins a vuit capes òptiques, en ordre. El rovell i la pàtina són aparences creades, no simulacions d'edat ni de corrosió. L'escala és en mil·límetres del món. No canvia cap geometria, massa ni propietat d'enginyeria; el vidre i les etapes passives queden exclosos.",
+  "render.aging_help": "Combineu fins a vuit capes òptiques, en ordre. El rovell i la pàtina són aparences creades, no simulacions d'edat ni de corrosió. No canvia cap geometria, massa ni propietat d'enginyeria; el vidre i les etapes passives queden exclosos.",
   "render.aging_metallic": "Fracció metàl·lica de la capa",
   "render.aging_origin": "Origen del camp · mm del món",
   "render.aging_patina": "Pàtina verda del coure",

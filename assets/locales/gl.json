@@ -2377,7 +2377,7 @@
   "render.aging_empty": "Sen capas de envellecemento: as superficies orixinais non cambian.",
   "render.aging_fading": "Revestimento desvaído",
   "render.aging_grime": "Sucidade e manchas",
-  "render.aging_help": "Combina ata oito capas ópticas, por orde. A ferruxe e a pátina son aparencias definidas a man, non simulacións de idade nin de corrosión. A escala está en milímetros do mundo. Non se modifica ningunha xeometría, masa nin propiedade de enxeñaría; exclúense o vidro e os escenarios pasivos.",
+  "render.aging_help": "Combina ata oito capas ópticas, por orde. A ferruxe e a pátina son aparencias definidas a man, non simulacións de idade nin de corrosión. Non se modifica ningunha xeometría, masa nin propiedade de enxeñaría; exclúense o vidro e os escenarios pasivos.",
   "render.aging_metallic": "Fracción metálica da capa",
   "render.aging_origin": "Orixe do campo · mm do mundo",
   "render.aging_patina": "Pátina verde cobre",

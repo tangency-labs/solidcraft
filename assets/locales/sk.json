@@ -4887,7 +4887,7 @@
   "render.aging_empty": "Bez vrstiev starnutia zostanú pôvodné povrchy nezmenené.",
   "render.aging_fading": "Vyblednutý náter",
   "render.aging_grime": "Nečistoty a škvrny",
-  "render.aging_help": "Skombinujte v určenom poradí najviac osem optických vrstiev. Hrdza a patina sú vizuálne efekty bez simulácie veku či korózie. Mierka sa udáva v milimetroch globálnej sústavy. Geometria, hmotnosť a technické vlastnosti sa nemenia. Sklo a pasívne prvky scény sú vylúčené.",
+  "render.aging_help": "Skombinujte v určenom poradí najviac osem optických vrstiev. Hrdza a patina sú vizuálne efekty bez simulácie veku či korózie. Geometria, hmotnosť a technické vlastnosti sa nemenia. Sklo a pasívne prvky scény sú vylúčené.",
   "render.aging_metallic": "Podiel kovu vo vrstve",
   "render.aging_origin": "Počiatok poľa · globálne súradnice v mm",
   "render.aging_patina": "Zelená medenka",
