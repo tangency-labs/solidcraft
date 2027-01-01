@@ -485,8 +485,10 @@ pub(crate) fn has_screw_wall(b: &Brep) -> bool {
 /// than on its own edges. `false` where that is not known.
 ///
 /// A smooth face is farthest along `out` on an edge, or where `out` is its normal. The normal of a
-/// cylinder or cone leans off its axis everywhere, so along the axis there is no such point. A
-/// net's curve of one parameter crosses a plane no more often than its control polygon does (its
+/// cylinder or cone leans off its axis everywhere but at a cone's tip, so along the axis there is
+/// no such point. A patch that runs to a tip there is not known to be: no edge needs to end at it.
+///
+/// A net's curve of one parameter crosses a plane no more often than its control polygon does (its
 /// weights are positive), so where every such polygon only rises along `out`, so does every such
 /// curve, and following it from any point of the piece ends on an edge no lower. The weights
 /// depend on that parameter alone, so the polygon at any value of the other is a mean of the
@@ -497,9 +499,16 @@ pub fn is_farthest_on_its_edges(surface: &Surface, out: Vec3) -> bool {
     use crate::surface::surface::SurfaceKind;
     let net = match surface.kind() {
         SurfaceKind::Cone(cone) => {
-            let cone = cone.canonical();
-            let leans = cone.semi_angle_deg.abs() < 89.0;
-            return leans && cone.origin.z_axis().cross(out).length() <= 1e-9;
+            let form = cone.canonical();
+            let axis = form.origin.z_axis();
+            let leans = form.semi_angle_deg.abs() < 89.0;
+            // the radius where the patch ends along `out`: none at the tip or past it
+            let last = if axis.dot(out) > 0.0 {
+                cone.top_radius()
+            } else {
+                cone.bot_radius()
+            };
+            return leans && axis.cross(out).length() <= 1e-9 && last > 1e-6;
         }
         SurfaceKind::BSpline(net) => net,
         _ => return false,
@@ -521,14 +530,30 @@ pub fn is_farthest_on_its_edges(surface: &Surface, out: Vec3) -> bool {
     }
     // each point's height along `out` and its weight
     let rational = net.is_rational();
-    let mut heights = Vec::new();
+    let (mut heights, mut places) = (Vec::new(), Vec::new());
     for p in &points {
         let w = if rational { p.w } else { 1.0 };
-        let height = Vec3::new(p.x, p.y, p.z).dot(out) / w;
+        let place = Vec3::new(p.x, p.y, p.z) / w;
+        let height = place.dot(out);
         if !(w > 0.0 && w.is_finite() && height.is_finite()) {
             return false;
         }
         heights.push((height, w));
+        places.push(place);
+    }
+    // (a side of the net drawn together in one point is a tip, as a cone's)
+    let tip = |mut side: Vec<Vec3>| {
+        let first = side.pop();
+        first.is_some_and(|first| side.iter().all(|&p| (p - first).length() <= 1e-6))
+    };
+    let row = |i: usize| places.iter().skip(i * columns).take(columns).copied();
+    let column = |i: usize| places.iter().skip(i).step_by(columns).copied();
+    if [0, rows - 1].into_iter().any(|i| tip(row(i).collect()))
+        || [0, columns - 1]
+            .into_iter()
+            .any(|i| tip(column(i).collect()))
+    {
+        return false;
     }
     [true, false]
         .into_iter()
@@ -4649,14 +4674,42 @@ mod tests {
         );
     }
 
-    /// A box's and a cylinder's flat end name the region the rays do; a sphere has none.
+    /// A cone is farthest along its axis on its edges where it ends in a circle there, and not known
+    /// to be where it ends in its tip: a face may reach the tip without an edge or a vertex at it.
+    /// The same for the cone's net without its form.
+    #[test]
+    fn a_cone_is_not_farthest_on_its_edges_at_its_tip() {
+        use crate::primitive::api_primitives::create_cone_surface;
+        let k = Kernel::default();
+        for (base, top, down, up) in [
+            (5.0, 2.0, true, true),
+            (5.0, 0.0, true, false),
+            (0.0, 5.0, false, true),
+        ] {
+            let mut cone = create_cone_surface(&k, Point3::ZERO, base, top, 10.0).unwrap();
+            let net = Surface::from(cone.base_mut().clone());
+            let cone = Surface::from(cone);
+            let found = [-Vec3::Z, Vec3::Z].map(|out| is_farthest_on_its_edges(&cone, out));
+            assert_eq!(found, [down, up], "{base} to {top}");
+            let found = [-Vec3::Z, Vec3::Z].map(|out| is_farthest_on_its_edges(&net, out));
+            assert_eq!(found, [down && up; 2], "the net, {base} to {top}");
+        }
+    }
+
+    /// The flat ends of a box, a cylinder and a cone, blunt or pointed, name the region the rays do; a
+    /// sphere has none.
     #[test]
     fn a_flat_end_names_the_region_outside() {
-        use crate::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+        use crate::primitive::api_primitives::{
+            create_box, create_cone, create_cylinder, create_sphere,
+        };
         let mut k = Kernel::default();
         for b in [
             create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap(),
             create_cylinder(&mut k, Point3::ZERO, 10.0, 200.0).unwrap(),
+            create_cone(&mut k, Point3::ZERO, 10.0, 4.0, 20.0).unwrap(),
+            create_cone(&mut k, Point3::ZERO, 10.0, 0.0, 20.0).unwrap(),
+            create_cone(&mut k, Point3::ZERO, 0.0, 10.0, 20.0).unwrap(),
         ] {
             assert!(b.infinite_region().is_some());
             assert_eq!(
