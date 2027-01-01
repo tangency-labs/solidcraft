@@ -2212,6 +2212,34 @@ fn extend_does_not_treat_a_line_end_inside_a_circle_as_lying_on_it() {
     assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(10.0, 5.0)) < 1e-6), "l1 stays put: {:?}", sk.point(end));
 }
 
+/// What Extend adds to a construction line, a centerline or a construction arc is of the same type
+/// (#46556). The lines end on a circle of radius 20, so the rest is a new line across it: solid, it
+/// would leave two half discs instead of the one of 400 π mm².
+#[test]
+fn what_extends_a_construction_curve_or_a_centerline_is_one_too() {
+    for cmd in ["sketch.construction", "sketch.centerline"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-60, 0], [-20, 0]], "ids": ["axis"]}));
+        run(&mut s, cmd, json!({"curves": ["axis"], "value": true}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.extend", json!({"curve": "axis", "at": [-21, 0]}));
+        let sk = sketch(&s);
+        let types: Vec<_> = sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Line { .. })).map(|c| (c.construction, c.centerline)).collect();
+        let want = (cmd == "sketch.construction", cmd == "sketch.centerline");
+        assert_eq!(types, [want, want], "{cmd}");
+        let areas = profiles(&s);
+        assert!(areas.len() == 1 && (areas[0] - 400.0 * std::f64::consts::PI).abs() < 0.01, "{cmd}: {areas:?}");
+    }
+    let mut s = new_sketch();
+    let arc = ids(&run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[0,10],"connect":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points":[[0,10],[0,20]],"connect":true,"infer":false}));
+    run(&mut s, "sketch.circle.center", json!({"center":[12,0],"radius":10,"connect":false}));
+    run(&mut s, "sketch.construction", json!({"curves": [arc], "value": true}));
+    run(&mut s, "sketch.extend", json!({"curve": arc, "at": [0, 10]}));
+    let arcs: Vec<bool> = sketch(&s).curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).map(|c| c.construction).collect();
+    assert_eq!(arcs, [true, true], "the arc and the new one that carries it on");
+}
+
 #[test]
 fn extend_lengthens_a_line_whose_end_is_only_held_on_a_circle() {
     // #25266: a line from the centre ending coincident on a circle is itself lengthened to the

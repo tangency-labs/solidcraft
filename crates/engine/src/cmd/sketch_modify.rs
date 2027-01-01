@@ -2596,6 +2596,15 @@ fn arc_stop(sk: &Sketch, ci: usize, aim: &ArcAim) -> Option<usize> {
     })
 }
 
+/// What extends a construction curve or a centerline is one too: as a plain curve it would split
+/// the profile it runs across (#46556).
+fn keep_line_type(sk: &mut Sketch, extended: usize, new: usize) {
+    let Some((construction, centerline)) = sk.curves.get(extended).map(|c| (c.construction, c.centerline)) else { return };
+    if let Some(curve) = sk.curves.get_mut(new) {
+        (curve.construction, curve.centerline) = (construction, centerline);
+    }
+}
+
 /// Add the arc an extension needs: a new arc on the same circle as `ci`, from the growing end to
 /// the stop, sweeping the way the extension went. The arc being extended keeps its geometry and
 /// its constraints; the extension is new geometry.
@@ -2611,7 +2620,8 @@ fn add_arc_extension(sk: &mut Sketch, ci: usize, aim: &ArcAim, stop: Option<usiz
     // `CurveKind::Arc` always sweeps counter-clockwise from `a` to `b`: growing `b` runs from the
     // arc's end to the stop, growing `a` runs the other way round, from the stop back to the end.
     let kind = if aim.at_b { CurveKind::Arc { c: centre, a: aim.end, b: stop } } else { CurveKind::Arc { c: centre, a: stop, b: aim.end } };
-    sk.add_curve(kind, None)?;
+    let new = sk.add_curve(kind, None)?;
+    keep_line_type(sk, ci, new);
     Ok(sk.points.get(stop).map(|x| x.id.clone()).unwrap_or_default())
 }
 
@@ -2647,6 +2657,7 @@ fn add_line_extension(sk: &mut Sketch, ci: usize, end: usize, q: Vec2, stop: Opt
         }
     };
     let new = sk.add_curve(CurveKind::Line { a: end, b }, None)?;
+    keep_line_type(sk, ci, new);
     // The new line is the rest of line `ci`, so it stays in line with it through later edits.
     add_c(sk, ConstraintKind::Collinear { a: ci, b: new })?;
     Ok(sk.points.get(b).map(|x| x.id.clone()).unwrap_or_default())
