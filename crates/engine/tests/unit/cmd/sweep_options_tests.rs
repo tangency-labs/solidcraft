@@ -4,6 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
+use cad_geom::plane_geom::PlaneGeom;
+use cad_geom::vec_geom::Vec3Geom;
+use cad_values::Vec3;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use serde_json::Value;
@@ -125,6 +128,28 @@ fn twisted_sweep_faces_follow_the_profile_curves() {
     assert!((v - 4000.0).abs() < 0.01 * 4000.0, "{v}");
 }
 
+/// #16145: a surface sweep turns past four turns, as a thread needs. A line 5 long from the
+/// path outward, swept 40 up through ten turns, is a helicoid: its area is the twist times the
+/// integral of `sqrt(r^2 + c^2)` over the line, `c` the rise per radian. It is one face, and the
+/// same one turned the other way has the same area.
+#[test]
+fn a_surface_sweep_takes_ten_turns() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0]], "ids": ["r"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let twist = 20.0 * PI;
+    let (r, c) = (5.0f64, 40.0 / twist);
+    let slant = r.det_hypot(c);
+    let want = twist * 0.5 * (r * slant + c * c * ((r + slant) / c).det_ln());
+    for (body, angle) in [("Right", "3600 deg"), ("Left", "-3600 deg")] {
+        run(&mut s, "surface.sweep", json!({"sketch": "R", "curves": ["r"], "path_sketch": "P", "path": ["up"], "twist": angle, "body_name": body}));
+        let area = measure(&s, body).area;
+        assert!((area - want).abs() < 1e-7 * want, "{body}: {area} vs {want}");
+        assert_eq!(face_names(&mut s, body).len(), 1, "{body}");
+    }
+}
+
 /// Parallel along a straight path leaning out of the profile's plane gives a sheared prism (the
 /// volume of the upright one); so does a direction, along a straight path.
 #[test]
@@ -156,12 +181,13 @@ fn orientations() {
 #[test]
 fn hostile_sweep_options_are_refused() {
     let mut s = setup();
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Block"}));
     let before = s.doc.features.len();
     for bad in [
         json!({"twist": "NaN"}),
         json!({"twist": 1e300}),
         json!({"twist": "1e9 deg"}),
-        json!({"twist": "1441 deg"}),
+        json!({"twist": "18001 deg"}),
         json!({"twist": "nope"}),
         json!({"twist": [1, 2]}),
         json!({"scale": 0}),
@@ -174,6 +200,17 @@ fn hostile_sweep_options_are_refused() {
         json!({"orientation": [1e308, 0, 0]}),
         json!({"orientation": {}}),
         json!({"orientation": 7}),
+        json!({"orientation": {"faces": [[0, 0, 0]]}}),
+        json!({"orientation": {"faces": [], "body": "Block"}}),
+        json!({"orientation": {"faces": [[0, 0]], "body": "Block"}}),
+        json!({"orientation": {"faces": [[0, 0, 1e300]], "body": "Block"}}),
+        json!({"orientation": {"faces": [[0, 0, 0]], "body": "Nobody"}}),
+        json!({"orientation": {"faces": {"faces": {"faces": []}}, "body": "Block"}}),
+        json!({"orientation": {"faces": [[0, 0, 0]], "body": "Block", "angle": "nope"}}),
+        json!({"orientation": {"faces": [[0, 0, 0]], "body": "Block", "angle": "361 deg"}}),
+        json!({"orientation": {"faces": [[0, 0, 0]], "body": "Block", "angle": [1]}}),
+        // Off the block's faces, and past the faces it does have.
+        json!({"orientation": {"faces": [[0, 0, 50]], "body": "Block"}}),
         // Along the path itself: no turn about the path is defined.
         json!({"orientation": [0, 0, 1]}),
     ] {
@@ -292,6 +329,39 @@ fn a_sweep_round_a_closed_path_starts_where_the_profile_is() {
     }
 }
 
+/// #38472: a sketch path that closes with sharp corners gives the same body from every first curve
+/// for a profile standing on a corner. A rhombus of sides 50 whose corners turn by angles with
+/// cosines 0.6 and -0.6, so the tangents of half the turns, 1/2 and 2, add up to S = 5 over the
+/// four corners. At its corner (50, 0), 3 high:
+/// - 5 wide in the plane of the side p1 that leaves, outside: 5 x 0.8 = 4 from p0, the side it is
+///   drawn across, so V = 3 (200 x 4 + 5 x 4^2) = 2640;
+/// - 4 wide square to p1, inside: V = 3 (200 x 4 - 5 x 4^2) = 2160. Taken as if drawn across p0 it
+///   was 4 x 0.6 = 2.4 wide, 3 (480 - 28.8) = 1353.6.
+#[test]
+fn a_sweep_round_a_closed_path_from_a_corner_is_one_body_from_any_first_curve() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let corners = [[0, 0], [50, 0], [80, 40], [30, 40]];
+    for i in 0..4 {
+        run(&mut s, "sketch.line", json!({"points": [corners[i], corners[(i + 1) % 4]], "infer": false, "ids": [format!("p{i}")]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, x_dir, from, to) in [("Beside", [0.6, 0.8, 0.0], -5, 0), ("Square", [-0.8, 0.6, 0.0], 0, 4)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [50, 0, 0], "x_dir": x_dir, "y_dir": [0, 0, 1]}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[from, 0], [to, 0], [to, 3], [from, 3]], "closed": true, "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for k in 0..4 {
+        let path: Vec<String> = (0..4).map(|i| format!("p{}", (k + i) % 4)).collect();
+        for (sketch, want) in [("Beside", 2640.0), ("Square", 2160.0)] {
+            let body = format!("{sketch}{k}");
+            run(&mut s, "solid.sweep", json!({"sketch": sketch, "path_sketch": "Path", "path": path, "operation": "new", "body_name": body}));
+            let volume = measure(&s, &body).volume;
+            assert!((volume - want).abs() < want * 1e-6, "{sketch} from p{k}: {volume} vs {want}");
+        }
+    }
+}
+
 /// #2216: a sweep whose path is a closed loop of a body's edges is followed from the profile,
 /// like a closed sketch path: the tube stays on the loop, within the profile's half width of
 /// it, instead of standing off it by the distance between the profile and the vertex the
@@ -349,6 +419,80 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
         [(m.bbox.min.x, -32.0), (m.bbox.max.x, 32.0), (m.bbox.min.y, -22.0), (m.bbox.max.y, 22.0), (m.bbox.min.z, 8.5), (m.bbox.max.z, 11.5)]
     {
         assert!((got - want).abs() < 0.08, "{:?}", m.bbox);
+    }
+}
+
+/// A plate 80 x 50 x 8 with its top at z = 8, and `Prof` on its end face x = -40: `w` wide from the
+/// corner y = -25 and as high as the plate, less a 3 x 3 notch at that corner's top. The sweep of
+/// it round the plate's four top edges, `S`.
+fn notched_end_face_round_a_plate(w: f64) -> Result<Session, String> {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-40, -25, 0], "length": 80, "width": 50, "height": 8, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-40, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    let points = json!([[25, 5], [25, 0], [25.0 - w, 0], [25.0 - w, 8], [22, 8], [22, 5]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let edges = json!([[0, -25, 8], [40, 0, 8], [0, 25, 8], [-40, 0, 8]]);
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_body": "Plate", "path_edges": edges, "operation": "new", "body_name": "S"}))
+        .map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// #38042: a profile on a plate's end face, swept round the plate's top edges, whose nearest point
+/// of the path is on the end's own edge, in the profile's plane. It is swept from the corner it
+/// stands at. The body is the plate's rim `w` wide, less a 3 x 3 groove round its outer top edge:
+/// `8 (80 50 - (80 - 2 w) (50 - 2 w)) - 3 (80 50 - 74 44)`, which is 20352 - 2232 = 18120 for
+/// w = 12 and 9600 - 2232 = 7368 for w = 5.
+#[test]
+fn a_notched_end_face_sweeps_round_the_plates_top_edges() {
+    for (w, want) in [(12.0, 18120.0), (5.0, 7368.0)] {
+        let s = notched_end_face_round_a_plate(w).unwrap();
+        let m = measure(&s, "S");
+        assert!((m.volume - want).abs() < want * 1e-6, "w = {w}: {} vs {want}", m.volume);
+        for (got, want) in [(m.bbox.min.x, -40.0), (m.bbox.max.x, 40.0), (m.bbox.min.y, -25.0), (m.bbox.max.y, 25.0)] {
+            assert!((got - want).abs() < 1e-3, "w = {w}: {:?}", m.bbox);
+        }
+    }
+}
+
+/// #38042: 30 wide, the same profile reaches past the middle of the 50 mm end: a right angle's
+/// mitre takes its 30 mm along each side, so an end between two needs 60 mm. Refused in words that
+/// name the profile and the corners, not with a status number.
+#[test]
+fn a_notched_end_face_past_the_middle_of_the_plate_is_refused_in_words() {
+    let e = notched_end_face_round_a_plate(30.0).err().expect("refused");
+    assert!(e.contains("the profile reaches too far inside the path's corners at"), "{e}");
+    assert!(e.contains("(-40, -25, 8)") && e.contains("50 mm long") && e.contains("needs 60 mm"), "{e}");
+    assert!(!e.contains("status"), "{e}");
+}
+
+/// #38042: a plate with a slanted right side, its outline the path (`e0`…`e3`, `e0` the front),
+/// and a 10 x 5 profile in the front's plane, outside the 116.57 degree corner at (60, 0). The
+/// path is given from each curve in turn. The body is 5 high on the outline grown by
+/// d = 10 sin 116.57 = 4 sqrt 5, less the outline: with the outline's length P and the tangents of
+/// half the four turns adding to 2 + sqrt 5, V = 5 (d P + d^2 (2 + sqrt 5)). For 40 deep,
+/// P = 180 + 20 sqrt 5 and V = 2800 + 4000 sqrt 5; for 30 deep, P = 165 + 15 sqrt 5 and
+/// V = 2300 + 3700 sqrt 5.
+#[test]
+fn a_profile_outside_a_wide_corner_sweeps_alike_from_every_curve_of_the_path() {
+    let root5 = 2.236_067_977_499_79;
+    for (deep, right, want) in [(40, 80, 2800.0 + 4000.0 * root5), (30, 75, 2300.0 + 3700.0 * root5)] {
+        for first in 0..4 {
+            let mut s = crate::session();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Pl"}));
+            let points = json!([[0, 0], [60, 0], [right, deep], [0, deep]]);
+            run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ["e0", "e1", "e2", "e3"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+            run(&mut s, "sketch.line", json!({"points": [[60, 0], [70, 0], [70, 5], [60, 5]], "closed": true, "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut path = ["e0", "e1", "e2", "e3"];
+            path.rotate_left(first);
+            run(&mut s, "solid.sweep", json!({"sketch": "Prof", "path_sketch": "Pl", "path": path, "operation": "new", "body_name": "S"}));
+            let m = measure(&s, "S");
+            assert!((m.volume - want).abs() < want * 1e-6, "{deep} deep from e{first}: {} vs {want}", m.volume);
+            assert!((m.bbox.min.y + 4.0 * root5).abs() < 1e-3, "{deep} deep from e{first}: {:?}", m.bbox);
+        }
     }
 }
 
@@ -1209,6 +1353,120 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
 
+/// A plate outline 50.18 x 40.81 with a sharp corner at the origin and rounds of radius 6.29 at the
+/// other three, and the profile `points` on the front side's plane, swept round it.
+fn round_a_plate_with_three_rounds(plane: &Value, points: &Value) -> Result<Session, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+    let line = |a: [f64; 2], b: [f64; 2], id: &str| ("sketch.line", json!({"points": [a, b], "ids": [id], "infer": false}));
+    let arc = |a: [f64; 2], through: [f64; 2], b: [f64; 2], id: &str| {
+        ("sketch.arc.three_point", json!({"start": a, "through": through, "end": b, "id": id}))
+    };
+    for (command, params) in [
+        line([0.0, 0.0], [43.89, 0.0], "p0"),
+        arc([43.89, 0.0], [48.337_701_654, 1.842_298_346], [50.18, 6.29], "p1"),
+        line([50.18, 6.29], [50.18, 34.52], "p2"),
+        arc([50.18, 34.52], [48.337_701_654, 38.967_701_654], [43.89, 40.81], "p3"),
+        line([43.89, 40.81], [6.29, 40.81], "p4"),
+        arc([6.29, 40.81], [1.842_298_346, 38.967_701_654], [0.0, 34.52], "p5"),
+        line([0.0, 34.52], [0.0, 0.0], "p6"),
+    ] {
+        run(&mut s, command, params);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_sketch": "Path", "path": path, "operation": "new", "body_name": "S"}))
+        .map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// A plate `x` by `y` with a sharp corner at the origin and the other three rounded by `r`, going
+/// round from the end of the front side, swept round by a box `w` wide (outside the plate where
+/// negative) and `h` high, drawn at the sharp corner on the plane of the front side. The volume.
+fn round_a_plate_from_its_corner([x, y]: [f64; 2], r: [f64; 3], w: f64, h: f64) -> Result<f64, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let q = 1.0 - FRAC_1_SQRT_2;
+    let line = |s: &mut Session, id: &str, a: [f64; 2], b: [f64; 2]| {
+        run(s, "sketch.line", json!({"points": [a, b], "ids": [id], "infer": false}));
+    };
+    let arc = |s: &mut Session, id: &str, a: [f64; 2], through: [f64; 2], b: [f64; 2]| {
+        run(s, "sketch.arc.three_point", json!({"start": a, "through": through, "end": b, "id": id}));
+    };
+    let [a, b, c] = r;
+    line(&mut s, "p0", [0.0, 0.0], [x - a, 0.0]);
+    arc(&mut s, "p1", [x - a, 0.0], [x - q * a, q * a], [x, a]);
+    line(&mut s, "p2", [x, a], [x, y - b]);
+    arc(&mut s, "p3", [x, y - b], [x - q * b, y - q * b], [x - b, y]);
+    line(&mut s, "p4", [x - b, y], [c, y]);
+    arc(&mut s, "p5", [c, y], [q * c, y - q * c], [0.0, y - c]);
+    line(&mut s, "p6", [0.0, y - c], [0.0, 0.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [w, 0], [w, h], [0, h]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+    s.execute("solid.sweep", &json!({"sketch": "Prof", "path_sketch": "Path", "path": path, "operation": "new", "body_name": "S"}))
+        .map_err(|e| e.to_string())?;
+    Ok(measure(&s, "S").volume)
+}
+
+/// The mitre at the corner cuts nothing else away where a side beside it is short: the first
+/// plate has 4 mm of straight side there, and a body 16.16 mm3 too small came out. `s` inside the plate the path
+/// is `P - s (3 pi / 2 + 2)` long. On a plate hardly thicker than two profiles the far side passes
+/// close by the corner: there the sweep may be refused, but never comes out wrong.
+#[test]
+fn a_mitre_beside_a_short_side_cuts_nothing_else() {
+    for (size, r, w, h, may_refuse) in [
+        ([70.0, 60.0], [8.0, 4.0, 56.0], 3.9_f64, 3.2, false),
+        ([70.0, 60.0], [8.0, 4.0, 52.0], -15.0, 3.0, false),
+        ([70.0, 60.0], [8.0, 4.0, 59.0], -15.0, 3.0, false),
+        ([70.0, 4.5], [2.1, 2.1, 2.1], 2.0, 3.0, false),
+        ([70.0, 4.3], [2.1, 2.1, 2.1], 2.0, 3.0, true),
+    ] {
+        let round = 2.0 * (size[0] + size[1]) - (2.0 - 0.5 * PI) * (r[0] + r[1] + r[2]);
+        let want = h * (round * w.abs() - 0.5 * w * w.abs() * (1.5 * PI + 2.0));
+        match round_a_plate_from_its_corner(size, r, w, h) {
+            Ok(got) => assert!((got - want).abs() < want * 1e-6, "{size:?} {w}: {got} vs {want}"),
+            Err(e) => assert!(may_refuse, "{size:?} {w}: {e}"),
+        }
+    }
+}
+
+/// A profile at the sharp corner, wider than the path's rounds: it built a body of 5129.47 mm3
+/// where the same profile drawn across the front side gives 4761.53. It is refused, as before the
+/// sweep could begin at the corner.
+#[test]
+fn a_profile_at_a_corner_wider_than_the_paths_rounds_is_refused() {
+    let front = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    let wide = json!([[0, 1], [0, 0], [14.284, 0], [14.284, 4.64], [6.428, 4.64], [5.714, 1]]);
+    let got = round_a_plate_with_three_rounds(&front, &wide).map(|s| measure(&s, "S").volume);
+    assert!(got.is_err(), "{got:?}");
+}
+
+/// A profile narrower than the rounds still sweeps from the corner, the path's only one, and is
+/// mitred there, into the body the one drawn
+/// across the front side gives. `s` inside the outline the path is `P - s (3 pi / 2 + 2)` long:
+/// each round loses a quarter turn's, the sharp corner 2 s. The profile is 1 high to s = 2, rises to
+/// 4 at 3 and ends at 6: area 16.5, first moment 2 + 6.5 + 54 = 62.5.
+#[test]
+fn a_profile_at_a_corner_narrower_than_the_paths_rounds_sweeps() {
+    let long = 2.0 * (50.18 + 40.81) - 3.0 * (2.0 - PI / 2.0) * 6.29;
+    let want = 16.5 * long - 62.5 * (1.5 * PI + 2.0);
+    let narrow = json!([[0, 1], [0, 0], [6, 0], [6, 4], [3, 4], [2, 1]]);
+    for plane in [
+        json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}),
+        json!({"origin": [21.945, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}),
+    ] {
+        let s = round_a_plate_with_three_rounds(&plane, &narrow).unwrap();
+        let got = measure(&s, "S").volume;
+        assert!((got - want).abs() < want * 1e-6, "{plane}: {got} vs {want}");
+    }
+}
+
 /// #40044: sweeping a wide rectangle round a closed path with three round corners and one sharp
 /// corner builds the full solid (32,401.57 mm³), not a notched one (29,725.42 mm³).
 #[test]
@@ -1405,4 +1663,413 @@ fn a_groove_short_of_the_round_centre_saved_by_0_69_0_opens_unchanged() {
     let got = only_volume(&s);
     assert!((got - want).abs() < 1e-6, "volume {got}, expected {want}");
     assert_eq!(s.world_state().unwrap().bodies[0].body.face_count(), 13);
+}
+
+/// A drum `Drum` of radius `r` (a parameter, 10) from z = 0 to 40, one turn of a helix of pitch 10
+/// on it from (10, 0, 10), its sketch `Helix`, and a line `l0` in the sketch `Lip` pointing 1 mm
+/// straight out of the drum there. The helix's curve id.
+fn drum_with_helix(s: &mut Session) -> String {
+    run(s, "parameters.add", json!({"name": "r", "expression": "10"}));
+    run(s, "solid.cylinder", json!({"radius": "r", "height": 40, "body_name": "Drum"}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Helix"}));
+    let made = run(
+        s,
+        "sketch.helix",
+        json!({"face": [10, 0, 20], "input": "turns_and_pitch", "turns": 1, "pitch": 10, "start": {"point": [10, 0, 10]}, "end": {"angle": 0}}),
+    );
+    run(s, "sketch.finish", json!({}));
+    // The XZ sketch's y runs down world Z.
+    run(s, "sketch.create", json!({"plane": "XZ", "name": "Lip"}));
+    run(s, "sketch.line", json!({"points": [[10, -10], [11, -10]], "ids": ["l0"]}));
+    run(s, "sketch.finish", json!({}));
+    made["wires"][0].as_str().unwrap().to_string()
+}
+
+/// `surface.sweep` of the lip along the helix, square to the drum; `with` goes into the
+/// orientation and `extra` beside it.
+fn lip(s: &mut Session, wire: &str, body: &str, with: Value, extra: Value) -> Result<Value, String> {
+    let mut on = json!({"faces": [[-10, 0, 15]], "body": "Drum"});
+    on.as_object_mut().unwrap().extend(with.as_object().unwrap().clone());
+    let mut p = json!({"sketch": "Lip", "curves": ["l0"], "path_sketch": "Helix", "path": [wire], "orientation": on, "body_name": body});
+    p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    s.execute("surface.sweep", &p).map_err(|e| e.to_string())
+}
+
+/// The two long edges of a lip, the nearer the drum's axis first: their lengths and points.
+fn long_edges(s: &Session, body: &str) -> [(f64, Vec<cad_values::Vec3>); 2] {
+    let edges = s.world_state().unwrap().body(body).unwrap().body.edges(1e-4).unwrap();
+    let mut long: Vec<_> = edges.into_iter().filter(|e| e.length > 10.0).map(|e| (e.length, e.points)).collect();
+    long.sort_by(|a, b| a.0.total_cmp(&b.0));
+    long.try_into().unwrap_or_else(|e: Vec<_>| panic!("{} long edges", e.len()))
+}
+
+/// How far round the drum `p` is from where the helix starts, as the height the helix climbs there.
+fn climbed(p: cad_values::Vec3) -> f64 {
+    let turn = p.y.det_atan2(p.x) / (2.0 * PI);
+    // The first and the last point are both at 0: which is meant, their height says.
+    10.0 * if turn < -1e-3 || (turn.abs() <= 1e-3 && p.z > 15.0) { turn + 1.0 } else { turn }
+}
+
+/// #40204: a 1 mm line pointing straight out of a 20 mm drum, swept along one helix turn of pitch
+/// 10 on it. The helix is √((2π·10)² + 10²) = 63.623 long, the outer edge √((2π·11)² + 10²) =
+/// 69.835, and the strip between them, 2π ∫ √(r² + (10/2π)²) dr from 10 to 11, holds 66.728 mm².
+/// Standing on the drum's normal, each point of the outer edge is 11 from the axis and at the
+/// height the helix has under it.
+#[test]
+fn a_lip_square_to_a_drum_stands_on_it_along_a_helix() {
+    let mut s = crate::session();
+    let wire = drum_with_helix(&mut s);
+    lip(&mut s, &wire, "Strip", json!({}), json!({})).unwrap();
+    let check = |s: &Session| {
+        let area = measure(s, "Strip").area;
+        assert!((area - 66.728).abs() < 0.01, "area {area}");
+        let [(inner, _), (outer, points)] = long_edges(s, "Strip");
+        assert!((inner - 63.623).abs() < 0.01 && (outer - 69.835).abs() < 0.01, "edges {inner} and {outer}");
+        assert!(points.len() > 20);
+        for p in points {
+            assert!((p.x.det_hypot(p.y) - 11.0).abs() < 1e-3, "{p:?} is not 11 from the axis");
+            assert!((p.z - 10.0 - climbed(p)).abs() < 1e-3, "{p:?} is not over the helix");
+        }
+    };
+    check(&s);
+    // The face is saved by its name, and the design gives the same strip when it is opened again.
+    let f = s.doc.features.last().unwrap();
+    assert!(f.face_names.len() == 1 && !f.face_names[0].is_empty(), "{:?}", f.face_names);
+    check(&crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    // Without the faces the profile rolls about the helix: this is what the choice is for.
+    run(&mut s, "surface.sweep", json!({"sketch": "Lip", "curves": ["l0"], "path_sketch": "Helix", "path": [wire], "body_name": "Rolled"}));
+    let [_, (_, points)] = long_edges(&s, "Rolled");
+    assert!(points.iter().any(|p| (p.x.det_hypot(p.y) - 11.0).abs() > 0.05), "a plain sweep does not stand on the drum");
+}
+
+/// The angle to the faces turns the profile about the path's start, right hand about the path, and
+/// is kept: by 30 deg, the lip's end is n·cos 30° + (t × n)·sin 30° from the helix, with the
+/// helix's direction t = (0, 62.832, 10) / 63.623 and the normal n = X at its start. That is
+/// (10.86603, 0.07859, −0.49379) there, so 10.86631 from the axis and 0.50530 under the helix at
+/// its angle about the axis (0.49379 and the 0.01151 the helix climbs in 0.00723 rad) all along.
+#[test]
+fn an_angle_to_the_faces_is_kept_along_the_path() {
+    let mut s = crate::session();
+    let wire = drum_with_helix(&mut s);
+    lip(&mut s, &wire, "Leaning", json!({"angle": "30 deg"}), json!({})).unwrap();
+    let [_, (_, points)] = long_edges(&s, "Leaning");
+    assert!(points.len() > 20);
+    for p in points {
+        assert!((p.x.det_hypot(p.y) - 10.866_31).abs() < 1e-3, "{p:?}");
+        // The end of the edge is past a whole turn by the same 0.00723 rad.
+        let turn = p.y.det_atan2(p.x) / (2.0 * PI);
+        let under = p.z + 0.505_30 - 10.0 - 10.0 * turn;
+        assert!((under - 10.0 * (under / 10.0).round()).abs() < 1e-3, "{p:?} is {under} off");
+    }
+}
+
+/// Twist and end scale run on top of the faces' normal: turned by 180 deg and at half size at the
+/// end, the lip starts 1 mm outside the drum and ends 0.5 mm inside it.
+#[test]
+fn twist_and_scale_work_square_to_faces() {
+    let mut s = crate::session();
+    let wire = drum_with_helix(&mut s);
+    lip(&mut s, &wire, "Turned", json!({}), json!({"twist": "180 deg", "scale": 0.5})).unwrap();
+    let body = &s.world_state().unwrap().body("Turned").unwrap().body.clone();
+    let ends: Vec<_> = body.edges(1e-4).unwrap().into_iter().filter(|e| e.length < 2.0).collect();
+    assert_eq!(ends.len(), 2, "the profile at the start and at the end");
+    for e in ends {
+        let far = e.points.iter().map(|p| (p.x.det_hypot(p.y) - 10.0, p.z)).max_by(|a, b| a.0.abs().total_cmp(&b.0.abs())).unwrap();
+        let (want, z) = if far.1 < 15.0 { (1.0, 10.0) } else { (-0.5, 20.0) };
+        assert!((far.0 - want).abs() < 1e-3 && (far.1 - z).abs() < 1e-3, "{far:?}, want {want} at {z}");
+    }
+}
+
+/// The picked face is found again by its name when the drum grows: the helix and the lip's
+/// normal follow it to radius 12, while the lip is drawn from 10 to 11, so 2 to 1 mm inside.
+#[test]
+fn the_faces_of_a_sweep_follow_an_edit_before_it() {
+    let mut s = crate::session();
+    let wire = drum_with_helix(&mut s);
+    lip(&mut s, &wire, "Strip", json!({}), json!({})).unwrap();
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12"}));
+    assert_eq!(s.model.result(id).unwrap().error, None);
+    let [(_, inner), (_, outer)] = long_edges(&s, "Strip");
+    for (points, r) in [(inner, 10.0), (outer, 11.0)] {
+        assert!(points.iter().all(|p| (p.x.det_hypot(p.y) - r).abs() < 1e-3), "not {r} from the axis");
+    }
+}
+
+/// A new angle sends the faces again, at the points they were picked at: grown to radius 12 the drum
+/// has no face there, and the lip keeps the name it found its face by. A face picked anew, or the
+/// same place on another body, is named again.
+#[test]
+fn a_new_angle_to_the_faces_keeps_the_faces_an_earlier_change_moved() {
+    let mut s = crate::session();
+    let wire = drum_with_helix(&mut s);
+    // The drum's twin, which has the same face at the picked point.
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Twin"}));
+    lip(&mut s, &wire, "Strip", json!({}), json!({})).unwrap();
+    let id = s.doc.features.last().unwrap().id;
+    let names = |s: &Session| s.doc.feature(id).unwrap().face_names.clone();
+    let named = names(&s);
+    assert!(named.len() == 1 && !named[0].is_empty(), "{named:?}");
+    let turn = |s: &mut Session, body: &str, at: Value, angle: &str| {
+        run(s, "timeline.edit", json!({"feature": id, "set": {"orientation": {"faces": {"faces": [at], "body": body, "angle": angle}}}}));
+        assert_eq!(s.model.result(id).unwrap().error, None, "{angle}");
+    };
+    turn(&mut s, "Twin", json!([-10, 0, 15]), "10 deg");
+    let twins = names(&s);
+    assert!(twins.len() == 1 && !twins[0].is_empty() && twins != named, "another body: {twins:?}");
+    turn(&mut s, "Drum", json!([-10, 0, 15]), "20 deg");
+    assert_eq!(names(&s), named);
+
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12"}));
+    assert_eq!(s.model.result(id).unwrap().error, None);
+    turn(&mut s, "Drum", json!([-10, 0, 15]), "30 deg");
+    assert_eq!(names(&s), named, "the angle alone was changed");
+    // Leaning 30 deg from the normal, it is no longer on the radius: the angle was taken.
+    let [_, (_, points)] = long_edges(&s, "Strip");
+    assert!(points.iter().all(|p| (p.x.det_hypot(p.y) - 11.0).abs() > 1e-3));
+    turn(&mut s, "Drum", json!([-12, 0, 15]), "30 deg");
+    assert_eq!(names(&s), named, "the same face at a point it has now");
+}
+
+/// A block 40 × 40 with its top at z = 0, a bar's 2 × 1 section `Bar` standing on it at the start
+/// of an arc `arc` of radius 10 about the origin, and a line `out` that leaves the block at x = 20
+/// (sketch `Paths`).
+fn block_with_paths() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -10], "length": 40, "width": 40, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Paths"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10], "id": "arc"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, -30]], "ids": ["out"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bar"}));
+    run(&mut s, "sketch.line", json!({"points": [[9, 0], [11, 0], [11, -1], [9, -1]], "closed": true, "ids": ["a", "b", "c", "d"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// On a flat face the choice is a fixed direction along its normal: the same quarter ring of a 2 × 1
+/// section on radius 10, π/2 · 10 · 2 mm³, with the same faces and edges.
+#[test]
+fn square_to_a_flat_face_is_a_direction_along_its_normal() {
+    let mut s = block_with_paths();
+    let mut bar = |body: &str, o: Value| {
+        let p = json!({"sketch": "Bar", "path_sketch": "Paths", "path": ["arc"], "operation": "new", "body_name": body, "orientation": o});
+        run(&mut s, "solid.sweep", p);
+        let b = s.world_state().unwrap().body(body).unwrap().body.clone();
+        (solidcraft_kernel::measure(&b).unwrap(), b.faces(1e-3).unwrap(), b.edges(1e-3).unwrap())
+    };
+    let (m, faces, edges) = bar("Square", json!({"faces": [[15, 15, 0]], "body": "Block"}));
+    let (d, d_faces, d_edges) = bar("Directed", json!([0, 0, 1]));
+    assert!((m.volume - 10.0 * PI).abs() < 1e-3, "{}", m.volume);
+    assert_eq!((m.volume, m.area, m.bbox), (d.volume, d.area, d.bbox));
+    assert_eq!(faces.iter().map(|f| (f.area, f.centroid)).collect::<Vec<_>>(), d_faces.iter().map(|f| (f.area, f.centroid)).collect::<Vec<_>>());
+    assert_eq!(edges.iter().map(|e| &e.points).collect::<Vec<_>>(), d_edges.iter().map(|e| &e.points).collect::<Vec<_>>());
+}
+
+/// A path that leaves the faces is refused with the place furthest off and how far that is, and one
+/// beside them as well: nothing is swept on with the last normal.
+#[test]
+fn a_path_off_the_faces_is_refused_with_the_place() {
+    let mut s = block_with_paths();
+    let before = s.doc.features.len();
+    let along = |s: &mut Session, path: &str, face: Value| {
+        let p =
+            json!({"sketch": "Bar", "path_sketch": "Paths", "path": [path], "operation": "new", "orientation": {"faces": [face], "body": "Block"}});
+        s.execute("solid.sweep", &p).unwrap_err().to_string()
+    };
+    // The line runs to (10, −30, 0), 10 mm past the block's side at y = −20.
+    let left = along(&mut s, "out", json!([15, 15, 0]));
+    assert!(left.contains("(10.000, -30.000, 0.000)") && left.contains("10.000 mm") && left.contains("leaves the picked faces"), "{left}");
+    // The bottom is 10 mm under the whole arc.
+    let beside = along(&mut s, "arc", json!([15, 15, -10]));
+    assert!(beside.contains("10.000 mm from them"), "{beside}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
+/// #14313: the wall 9 × 60 × 40 with a pocket 34 up from Z = 0, one side of it a cubic
+/// curve with its second control point at `[x, y]`, and a path `Up` 6 long from the pocket's roof to the wall's top.
+fn pocketed_wall([x, y]: [f64; 2]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 9, "width": 60, "height": 40, "body_name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[2.25, -30], [x, y], [9, -18], [9, -12]]}));
+    run(&mut s, "sketch.line", json!({"points": [[9, -12], [9, -30], [2.25, -30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "distance": 34, "operation": "cut", "targets": ["Wall"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [9, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Up"}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, 34], [-12, 40]], "ids": ["up"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The second control point as drawn, and the middle of the curve then, on the pocket's roof.
+const SECOND: [f64; 2] = [4.5, -24.0];
+const ON_CURVE: [f64; 3] = [6.46875, -21.0, 34.0];
+
+/// #14313: a body's edge picked as the profile of a surface sweep gives the sheet that the same
+/// edge projected into a sketch gives, and the sheet follows the edge when the pocket's curve is
+/// drawn differently. One Undo takes the sweep and its sketch away together.
+#[test]
+fn a_surface_sweep_takes_a_body_s_edge_as_its_profile_and_follows_it() {
+    let mut s = pocketed_wall(SECOND);
+    let before = s.doc.features.len();
+    let along = json!({"path_sketch": "Up", "path": ["up"]});
+    let sweep = |s: &mut Session, name: &str, profile: Value| {
+        let mut p = along.clone();
+        p.as_object_mut().unwrap().extend(profile.as_object().unwrap().clone());
+        p["body_name"] = json!(name);
+        run(s, "surface.sweep", p);
+    };
+    sweep(&mut s, "Sheet", json!({"profile_edges": [ON_CURVE], "profile_body": "Wall"}));
+    assert_eq!(s.doc.features.len(), before + 2, "a sketch and the sweep");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features.len(), before, "one Undo takes both away");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.active_sketch.is_none(), "no sketch is left open");
+    let st = s.world_state().unwrap();
+    assert!(st.body("Sheet").unwrap().body.is_surface() && st.body("Sheet").unwrap().body.face_count() == 1);
+    drop(st);
+    // 6 times the length of the curve.
+    let area = measure(&s, "Sheet").area;
+    assert!((area - 116.213).abs() < 0.01, "{area}");
+
+    // The same from a sketch the edge was projected into.
+    run(&mut s, "sketch.create", json!({"plane": {"face": [3, 20, 40]}, "name": "Drawn", "project_edges": false}));
+    let drawn = run(&mut s, "sketch.project", json!({"refs": [{"edge": ON_CURVE, "body": "Wall"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    sweep(&mut s, "Same", json!({"sketch": "Drawn", "curves": drawn["links"][0]["curves"], "path_sketch": "Up"}));
+    let same = measure(&s, "Same").area;
+    assert!((area - same).abs() < 1e-6, "{area} and {same}");
+
+    // The sheet follows the edge.
+    let mut moved = pocketed_wall(SECOND);
+    sweep(&mut moved, "Sheet", json!({"profile_edges": [ON_CURVE]}));
+    run(&mut moved, "sketch.edit", json!({"sketch": "Pocket"}));
+    let points =
+        moved.doc.find_feature("Pocket").map(|f| f.id).and_then(|id| moved.model.state().sketch(id).map(|k| k.sketch.points.clone())).unwrap();
+    let second = points.iter().find(|p| (p.pos.x - SECOND[0]).abs() + (p.pos.y - SECOND[1]).abs() < 1e-9).unwrap().id.clone();
+    run(&mut moved, "sketch.move_point", json!({"point": second, "to": [3.5, -22]}));
+    run(&mut moved, "sketch.finish", json!({}));
+    let followed = measure(&moved, "Sheet").area;
+    let mut fresh = pocketed_wall([3.5, -22.0]);
+    sweep(&mut fresh, "Sheet", json!({"profile_edges": [[6.09375, -20.25, 34]]}));
+    let drawn_so = measure(&fresh, "Sheet").area;
+    assert!((followed - area).abs() > 0.1, "the curve changed: {followed}");
+    assert!((followed - drawn_so).abs() < 1e-6, "{followed}, and {drawn_so} when drawn so");
+}
+
+/// #14313: a straight edge between two flat faces takes the face the path leaves, not the one it
+/// runs in; edges that lie round no one flat face are refused with what the profile takes, and so
+/// is a pick beside every edge, a second profile, and a body named without edges. A refusal
+/// leaves the design as it was.
+#[test]
+fn a_surface_sweep_s_edge_profile_lies_on_the_face_its_path_leaves() {
+    let mut s = pocketed_wall(SECOND);
+    let path = |more: Value| {
+        let mut p = json!({"path_body": "Wall", "path_edges": [[0, -30, 3]]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        p
+    };
+    // Up the wall's own upright edge, from the foot edge beside it: 40 × 60.
+    run(&mut s, "surface.sweep", path(json!({"profile_edges": [[0, 10, 0]], "body_name": "Side"})));
+    let side = measure(&s, "Side").area;
+    assert!((side - 2400.0).abs() < 1e-6, "{side}");
+    let count = s.doc.features.len();
+    for (refused, says) in [
+        (json!({"profile_edges": [[0, 10, 0], [9, 30, 20]], "profile_body": "Wall"}), "one flat face"),
+        (json!({"profile_edges": [[0, 10, 0]]}), "more than one body"),
+        (json!({"profile_edges": [[4, 10, 20]]}), "no body has an edge"),
+        (json!({"profile_edges": []}), "`profile_edges`"),
+        (json!({"profile_edges": [[0, 10, 0]], "sketch": "Pocket"}), "not both"),
+        (json!({"profile_body": "Wall"}), "`profile_edges`"),
+        (json!({"profile_edges": [[0, 10, 0]], "profile_body": "Nothing"}), "Nothing"),
+    ] {
+        let e = s.execute("surface.sweep", &path(refused.clone())).unwrap_err().to_string();
+        assert!(e.contains(says), "{refused}: {e}");
+        assert_eq!(s.doc.features.len(), count, "{refused} leaves nothing behind");
+    }
+    // Edit Feature can take other edges.
+    let side = s.doc.features.last().unwrap().id;
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": side, "command": "surface.sweep", "params": path(json!({"profile_edges": [[4.5, -30, 40]], "path_edges": [[0, 0, 40]]}))}),
+    );
+    let top = measure(&s, "Side").area;
+    assert!((top - 540.0).abs() < 1e-6, "{top}");
+}
+
+/// #14313: round a closed path, whose sketch curve has no ends, the profile lies on the face the path
+/// leaves at the edge. The block's upright edge at (40, 0) goes round a circle that runs along x there,
+/// and round one that runs along y: each time a tube of radius 20, 10 high. The edge is picked twice
+/// and is one curve of the sketch.
+#[test]
+fn a_surface_sweep_s_edge_profile_lies_across_a_closed_path() {
+    for (center, across) in [([40, 20], Vec3::X), ([60, 0], Vec3::Y)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+        run(&mut s, "sketch.circle.center", json!({"center": center, "radius": 20, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.sweep", json!({"profile_edges": [[40, 0, 3], [40, 0, 7]], "path_sketch": "Round", "path": ["c"], "body_name": "Tube"}));
+        let area = measure(&s, "Tube").area;
+        assert!((area - 400.0 * std::f64::consts::PI).abs() < 1e-3, "{center:?}: {area}");
+        let made = s.doc.features[s.doc.features.len() - 2].id;
+        let state = s.model.state();
+        let sketch = state.sketch(made).unwrap();
+        let normal = sketch.plane.normal();
+        assert!(normal.dist(across) < 1e-9 || normal.dist(-across) < 1e-9, "{center:?}: {normal:?}");
+        assert_eq!(sketch.sketch.curves.len(), 1, "one curve for two picks on one edge");
+    }
+}
+
+/// #14313: the edge is picked where the body is shown, whichever component is active and whether or
+/// not the part's move is captured: the wall's 60 long foot edge, swept up its 40 high upright one,
+/// gives the wall's own side where the wall stands. So does its foot, swept up the same edge by
+/// Sweep: that is the whole wall again.
+#[test]
+fn a_surface_sweep_takes_an_edge_of_a_moved_and_turned_part() {
+    for active in ["Part", "root", "Other"] {
+        for captured in [true, false] {
+            let mut s = crate::session();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 9, "width": 60, "height": 40, "body_name": "Wall"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5], "capture": captured}));
+            let turn = json!({"occurrence": "Part:1", "axis": [1, 2, 3], "angle": "30 deg", "origin": [3, 4, 5], "capture": captured});
+            run(&mut s, "occurrence.move", turn);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if active == "Other" {
+                run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [-20, 30, 7], "axis": [0, 0, 1], "angle": "45 deg"}));
+            }
+            if active != "root" {
+                run(&mut s, "component.activate", json!({"component": active}));
+            }
+            let turn = solidcraft_kernel::affine::rotation([3.0, 4.0, 5.0], [1.0, 2.0, 3.0], 30f64.to_radians()).unwrap();
+            // The wall's corners as shown: its side at its own x = 0 is the one the sheet lies on.
+            let turned = |x: f64, y: f64, z: f64| solidcraft_doc::apply_point(&turn, Vec3::new(x + 37.0, y - 12.0, z + 5.0));
+            let case = format!("{active} active, captured {captured}");
+            run(
+                &mut s,
+                "surface.sweep",
+                json!({"profile_edges": [turned(0.0, 25.0, 0.0)], "path_body": "Wall", "path_edges": [turned(0.0, 0.0, 15.0)], "body_name": "Side"}),
+            );
+            let area = measure(&s, "Side").area;
+            assert!((area - 2400.0).abs() < 1e-6, "{case}: {area}");
+            let world = s.world_state().unwrap();
+            let shown = world.body("Side").unwrap().mesh();
+            for corner in [turned(0.0, 0.0, 0.0), turned(0.0, 60.0, 0.0), turned(0.0, 0.0, 40.0), turned(0.0, 60.0, 40.0)] {
+                let off = shown.positions.iter().map(|q| (*q - corner).len()).fold(f64::INFINITY, f64::min);
+                assert!(off < 1e-6, "{case}: no corner of the sheet at {corner:?}, the nearest is {off} away");
+            }
+            drop(world);
+
+            // The sheet lies on the wall's side now, so Sweep starts from the design without it.
+            run(&mut s, "edit.undo", json!({}));
+            let foot = json!({"face": turned(4.0, 25.0, 0.0), "path_body": "Wall", "path_edges": [turned(0.0, 0.0, 15.0)], "operation": "new", "body_name": "Again"});
+            run(&mut s, "solid.sweep", foot);
+            let volume = measure(&s, "Again").volume;
+            assert!((volume - 21_600.0).abs() < 1e-6, "{case}: {volume}");
+        }
+    }
 }

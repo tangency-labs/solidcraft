@@ -59,6 +59,17 @@ the script. `eval` (also called `inspect`) still writes its report. The
 sketch's timeline entry includes the warning. `--quiet` silences stdout
 and leaves the warning on stderr.
 
+## A sketch that does not follow the model
+
+A parameter change can move the model so far that a later sketch, which projects its edges, can't follow:
+its constraints conflict. The sketch then stays as it was, or follows only in part, and what is built on it,
+such as a hole, may be in the wrong place although no feature fails. `run` and `eval` name each such sketch
+on stderr, with or without `--quiet`. The exit status stays the same, and the files are written.
+
+```text
+Arms: warning: the sketch constraints conflict (k1, k2, k3, k4); the sketch did not follow as its constraints ask, so what is built on it may be in the wrong place
+```
+
 ## Stop on an import warning
 
 A STEP file can load even when the reader has to leave out a solid. By default,
@@ -80,6 +91,20 @@ The warning still appears on stderr. The command stops before it runs a script
 or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
 This applies to a positional input file or `--in`. Imports inside scripts keep
 their normal behavior.
+
+## Stop on a warning in the timeline
+
+A feature can compute and still carry a warning, for example an extrude whose joined piece doesn't
+touch the body it joins. The app shows a yellow sign on it. `eval` has it in its report, as the
+feature's `warning` in `timeline`, and exits with status 0. To keep a design free of warnings in CI, use
+
+```sh
+solidcraft-cli eval design.sc --fail-on-warnings --quiet
+```
+
+With this option, `eval` and its alias `inspect` list every feature that has a warning on stderr, one
+per line, and exit with status 1 after the report, even with `--allow-errors`. A linked design's own
+warnings are not listed: check each file by itself.
 
 ## A design another build saved
 
