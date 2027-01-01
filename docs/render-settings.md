@@ -405,3 +405,42 @@ The existing `fixed_samples_png` GPU and acknowledged imported-review contracts
 remain unchanged. These projections are read-only and do not certify convergence.
 
 CPU saved `sun` and `sky` preserve the shared numerical domains and explicit method-switch/adoption policy described in [CPU celestial lighting](render-cpu-celestial.md). The renderer, saved/runtime and UI tests have executed; dedicated native Sun/Sky image-quality acceptance remains pending.
+
+## Finish variants
+
+Select a part in Render and inspect its appearance chain. The material row
+shows the design source. Replace edits the indicated face, body or component.
+Open **Finish variants** for presentation changes. Create a variant with no
+overrides to follow the current design. Duplicate it, review a single body
+occurrence and choose an opaque finish. Painted faces stay visible unless you
+choose to replace them. A library color alone supplies no measured surface data.
+
+Check the saved shots for each variant. Rendering variants uses each shot's
+saved camera, lighting, exposure and output settings for all its assigned
+variants. The result name joins the shot and variant with ` · `. Compare two
+results for the same shot or export the selected image. The queue accepts
+1–32 pairs. Export completed jobs before they leave the eight-result history.
+
+The following example assumes a saved shot called Front and document revision 12.
+Use the current revision for each edit. For a paint edit, take the exact name
+and stable target of the same visible body from `render.scene`.
+
+```json
+{"command":"render.variant.edit","params":{"name":"Design","expected_revision":12,"edit":{"op":"create"}}}
+{"command":"render.variant.edit","params":{"name":"Design","expected_revision":13,"edit":{"op":"assign","shots":["Front"]}}}
+{"command":"render.variant.edit","params":{"name":"Blue","expected_revision":14,"edit":{"op":"duplicate","source":"Design"}}}
+{"command":"render.variant.edit","params":{"name":"Blue","expected_revision":15,"edit":{"op":"paint","body":"Panel","target":{"definition":"Panel","feature":1,"component":0,"occurrence_path":[]},"finish":"Blue paint","color":[0,0,245],"keep_faces":true}}}
+{"command":"render.variant.list","params":{}}
+{"command":"render.batch","params":{"finish_variants":true}}
+```
+
+With a render host and an initially empty history, use `render.compare` with
+`{"left":0,"right":1}` after both images complete. Use `render.export` with
+the desired job ID and output path. A batch captures its choices when queued.
+Changing a variant leaves the model, physical properties and saved shots intact.
+
+A paint edit can supply `pbr` as [metallic, roughness, dielectric IOR].
+Each of up to 32 variants stores up to 64 overrides. A missing, hidden or
+ambiguous target blocks the batch. Remove that choice with `inherit` and its
+original `target`, then review the new occurrence. Use `reset` to remove every
+override while keeping shot assignments. Use `delete` to remove the variant.

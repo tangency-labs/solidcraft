@@ -40,6 +40,7 @@ pub(super) mod surface_bindings;
 mod surface_resources;
 mod textures;
 mod transmission;
+pub(super) mod variants;
 
 /// The placed bodies (by world name) that a saved render setup gives an image texture or optics,
 /// each with the first such setup's name and what it gives: what a file without render setups
@@ -159,6 +160,14 @@ CommandSpec::new("render.quality.prepare", "Review Fixed Sampling Budget", crate
     .contract(&studio_presets::QUALITY_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_presets::QualityResult>)
     .params("id: Q-*; variant:fixed_samples_png for the existing GPU projection, or cpu_progressive_png for Q-001/002/003 CPU cost budgets; acknowledge_omissions:true. Optional cpu:{minimum_budget:compact|studio|workstation,adaptive?:captured AdaptiveSampling} selects the smallest existing profile admitting pilots plus production without lowering minimum_budget. CPU budgets use authored sizes, 16/32/64 production samples and seed21026; preserve transport depth, denoise, optics and effects. Read-only numerical projections, not convergence/time guarantees or complete quality acceptance. Never switches executor, adopts fixed CPU sampling or mutates a shot."),
+CommandSpec::new("render.variant.edit", "Edit Finish Variant", crate::checked!("render.variant.edit", variants::edit)).icon("appearance").doc_only()
+    .contract(&variants::CONTRACT)
+    .output(crate::schema::output_schema_for::<crate::schema::render_shots::VariantInfo>)
+    .params("name, expected_revision, edit:{op:create|duplicate|paint|inherit|assign|reset|delete}. Paint requires body and stable target from render.scene, finish, color, optional pbr triple and keep_faces. Assign replaces the shot list. Reset keeps assignments."),
+CommandSpec::new("render.variant.list", "List Finish Variants", crate::checked!("render.variant.list", variants::list)).icon("appearance").doc_only().noundo()
+    .contract(&crate::schema::TypedContract::<crate::schema::render_info::NoParams>::new())
+    .output(crate::schema::output_schema_for::<crate::schema::render_shots::VariantInfo>)
+    .params("No parameters. Returns shot assignments and explicit finishes by occurrence. Absent targets follow the design."),
 CommandSpec::new("render.shot.duplicate", "Duplicate Render Shot", crate::checked!("render.shot.duplicate", shots::duplicate)).icon("copy").doc_only()
     .contract(&shots::CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_shots::ShotChange>)
@@ -280,7 +289,7 @@ CommandSpec::new("render.settings.get", "Render Settings", crate::checked!("rend
 CommandSpec::new("render.settings.set", "Save Render Settings", crate::checked!("render.settings.set", set_settings)).icon("settings").doc_only()
     .contract(&crate::schema::TypedContract::<crate::schema::render_settings::SetParams>::new())
     .output(crate::schema::output_schema_for::<RenderSettingsSaved>)
-    .params("name: setup name, set: object of fields to replace (backend, mode, camera, width, height, format, exposure_ev, environment_rotation, environment_intensity, background, job, surfaces, optics, coats, stage). job?: typed active raster/cpu_raytrace/gpu_path configuration with optional validated embedded HDR reference; omitted preserves, null clears, object replaces the complete job. Creates from defaults and saves without a host, validates atomically, one undo step; identical edits are no-ops. See docs/render-settings.md"),
+    .params("name: setup name, set: object of fields to replace (backend, mode, camera, width, height, format, exposure_ev, environment_rotation, environment_intensity, background, job, surfaces, optics, coats, finishes, stage). job?: typed active raster/cpu_raytrace/gpu_path configuration with optional validated embedded HDR reference; omitted preserves, null clears, object replaces the complete job. Creates from defaults and saves without a host, validates atomically, one undo step; identical edits are no-ops. See docs/render-settings.md"),
 CommandSpec::new("render.scene", "Inspect Render Scene", crate::checked!("render.scene", scene)).noundo().at("RENDER", "SCENE").icon("render_scene")
     .contract(&crate::schema::TypedContract::<crate::schema::render_info::NoParams>::new())
     .output(crate::schema::output_schema_for::<crate::schema::render_info::RenderSceneInfo>)

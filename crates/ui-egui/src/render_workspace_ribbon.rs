@@ -234,6 +234,13 @@ pub(super) fn submit_explicit_final(app: &mut SolveApp, params: serde_json::Valu
     submit_final(app, "render.start", params)
 }
 
+pub(super) fn submit_variants(app: &mut SolveApp) -> Result<(), String> {
+    if busy(app) {
+        return Err(tr!(app, "render.ribbon_job_active").into());
+    }
+    submit_final(app, "render.batch", json!({"finish_variants":true}))
+}
+
 fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> Result<(), String> {
     let pending = PendingFinal {
         action: action.into(),

@@ -128,7 +128,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("render_image").noundo().doc_only().at("RENDER", "BATCH")
         .enabled(|s| s.render_batch_ready())
         .contract(&BATCH).output(output_schema_for::<BatchResult>)
-        .params("request?: render.start parameters, shared across all saved shots except camera. Alternatively saved_settings:true requires a saved GPU path job for each shot on Penumbra without a shared request. Default: first saved setup in name order. Captures up to 32 shot cameras and queues sequentially through render.start; returns {queued:n}. Refuses active renders, no shots or stale geometry. render.status (also with {}) and the UI tick advance the queue; Cancel on the active job drops waiting shots. No design/history/revision change."),
+        .params("request?: render.start parameters, shared across all saved shots except camera. Alternatively saved_settings:true requires a saved GPU path job for each shot on Penumbra without a shared request. finish_variants:true queues the assigned shot and variant pairs with saved settings instead. Default: first saved setup in name order. Captures up to 32 shot cameras and queues sequentially through render.start; returns {queued:n}. Refuses active renders, no shots or stale geometry. render.status (also with {}) and the UI tick advance the queue; Cancel on the active job drops waiting shots. No design/history/revision change."),
 ];
 
 fn copy_check(_: &mut Session, params: &Value) -> Result<Value> {
@@ -177,15 +177,67 @@ fn divider(_: &mut Session, params: &Value) -> Result<Value> {
     Ok(json!({"position":input.position.clamp(0.05,0.95)}))
 }
 
+pub(crate) type Shots = std::collections::BTreeMap<String, solidcraft_doc::render_settings::RenderSetup>;
+
+/// Only count assignments on the window thread. Expansion and target checks run
+/// with the same immutable document as the first saved request.
+pub(crate) fn batch_size(s: &Session, input: &Value) -> Result<usize> {
+    if input.get("finish_variants") != Some(&Value::Bool(true)) {
+        return Ok(s.doc.render.setups.len());
+    }
+    let count = s.doc.render.variants.values().map(|v| v.shots.len()).sum();
+    if !(1..=32).contains(&count) {
+        return Err(bad("render.batch", "assign between 1 and 32 shot and finish pairs"));
+    }
+    Ok(count)
+}
+
+pub(crate) fn variant_shots(s: &Session, input: &Value) -> Result<Option<Shots>> {
+    if input.get("finish_variants") != Some(&Value::Bool(true)) {
+        return Ok(None);
+    }
+    batch_size(s, input)?;
+    let mut shots = Shots::new();
+    let scene = crate::product_scene::extract(s)?;
+    for (name, variant) in &s.doc.render.variants {
+        if variant.shots.is_empty() {
+            continue;
+        }
+        super::render::variants::resolve(s, &scene, &variant.finishes, "render.batch")?;
+        for shot in &variant.shots {
+            let mut setup = s.doc.render.setups.get(shot).ok_or_else(|| bad("render.batch", "assigned shot disappeared"))?.clone();
+            setup.finishes.clone_from(&variant.finishes);
+            setup.validate().map_err(|e| bad("render.batch", e.to_string()))?;
+            let label = format!("{shot} · {name}");
+            solidcraft_doc::render_settings::RenderSettings::validate_name(&label).map_err(|e| bad("render.batch", e.to_string()))?;
+            if shots.insert(label, setup).is_some() {
+                return Err(bad("render.batch", "ambiguous shot and finish pair"));
+            }
+        }
+    }
+    Ok(Some(shots))
+}
+
 /// Make only one transient saved request at a time, in the same order as
 /// the camera rows. Both native passes use the same immutable document.
 pub(crate) fn saved_batch_rows<'a>(
     s: &'a Session,
     cancel: &'a solidcraft_render::job::CancelToken,
 ) -> impl ExactSizeIterator<Item = Result<Value>> + 'a {
-    s.doc.render.setups.iter().map(move |(name, setup)| {
+    batch_rows(&s.doc.render.setups, false, cancel)
+}
+
+pub(crate) fn batch_rows<'a>(
+    shots: &'a Shots,
+    variants: bool,
+    cancel: &'a solidcraft_render::job::CancelToken,
+) -> impl ExactSizeIterator<Item = Result<Value>> + 'a {
+    shots.iter().map(move |(name, setup)| {
         cancel.check().map_err(crate::render_jobs::job_error)?;
         let refusal = |why: &str| bad("render.batch", format!("shot {name}: {why}"));
+        if variants && !matches!(setup.job, Some(solidcraft_doc::render_settings::RenderJob::GpuPath { .. })) {
+            return Ok(json!({"settings":setup}));
+        }
         let Some(solidcraft_doc::render_settings::RenderJob::GpuPath { options, .. }) = &setup.job else {
             return Err(refusal("save GPU path settings before rendering this batch"));
         };
@@ -211,6 +263,12 @@ pub(crate) fn shared_batch_request(s: &Session, params: &Value) -> Result<Option
     }
     for name in s.doc.render.setups.keys() {
         solidcraft_doc::render_settings::RenderSettings::validate_name(name).map_err(|error| bad("render.batch", error.to_string()))?;
+    }
+    if input.finish_variants {
+        if input.request.is_some() || input.saved_settings {
+            return Err(bad("render.batch", "finish_variants uses each shot's saved settings and takes no other options"));
+        }
+        return Ok(None);
     }
     if input.saved_settings {
         if input.request.is_some() {
@@ -246,17 +304,20 @@ pub(crate) fn shared_batch_request(s: &Session, params: &Value) -> Result<Option
 }
 
 fn batch(s: &mut Session, params: &Value) -> Result<Value> {
-    let requests = match shared_batch_request(s, params)? {
+    let common = shared_batch_request(s, params)?;
+    let expanded = variant_shots(s, params)?;
+    let setups = expanded.as_ref().unwrap_or(&s.doc.render.setups);
+    let requests = match common {
         Some(common) => {
             let shared = std::sync::Arc::new(common);
             vec![shared; s.doc.render.setups.len()]
         }
+        None if expanded.is_some() => {
+            batch_rows(setups, true, &Default::default()).map(|row| row.map(std::sync::Arc::new)).collect::<Result<Vec<_>>>()?
+        }
         None => saved_batch_rows(s, &Default::default()).map(|row| row.map(std::sync::Arc::new)).collect::<Result<Vec<_>>>()?,
     };
-    let shots = s
-        .doc
-        .render
-        .setups
+    let shots = setups
         .iter()
         .zip(requests)
         .map(|((name, shot), request)| crate::render_jobs::BatchShot { name: name.clone(), camera: shot.camera, request })
@@ -818,4 +879,191 @@ fn render_results_compare_keeps_copy_on_the_visible_result_until_a_source_is_evi
     assert_eq!(s.render_selected_result(), Some(newest));
     assert!(std::sync::Arc::ptr_eq(&document, &s.doc));
     assert_eq!(before, (s.revision, s.undo.len(), s.redo.len(), s.evaluations));
+}
+
+#[cfg(test)]
+fn variant_edit(s: &mut Session, name: &str, edit: Value) -> Result<Value> {
+    s.execute("render.variant.edit", &json!({"name":name,"edit":edit,"expected_revision":s.revision}))
+}
+
+#[cfg(test)]
+#[test]
+fn finish_variants_render_four_distinct_images_and_follow_the_rebuilt_design() {
+    let mut s = batch_fixture(2);
+    let part = s.execute("component.create", &json!({"name":"Housing"})).unwrap();
+    s.execute("solid.box", &json!({"body_name":"Panel","length":20,"width":15,"height":10})).unwrap();
+    s.execute("material.assign", &json!({"bodies":["Panel"],"material":"Copper"})).unwrap();
+    s.execute("appearance.assign", &json!({"body":"Panel","faces":[[10,7,10]],"appearance":"ABS - Red"})).unwrap();
+    s.execute("component.activate", &json!({"component":0})).unwrap();
+    s.execute("occurrence.copy", &json!({"component":part["component"],"translate":[30,0,0]})).unwrap();
+    s.execute("render.camera.fit", &json!({})).unwrap();
+    let mut camera = s.render_camera.unwrap();
+    for (name, yaw) in [("Shot 00", 0.5), ("Shot 01", 1.3)] {
+        camera.yaw = yaw;
+        s.execute("render.settings.set", &json!({"name":name,"set":{"camera":camera,"width":96,"height":72}})).unwrap();
+    }
+    let scene = s.execute("render.scene", &json!({})).unwrap();
+    let bodies = scene["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let row = &bodies[1];
+    let target = &row["stable_target"];
+    assert_ne!(target, bodies[0].get("stable_target").unwrap());
+    let mass = s.execute("component.properties", &json!({})).unwrap();
+    let before = s.doc.clone();
+    s.param_check = crate::schema::ParamCheck::Strict;
+    variant_edit(&mut s, "Bare", json!({"op":"create"})).unwrap();
+    variant_edit(&mut s, "Bare", json!({"op":"assign","shots":["Shot 00","Shot 01"]})).unwrap();
+    variant_edit(&mut s, "Blue", json!({"op":"duplicate","source":"Bare"})).unwrap();
+    let paint = json!({"op":"paint","target":target,"body":row["name"],"finish":"Blue paint","color":[0,0,245],"keep_faces":true});
+    variant_edit(&mut s, "Blue", paint.clone()).unwrap();
+    assert_eq!(before.render.setups, s.doc.render.setups);
+    assert_eq!(before.materials, s.doc.materials);
+    assert_eq!(mass, s.execute("component.properties", &json!({})).unwrap());
+    let saved = s.doc.clone();
+    let undo = s.undo.len();
+    let jobs = s.execute("render.batch", &json!({"finish_variants":true})).unwrap();
+    assert_eq!(jobs, json!({"queued":4}));
+    let host = s.render_job_host().unwrap().clone();
+    let mut images = Vec::new();
+    for shot in ["Shot 00", "Shot 01"] {
+        for variant in ["Bare", "Blue"] {
+            let queue = s.render_queue_state();
+            assert_eq!(queue.shot, Some(format!("{shot} · {variant}")));
+            let job = queue.job.unwrap();
+            let handle = s.render_job_handle(job).unwrap();
+            assert_eq!(handle.status().unwrap().request.camera, saved.render.setups[shot].camera);
+            for _ in 0..100 {
+                if !host.pump(4096).unwrap() {
+                    break;
+                }
+            }
+            let png = handle.frame().unwrap().unwrap().png().to_vec();
+            assert!(png.starts_with(b"\x89PNG"));
+            assert!(!images.contains(&png), "{shot} {variant} repeated another image");
+            let path = std::env::temp_dir().join(format!("solidcraft-variants-{}-{}-{shot}-{variant}.png", std::process::id(), job.session));
+            s.execute("render.export", &json!({"job":job,"path":path})).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), png);
+            std::fs::remove_file(path).unwrap();
+            images.push(png);
+            let status = s.execute("render.status", &json!({"job":job})).unwrap();
+            assert_eq!(status["progress"]["phase"], "completed");
+        }
+    }
+    for left in [0, 2] {
+        let pair = json!({"left":left,"right":left+1});
+        assert_eq!(s.execute("render.compare", &pair).unwrap(), pair);
+    }
+    assert_eq!(s.doc, saved);
+    assert_eq!(s.undo.len(), undo);
+    let stale = s.revision;
+    s.execute("material.assign", &json!({"bodies":["Panel"],"material":"Steel"})).unwrap();
+    assert!(s.execute("render.variant.edit", &json!({"name":"Blue","edit":paint,"expected_revision":stale})).is_err());
+    let loaded = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
+    let mut s = Session::opened(loaded, None);
+    assert_eq!(s.doc.render, saved.render);
+    let scene = crate::product_scene::extract(&s).unwrap();
+    assert_eq!(scene.meshes[0].color, [158, 164, 172]);
+    let capture = |s: &Session| {
+        let mut captured = scene.clone();
+        let rows = &s.doc.render.variants["Blue"].finishes;
+        super::render::variants::apply(s, &mut captured, rows, "render.start").unwrap();
+        captured
+    };
+    let blue = capture(&s);
+    assert_eq!(blue.meshes[1].color, [0, 0, 245]);
+    assert_eq!(blue.meshes[0].color, scene.meshes[0].color);
+    assert!(!blue.meshes[1].faces.is_empty());
+    assert_eq!(blue.meshes[1].faces, scene.meshes[1].faces);
+    let mut repaint = paint;
+    repaint["keep_faces"] = json!(false);
+    variant_edit(&mut s, "Blue", repaint).unwrap();
+    assert!(capture(&s).meshes[1].faces.is_empty());
+    variant_edit(&mut s, "Blue", json!({"op":"reset"})).unwrap();
+    assert_eq!(capture(&s).meshes[1].color, [158, 164, 172]);
+    assert_eq!(capture(&s).meshes[1].faces, scene.meshes[1].faces);
+    assert_eq!(s.doc.render.variants["Blue"].shots.len(), 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(capture(&s).meshes[1].color, [0, 0, 245]);
+}
+
+#[cfg(test)]
+#[test]
+fn finish_variants_refuse_missing_ambiguous_and_stale_bindings_before_dispatch() {
+    let mut s = batch_fixture(1);
+    s.execute("solid.box", &json!({"body_name":"Panel","length":10,"width":5,"height":2})).unwrap();
+    let row = s.execute("render.scene", &json!({})).unwrap()["bodies"][0].clone();
+    variant_edit(&mut s, "A", json!({"op":"create"})).unwrap();
+    variant_edit(&mut s, "A", json!({"op":"assign","shots":["Shot 00"]})).unwrap();
+    let paint =
+        json!({"op":"paint","target":row["stable_target"],"body":"Panel","finish":"Matte","color":[80,90,100],"pbr":[0.0,0.6,1.5],"keep_faces":true});
+    variant_edit(&mut s, "A", paint.clone()).unwrap();
+    let saved = s.doc.clone();
+    for (field, wrong) in [("body", json!("different")), ("pbr", json!([2, 0, 1.5])), ("finish", json!(""))] {
+        let mut changed = paint.clone();
+        changed[field] = wrong;
+        assert!(variant_edit(&mut s, "A", changed).is_err());
+    }
+    for op in [json!({"op":"create"}), json!({"op":"assign","shots":["bad"]}), json!({"op":"assign","shots":["Shot 00","Shot 00"]})] {
+        assert!(variant_edit(&mut s, "A", op).is_err());
+    }
+    assert_eq!(s.doc, saved);
+    let mut scene = crate::product_scene::extract(&s).unwrap();
+    let rows = &saved.render.variants["A"].finishes;
+    scene.meshes.push(scene.meshes[0].clone());
+    assert!(super::render::variants::resolve(&s, &scene, rows, "render.batch").is_err());
+    scene.meshes.clear();
+    assert!(super::render::variants::resolve(&s, &scene, rows, "render.batch").is_err());
+    s.execute("render.shot.rename", &json!({"name":"Shot 00","new_name":"Front","expected_revision":s.revision})).unwrap();
+    assert_eq!(s.doc.render.variants["A"].shots, ["Front"]);
+    let mut bad = serde_json::to_value(&*s.doc.render).unwrap();
+    bad["variants"]["A"]["finishes"][0]["target"]["feature"] = json!(999999);
+    s.doc_mut().render = std::sync::Arc::new(serde_json::from_value(bad).unwrap());
+    assert!(s.execute("render.batch", &json!({"finish_variants":true})).is_err());
+    assert!(s.render_queue_state().job.is_none());
+    variant_edit(&mut s, "A", json!({"op":"reset"})).unwrap();
+    s.execute("render.shot.remove", &json!({"name":"Front","expected_revision":s.revision})).unwrap();
+    assert!(s.doc.render.variants["A"].shots.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn finish_variants_lock_shot_settings_and_require_an_unambiguous_batch() {
+    let mut s = batch_fixture(2);
+    s.execute("solid.box", &json!({"body_name":"Body","length":1,"width":2,"height":3})).unwrap();
+    s.execute("render.settings.set", &json!({"name":"Shot 01","set":{"exposure_ev":1.25}})).unwrap();
+    let target = s.execute("render.scene", &json!({})).unwrap()["bodies"][0]["stable_target"].clone();
+    let batch = json!({"finish_variants":true});
+    variant_edit(&mut s, "Design", json!({"op":"create"})).unwrap();
+    assert!(s.execute("render.batch", &batch).is_err());
+    variant_edit(&mut s, "Design", json!({"op":"assign","shots":["Shot 00","Shot 01"]})).unwrap();
+    variant_edit(&mut s, "Matte", json!({"op":"duplicate","source":"Design"})).unwrap();
+    variant_edit(&mut s, "Matte", json!({"op":"paint","target":target,"body":"Body","finish":"Grey","color":[90,91,92],"keep_faces":true})).unwrap();
+    let saved = s.doc.clone();
+    let revision = s.revision;
+    let list = s.execute("render.variant.list", &json!({})).unwrap();
+    assert_eq!(list["variants"], serde_json::to_value(&saved.render.variants).unwrap());
+    assert_eq!(s.revision, revision);
+    for input in [json!({"finish_variants":true,"request":{}}), json!({"finish_variants":true,"saved_settings":true})] {
+        assert!(s.execute("render.batch", &input).is_err());
+    }
+    let expanded = variant_shots(&s, &batch).unwrap().unwrap();
+    assert_eq!(expanded.len(), 4);
+    for (name, shot) in &saved.render.setups {
+        let design = &expanded[&format!("{name} · Design")];
+        let mut matte = expanded[&format!("{name} · Matte")].clone();
+        assert_eq!(matte.finishes, saved.render.variants["Matte"].finishes);
+        matte.finishes.clear();
+        assert_eq!(&matte, design);
+        assert_eq!(design, shot);
+    }
+    variant_edit(&mut s, "Matte", json!({"op":"inherit","target":target})).unwrap();
+    assert!(s.doc.render.variants["Matte"].finishes.is_empty());
+    assert_eq!(expanded["Shot 00 · Matte"].finishes.len(), 1);
+    variant_edit(&mut s, "Matte", json!({"op":"delete"})).unwrap();
+    assert!(!s.doc.render.variants.contains_key("Matte"));
+    for i in 1..=16 {
+        variant_edit(&mut s, &format!("Set {i}"), json!({"op":"duplicate","source":"Design"})).unwrap();
+    }
+    assert!(s.execute("render.batch", &batch).is_err());
+    assert!(s.render_queue_state().job.is_none());
 }

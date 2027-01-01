@@ -886,6 +886,43 @@ mod displayed_result_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn finish_variants_native_queue_counts_assignments_and_keeps_the_second_finish() {
+        use crate::render_preparation::batch;
+        use solidcraft_render::job::{CancelToken, CpuHost};
+        let mut s = crate::Session::default();
+        s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
+        s.execute("solid.box", &json!({"body_name":"Part","length":20,"width":20,"height":10})).unwrap();
+        s.execute("render.camera.fit", &json!({})).unwrap();
+        s.execute("render.settings.set", &json!({"name":"Front","set":{"width":48,"height":48,"camera":s.render_camera}})).unwrap();
+        let target = s.execute("render.scene", &json!({})).unwrap()["bodies"][0]["stable_target"].clone();
+        for (name, edit) in [
+            ("Bare", json!({"op":"create"})),
+            ("Bare", json!({"op":"assign","shots":["Front"]})),
+            ("Paint", json!({"op":"duplicate","source":"Bare"})),
+            ("Paint", json!({"op":"paint","body":"Part","target":target,"finish":"Blue","color":[0,0,245],"keep_faces":true})),
+        ] {
+            s.execute("render.variant.edit", &json!({"name":name,"edit":edit,"expected_revision":s.revision})).unwrap();
+        }
+        let host = s.render_job_host().unwrap().clone();
+        let (plan, first) = first_native_plan(&mut s, json!({"finish_variants":true}));
+        assert_eq!(s.render_queue_state().shot.as_deref(), Some("Front · Bare"));
+        let first = s.render_job_handle(first).unwrap();
+        while host.pump(4096).unwrap() {}
+        let bare = first.frame().unwrap().unwrap();
+        let claim = batch::claim_next(&mut s, &mut Some(plan), CancelToken::default()).unwrap().unwrap();
+        native_batch_roundtrip(claim, |prepared| {
+            batch::finish_retained(&mut s, prepared).unwrap();
+            assert!(batch::take_plan(prepared).unwrap().is_none());
+        });
+        let queue = s.render_queue_state();
+        assert_eq!(queue.shot.as_deref(), Some("Front · Paint"));
+        let last = s.render_job_handle(queue.job.unwrap()).unwrap();
+        while host.pump(4096).unwrap() {}
+        assert_ne!(bare.png(), last.frame().unwrap().unwrap().png());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn native_batch_saved_settings_oversized_second_shot_retires_plan_and_keeps_first_result() {
         use crate::render_preparation::batch;
         use solidcraft_render::{EXPERIMENTAL_WAVEFRONT_V2_ID, ExecutorId, ProductScene, RenderFeature, RenderMode, job};

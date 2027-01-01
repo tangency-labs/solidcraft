@@ -72,6 +72,9 @@ pub struct BatchParams {
     /// Use each shot's own saved GPU path setup on Penumbra. Cannot be combined with request.
     #[serde(default)]
     pub saved_settings: bool,
+    /// Queue each assigned shot and finish with the shot's saved camera and lighting.
+    #[serde(default)]
+    pub finish_variants: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

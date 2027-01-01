@@ -2683,8 +2683,7 @@ fn appearance_inspector_shared_picker_has_no_outer_hex_editor_and_keeps_mixed_va
     assert_eq!(h.app.session.undo.len(), undo + 1, "accepting the first colour still sets mixed targets once");
 }
 
-#[test]
-fn appearance_inspector_component_and_face_overrides_remove_to_material_from_real_controls() {
+fn appearance_inspector_with_face_body_and_component_looks() -> Harness {
     use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = Harness::new();
@@ -2712,6 +2711,122 @@ fn appearance_inspector_component_and_face_overrides_remove_to_material_from_rea
     h.frames(2);
     h.step(&json!({"click":{"handle":"render:stage:look"}})).unwrap();
     assert_eq!(selected_editor(&h.app), Editor::Appearance);
+    h
+}
+
+#[test]
+fn appearance_inspector_material_and_variant_review() {
+    let mut h = appearance_inspector_with_face_body_and_component_looks();
+    h.step(&json!({"click":{"handle":"render:appearance:chain-menu"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:appearance:chain:material"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Steel").is_some());
+    appearance_inspector_capture(&mut h, "material-source");
+}
+
+#[test]
+fn appearance_inspector_creates_a_variant_without_painting_the_design() {
+    let mut h = appearance_inspector_with_face_body_and_component_looks();
+    h.call("ui.resize", json!({"width":1440,"height":1350}));
+    h.app.run("render.settings.set", json!({"name":"Front","set":{"width":128,"height":96}})).unwrap();
+    h.frames(3);
+    assert_eq!(selected_editor(&h.app), Editor::Appearance);
+    let click = |h: &mut Harness, handle: &str| {
+        assert!(crate::scenario::rect_of(handle).is_some(), "missing {handle} in the appearance inspector");
+        let rect = reveal_inspector_target(h, handle);
+        let footer = crate::scenario::rect_of("render:appearance-footer").unwrap();
+        assert!(rect.center().y < footer.top(), "{handle} is behind the pinned footer");
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        h.frames(3);
+    };
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let section = format!("dialog:section:{}", h.app.tr_by_id("render.finish_variants"));
+    let create = format!("dialog:action:{}", h.app.tr_by_id("render.create_variant"));
+    for handle in [&section[..], "render:variant:name"] {
+        click(&mut h, handle);
+    }
+    h.step(&json!({"text":"Painted"})).unwrap();
+    h.frames(2);
+    click(&mut h, &create);
+    assert!(h.app.session.doc.render.variants["Painted"].finishes.is_empty());
+    assert_eq!(h.app.session.doc.materials, before.materials);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    for handle in ["render:variant:shot:Front", "render:variant:review", "render:variant:finish"] {
+        click(&mut h, handle);
+    }
+    let looks = crate::dialogs_appearance::replacement_library(&mut h.app);
+    let first = looks.iter().position(|l| l.opacity == 1.0 && l.emissive.is_none()).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:list:render:variant:paint:{first}")}})).unwrap();
+    h.frames(3);
+    let variant = &h.app.session.doc.render.variants["Painted"];
+    assert_eq!(variant.shots, ["Front"]);
+    assert_eq!(variant.finishes[0].name, looks[first].name);
+    assert!(variant.finishes[0].keep_faces);
+    assert_eq!(h.app.session.doc.materials, before.materials);
+    assert_eq!(h.app.session.doc.render.setups, before.render.setups);
+    let reset = format!("dialog:action:{}", h.app.tr_by_id("render.reset_variant"));
+    // Capture while the reviewed variant is still selected. Undo rebuilds the inspector.
+    if std::env::var_os("SOLIDCRAFT_INSPECTOR_EVIDENCE").is_some() {
+        appearance_inspector_capture_at(&mut h, "finish-variants", 1350.0);
+        h.frames(3);
+    }
+    click(&mut h, &reset);
+    assert!(h.app.session.doc.render.variants["Painted"].finishes.is_empty());
+    assert_eq!(h.app.session.undo.len(), undo + 4);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.render.variants["Painted"].finishes.len(), 1);
+    for _ in 0..3 {
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+    assert_eq!(*h.app.session.doc, *before);
+}
+
+#[test]
+fn appearance_inspector_material_shows_where_replace_will_apply() {
+    use super::selection_appearance::{chains, targets};
+
+    for (mode, label, index) in [
+        ("render.pick_face", "render.inspector_this_face", 0),
+        ("render.pick_body", "render.inspector_this_body", 1),
+        ("render.pick_component", "render.inspector_this_component", 2),
+    ] {
+        let mut h = appearance_inspector_with_face_body_and_component_looks();
+        let face = targets(&h.app, ui_kit::LookStep::Face);
+        h.step(&json!({"click":{"handle":format!("dialog::{}", h.app.tr_by_id(mode))}})).unwrap();
+        h.frames(3);
+        let before = h.app.session.doc.clone();
+        let undo = h.app.session.undo.len();
+        let mass = h.app.run("component.properties", json!({})).unwrap();
+        h.step(&json!({"click":{"handle":"render:appearance:chain-menu"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:appearance:chain:material"}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("Steel").is_some());
+        let scope = format!("dialog:{}:{}", h.app.tr_by_id("render.inspector_applies_to"), h.app.tr_by_id(label));
+        assert!(crate::scenario::rect_of(&scope).is_some(), "missing {scope}");
+        assert_eq!(*h.app.session.doc, *before);
+        assert_eq!(h.app.session.undo.len(), undo);
+
+        h.step(&json!({"click":{"handle":"render:appearance:preview:replace"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog: search"}})).unwrap();
+        h.step(&json!({"text":"ABS - White"})).unwrap();
+        let white = crate::dialogs_appearance::replacement_library(&mut h.app).iter().position(|look| look.name == "ABS - White").unwrap();
+        h.step(&json!({"click":{"handle":format!("render:appearance:replace:{white}")}})).unwrap();
+        let chain = chains(&mut h.app, &face).unwrap();
+        let mut expected = ["Copper", "ABS - Red", "ABS - Blue", "Steel"];
+        expected[index] = "ABS - White";
+        assert_eq!(chain[0].each_ref().map(|look| look.as_ref().unwrap().name.as_str()), expected, "{mode}");
+        assert_eq!(h.app.session.doc.materials, before.materials);
+        assert_eq!(h.app.run("component.properties", json!({})).unwrap(), mass);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(*h.app.session.doc, *before);
+    }
+}
+
+#[test]
+fn appearance_inspector_component_and_face_overrides_remove_to_material_from_real_controls() {
+    let mut h = appearance_inspector_with_face_body_and_component_looks();
     let mass = h.app.run("component.properties", json!({})).unwrap();
     for (step, name) in [("face", "Copper"), ("body", "ABS - Red"), ("component", "ABS - Blue"), ("material", "Steel")] {
         let before = h.app.session.doc.to_json();
@@ -2743,6 +2858,10 @@ fn appearance_inspector_component_and_face_overrides_remove_to_material_from_rea
 
 // Opt-in evidence from the actual application UI, without requiring a window server.
 fn appearance_inspector_capture(h: &mut Harness, name: &str) {
+    appearance_inspector_capture_at(h, name, 900.0);
+}
+
+fn appearance_inspector_capture_at(h: &mut Harness, name: &str, height: f32) {
     let Some(dir) = std::env::var_os("SOLIDCRAFT_INSPECTOR_EVIDENCE") else { return };
     std::fs::create_dir_all(&dir).unwrap();
     for dark in [false, true] {
@@ -2762,7 +2881,7 @@ fn appearance_inspector_capture(h: &mut Harness, name: &str) {
         for frame in 0..10 {
             let mut output = ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, height))),
                     time: Some(start + (frame + 1) as f64 / 10.0),
                     focused: true,
                     ..Default::default()
