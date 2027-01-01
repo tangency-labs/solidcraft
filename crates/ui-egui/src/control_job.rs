@@ -2630,6 +2630,7 @@ impl SolveApp {
                         let before = self.session.doc.clone();
                         // Move the redo stack instead of cloning the whole history on the window thread.
                         let redo = std::mem::take(&mut self.session.redo);
+                        let undoes = prepared.undoes_own_step();
                         let chat_turn = job.req.chat_turn.as_ref();
                         let replies = crate::agent_chat::with_tool_request(self, chat_turn, |app| app.session.accept_commands(prepared));
                         // A read or a failed run leaves this design's document as it was, so the
@@ -2639,6 +2640,9 @@ impl SolveApp {
                         if replies.is_ok() && !Arc::ptr_eq(&before, &self.session.doc) {
                             if !crate::plugin_menu::is_panel_run(self, job.req.serial) {
                                 self.home.open = false;
+                            }
+                            if undoes {
+                                self.session.put_back_redo(redo);
                             }
                         } else {
                             self.session.redo = redo;
@@ -3096,6 +3100,7 @@ impl SolveApp {
                             .and_then(|prepared| {
                                 let before = slot.session.doc.clone();
                                 let redo = std::mem::take(&mut slot.session.redo);
+                                let undoes = prepared.undoes_own_step();
                                 let chat_turn = job.req.chat_turn.as_ref();
                                 let chat = shared_chat.as_deref_mut().filter(|_| chat_turn.is_some()).unwrap_or(&mut slot.agent_chat);
                                 let replies = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, chat_turn, |session| {
@@ -3103,6 +3108,8 @@ impl SolveApp {
                                 });
                                 if replies.is_err() || Arc::ptr_eq(&before, &slot.session.doc) {
                                     slot.session.redo = redo;
+                                } else if undoes {
+                                    slot.session.put_back_redo(redo);
                                 }
                                 replies.map_err(|error| {
                                     plugin_refusal = plugin_error_value(&error);
@@ -5440,6 +5447,144 @@ impl SolveApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn plugin_own_undo_uses_live_worker_history_and_refuses_a_user_step() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("own-undo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |command: &str| {
+            let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+            let source = include_str!("plugin_menu_fixture.wat")
+                .replace("PLUGIN_PACKAGE", package)
+                .replace("PLUGIN_VERSION", version)
+                .replace("i32.const 9", &format!("i32.const {}", command.len()))
+                .replace("solid.box", command);
+            std::fs::write(dir.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            std::fs::write(
+                dir.join("plugin.json"),
+                json!({
+                    "id":"own-undo", "name":"Own Undo", "version":"1",
+                    "capabilities":["commands@0.1", "undo-own@0.1"],
+                    "runtime":{"module":"plugin.wasm", "commands":["solid.box", "plugin.undo_own"],
+                        "entries":[{"name":"run", "effect":"edit", "input_schema":{"type":"object"}}]}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let invoke = |h: &mut crate::scenario::Harness, params: Value| {
+            let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+            let (req, reply) = ControlRequest::new(
+                "engine.execute",
+                json!({"command":"plugin.run", "params":{
+                    "path":dir, "approval":inspected["approval"], "entry":"run", "params":params
+                }}),
+            );
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            reply.try_recv().unwrap()
+        };
+        let dims = json!({"length":10,"width":10,"height":10});
+        h.app.run("solid.box", dims.clone()).unwrap();
+        let user_doc = h.app.session.doc.clone();
+        write("solid.box");
+        assert_eq!(invoke(&mut h, dims.clone())["ok"], true);
+        let plugin_doc = h.app.session.doc.clone();
+        // A step of the user's, undone before: Redo brings back both, the plugin's first.
+        h.app.run("solid.box", dims.clone()).unwrap();
+        let later_doc = h.app.session.doc.clone();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, plugin_doc);
+        write("plugin.undo_own");
+        let reply = invoke(&mut h, json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.session.doc, user_doc);
+        assert_eq!(h.app.session.undo.len(), 1);
+        assert_eq!(h.app.session.redo.len(), 2);
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, plugin_doc);
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, later_doc);
+        let before = h.app.session.doc.clone();
+        let reply = invoke(&mut h, json!({}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply["error"].to_string().contains("the latest step does not belong to this plugin"), "{reply}");
+        assert_eq!(h.app.session.doc, before);
+        assert_eq!(h.app.session.undo.len(), 3);
+    }
+
+    /// An entry that undoes its step and writes into its panel in the same run: the panel shows it
+    /// with the undo, and keeps what it had when the undo is refused.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn plugin_own_undo_takes_the_panel_data_of_its_run() {
+        use solidcraft_engine::plugin::ui::UiValue;
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("own-undo");
+        std::fs::create_dir_all(&dir).unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
+        let write = |command: &str, args: &str, state: &str| {
+            let manifest = json!({"id":"own-undo","name":"Own Undo","version":"1","capabilities":["commands@0.2","ui@0.1","undo-own@0.1"],"runtime":{
+                "module":"plugin.wasm","commands":["solid.box","plugin.undo_own"],
+                "limits":{"fuel":1000000,"memory_mib":2,"deadline_ms":5000},
+                "entries":[{"name":"make","effect":"edit","input_schema":{"type":"object","properties":{
+                    "panel":{"type":"string"},"event":{"type":"string"},"path":{"type":"string"},"row":{"type":["string","null"]},"value":{"type":["object","string","null"]}
+                }}}],
+                "ui":{"ui_version":1,"panels":[{"id":"jobs","title":"Jobs","zones":["bottom"],"layout":{"root":0,"nodes":[{"widget":{"table":{
+                    "bind":"/jobs","row_id":"id","columns":[{"key":"state","label":"state","unit":null}],"select":"single","on_select":"make","on_edit":"make"
+                }}}]}}],"workspaces":[]}
+            }});
+            let (package, version) = solidcraft_engine::plugin::API.split_once('@').unwrap();
+            let source = include_str!("../../craft-plugin-wasm/src/ui_fixture.wat")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("__COMMAND__", command)
+                .replace("__COMMAND_LEN__", &command.len().to_string())
+                .replace("__ARGS__", &args.replace('"', "\\\""))
+                .replace("__ARGS_LEN__", &args.len().to_string())
+                .replace("\"ready\"", &format!("\"{state}\""));
+            std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+            std::fs::write(dir.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        };
+        let invoke = |h: &mut crate::scenario::Harness| {
+            let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+            let params = json!({"path":dir, "approval":inspected["approval"], "entry":"make", "params":{}});
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command":"plugin.run", "params":params}));
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            reply.try_recv().unwrap()
+        };
+        let state = |h: &crate::scenario::Harness| {
+            let panels = h.app.session.plugin_panels();
+            let mut data = panels.iter().find(|p| p.plugin == "own-undo")?.data.clone();
+            // The window shows what a run wrote from its next frame on; no frame is drawn here.
+            data.merge_frame();
+            data.get("/jobs/0/state").cloned()
+        };
+        let dims = json!({"length":10,"width":10,"height":10});
+        let empty = h.app.session.doc.clone();
+        write("solid.box", &dims.to_string(), "built");
+        let reply = invoke(&mut h);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(state(&h), Some(UiValue::Text("built".into())));
+        write("plugin.undo_own", "{}", "again");
+        let reply = invoke(&mut h);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.session.doc, empty);
+        assert_eq!(state(&h), Some(UiValue::Text("again".into())));
+        // The newest step is the user's now: nothing of the run is kept.
+        h.app.run("solid.box", dims).unwrap();
+        write("plugin.undo_own", "{}", "never");
+        let reply = invoke(&mut h);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_ne!(state(&h), Some(UiValue::Text("never".into())));
+    }
 
     /// A background tab's dry run follows the preferences changed since the tab's last command.
     #[test]

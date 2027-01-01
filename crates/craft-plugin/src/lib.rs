@@ -216,26 +216,39 @@ fn exhausted(limit: &str, allowed: u64) -> String {
     }
 }
 
+/// A capability name, supported version, and the WIT interfaces it grants.
+pub type CapabilityDefinition = (&'static str, (u32, u32), &'static [&'static str]);
+
 /// The capabilities this host serves, as name and `major.minor`. Each is a set of WIT interfaces
 /// a plugin names in its manifest's `capabilities` list. While a major version is 0, a minor
 /// version may break the one before it, so 0.x matches only the same minor.
-pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
-    ("commands", (0, 2)),
-    ("design", (0, 1)),
-    ("dialog", (0, 1)),
-    ("evaluate", (0, 2)),
-    ("folders", (0, 1)),
-    ("formats", (0, 2)),
-    ("forms", (0, 1)),
-    ("host", (0, 1)),
-    ("panel-on-show", (0, 1)),
-    ("screen", (0, 1)),
-    ("shaders", (0, 2)),
-    ("storage", (0, 1)),
-    ("themes", (0, 1)),
-    ("ui", (0, 1)),
-    ("user-storage", (0, 1)),
-    ("view", (0, 1)),
+/// Add each new capability and its interface membership here. Older supported minors
+/// share the same membership; capability versions are independent of WIT package versions.
+pub const CAPABILITIES: &[CapabilityDefinition] = &[
+    // Only a manifest uses it: a pattern in `runtime.commands`.
+    ("command-namespaces", (0, 1), &[]),
+    ("commands", (0, 2), &["commands", "entry"]),
+    // `design`, where an importer writes its result, comes with the importer and is no capability.
+    ("design", (0, 1), &["design-state"]),
+    ("dialog", (0, 1), &["dialog-provider"]),
+    ("evaluate", (0, 2), &["evaluate"]),
+    ("folders", (0, 1), &["folders"]),
+    ("formats", (0, 2), &["source", "importer", "formats-provider"]),
+    ("forms", (0, 1), &["forms"]),
+    ("host", (0, 1), &["capabilities", "grants", "limits"]),
+    // Only a manifest uses it: a panel's `on_show`.
+    ("panel-on-show", (0, 1), &[]),
+    ("screen", (0, 1), &["screen-provider"]),
+    ("shaders", (0, 2), &[]),
+    ("storage", (0, 1), &["storage"]),
+    ("themes", (0, 1), &[]),
+    ("timer", (0, 1), &["timer"]),
+    ("ui", (0, 1), &["ui", "ui-provider", "ui-v2", "ui-provider-v2"]),
+    // Its command, `plugin.undo_own`, comes through `commands`.
+    ("undo-own", (0, 1), &[]),
+    ("user-storage", (0, 1), &["user-storage"]),
+    // Only a manifest uses it: a listener on `view.changed`.
+    ("view", (0, 1), &[]),
 ];
 /// Older versions of [`CAPABILITIES`] the host still serves: plugins built against
 /// `craft:plugin@0.1.0` ([`WIT_0_1`]) run unchanged.
@@ -260,6 +273,28 @@ pub fn capability_version(text: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// Interfaces granted by a capability, including requests for a newer unsupported minor.
+/// Unknown capabilities grant no interfaces: their spelling cannot authorise arbitrary imports.
+pub fn capability_interfaces(capability: &str) -> &'static [&'static str] {
+    let Some((name, version)) = capability.split_once('@') else { return &[] };
+    if capability_version(version).is_none() {
+        return &[];
+    }
+    CAPABILITIES.iter().find(|(known, _, _)| *known == name).map_or(&[], |(_, _, interfaces)| *interfaces)
+}
+
+/// The unavailable optional capability that `command` belongs to, when a call of it is answered
+/// "not supported by this app". The `storage.` commands belong to their capability. Any other
+/// command the app has is an ordinary command, even one that begins with a capability's name
+/// (`ui.palette`): `app_has` says whether the app has it.
+pub fn unavailable_optional_command<'a>(optional: &'a [String], command: &str, app_has: impl FnOnce() -> bool) -> Option<&'a str> {
+    let (interface, _) = command.split_once('.')?;
+    let capability = optional.iter().find(|capability| {
+        capability_interfaces(capability).contains(&interface) && check_capabilities(std::slice::from_ref(*capability), "the host").is_err()
+    })?;
+    (interface == "storage" || !app_has()).then_some(capability.as_str())
+}
+
 /// Checks a manifest's `capabilities` against [`CAPABILITIES`]. `app` names the host in the
 /// refusal ("update SolidCraft or the plugin").
 pub fn check_capabilities(requested: &[String], app: &str) -> Result<()> {
@@ -267,7 +302,7 @@ pub fn check_capabilities(requested: &[String], app: &str) -> Result<()> {
     for capability in requested {
         let (name, (major, minor)) = parse_capability(capability, "capabilities")?;
         let unsupported = |reason: String| HostError::UnsupportedCapability { capability: capability.clone(), reason };
-        let Some((_, (have_major, have_minor))) = CAPABILITIES.iter().find(|(known, _)| *known == name) else {
+        let Some((_, (have_major, have_minor), _)) = CAPABILITIES.iter().find(|(known, _, _)| *known == name) else {
             return Err(unsupported(format!("needs {name} {major}.{minor}, which this version of {app} does not have; update {app} or the plugin")));
         };
         let (have_major, have_minor) = (*have_major, *have_minor);
@@ -409,6 +444,11 @@ impl FileGrant {
 /// An importer with user storage leaves its transaction pending after conversion; the app
 /// commits only when it accepts the validated design, or discards it on failure.
 pub trait PluginHost {
+    /// Path-free permissions of the authenticated caller. Existing hosts may refuse.
+    fn own_grants(&mut self) -> Result<Value> {
+        Err(HostError::PermissionDenied { permission: "grant query is unavailable".into() })
+    }
+
     /// Host-side notification of importer preparation and conversion. Not a guest capability.
     fn importer_stage(&mut self, _plugin: &str, _preparing: bool) {}
 
@@ -416,6 +456,16 @@ pub trait PluginHost {
     /// returned valid JSON and before the transaction commits. Not a guest capability; hosts
     /// that do not report it need not implement it.
     fn run_usage(&mut self, _usage: RunUsage) {}
+
+    /// Schedule an entry while this plugin's panel is open. The host owns its lifetime.
+    fn schedule_timer(&mut self, _ms: u64, _entry: &str, _repeating: bool) -> Result<()> {
+        Err(HostError::PermissionDenied { permission: "timers require an open plugin panel".into() })
+    }
+
+    /// Stop this plugin's timer for an entry; an entry without one is fine.
+    fn cancel_timer(&mut self, _entry: &str) -> Result<()> {
+        Err(HostError::PermissionDenied { permission: "timers require an open plugin panel".into() })
+    }
 
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
@@ -1051,8 +1101,15 @@ pub struct RuntimeManifest {
     /// Opt-in notifications, under capability `design@0.1`. Missing for existing packages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<Listener>,
-    /// Exact app command ids, intersected with the app catalog by the runtime.
+    /// Exact app command IDs or namespace patterns expanded by the app at install.
     pub commands: BTreeSet<String>,
+    /// Host-resolved pattern coverage for install review; never a package field.
+    #[serde(skip)]
+    pub command_patterns: BTreeMap<String, BTreeSet<String>>,
+    /// Host-resolved, as `command_patterns`: commands the patterns match but don't cover, because
+    /// the plugin asks for neither their command group nor their capability.
+    #[serde(skip)]
+    pub commands_left_out: BTreeSet<String>,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -1239,8 +1296,12 @@ impl RuntimeManifest {
                 ));
             }
         }
-        if self.commands.len() > 128 || self.commands.iter().any(|id| !valid_command_name(id)) {
-            return Err(invalid("runtime.commands", "requires at most 128 exact command names"));
+        // The limit is on the list as written. Once the host has expanded the patterns, what they
+        // cover comes from its own command catalog, so each pattern still counts as one item.
+        let by_name = self.commands.iter().filter(|id| !self.command_patterns.values().any(|covered| covered.contains(*id)));
+        let written = self.command_patterns.len() + by_name.count();
+        if written > 128 || self.commands.iter().any(|id| !valid_command_request(id)) {
+            return Err(invalid("runtime.commands", "requires at most 128 exact command names or namespace patterns such as drawing.*"));
         }
         if let Some(ui) = &self.ui {
             if self.is_importer() {
@@ -1574,6 +1635,12 @@ pub fn valid_id(id: &str) -> bool {
 fn valid_command_name(id: &str) -> bool {
     (1..=128).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
+fn valid_command_request(id: &str) -> bool {
+    match id.strip_suffix(".*") {
+        Some(prefix) => id.len() <= 128 && prefix.split('.').all(|segment| !segment.is_empty() && valid_command_name(segment)),
+        None => valid_command_name(id),
+    }
+}
 fn plain(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
 }
@@ -1685,7 +1752,19 @@ pub fn parse_manifest_with_layouts(
         if let Some(capabilities) = value.get("capabilities")
             && let Ok(requested) = serde_json::from_value::<Vec<String>>(capabilities.clone())
         {
+            if requested.iter().any(|capability| capability.starts_with("timer@"))
+                && (value.get("role").and_then(Value::as_str) == Some("background")
+                    || value.get("runtime").and_then(|runtime| runtime.get("role")).and_then(Value::as_str) == Some("background"))
+            {
+                return Err(HostError::UnsupportedCapability {
+                    capability: "timer@0.1".into(),
+                    reason: "background timers are not supported".into(),
+                });
+            }
             check_capabilities(&requested, app)?;
+        }
+        if value.get("runtime").and_then(|runtime| runtime.get("commands")).and_then(Value::as_array).is_some_and(|commands| commands.len() > 128) {
+            return Err(invalid("runtime.commands", "requires at most 128 command names or namespace patterns as written"));
         }
     }
     // Shared field definitions are inlined first; a manifest without them keeps its exact
@@ -1762,6 +1841,11 @@ pub fn parse_manifest_with_layouts(
         }
         runtime.validate()?;
     }
+    if manifest.runtime.as_ref().is_some_and(|runtime| runtime.commands.iter().any(|id| id.ends_with(".*")))
+        && !manifest.capabilities.iter().any(|capability| capability.split('@').next() == Some("command-namespaces"))
+    {
+        return Err(invalid("runtime.commands", "namespace patterns require capability command-namespaces@0.1"));
+    }
     if manifest
         .runtime
         .as_ref()
@@ -1785,6 +1869,12 @@ pub fn parse_manifest_with_layouts(
     check_storage(&manifest)?;
     check_screens(&manifest)?;
     let has_ui = manifest.capabilities.iter().any(|cap| cap.starts_with("ui@"));
+    if granted.iter().any(|capability| capability.starts_with("timer@")) && !has_ui {
+        return Err(HostError::UnsupportedCapability {
+            capability: "timer@0.1".into(),
+            reason: "timers require an open plugin panel; background timers are not supported".into(),
+        });
+    }
     if has_ui && manifest.runtime.as_ref().is_none_or(RuntimeManifest::is_importer) {
         return Err(invalid("capabilities", "ui requires a command plugin runtime"));
     }
