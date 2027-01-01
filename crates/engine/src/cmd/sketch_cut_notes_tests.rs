@@ -667,7 +667,9 @@ fn an_edit_says_which_pieces_a_flange_stands_on() {
         break_at(&mut s, "Outline", "r", [100, 40]);
         run(&mut s, "timeline.edit", json!({"feature": "Lip", "set": {(size): "18"}}));
         assert_eq!(bends(&mut s), [60.0], "{command}");
-        for (edges, want) in [(json!([[100, 20, 0]]), 40.0), (json!([[100, 20, 0], [100, 50, 0]]), 20.0 + 40.0), (json!([[100, 50, 0]]), 20.0)] {
+        // The first is the point the feature has.
+        let one = [([100, 30, 0], 40.0), ([100, 20, 0], 40.0), ([100, 50, 0], 20.0)].map(|(point, want)| (json!([point]), want));
+        for (edges, want) in one.into_iter().chain([(json!([[100, 20, 0], [100, 50, 0]]), 20.0 + 40.0)]) {
             let mut by_edit = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
             run(&mut by_edit, "timeline.edit", json!({"feature": "Lip", "set": {"edges": edges}}));
             assert_eq!(bends(&mut by_edit), [want], "{command} {edges}");

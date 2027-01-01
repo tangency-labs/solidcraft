@@ -3639,13 +3639,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let fresh = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(id), body, nf.component, &points);
         nf.edge_names = sheet_pick_names(&f, &nf.kind, fresh);
     }
-    // Edges sent on the pieces of a side that a Break cut are that side still (#43215).
+    // Edges sent on the pieces of a side that a Break cut are that side still, and a piece without one is no part of it
+    // any more, also where the point sent is the saved one (#43215).
     let on_edges = |kind: &FeatureKind| match kind {
         FeatureKind::SheetFlange { edges, body, .. } => Some((edges.iter().map(|e| e.point).collect::<Vec<_>>(), body.clone())),
         FeatureKind::SheetHem { edges, body, .. } => Some((edges.clone(), body.clone())),
         _ => None,
     };
-    if on_edges(&nf.kind) != on_edges(&f.kind) {
+    if sets_path(set, "edges") || on_edges(&nf.kind) != on_edges(&f.kind) {
         solidcraft_doc::gather_side_pieces(&f, &mut nf.kind, &mut nf.edge_names);
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
