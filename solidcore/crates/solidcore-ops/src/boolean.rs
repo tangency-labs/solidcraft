@@ -71,7 +71,7 @@ use crate::session::{
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
 mod sliver;
-mod touching;
+pub(crate) mod touching;
 
 pub use touching::kept_so_far;
 
