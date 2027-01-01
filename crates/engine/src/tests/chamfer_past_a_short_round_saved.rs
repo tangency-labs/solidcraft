@@ -69,8 +69,8 @@ fn a_chamfer_0_78_0_made_wrong_on_a_round_and_refused_now_opens_as_saved() {
 /// passes under the whole next wall. It is refused now.
 ///
 /// The design opens as saved and the note says so. After Undo the chamfer says why it isn't built, and
-/// the part is the one without it: the block less the outline (its polygon and the arc's segment)
-/// and the hole.
+/// the part is the one without it: the block less the outline (its polygon and the arc's segment,
+/// 20.47 degrees of radius 1.5441) and the hole.
 #[test]
 fn a_chamfer_0_79_0_made_too_small_under_the_next_face_opens_as_saved() {
     let mut s = opened("chamfer-under-the-next-face-0.79.0.sc");
@@ -83,11 +83,5 @@ fn a_chamfer_0_79_0_made_too_small_under_the_next_face_opens_as_saved() {
     assert_eq!(failed(&s), ["Chamfer1"], "{:?}", s.model.results);
     let why = s.model.results.iter().find_map(|r| r.error.as_ref()).map(|e| format!("{e:?}")).unwrap_or_default();
     assert!(why.contains("TooLarge"), "{why}");
-    let bare: [[f64; 2]; 6] = [[0.0, 33.768], [0.4808, 34.0327], [6.0, 35.84], [30.0, 35.84], [30.0, 10.0], [0.0, 10.0]];
-    let twice: f64 = (0..6).map(|i| (bare[i], bare[(i + 1) % 6])).map(|([x, y], [u, v])| u * y - x * v).sum();
-    // the arc through (0, 33.768), (0.2264, 33.9207) and (0.4808, 34.0327)
-    let radius = 1.544_149_134_09;
-    let round = 2.0 * (0.4808_f64.hypot(34.0327 - 33.768) / (2.0 * radius)).asin();
-    let pocket = twice / 2.0 + radius * radius * (round - round.sin()) / 2.0;
-    holds(&mut s, "rebuilt without the chamfer", 15.0 * (50.0 * 55.0 - pocket - 4.0 * PI));
+    holds(&mut s, "rebuilt without the chamfer", 29_710.665_004_297 - 60.0 * PI);
 }

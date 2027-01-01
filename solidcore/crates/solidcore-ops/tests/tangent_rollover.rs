@@ -15518,10 +15518,10 @@ mod round_consumes_small_arc {
         let e = edge_at(&b, [0.0, 33.768, 7.5]);
         let wall = [1.0, 0.0, 0.0];
         let refused = chamfer_sides_facing(&b, &[e], 1.098, ChamferSecond::Distance(2.196), wall);
-        let too_large = refused
-            .as_ref()
-            .is_err_and(|e| matches!(e, Error::TooLarge { .. }) || e.is_no_room());
-        assert!(too_large, "{refused:?}");
+        let Err(Error::NoRoomBecause { kind, why, .. }) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!((kind, why), (FitKind::Distance, RoomReason::BallDoesNotFit));
         check(&b, before);
 
         chamfer_sides_facing(&b, &[e], 2.196, ChamferSecond::Distance(1.098), wall).unwrap();
@@ -15570,8 +15570,9 @@ mod round_consumes_small_arc {
     }
 
     /// A slot in the small arc's face, deeper than the chamfer that takes that face whole, stays open
-    /// in the chamfer's flat: the slot's four walls cut it. It was closed over and what was left of
-    /// it under the flat filled. A slot shallower than the flat goes with the face.
+    /// in the chamfer's flat: the slot's walls and floor cut it. Such a chamfer was refused, or the slot
+    /// closed over and what was left of it under the flat filled. A slot shallower than the flat
+    /// goes with the face.
     #[test]
     fn a_chamfer_past_a_short_arc_keeps_a_slot_in_that_arc_open() {
         fixes();
@@ -15605,6 +15606,56 @@ mod round_consumes_small_arc {
             check(&b, plain - 2.0 * 0.2 * (0.2 * rise) / 2.0);
             assert_eq!(faces_and_edges(&b), (10, 21), "{size}, across the floor");
         }
+    }
+
+    /// A round hole in the large arc's face, where the chamfer's flat takes that face: the hole stays
+    /// open in the flat.
+    #[test]
+    fn a_chamfer_past_a_short_arc_keeps_a_hole_in_the_next_arc_open() {
+        fixes();
+        // down from above at x = 1.5, past the small arc's end at 0.8235, to y = 5
+        let (x, r, floor) = (1.5, 0.5, 5.0);
+        for size in [3.0, 4.0] {
+            let hole = make_cylinder([0.0; 3], r, 20.0 - floor).unwrap();
+            hole.transform(&[
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [x, floor, 3.0, 1.0],
+            ])
+            .unwrap();
+            let b = boolean(part(1.0), hole, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let e = edge_at(&b, [0.0, wall_end(), 1.0]);
+            blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size}: {e}"));
+            let low = wall_end() - size;
+            let t = det::atan2(wall_end() - small_height(), -2.5) - 2.0 * (size / 6.0).asin();
+            let rise = (small_height() + 3.0 * det::sin(t) - low) / (2.5 + 3.0 * det::cos(t));
+            // a cylinder cut off at a slant holds its section times its height at the axis
+            let left = PI * r * r * (low + rise * x - floor);
+            check(&b, volume_after_flat(size, size) - left);
+        }
+    }
+
+    /// A slot's edge rounded beside a hole right through the block: the hole is no blind pocket, and
+    /// the faces it leads to, the block's own, do not cut the round.
+    #[test]
+    fn a_round_beside_a_through_hole_is_not_cut_by_the_block_s_own_faces() {
+        fixes();
+        let block = make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
+        let slot = make_box([10.0, -1.0, 6.0], [5.0, 22.0, 5.0]).unwrap();
+        let hole = make_cylinder([22.0, 10.0, -1.0], 2.0, 12.0).unwrap();
+        let b = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+        let b = boolean(b, hole, BooleanOp::Subtract).unwrap().unwrap();
+        let before = 6000.0 - 400.0 - 40.0 * PI;
+        check(&b, before);
+        let e = edge_at(&b, [15.0, 10.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[1.0], &[], Corners::Filled).unwrap();
+        check(&b, before - 20.0 * (1.0 - PI / 4.0));
+        // the block's four sides and bottom, two tops, the slot's three, the hole and the round
+        assert_eq!(faces_and_edges(&b).0, 12);
     }
 
     /// The same slot under a fillet that takes the small arc's face whole.
