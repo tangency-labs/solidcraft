@@ -31640,6 +31640,313 @@ fn a_pocket_floor_round_whose_corner_runs_past_a_boss_s_seam_builds_like_its_mir
     }
 }
 
+/// solidcraft#35655's fan shroud: the cup the reporter's sketch turns a whole turn about Z (the
+/// outer wall a cone from r 24.308 at z 0 to r 22 at z 33, the inner one from r 15 at z 33 down
+/// to r 10.965 at z 4.291, a 1.5 round into a 3 thick floor), its seam at +X, with the slot
+/// their second sketch cuts through the wall along +X (a 10 wide top, a side of radius 42 and a
+/// bottom of radius 1). `turn` turns the cup about Z before the cut, so the seam lies `turn`
+/// radians from +X.
+fn fan_shroud(turn: f64) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    // the meridian, in the XZ plane
+    let xz = |x: f64, z: f64| [x, 0.0, z];
+    let (floor_c, floor_s) = (xz(9.479844852608805, 4.5), xz(9.479844852501964, 3.0));
+    let inner_foot = xz(10.965246955047837, 4.291240346930534);
+    let meridian = [
+        line(xz(0.0, 0.0), xz(24.30758479413833, 0.0)),
+        line(xz(24.30758479413833, 0.0), xz(22.0, 33.0)),
+        line(xz(22.0, 33.0), xz(15.0, 33.0)),
+        line(xz(15.0, 33.0), inner_foot),
+        // about -Y, angle 0 along +X: from the floor's bottom up into the inner wall
+        Curve::Arc {
+            center: floor_c,
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 1.5,
+            start: -PI / 2.0,
+            end: (inner_foot[2] - floor_c[2]).atan2(inner_foot[0] - floor_c[0]),
+        },
+        line(floor_s, xz(0.0, 3.0)),
+        line(xz(0.0, 3.0), xz(0.0, 0.0)),
+    ];
+    let cup = solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
+        .unwrap();
+    if turn != 0.0 {
+        let spin = solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+        cup.transform(&spin).unwrap();
+    }
+    // the slot, in the YZ plane, its straight sides run on past the top (z 33) to z 36
+    let yz = |y: f64, z: f64| [0.0, y, z];
+    let side = yz(4.614214875444593, 27.48301568697962);
+    let (wide_c, wide_s) = (
+        yz(-37.283475235468025, 30.41278758423292),
+        yz(-1.466530209904025, 8.477736888241212),
+    );
+    let (bottom_c, bottom_s) = (
+        yz(-2.319314615274588, 9.0),
+        yz(-3.316878665534407, 8.930243526306409),
+    );
+    let up = |from: [f64; 3], to: [f64; 3]| {
+        let t = (36.0 - from[2]) / (to[2] - from[2]);
+        yz(from[1] + t * (to[1] - from[1]), 36.0)
+    };
+    let (top_l, top_r) = (up(bottom_s, yz(-5.0, 33.0)), up(side, yz(5.0, 33.0)));
+    // about +X, angle 0 along +Y
+    let angle = |p: [f64; 3], c: [f64; 3]| (p[2] - c[2]).atan2(p[1] - c[1]);
+    let arc = |c: [f64; 3], r: f64, a: [f64; 3], b: [f64; 3]| Curve::Arc {
+        center: c,
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: r,
+        start: angle(a, c),
+        end: angle(b, c),
+    };
+    let profile = [
+        line(top_l, top_r),
+        line(top_r, side),
+        arc(wide_c, 42.0, wide_s, side),
+        arc(bottom_c, 1.0, bottom_s, wide_s),
+        line(bottom_s, top_l),
+    ];
+    let slot = extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        30.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    boolean(cup, slot, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// An allowance for the area of [`fan_shroud`], rounded along its slot: the outer cone,
+/// pi (24.308 + 22) 33.081 = 4813; the inner one, pi (15 + 10.965) 28.996 = 2366; the top,
+/// pi (22^2 - 15^2) = 814; the bottom, pi 24.308^2 = 1856; the floor inside, the round and the
+/// slot's walls are counted as 700 (not computed).
+const FAN_SHROUD_AREA: f64 = 10_550.0;
+
+/// What a blend adds to [`fan_shroud`] on the edges where the slot meets both walls, with the
+/// cup's seam turned `turn` from the slot. The solid is checked.
+fn fan_shroud_slot_blended(turn: f64, kind: Blend, size: f64) -> f64 {
+    // the slot's edges on the inner and outer cone, as the blend picks them
+    let picks = [
+        [13.799, 4.807, 30.241],
+        [12.653, 3.149, 19.046],
+        [11.712, -0.712, 9.76],
+        [12.642, -4.158, 20.965],
+        [11.204, -2.548, 8.026],
+        [21.666, 4.807, 30.242],
+        [22.759, 3.149, 19.046],
+        [23.614, -0.71, 9.764],
+        [23.608, -2.56, 8.029],
+        [22.46, -4.159, 20.967],
+    ];
+    let case = format!(
+        "{kind:?} {size}, the seam {} degrees from the slot",
+        turn.to_degrees()
+    );
+    let b = fan_shroud(turn);
+    let mut edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    // with the seam through the slot, its two cones' seams split the side's two edges
+    let n = if turn == 0.0 { 10 } else { 8 };
+    assert_eq!(edges.len(), n, "{case}: the slot's edges");
+    let before = b.volume(1e-10).unwrap();
+    blend(&b, kind, &edges, &vec![size; n], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{case}: the slot is refused: {e:?}"));
+    assert!(b.is_manifold_solid().unwrap(), "{case}");
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{case}: {report}");
+    b.volume(1e-10).unwrap() - before
+}
+
+/// solidcraft#35655: [`fan_shroud`]'s slot rounded r 2 where it meets both walls, with the
+/// cup's seam through the slot (the slot a copy of a circular pattern that lands on it). The
+/// seam rulings of both cones meet the slot's side of radius 42 3.0 above its tangent join to
+/// the bottom of radius 1, and run down from there beside that 3.0 piece at 28 degrees: a rail
+/// of the piece's round at r from it crosses the seam r cot(28) = 1.9 r from the seam's
+/// vertex, past the piece's other end from r 1.6. It was refused ("Corner Edge Computation
+/// Failure", status 1001; at r 1.8 "the fillet is larger than the faces beside its edges
+/// allow"). The test compares it with the seam turned 45 degrees off the slot: both are valid
+/// solids, their volumes within 4e-5 times [`FAN_SHROUD_AREA`] of each other.
+#[test]
+fn a_slot_round_across_a_revolved_cup_s_seam_builds_like_the_seam_turned_off() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * FAN_SHROUD_AREA;
+    let [off, across] = [PI / 4.0, 0.0].map(|t| fan_shroud_slot_blended(t, Blend::Round, 2.0));
+    assert!(
+        (off - across).abs() <= bound,
+        "the round off the seam added {off}, across it {across}"
+    );
+}
+
+/// solidcraft#35655: the same edges as in the test above, chamfered. With the seam through the
+/// slot each chamfer here was refused ("the largest distance that fits is 1.692 mm"); with the
+/// seam turned 45 degrees off the slot it built. Now both build and add the same volume, within
+/// the bound of the round's test.
+#[test]
+fn a_slot_chamfer_across_a_revolved_cup_s_seam_builds_like_the_seam_turned_off() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * FAN_SHROUD_AREA;
+    for size in [2.0, 3.5] {
+        let [off, across] =
+            [PI / 4.0, 0.0].map(|t| fan_shroud_slot_blended(t, Blend::Chamfer, size));
+        assert!(
+            (off - across).abs() <= bound,
+            "the {size} chamfer off the seam added {off}, across it {across}"
+        );
+    }
+}
+
+/// solidcraft#35892's review: a turned cup (outer radius 22.389, the inner wall a cone, its top
+/// at z 17.423) with a slot along +X whose sides lean, all eight edges of the slot rounded or
+/// chamfered, the cup's seam through the slot. The seam cuts the slot's floor edges into pieces
+/// shorter than the blend. Before #35655 the outer wall's seam was moved off them, the inner
+/// wall's could not be, and the blend was built on the cup as it was; since, both are moved, and
+/// the three larger rounds and the chamfer are refused there. With the seams left where they are
+/// they build. What each round takes off is the reviewer's measurement on main. The chamfer's is
+/// measured on main too, after #38206 (the distance is measured on the cone), and is the same
+/// with the slot turned away from the seam. The cup is turned about -Z, as the app turns a
+/// profile drawn on the XZ plane (towards the sketch's normal, -Y).
+#[test]
+fn a_leaning_slot_across_a_revolved_cup_s_seam_blends_with_the_seam_left() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let ring = |points: &[[f64; 3]]| -> Vec<Curve> {
+        let next = points.iter().cycle().skip(1);
+        points
+            .iter()
+            .zip(next)
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect()
+    };
+    let meridian = ring(&[
+        [0.0, 0.0, 0.0],
+        [22.389, 0.0, 0.0],
+        [22.389, 0.0, 17.423],
+        [18.524, 0.0, 17.423],
+        [17.495, 0.0, 3.0],
+        [0.0, 0.0, 3.0],
+    ]);
+    let profile = ring(&[
+        [0.0, -0.75885, 9.185],
+        [0.0, 1.82124, 9.185],
+        [0.0, 4.30015, 20.423],
+        [0.0, -4.30015, 20.423],
+    ]);
+    let picks = [
+        [22.221944, 2.729928, 13.304488],
+        [22.370443, 0.911375, 9.185],
+        [22.385784, -0.37948, 9.185],
+        [22.294293, -2.057141, 13.30501],
+        [18.024559, 2.729648, 13.303215],
+        [18.113677, -2.056359, 13.302529],
+        [17.93225, -0.37951, 9.185],
+        [17.913074, 0.911799, 9.185],
+    ];
+    for (kind, size, taken) in [
+        (Blend::Round, 1.5255, 21.1614),
+        (Blend::Round, 1.6102, 23.7111),
+        (Blend::Round, 1.695, 26.4258),
+        (Blend::Round, 1.7289, 27.5571),
+        (Blend::Chamfer, 1.5, 49.9155),
+    ] {
+        let cup =
+            solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true)
+                .unwrap();
+        let slot = extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let b = boolean(cup, slot, BooleanOp::Subtract).unwrap().unwrap();
+        let mut edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        assert_eq!(edges.len(), 8, "the slot's edges");
+        let before = b.volume(1e-10).unwrap();
+        assert!(
+            (before - 12574.339).abs() < 1e-3,
+            "the slotted cup: {before}"
+        );
+        blend(&b, kind, &edges, &[size; 8], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} {size}: the slot is refused: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{kind:?} {size}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{kind:?} {size}: {report}");
+        let got = before - b.volume(1e-10).unwrap();
+        assert!(
+            (got - taken).abs() < 1e-3,
+            "{kind:?} {size}: took {got}, not {taken}"
+        );
+    }
+}
+
+/// solidcraft#35892's review: a ring (a torus) with its top cut flat and a notch 0.1 to 0.3
+/// degrees wide across the flat, just past the ring's seam or 100 degrees from it, the flat's
+/// outer edge rounded. The seam goes into the notch, the only gap the edge leaves it, and the
+/// round builds as on main. On an earlier state of #35892 a gap that narrow was none, the seam
+/// stayed beside the notch, and the round was refused.
+///
+/// What the round takes off is the integral over z of the area between the ball's circle and the
+/// ring's, from the height they touch at to the flat, less the notch's strip between the two.
+#[test]
+fn a_notched_ring_s_rim_rounds_with_the_ring_s_seam_beside_the_notch() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    // the ring's radii and the flat's height; the notch's width and depth; the round, and what
+    // it takes off
+    let large = ([29.936, 7.123, 2.306], [0.064, 2.146], 1.965, 128.220_258);
+    let small = (
+        [17.543, 4.704, 3.142_272],
+        [0.091_854_828, 0.754],
+        1.34,
+        9.129_255,
+    );
+    for (([major, minor, flat], [width, depth], r, taken), at) in [
+        (large, 0.0525_f64),
+        (large, 100.0),
+        (small, 0.15),
+        (small, 0.3),
+        (small, 100.0),
+    ] {
+        let case = format!("ring {major}, the notch at {at} degrees");
+        let cut = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+        let above = make_box([-60.0, -60.0, flat], [120.0, 120.0, 20.0]).unwrap();
+        let ring = solidcore_ops::make_torus([0.0; 3], major, minor).unwrap();
+        let low = [major - 1.4 * minor, -0.5 * width, flat - depth];
+        let notch = make_box(low, [2.8 * minor, width, 20.0]).unwrap();
+        let turn = at.to_radians();
+        let spin = solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap();
+        notch.transform(&spin).unwrap();
+        let b = cut(cut(ring, above), notch);
+        // the edge's two pieces: from the seam to the notch, and on from there round to the seam
+        let rim = major + (minor * minor - flat * flat).sqrt();
+        let short = turn - (0.5 * width / rim).asin();
+        let edges = [0.5 * short, turn + PI]
+            .map(|t| nearest_edge(&b, [rim * t.cos(), rim * t.sin(), flat]));
+        assert_ne!(edges[0], edges[1], "{case}: the edge's pieces");
+        let before = b.volume(1e-10).unwrap();
+        blend(&b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: the rim is refused: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{case}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let got = before - b.volume(1e-10).unwrap();
+        assert!(
+            (got - taken).abs() < 1e-5,
+            "{case}: took {got}, not {taken}"
+        );
+    }
+}
+
 /// #23833's plate with its floor loop chamfered 1 along the walls and 0.5 along the floor
 /// (`chamfer_sides`, the first distance along each edge's wall, the face whose outward normal
 /// points least up; for the boss's two pieces, the two faces its seam splits). With the seam at
@@ -43683,10 +43990,10 @@ fn a_round_that_would_lose_a_hole_in_its_band_is_refused() {
 
 /// A boss inside a concave round's band (SCX `concave-band-boss-lost`, solidcraft#33636): a boss
 /// of radius 0.5, height 2 at (20, 12) on the low top of [`stepped_block`], the step's foot
-/// rounded 3 (its band on the low top runs out to y 13). The round made dropped the boss:
-/// refused, naming the boss.
+/// rounded 3 (its band on the low top runs out to y 13). The round used to drop the boss and
+/// was then refused; it now trims on the boss's own wall.
 #[test]
-fn a_concave_round_that_would_lose_a_boss_in_its_band_is_refused() {
+fn a_concave_round_keeps_a_boss_in_its_band() {
     all_fixes();
     let b = solidcore_ops::boolean::boolean(
         stepped_block(),
@@ -43696,13 +44003,183 @@ fn a_concave_round_that_would_lose_a_boss_in_its_band_is_refused() {
     .unwrap()
     .unwrap();
     let foot = edge_at(&b, [5.0, 10.0, 20.0]);
-    refused_for_losing(
-        &b,
-        foot,
-        3.0,
-        blend::BandFeatureKind::Boss,
-        [20.0, 12.0, 20.0],
-    );
+    blend(&b, Blend::Round, &[foot], &[3.0], &[], Corners::Filled).unwrap();
+    // The pin is above the round throughout its footprint. Integrate the fill under its disc
+    // at distance 2 + 0.5 sin(t) from the wall; this overlap is counted only once.
+    let overlap = simpson(-PI / 2.0, PI / 2.0, 4096, |t| {
+        let d = 1.0 - 0.5 * det::sin(t);
+        0.5 * det::cos(t).powi(2) * (3.0 - (9.0 - d * d).sqrt())
+    });
+    let want = 28_000.0 + PI / 2.0 + 40.0 * (1.0 - PI / 4.0) * 9.0 - overlap;
+    assert!((volume(&b) - want).abs() < 1e-5);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The issue's YZ profile, extruded 40 along X. The wall leans to y = -12 cot(theta) at its
+/// top; a pin of radius 1 at (20, -off) stands `height` above the floor (one mm buried).
+fn wall_with_solid_pin(theta: f64, off: f64, height: f64) -> Body {
+    let top = if theta == PI / 2.0 {
+        0.0
+    } else {
+        -12.0 * det::cos(theta) / det::sin(theta)
+    };
+    let profile = [
+        [0.0, -30.0, -10.0],
+        [0.0, 20.0, -10.0],
+        [0.0, 20.0, 12.0],
+        [0.0, top, 12.0],
+        [0.0, 0.0, 0.0],
+        [0.0, -30.0, 0.0],
+    ];
+    let curves: Vec<_> = profile
+        .iter()
+        .zip(profile.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect();
+    let wall = extrude(
+        &curves,
+        [1.0, 0.0, 0.0],
+        40.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    solidcore_ops::boolean::boolean(
+        wall,
+        make_cylinder([20.0, -off, -1.0], 1.0, height + 1.0).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// A radius-4 circle tangent to the floor and wall has centre (d, z) = (q, 4),
+/// q = 4 cot(theta/2). The prism's volume is 40(740 + 72 cot(theta)); the fill is its tangent
+/// triangle less the sector: 40 * 16[cot(theta/2) - (pi-theta)/2]. Over the pin's disc the
+/// remaining height is max(H - 4 + sqrt(16 - (d-q)^2), 0). Substitute d = D + sin(t):
+/// the disc's chord times dd is 2 cos(t)^2 dt. Split at the exact cap/circle intersection,
+/// d = q - sqrt(8H-H^2), so Simpson integrates a smooth function. For these H <= 3 the
+/// square root is >= 1 and the fourth derivative of the integrand is bounded by 13708;
+/// with 4096 intervals Simpson's truncation error is < 8.4e-11 mm^3.
+fn volume_with_solid_pin(theta: f64, off: f64, height: f64) -> f64 {
+    let cot = det::cos(theta / 2.0) / det::sin(theta / 2.0);
+    let q = 4.0 * cot;
+    let crossing = q - (8.0 * height - height * height).sqrt();
+    let first = det::asin((crossing - off).clamp(-1.0, 1.0));
+    let pin = simpson(first, PI / 2.0, 4096, |t| {
+        let u = off + det::sin(t) - q;
+        2.0 * det::cos(t).powi(2) * (height - 4.0 + (16.0 - u * u).sqrt())
+    });
+    40.0 * (740.0 + 72.0 * det::cos(theta) / det::sin(theta))
+        + 640.0 * (cot - (PI - theta) / 2.0)
+        + pin
+}
+
+/// #38756: the pin's own walls and cap bound the round, including a partly covered cap on a
+/// leaning wall. The main case is 29744.93066063192 mm^3. Uniform scaling multiplies volume
+/// by scale^3; a half turn about X puts the same pin under the floor. A radius 0.9 control
+/// clears the footprint. At 2.99 the footprint crosses the rail, so the old merge kept the
+/// pin too; the overlap is integrated only up to the rail at d = r.
+#[test]
+fn concave_rounds_keep_solid_pins_beside_square_and_leaning_walls() {
+    all_fixes();
+    for (degrees, off, height, scale, turned) in [
+        (90.0_f64, 2.0, 3.0, 1.0_f64, false),
+        (90.0, 2.0, 3.0, 2.0, false),
+        (90.0, 2.0, 3.0, 1.0, true),
+        (80.0, 2.0, 3.0, 1.0, false),
+        (90.0, 1.5, 1.0, 1.0, false),
+        (100.0, 2.0, 3.0, 1.0, false),
+        (105.0, 1.5, 1.0, 1.0, false),
+        (80.0, 1.5, 1.0, 1.0, false),
+        (80.0, 1.5, 1.0, 1.0, true),
+    ] {
+        let theta = degrees.to_radians();
+        let b = wall_with_solid_pin(theta, off, height);
+        let sign = if turned { -1.0 } else { 1.0 };
+        b.transform(&[
+            [scale, 0.0, 0.0, 0.0],
+            [0.0, sign * scale, 0.0, 0.0],
+            [0.0, 0.0, sign * scale, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let foot = edge_at(&b, [3.0 * scale, 0.0, 0.0]);
+        let what = format!(
+            "{degrees} degrees, off {off}, height {height}, scale {scale}, turned {turned}"
+        );
+        let made = blend(
+            &b,
+            Blend::Round,
+            &[foot],
+            &[4.0 * scale],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+        .made;
+        // the faces told as the round's: those halfway round it, 4 / sin(theta / 2) - 4 from the
+        // foot along the bisector, on both sides of the pin, and the fill's flat end at each end
+        // of the wall, halfway there
+        let halfway = 4.0 / det::sin(theta / 2.0) - 4.0;
+        let on_round = [(3.0, 1.0), (37.0, 1.0), (0.0, 0.5), (40.0, 0.5)].map(|(x, part)| {
+            let from_foot = halfway * part;
+            [
+                x * scale,
+                -sign * from_foot * det::cos(theta / 2.0) * scale,
+                sign * from_foot * det::sin(theta / 2.0) * scale,
+            ]
+        });
+        let mut round = solidcore_ops::pick::faces(&b, &on_round, 1e-6)
+            .unwrap()
+            .unwrap();
+        round.sort_unstable();
+        round.dedup();
+        assert_eq!(round.len(), 3, "{what}");
+        assert_eq!(made, round, "{what}");
+        let want = volume_with_solid_pin(theta, off, height) * scale.powi(3);
+        let got = b.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() < 1e-5 * scale.powi(3),
+            "{what}: {got} for {want}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        // A point near the pin's far rim is inside its cap; just outside its circle is not.
+        // These lie above the fillet even for the shallow 80-degree case that lost its top.
+        for (x, side) in [
+            (20.0, solidcore_ops::PointClass::Inside),
+            (21.1, solidcore_ops::PointClass::Outside),
+        ] {
+            let p = [
+                x * scale,
+                -sign * (off + 0.9) * scale,
+                sign * (height - 0.05) * scale,
+            ];
+            assert_eq!(b.classify_point(p).unwrap(), side, "{what}: {p:?}");
+        }
+        let (record, _) = b.to_record().unwrap();
+        let read = Body::from_record(&record, true).unwrap().0;
+        assert!(
+            (read.volume(1e-10).unwrap() - want).abs() < 1e-5 * scale.powi(3),
+            "{what}: record round trip"
+        );
+    }
+    for r in [0.9_f64, 2.99] {
+        let b = wall_with_solid_pin(PI / 2.0, 2.0, 3.0);
+        let foot = edge_at(&b, [3.0, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled).unwrap();
+        let last = det::asin((r - 2.0).clamp(-1.0, 1.0));
+        let overlap = simpson(-PI / 2.0, last, 4096, |t| {
+            let u = 2.0 + det::sin(t) - r;
+            2.0 * det::cos(t).powi(2) * (r - (r * r - u * u).sqrt())
+        });
+        let want = 29_600.0 + 40.0 * (1.0 - PI / 4.0) * r * r + 3.0 * PI - overlap;
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-6, "control r {r}: {got} for {want}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    }
 }
 
 /// The part of tangency-labs/solidcraft#38092: a block 30 x 65 x 12 under z 0 with a block
@@ -43979,6 +44456,39 @@ fn a_concave_round_that_would_fill_a_hole_in_its_band_is_refused() {
         blend::BandFeatureKind::Hole,
         [20.0, 12.0, 20.0],
     );
+}
+
+/// A hole right through a rib 4 thick, both of whose feet are rounded in one call: each round covers
+/// one of its mouths, so it is no island in either side of the rib, and the rounds filled it from side
+/// to side. Refused, naming the hole; the application then makes the rounds one after the other, which
+/// keeps the hole, and its own tests check that.
+#[test]
+fn rounds_that_would_fill_a_hole_through_a_rib_between_them_are_refused() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let rib = boolean(
+        make_box([0.0, 0.0, -3.0], [20.0, 24.0, 3.0]).unwrap(),
+        make_box([0.0, 10.0, 0.0], [20.0, 4.0, 9.0]).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let hole = make_box([9.5, 5.0, 1.0], [1.0, 14.0, 1.0]).unwrap();
+    let b = boolean(rib, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let feet = [edge_at(&b, [3.0, 10.0, 0.0]), edge_at(&b, [3.0, 14.0, 0.0])];
+    let before = b.volume(1e-10).unwrap();
+    match blend(&b, Blend::Round, &feet, &[4.0], &[], Corners::Filled) {
+        Err(Error::BandFeatureLost { kind, at }) => {
+            assert_eq!(kind, blend::BandFeatureKind::Hole);
+            assert!(
+                (at[0] - 10.0).abs() < 1e-6 && (at[2] - 1.5).abs() < 1e-6,
+                "{at:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
 }
 
 /// The part of #37977 before its tube: a floor 45 x 40 x 5 under z 0 with a wall 20 high
@@ -44278,9 +44788,8 @@ fn a_concave_chamfer_keeps_a_tube_in_its_band() {
 
 /// #37977: a tube beside a plain hole, both in the band: the hole goes on up through the round
 /// (its circle of radius 0.8, 3 from the wall, takes the floor's 5 and the round over it). A tube
-/// whose foot touches the band's edge (its middle 4.5 from the wall) is not built yet, and a boss
-/// with no hole is still refused: never made without it. One with a hole only as deep as the boss
-/// is kept as a tube is (#38840).
+/// whose foot touches the band's edge (its middle 4.5 from the wall) is not built yet. A solid
+/// boss is kept too, as is one with a hole only as deep as the boss (#38840).
 #[test]
 fn a_round_beside_a_tube_keeps_the_holes_and_loses_no_boss() {
     all_fixes();
@@ -44295,8 +44804,22 @@ fn a_round_beside_a_tube_keeps_the_holes_and_loses_no_boss() {
     };
     let b = cut(wall_and_tube(3.0, 12.0, false), [3.0, 8.0, -8.0], 40.0);
     let foot = edge_at(&b, [0.0, 15.0, 0.0]);
-    blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled).unwrap();
+    let made = blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled)
+        .unwrap()
+        .made;
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the faces told as the round's: the one halfway round it, on both sides of the tube and the
+    // hole, and the fill's flat end at each end of the wall, halfway there
+    let halfway = 6.0 - 6.0 / 2.0_f64.sqrt();
+    let on_round = [(-15.0, 1.0), (15.0, 1.0), (-20.0, 0.5), (20.0, 0.5)]
+        .map(|(y, part)| [halfway * part, y, halfway * part]);
+    let mut round = solidcore_ops::pick::faces(&b, &on_round, 1e-6)
+        .unwrap()
+        .unwrap();
+    round.sort_unstable();
+    round.dedup();
+    assert_eq!(round.len(), 3);
+    assert_eq!(made, round);
     // the hole alone: a tube of no height, less the part with its foot rounded
     let bare = 13_000.0 + (1.0 - PI / 4.0) * 36.0 * 40.0;
     let hole = rounded_beside_a_tube(3.0, 0.0, false) - bare;
@@ -44318,7 +44841,12 @@ fn a_round_beside_a_tube_keeps_the_holes_and_loses_no_boss() {
     };
     let b = boss();
     let foot = edge_at(&b, [0.0, 15.0, 0.0]);
-    refused_for_losing(&b, foot, 6.0, blend::BandFeatureKind::Boss, [3.0, 0.0, 0.0]);
+    blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled).unwrap();
+    // Fill the reference tube's bore: radius 0.8, from the floor's bottom at -5 to the
+    // boss's top at 12, which stands above the round throughout that disc.
+    let want = rounded_beside_a_tube(3.0, 12.0, false) + 0.64 * PI * 17.0;
+    assert!((volume(&b) - want).abs() < 1e-4);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
     // the hole as deep as the boss: the tube, with the floor's 5 under its bore still there
     let b = cut(boss(), [3.0, 0.0, 0.0], 13.0);
     let foot = edge_at(&b, [0.0, 15.0, 0.0]);
@@ -44504,13 +45032,13 @@ fn a_hole_in_a_boss_under_a_concave_round_goes_on_up_through_it() {
     }
 }
 
-/// #36692: chord-length and curvature-continuous rounds of the step's foot of [`stepped_block`]
-/// over a boss, or over a blind hole, inside their band are refused as the constant round of the
-/// same width is (the two tests above), naming what would be lost, and leave the body as it was.
-/// Both dropped the boss and filled the hole with no error. The chord is the constant round's of
-/// radius 3 at a square corner, `3 sqrt(2)`; the curvature-continuous round has its rails.
+/// #36692: chord-length and curvature-continuous rounds keep a boss in their band. A concave
+/// round only adds material: keeping the boss is the same set as rounding the bare step and
+/// joining the boss afterwards. A blind hole alone is still refused, with the body unchanged.
+/// The chord is the constant round's of radius 3 at a square corner, `3 sqrt(2)`;
+/// the curvature-continuous round has its rails.
 #[test]
-fn chord_and_curvature_rounds_that_would_lose_a_boss_or_a_hole_are_refused() {
+fn chord_and_curvature_rounds_keep_bosses_and_refuse_lost_holes() {
     all_fixes();
     let at = [20.0, 12.0, 20.0];
     for (kind, size) in [
@@ -44541,6 +45069,25 @@ fn chord_and_curvature_rounds_that_would_lose_a_boss_or_a_hole_are_refused() {
             .unwrap();
             let before = volume(&b);
             let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+            if what == blend::BandFeatureKind::Boss {
+                let reference = stepped_block();
+                let e = edge_at(&reference, [5.0, 10.0, 20.0]);
+                blend(&reference, kind, &[e], &[size], &[], Corners::Filled).unwrap();
+                // The standalone fill's cross-section has the circle's area for each kind.
+                let fill = 40.0 * (1.0 - PI / 4.0) * 9.0;
+                assert!((volume(&reference) - 28_000.0 - fill).abs() < 1e-6);
+                let reference = solidcore_ops::boolean::boolean(
+                    reference,
+                    make_cylinder([20.0, 12.0, 20.0], 0.5, 2.0).unwrap(),
+                    solidcore_ops::BooleanOp::Union,
+                )
+                .unwrap()
+                .unwrap();
+                blend(&b, kind, &[foot], &[size], &[], Corners::Filled).unwrap();
+                assert!((volume(&b) - volume(&reference)).abs() < 1e-5, "{kind:?}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{kind:?}");
+                continue;
+            }
             match blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
                 Err(Error::BandFeatureLost { kind: k, at: p }) => {
                     assert_eq!(k, what, "{kind:?}");
@@ -44610,13 +45157,21 @@ fn chord_and_curvature_rounds_keep_what_they_do_not_lose() {
 /// the boss's height and the round's summed over its circle. A boss 0.42 high sticks out by 0.018
 /// at the very rim only: a twentieth of its height below that, at 0.399, the round covers it. Its
 /// sliver is `5.2e-5`. The faces told as the round's are the joined body's: those at three points
-/// halfway round it, the middle one between the wall and the boss's far side.
+/// halfway round it, the middle one between the wall and the boss's far side, and the fill's flat
+/// end at each end of the step.
 #[test]
 fn a_round_keeps_the_far_side_of_a_short_boss() {
     all_fixes();
     // halfway round: this far from the wall and from the floor
     let in_from = 3.0 - 3.0 / 2.0_f64.sqrt();
-    let on_round = [5.0, 20.0, 35.0].map(|x| [x, 10.0 + in_from, 20.0 + in_from]);
+    let on_round = [
+        (5.0, 1.0),
+        (20.0, 1.0),
+        (35.0, 1.0),
+        (0.0, 0.5),
+        (40.0, 0.5),
+    ]
+    .map(|(x, part)| [x, 10.0 + in_from * part, 20.0 + in_from * part]);
     for (height, want) in [(0.6, 76.802_501_824), (0.42, 76.926_846_225)] {
         let b = short_boss(height);
         let foot = edge_at(&b, [5.0, 10.0, 20.0]);
@@ -57300,6 +57855,98 @@ impl solidcore_ops::CarryOnOps for RimRecipeOps {
         _: bool,
     ) -> solidcore_ops::Result<bool> {
         Err(Error::Argument)
+    }
+}
+
+/// A wall that leans over its floor and ends in a thin wedge, too low for the round at its foot: the ball
+/// touches the floor and rolls on the wall's top edge, whatever the wedge. The two parts of
+/// tangency-labs/solidcraft#41855, as drawn, turned about the foot and mirrored. By hand
+/// ([`round_onto_a_low_wall_adds`]) the first adds 124.367369 (196.811 with the wall carried on past its
+/// top and cut off there), the second 158.898242 at every wedge angle.
+#[test]
+fn a_ball_rolls_on_the_top_edge_of_a_wall_that_ends_in_a_thin_wedge() {
+    all_fixes();
+    let mut parts = vec![(
+        vec![
+            [-5.846606, -11.60535],
+            [8.14239, -11.60535],
+            [8.14239, 0.0],
+            [0.0, 0.0],
+            [1.530756, 2.881161],
+            [-5.846606, -7.295929],
+        ],
+        (1.530756, 2.881161, 3.86845),
+        24.845149,
+        124.367_369_204,
+    )];
+    for wedge in [5.0_f64, 8.0, 10.7, 17.0, 20.0, 35.0] {
+        let slope = det::atan2(3.5, 2.0) - wedge.to_radians();
+        parts.push((
+            vec![
+                [-10.0, -30.0],
+                [12.0, -30.0],
+                [12.0, 0.0],
+                [0.0, 0.0],
+                [2.0, 3.5],
+                [-10.0, 3.5 - 12.0 * det::tan(slope)],
+            ],
+            (2.0, 3.5, 5.0),
+            20.0,
+            158.898_242_407,
+        ));
+    }
+    let (sin, cos) = (
+        det::sin(33.0_f64.to_radians()),
+        det::cos(33.0_f64.to_radians()),
+    );
+    // each keeps the foot on the y axis
+    let placed = [
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [[cos, 0.0, -sin], [0.0, 1.0, 0.0], [sin, 0.0, cos]],
+        [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    ];
+    for (outline, (x, h, r), length, want) in &parts {
+        let by_hand = round_onto_a_low_wall_adds(*x, *h, *r, *length);
+        assert!((by_hand - want).abs() < 1e-6, "{by_hand}, {want}");
+        let profile: Vec<Curve> = outline
+            .iter()
+            .zip(outline.iter().cycle().skip(1))
+            .map(|(a, b)| Curve::Line {
+                start: [a[0], 0.0, a[1]],
+                end: [b[0], 0.0, b[1]],
+            })
+            .collect();
+        for [i, j, l] in placed {
+            let b = extrude(
+                &profile,
+                [0.0, 1.0, 0.0],
+                *length,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            b.transform(&[
+                [i[0], i[1], i[2], 0.0],
+                [j[0], j[1], j[2], 0.0],
+                [l[0], l[1], l[2], 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let foot = edge_at(&b, [0.0, 10.0, 0.0]);
+            let short =
+                solidcore_ops::past_sharp_ends_ordered(&b, &b.own_order(), foot, *r).unwrap();
+            let [short] = short.as_slice() else {
+                panic!("{outline:?}: {short:?}");
+            };
+            let round = short.round.unwrap();
+            assert!((round.volume() - want).abs() < 1e-6, "{round:?}");
+            let made = solidcore_ops::roll_on_end(&RimRecipeOps, &b, &round)
+                .unwrap_or_else(|e| panic!("{outline:?}: {e:?}"))
+                .unwrap_or_else(|| panic!("{outline:?}: not the round"));
+            let added = volume(&made.body) - volume(&b);
+            assert!((added - want).abs() < 1e-5, "{outline:?}: {added}, {want}");
+        }
     }
 }
 
