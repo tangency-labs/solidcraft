@@ -440,6 +440,19 @@ fn a_feature_edit_waits_under_the_drawing_and_cancels_as_before() {
     h.frames(2);
     assert_eq!((h.app.session.doc.features.len(), h.app.session.doc.marker, h.app.session.undo.len()), whole);
 
+    // Ctrl+N leaves for another design: without the preference to keep an open tool, the edit under
+    // the drawing is cancelled as one without a drawing is.
+    h.app.preferences.keep_work_on_tab_switch = false;
+    edit(&mut h);
+    opened(&mut h, COMMAND);
+    h.call("ui.key", json!({"key": "N", "cmd": true}));
+    h.frames(3);
+    assert!(h.app.session.doc.features.is_empty() && !markup::drawing(&h.app));
+    crate::documents::switch(&mut h.app, 0);
+    h.frames(3);
+    assert!(h.app.dialog.is_none() && !markup::drawing(&h.app));
+    assert_eq!((h.app.session.doc.features.len(), h.app.session.doc.marker, h.app.session.undo.len()), whole);
+
     edit(&mut h);
     opened(&mut h, COMMAND);
     drag(&mut h, [0.4, 0.4], [0.6, 0.6]);
@@ -559,6 +572,54 @@ fn a_tool_that_is_computing_is_not_drawn_over() {
     h.app.start(COMMAND);
     assert!(!markup::drawing(&h.app) && h.app.applying.is_some());
     assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Finish the open tool first, then draw on the view"));
+}
+
+/// The key for Dialog OK presses the drawing's first button. The Extrude under it is not applied, then
+/// or later.
+#[test]
+fn dialog_ok_finishes_the_drawing_and_not_the_tool_under_it() {
+    let mut h = extruding();
+    let before = tool(&h);
+    h.app.start(COMMAND);
+    h.frames(2);
+    h.app.start("ui.dialog_ok");
+    h.frames(2);
+    assert!(waiting(&h.app), "there is no picture yet");
+    arrives(&mut h);
+    h.app.start("ui.dialog_ok");
+    h.frames(4);
+    assert!(!markup::drawing(&h.app));
+    assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some(tr!(h.app, "ui.annotate.copied")));
+    h.settle();
+    assert_eq!(tool(&h), before);
+}
+
+/// While the picture is awaited the compass is in it and turns nothing, and a trackpad gesture that was
+/// under way is over when the drawing closes.
+#[test]
+fn nothing_moves_the_view_while_its_picture_is_awaited() {
+    let mut h = boxed();
+    h.frames(3);
+    let camera = |h: &Harness| format!("{:?} {:?}", h.app.cam, h.app.cam_anim.is_some());
+    let compass = crate::scenario::rect_of("axis_view:outer").expect("the compass is shown");
+    let turn = |h: &mut Harness| {
+        let (a, b) = (compass.center(), compass.center() + vec2(-60.0, 30.0));
+        h.call("ui.drag", json!({"x0": a.x, "y0": a.y, "x1": b.x, "y1": b.y, "steps": 6}));
+        h.frames(1);
+    };
+    h.app.viewport.trackpad_gesture = true;
+    h.app.viewport.trackpad_gesture_bracketed = true;
+    let before = camera(&h);
+    h.app.start(COMMAND);
+    h.frames(2);
+    turn(&mut h);
+    assert!(waiting(&h.app));
+    assert_eq!(camera(&h), before);
+    close(&mut h.app);
+    h.frames(2);
+    assert!(!h.app.viewport.trackpad_gesture && !h.app.viewport.trackpad_gesture_bracketed);
+    turn(&mut h);
+    assert_ne!(camera(&h), before, "the same drag turns the view without the drawing");
 }
 
 /// A section stays in the picture; the bar that floats over the view to name and close it does not.

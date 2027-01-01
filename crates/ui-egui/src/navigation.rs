@@ -968,7 +968,11 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
 
 /// What [`handle`] says while something drawn over the view has the pointer (the marks for the
 /// Assistant, `agent_chat::markup`): nothing under it, and the camera stays.
-pub(crate) fn still(app: &SolveApp, rect: Rect) -> CameraInput {
+pub(crate) fn still(app: &mut SolveApp, rect: Rect) -> CameraInput {
+    // A trackpad gesture ends here: the lift of its fingers is not read while drawing, and the view
+    // would count as moving afterwards.
+    app.viewport.trackpad_gesture = false;
+    app.viewport.trackpad_gesture_bracketed = false;
     CameraInput {
         hover: None,
         scroll: 0.0,

@@ -30,8 +30,11 @@ const SPACING: f32 = 2.0;
 const REACH: f32 = 5.0;
 /// Points of one pen line; a longer one stops there.
 const MAX_POINTS: usize = solidcraft_engine::schema::edit::MAX_MARK_POINTS;
-/// How many pixels a program's marks may go over, in all: about a second's work.
-const MAX_WORK: f64 = 1e9;
+/// How many pixels near their lines a program's marks may go over, in all: about a second's work, at
+/// 5 to 7 ns for each.
+const MAX_WORK: f64 = 1.5e8;
+/// A pixel of a mark's box that is only looked at, as a share of one near its line.
+const LOOK: f64 = 0.125;
 /// How many steps Undo goes back.
 const MAX_UNDO: usize = 200;
 
@@ -495,17 +498,19 @@ impl Cover {
     }
 }
 
-/// How many pixels [`paint`] goes over for a mark on a picture of `size`, at most.
+/// How many pixels [`paint`] goes over for a mark on a picture of `size`, at most, in [`MAX_WORK`]'s
+/// measure.
 fn work(mark: &MarkupMark, size: Vec2, scale: f32) -> f64 {
     let picture = Rect::from_min_size(Pos2::ZERO, size);
-    let whole = f64::from(picture.area());
     if mark.kind == MarkKind::Text {
         // Its letters, and eight times around them for the edge.
         let letters = mark.text.as_ref().map_or(0, |text| text.chars().count()) as f64;
-        return whole * 2.0 + 9.0 * letters * f64::from(text_size(mark) * scale).powi(2);
+        return 2.0 * LOOK * f64::from(picture.area()) + 9.0 * letters * f64::from(text_size(mark) * scale).powi(2);
     }
     let near = (line_width(mark) * 0.5 + EDGE) * scale + 1.0;
     let lines = lines(mark, picture, scale);
+    let part = Rect::from_points(&lines.concat()).expand(near).intersect(picture);
+    let looks = LOOK * f64::from(part.width().max(0.0) * part.height().max(0.0));
     let boxes = |pair: &[Pos2]| match pair {
         [a, b] => {
             let (count, step) = pieces(*a, *b, near);
@@ -513,7 +518,7 @@ fn work(mark: &MarkupMark, size: Vec2, scale: f32) -> f64 {
         }
         _ => 0.0,
     };
-    2.0 * (whole + lines.iter().flat_map(|line| line.windows(2)).map(boxes).sum::<f64>())
+    2.0 * (looks + lines.iter().flat_map(|line| line.windows(2)).map(boxes).sum::<f64>())
 }
 
 /// Draw the marks onto a picture of the view, `scale` pixels to a point: their edges first, so
@@ -615,6 +620,23 @@ fn squared(kind: MarkKind, from: Pos2, to: Pos2) -> Pos2 {
     }
 }
 
+/// `to`, or where the line to it from `from`, which is in `view`, leaves `view`.
+fn within(view: Rect, from: Pos2, to: Pos2) -> Pos2 {
+    let by = to - from;
+    let share = |from: f32, by: f32, low: f32, high: f32| {
+        if by > 0.0 {
+            (high - from) / by
+        } else if by < 0.0 {
+            (low - from) / by
+        } else {
+            1.0
+        }
+    };
+    let x = share(from.x, by.x, view.left(), view.right());
+    let y = share(from.y, by.y, view.top(), view.bottom());
+    from + by * x.min(y).clamp(0.0, 1.0)
+}
+
 /// The marks over the still picture in `view`, and the pointer that draws them.
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, view: Rect) {
     let Some(markup) = open_mut(app) else { return };
@@ -651,7 +673,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, view: Rect) {
                 if kind != MarkKind::Pen {
                     mark.points.truncate(1);
                     let from = mark.points.first().copied().map(place);
-                    mark.points.push(fraction(from.filter(|_| shift).map_or(p, |from| squared(kind, from, p))));
+                    mark.points.push(fraction(from.filter(|_| shift).map_or(p, |from| within(view, from, squared(kind, from, p)))));
                 } else if mark.points.len() < MAX_POINTS && last.is_none_or(|last| (p - last).length_sq() >= SPACING * SPACING) {
                     mark.points.push(fraction(p));
                 }
@@ -713,6 +735,10 @@ fn editor(app: &mut SolveApp, ui: &mut egui::Ui, view: Rect) {
             let field = egui::Id::unique("sc_annotate_text");
             let (response, pressed) =
                 crate::ui_kit::note_field(ui, field, text, "ui.note_text_hint", None, crate::viewport::NOTE_WRAP_WIDTH, view.height() * 0.4);
+            // What doesn't fit in a mark is not taken, rather than lost when the words are drawn.
+            if let Some((end, _)) = text.char_indices().nth(MAX_MARK_TEXT) {
+                text.truncate(end);
+            }
             if !response.has_focus() && ui.memory(|m| m.focused().is_none()) {
                 response.request_focus();
             }

@@ -702,9 +702,10 @@ impl FileAction {
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
             Self::SaveAll => save_all(app),
-            // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
+            // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does:
+            // not of one that waits under a drawing.
             Self::Undo => {
-                if !crate::tools::undo_spline_point(app) {
+                if crate::agent_chat::markup::drawing(app) || !crate::tools::undo_spline_point(app) {
                     app.undo_or_redo("edit.undo");
                 }
             }

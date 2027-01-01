@@ -19430,7 +19430,8 @@ fn axis_hit(tips: &[crate::view_compass::Tip], p: Pos2) -> Option<usize> {
 /// (or the model's visible center on the custom Navigator, #26176). A stationary press
 /// on a tip chooses its view. Floating windows own their input over the gizmo.
 fn axis_view_orbit(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, custom_cube: bool) -> bool {
-    if !compass_enabled(app) {
+    // A drawing waiting for its picture has the compass in it, and the camera stays.
+    if !compass_enabled(app) || crate::agent_chat::markup::drawing(app) {
         app.viewport.axis_drag = None;
         app.viewport.axis_warp = None;
         return false;
@@ -19484,6 +19485,7 @@ fn gizmo_menu(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     if ui.is_enabled()
         && ui.input(|i| i.pointer.secondary_clicked())
         && app.dialog.is_none()
+        && !crate::agent_chat::markup::drawing(app)
         && let Some(at) = ui.input(|i| i.pointer.interact_pos())
         && ui.rect_contains_pointer(outer)
         && view_gizmo_at(app, at)
@@ -19527,7 +19529,7 @@ fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_v
         centre: axis_center(app, rect),
         scale: compass_scale(axis),
         axes: view_axes(&app.cam),
-        hover: (!dragging)
+        hover: (!dragging && !crate::agent_chat::markup::drawing(app))
             .then(|| ui.input(|i| i.pointer.hover_pos()))
             .flatten()
             .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p)),

@@ -203,6 +203,16 @@ pub(crate) fn before_start(app: &mut SolveApp, id: &str) {
     }
 }
 
+/// Dialog OK: while drawing it is the first button of the drawing, not the OK of the tool that waits.
+/// False when nothing is being drawn.
+pub(crate) fn accept(app: &mut SolveApp) -> bool {
+    let Some(markup) = markup::open_mut(app) else { return false };
+    if markup.offers(markup.to) == Some(true) {
+        markup.send = Some(markup.to);
+    }
+    true
+}
+
 /// The drawing goes with its design to the design's tab ([`unpark`]).
 pub(crate) fn park(app: &mut SolveApp) -> Option<Dialog> {
     back(app);

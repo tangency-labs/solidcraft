@@ -128,6 +128,7 @@ fn marks_that_would_hold_the_window_are_refused() {
     for each in [&longest, &words] {
         assert!(work(each, size, 2.0) * MAX_MARKS as f64 > 10.0 * MAX_WORK, "{:?}", each.kind);
     }
+    assert!(work(&longest, vec2(1280.0, 720.0), 1.0) * 2.0 > MAX_WORK, "a second's work on a usual view");
     let drawn: Vec<[f64; 2]> = (0..MAX_POINTS).map(|n| [n as f64 / MAX_POINTS as f64, 0.5]).collect();
     assert!(work(&mark(MarkKind::Pen, &drawn), vec2(1280.0, 720.0), 1.0) * (MAX_MARKS as f64) < MAX_WORK);
 
@@ -224,6 +225,28 @@ fn shift_keeps_lines_straight_and_boxes_square() {
     let level = squared(MarkKind::Line, from, pos2(110.0, 20.0));
     assert!((level.y - 10.0).abs() < 1e-3 && level.x > 109.0, "{level:?}");
     assert_eq!(squared(MarkKind::Rectangle, from, pos2(-30.0, 90.0)), pos2(-30.0, 50.0));
+    // At the picture's side the line ends, and keeps its direction.
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+    let from = pos2(90.0, 10.0);
+    let end = within(view, from, squared(MarkKind::Line, from, pos2(100.0, 30.0)));
+    assert!((end - pos2(100.0, 20.0)).length() < 1e-3, "{end:?}");
+    for to in [from, pos2(90.0, 60.0), pos2(20.0, 10.0)] {
+        assert!((within(view, from, to) - to).length() < 1e-3, "{to:?} is inside");
+    }
+}
+
+/// The box takes no more words than a mark does, so none are lost when they are drawn.
+#[test]
+fn the_words_box_stops_at_the_longest_text_a_mark_takes() {
+    let mut h = open_chat();
+    h.app.start(COMMAND);
+    open_mut(&mut h.app).unwrap().frame = Frame::Live;
+    h.frames(2);
+    let long = MarkupMark { text: Some("\u{e9}".repeat(MAX_MARK_TEXT + 1)), ..mark(MarkKind::Text, &[[0.3, 0.3]]) };
+    open_mut(&mut h.app).unwrap().typing = Some(long);
+    h.frames(2);
+    let typed = markup(&h).typing.as_ref().and_then(|mark| mark.text.as_ref()).map(|text| text.chars().count());
+    assert_eq!(typed, Some(MAX_MARK_TEXT));
 }
 
 /// A switched-off Assistant and a view without the model start nothing; the Annotate tab's tool needs
@@ -296,6 +319,16 @@ fn the_undo_buttons_take_back_a_mark_and_not_a_design_step() {
     assert!(markup(&h).marks.is_empty() && FileAction::Redo.enabled(&h.app));
     FileAction::Redo.run(&mut h.app);
     assert_eq!((markup(&h).marks.len(), h.app.session.undo.len()), (1, steps));
+    // The points of a spline that waits under the drawing stay too.
+    crate::view_annotate::close(&mut h.app);
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.start("sketch.spline.fit_point");
+    h.app.tool.as_mut().unwrap().pts = vec![Default::default(); 2];
+    h.app.start(COMMAND);
+    open_mut(&mut h.app).unwrap().frame = Frame::Live;
+    open_mut(&mut h.app).unwrap().add(mark(MarkKind::Line, &[[0.1, 0.1], [0.5, 0.5]]));
+    FileAction::Undo.run(&mut h.app);
+    assert_eq!((markup(&h).marks.len(), h.app.tool.as_ref().map(|t| t.pts.len())), (0, Some(2)));
 }
 
 /// A program's call gives its marks: it opens nothing, and wrong ones are told as without a window.

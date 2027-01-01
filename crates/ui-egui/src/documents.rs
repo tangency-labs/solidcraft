@@ -181,6 +181,8 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
     let params = app.params.take().filter(|_| keep_windows);
     let design_properties = app.design_properties.take().filter(|_| keep_windows);
     if !presenting && (!app.preferences.keep_work_on_tab_switch || app.applying.is_some()) {
+        // The tool under a drawing has its place back first, for its own cancel.
+        crate::view_annotate::back(app);
         crate::dialogs::cancel(app);
         // A sketch still open for a New Sketch stays, as any open sketch does.
         crate::command_sketch::forget(app);

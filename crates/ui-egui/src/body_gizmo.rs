@@ -349,7 +349,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     // Past the largest raster the picture is stretched, so the body keeps filling its disc.
     let image = Rect::from_center_size(c, egui::Vec2::splat((px as f32 / ppp).max(2.0 * radius)));
     let step = image.width() / side as f32;
-    let hover = (!dragging)
+    let hover = (!dragging && !crate::agent_chat::markup::drawing(app))
         .then(|| ui.input(|i| i.pointer.hover_pos()))
         .flatten()
         .filter(|p| ui.is_enabled() && ui.rect_contains_pointer(rect) && !crate::shell::covered(app, *p));
