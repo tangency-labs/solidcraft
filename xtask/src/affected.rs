@@ -286,6 +286,10 @@ fn reach(path: &str, programs: &BTreeSet<String>) -> Reach {
         return Reach::Module(name.to_string());
     }
     let Some(file) = path.strip_suffix(".rs") else { return Reach::Unclear };
+    // Nor does what the unit tests share (`src/test_helpers.rs`): no test that uses it is named after it.
+    if ["test_helpers", "test_support", "test_util"].iter().any(|shared| file.ends_with(shared)) {
+        return Reach::Package;
+    }
     let file = ["src/", "tests/unit/", "tests/"].iter().find_map(|d| file.strip_prefix(d)).unwrap_or(file);
     let names: Vec<&str> = file
         .split('/')
@@ -367,6 +371,11 @@ impl Reached {
             },
         );
         Ok(Self { changed, packages, unread, solidcore, has_tests, programs })
+    }
+
+    /// Whether any package it reaches has a test to run.
+    pub fn has_tests(&self) -> bool {
+        self.has_tests
     }
 
     /// Whether test times decide what runs: not for a change to no code or to packages without tests,
@@ -586,6 +595,16 @@ mod tests {
         // A test program's tests don't carry its name, and `integration` only lists the files it holds.
         assert_eq!(reach("tests/step_export.rs", &programs), Reach::Program("step_export".into()));
         assert_eq!(reach("tests/integration.rs", &programs), Reach::Unclear);
+        assert_eq!(reach("src/test_support_tests.rs", &programs), module("test_support"));
+        for whole in [
+            "src/test_helpers.rs",
+            "src/schema/test_helpers.rs",
+            "src/cmd/urdf_test_helpers.rs",
+            "src/format_test_util.rs",
+            "src/picker_test_support.rs",
+        ] {
+            assert_eq!(reach(whole, &programs), Reach::Package, "{whole}");
+        }
         for whole in ["tests/support/session.rs", "tests/common/mod.rs", "src/lib.rs", "src/main.rs", "src/tests.rs", "Cargo.toml", "build.rs"] {
             assert_eq!(reach(whole, &programs), Reach::Package, "{whole}");
         }

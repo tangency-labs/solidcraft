@@ -50,7 +50,7 @@ tests it runs only the ones your change is likely to break:
 
 - every test of the modules whose files changed (`src/cmd/sheet.rs` is `cmd::sheet`) and of the test
   programs (`tests/NAME.rs`), or of the whole package when its tests are few or the change does not
-  name a module (`lib.rs`, its manifest, the helpers in `tests/support/`);
+  name a module (`lib.rs`, its manifest, the helpers the tests share);
 - of the changed packages and all that depend on them, the tests that take CI under 1.5 seconds.
 
 When no code changed, it runs no clippy, tests or web-offline-test. When only `xtask` can be affected,
@@ -61,8 +61,11 @@ The times are those of CI's last nightly run on `main`, so the same change runs 
 every machine. The GitHub CLI, `gh`, downloads them (about 2 MB) when there is a newer run, and needs
 you to be logged in (`gh auth login`). Without it, or offline, the times downloaded last are used. With
 none, it stops at once and says so: `--without-times` then runs every test the change can reach, which
-can take several times as long. It also needs cargo-nextest. It builds the workspace's tests as CI does,
-so it saves test time, not build time.
+can take several times as long.
+
+It also needs cargo-nextest. `NEXTEST_TEST_THREADS=N` bounds the tests it runs at once; when
+`SOLIDCRAFT_TEST_JOBS` is set, which nextest does not follow, it stops and says so. It builds the
+workspace's tests as CI does, so it saves test time, not build time.
 
 It can miss a break. On 341 pull requests whose own CI run had failed, it would have shown a failure
 in 86 % of them, for less than a quarter of the test time. The merge batch runs the rest.

@@ -304,11 +304,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     };
     let affected = if o.affected {
         let paths = paths.as_deref().ok_or("--affected needs the changed files: name the branch to compare with, --base REF")?;
-        if !o.list && !crate::test_nextest::installed() {
-            return Err("--affected needs cargo-nextest (https://nexte.st/docs/installation/pre-built-binaries/)".into());
-        }
         let meta = crate::metadata()?;
         let reached = crate::affected::Reached::by(root, &meta, paths)?;
+        if let Some(why) = crate::test_nextest::affected_refused().filter(|_| reached.has_tests() && !o.list) {
+            return Err(why);
+        }
         let ask = reached.needs_times() && !o.without_times;
         let times = if ask { crate::affected::Times::from_ci(root, &meta)? } else { Default::default() };
         let choice = reached.choose(&times);
