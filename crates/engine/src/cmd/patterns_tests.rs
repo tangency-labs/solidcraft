@@ -4734,12 +4734,76 @@ fn rectangular_pattern_hole_onto_boss_drills_same_side_with_full_depth() {
     run(&mut off, "solid.hole", json!({"sketch": "HolePts", "points": ["p1"], "diameter": 6, "depth": 12, "name": "H1"}));
     let off_row =
         run(&mut off, "solid.pattern.rectangular", json!({"features": ["H1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "name": "Row"}));
-    assert!(off_row["warning"].is_null(), "{off_row}");
+    assert!(
+        off_row["warning"].as_str().is_some_and(|w| w.contains("copy 2") && w.contains("H1") && w.contains("does not reach a surface")),
+        "{off_row}"
+    );
     let state = off.model.state();
     let body = &state.bodies[0].body;
     assert_eq!(body.classify_point(Vec3::new(30.0, 0.0, 6.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "drilled +Z from z = 0");
     assert_eq!(body.classify_point(Vec3::new(30.0, 0.0, -2.5)).unwrap(), solidcraft_kernel::PointClass::Inside, "boss stays intact");
     assert_eq!(body.classify_point(Vec3::new(30.0, 0.0, 28.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "opposite face not drilled");
+}
+
+/// On an offset plane, copies that open to the outside stay quiet, copies whose first hole is
+/// already closed inside the part stay quiet, and a pattern with a mix of open and closed copies
+/// names only the copy that does not reach a surface.
+#[test]
+fn offset_plane_pattern_open_copy_and_both_closed_stay_quiet() {
+    use cad_values::Vec3;
+    use solidcraft_kernel::PointClass;
+
+    // 1. Copy on the plain underside (open) stays quiet.
+    let mut open_plain = Session::default();
+    run(&mut open_plain, "solid.box", json!({"length": 200, "width": 200, "height": 34, "corner": [-100, -100, 0], "body_name": "Plate"}));
+    run(&mut open_plain, "sketch.create", json!({"plane": "XY", "offset": "0 mm", "name": "HolePts"}));
+    run(&mut open_plain, "sketch.point", json!({"point": [0, 0], "id": "p1"}));
+    run(&mut open_plain, "sketch.finish", json!({}));
+    run(&mut open_plain, "solid.hole", json!({"sketch": "HolePts", "points": ["p1"], "diameter": 6, "depth": 12, "name": "H1"}));
+    let r = run(&mut open_plain, "solid.pattern.rectangular", json!({"features": ["H1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    assert!(r["warning"].is_null(), "open copy on underside: {r}");
+
+    // 2. Copy starting inside a boss that breaks out through the top face (depth 40 > plate 34)
+    // reaches the outside, so it stays quiet.
+    let mut open_far = Session::default();
+    run(&mut open_far, "solid.box", json!({"length": 200, "width": 200, "height": 34, "corner": [-100, -100, 0], "body_name": "Plate"}));
+    let boss = json!({"length": 40, "width": 40, "height": 5, "center": [30, 0, -2.5], "operation": "join", "targets": ["Plate"]});
+    run(&mut open_far, "solid.box", boss);
+    run(&mut open_far, "sketch.create", json!({"plane": "XY", "offset": "0 mm", "name": "HolePts"}));
+    run(&mut open_far, "sketch.point", json!({"point": [0, 0], "id": "p1"}));
+    run(&mut open_far, "sketch.finish", json!({}));
+    run(&mut open_far, "solid.hole", json!({"sketch": "HolePts", "points": ["p1"], "diameter": 6, "depth": 40, "name": "H1"}));
+    let r = run(&mut open_far, "solid.pattern.rectangular", json!({"features": ["H1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    assert!(r["warning"].is_null(), "copy open on top face: {r}");
+
+    // 3. First hole itself closed inside the plate (offset 15 mm, depth 12 mm -> z = 3..15): copy
+    // is closed too and stays quiet.
+    let mut both_closed = Session::default();
+    run(&mut both_closed, "solid.box", json!({"length": 200, "width": 200, "height": 34, "corner": [-100, -100, 0], "body_name": "Plate"}));
+    run(&mut both_closed, "sketch.create", json!({"plane": "XY", "offset": "15 mm", "name": "HolePts"}));
+    run(&mut both_closed, "sketch.point", json!({"point": [0, 0], "id": "p1"}));
+    run(&mut both_closed, "sketch.finish", json!({}));
+    run(&mut both_closed, "solid.hole", json!({"sketch": "HolePts", "points": ["p1"], "diameter": 6, "depth": 12, "name": "H1"}));
+    let r = run(&mut both_closed, "solid.pattern.rectangular", json!({"features": ["H1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    assert!(r["warning"].is_null(), "first hole also closed: {r}");
+    let state = both_closed.model.state();
+    let body = &state.bodies[0].body;
+    assert_eq!(body.classify_point(Vec3::new(0.0, 0.0, 9.0)).unwrap(), PointClass::Outside, "first hole cavity");
+    assert_eq!(body.classify_point(Vec3::new(30.0, 0.0, 9.0)).unwrap(), PointClass::Outside, "copy cavity");
+
+    // 4. Three instances where copy 2 is open on the underside and only copy 3 lands on a boss:
+    // the warning names copy 3 and not copy 2.
+    let mut mixed = Session::default();
+    run(&mut mixed, "solid.box", json!({"length": 200, "width": 200, "height": 34, "corner": [-100, -100, 0], "body_name": "Plate"}));
+    let boss = json!({"length": 40, "width": 40, "height": 5, "center": [60, 0, -2.5], "operation": "join", "targets": ["Plate"]});
+    run(&mut mixed, "solid.box", boss);
+    run(&mut mixed, "sketch.create", json!({"plane": "XY", "offset": "0 mm", "name": "HolePts"}));
+    run(&mut mixed, "sketch.point", json!({"point": [0, 0], "id": "p1"}));
+    run(&mut mixed, "sketch.finish", json!({}));
+    run(&mut mixed, "solid.hole", json!({"sketch": "HolePts", "points": ["p1"], "diameter": 6, "depth": 12, "name": "H1"}));
+    let r = run(&mut mixed, "solid.pattern.rectangular", json!({"features": ["H1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+    let warn = r["warning"].as_str().unwrap_or("");
+    assert!(warn.contains("copy 3") && warn.contains("does not reach a surface") && !warn.contains("copy 2"), "{r}");
 }
 
 /// A single blind sketch-point hole on an origin plane buried inside plate + boss material keeps

@@ -24263,13 +24263,8 @@ fn ray_face(b: &ModelBody, o: Vec3, d: Vec3) -> Option<(f64, usize)> {
     }
 }
 
-/// The side hole centres on a sketch drill to: into the material, whichever way the sketch plane
-/// faces. Material that touches a spot on one side only (a surface touch) wins over buried spots
-/// (material on both sides) and over material further away, keeping `-n` ahead of `+n` among
-/// unambiguous surface touches and look-ahead hits. When every touching spot is buried inside
-/// material, direct holes keep `-n` while pattern copies keep the seed hole's direction.
 /// The way holes at these points of a sketch drill (see [`sketch_hole_dir`]), flipped or not.
-/// None when the sketch or a point is not there.
+/// `None` when the sketch or a point is not there.
 pub fn sketch_hole_direction(st: &ModelState, sketch: u64, ids: &[String], flip: bool) -> Option<Vec3> {
     let ss = st.sketch(sketch)?;
     let spots: Vec<Vec3> = ids.iter().map(|id| ss.sketch.point_by_ref(id).map(|p| ss.plane.to_world(p.pos))).collect::<Option<_>>()?;
@@ -24277,8 +24272,11 @@ pub fn sketch_hole_direction(st: &ModelState, sketch: u64, ids: &[String], flip:
     Some(if flip { -dir } else { dir })
 }
 
-/// What the bodies in `scope` say about which way a sketch-point hole should drill across the
-/// plane with unit normal `n`.
+/// What the bodies in `scope` say about which way a pattern or mirror copy of a sketch-point hole
+/// should drill across the plane with unit normal `n`. Material touching a spot on one side only
+/// (a surface touch) wins over buried spots (material on both sides) and over material further
+/// away, keeping `-n` ahead of `+n`. When every touching spot is buried inside material, returns
+/// [`SketchHoleSide::Buried`] so the copy keeps the seed hole's direction.
 enum SketchHoleSide {
     /// An unambiguous direction (`-n` or `+n`) from a single-sided surface touch or look-ahead.
     Dir(Vec3),
@@ -24312,6 +24310,9 @@ fn classify_sketch_hole_side(st: &ModelState, spots: impl Iterator<Item = Vec3> 
     SketchHoleSide::Dir(if any_ahead(down) || !any_ahead(n) { down } else { n })
 }
 
+/// The side direct hole centres on a sketch drill to: into the material, whichever way the sketch
+/// plane faces. Any spot with material on `-n` (whether on a face or buried inside material)
+/// chooses `-n`; otherwise material touching `+n` chooses `+n`, and look-ahead hits prefer `-n`.
 fn sketch_hole_dir(st: &ModelState, spots: impl Iterator<Item = Vec3> + Clone, n: Vec3, scope: &[String]) -> Vec3 {
     let down = -n;
     let mut any_up = false;
@@ -24347,6 +24348,49 @@ fn buried_copies_warning(buried: usize) -> String {
     } else {
         format!("{buried} hole copies start inside the body, not on a face: they start on the entry face")
     }
+}
+
+/// The warning of a pattern or mirror whose hole copies `numbers` of `name` stay closed inside the
+/// part and never reach a surface.
+fn enclosed_hole_copies_note(name: &str, numbers: &[usize]) -> String {
+    let shown: Vec<String> = numbers.iter().take(3).map(ToString::to_string).collect();
+    let more = if numbers.len() > 3 { format!(" (+{} more)", numbers.len() - 3) } else { String::new() };
+    let list = shown.join(", ");
+    if numbers.len() == 1 {
+        format!("copy {list} of `{name}` does not reach a surface (closed inside the part)")
+    } else {
+        format!("copies {list}{more} of `{name}` do not reach a surface (closed inside the part)")
+    }
+}
+
+/// Whether cutting `tools` from the solid target body containing `at` leaves a closed cavity that
+/// never reaches a surface of that body.
+fn hole_tools_enclosed(st: &ModelState, cut: &[String], tools: &[Traced], at: Vec3) -> bool {
+    if tools.is_empty() {
+        return false;
+    }
+    let Some(host) = st.bodies.iter().find(|b| {
+        !b.body.is_mesh()
+            && !b.is_surface()
+            && (cut.is_empty() || cut.contains(&b.name))
+            && may_hold(b, at)
+            && matches!(b.body.classify_point(at), Ok(kernel::PointClass::Inside))
+    }) else {
+        return false;
+    };
+    let Ok(hb) = host.body.exact_bounds() else { return false };
+    for tool in tools {
+        let Ok(tb) = tool.body.exact_bounds() else { return false };
+        if tb.min.x < hb.min.x || tb.max.x > hb.max.x || tb.min.y < hb.min.y || tb.max.y > hb.max.y || tb.min.z < hb.min.z || tb.max.z > hb.max.z {
+            return false;
+        }
+    }
+    let mut cur = host.body.clone();
+    for tool in tools {
+        let Ok(Some(next)) = kernel::boolean(&cur, &tool.body, BoolOp::Cut) else { return false };
+        cur = next;
+    }
+    cur.shell_count() > host.body.shell_count() && voids(&cur) > voids(&host.body)
 }
 
 /// The bodies a hole at sketch points finds its side and its faces on: the bodies it cuts when it
@@ -26243,6 +26287,7 @@ struct HoleReach {
     rise: f64,
     above: Vec<(Body, f64)>,
     full_run_on: bool,
+    starts_inside_body: bool,
     exits: bool,
     bottom: f64,
     bore_end: f64,
@@ -26444,7 +26489,7 @@ fn hole_reach(
         _ => 0.0,
     };
     let recess_end = if recess > 0.0 { recess_past_exit(st, position, dir, recess, wide, -bottom, cut) } else { None };
-    Ok(HoleReach { size, top, rise, above, full_run_on: top == column_top, exits, bottom, bore_end, recess_end, far })
+    Ok(HoleReach { size, top, rise, above, full_run_on: top == column_top, starts_inside_body: inside, exits, bottom, bore_end, recess_end, far })
 }
 
 /// A hole's far-side seat (#17908) as [`hole_reach`] takes it: the seat, and the bodies the hole
@@ -26598,7 +26643,7 @@ fn hole_tools_reaching(
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
     #[cfg(test)]
     cost_tests::count(|c| c.hole_tools += 1);
-    let HoleReach { size, top, rise, ref above, full_run_on, exits, bottom, bore_end, recess_end, far: ref far_reach } = *reach;
+    let HoleReach { size, top, rise, ref above, full_run_on, exits, bottom, bore_end, recess_end, far: ref far_reach, .. } = *reach;
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     // The bore's radius: the drill's, or a modelled tapped hole's thread's size ([`tapped_bore`]),
     // its drill point then left where the drill's is, so the hole is the one drilled at the drill
@@ -37713,6 +37758,9 @@ struct ReplayBuilt {
     probe_rays: Vec<(Vec3, Vec3)>,
     /// Number of hole copies whose spot started inside a body and moved back onto an entry face.
     buried_copies: usize,
+    /// Copy numbers (1-based, the original being copy 1) of hole copies kept inside the part that
+    /// never reach a surface when the seed hole itself was open.
+    enclosed_copies: Vec<usize>,
     /// The frame the copies are made in, when it is not the pattern's own.
     frame: Option<Mat>,
 }
@@ -38051,6 +38099,7 @@ struct ReplayCutEntry<'a> {
     axes: Vec<Vec<(Vec3, Vec3)>>,
     reaches: Vec<Vec<f64>>,
     buried_copies: usize,
+    enclosed_copies: Vec<usize>,
     /// Whether each copy's drill ends on the face it leaves, aligned with `reaches`.
     exits: Vec<Vec<bool>>,
 }
@@ -38773,6 +38822,7 @@ fn replay_planned(
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
         let mut buried_copies = 0usize;
+        let mut enclosed_copies: Vec<usize> = Vec::new();
         if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
             let from_position = *measure_from == crate::HoleMeasure::Position;
             let diameter = hole_diameter(doc, vals, src, diameter)?;
@@ -38904,6 +38954,22 @@ fn replay_planned(
             let keys = if placements.iter().any(|p| !p.skipped.is_empty()) { pattern_members::hole_keys(st, src) } else { Vec::new() };
             let mut slot_stride: Option<usize> = None;
             let seed_dir_cell: std::cell::OnceCell<Option<Vec3>> = std::cell::OnceCell::new();
+            // Whether the seed hole itself left a closed void inside a body: copies stay quiet
+            // when the first hole is closed in as well.
+            let seed_enclosed_cell: std::cell::OnceCell<bool> = std::cell::OnceCell::new();
+            let seed_enclosed = || {
+                *seed_enclosed_cell.get_or_init(|| {
+                    let Ok(before) = inputs.before(sources, src) else { return false };
+                    let Some(after) = inputs.history.results.iter().find(|r| r.id == src.id && !r.skipped && !r.unkept && r.error.is_none()) else {
+                        return false;
+                    };
+                    let after_by_name = after.state.bodies_by_name();
+                    before.bodies.iter().any(|was| {
+                        let Some(now) = after_by_name.get(was.name.as_str()).copied() else { return false };
+                        now.body.shell_count() > was.body.shell_count() && !now.body.same_shape(&was.body) && voids(&now.body) > voids(&was.body)
+                    })
+                })
+            };
             let seed_dir_for = |m: &Mat| -> Result<Vec3> {
                 // Re-derive the seed's direction from before it ran so a through hole whose bore
                 // is already open in `st` still passes its original direction to a buried copy.
@@ -39016,6 +39082,7 @@ fn replay_planned(
                     let mut on = Vec::with_capacity(count);
                     let mut reach_of = Vec::with_capacity(count);
                     let mut placement_buried = false;
+                    let mut placement_enclosed = false;
                     let mut exit_of = Vec::with_capacity(count);
                     for (moved_spot, prefix) in moved.by_ref().take(count) {
                         let hit = starts.next().unwrap_or_else(|| {
@@ -39096,7 +39163,9 @@ fn replay_planned(
                         let hole = &shifted;
                         reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
                         let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false, bore, &cut)?;
-                        exit_of.push(reach.exits);
+                        let starts_inside = reach.starts_inside_body;
+                        let reach_exits = reach.exits;
+                        exit_of.push(reach_exits);
                         let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                             Some(b) => {
                                 let to_here = translation(at - b.at);
@@ -39119,6 +39188,16 @@ fn replay_planned(
                                 tools
                             }
                         };
+                        if !placement_enclosed
+                            && !from_inside
+                            && depth.is_some()
+                            && starts_inside
+                            && !reach_exits
+                            && !seed_enclosed()
+                            && hole_tools_enclosed(st, &cut, &tools, at)
+                        {
+                            placement_enclosed = true;
+                        }
                         if !tools.is_empty() {
                             let count = tools.len();
                             slot_stride = Some(match slot_stride {
@@ -39138,6 +39217,9 @@ fn replay_planned(
                     reaches.push(reach_of);
                     if placement_buried && depth.is_some() {
                         buried_copies += 1;
+                    }
+                    if placement_enclosed {
+                        enclosed_copies.push(placement.slot.number);
                     }
                     exits.push(exit_of);
                 }
@@ -39288,6 +39370,7 @@ fn replay_planned(
             probe_boxes,
             probe_rays,
             buried_copies,
+            enclosed_copies,
             frame,
         })
     }
@@ -39348,7 +39431,7 @@ fn replay_planned(
         }
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
-        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, exits, buried, buried_copies, .. } = built;
+        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, exits, buried, buried_copies, enclosed_copies, .. } = built;
         // A Combine whose tools are all left out (their features are suppressed) changes nothing,
         // and neither do its copies.
         if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
@@ -39423,6 +39506,9 @@ fn replay_planned(
         if buried_copies > 0 {
             append_warning(warning, buried_copies_warning(buried_copies));
         }
+        if !enclosed_copies.is_empty() {
+            append_warning(warning, enclosed_hole_copies_note(&src.name, &enclosed_copies));
+        }
         Ok(())
     }
 
@@ -39489,6 +39575,9 @@ fn replay_planned(
             warn_short_thread(warning, short.get());
             if entry.buried_copies > 0 {
                 append_warning(warning, buried_copies_warning(entry.buried_copies));
+            }
+            if !entry.enclosed_copies.is_empty() {
+                append_warning(warning, enclosed_hole_copies_note(&entry.src.name, &entry.enclosed_copies));
             }
         }
         Ok(())
@@ -40743,6 +40832,7 @@ fn replay_planned(
                     axes: built.axes,
                     reaches: built.reaches,
                     buried_copies: built.buried_copies,
+                    enclosed_copies: built.enclosed_copies,
                     exits: built.exits,
                 });
                 continue;
@@ -40794,6 +40884,7 @@ fn replay_planned(
                         axes: built.axes,
                         reaches: built.reaches,
                         buried_copies: built.buried_copies,
+                        enclosed_copies: built.enclosed_copies,
                         exits: built.exits,
                     }],
                 });
