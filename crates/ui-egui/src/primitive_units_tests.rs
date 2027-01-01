@@ -2197,8 +2197,8 @@ fn ok_keeps_the_values_a_saved_design_has_with_a_thousands_separator() {
     }
 }
 
-/// "Last used" keeps the size of a distance typed without a unit: 2 in an inch design is 2 in,
-/// not the preference's own 2 mm.
+/// "Last used" keeps the size of a distance typed without a unit: 0.3 in an inch design is 0.3 in,
+/// not the preference's own 0.3 mm, nor 7.619999999999999 mm.
 #[test]
 fn last_used_extrude_distance_typed_without_a_unit_keeps_the_designs_unit() {
     let mut h = design("in");
@@ -2212,11 +2212,11 @@ fn last_used_extrude_distance_typed_without_a_unit_keeps_the_designs_unit() {
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
     if let Kind::Extrude { distance, .. } = &mut d.kind {
-        *distance = "2".into();
+        *distance = "0.3".into();
     }
     h.frames(3);
     ok(&mut h);
-    assert_eq!(h.app.preferences.extrude_last_distance, "50.8 mm");
+    assert_eq!(h.app.preferences.extrude_last_distance, "0.3 in");
 }
 
 /// The radius a new Fillet starts at, with no preference set, keeps its size in a design with
