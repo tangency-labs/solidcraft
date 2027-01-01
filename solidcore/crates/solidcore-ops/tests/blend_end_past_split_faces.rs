@@ -1,0 +1,224 @@
+//! A round or a chamfer on a plate's upright corner edge, wider than the distance to a line that
+//! splits the faces beside it (SolidCraft #46261, on an unfolded sheet, whose bend lines are such
+//! lines). The line is no edge of the shape: the blend takes off what it takes off the plate
+//! without it.
+//!
+//! Where the line splits the wall and the top together it crosses their common edge in one vertex,
+//! and the blend's contact line leaves the wall's near strip and the top's near piece there at once.
+//! The blend's end then lies on two faces of the top. It was made on the near one alone, which left
+//! the other uncut, and the trim leaked.
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
+
+#[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
+mod solidcraft_fixes;
+
+mod common;
+
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
+use common::{edge_at, kernel_copy};
+use solidcore_ops::split::{split_faces, Tool};
+use solidcore_ops::{blend, make_box, session, Blend, Body, CheckLevel, Corners};
+use solidcore_record::brep::Surface as RecordSurface;
+
+/// The plate: the corner that is blended at the origin, its walls y = 0 and x = 0.
+const PLATE: [f64; 3] = [40.0, 30.0, 5.0];
+/// The blend's size, and so how far from the corner its contact lines are.
+const SIZE: f64 = 8.0;
+
+const TOP: [f64; 3] = [39.0, 29.0, 5.0];
+/// The top's piece beside the wall x = 0, where a line has split the top.
+const TOP_BESIDE_X0: [f64; 3] = [0.5, 29.0, 5.0];
+const BOTTOM: [f64; 3] = [39.0, 29.0, 0.0];
+const WALL_Y0: [f64; 3] = [39.0, 0.0, 2.5];
+const WALL_X0: [f64; 3] = [0.0, 29.0, 2.5];
+
+/// An upright plane through `through` along `along`, and a point on each face it splits.
+struct Line<'a> {
+    through: [f64; 2],
+    along: [f64; 2],
+    faces: &'a [[f64; 3]],
+}
+
+/// The line x = `x` across `faces`.
+fn at_x(x: f64, faces: &[[f64; 3]]) -> Line<'_> {
+    let (through, along) = ([x, 0.0], [0.0, 1.0]);
+    Line {
+        through,
+        along,
+        faces,
+    }
+}
+
+/// The line y = `y` across `faces`.
+fn at_y(y: f64, faces: &[[f64; 3]]) -> Line<'_> {
+    let (through, along) = ([0.0, y], [1.0, 0.0]);
+    Line {
+        through,
+        along,
+        faces,
+    }
+}
+
+/// `body` with its faces split along `lines`, one after the other.
+fn split(mut body: Body, lines: &[Line<'_>]) -> Body {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for line in lines {
+        let (_, order) = body.to_record().unwrap();
+        let faces: Vec<usize> = line
+            .faces
+            .iter()
+            .map(|&p| body.face_at(&order, p, 1e-6).unwrap().unwrap())
+            .collect();
+        let tool = Tool {
+            surface: RecordSurface::Plane {
+                origin: [line.through[0], line.through[1], 0.0],
+                u_axis: [line.along[0], line.along[1], 0.0],
+                v_axis: [0.0, 0.0, 1.0],
+            },
+            domain: [[-100.0, 100.0], [-100.0, 100.0]],
+        };
+        let (parted, made) = split_faces(&body, &order, &faces, &[tool])
+            .unwrap()
+            .unwrap();
+        assert!(made.iter().all(|&n| n == 1), "{made:?}");
+        body = parted;
+    }
+    body
+}
+
+fn faces(body: &Body) -> usize {
+    kernel_copy(body).1.face_list().len()
+}
+
+/// `body` blended in one go along the upright edges at `corners`: valid, and `taken` off it at
+/// each. The faces it has then.
+fn blended(body: &Body, kind: Blend, corners: &[[f64; 2]], taken: f64, what: &str) -> usize {
+    let before = body.volume(1e-9).unwrap();
+    let edges: Vec<usize> = corners
+        .iter()
+        .map(|&[x, y]| edge_at(body, [x, y, PLATE[2] / 2.0]))
+        .collect();
+    blend(body, kind, &edges, &[SIZE], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {report}");
+    let (got, want) = (
+        before - body.volume(1e-9).unwrap(),
+        taken * corners.len() as f64,
+    );
+    assert!((got - want).abs() < 1e-5, "{what}: takes {got}, not {want}");
+    faces(body)
+}
+
+/// What a round and a chamfer of [`SIZE`] take off a right-angled upright edge.
+fn round_and_chamfer() -> [(Blend, f64); 2] {
+    let square = SIZE * SIZE * PLATE[2];
+    [
+        (Blend::Round, square * (1.0 - PI / 4.0)),
+        (Blend::Chamfer, square / 2.0),
+    ]
+}
+
+/// Lines that split a wall together with the top, the bottom or both, nearer the corner than the
+/// blend reaches: one, two, one on each wall, and one across the corner's tip, which splits both
+/// walls. The blend adds its one face and takes off each strip of a wall and each piece of the
+/// top or bottom that lies wholly under it.
+#[test]
+fn a_corner_is_blended_past_a_line_that_splits_a_wall_and_the_top_together() {
+    let tip = |faces| Line {
+        through: [4.0, 0.0],
+        along: [-FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+        faces,
+    };
+    let cases: [(&str, Vec<Line<'_>>, [usize; 2]); 8] = [
+        ("one, top", vec![at_x(3.0, &[TOP, WALL_Y0])], [8, 8]),
+        ("one, bottom", vec![at_x(3.0, &[BOTTOM, WALL_Y0])], [8, 8]),
+        (
+            "one, both",
+            vec![at_x(3.0, &[TOP, BOTTOM, WALL_Y0])],
+            [9, 9],
+        ),
+        (
+            "one on the other wall",
+            vec![at_y(3.0, &[TOP, BOTTOM, WALL_X0])],
+            [9, 9],
+        ),
+        (
+            "two",
+            vec![
+                at_x(2.0, &[TOP, BOTTOM, WALL_Y0]),
+                at_x(5.0, &[TOP, BOTTOM, WALL_Y0]),
+            ],
+            [11, 11],
+        ),
+        // (the top's piece at the corner, 3 by 3: the chamfer's line x + y = 8 passes outside it)
+        (
+            "one on each wall",
+            vec![
+                at_x(3.0, &[TOP, WALL_Y0]),
+                at_y(3.0, &[TOP, TOP_BESIDE_X0, WALL_X0]),
+            ],
+            [10, 9],
+        ),
+        // (the round's nearest point to the corner has x + y = (2 - √2) 8 = 4.69)
+        (
+            "across the tip, top",
+            vec![tip(&[TOP, WALL_Y0, WALL_X0])],
+            [7, 7],
+        ),
+        (
+            "across the tip, both",
+            vec![tip(&[TOP, BOTTOM, WALL_Y0, WALL_X0])],
+            [7, 7],
+        ),
+    ];
+    for (name, lines, left) in cases {
+        for ((kind, taken), left) in round_and_chamfer().into_iter().zip(left) {
+            let what = format!("{name}, {kind:?}");
+            let body = split(make_box([0.0; 3], PLATE).unwrap(), &lines);
+            let got = blended(&body, kind, &[[0.0; 2]], taken, &what);
+            assert_eq!(got, left, "{what}");
+        }
+    }
+}
+
+/// Both corners of a wall in one blend, each past a line of its own.
+#[test]
+fn two_corners_are_blended_together_past_lines_that_split_their_wall_and_the_top() {
+    for (kind, taken) in round_and_chamfer() {
+        let what = format!("{kind:?}");
+        let all = [TOP, BOTTOM, WALL_Y0];
+        let lines = [at_x(3.0, &all), at_x(36.0, &all)];
+        let body = split(make_box([0.0; 3], PLATE).unwrap(), &lines);
+        let got = blended(&body, kind, &[[0.0; 2], [PLATE[0], 0.0]], taken, &what);
+        assert_eq!(got, 12, "{what}");
+    }
+}
+
+/// What was built before is as it was: a line that splits one face alone, one the blend ends on
+/// exactly or does not reach, and two that cross the edge at two places.
+#[test]
+fn lines_that_split_one_face_at_a_time_or_lie_past_the_blend_leave_it_as_it_was() {
+    let cases: [(&str, Vec<Line<'_>>, usize); 5] = [
+        ("top alone", vec![at_x(3.0, &[TOP])], 8),
+        ("wall alone", vec![at_x(3.0, &[WALL_Y0])], 7),
+        // (the strip up to the line is the blend's own width)
+        ("at its end", vec![at_x(SIZE, &[TOP, BOTTOM, WALL_Y0])], 9),
+        ("past it", vec![at_x(12.0, &[TOP, BOTTOM, WALL_Y0])], 10),
+        (
+            "the top nearer",
+            vec![at_x(3.0, &[TOP]), at_x(3.5, &[WALL_Y0])],
+            8,
+        ),
+    ];
+    for (name, lines, left) in cases {
+        for (kind, taken) in round_and_chamfer() {
+            let what = format!("{name}, {kind:?}");
+            let body = split(make_box([0.0; 3], PLATE).unwrap(), &lines);
+            let got = blended(&body, kind, &[[0.0; 2]], taken, &what);
+            assert_eq!(got, left, "{what}");
+        }
+    }
+}

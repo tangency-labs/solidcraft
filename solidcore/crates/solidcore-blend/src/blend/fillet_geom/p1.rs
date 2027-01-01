@@ -705,8 +705,9 @@ pub struct FilletVertex {
     pub tangent_end: bool,
     /// Not upstream (#23834): the edge use N the rail's search took past its side edge's far
     /// end, where the end face runs on tangentially into a face H
-    /// (`side_edgeuse_across_end_face_run_on`); `None` where it took no such step. The End
-    /// sends a rail end on N to the global merge.
+    /// (`side_edgeuse_across_end_face_run_on`, or `side_edgeuse_across_both_faces` where the
+    /// rail's face runs on there too); `None` where it took no such step. The End sends a rail
+    /// end on N to the global merge.
     pub end_face_run_on: Option<EdgeuseId>,
     /// Not upstream (#32020): the vertex at the far end of the side edge (or of the last of its
     /// pieces, split by seams) the rail's search found no meeting on, where another End of the

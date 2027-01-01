@@ -26,6 +26,7 @@
 //! | [`end_awaits_rollover`], [`end_can_await_rollover`], [`end_past_tangent_edge`], `end_rolls_over`, `ends_in_tangent_edge` (private) | none (#2406: the End's rail rolls over a tangent edge first) |
 //! | [`side_edgeuse_across_rolled_edge`] | none (solidcore-native tangent rollover: a rail rolled over a tangent edge the whole length ends on the next side edge) |
 //! | `seam_edgeuse_across_rolled_edge`, `leaves_vertex` (private) | none (#43033: the same where the side edge is a closed wall's seam) |
+//! | [`side_edgeuse_across_both_faces`] | none (tangency-labs/solidcraft#46261: the same where the end face runs on at that vertex too) |
 //! | `rail_rolls_on_past_side_edge` (private) | none (#15767: a rail past a side edge's end that rolls on over a smooth edge there) |
 //! | `end_section_rolls_over` (private) | none (#15767: the roll-over lies wholly before the end face) |
 //! | [`place_rolled_rail_end`]         | none (#2406: a rail end not reached on the End's plane before the rollover) |
@@ -2381,6 +2382,68 @@ pub fn side_edgeuse_across_rolled_edge(
     Ok(None)
 }
 
+/// Not the fork's (tangency-labs/solidcraft#46261): the side edge of `eu`, between the rail's
+/// face F (`eu`'s face) and the end face G, continued across its end `at` where F and G both run
+/// on smoothly into the next faces, X and H: the 4-edge vertex of
+/// [`side_edgeuse_across_rolled_edge`], with X read off it. A line that splits a wall and the top
+/// beside it together makes one where it crosses their edge, as a bend line of an unfolded sheet
+/// does. Returns the next side edge's use on X. `None` at any other vertex, and where G meets H
+/// at more than the kernel's angle tolerance, the most an end is taken across
+/// ([`side_edgeuse_across_end_face_run_on`]).
+///
+/// # Errors
+/// Those of the topology walks and the tangency tests.
+pub fn side_edgeuse_across_both_faces(
+    k: &Kernel,
+    target: &mut Brep,
+    eu: EdgeuseId,
+    at: VertexId,
+    tangency_tol_rad: f64,
+) -> Result<Option<EdgeuseId>> {
+    let edges = vertex::edges(target, at, None)?;
+    if edges.len() != 4 {
+        return Ok(None);
+    }
+    let (Some(side_edge), Some(across)) = (eu1::edge(target, eu)?, eu1::radial(target, eu)?) else {
+        return Ok(None);
+    };
+    let (Some(rail_face), Some(end_face)) = (eu1::face(target, eu)?, eu1::face(target, across)?)
+    else {
+        return Ok(None);
+    };
+    // a face's other edge at the vertex, and the face beyond it
+    let run_on = |target: &Brep, face: FaceId| -> Result<Option<(EdgeId, FaceId)>> {
+        for &edge in edges.iter().filter(|&&edge| edge != side_edge) {
+            match *edge::faces(target, edge, None)?.as_slice() {
+                [a, b] if a == face => return Ok(Some((edge, b))),
+                [a, b] if b == face => return Ok(Some((edge, a))),
+                _ => {}
+            }
+        }
+        Ok(None)
+    };
+    let (Some((_, rolled)), Some((crease, next_end_face))) =
+        (run_on(target, rail_face)?, run_on(target, end_face)?)
+    else {
+        return Ok(None);
+    };
+    let Some(next) =
+        side_edgeuse_across_rolled_edge(k, target, eu, at, Some(rolled), tangency_tol_rad)?
+    else {
+        return Ok(None);
+    };
+    if eu1::face(target, next)? != Some(next_end_face) {
+        return Ok(None);
+    }
+    let crease_eu = eu1::primary_edgeuse(target, crease)?
+        .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutEdgeuses))?;
+    let tol_deg = rad_to_deg(tangency_tol_rad).min(crate::geom::tol::ANG_TOL_DEG);
+    if !check_tangential_edgeuse_at_vertex(k, target, crease_eu, at, tol_deg)? {
+        return Ok(None);
+    }
+    eu1::radial(target, next)
+}
+
 /// Not the fork's (SolidCraft #43033): [`side_edgeuse_across_rolled_edge`] where the side edge
 /// of `eu` is the seam of a closed face, `wall` (a boss's wall), which lies on both its sides. At
 /// the seam's end `at` the wall's closed rim runs smoothly onto `rolled_face` (the round on the
@@ -4692,9 +4755,10 @@ pub fn calc_end_edge_geom(
     // ([`side_edgeuse_across_end_face_run_on`]), ends where the round meets G and H, which
     // are one smooth surface there: no single end face holds the End's rib. The end rib is
     // deleted and the global merge cuts the round on G and H, as where the end face runs on
-    // past a side edge the rail runs past (below). Only where the rail's search took that
-    // step (`FilletVertex::end_face_run_on`): a rail end reached on such an edge another way
-    // (a half-arc rim's halves across their seam) keeps its End.
+    // past a side edge the rail runs past (below). So does a rolled rail's end past a vertex
+    // where the end face runs on too ([`side_edgeuse_across_both_faces`], #46261). Only where
+    // the rail's search took that step (`FilletVertex::end_face_run_on`): a rail end reached on
+    // such an edge another way (a half-arc rim's halves across their seam) keeps its End.
     if !cliff_overflow && miss_fv.is_none() && end_rib.is_some() {
         for fv in [start_fv, end_fv] {
             let record = pseudo.fillet_vertex(fv)?;

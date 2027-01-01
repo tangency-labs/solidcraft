@@ -816,6 +816,38 @@ fn rolls_anywhere(fb: &FilletBrep, solvers: &RailSolvers<'_>, g: FilletGeomId) -
     Ok(solver.rolled_faces.iter().any(Option::is_some))
 }
 
+/// Not upstream (#23834): whether `corner` is the End on its end face of a blend that takes
+/// material off: a round or a chamfer of a convex edge between two faces of a solid. Only such an
+/// End ends past its end face, where that face runs on smoothly into the next one. A failure in
+/// telling is `false`: the End is then as it was before.
+///
+/// # Errors
+/// Only an unported or cancelled step's.
+fn ends_convex_blend(k: &Kernel, target: &mut Brep, corner: &FilletCorner) -> Result<bool> {
+    let on_end_face = corner
+        .blend
+        .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face);
+    let blended = corner
+        .solver_eus
+        .as_deref()
+        .and_then(|eus| eus.first().copied());
+    let (true, Some(blended)) = (on_end_face, blended) else {
+        return Ok(false);
+    };
+    let mut convex = || -> Result<bool> {
+        let Some(e) = eu1::edge(target, blended)? else {
+            return Ok(false);
+        };
+        Ok(edge::is_manifold(target, e)?
+            && !crate::blend::fillet_solver::p5::is_concave_edge(k, target, e)?)
+    };
+    match convex() {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+        told => told,
+    }
+}
+
 /// Not upstream: the start of geometry `g`'s solve at vertex `v` taken from the ball of `other`,
 /// the other blend at the same Join vertex, where `start` (`g`'s rail end there) is no ball of
 /// `g`'s own offsets and `other`'s is one of both blends'. A rollover partway along `g`'s rail
@@ -5038,31 +5070,12 @@ impl FilletBrep {
         rail_index: usize,
     ) -> Result<Option<FaceId>> {
         let mut find = || -> Result<Option<FaceId>> {
-            let the_corner = corners.corner(corner)?;
-            if !the_corner
-                .blend
-                .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face)
-            {
-                return Ok(None);
-            }
             let geom = self.geom(g1)?;
             match geom.fillet_solver() {
                 Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
                 _ => return Ok(None),
             }
-            let Some(eu) = the_corner
-                .solver_eus
-                .as_deref()
-                .and_then(|eus| eus.first().copied())
-            else {
-                return Ok(None);
-            };
-            let Some(e) = eu1::edge(target, eu)? else {
-                return Ok(None);
-            };
-            if !edge::is_manifold(target, e)?
-                || crate::blend::fillet_solver::p5::is_concave_edge(k, target, e)?
-            {
+            if !ends_convex_blend(k, target, corners.corner(corner)?)? {
                 return Ok(None);
             }
             match geom.rail(rail_index) {
@@ -5276,11 +5289,25 @@ impl FilletBrep {
                         Some(rolled),
                         tol_rad,
                     )?;
+                    // Not upstream (tangency-labs/solidcraft#46261): the vertex at which the end
+                    // face too runs on into the next one, where a line splits it together with the
+                    // rail's face: past it the rail ends on the next end face
+                    let mut end_face_left_at = None;
                     let (next_eu, next_near) = if let Some(b) = beyond {
-                        (eu1::radial(target, b)?, far)
+                        let next = eu1::radial(target, b)?;
+                        let both = crate::blend::blend_corner::end::side_edgeuse_across_both_faces(
+                            k, target, side_eu1, far, tol_rad,
+                        )?;
+                        if both.is_some()
+                            && both == next
+                            && ends_convex_blend(k, target, corners.corner(corner)?)?
+                        {
+                            end_face_left_at = Some(far);
+                        }
+                        (next, far)
                     } else {
                         // Multi-hop across coplanar / smooth face splits on the end face
-                        let end_face = match eu1::radial(target, side_eu1)? {
+                        let mut end_face = match eu1::radial(target, side_eu1)? {
                             Some(r) => eu1::face(target, r)?,
                             None => None,
                         };
@@ -5292,17 +5319,35 @@ impl FilletBrep {
                         }
                         let mut reached = None;
                         for _ in 0..crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
-                            let Some(step) =
+                            let step =
                                 crate::blend::blend_corner::end::side_edgeuse_across_rolled_edge(
                                     k, target, cur_eu, cur_far, None, tol_rad,
-                                )?
-                            else {
-                                break;
+                                )?;
+                            let on_face = if let Some(step) = step {
+                                if end_face.is_some() && eu1::face(target, step)? != end_face {
+                                    break;
+                                }
+                                eu1::radial(target, step)?
+                            } else {
+                                let both =
+                                    crate::blend::blend_corner::end::side_edgeuse_across_both_faces(
+                                        k, target, cur_eu, cur_far, tol_rad,
+                                    )?;
+                                if both.is_some()
+                                    && !ends_convex_blend(k, target, corners.corner(corner)?)?
+                                {
+                                    break;
+                                }
+                                if let Some(both) = both {
+                                    end_face = match eu1::radial(target, both)? {
+                                        Some(r) => eu1::face(target, r)?,
+                                        None => None,
+                                    };
+                                    end_face_left_at = end_face_left_at.or(Some(cur_far));
+                                }
+                                both
                             };
-                            if end_face.is_some() && eu1::face(target, step)? != end_face {
-                                break;
-                            }
-                            let Some(on_face) = eu1::radial(target, step)? else {
+                            let Some(on_face) = on_face else {
                                 break;
                             };
                             let Some(face_id) = eu1::face(target, on_face)? else {
@@ -5349,7 +5394,7 @@ impl FilletBrep {
                             crate::intersect::point_class::PointClassType::Edgeuse,
                             Some(EntityRef::Edgeuse(next)),
                         );
-                        return self.calc_rail_int_edgeuse_with_solvers(
+                        self.calc_rail_int_edgeuse_with_solvers(
                             k,
                             v,
                             opt_fg,
@@ -5359,7 +5404,22 @@ impl FilletBrep {
                             Some(next_near),
                             placed_by,
                             depth + 1,
-                        );
+                        )?;
+                        // a rail that ends at the vertex itself ends on its own end face still
+                        if let Some(left_at) = end_face_left_at {
+                            let past = self
+                                .vertex_point(v)?
+                                .distance(target.vertex(left_at)?.point);
+                            let tol = corners.corner(corner)?.approx_tol_3d;
+                            let record = self.fillet_vertex_mut(v)?;
+                            if let (true, Some(EntityRef::Edgeuse(on))) = (
+                                record.is_processed() && past > tol,
+                                record.point_class_object(),
+                            ) {
+                                record.set_end_face_run_on(Some(on));
+                            }
+                        }
+                        return Ok(());
                     }
                 }
             }

@@ -20693,6 +20693,81 @@ fn edge_flange_feature_copies_keep_each_segment_at_its_own_end() {
     assert!((m2 - (2.0 * m1 - m0)).abs() < 1e-6 * v2, "{m2}, not {}", 2.0 * m1 - m0);
 }
 
+/// An L bent from a sheet, two legs of 120 and the bend between them, 200 wide, `thickness` thick with the
+/// inside radius `radius`, unfolded, and its edge y = 0 cut back at 20 degrees from x = `corner` on: a blunt
+/// corner there, beside the bend's two lines or between them.
+#[allow(clippy::disallowed_methods, reason = "the cut's slope, by hand")]
+fn blunt_corner_on_an_unfolded_bend([thickness, radius, k_factor]: [f64; 3], corner: f64) -> Session {
+    let mut s = Session::default();
+    let rule = json!({"name": "R", "thickness": thickness, "bend_radius": radius, "k_factor": k_factor, "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[-120, 0], [0, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 120]], "ids": ["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": ["a", "b"], "distance": 200}));
+    run(&mut s, "sheet.unfold", json!({}));
+    let rise = (130.0 - corner) * 20.0_f64.to_radians().tan();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge", "project_edges": false}));
+    run(&mut s, "sketch.line", json!({"points": [[corner, 0], [130, 0], [130, rise]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "through_all": true, "operation": "cut", "direction": "symmetric"}));
+    s
+}
+
+/// What a round of radius 40 takes off that corner, by hand, on the flat and folded: the area between the
+/// corner and the arc, and folded the part of it between the bend's lines counted (r + t/2) / (r + k t) times.
+#[allow(clippy::disallowed_methods, reason = "the expected volumes, by hand")]
+fn blunt_corner_rounded([thickness, radius, k_factor]: [f64; 3], corner: f64) -> (f64, f64) {
+    let slope = 20.0_f64.to_radians();
+    let reach = 40.0 * (slope / 2.0).tan();
+    let (from, to) = (corner - reach, corner + reach * slope.cos());
+    let bend = [-radius, -radius + FRAC_PI_2 * (radius + k_factor * thickness)];
+    let gap = |x: f64| 40.0 - (1600.0 - (x - from) * (x - from)).sqrt() - (x - corner).max(0.0) * slope.tan();
+    let mut cuts = vec![from, corner, to];
+    cuts.extend(bend.into_iter().filter(|&x| from < x && x < to));
+    cuts.sort_by(f64::total_cmp);
+    let (mut flat, mut folded) = (0.0, 0.0);
+    for piece in cuts.windows(2) {
+        let taken = thickness * simpson(gap, piece[0], piece[1], 200);
+        let middle = (piece[0] + piece[1]) / 2.0;
+        let bent = bend[0] < middle && middle < bend[1];
+        flat += taken;
+        folded += taken * if bent { (radius + thickness / 2.0) / (radius + k_factor * thickness) } else { 1.0 };
+    }
+    // the whole of it, in closed form
+    assert!((flat - thickness * 1600.0 * ((slope / 2.0).tan() - slope / 2.0)).abs() < 1e-9, "{flat}");
+    (flat, folded)
+}
+
+/// #46261: a round on an outside corner of an unfolded sheet, where a bend line crosses what it takes off, on
+/// either side of the corner, one line on each side, or both on one side. It was refused: the line splits the
+/// sheet's top, its bottom and the wall between them at one point. The round takes off what it does on a plain
+/// plate, folds with the sheet, and is in the flat pattern.
+#[test]
+fn a_corner_rounded_past_a_bend_line_on_the_unfolded_sheet_folds_back() {
+    let (thick, thin) = ([3.0, 30.0, 0.3], [1.0, 1.0, 0.4]);
+    for (sheet, corner) in [(thick, -25.0), (thick, -30.785), (thick, 15.0), (thin, 0.0), (thin, 2.5)] {
+        let what = format!("{sheet:?}, corner at {corner}");
+        let mut sharp = blunt_corner_on_an_unfolded_bend(sheet, corner);
+        let mut s = blunt_corner_on_an_unfolded_bend(sheet, corner);
+        let half_way = sheet[0] / 2.0;
+        run(&mut s, "solid.fillet", json!({"edges": [[corner, 0, half_way]], "radius": 40}));
+        let (flat_taken, folded_taken) = blunt_corner_rounded(sheet, corner);
+        let taken = exact_volume(&sharp) - exact_volume(&s);
+        assert!((taken - flat_taken).abs() < 1e-3, "{what}: takes {taken} off the flat, not {flat_taken}");
+
+        run(&mut sharp, "sheet.refold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+        let taken = exact_volume(&sharp) - exact_volume(&s);
+        assert!((taken - folded_taken).abs() < 1e-3, "{what}: takes {taken} off the folded sheet, not {folded_taken}");
+        // (the outline's arc is in short chords)
+        let taken = (flat_area(&flat(&mut sharp)) - flat_area(&flat(&mut s))) * sheet[0];
+        assert!((taken - flat_taken).abs() < 0.05, "{what}: takes {taken} off the flat pattern, not {flat_taken}");
+    }
+}
+
 /// A sheet 1 thick with the outline `outline`, an edge flange `flange` (20 high where it gives no height,
 /// bent at R 1 inside) and then the `steps`, before the flange is copied.
 fn plate_to_copy_a_flange_on(outline: &[[f64; 2]], flange: Value, steps: &[(&str, Value)]) -> Session {
