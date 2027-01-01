@@ -2886,6 +2886,8 @@ mod tests {
         type R = ProceduralBlendRecord;
         let record = round_record();
         let nested = Box::new(record.clone());
+        let mut nested_moved = nested.clone();
+        nudge(&mut nested_moved.definition.bound);
         let law = record.definition.leader.clone();
         let with_law = law.clone();
         let mut changes: Vec<Change<R>> = vec![
@@ -2904,6 +2906,9 @@ mod tests {
             }),
             change("a blend as support", move |r: &mut R| {
                 r.definition.supports[0] = SupportRecord::Blend(nested.clone());
+            }),
+            change("a number of a blend as support", move |r: &mut R| {
+                r.definition.supports[0] = SupportRecord::Blend(nested_moved.clone());
             }),
         ];
         changes.extend(curve_changes().into_iter().map(|(what, make)| {
