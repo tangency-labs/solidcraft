@@ -491,6 +491,15 @@ Here r² = u² + v². On the circular boundary the wave becomes
 10 + A cos(3θ). The cubic integrates to zero over the disk. This tests a
 curved trim whose height varies around a single cylindrical wall.
 
+For a pond ripple use the XYZ command with x = u, y = v, s = (u² + v²)/100
+and z = 6 + A exp(−0.7s − 10s⁴) cos(k ln(1 + 6s)) in mm. Choose
+k = 5.5π / ln 7 so the last wave meets the nominal 6 mm rim at
+radius 10 mm. The sheet extends to ±10.25 mm on both axes. Set
+A = 1.2 mm initially and allow 0 through 1.5 mm. Compare the
+trimmed volume with 100π times the integral of z over 0 ≤ s ≤ 1.
+The spline approximates the roof. Check its fit and the volume
+independently.
+
 The Python example assumes a new document and uses separate timeline
 steps. For a future single native enclosure command, require a bounded
 height check over the actual footprint, unambiguous lower piece selection,

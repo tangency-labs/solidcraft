@@ -112,6 +112,23 @@ depth, instruction and parameter limits.
   larger. Removing the separate tool body later in the timeline leaves
   its source feature editable.
 
+## Circular ripple
+
+Using squared radius avoids a square root and gives zero radial slope
+at the centre. The logarithmic phase spreads the rings more evenly
+than a phase linear in squared radius. The exponential envelope damps
+the outer waves. The minimum logarithm argument is 1 throughout the
+square. The graph is bounded between 4.5 and 7.5 mm throughout the
+coefficient range, well clear of the stock ends. Its projected x and y
+are the identity, so an open chart can be fitted and trimmed by a
+cylindrical wall without a polar seam.
+
+The first envelope exp(−1.3s), with s the normalized squared radius,
+left a steep slope at the rim. IGES reimport reported a 0.00002302 mm
+gap covered by the edge tolerance. Adding a fourth-power term in the
+exponent and reducing the linear damping preserved the centre waves
+and gave a flatter rim. The unchanged IGES and STEP audits then passed.
+
 ## Singular surfaces
 
 The ordinary XYZ command requires a regular, injective chart. A

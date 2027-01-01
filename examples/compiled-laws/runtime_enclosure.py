@@ -51,14 +51,15 @@ def example(case, amplitude):
         # The phase reaches 5.5*pi at the rim. Depending only on r² keeps
         # the centre differentiable and avoids division by radius.
         k = 5.5 * math.pi / math.log(7)
-        z = f"6+A*exp(-0.013*(u*u+v*v))*cos({k}*ln(1+0.06*(u*u+v*v)))"
+        s = "(0.01*(u*u+v*v))"
+        z = f"6+A*exp(-0.7*{s}-10*{s}*{s}*{s}*{s})*cos({k}*ln(1+6*{s}))"
         law = dict(version="xyz.v1", coordinates=["u", "v", z],
                    u=[-10.25, 10.25], v=[-10.25, 10.25], tolerance_mm=0.05,
                    parameters=[dict(name="A", value=amplitude, bounds=[0, 1.5])])
-        # Independent disk integral. With s=r², dV=pi*z(s) ds.
+        # Independent disk integral in squared radius normalized by R².
         n = 16384
-        samples = (100 * (i + 0.5) / n for i in range(n))
-        mean = math.fsum(math.exp(-0.013*s)*math.cos(k*math.log1p(0.06*s)) for s in samples) / n
+        samples = ((i + 0.5) / n for i in range(n))
+        mean = math.fsum(math.exp(-0.7*t - 10*t**4)*math.cos(k*math.log1p(6*t)) for t in samples) / n
         return law, 100 * math.pi * (6 + amplitude * mean)
     # Over a radius-10 disk the mean of r² is 50. The odd cubic integrates
     # to zero and equals 1000*cos(3 theta) on the rim. Over a 16 mm square
@@ -91,7 +92,9 @@ def run(sc, opts, folder, case, amplitude, audit):
         saved = doc.call("timeline.inspect", feature=feature)["definition"]["law"]
         if saved != law:
             raise ValueError(saved)
-        other = (0.5 if amplitude != 0.5 else 1.2) if case == "Ripple" else (1 if amplitude != 1 else 3)
+        other = 1 if amplitude != 1 else 3
+        if case == "Ripple":
+            other = 0.5 if amplitude != 0.5 else 1.2
         saved["parameters"][0]["value"] = other
         doc.cmd.timeline.redefine(feature=feature, command="surface.law_patch",
                                   params=dict(law=saved, name="Roof", body_name="Sheet"))
@@ -109,10 +112,10 @@ def main():
     parser.add_argument("output", type=Path, help="new directory")
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--case", choices=("Box", "Dome", "Wave", "Ripple", "all"), default="all")
-    parser.add_argument("--amplitude", type=float, help="mm, defaults to 1.2 for Ripple and 3 otherwise")
+    parser.add_argument("--amplitude", type=float, help="mm, default 3. For --case Ripple use 0 to 1.5, default 1.2. The all run keeps Ripple at 1.2.")
     parser.add_argument("--audit", action="store_true", help="reimport CAD exports and check the STL mesh")
     args = parser.parse_args()
-    limit = 1.5 if args.case in ("Ripple", "all") else 5
+    limit = 1.5 if args.case == "Ripple" else 5
     if args.amplitude is not None and not 0 <= args.amplitude <= limit:
         parser.error(f"amplitude must be in [0, {limit}] mm")
     cli = args.cli.resolve(strict=True)
@@ -123,8 +126,12 @@ def main():
     folder.mkdir(parents=True)
     opts = dict(cli=str(cli), allow_paths=[str(folder)])
     for case in (("Box", "Dome", "Wave", "Ripple") if args.case == "all" else (args.case,)):
-        default = 1.2 if case == "Ripple" else 3.0
-        run(sc, opts, folder, case, default if args.amplitude is None else args.amplitude, args.audit)
+        amplitude = args.amplitude
+        if case == "Ripple" and args.case == "all":
+            amplitude = 1.2
+        if amplitude is None:
+            amplitude = 1.2 if case == "Ripple" else 3.0
+        run(sc, opts, folder, case, amplitude, args.audit)
 
 
 if __name__ == "__main__":

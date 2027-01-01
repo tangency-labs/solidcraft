@@ -47,7 +47,8 @@ again or rebuilding the software.
 5. Use the same height equation over a rectangular or circular footprint.
    Keep the blank's base and sides, trim the roof to the footprint and
    edit the equation after reopening. Show both a level circular rim
-   and a rim with alternating peaks and valleys.
+   and a rim with alternating peaks and valleys. Test a damped circular
+   ripple on a cylinder as a nonpolynomial, editable roof.
 6. Show how to turn two specific self-intersecting surfaces into sound
    solids. Keep the supplied domains. Identify every trim, bridge or
    change of thickness explicitly. Provide a section of the Klein bottle

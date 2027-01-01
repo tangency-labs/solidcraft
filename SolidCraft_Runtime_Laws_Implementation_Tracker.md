@@ -146,11 +146,30 @@ closed surface with consistently oriented triangle pairs.
 
 Saved examples are in `../law-d983-run/enclosures/` and the audit is
 in `../law-d983-run/enclosures.log`. With the client and CLI below,
-run the following in a new folder. Omit `--case Wave` for all three.
+run the following in a new folder. The default run also builds the ripple.
 
 ```powershell
 py -B examples/compiled-laws/runtime_enclosure.py "$work/enclosures-next" --cli $cli --case Wave --amplitude 3 --audit
+py -B examples/compiled-laws/runtime_enclosure.py "$work/ripple-next" --cli $cli --case Ripple --amplitude 1.2 --audit
 ```
+
+### Pond ripple
+
+Use `../law-d983-run/ripple-02/Ripple.sc` with the updated SolidCraft
+build. Edit **Roof** in the timeline. The user coefficient A accepts
+0 through 1.5 mm. The file contains the three equations and their
+limits. `Ripple.json` also works with the sheet script's `--source`.
+
+The 20 mm cylinder has a flat base, a nominal 6 mm rim and a 7.2 mm
+centre crest. The 32 × 32 span top met the requested 0.05 mm tolerance
+with a pre-trim position bound of 0.038771 mm. The kernel reported
+one sound shell and three faces. The measured volume was 1,886.955726
+mm³ against 1,886.955878 mm³ from the disk integral. At A = 0.5 mm
+the volume became 1,885.788981 mm³. Undo and redo restored both results.
+IGES and STEP imports preserved volume and topology without warnings.
+The STL had 189,554 triangles, one closed shell, Euler characteristic 2
+and 0.0083% relative volume error. The first profile in `ripple-01/`
+had an IGES edge warning. See [Circular ripple](SolidCraft_Runtime_Laws_Learnings.md#circular-ripple).
 
 ## First increment checkpoints
 
