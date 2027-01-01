@@ -6629,6 +6629,11 @@ impl Renderer {
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         instanced_edges(pass, m, false);
         in_moving(pass, &|pass, mv| instanced_edges(pass, mv, false));
+        // The open sketch's grid on the face it lies on (#6799), under the sketch's own lines.
+        if !cb.product {
+            pass.set_bind_group(0, scene_bind(&res.pic.grid, &res.bind), &[]);
+            lines(pass, &res.guide_line, &res.pic.grid.guide_lines);
+        }
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         lines(pass, &res.line, &sk.lines);
         lines(pass, &res.ink, &sk.ink);
@@ -8977,6 +8982,35 @@ mod glass_tests {
         }
     }
 
+    /// The open sketch's grid on the face it lies on (#6799): over that face, behind a body in front
+    /// of it, and whole where a section takes the body away.
+    #[test]
+    fn a_sketchs_guide_line_shows_on_its_face_and_is_not_cut_by_the_section_plane() {
+        let red = [255, 0, 0, 255];
+        let pixel = |face_z: f32, cut: [f32; 4]| {
+            let mut model = GpuScene::default();
+            let grey = model.color([128, 128, 128, 255]);
+            let at = |x: f32, y: f32| [x, y, face_z];
+            for p in [at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0), at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)] {
+                model.tri(p, [0.0, 0.0, 1.0], grey);
+            }
+            let mut grid = GpuScene::default();
+            let c = grid.color(red);
+            grid.guide_line([-9.0, 0.0, 0.0], [9.0, 0.0, 0.0], c, 6.0);
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            middle_pixel_with_grid(format, None, model, GpuScene::default(), Some(grid), [None, None], false, 1, cut)
+        };
+        // Hides everything with x > -1, the middle pixel among it.
+        let cut = [1.0, 0.0, 0.0, -1.0];
+        let Some(on_face) = pixel(0.0, [0.0; 4]) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        assert_eq!(on_face, red, "on the face it lies on");
+        assert_ne!(pixel(5.0, [0.0; 4]), Some(red), "a body in front hides it");
+        assert_eq!(pixel(0.0, cut), Some(red), "whole where the section takes the body away");
+    }
+
     /// A large import's triangles once went into one buffer past the device's limit (524 MB
     /// against 256 MB) and the app crashed (#883): they are split into whole triangles.
     #[test]
@@ -9976,6 +10010,22 @@ mod glass_tests {
         depth_override: Option<wgpu::TextureFormat>,
         scene: GpuScene,
         sketch: GpuScene,
+        layers: [Option<GpuScene>; 2],
+        oit: bool,
+        samples: u32,
+        clip: [f32; 4],
+    ) -> Option<[u8; 4]> {
+        middle_pixel_with_grid(format, depth_override, scene, sketch, None, layers, oit, samples, clip)
+    }
+
+    /// [`middle_pixel_with_layers`] with a grid scene.
+    #[allow(clippy::too_many_arguments)]
+    fn middle_pixel_with_grid(
+        format: wgpu::TextureFormat,
+        depth_override: Option<wgpu::TextureFormat>,
+        scene: GpuScene,
+        sketch: GpuScene,
+        grid: Option<GpuScene>,
         [highlight, preview]: [Option<GpuScene>; 2],
         oit: bool,
         samples: u32,
@@ -9998,8 +10048,8 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 2,
             sketch_slot: Arc::new(Mutex::new(Some(sketch))),
-            grid_key: 0,
-            grid_slot: Default::default(),
+            grid_key: if grid.is_some() { 5 } else { 0 },
+            grid_slot: Arc::new(Mutex::new(grid)),
             hl_key: if highlight.is_some() { 3 } else { 0 },
             hl_slot: Arc::new(Mutex::new(highlight)),
             pv_key: if preview.is_some() { 4 } else { 0 },

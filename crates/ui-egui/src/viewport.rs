@@ -6079,6 +6079,11 @@ fn refresh_wireframe(app: &mut SolveApp, proj: &Proj, model_key: u64) {
     app.viewport.wireframe = outlines;
 }
 
+/// Whether the grid shows on the face it lies on: the open sketch's, where its palette says so.
+fn grid_on_faces(app: &SolveApp) -> bool {
+    app.ui.sketch_grid_on_faces && crate::sketch_view::active_sketch(app).is_some()
+}
+
 /// Where the grid lies in the view of one frame, and how it is spaced and fades there: all that
 /// its lines are drawn from ([`build_grid_scene`]).
 struct GridPlace {
@@ -6191,6 +6196,7 @@ impl GridPlace {
         self.at.map(|v| (v + 0.0).to_bits()).hash(&mut h);
         [self.half_height, self.fade.start, self.fade.end, self.ctx.viewport_height_px, self.ctx.ladder.base_unit].map(f64::to_bits).hash(&mut h);
         self.ctx.ladder.uniform_factor().hash(&mut h);
+        grid_on_faces(app).hash(&mut h);
         picture.vp.0.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
         picture.size_px.map(f32::to_bits).hash(&mut h);
         h.finish().max(1)
@@ -6245,6 +6251,10 @@ fn build_grid_scene(app: &SolveApp, place: &GridPlace, picture: Option<&Picture>
             sc.color(rgba)
         }
     };
+    // On the face the open sketch lies on, where its palette says so (#6799): depth-tested as a
+    // body's edges, which show on the face they lie on, so what stands in front still hides it.
+    // A section leaves it whole, as it does the grid drawn under the bodies.
+    let on_faces = grid_on_faces(app);
     for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
         let lines = grid_lines_with(half_height, at, fade.end, 300, ctx);
         // These lines' direction in the world, and in the picture before the division.
@@ -6272,7 +6282,12 @@ fn build_grid_scene(app: &SolveApp, place: &GridPlace, picture: Option<&Picture>
                     return;
                 }
                 let col = grid_color(&mut sc, col, line.major, alpha * line.weight);
-                sc.under_line((base + way * s0).to_f32(), (base + way * s1).to_f32(), col, wd);
+                let (a, b) = ((base + way * s0).to_f32(), (base + way * s1).to_f32());
+                if on_faces {
+                    sc.guide_line(a, b, col, wd);
+                } else {
+                    sc.under_line(a, b, col, wd);
+                }
             });
         }
     }
@@ -33366,6 +33381,37 @@ mod grid_plane_tests {
         assert!(grid(&app).is_empty());
         app.viewport.hover = Some(Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None });
         assert!(grid(&app).is_empty(), "no preview grid with the Grid switch off");
+    }
+
+    /// #6799: with the palette's option on, the open sketch's grid is drawn depth-tested, line for line
+    /// the one drawn under the bodies otherwise, so it shows on the face the sketch lies on and what
+    /// stands in front of it hides it. The ground grid stays under the bodies.
+    #[test]
+    fn the_open_sketchs_grid_shows_on_its_face_when_asked() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.ui.show_grid = true;
+        app.ui.sketch_grid_on_faces = true;
+        let grid = |app: &SolveApp| whole_grid(app, &projection(app, rect));
+        let sketch = |app: &SolveApp| build_sketch_scene(app, &projection(app, rect));
+        let key = |app: &mut SolveApp| {
+            let proj = projection(app, rect);
+            refresh_grid_scene(app, &proj, &Picture { vp: proj.vp, size_px: [800.0, 600.0] });
+            app.viewport.grid_key
+        };
+        let ground = grid(&app);
+        assert!(!ground.under.is_empty() && ground.guide_lines.is_empty(), "no sketch is open");
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        app.ui.sketch_grid_on_faces = false;
+        let (off, under, drawn) = (key(&mut app), grid(&app), sketch(&app));
+        app.ui.sketch_grid_on_faces = true;
+        assert_ne!(key(&mut app), off, "the cached grid is drawn again");
+        let (on_face, still) = (grid(&app), sketch(&app));
+        assert!(on_face.under.is_empty() && !under.under.is_empty());
+        assert!(under.guide_lines.is_empty());
+        assert_eq!(on_face.guide_lines, under.under, "the same lines, now depth-tested, and whole under a section");
+        assert!(on_face.lines.is_empty() && under.lines.is_empty(), "nothing in the list a section cuts");
+        assert_eq!((still.lines, still.overlay), (drawn.lines, drawn.overlay), "the sketch itself is drawn as before");
     }
 
     /// #10804: a plane selected in the view, before Create Sketch, is the plane it would use, so
