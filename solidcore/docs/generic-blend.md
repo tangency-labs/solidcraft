@@ -1659,10 +1659,14 @@ near a straight angle), it is built as before. Test: `blend_room.rs`
 A chamfer longer than a short round face beside its edge keeps its flat by the same rule, on an
 outside and an inside edge, where that face runs smoothly into a cylinder or a plane. Each foot is
 where it was asked for, on its own face carried on, and the flat runs on to the face beyond
-(`fillet_tangent_rollover::flat_past_round_sides`). From a certain size on, the foot on the other
-face lies past the centre of the short face, and no offsets from the two faces hold the chamfer; the
-offsets of a straight section, which it is sized by there, are never rolled onto the face beyond. Where
-the flat isn't proved to end on that face, such a chamfer is refused as too large. Tests:
+(`fillet_tangent_rollover::flat_past_round_sides`). On each side it ends where the outline, followed from
+the edge, first meets the flat: beside a hollow face that can be on that face itself, before the foot.
+A ball rolled onto the face beyond with the chamfer's offsets touches it on another flat, unless that
+face carries the short one's surface on. So where the flat isn't proved to end on that face (it can
+pass under the whole of it), the points where the ball touches the two faces are held against the
+flat asked for, and where they are off it the chamfer is refused as too large. A face the chamfer or
+round takes whole counts as a face it rolls on for what is cut into it: a pocket there that goes
+deeper stays open, its floor cut too where the flat crosses it (`keep_features`). Tests:
 `tangent_rollover.rs` `round_consumes_small_arc`.
 
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
