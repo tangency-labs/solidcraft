@@ -31,7 +31,8 @@ pub struct PointSetSummary {
 pub enum EdgeEnd {
     /// Not an edge pick: the face the pick lies on stands.
     NotEdge,
-    /// The one face at the edge that can end the extrusion, by its index in the record.
+    /// The one face at the edge that can end the extrusion, by its index in the record
+    /// (its kernel's face id in an answer from [`crate::HeldBody::edge_end`] with topology).
     Face(usize),
     /// An edge between faces that can all end it but do not meet smoothly there (a ridge, a
     /// valley or two cones of different slope): no face to choose, so the pick's own level

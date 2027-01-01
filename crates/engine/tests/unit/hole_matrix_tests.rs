@@ -1136,6 +1136,25 @@ fn a_refused_hole_names_the_value_at_fault() {
         let e = refused(p.clone());
         assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"), "{p}: {e}");
     }
+    // A blank clearance sizes nothing, so the size is missing; beside a thread it is still refused.
+    let e = refused(json!({"clearance": " "}));
+    assert!(e.contains("needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)") && !e.contains("no clearance hole"), "{e}");
+    let e = refused(json!({"clearance": " ", "thread": "M6"}));
+    assert!(e.contains("no clearance hole"), "{e}");
+    // A thread that is not text is named before the guards that say `thread` is missing, unless a
+    // diameter or clearance sizes the hole (then it is left alone, as before).
+    for extra in [json!({"modeled": true}), json!({"hand": "left"}), json!({"thread_class": "6H"}), json!({"clearance": " "})] {
+        let mut p = json!({"thread": 6});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        let e = refused(p.clone());
+        assert!(e.contains("`thread` must be text, such as \"M6\"") && !e.contains("needs"), "{p}: {e}");
+    }
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]})).unwrap();
+    let sized = json!({"position": [0, 0, 10], "diameter": 3, "thread": 6});
+    s.execute("solid.hole", &sized).unwrap_or_else(|e| panic!("a hole sized by diameter was refused for its stray thread: {e}"));
 }
 
 // ---- the run-on above the entry face (#10695) ----------------------------------------------

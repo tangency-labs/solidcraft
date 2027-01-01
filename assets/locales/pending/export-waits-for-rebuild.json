@@ -1,0 +1,34 @@
+{
+  "en": {
+    "file_load.export_dropped": "Not exported: {path} was not written, because its design closed before it finished rebuilding.",
+    "file_load.export_waiting": "Waiting to export {path}"
+  },
+  "ar": {
+    "file_load.export_dropped": "لم يتم التصدير: لم يُكتب {path} لأن التصميم أُغلق قبل أن تنتهي إعادة بنائه.",
+    "file_load.export_waiting": "في انتظار تصدير {path}"
+  },
+  "de": {
+    "file_load.export_dropped": "Nicht exportiert: {path} wurde nicht geschrieben, weil der Entwurf geschlossen wurde, bevor er fertig neu aufgebaut war.",
+    "file_load.export_waiting": "Warte auf den Export von {path}"
+  },
+  "he": {
+    "file_load.export_dropped": "לא יוצא: {path} לא נכתב, כי העיצוב נסגר לפני שסיים להיבנות מחדש.",
+    "file_load.export_waiting": "ממתין לייצוא {path}"
+  },
+  "ja": {
+    "file_load.export_dropped": "エクスポートされませんでした: 再構築が終わる前にデザインが閉じられたため、{path} は書き込まれていません。",
+    "file_load.export_waiting": "{path} のエクスポートを待っています"
+  },
+  "ko": {
+    "file_load.export_dropped": "내보내지 않았습니다: 다시 빌드가 끝나기 전에 디자인이 닫혀서 {path}을(를) 쓰지 못했습니다.",
+    "file_load.export_waiting": "{path} 내보내기를 기다리는 중"
+  },
+  "vi": {
+    "file_load.export_dropped": "Chưa xuất: {path} chưa được ghi vì thiết kế đã đóng trước khi dựng lại xong.",
+    "file_load.export_waiting": "Đang chờ xuất {path}"
+  },
+  "zh": {
+    "file_load.export_dropped": "未导出：设计在重建完成前已关闭，因此没有写入 {path}。",
+    "file_load.export_waiting": "正在等待导出 {path}"
+  }
+}

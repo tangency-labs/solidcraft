@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect.check_body": "Check Body"
+  },
+  "ar": {
+    "cmd.inspect.check_body": "فحص الجسم"
+  },
+  "de": {
+    "cmd.inspect.check_body": "Körper prüfen"
+  },
+  "he": {
+    "cmd.inspect.check_body": "בדיקת הגוף"
+  },
+  "ja": {
+    "cmd.inspect.check_body": "ボディのチェック"
+  },
+  "ko": {
+    "cmd.inspect.check_body": "바디 검사"
+  },
+  "vi": {
+    "cmd.inspect.check_body": "Kiểm tra khối"
+  },
+  "zh": {
+    "cmd.inspect.check_body": "检查实体"
+  }
+}

@@ -1,1 +1,0 @@
-blend: refuse a blend or chamfer that cuts underneath a protruding boss on a trimmed face instead of silently deleting it

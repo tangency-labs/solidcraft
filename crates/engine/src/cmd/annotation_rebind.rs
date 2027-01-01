@@ -99,7 +99,7 @@ fn rebind(s: &mut Session, p: &Value) -> Result<Value> {
         let edited = AnnotationPlane { sketch: trial.sketch, ..plane.clone() };
         let then = Host { plane: &edited, now: plane_now(s, &edited) };
         after = reading(s, &then, &constraint);
-        findings = findings_on(s, &then, &constraint);
+        findings = findings_on(s, &then, &constraint)?;
         to = Some(NewTarget {
             made_by: maker(s, &target.reference),
             edge: target.is_face().then(|| edge_result(&trial.edge)),
@@ -218,16 +218,15 @@ fn reading(s: &Session, host: &Host<'_>, constraint: &str) -> Option<Reading> {
 }
 
 /// What `annotation.check` says of dimension `constraint` of `host` and of what is on it.
-fn findings_on(s: &Session, host: &Host<'_>, constraint: &str) -> Vec<FindingAfter> {
+fn findings_on(s: &Session, host: &Host<'_>, constraint: &str) -> Result<Vec<FindingAfter>> {
     let mut wrong = Findings::with(s, host.plane);
-    let on_it = host.records().filter(|record| record.constraint() == Some(constraint));
-    on_it
-        .flat_map(|record| {
-            let row = Row { host, record, through: Vec::new() };
-            let id = row.id();
-            wrong.of(&row).1.into_iter().map(move |finding| FindingAfter { id: id.clone(), finding }).collect::<Vec<_>>()
-        })
-        .collect()
+    let mut out = Vec::new();
+    for record in host.records().filter(|record| record.constraint() == Some(constraint)) {
+        let row = Row { host, record, through: Vec::new() };
+        let id = row.id();
+        out.extend(wrong.of(&row)?.1.into_iter().map(|finding| FindingAfter { id: id.clone(), finding }));
+    }
+    Ok(out)
 }
 
 /// The datum features and the tolerances on dimension `constraint` of `host`, then the tolerances of the

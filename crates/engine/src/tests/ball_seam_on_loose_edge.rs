@@ -44,3 +44,23 @@ fn a_ball_with_its_seam_over_a_bowed_edge_is_cut_and_intersected() {
         assert!((got - want).abs() < 1e-5, "{op}: {got}, by formula {want}");
     }
 }
+
+/// An imported block whose edges bow up to 0.05 mm off their straight lines, cut by a ball whose centre
+/// lies in the face y = 0 and that reaches over the block on three sides and grazes the fourth, x = 0.
+/// Two crossings lie close together there, so the cut is held against points of the two bodies. One
+/// of them lies on a bowed edge 0.07 mm inside the ball: the loose end of the edge that stays covers
+/// it, and no wall does (#39348).
+#[test]
+fn a_ball_that_grazes_a_block_with_bowed_edges_is_cut() {
+    let ([x, y, z], centre, r) = ([32.4279, 19.3658, 12.4577], [18.69869479721199, 0.0, 3.4801], 18.6989_f64);
+    // half a disc for every height, less its part past the block's end
+    let slice = |h: f64| {
+        let (q, d) = ((r * r - cad_geom::det::powi(h - centre[2], 2)).sqrt(), x - centre[0]);
+        let past = if q > d { (q * q * cad_geom::det::acos(d / q) - d * (q * q - d * d).sqrt()) / 2.0 } else { 0.0 };
+        PI * q * q / 2.0 - past
+    };
+    let n = 4000;
+    let common = (0..n).map(|i| slice(z * (f64::from(i) + 0.5) / f64::from(n))).sum::<f64>() * z / f64::from(n);
+    let got = combined(&mut block_and_ball("block-bowed-edges-ball-grazes-a-side.step", centre, r), "cut");
+    assert!((got - (x * y * z - common)).abs() < 1e-3, "{got}, by formula {}", x * y * z - common);
+}

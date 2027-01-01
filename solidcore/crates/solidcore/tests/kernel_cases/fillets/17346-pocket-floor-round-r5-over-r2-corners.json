@@ -363,7 +363,7 @@
   "expected": {
     "body_count": 1,
     "faces": 17,
-    "method": "40x20x20 box minus 20x10x10 open pocket (V0 = 14000 mm^3), two vertical r=2 rounds of height 10 add 80 - 20*pi. The floor R=5 chain has three straight segments of remaining length (10-5) + (20-10) + (10-5) = 20 mm, adding 20 * (1 - pi/4) * 25 = 500 - 125*pi. Two tight-corner patches (R=5, r=2) add 2 * (5/3) * (25 - (1 - pi/4) * 4) = 70 + (10/3)*pi. Total exact analytic volume: 14650 - (425/3)*pi = 14204.941040741447 mm^3. Faces: 17.",
+    "method": "40x20x20 box minus 20x10x10 open pocket (V0 = 14000 mm^3), two vertical r=2 rounds of height 10 add 80 - 20*pi. The floor R=5 chain has three straight segments of remaining length (10-5) + (20-10) + (10-5) = 20 mm, adding 20 * (1 - pi/4) * 25 = 500 - 125*pi. Two tight-corner patches (R=5, r=2) add 2 * 40.14161855865396, the volume under the surface a ball of radius 2 rolls out between two R=5 rounds (#42251; Simpson's rule over the ball's stations, ball_corner in solidcore/tests/issue_2403_chain_over_end_curve.rs). Total volume: 14580 - 145*pi + 80.28323711730792 = 14204.752302346787 mm^3. Faces: 17.",
     "outcome": "solid",
     "seam_tolerance_basis": "Extruded operands carry a 2e-5 mm intersection tolerance; fillet preparation exports 8e-5 mm on blend seams. Each tight-corner boundary is an exact quarter-circle on the vertical cylinder or an exact quarter-ellipse on the flanking R=5 cylinder meeting G1 (normal dot = 1.0): require endpoints within 1e-9 mm, outward-normal dot within 1e-9 of 1.0, and every sampled edge/face gap plus rounding bound within 1e-6 mm.",
     "seams": [
@@ -489,7 +489,7 @@
     "tolerance": {
       "rel": 1e-09
     },
-    "volume_mm3": 14204.941040741447,
+    "volume_mm3": 14204.752302346787,
     "what": "40x20x20 block with 20x10x10 open pocket whose vertical corners are rounded r=2, then the entire floor tangent chain rounded R=5 (> r)"
   },
   "expressible": true,

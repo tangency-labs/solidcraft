@@ -1,1 +1,0 @@
-offset: an offset or shell whose internal Boolean meets a vertex in a ring keeps that ring as a closed edge there, apart from a scrap of the intersection at the same vertex (#39719)

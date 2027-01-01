@@ -7,8 +7,8 @@ use solidcraft_kernel_api::sections::{BlendFrame, FramesRefused, Sections, TurnR
 use super::Solidcore;
 
 impl Sections for Solidcore {
-    fn point_frames(&self, points: &[[f64; 3]], leave: [f64; 3], stations: usize) -> Result<Vec<BlendFrame>, FramesRefused> {
-        let frames = railed::point_frames(points, leave, stations).map_err(|e| FramesRefused(e.to_string()))?;
+    fn point_frames(&self, points: &[[f64; 3]], leave: [f64; 3], stations: usize, between: [f64; 2]) -> Result<Vec<BlendFrame>, FramesRefused> {
+        let frames = railed::point_frames_between(points, leave, stations, between).map_err(|e| FramesRefused(e.to_string()))?;
         Ok(frames.into_iter().map(|f| BlendFrame { p: f.p, leave: f.leave, bend: f.bend, bend_change: f.bend_change }).collect())
     }
 
@@ -28,7 +28,7 @@ mod tests {
     #[test]
     fn the_adapters_sections_carry_solidcores_words() {
         let pts = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 2.0, 0.0]];
-        let routed = Solidcore.point_frames(&pts, [0.0, 0.0, 1.0], 5).unwrap();
+        let routed = Solidcore.point_frames(&pts, [0.0, 0.0, 1.0], 5, [0.0, 1.0]).unwrap();
         let direct = railed::point_frames(&pts, [0.0, 0.0, 1.0], 5).unwrap();
         assert_eq!(routed.len(), direct.len());
         for (r, d) in routed.iter().zip(&direct) {
@@ -42,6 +42,6 @@ mod tests {
         assert_eq!(Solidcore.open_section_turns(&closed), Err(TurnRefusal::Closed(words)));
         // a refusal carries solidcore's words whole
         let words = railed::point_frames(&pts, [0.0, 0.0, 1.0], 0).unwrap_err().to_string();
-        assert_eq!(Solidcore.point_frames(&pts, [0.0, 0.0, 1.0], 0), Err(FramesRefused(words)));
+        assert_eq!(Solidcore.point_frames(&pts, [0.0, 0.0, 1.0], 0, [0.0, 1.0]), Err(FramesRefused(words)));
     }
 }

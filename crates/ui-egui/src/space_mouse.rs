@@ -591,10 +591,7 @@ impl ButtonGuard {
                 self.suppressed[slot] = false;
                 return false;
             }
-            if recent && !ctx.input(|i| i.pointer.button_down(*button)) {
-                return false;
-            }
-            true
+            !(recent && !ctx.input(|i| i.pointer.button_down(*button)))
         });
     }
 }
@@ -1952,8 +1949,8 @@ mod tests {
             for reversed in [false, true] {
                 for speed in [0.5, 2.0] {
                     let mut app = app();
-                    app.preferences.nav = "solidworks".into();
-                    app.preferences.free_orbit = true;
+                    app.preferences.navigation.nav = "solidworks".into();
+                    app.preferences.navigation.free_orbit = true;
                     app.preferences.space_mouse_reverse[3] = reversed;
                     app.preferences.space_mouse_axis_speed[3] = speed;
                     app.cam = initial;
@@ -2050,8 +2047,8 @@ mod tests {
     fn reverse_zoom_setting_flips_the_wheel_and_leaves_the_cap() {
         let wheel_zooms_in = |reverse: bool| {
             let mut h = crate::scenario::Harness::new();
-            h.app.preferences.zoom_reverse = reverse;
-            h.app.preferences.smooth_wheel_zoom = false;
+            h.app.preferences.navigation.zoom_reverse = reverse;
+            h.app.preferences.navigation.smooth_wheel_zoom = false;
             h.call("ui.move", serde_json::json!({"x":800,"y":500}));
             let before = h.app.cam.half_height();
             h.call("ui.scroll", serde_json::json!({"x":800,"y":500,"delta":120}));
@@ -2063,7 +2060,7 @@ mod tests {
         // invert switch for that axis on or off.
         let cap_distance = |wheel_reversed: bool, cap_inverted: bool| {
             let mut app = app();
-            app.preferences.zoom_reverse = wheel_reversed;
+            app.preferences.navigation.zoom_reverse = wheel_reversed;
             app.preferences.space_mouse_reverse[1] = cap_inverted;
             let ctx = window(true);
             app.space_mouse.device = Some("hid 046d:c62b".into());
@@ -2437,7 +2434,7 @@ mod tests {
 
         let mut app = app();
         app.space_mouse.device = Some(device.into());
-        app.preferences.radial_context_menu = false;
+        app.preferences.navigation.radial_context_menu = false;
         app.preferences.space_mouse_buttons.insert(
             device.into(),
             [(1, ButtonJob::View("fit".into())), (2, ButtonJob::View("home".into())), (3, ButtonJob::Key(ButtonKey::Shift))].into(),
@@ -2882,6 +2879,40 @@ mod tests {
         assert_eq!(off, app().cam, "Navigate with the 3D mouse off: a device app doesn't move it either");
     }
 
+    /// A device app orbits in the 3D mouse's own style, not the mouse's, by its drag-like messages and
+    /// by its cap's motion alike.
+    #[test]
+    fn a_device_app_orbits_in_the_3d_mouses_own_style() {
+        use crate::prefs::SpaceMouseOrbit;
+        let ctx = window(true);
+        for (style, mouse_free, over) in [
+            (SpaceMouseOrbit::SameAsMouse, false, false),
+            (SpaceMouseOrbit::SameAsMouse, true, true),
+            (SpaceMouseOrbit::Free, false, true),
+            (SpaceMouseOrbit::Turntable, true, false),
+        ] {
+            let setup = || {
+                let mut app = app();
+                app.preferences.space_mouse_orbit_style = style;
+                app.preferences.navigation.free_orbit = mouse_free;
+                app.cam = Camera { yaw: 0.0, pitch: 1.4, roll: 0.0, ..Default::default() };
+                app
+            };
+            // Both turn the view 0.64 rad, from 0.17 rad below the top view.
+            let mut dragged = setup();
+            drag(&mut dragged, &ctx, [0.0, 80.0], [0.0; 2], 0.0, 0.0);
+            let mut turned = setup();
+            let page = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+            for _ in 0..20 {
+                cap_shares_frame(&mut turned, &ctx, bridge_device("Rotatrix"), [0.0, 0.0, 0.0, 1.0, 0.0, 0.0], true, 0.016);
+                crate::navigation::device(&mut turned, page, crate::navigation::NavCaps::MODEL);
+            }
+            for (what, cam) in [("axis", dragged.cam), ("motion", turned.cam)] {
+                assert_eq!(cam.basis().1.dot(cam.up_dir()) < 0.0, over, "{what}, {style:?}, mouse free {mouse_free}: {cam:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_device_app_moves_the_view_only_with_a_document_open_and_the_window_focused() {
         let ctx = window(true);
@@ -2898,10 +2929,10 @@ mod tests {
     fn a_device_app_asks_for_standard_views_as_a_3d_mouse_key_does() {
         let ctx = window(true);
         let mut app = self::app();
-        app.preferences.look_at_anim = false;
+        app.preferences.navigation.look_at_anim = false;
         assert!(device_app_views(&mut app, &ctx, &["top".to_string()]));
         let mut key = self::app();
-        key.preferences.look_at_anim = false;
+        key.preferences.navigation.look_at_anim = false;
         run_button_job(&mut key, &ButtonJob::View("top".into()), egui::Modifiers::NONE, &mut egui::RawInput::default());
         let target = |app: &SolveApp| app.cam_anim.map_or(app.cam, |a| a.to);
         assert_eq!(target(&app), target(&key), "the same view as the key's");

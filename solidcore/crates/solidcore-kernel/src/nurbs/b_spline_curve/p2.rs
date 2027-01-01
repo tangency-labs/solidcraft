@@ -18,7 +18,6 @@
 //! | [`BSplineCurve::canonical`], [`CurveCanonical`]   | `GetCanonical`                         |
 //! | [`BSplineCurve::is_line`]                         | `IsLine`                               |
 //! | [`BSplineCurve::is_piecewise_c0`]                 | `IsPiecewiseC0`                        |
-//! | `BSplineCurve::dog_leg_near_sides`                | the scan of `SmEdgeuse::HasDogLegNearPole` |
 //! | [`BSplineCurve::is_degenerate`]                   | `IsDegenerate`                         |
 //! | [`BSplineCurve::control_points_expert`], [`ControlPointForm`] | `GetControlPointsExpert`, `SmControlPointFormType` |
 //! | [`BSplineCurve::max_analytic_domain`]             | `GetMaxAnalyticDomain`                 |
@@ -103,16 +102,15 @@ use crate::error::nurbs::BSplineFailure;
 use crate::error::{ignored, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
-use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::geom::extent3d::Extent3d;
-use crate::geom::geom_utility::p1::{is_dog_leg, triangle_area_squared};
+use crate::geom::geom_utility::p1::triangle_area_squared;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::{Planar, PseudoBox};
 use crate::geom::tol::{are_same, is_zero, is_zero_to_tol, ANG_TOL_DEG, ZONE_TOL_3D};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::{rad_to_deg, Vec2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
+use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::{
     split_cubic_bezier, split_quadratic_bezier, BSplineCurve, BSplineCurveForm, CanonicalData,
     KnotType, NurbCircleParam,
@@ -140,7 +138,6 @@ const OP_JOIN: &str = "nurbs::b_spline_curve::p2::BSplineCurve::create_by_joinin
 const OP_OFFSET: &str = "nurbs::b_spline_curve::p2::BSplineCurve::create_simple_offset";
 const OP_C0: &str = "nurbs::b_spline_curve::p2::BSplineCurve::is_piecewise_c0";
 const OP_EXPERT: &str = "nurbs::b_spline_curve::p2::BSplineCurve::control_points_expert";
-const OP_DOG_LEG: &str = "nurbs::b_spline_curve::p2::BSplineCurve::dog_leg_near_sides";
 const OP_POLYGON: &str = "nurbs::b_spline_curve::p2::BSplineCurve::polygon";
 const OP_ELEVATE: &str = "nurbs::b_spline_curve::p2::BSplineCurve::degree_elevate";
 const OP_REVERSE: &str = "nurbs::b_spline_curve::p2::BSplineCurve::reverse_parameterization";
@@ -576,18 +573,6 @@ fn form_from_code(code: u64) -> Option<BSplineCurveForm> {
     })
 }
 
-/// `SM_IS_CONTAINED(c, a, b)` (`SmMath.h`): `c` inside or on `[a, b]` (either order),
-/// widened by `SmTol::GetScaledZero(a, b)`.
-fn is_contained(c: f64, a: f64, b: f64) -> bool {
-    let tz = crate::geom::tol::scaled_zero2(&a, &b);
-    ((a <= c + tz) && (c - tz <= b)) || ((b <= c + tz) && (c - tz <= a))
-}
-
-/// `SM_DEG2RAD(adeg)` = `adeg * (SM_PI / 180.0)`.
-fn deg_to_rad(deg: f64) -> f64 {
-    deg * (PI / 180.0)
-}
-
 impl BSplineCurve {
     /// Whether the curve has the form the general intersector makes: degree 3 and
     /// piecewise C0 (`IsIntersectorApprox`).
@@ -597,169 +582,6 @@ impl BSplineCurve {
     /// `SM_ERR` without a NURB.
     pub fn is_intersector_approx(&self) -> Result<bool> {
         Ok(self.degree()? == 3 && self.is_piecewise_c0()?)
-    }
-
-    /// The first control point at which this UV trim curve's control polygon turns to follow a
-    /// singular side `sing` (an or of `SS_UMIN`, `SS_VMIN`, `SS_UMAX`, `SS_VMAX`) of the
-    /// surface domain `uv_domain`, within a fiftieth of the domain from it: the scan of
-    /// `SmEdgeuse::HasDogLegNearPole`, whose rules the edge use's `has_dog_leg_near_pole`
-    /// gives. `None` where there is none, or no polygon to read.
-    ///
-    /// # Errors
-    ///
-    /// [`SolidError::InvalidInput`] for an intersector-form polygon of fewer than four points;
-    /// `SM_ERR` without a NURB.
-    pub(crate) fn dog_leg_near_sides(
-        &self,
-        sing: u32,
-        uv_domain: &Extent2d,
-    ) -> Result<Option<usize>> {
-        // locals
-        let tol_dist_u = uv_domain.x_length() / 50.0;
-        let tol_dist_v = uv_domain.y_length() / 50.0;
-        let u_min = uv_domain.u_min();
-        let u_max = uv_domain.u_max();
-        let v_min = uv_domain.v_min();
-        let v_max = uv_domain.v_max();
-
-        // without the polygon or the angles the edge use is not shown to dog-leg, as the
-        // fork (tangency-labs/smlib 666242b)
-        let control_points = match self.polygon(&self.natural_interval()) {
-            Err(e) if !e.is_unported_or_cancelled() => return Ok(None),
-            r => r?,
-        };
-        let num = control_points.len();
-        let uv = |i: usize| -> Result<Vec2> {
-            control_points
-                .get(i)
-                .map(|p| Vec2::new(p.x, p.y))
-                .ok_or_else(|| invalid(OP_DOG_LEG, "control point index out of range"))
-        };
-        let on_sing = |p: &Point3| {
-            let on_u = ((sing & SS_UMIN) != 0 && (p.x - u_min).abs() < tol_dist_u)
-                || ((sing & SS_UMAX) != 0 && (p.x - u_max).abs() < tol_dist_u);
-            let on_v = ((sing & SS_VMIN) != 0 && (p.y - v_min).abs() < tol_dist_v)
-                || ((sing & SS_VMAX) != 0 && (p.y - v_max).abs() < tol_dist_v);
-            (on_u, on_v)
-        };
-
-        // Special case curves built by the intersectors and DropCurve (expected to be the
-        // common case for UVTrimCurves)
-        if self.is_intersector_approx()? {
-            // tunable locals
-            let perp_vec_deg = 35.0;
-            let parallel_vec_deg = 45.0;
-
-            // see if start/end is on a singularity
-            for ii in 0..2usize {
-                // iter 0=Start Seg, 1=End Seg (`lNum - 4` is unsigned upstream)
-                let indx = if ii == 0 {
-                    0
-                } else {
-                    num.checked_sub(4)
-                        .ok_or_else(|| invalid(OP_DOG_LEG, "fewer than four control points"))?
-                };
-
-                // beg/end ControlPoint
-                let cpt = control_points
-                    .get(indx + ii * 3)
-                    .ok_or_else(|| invalid(OP_DOG_LEG, "control point index out of range"))?;
-
-                // check for control points near constant U / V Singularity boundaries
-                let (on_sing_u, on_sing_v) = on_sing(cpt);
-
-                // when start/end UVTrimCurve segment starts/ends on Pole and has a dog-leg shape
-                if (on_sing_u || on_sing_v)
-                    && is_dog_leg(
-                        uv(indx)?,
-                        uv(indx + 1)?,
-                        uv(indx + 2)?,
-                        uv(indx + 3)?,
-                        perp_vec_deg,
-                        parallel_vec_deg,
-                    )
-                {
-                    return Ok(Some(indx + 1));
-                }
-            }
-        } else {
-            // UVTrimCurve was not created by an intersector or dropCurve
-
-            // for every control point - see if its near the singularity boundary
-            let mut ii = 0usize;
-            while ii < num {
-                let cpt = *control_points
-                    .get(ii)
-                    .ok_or_else(|| invalid(OP_DOG_LEG, "control point index out of range"))?;
-
-                // check for control points near constant U / V Singularity boundaries
-                let (do_u_check, do_v_check) = on_sing(&cpt);
-
-                // when control point is near singularity boundary
-                if do_u_check || do_v_check {
-                    // for U and V checks
-                    for jj in 0..2 {
-                        // skip check when control point is not near constant U / V poles
-                        if jj == 0 && !do_u_check {
-                            continue;
-                        }
-                        if jj == 1 && !do_v_check {
-                            continue;
-                        }
-
-                        // when control point is an interior control point
-                        if ii != 0 && ii + 1 < num {
-                            let last_cpt = *control_points.get(ii - 1).ok_or_else(|| {
-                                invalid(OP_DOG_LEG, "control point index out of range")
-                            })?;
-                            let next_cpt = *control_points.get(ii + 1).ok_or_else(|| {
-                                invalid(OP_DOG_LEG, "control point index out of range")
-                            })?;
-                            let last_vec = cpt - last_cpt;
-                            let next_vec = next_cpt - cpt;
-
-                            // Angle in Control Polygon at target ControlPoint (a zero vector
-                            // gives 0 upstream; the fork ends the scan with no dog-leg). A
-                            // point without its angles is no evidence either way: skip it
-                            // (the angles do not depend on jj) and go on to the next one.
-                            let Ok(ang_vec_rad) = last_vec.angle_between(next_vec) else {
-                                break;
-                            };
-
-                            // Angles between ControlPolygon Next/Last Vecs and the
-                            // singularity direction (upstream sets [1 0 0] for both checks)
-                            let sing_vec = Vec3::new(1.0, 0.0, 0.0);
-                            let Ok(ang_last_pole_rad) = last_vec.angle_between(sing_vec) else {
-                                break;
-                            };
-                            let Ok(ang_next_pole_rad) = next_vec.angle_between(sing_vec) else {
-                                break;
-                            };
-
-                            let ang_last_pole_deg = rad_to_deg(ang_last_pole_rad);
-                            let ang_next_pole_deg = rad_to_deg(ang_next_pole_rad);
-
-                            // when ControlPolygon turns and one CtrlPolygon segment runs along
-                            // the singularity and one does not
-                            if ang_vec_rad > deg_to_rad(50.0)
-                                && (((is_contained(ang_last_pole_deg, 0.0, 10.0)
-                                    || is_contained(ang_last_pole_deg, 170.0, 180.0))
-                                    && is_contained(ang_next_pole_deg, 35.0, 145.0))
-                                    || ((is_contained(ang_next_pole_deg, 0.0, 10.0)
-                                        || is_contained(ang_next_pole_deg, 170.0, 180.0))
-                                        && is_contained(ang_last_pole_deg, 35.0, 145.0)))
-                            {
-                                return Ok(Some(ii));
-                            }
-                        }
-                    }
-                }
-                ii += 1;
-            }
-        }
-
-        // all done
-        Ok(None)
     }
 
     /// Bounding boxes of the part of the curve over `interval` (clamped to the natural

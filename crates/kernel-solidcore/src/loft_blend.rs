@@ -45,9 +45,11 @@
 //! ([`solidcore_ops::sweep::railed::section_frames_ordered`]): this module only turns picks into
 //! the body's edges and the frames into solidcore's, and checks the continuity a bridge builds.
 
-use solidcore_ops::sweep::railed;
+use solidcore_ops::sweep::railed::{self, STRIPS_BEND_APART, STRIPS_BEND_CHANGE_APART, STRIPS_LEAVE_APART};
 use solidcore_record::Vec3;
-use solidcraft_geom::prelude::*;
+
+use solidcraft_kernel_api::PointPiece;
+use solidcraft_kernel_api::op_values::{ClosedLoftSection, SpaceLoftSection};
 
 use crate::body::Body;
 use crate::bridge::{Continuity, Frame};
@@ -81,17 +83,38 @@ const MIN_IN_PLANE: f64 = 0.2;
 /// [`MAX_BLEND_STATIONS`], a frame that is not finite or a `leave` with no direction, a crown
 /// outside its range, and two neighbouring sections that meet at a station (no room for a blend).
 pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
-    let mut ends = [railed::Continuity::G0; 2];
-    for (g, end) in orders.into_iter().zip(ends.iter_mut()) {
-        crate::continuity_order::built_by(g, crate::continuity_order::Construction::Bridge)?;
-        *end = match g {
-            Continuity::G0 => railed::Continuity::G0,
-            Continuity::G1 => railed::Continuity::G1,
-            Continuity::G2 => railed::Continuity::G2,
-            Continuity::G3 => railed::Continuity::G3,
-            Continuity::G4 => return Err(KernelError::Invalid("a blend holds at most G3 at its ends".into())),
-        };
-    }
+    let ends = end_orders(orders)?;
+    let frames = blend_sections(sections, samples)?;
+    let sheet = railed::loft_blend(&frames, ends, crown).map_err(|e| crate::body::ops_failure("loft blend", e))?;
+    sheet_body(&sheet)
+}
+
+/// [`loft_blend`] in strips side by side along the cross-sections (`strips[j][i]` is section `i`
+/// of strip `j`), sewn into one surface: for an end whose edge chain runs along several faces,
+/// one strip for each. Refused where two strips do not carry on from one another.
+pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
+    let ends = end_orders(orders)?;
+    let frames = strips.iter().map(|s| blend_sections(s, samples)).collect::<Result<Vec<_>>>()?;
+    let sheets = railed::loft_blend_strips(&frames, ends, crown).map_err(|e| match e {
+        solidcore_ops::Error::Refused { reason, .. } if reason.contains(STRIPS_LEAVE_APART) => {
+            KernelError::Invalid("the faces beside the picked edges do not run smoothly into one another".into())
+        }
+        solidcore_ops::Error::Refused { reason, .. } if reason.contains(STRIPS_BEND_APART) => KernelError::Invalid(
+            "the faces beside the picked edges curve differently where they meet; use g1 continuity, or put the next section straight on from them"
+                .into(),
+        ),
+        solidcore_ops::Error::Refused { reason, .. } if reason.contains(STRIPS_BEND_CHANGE_APART) => KernelError::Invalid(
+            "the curvature of the faces beside the picked edges changes differently where they meet; use g2 continuity or lower".into(),
+        ),
+        e => crate::body::ops_failure("loft blend", e),
+    })?;
+    let bodies = sheets.iter().map(sheet_body).collect::<Result<Vec<_>>>()?;
+    let refs: Vec<&Body> = bodies.iter().collect();
+    crate::surfaces::stitch(&refs, 0.0)
+}
+
+/// A blend's cross-sections as solidcore's, each checked to have `samples` stations.
+fn blend_sections(sections: &[Vec<Frame>], samples: usize) -> Result<Vec<Vec<railed::BlendFrame>>> {
     if !(MIN_BLEND_STATIONS..=MAX_BLEND_STATIONS).contains(&samples) {
         return Err(KernelError::Invalid(format!("a cross-section takes {MIN_BLEND_STATIONS} to {MAX_BLEND_STATIONS} stations")));
     }
@@ -104,13 +127,101 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
         return Err(KernelError::Invalid("a cross-section's frame leaves in no direction".into()));
     }
     let a = |v: Vec3| [v.x, v.y, v.z];
-    let frames: Vec<Vec<railed::BlendFrame>> = sections
+    Ok(sections
         .iter()
         .map(|s| s.iter().map(|f| railed::BlendFrame { p: a(f.p), leave: a(f.leave), bend: a(f.bend), bend_change: a(f.bend_change) }).collect())
-        .collect();
-    let sheet = railed::loft_blend(&frames, ends, crown).map_err(|e| crate::body::ops_failure("loft blend", e))?;
+        .collect())
+}
+
+fn sheet_body(sheet: &solidcore_ops::Body) -> Result<Body> {
     let (record, _) = sheet.to_record().map_err(|e| crate::body::ops_failure("loft blend", e))?;
     Body::from_record(record)
+}
+
+/// The continuity of a blend's two ends as solidcore's, refused past what a blend builds.
+fn end_orders(orders: [Continuity; 2]) -> Result<[railed::Continuity; 2]> {
+    let mut ends = [railed::Continuity::G0; 2];
+    for (g, end) in orders.into_iter().zip(ends.iter_mut()) {
+        crate::continuity_order::built_by(g, crate::continuity_order::Construction::Bridge)?;
+        *end = match g {
+            Continuity::G0 => railed::Continuity::G0,
+            Continuity::G1 => railed::Continuity::G1,
+            Continuity::G2 => railed::Continuity::G2,
+            Continuity::G3 => railed::Continuity::G3,
+            Continuity::G4 => return Err(KernelError::Invalid("a blend holds at most G3 at its ends".into())),
+        };
+    }
+    Ok(ends)
+}
+
+/// Whether the edges of `body` picked at `edges` make a chain that closes on itself.
+pub fn section_closes(body: &Body, edges: &[Vec3]) -> Result<bool> {
+    let chain = crate::bridge::chain(body, edges)?;
+    Ok(crate::bridge::chain_closes(body, &chain))
+}
+
+/// A sheet of one face through closed sections, in order, and whether one of them has a corner.
+///
+/// solidcore reads and pairs the sections ([`solidcore_ops::sweep::railed::closed_loft`]): the way
+/// a section is drawn round and where it starts make no difference. A corner is rounded by the
+/// curve through the `samples` stations of its section, except at the sheet's own seam. A body's
+/// edges without corners at either end get more stations where the sheet would otherwise lie too far
+/// from them for a stitch to sew the two.
+pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<(Body, bool)> {
+    let ends = end_orders(orders)?;
+    // Each body's form first: the sections below borrow them.
+    let mut read = Vec::with_capacity(sections.len());
+    for section in sections {
+        read.push(match section {
+            ClosedLoftSection::Edges { body, edges } => {
+                let chain = crate::bridge::chain(body, edges)?;
+                let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
+                (Some(form), chain.iter().map(|&(e, _)| e).collect::<Vec<usize>>(), (Vec::new(), Vec::new()))
+            }
+            ClosedLoftSection::Curves { section, chords } => (None, Vec::new(), section_curves(section, chords)?),
+        });
+    }
+    let closed: Vec<railed::ClosedSection<'_>> = read
+        .iter()
+        .map(|(form, edges, (curves, chords))| match form.as_deref() {
+            Some((body, order)) => railed::ClosedSection::Edges { body, order: Some(order), edges: edges.clone() },
+            None => railed::ClosedSection::Curves { curves: curves.clone(), chords: chords.clone() },
+        })
+        .collect();
+    let reach = sections
+        .iter()
+        .filter_map(|section| match section {
+            ClosedLoftSection::Edges { body, .. } => Some(crate::surfaces::stitch_reach(body.size())),
+            ClosedLoftSection::Curves { .. } => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    // Well inside what Stitch bridges: a gap as wide as its tolerance is sewn, and then refused by
+    // the check of the result. Half of it still sews, where no sheet comes nearer.
+    let follow = [0.1 * reach, 0.5 * reach];
+    let made = railed::closed_loft(&closed, ends, crown, samples, follow).map_err(|e| match e {
+        // solidcore says what to change; its routine's name is not the user's.
+        solidcore_ops::Error::Refused { reason, .. } => KernelError::Invalid(reason.into()),
+        e => crate::body::ops_failure("loft blend", e),
+    })?;
+    let (record, _) = made.body.to_record().map_err(|e| crate::body::ops_failure("loft blend", e))?;
+    Ok((Body::from_record(record)?, made.corners))
+}
+
+/// The curves of a closed sketch section, exactly, with the small gaps its curves may meet with
+/// closed, and which of them are the chord after the one before on one curve held by points.
+fn section_curves(section: &SpaceLoftSection, chords: &[bool]) -> Result<(Vec<solidcore_ops::sweep::Curve>, Vec<bool>)> {
+    let (mut spans, _) = crate::surfaces::space_section_spans(0, section, &[])?;
+    crate::surfaces::close_round(&mut spans);
+    let chords = match section {
+        SpaceLoftSection::Planar { .. } => chords.to_vec(),
+        SpaceLoftSection::Space(path) => {
+            let pieces: Vec<usize> = crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(_, piece)| piece).collect();
+            let by_points = |piece: &usize| matches!(path.pieces.get(*piece), Some(PointPiece::Polyline(_)));
+            // (a path's first segment starts its first curve)
+            std::iter::once(false).chain(pieces.windows(2).map(|w| w[0] == w[1] && by_points(&w[0]))).collect()
+        }
+    };
+    Ok((spans.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<_>>()?, chords))
 }
 
 /// The frames of one cross-section picked as an edge chain of a body, sampled at `stations`
@@ -123,23 +234,61 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
 /// tangent plane (a direction normal to it has no tangent plane to leave in). The last section's
 /// `leave` runs back into the blend, towards the section before it.
 pub fn section_frames(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<Frame>> {
+    first_part(section_frames_in_parts(body, edges, leave, stations, &[[0.0, 1.0]])?)
+}
+
+/// The shares of an open edge chain's length at which it passes from one of the body's faces to
+/// the next: a blend held past G0 there takes a strip for each part ([`loft_blend_strips`]).
+/// Empty for a chain one face bounds, and for a closed one.
+pub fn face_breaks(body: &Body, edges: &[Vec3]) -> Result<Vec<f64>> {
     let chain = crate::bridge::chain(body, edges)?;
-    let leave =
-        leave.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
+    if crate::bridge::chain_closes(body, &chain) {
+        return Ok(Vec::new());
+    }
     let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
     let (ops, order) = &*form;
     let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
-    let frames =
-        railed::section_frames_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations, MIN_IN_PLANE).map_err(|e| match e {
+    railed::face_breaks_ordered(ops, Some(order), &edges).map_err(|e| crate::body::ops_failure("loft blend", e))
+}
+
+/// The frames of the one part asked for.
+fn first_part(parts: Vec<Vec<Frame>>) -> Result<Vec<Frame>> {
+    parts.into_iter().next().ok_or_else(|| KernelError::Failed("loft blend: a section without frames".into()))
+}
+
+/// Where to cut the cross-sections of a loft held past G0 on chains over several faces, given the
+/// [`face_breaks`] of its first and last section and which sections run the other way than the
+/// first: for each section its parts, in strip order, for [`section_frames_in_parts`] and
+/// [`section_positions_in_parts`]. The frames of a section that runs the other way are then
+/// reversed, part by part.
+pub fn strip_parts(breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
+    railed::strip_parts(breaks, turned)
+}
+
+/// [`section_frames`] on each of the `parts` of the chain, a part running between two shares of
+/// its length: it repeats the face its own edges bound, one for all parts between two breaks.
+pub fn section_frames_in_parts(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize, parts: &[[f64; 2]]) -> Result<Vec<Vec<Frame>>> {
+    let chain = crate::bridge::chain(body, edges)?;
+    // solidcore refuses a leave that is not finite or has no length, and makes it a unit vector.
+    let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
+    let (ops, order) = &*form;
+    let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
+    let frames = railed::section_frames_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations, MIN_IN_PLANE, parts).map_err(
+        |e| match e {
             // solidcore names its own routine; the caller's refusal says what to change: the run
             // lies across the face's normal, so an end held past G0 cannot leave through it.
             solidcore_ops::Error::Refused { reason, .. } if reason.contains("lies in no face at the chain") => {
                 KernelError::Invalid("the direction towards the next section lies in no face at the picked edges".into())
             }
+            solidcore_ops::Error::Refused { reason, .. }
+                if reason.contains("direction that is not finite") || reason.contains("direction of no length") =>
+            {
+                KernelError::Invalid("the leave direction must be a finite vector".into())
+            }
             e => crate::body::ops_failure("loft blend", e),
-        })?;
-    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
-    Ok(frames.into_iter().map(|f| Frame { p: v(f.p), leave: v(f.leave), bend: v(f.bend), bend_change: v(f.bend_change) }).collect())
+        },
+    )?;
+    Ok(frames.into_iter().map(frames_here).collect())
 }
 
 /// The frames of one cross-section picked as an edge chain of a body, for a section the blend
@@ -148,20 +297,29 @@ pub fn section_frames(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize)
 /// and bending nowhere. No face of the body is read, so the run may leave the chain in any
 /// direction.
 pub fn section_positions(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<Frame>> {
+    first_part(section_positions_in_parts(body, edges, leave, stations, &[[0.0, 1.0]])?)
+}
+
+/// [`section_positions`] on each of the `parts` of the chain.
+pub fn section_positions_in_parts(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize, parts: &[[f64; 2]]) -> Result<Vec<Vec<Frame>>> {
     let chain = crate::bridge::chain(body, edges)?;
     // solidcore refuses a leave that is not finite or has no length, and makes it a unit vector.
     let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no edges to blend from".into()))?;
     let (ops, order) = &*form;
     let edges: Vec<usize> = chain.iter().map(|&(e, _)| e).collect();
-    let frames = railed::section_positions_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations).map_err(|e| match e {
+    let frames = railed::section_positions_ordered(ops, Some(order), &edges, [leave.x, leave.y, leave.z], stations, parts).map_err(|e| match e {
         // Say it in the app's words, as `section_frames` does, rather than name solidcore's routine.
         solidcore_ops::Error::Refused { reason, .. } if reason.contains("leave direction") => {
             KernelError::Invalid("the leave direction must be a finite vector".into())
         }
         e => crate::body::ops_failure("loft blend", e),
     })?;
+    Ok(frames.into_iter().map(frames_here).collect())
+}
+
+fn frames_here(frames: Vec<railed::BlendFrame>) -> Vec<Frame> {
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
-    Ok(frames.into_iter().map(|f| Frame { p: v(f.p), leave: v(f.leave), bend: v(f.bend), bend_change: v(f.bend_change) }).collect())
+    frames.into_iter().map(|f| Frame { p: v(f.p), leave: v(f.leave), bend: v(f.bend), bend_change: v(f.bend_change) }).collect()
 }
 
 #[cfg(test)]

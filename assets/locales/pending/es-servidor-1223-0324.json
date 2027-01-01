@@ -3,7 +3,6 @@
     "config.parameter_origin": "{parameter} ({feature}, {input})",
     "radial.add": "Añadir una herramienta",
     "radial.context": "Menú",
-    "radial.customize": "Personalizar…",
     "radial.down": "Mover abajo",
     "radial.empty": "No hay herramientas seleccionadas",
     "radial.filter": "Filtrar herramientas",

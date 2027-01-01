@@ -2,9 +2,10 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use solidcraft_doc::annotations::FlatnessFilter;
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
 
-use super::annotation::{CheckKind, KindParam, ReferenceResult};
+use super::annotation::{CheckKind, KindParam, ReferenceResult, filters_schema};
 use super::drawing_dimension::{EdgeParam, FaceParam};
 use super::edit::FeatureRef;
 
@@ -175,6 +176,10 @@ pub struct ToleranceResult {
     pub modifiers: Vec<MaterialModifier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_height_mm: Option<f64>,
+    /// The filter conditions the points are measured under. Without them it has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(schema_with = "filters_schema")]
+    pub filters: Vec<FlatnessFilter>,
     /// Its datums in their order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub datums: Vec<DatumUse>,

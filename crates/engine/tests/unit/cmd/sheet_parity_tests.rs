@@ -549,3 +549,38 @@ fn the_same_part_is_the_same_metal_by_every_route() {
         }
     }
 }
+
+/// Convert's bend edges sent again by `timeline.edit` after the block changed size are the edges it
+/// bends. A block's floor, front and right side, the edges between them bent.
+#[test]
+fn bend_edges_sent_again_keep_the_edges_they_were_on() {
+    for (width, depth) in [("70", "130"), ("30", "60"), ("130", "60")] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Same", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "active": true}));
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": "60"}));
+        run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20, "body_name": "Part"}));
+        let skip = json!([[50, 30, 20], [50, 60, 10], [0, 30, 10]]);
+        let bends = json!([[50, 0, 0], [100, 30, 0]]);
+        let id = run(&mut s, "sheet.convert", json!({"body": "Part", "skip": skip, "bends": bends}))["feature"].as_u64().unwrap();
+        run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+        run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+        assert!(no_errors(&s), "{width} x {depth}: {:?}", s.model.results);
+        let names = s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+        let before = made(&mut s);
+        let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["bends"].clone();
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"bends": sent}}));
+        assert_eq!(s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap(), names, "{width} x {depth}");
+        assert_eq!(made(&mut s), before, "{width} x {depth}");
+    }
+    // A point the edit moved is its own pick: the left edge in place of the right one.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Part"}));
+    let skip = json!([[50, 30, 20], [50, 60, 10], [100, 30, 10]]);
+    let id = run(&mut s, "sheet.convert", json!({"body": "Part", "skip": skip, "bends": [[50, 0, 0], [0, 30, 0]]}))["feature"].as_u64().unwrap();
+    let names = s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+    let skip = json!([[50, 30, 20], [50, 60, 10], [0, 30, 10]]);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"skip": skip, "bends": [[50, 0, 0], [100, 30, 0]]}}));
+    let now = s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+    assert!(now[0] == names[0] && now[1] != names[1], "{names:?} {now:?}");
+}

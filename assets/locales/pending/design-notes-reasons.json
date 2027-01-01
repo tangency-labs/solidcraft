@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.design_notes.add": "Add Design Note",
+    "cmd.design_notes.delete": "Delete Design Note",
+    "cmd.design_notes.update": "Edit Design Note"
+  },
+  "ar": {
+    "cmd.design_notes.add": "إضافة ملاحظة تصميم",
+    "cmd.design_notes.delete": "حذف ملاحظة تصميم",
+    "cmd.design_notes.update": "تحرير ملاحظة تصميم"
+  },
+  "de": {
+    "cmd.design_notes.add": "Entwurfsnotiz hinzufügen",
+    "cmd.design_notes.delete": "Entwurfsnotiz löschen",
+    "cmd.design_notes.update": "Entwurfsnotiz bearbeiten"
+  },
+  "he": {
+    "cmd.design_notes.add": "הוספת הערת תכן",
+    "cmd.design_notes.delete": "מחיקת הערת תכן",
+    "cmd.design_notes.update": "עריכת הערת תכן"
+  },
+  "ja": {
+    "cmd.design_notes.add": "設計メモを追加",
+    "cmd.design_notes.delete": "設計メモを削除",
+    "cmd.design_notes.update": "設計メモを編集"
+  },
+  "ko": {
+    "cmd.design_notes.add": "설계 메모 추가",
+    "cmd.design_notes.delete": "설계 메모 삭제",
+    "cmd.design_notes.update": "설계 메모 편집"
+  },
+  "vi": {
+    "cmd.design_notes.add": "Thêm ghi chú thiết kế",
+    "cmd.design_notes.delete": "Xóa ghi chú thiết kế",
+    "cmd.design_notes.update": "Sửa ghi chú thiết kế"
+  },
+  "zh": {
+    "cmd.design_notes.add": "添加设计笔记",
+    "cmd.design_notes.delete": "删除设计笔记",
+    "cmd.design_notes.update": "编辑设计笔记"
+  }
+}

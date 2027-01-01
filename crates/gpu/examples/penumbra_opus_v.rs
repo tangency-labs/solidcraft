@@ -451,7 +451,7 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
             Some(&format!("Opus V | {group}")),
         )?;
     }
-    assert_eq!(&new_doc.features[..old_features.len()], &old_features);
+    assert_eq!(&new_doc.features[..old_features.len()], &old_features[..]);
     assert!(without_new_looks(&old_looks, &serde_json::to_value(&new_doc.appearances)?, &extra_names)?);
     assert_eq!(old_render, serde_json::to_value(&new_doc.render)?);
     let mut derivative = Session::new(new_doc);

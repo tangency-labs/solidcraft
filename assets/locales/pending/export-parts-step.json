@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.file_export_parts": "Export Each Part as STEP"
+  },
+  "de": {
+    "cmd.file_export_parts": "Jedes Teil als STEP exportieren"
+  },
+  "ar": {
+    "cmd.file_export_parts": "تصدير كل قطعة بصيغة STEP"
+  },
+  "he": {
+    "cmd.file_export_parts": "ייצוא כל חלק כ-STEP"
+  },
+  "ja": {
+    "cmd.file_export_parts": "部品ごとに STEP で書き出し"
+  },
+  "ko": {
+    "cmd.file_export_parts": "부품별로 STEP 내보내기"
+  },
+  "vi": {
+    "cmd.file_export_parts": "Xuất từng chi tiết sang STEP"
+  },
+  "zh": {
+    "cmd.file_export_parts": "将每个零件导出为 STEP"
+  }
+}

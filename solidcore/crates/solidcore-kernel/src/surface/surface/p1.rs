@@ -72,10 +72,10 @@
 //!   from the seam to the middle of the domain to exceed the scaled allowance at some
 //!   sample, so a surface nowhere wider than the gap it allows far from the origin is
 //!   not closed (every periodic answer here is one upstream gives too, and every surface
-//!   whose gap is within `SM_EFF_ZERO` keeps upstream's answer). A wide surface far
-//!   out with a seam gap under upstream's allowance is still called periodic, as
-//!   upstream. Upstream refused, or mis-seamed, faces far from the origin (a box 1e-3
-//!   wide at 1e6, 2e-4 wide at 1e5).
+//!   whose gap is within `SM_EFF_ZERO` keeps upstream's answer). Sides farther apart than
+//!   the intersection tolerance of the surface's face and the rounding of their
+//!   coordinates are no seam either (#32255). Upstream refused, or mis-seamed, faces far
+//!   from the origin (a box 1e-3 wide at 1e6, 2e-4 wide at 1e5).
 //! - **Nesting.** `StepSurface::new` returns `InvalidInput` when the base surface would nest
 //!   deeper than [`MAX_GEOMETRY_NESTING`](crate::surface::surface::p2::MAX_GEOMETRY_NESTING)
 //!   (32; upstream fixtures nest at most 3), which bounds the recursive dispatch,
@@ -170,15 +170,15 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{directional_derivs, vec_lin_comb_two_vectors};
 use crate::geom::geom_utility::p2::ContinuityType;
-use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation};
+use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation, SortedRun};
 use crate::geom::local_solve1d::{EvalFunction, FunctionValue};
 use crate::geom::object::ObjectRef;
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{
-    is_zero_to_tol, scaled_zero2, tol3d, zone_tol_3d as kernel_zone_tol_3d, ScaledZero,
-    SmallTopoType, ANG_TOL_RAD,
+    is_zero_to_tol, scaled_zero2, tol3d, xsect_tol_3d, xsect_tol_3d_from_zones,
+    zone_tol_3d as kernel_zone_tol_3d, ScaledZero, SmallTopoType, ANG_TOL_RAD,
 };
 use crate::geom::tree::{AuxDataType, NodeClass, NodeData, Tree, TreeNode, TreeOwner};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -1635,6 +1635,41 @@ impl Surface {
         self.evaluate_into_at(k, uv, highest_u_deriv, highest_v_deriv, flags, d, 0)
     }
 
+    /// Not upstream: [`Surface::evaluate_into`] with an offset surface, also the basis of a
+    /// curve bounded surface, answering with its base on the sides `flags` asks for
+    /// ([`OffsetSurface::evaluate_on_sides`](crate::surface::offset_surface::OffsetSurface::evaluate_on_sides)).
+    /// Its own `Evaluate` reads the base on its default side whatever side is asked, which
+    /// at a knot across which the base is only `C0` is the span past the knot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::evaluate_into`].
+    pub fn evaluate_on_sides_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        highest_u_deriv: usize,
+        highest_v_deriv: usize,
+        flags: EvaluateFlags,
+        d: &mut [Vec3],
+    ) -> Result<()> {
+        const OP: &str = "surface::surface::p1::evaluate_on_sides_into";
+        let (hu, hv) = (highest_u_deriv, highest_v_deriv);
+        let mut cur = self;
+        let mut depth = 0;
+        while let SurfaceKind::CurveBounded(s) = cur.kind() {
+            cur = s.basis();
+            depth = nesting_depth(depth, OP)?;
+        }
+        match cur.kind() {
+            SurfaceKind::OffsetSurface(offset) => {
+                let m = offset.evaluate_on_sides(k, uv, hu, hv, flags)?;
+                copy_written(&m, hu, hv, flags.only_upper_half, d, OP)
+            }
+            _ => cur.evaluate_into_at(k, uv, hu, hv, flags, d, depth),
+        }
+    }
+
     /// [`Surface::evaluate_step`] into the caller's array `d`, as
     /// [`Surface::evaluate_into`].
     ///
@@ -2832,9 +2867,20 @@ impl Surface {
             SurfaceKind::BallPatch(s) => Ok(Some(Self::from(
                 s.create_offset_surface(k, signed_offset_distance)?,
             ))),
+            // Not upstream (#42251): the surface a ball rolls out at a tight corner offsets to
+            // the same surface of a smaller or larger ball, exactly
+            SurfaceKind::BSpline(net) => {
+                match crate::blend::blend_corner::tight_spec::offset_ball_patch(
+                    net,
+                    signed_offset_distance,
+                    approx_tol_3d,
+                )? {
+                    Some(offset) => Ok(Some(Self::from(offset))),
+                    None => base_create_offset_surface(k, self, signed_offset_distance).map(Some),
+                }
+            }
             // (SmSurfOfExtrusion's override is commented out upstream)
-            SurfaceKind::BSpline(_)
-            | SurfaceKind::ProceduralBlend(_)
+            SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::SurfOfExtrusion(_)
             | SurfaceKind::CurveBounded(_)
             | SurfaceKind::Step(_)
@@ -3261,7 +3307,9 @@ impl Surface {
     /// directions (to the angle tolerance, checked again unitised). A surface whose
     /// squared gap exceeds `SM_EFF_ZERO` (the allowance at the origin) must also reach
     /// farther than the scaled zero from the seam somewhere (its squared chord to the
-    /// middle of the domain across it exceeds it at some sample, #18634).
+    /// middle of the domain across it exceeds it at some sample, #18634), and its two sides
+    /// must lie within the tolerance at which two curves are one
+    /// ([`Surface::sides_are_one_curve`], #32255).
     ///
     /// Upstream ignores the evaluation statuses and goes on with what a failed
     /// evaluation left; here, as the fork (WR-663, tangency-labs/smlib 21dcf69), a
@@ -3316,7 +3364,7 @@ impl Surface {
 
             // Check position difference.
             let gap = (p_min[0][0] - p_max[0][0]).length_squared();
-            if gap > scaled_zero {
+            if gap > scaled_zero || !self.sides_are_one_curve(k, gap, scaled_zero) {
                 return Ok(false);
             }
             gap_square = gap_square.max(gap);
@@ -3360,6 +3408,28 @@ impl Surface {
         // periodic and its face reported a crossed or missing seam). A surface whose gap
         // is within `SM_EFF_ZERO` keeps upstream's answer wherever it lies.
         Ok(wide || gap_square <= EFF_ZERO) // passed all tests
+    }
+
+    /// Whether two sides of the surface whose squared distance is `gap_square` can be one seam:
+    /// their distance is within the intersection tolerance of two edges of the surface's face
+    /// (twice its zone tolerance) and the rounding of their coordinates, for which `scaled_zero`,
+    /// `SM_EFF_ZERO * (1 + max |P|)`, stands as a length. Farther apart the sides are two curves
+    /// with a slit between them.
+    ///
+    /// Not upstream: [`Surface::is_periodic`] compares the squared gap with `scaled_zero`,
+    /// which admits gaps of `1e-6 sqrt(1 + max |P|)`: 4.5e-4 at 2e5 from the origin. A tube
+    /// turned 359.999 degrees there, its start and end 1.7e-4 apart at radius 10, was taken for
+    /// a closed one, and its face reported a crossed and a missing seam (#32255). At the default
+    /// tolerance this changes no answer within 399 of the origin.
+    fn sides_are_one_curve(&self, k: &Kernel, gap_square: f64, scaled_zero: f64) -> bool {
+        let within = |xsect_tol: f64| {
+            let tol = xsect_tol + scaled_zero;
+            gap_square <= tol * tol
+        };
+        // (a face whose tolerance is not known proves no slit)
+        within(xsect_tol_3d(k, SmallTopoType::NormalSize))
+            || zone_tol_3d(k, self)
+                .map_or(true, |zone| within(xsect_tol_3d_from_zones(k, zone, zone)))
     }
 
     /// Whether the surface over `uv_domain` (default the natural domain) degenerates
@@ -4796,6 +4866,8 @@ pub struct CsiGlobalSolver<'t, 's, O> {
     /// solutions name (`IdenticalSolutions` reads them through upstream's objects);
     /// `None` reads them from the handles themselves.
     pub operands: Option<SolveOperands<O>>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    pub(super) run: Option<SortedRun<O>>,
 }
 
 impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
@@ -4822,6 +4894,7 @@ impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
             interval,
             uv_domain,
             operands: None,
+            run: None,
         }
     }
 }

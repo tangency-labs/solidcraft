@@ -79,6 +79,13 @@ coordinates is that point where this occurrence shows the component. When a row 
 occurrence of the active component, world coordinates are taken at its first occurrence as the
 design has it, and what is made shows there once a row places it again.
 
+## Suppress a weld
+
+**Add Column** lists the design's welds as **Suppress Weld: …**, each by its name and number with
+the components it is on. Pointing at an entry lights the weld and its parts in the model. The
+column stays with its weld when the weld is renamed, and removing the column leaves the weld in
+the design.
+
 ## Link several configurations from one file
 
 `component.insert_design` accepts `configuration` as a row name or row id. Each linked
@@ -136,6 +143,15 @@ Edit in Place opens a configured link's source design on the link's selected con
 and shows that configuration in the Browser banner. On Finish Edit, if Edit in Place switched
 away from another saved row, it restores that original row before saving so links following the
 saved state keep that row selected while still picking up shared edits.
+
+**Break Link** brings the linked design's configuration table with its history when this design
+has no table: its rows, columns and rules, pointing at the copies (a parameter renamed to `w_2`
+is the one the rows set), with the link's row active. Folder, placement and weld suppression
+columns, and anything else with no copy, are left out and named in the reply's notices. A design that has
+a table keeps it unchanged, and the notice names the rows that stay in the linked file. A link that
+kept the linked design's components brings in neither its history nor its table. **File > Package**
+does the same, so the first linked design whose history and table can come in gives the package its
+table. A package made with **Keep history** off has no configuration table at all.
 
 ## Component and face appearances
 

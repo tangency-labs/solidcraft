@@ -29,7 +29,8 @@ pub struct SplitBodyParams {
     #[serde(deserialize_with = "body")]
     pub body: String,
     /// The world point on or inside exactly one piece. That piece keeps the original body's name.
-    /// Omit this point to use the usual piece order. Use it when keeping all pieces.
+    /// Without it the largest piece keeps the name, or, where a whole solid cuts, the part inside
+    /// the solid. Use it when keeping all pieces.
     #[serde(default)]
     pub keep_name_at: Option<Point3>,
     /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs
