@@ -968,12 +968,18 @@ pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_do
 /// (`Block (Part:2)`, #9957), which a rename of the body or of its component changes: each
 /// reference naming one of
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
-/// `renamed` is the body renamed (old name, new name), if one was.
-pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
-    apply_placed_renames(doc, st, before, |own| match renamed {
-        Some((old, new)) if own == old => Some(new),
-        _ => None,
-    });
+/// `renamed` is the body renamed (old name, new name), if one was, with the index of the first
+/// feature that can refer to it: the features before it name an earlier body of that name.
+pub(super) fn follow_placed_renames(
+    doc: &mut Document,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    renamed: Option<(&str, &str, usize)>,
+) {
+    let renames = collect_placed_renames(doc, st, before, |own| renamed.filter(|(old, ..)| own == *old).map(|(_, new, _)| new));
+    if !renames.is_empty() {
+        apply_placed_rename_map(doc, &renames, renamed.map_or(0, |(.., from)| from));
+    }
 }
 
 /// Batch variant of [`follow_placed_renames`] operating on a [`Session`] after model refresh so
@@ -992,7 +998,7 @@ pub(super) fn follow_placed_renames_batch_session(
     if renames.is_empty() {
         return false;
     }
-    apply_placed_rename_map(s.doc_mut(), &renames)
+    apply_placed_rename_map(s.doc_mut(), &renames, 0)
 }
 
 fn collect_placed_renames<'r>(
@@ -1013,21 +1019,10 @@ fn collect_placed_renames<'r>(
         .collect()
 }
 
-fn apply_placed_renames<'r>(
-    doc: &mut Document,
-    st: &solidcraft_doc::ModelState,
-    before: &PlacedBodies,
-    resolve_source: impl Fn(&str) -> Option<&'r str>,
-) {
-    let renames = collect_placed_renames(doc, st, before, resolve_source);
-    if !renames.is_empty() {
-        apply_placed_rename_map(doc, &renames);
-    }
-}
-
-fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashMap<String, String>) -> bool {
+/// Rename what the features from index `from` on name.
+fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashMap<String, String>, from: usize) -> bool {
     let mut changed = false;
-    for f in &mut doc.features {
+    for f in doc.features.iter_mut().skip(from) {
         match &mut f.kind {
             FeatureKind::Sketch { sketch, .. } => {
                 for link in &mut sketch.links {

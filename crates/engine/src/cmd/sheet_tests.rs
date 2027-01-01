@@ -19233,6 +19233,28 @@ fn a_sheet_kept_as_saved_leaves_the_steps_on_other_sheets_alone() {
     assert_eq!(of(&s, "Other"), other);
 }
 
+/// Keep `body` as it was saved: a Remove of it, and a base feature that brings the saved body back.
+fn keep_as_saved(s: &mut Session, body: &str) {
+    let frozen = super::super::remove_history::freeze_as_saved(s, s.model.state().body(body).unwrap()).unwrap();
+    let super::super::remove_history::FrozenPayload::Records(records) = frozen.payload else { panic!("kept as records") };
+    let remove = solidcraft_doc::FeatureKind::Remove { bodies: vec![solidcraft_doc::BodyName(body.to_string())], body_features: Vec::new() };
+    let saved = solidcraft_doc::FeatureKind::Import {
+        file: body.to_string(),
+        step: "".into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: Some(records),
+        body_index: None,
+    };
+    let mut doc = (*s.doc).clone();
+    doc.add_feature(remove, Some(&format!("Remove {body}"))).unwrap();
+    let id = doc.add_feature(saved, Some(&format!("{body} Saved Model"))).unwrap();
+    doc.feature_mut(id).unwrap().body_names = vec![body.to_string()];
+    s.set_doc(doc);
+    s.refresh();
+    assert_eq!(s.kept_as_saved().len(), 1);
+}
+
 /// A kept body that is what the timeline makes: its corner is still the sheet's, and a Corner Join
 /// closes it as it does on the body before it was kept (#41034).
 #[test]
@@ -19252,28 +19274,32 @@ fn a_corner_of_a_kept_sheet_that_is_built_the_same_is_joined() {
     let want = join(&mut s);
     assert!((want - before).abs() > 1.0, "{want}");
     run(&mut s, "edit.undo", json!({}));
-    let frozen = super::super::remove_history::freeze_as_saved(&s, s.model.state().body(&body).unwrap()).unwrap();
-    let super::super::remove_history::FrozenPayload::Records(records) = frozen.payload else { panic!("kept as records") };
-    let remove = solidcraft_doc::FeatureKind::Remove { bodies: vec![solidcraft_doc::BodyName(body.clone())], body_features: Vec::new() };
-    let saved = solidcraft_doc::FeatureKind::Import {
-        file: body.clone(),
-        step: "".into(),
-        components: Vec::new(),
-        skip: Vec::new(),
-        records: Some(records),
-        body_index: None,
-    };
-    let mut doc = (*s.doc).clone();
-    doc.add_feature(remove, Some(&format!("Remove {body}"))).unwrap();
-    let id = doc.add_feature(saved, Some(&format!("{body} Saved Model"))).unwrap();
-    doc.feature_mut(id).unwrap().body_names = vec![body.clone()];
-    s.set_doc(doc);
-    s.refresh();
-    assert_eq!(s.kept_as_saved().len(), 1);
+    keep_as_saved(&mut s, &body);
     assert!((volume(&mut s) - before).abs() < 1e-6 * before);
     run(&mut s, "sheet.flat_pattern", json!({"body": body}));
     let got = join(&mut s);
     assert!((got - want).abs() < 1e-6 * want, "{got} against {want}");
+}
+
+/// A sheet kept as saved and its rebuilt body share the sheet by their name. With both removed, no
+/// other body can take that name: the corner would lose its sheet.
+#[test]
+fn a_removed_sheet_kept_as_saved_keeps_its_name() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5], [0, 30, 2.5]], "height": 20}));
+    let body = s.model.state().surface_sheets[0].body.clone();
+    keep_as_saved(&mut s, &body);
+    let st = s.model.state();
+    let [covering, covered] = st.surface_sheets[0].corner_join_sources(st.body(&body).unwrap()).swap_remove(0).map(|side| side.to_string());
+    run(&mut s, "sheet.corner_join", json!({"body": body, "covering": covering, "covered": covered, "kind": "full_overlap"}));
+    run(&mut s, "solid.remove", json!({"bodies": [body], "name": "RemoveLast"}));
+    run(&mut s, "solid.box", json!({"length": 7, "width": 7, "height": 7, "corner": [200, 0, 0], "operation": "new", "body_name": "Other"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && !r.skipped));
+    let before = serde_json::to_value(&*s.doc).unwrap();
+    let error = s.execute("body.rename", &json!({"body": "Other", "name": body})).unwrap_err().to_string();
+    assert!(error.contains(&format!("Remove {body}")), "{error}");
+    assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
 }
 
 /// Designs 0.72.0 and 0.73.0 saved with a sheet metal body kept as saved, its cut 20 long, while the
