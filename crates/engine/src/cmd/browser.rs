@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("settings")
         .contract(&UNITS_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentUnitsResult>)
-        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning)"),
+        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning) → {units, kept, needs_attention?}. needs_attention: the frames of model annotations that the standard going with the new units refuses, in components that have chosen none (annotation.standard); they are kept"),
     CommandSpec::new("document.certify_geometry", "Certify Geometry", crate::checked!("document.certify_geometry", document_certify_geometry))
         .icon("settings")
         .contract(&CERTIFY_CONTRACT)
@@ -3027,14 +3027,14 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
     };
     let old = s.doc.units.clone();
-    let reply = |kept: Vec<String>, left: Vec<String>| {
+    let reply = |kept: Vec<String>, left: Vec<String>, needs_attention: Vec<u64>| {
         let warning = (!left.is_empty())
             .then(|| format!("read in `{u}` now, not in `{old}`, so the size may differ: {}; give the numbers a unit", left.join(", ")));
-        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, warning, param_warnings: Vec::new() })
+        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, needs_attention, warning, param_warnings: Vec::new() })
             .map_err(|e| bad(cmd, e.to_string()))
     };
     if old == u {
-        return reply(Vec::new(), Vec::new());
+        return reply(Vec::new(), Vec::new(), Vec::new());
     }
     // What the geometry reads: every feature's length inputs.
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
@@ -3107,7 +3107,9 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         form.keep_driven_units(&was, &s.doc)?;
     }
     s.settle_value_edit(&solved)?;
-    reply(kept, left)
+    // A component that has chosen no standard takes the other one's rules with the units.
+    let needs_attention = was.annotations.newly_refused(&old, &s.doc.annotations, u);
+    reply(kept, left, needs_attention)
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4880,6 +4882,10 @@ pub(super) fn rename_import_bodies_batch(
         }
     }
 
+    // A name the design keeps settings under for a body that is gone (one a Combine used up) is not
+    // free either: a body renamed to it would take or overwrite them (#42592).
+    let kept = super::clipboard::gone_body_names(s);
+
     // The bodies whose new name is free are renamed first, in order, and so is a body whose new
     // name a body renamed before it frees (a source whose names shift along its bodies). Next,
     // any body whose target is genuinely blocked outside the remaining batch (another body outside
@@ -4894,9 +4900,9 @@ pub(super) fn rename_import_bodies_batch(
     let mut planned: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut pending: Vec<&(String, usize, String)> = candidates.iter().collect();
     while !pending.is_empty() {
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()) && !kept.contains(target)
+        }) {
             let (old, _slot, target) = pending.remove(at);
             if let Err(e) =
                 validate_body_rename(s, cmd, old, target, |n| live_names.contains(n), remove_targets.get(target.as_str()).map(String::as_str))
@@ -4914,19 +4920,21 @@ pub(super) fn rename_import_bodies_batch(
         }
 
         let pending_olds: HashSet<&str> = pending.iter().map(|(old, _, _)| old.as_str()).collect();
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| remove_targets.contains_key(target.as_str()) || !pending_olds.contains(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            remove_targets.contains_key(target.as_str()) || kept.contains(target) || !pending_olds.contains(target.as_str())
+        }) {
             let (old, _slot, target) = pending.remove(at);
             let clash = if live_names.contains(target.as_str()) {
                 Some(format!("another body is called `{target}`"))
             } else {
-                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`"))
+                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`")).or_else(|| {
+                    kept.contains(target).then(|| format!("`{target}` still keeps the material or other settings of a body that is gone"))
+                })
             };
             let why = clash.as_deref().unwrap_or("");
-            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !wanted.contains(c));
+            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !kept.contains(c) && !wanted.contains(c));
             // Every taken name can rule out one candidate at most.
-            let tries = live_names.len() + remove_targets.len() + wanted.len() + 2;
+            let tries = live_names.len() + remove_targets.len() + kept.len() + wanted.len() + 2;
             let name = match (2..=tries).map(|k| format!("{target} ({k})")).find(|c| free(c)).filter(|c| c.chars().count() <= MAX_BODY_NAME) {
                 // Already the numbered name an earlier sync gave it.
                 Some(name) if name == *old => {

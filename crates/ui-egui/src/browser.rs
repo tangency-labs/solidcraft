@@ -6911,7 +6911,7 @@ pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
 }
 
 fn changes_or_writes(what: &str) -> bool {
-    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+    let reads = solidcraft_engine::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });

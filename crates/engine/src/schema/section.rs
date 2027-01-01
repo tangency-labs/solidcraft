@@ -63,6 +63,9 @@ pub struct SectionParams {
     /// Keep the plane made or moved as a saved section of this name (one plane, on show),
     /// replacing a saved section of that name, in the same undo step.
     pub save: Option<String>,
+    /// With `save`: the id of the plane of that saved section which the plane made or moved takes
+    /// the place of; the saved section's other planes stay in it. Left out: that one plane alone.
+    pub save_plane: Option<u64>,
 }
 /// The box to cut to: `around` parts with `space` between, or from `min` to `max`.
 #[derive(Debug, Deserialize, JsonSchema)]

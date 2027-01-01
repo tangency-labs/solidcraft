@@ -802,6 +802,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 pmi: bool,
                 /// The AP242 edition declared: an index into `toolbar::STEP_EDITIONS`.
                 edition: usize,
+                /// The length unit the file is written in: an index into `LengthUnit::ALL`.
+                unit: usize,
                 /// Write the curves of the visible sketches beside the bodies.
                 sketch_curves: bool,
             },
@@ -1454,6 +1456,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     let made = crate::hole_place::holes_made(&replies);
     for (id, reply) in replies {
         let stop = (id == "joint.drive").then(|| crate::dialogs_assembly::drive_stop(&reply)).flatten();
+        // How far a component moved until contact went, and what stopped it.
+        let stop = stop.or_else(|| (id == "occurrence.move").then(|| crate::dialogs_move::contact::status(app, d, &reply)).flatten());
         // Offset Curve's deviation from the true offset (#22414): what the command measured.
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         // The turns and pitch the helix made, which its end angle can round.
@@ -7925,7 +7929,7 @@ fn already_linked(error: &str) -> bool {
 /// command this dialog runs, so the sketch ended or the mode changed under it.
 fn command_disabled(app: &SolveApp, d: &Dialog, error: &str) -> bool {
     let Some(id) = d.command() else { return false };
-    let Some(spec) = solidcraft_engine_app::find_command(id) else { return false };
+    let Some(spec) = solidcraft_engine::find_command(id) else { return false };
     spec.disabled_refusal(&app.session).is_some_and(|refusal| refusal == error)
 }
 
@@ -8061,7 +8065,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 dialog_commands(app, d).ok().and_then(|c| c.iter().find_map(|(_, p)| p.get("operation").and_then(Value::as_str).map(str::to_string)));
             let message = crate::refused_part::message(&part, operation.as_deref());
             let (mut repair, mut show) = (false, false);
-            let enabled = solidcraft_engine_app::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
+            let enabled = solidcraft_engine::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
             let mut fields = vec![
                 Field::content("error", Content::Error(&message)),
                 Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"),
@@ -8206,7 +8210,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             }
             if !matches!(plain, Some(FilletRefusal::InField)) {
                 if repair_operand.is_some() {
-                    let enabled = solidcraft_engine_app::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
+                    let enabled = solidcraft_engine::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
                     fields.push(Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"));
                 }
                 if mesh.is_some() {
@@ -9866,7 +9870,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     );
     // A Press Pull's extrude shows the Press Pull command, not Extrude (#11705).
     let spec = if press_pull_extrude(&d) {
-        solidcraft_engine_app::find_command("solid.press_pull")
+        solidcraft_engine::find_command("solid.press_pull")
     } else {
         dense::command(&d.kind).and_then(solidcraft_engine::find_command)
     };
@@ -10404,7 +10408,8 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
             if d.extra.contains_key(crate::dialogs_move::FROM_PIVOT) {
                 d.inputs = crate::dialogs_move::inputs(crate::dialogs_move::POINT_TO_POINT);
             }
-            d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order"));
+            let kept = |key: &str| matches!(key, "object" | "copy" | "capture" | "keep_axes" | "order");
+            d.extra.retain(|key, _| kept(key) || crate::dialogs_move::contact::KEPT.contains(&key.as_str()));
         }
         section::reset_after_apply(&mut d);
         let _ = app.session.execute("select.clear", &json!({}));
@@ -12172,8 +12177,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
         match d.kind {
-            Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
-                crate::toolbar::export_step(app, named_selections, pmi, edition, sketch_curves);
+            Kind::StepExport { named_selections, pmi, edition, unit, sketch_curves } => {
+                crate::toolbar::export_step(app, named_selections, pmi, edition, unit, sketch_curves);
             }
             Kind::IgesExport { sketch_curves } => crate::toolbar::export_iges(app, sketch_curves),
             _ => {}
@@ -12652,6 +12657,7 @@ pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog, name: Option<&s
     // Replace the plane, even when it is the only one. Adding another cut would leave
     // the old body scope in force too. Save one plane without overwriting a whole set.
     d.extra.remove("saved");
+    d.extra.remove("saved_plane");
     if let Some(name) = name.filter(|_| app.session.section.len() + app.session.section_hidden.len() == 1) {
         d.extra.insert("saved".into(), json!(name));
     }
@@ -12711,6 +12717,19 @@ pub(crate) fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p:
     cad_geom::plane_geom::same_half_space((c.origin, c.normal), (p.origin, p.normal))
         && app.session.section_slices.get(&c.id).copied() == p.slice
         && app.session.section_scopes.get(&c.id).unwrap_or(&SectionScope::All) == &p.scope
+}
+
+/// The plane of the saved section `name` that the section's plane `id` is, when it has others:
+/// what saving that plane again gives as `save_plane`, so the others stay in the section.
+pub(crate) fn saved_plane_of(app: &SolveApp, name: &str, id: u64) -> Option<u64> {
+    let saved = app.session.doc.saved_sections.iter().find(|x| x.name == name).filter(|x| x.planes.len() > 1)?;
+    if let Some(&(of, plane)) = app.session.section_sources.get(&id)
+        && of == saved.id
+    {
+        return Some(plane);
+    }
+    let c = app.session.section.iter().chain(&app.session.section_hidden).find(|c| c.id == id)?;
+    saved.planes.iter().find(|p| p.attachment.is_none() && same_plane(app, c, p)).map(|p| p.id)
 }
 
 /// The saved section a plane of the section is (one of its planes is that cut), if any.
@@ -12788,6 +12807,10 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
             section_box::open(&app.session, &mut d, b);
         }
         d.extra.insert("saved".into(), json!(name));
+        // A box opens as one: saved by a plane instead, it is the one plane the window shows.
+        if saved.planes.len() > 1 && boxed.is_none() {
+            d.extra.insert("saved_plane".into(), json!(p.id));
+        }
     }
     app.dialog = Some(d);
 }
@@ -14779,8 +14802,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 Some(id) => p["replace"] = json!(id),
                 None => p["add"] = json!(true),
             }
-            // The picking options and the manipulator state in `extra` stay in the dialog.
-            return Ok(vec![("inspect.section".into(), p)]);
+            // A saved section of several planes keeps the others.
+            let over = match edit {
+                Some(id) => saved_plane_of(app, &name, *id),
+                None => d.extra.get("saved_plane").and_then(Value::as_u64),
+            };
+            if let Some(over) = over {
+                p["save_plane"] = json!(over);
+            }
+            ("inspect.section", p)
         }
         Kind::Move { .. } => return crate::dialogs_move::commands_for(app, d, preview),
         Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } => {

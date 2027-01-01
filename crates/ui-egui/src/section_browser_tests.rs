@@ -942,6 +942,40 @@ fn the_section_status_keeps_clear_of_a_navigation_bar_at_the_top() {
     assert!(pill.top() < bar.bottom(), "the status stays at the top: {pill:?} {bar:?}");
 }
 
+/// In a small window the Section status stands beside the Browser, not over the button that collapses it
+/// (#44905). Where there is room it stays where it is without the Browser.
+#[test]
+fn the_section_status_keeps_clear_of_the_browser() {
+    let pill_and_browser = |width: u32, height: u32, browser: bool| {
+        let mut h = box_in_view();
+        h.app.ui.show_browser = browser;
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.app.run("inspect.section", json!({"plane": "XZ", "offset": -20})).unwrap();
+        h.frames(4);
+        (crate::scenario::rect_of("viewport_status:row").unwrap(), crate::shell::side_panels(&h.app))
+    };
+    let (pill, browser) = pill_and_browser(800, 600, true);
+    let [browser] = browser[..] else { panic!("the Browser stands beside the view: {browser:?}") };
+    assert!(pill.left() > browser.right() && pill.right() <= 800.0, "status {pill:?}, Browser {browser:?}");
+    let (with, browser) = pill_and_browser(1600, 900, true);
+    assert_eq!(browser.len(), 1);
+    assert_eq!(with, pill_and_browser(1600, 900, false).0, "with room for both it stays in the middle");
+}
+
+/// Statuses that leave a panel on the left move towards one on the right: they end up between both, and
+/// a window with no room between them keeps them where they were (#44905).
+#[test]
+fn statuses_stand_between_the_panels_of_both_sides() {
+    let rect = |x0: f32, x1: f32| egui::Rect::from_min_max(egui::pos2(x0, 0.0), egui::pos2(x1, 500.0));
+    let (free, left, right) = (rect(0.0, 800.0), rect(0.0, 330.0), rect(600.0, 800.0));
+    for panels in [[left, right], [right, left]] {
+        let room = crate::viewport_status::beside_panels(free, 100.0, &panels);
+        assert!(room.left() > left.right() && room.right() < right.left(), "{room:?}");
+    }
+    assert_eq!(crate::viewport_status::beside_panels(free, 60.0, &[rect(0.0, 300.0), rect(500.0, 800.0)]), free, "nothing is covered");
+    assert_eq!(crate::viewport_status::beside_panels(free, 100.0, &[rect(0.0, 400.0), rect(405.0, 800.0)]), free, "no room between");
+}
+
 #[test]
 fn section_ribbon_toggle_and_setting_edit_have_separate_intent_and_compatibility() {
     let mut h = harness();
@@ -3193,6 +3227,122 @@ fn editing_one_saved_slice_of_a_shown_box_keeps_only_that_slice() {
     assert_eq!(saved[0].planes[0].slice, Some(12.0));
     let sizes = h.app.session.section_box().unwrap().size();
     assert_eq!(sizes, cad_values::Vec3::new(12.0, 30.0, 20.0));
+}
+
+/// A saved box opened and saved by a plane instead is saved as the view then shows it: with the box
+/// on show its other two slices stay, in the view and in the saved section; else the plane is alone.
+#[test]
+fn a_saved_box_saved_by_a_plane_is_what_the_view_shows() {
+    for (shown, count) in [(true, 3), (false, 1)] {
+        let mut h = box_in_view();
+        h.app.run("inspect.section", json!({"box":{"min":[0,0,0],"max":[40,30,20]},"save":"Cut"})).unwrap();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+        h.frames(3);
+        assert!(box_form(&h).0, "shown {shown}: it opens as a box");
+        h.step(&json!({"widget":"Plane"})).unwrap();
+        h.frames(3);
+        assert!(!box_form(&h).0, "shown {shown}: by a plane");
+        ok(&mut h);
+        let (view, saved) = (&h.app.session.section, &h.app.session.doc.saved_sections);
+        assert_eq!(saved.len(), 1, "shown {shown}");
+        let planes = &saved[0].planes;
+        assert_eq!((planes.len(), view.len()), (count, count), "shown {shown}: {planes:?} saved, {view:?} on show");
+        for p in planes {
+            assert!(
+                view.iter().any(|c| (c.origin - p.origin).len() < 1e-9 && (c.normal - p.normal).len() < 1e-9),
+                "shown {shown}: {p:?} of {view:?}"
+            );
+        }
+    }
+}
+
+/// The bodies each plane of the first saved section cuts.
+fn saved_scopes(h: &Harness) -> Vec<solidcraft_engine::doc::saved_sections::SectionScope> {
+    h.app.session.doc.saved_sections[0].planes.iter().map(|p| p.scope.clone()).collect()
+}
+
+/// Boxes A and B side by side in a window tall enough to show the whole dialog.
+fn two_boxes_in_view() -> Harness {
+    let mut h = harness();
+    h.call("ui.resize", json!({"width":1280,"height":1080}));
+    for (name, x) in [("A", 0), ("B", 30)] {
+        h.app.run("solid.box", json!({"body_name":name,"corner":[x,0,0],"length":20,"width":20,"height":20})).unwrap();
+    }
+    h
+}
+
+/// Editing one plane of a saved section, in the window or the Section card, gives that plane its new
+/// bodies and leaves the other plane's.
+#[test]
+fn editing_one_plane_of_a_saved_section_keeps_the_bodies_of_the_others() {
+    use solidcraft_engine::doc::saved_sections::SectionScope;
+    let only = |name: &str| SectionScope::Include([name.to_string()].into());
+    for shown in [true, false] {
+        let mut h = two_boxes_in_view();
+        h.app.run("inspect.section", json!({"plane":"XY","at":10,"scope":{"include":["A"]}})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true,"scope":{"include":["B"]}})).unwrap();
+        h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+        if shown {
+            use crate::ui_kit::DetailValue as V;
+            let effect = h.app.session.status_items().remove(0);
+            let at = V::Length { value: 12.0, units: "mm".into(), decimals: 2 };
+            let params = crate::viewport_details::edit_params(&h.app, &effect, "offset", &at).unwrap();
+            h.app.run("inspect.section", params).unwrap();
+            assert_eq!(h.app.session.doc.saved_sections[0].planes[0].origin.z, 12.0);
+            assert_eq!(saved_scopes(&h), [only("A"), only("B")], "moved in the card");
+        } else {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+        h.frames(3);
+        assert_eq!(section_params(&h)["scope"], json!({"include":["A"]}), "shown {shown}");
+        choose_scope(&mut h, "All bodies");
+        ok(&mut h);
+        assert_eq!(saved_scopes(&h), [SectionScope::All, only("B")], "shown {shown}");
+    }
+}
+
+/// A saved box saved by a plane with a choice of bodies: that plane alone has it, and with the box on
+/// show the other two slices still cut every body.
+#[test]
+fn a_saved_box_saved_by_a_plane_takes_a_choice_of_bodies_for_that_plane() {
+    use solidcraft_engine::doc::saved_sections::SectionScope;
+    let only_a = SectionScope::Include(["A".to_string()].into());
+    for (shown, every) in [(true, 2), (false, 0)] {
+        let mut h = two_boxes_in_view();
+        h.app.run("inspect.section", json!({"box":{"min":[0,0,0],"max":[40,15,15]},"save":"Cut"})).unwrap();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+        h.frames(3);
+        h.step(&json!({"widget":"Plane"})).unwrap();
+        h.frames(3);
+        choose_scope(&mut h, "Only selected");
+        h.app.dialog.as_mut().unwrap().inputs[1].items = vec![solidcraft_engine::Sel::Body { name: "A".into() }];
+        ok(&mut h);
+        let scopes = saved_scopes(&h);
+        assert_eq!(scopes.iter().filter(|s| **s == only_a).count(), 1, "shown {shown}: {scopes:?}");
+        assert_eq!(scopes.iter().filter(|s| s.is_all()).count(), every, "shown {shown}: {scopes:?}");
+
+        // Three slices with a choice of bodies are no box: saved again, on show or not, all three stay.
+        if shown {
+            let before = h.app.session.doc.saved_sections[0].planes.clone();
+            for clear in [false, true] {
+                if clear {
+                    h.app.run("inspect.section", json!({"clear":true})).unwrap();
+                }
+                crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+                h.frames(3);
+                assert!(!box_form(&h).0, "clear {clear}: it opens by a plane");
+                ok(&mut h);
+                assert_eq!(h.app.session.doc.saved_sections[0].planes, before, "clear {clear}");
+            }
+        }
+    }
 }
 
 /// The box goes around the parts selected before, keeps to their exact size, and the space moves

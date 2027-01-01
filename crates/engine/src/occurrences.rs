@@ -612,6 +612,22 @@ impl Session {
         self.follow_display_of(&gone, moved);
     }
 
+    /// Whether a body named in `names` is hidden, locked or see-through, or was hidden or shown
+    /// before Isolate: what [`Session::forget_deleted_bodies`] would forget of it.
+    pub(crate) fn has_display_of(&self, names: &std::collections::BTreeSet<String>) -> bool {
+        let visibility = &self.visibility;
+        let listed = |list: &[String]| list.iter().any(|n| names.contains(n));
+        if listed(&visibility.hidden_bodies)
+            || listed(&visibility.locked_bodies)
+            || visibility.before_isolate.as_ref().is_some_and(|before| listed(&before.hidden_bodies) || !before.shown_bodies.is_disjoint(names))
+        {
+            return true;
+        }
+        let mut opacity = (*visibility.opacity).clone();
+        opacity.rename_bodies(&Default::default(), names);
+        opacity != *visibility.opacity
+    }
+
     /// Forget how the bodies shown under the names `gone` were shown, whoever has the names now.
     pub(crate) fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
         self.follow_display_of(gone, &Default::default());

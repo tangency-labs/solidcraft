@@ -317,7 +317,7 @@ fn refused(e: Refused) -> String {
         Refused::Work
         | Refused::Pieces { .. }
         | Refused::MeshBuffers(_)
-        | Refused::MeshTriangles(_)
+        | Refused::IndexMemory(_)
         | Refused::ViewNodes(_)
         | Refused::SketchPoints(_) => {
             format!("{e}: hide bodies or sketches, or increase tolerance")
