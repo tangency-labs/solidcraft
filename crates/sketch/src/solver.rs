@@ -4217,6 +4217,75 @@ fn assert_same_outcome(with: &SolveReport, without: &SolveReport) {
     }
 }
 
+/// Solve one component with the centres of the ellipses in `moved` that are part of it held where
+/// they are, from the ends of their axes put about them: with their minor radii held too, or else
+/// without. The iterations and the largest residual left; `None`, with `x` and `col` as they were,
+/// when no such ellipse is part of it or something else in it needs a centre to move.
+#[allow(clippy::too_many_arguments)]
+fn solve_about_centres(
+    sk: &Sketch,
+    lay: &Layout,
+    blocks: &[(Block, Vec<usize>)],
+    vars: &[usize],
+    x: &mut [f64],
+    col: &mut [usize],
+    moved: &[crate::ellipse_axes::MovedAxis],
+    budget: &mut Budget,
+    give_up: bool,
+) -> Option<(usize, f64)> {
+    let inside = |v: &usize| vars.binary_search(v).is_ok();
+    let var = |p: usize| lay.pvar.get(p).copied().flatten().filter(inside);
+    let here: Vec<(usize, &crate::ellipse_axes::MovedAxis)> = moved.iter().filter_map(|axis| Some((var(axis.centre.0)?, axis))).collect();
+    if here.is_empty() {
+        return None;
+    }
+    let start: Vec<f64> = vars.iter().filter_map(|v| x.get(*v).copied()).collect();
+    let mut iterations = 0;
+    for hold_radii in [true, false] {
+        let mut held = Vec::new();
+        for (centre, axis) in &here {
+            set_point(x, *centre, axis.centre.1);
+            held.extend([*centre, *centre + 1]);
+            for (p, at) in &axis.ends {
+                if let Some(v) = var(*p) {
+                    set_point(x, v, *at);
+                }
+            }
+            if let Some(v) = lay.rvar.get(axis.ellipse).copied().flatten().filter(inside)
+                && let Some(r) = x.get_mut(v)
+            {
+                *r = axis.radius;
+                if hold_radii {
+                    held.push(v);
+                }
+            }
+        }
+        let rest: Vec<usize> = vars.iter().copied().filter(|v| !held.contains(v)).collect();
+        // The rows that read only what is held: where one is off, there is nothing to try.
+        let held_blocks: Vec<(Block, Vec<usize>)> =
+            blocks.iter().filter(|(_, bv)| !bv.iter().any(|v| rest.binary_search(v).is_ok())).map(|(b, v)| (copy_block(b), v.clone())).collect();
+        if max_abs(&system(sk, lay, &held_blocks, x, false).0) < ACCEPT {
+            let rest_blocks = blocks_reading(blocks, &rest);
+            columns(col, &rest, vars);
+            let (its, mut residual) = if rest.is_empty() { (0, 0.0) } else { lm_in(sk, lay, &rest_blocks, &rest, x, col, budget, give_up) };
+            iterations += its;
+            if residual < ACCEPT && !rest.is_empty() {
+                residual = residual.min(polish(sk, lay, &rest_blocks, &rest, x, col, residual, budget));
+            }
+            columns(col, vars, vars);
+            if residual < ACCEPT {
+                return Some((iterations, max_abs(&system(sk, lay, blocks, x, false).0)));
+            }
+        }
+        for (&v, s0) in vars.iter().zip(&start) {
+            if let Some(s) = x.get_mut(v) {
+                *s = *s0;
+            }
+        }
+    }
+    None
+}
+
 /// Write a point's position into its two variables starting at `v`.
 /// An arc's ends follow its centre: when the seed moved the centre and did not construct an end,
 /// that end starts carried by the centre's displacement (the arc translates, keeping its radius).
@@ -5788,6 +5857,7 @@ fn solve_inner(
             }
         }
     }
+    let moved_axes = sk.moved_ellipse_axes();
     let mut constant_blocks = Vec::new();
     for (bi, (_, vars)) in blocks.iter().enumerate() {
         match vars.first() {
@@ -5834,7 +5904,13 @@ fn solve_inner(
             // What the seed constructed and the constraints pin down stays where the seed put it
             // (see `pinned`); LM solves the rest with those values as constants.
             let (mut pinned_failed, mut solved) = (false, false);
-            if vars.iter().any(|v| constructed.get(*v).copied().unwrap_or(false)) {
+            // An ellipse whose held major end moved keeps its centre where the rest allows it.
+            if let Some((its, r)) = solve_about_centres(sk, &lay, &sub, vars, &mut x, &mut col, &moved_axes, budget, give_up) {
+                iterations += its;
+                residual = r;
+                solved = true;
+            }
+            if !solved && vars.iter().any(|v| constructed.get(*v).copied().unwrap_or(false)) {
                 let candidate = |v: usize| constructed.get(v).copied().unwrap_or(false);
                 let pin = pinned(sk, &lay, &sub, vars, &mut x, &candidate, Pin::Verified);
                 if pin.contains(&true) {

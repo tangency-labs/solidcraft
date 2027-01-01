@@ -516,6 +516,10 @@ pub struct Dimension {
     /// dimension saved before then, so an older drawing draws as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extension_from_point: bool,
+    /// Its extension lines start beside the round of a rounded corner, as before #44296, not past it:
+    /// set only on a dimension saved before then, so an older drawing draws as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extension_beside_round: bool,
 }
 
 impl Dimension {

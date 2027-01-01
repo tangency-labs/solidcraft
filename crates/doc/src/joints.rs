@@ -5884,6 +5884,7 @@ fn reads_placements(st: &ModelState, o: &JointOrigin) -> bool {
             | PlaneRef::TwoEdges { .. }
             | PlaneRef::AxisPoint { .. }
             | PlaneRef::ThreePoints { .. }
+            | PlaneRef::BestFit { .. }
             | PlaneRef::Tangent { .. }
             | PlaneRef::AlongPath { .. }
             | PlaneRef::Perpendicular { .. }
@@ -5908,6 +5909,7 @@ fn reads_placements(st: &ModelState, o: &JointOrigin) -> bool {
                 | GeoRef::PlacedEdge { .. }
                 | GeoRef::Plane { .. }
                 | GeoRef::ConstructPoint { .. }
+                | GeoRef::CloudPoint { .. }
                 | GeoRef::SketchPoint { .. }
                 | GeoRef::SketchPlane { .. }
                 | GeoRef::Snap { .. } => true,
