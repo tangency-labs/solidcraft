@@ -1481,6 +1481,24 @@ fn unnamed_flange_edge_keeps_its_draft_across_another_hit_on_its_topology() {
     assert_eq!(segments[0].1.len(), 1);
 }
 
+/// Remember command dialog values: the stretches an edge was split into belong to that edge, as its
+/// own angle and height do, so a new Flange keeps the height and splits nothing.
+#[test]
+fn a_new_flange_does_not_take_the_last_flanges_stretches() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.preferences.remember_dialog_values = true;
+    let mut dialog = crate::dialogs::Dialog::for_command(&app, "sheet.flange").unwrap();
+    let Kind::Sheet(Sm::Flange { height, segments, .. }) = &mut dialog.kind else { panic!("expected a flange") };
+    *height = "25 mm".into();
+    let slot = segments_slot(segments, Vec3::new(50.0, 0.0, 0.0));
+    add_segment(&mut segments[slot].1);
+    crate::dialogs::remember(&mut app, &dialog);
+    let next = crate::dialogs::Dialog::for_command(&app, "sheet.flange").unwrap();
+    let Kind::Sheet(Sm::Flange { height, segments, .. }) = &next.kind else { panic!("expected a flange") };
+    assert_eq!(height, "25 mm");
+    assert_eq!(segments.len(), 0, "the last flange's stretches came back");
+}
+
 /// A three-sided tray with a height override and two individually authored corners.
 fn open_tray_with_corner_drafts(app: &mut SolveApp) {
     app.run("sketch.create", json!({"plane":"XY","name":"Flange blank"})).unwrap();

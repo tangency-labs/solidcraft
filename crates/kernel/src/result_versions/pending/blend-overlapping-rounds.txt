@@ -1,0 +1,1 @@
+blend: overlapping rounds that overflow their faces keep both original sections where building one first would move or lose the other

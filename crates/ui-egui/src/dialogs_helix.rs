@@ -17,7 +17,7 @@ use solidcraft_engine::sketch::{HelixDirection, HelixEnd, HelixInput, LinkSource
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::dialogs::{Dialog, Kind};
+use crate::dialogs::{Dialog, Kind, face_sel_on, link_body, link_sel};
 use crate::dialogs_surface::Surf;
 use crate::selection::{FACES, SelInput};
 use crate::tool_form::Field;
@@ -183,7 +183,7 @@ pub fn command(app: &SolveApp, o: &HelixOpts, inputs: &[SelInput]) -> Result<(&'
         return Err(tr!("ui.helix_pick_face").to_string());
     };
     let input = ["turns", "pitch", "turns_and_pitch"].get(o.input).copied().unwrap_or("turns");
-    let mut p = json!({"face": [point.x, point.y, point.z], "body": body, "input": input});
+    let mut p = json!({"face": [point.x, point.y, point.z], "body": link_body(&app.session, body), "input": input});
     if o.uses_turns() {
         p["turns"] = json!(value(app, "ui.helix_revolutions", &o.turns, ValueKind::Unitless)?);
     }
@@ -205,10 +205,9 @@ pub fn command(app: &SolveApp, o: &HelixOpts, inputs: &[SelInput]) -> Result<(&'
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(HelixOpts, Vec<SelInput>)> {
     let LinkSource::Helix { body, at, helix } = source else { return None };
     let s = &app.session;
-    let only = (!body.is_empty()).then_some(body.as_str());
-    let face = crate::dialogs::face_sel_on(s, only, *at);
-    let (start, start_angle, start_pick) = condition_for(app, helix.start, only);
-    let (end, end_angle, end_pick) = condition_for(app, helix.end, only);
+    let face = link_sel(s, body, *at, face_sel_on);
+    let (start, start_angle, start_pick) = condition_for(app, helix.start, body);
+    let (end, end_angle, end_pick) = condition_for(app, helix.end, body);
     let o = HelixOpts {
         input: match helix.input {
             HelixInput::Turns => 0,
@@ -240,10 +239,10 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Heli
 }
 
 /// A stored condition as the dialog shows it: its choice, its angle text and its point's pick.
-fn condition_for(app: &SolveApp, c: HelixEnd, body: Option<&str>) -> (usize, String, Option<Sel>) {
+fn condition_for(app: &SolveApp, c: HelixEnd, body: &str) -> (usize, String, Option<Sel>) {
     match c {
         HelixEnd::Angle(a) => (0, format!("{a} deg"), None),
-        HelixEnd::Point(p) => (1, "0 deg".into(), crate::dialogs::face_sel_on(&app.session, body, p)),
+        HelixEnd::Point(p) => (1, "0 deg".into(), link_sel(&app.session, body, p, face_sel_on)),
     }
 }
 

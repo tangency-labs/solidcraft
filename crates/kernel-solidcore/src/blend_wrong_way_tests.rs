@@ -126,3 +126,51 @@ fn a_blend_ending_between_two_chamfered_wall_ends_builds() {
         }
     }
 }
+
+/// An inner edge that ends in the valley between two sloped end faces: an L of side 20, 300 mm²,
+/// its inner edge along z at x = y = 0, under the higher of the planes z = 20 + x and z = 20 + y.
+/// Each rail ends on the plane that rises along it, and the two cross over the blend at x = y.
+/// One of them was carried on over the whole end: a closed solid, a little too small.
+///
+/// The blend fills its section up to 20 + max(x, y), so its volume is 20 times the section's area
+/// and the integral of max(x, y) over it, which
+/// [`a_blend_ending_between_two_chamfered_wall_ends_builds`] works out. The block with the L cut
+/// out of it has the same edge the other way round, and the same volume comes off it.
+#[test]
+fn a_blend_ending_in_a_valley_between_two_sloped_ends_is_closed_on_both() {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
+    type Blend = fn(&Body, &[Vec3], f64) -> crate::Result<Body>;
+    let round = |r: f64| {
+        let over_disc = r * r * r * (FRAC_PI_4 - 2.0 / 3.0 * (1.0 - FRAC_1_SQRT_2));
+        20.0 * r * r * (1.0 - FRAC_PI_4) + 2.0 / 3.0 * r * r * r - over_disc
+    };
+    let flat = |d: f64| 10.0 * d * d + d * d * d / 4.0;
+    let cases: [(&str, Blend, f64, f64); 4] = [
+        ("round", fillet, 1.0, round(1.0)),
+        ("round", fillet, 4.0, round(4.0)),
+        ("chamfer", chamfer, 1.0, flat(1.0)),
+        ("chamfer", chamfer, 4.0, flat(4.0)),
+    ];
+    // the square prism under 20 + x or 20 + y: 30 high, its far top edge chamfered over its width
+    let sloped = |edge: Vec3| {
+        let prism = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 30.0)).unwrap();
+        chamfer(&prism, &[edge], 20.0).unwrap()
+    };
+    let square = boolean(&sloped(Vec3::new(-10.0, 0.0, 30.0)), &sloped(Vec3::new(0.0, -10.0, 30.0)), BoolOp::Union).unwrap().unwrap();
+    let corner = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 40.0)).unwrap();
+    let inner = boolean(&square, &corner, BoolOp::Cut).unwrap().unwrap();
+    // 20 over the L, and the integral of max(x, y): 4000 / 3 over the square, 2000 / 3 over the corner
+    assert!((measure(&inner).unwrap().volume - (6000.0 + 2000.0 / 3.0)).abs() < 1e-6);
+    let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 40.0)).unwrap();
+    let outer = boolean(&block, &inner, BoolOp::Cut).unwrap().unwrap();
+    for (body, sign) in [(&inner, 1.0), (&outer, -1.0)] {
+        let before = measure(body).unwrap().volume;
+        for (kind, blend, size, want) in cases {
+            let what = format!("{kind} {size}, sign {sign}");
+            let made = blend(body, &[Vec3::new(0.0, 0.0, 10.0)], size).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(made.validity().is_empty(), "{what}: {:?}", made.validity());
+            let got = sign * (measure(&made).unwrap().volume - before);
+            assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+        }
+    }
+}

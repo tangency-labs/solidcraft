@@ -204,6 +204,10 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         app.set_localized_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
         return false;
     }
+    // Nor one that leaves out a move the user made while its file was picked ([`crate::toolbar::save`] waits).
+    if crate::weld_wait::refuses(app) {
+        return false;
+    }
     // The window's saves keep the bodies' display meshes, so a file browser can show the model
     // in 3D (Quick Look on macOS, #19328). An explicit `preview` wins.
     // The window's saves compress the saved model at the design's own level, else as Preferences
@@ -237,7 +241,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         let watching = progress.clone();
         // The save's notices are in the window's language, as an open's are.
         let language = app.preferences.language.clone();
-        let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+        let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
             let _language = solidcraft_ui_text::scope(&language);
             let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
             let _ = tx.send((copy, result));
@@ -351,7 +355,7 @@ fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check
     let watching = progress.clone();
     let language = solidcraft_ui_text::language();
     let files = solidcraft_engine::io::vfs::ThreadContext::current();
-    let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+    let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
         #[cfg(feature = "usage-stats")]
         let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
         let _language = solidcraft_ui_text::scope(language);
@@ -726,6 +730,7 @@ fn save_all_reason_label(app: &SolveApp, reason: &str) -> &'static str {
         "active_form" => tr!(app, "ui.save_all_reason_active_form"),
         "uncaptured_position" => tr!(app, "ui.save_all_reason_uncaptured"),
         "refreshing" => tr!(app, "ui.save_all_reason_refreshing"),
+        "ok_held" => tr!(app, "ui.weld.ok_held"),
         "outside_allowed_paths" => tr!(app, "ui.save_all_reason_outside_scope"),
         _ => tr!(app, "ui.save_all_reason_busy"),
     }
@@ -817,10 +822,18 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     let mut seen_paths = Vec::new();
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
+    // (an OK is held in its dialog, which goes on only where its tab is shown: the file would lack it)
+    let slots = app.docs.background_slots();
+    let held: Vec<u64> = slots.filter(|slot| crate::documents::slot_pending(app, slot)).map(|slot| slot.session.uid).collect();
 
     crate::documents::for_each_session_mut(app, |_, _, session| {
         if session.is_dirty() {
             session.recheck_read_only();
+        }
+
+        if held.contains(&session.uid) {
+            skipped.push(SaveAllSkippedEntry { reason: "ok_held" });
+            return;
         }
         let refreshing =
             refreshing_assembly.as_deref().is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)));
@@ -1013,7 +1026,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let given = params.clone();
-        let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+        let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
             let mut outcomes = Vec::with_capacity(targets.len());
             for mut target in targets {
                 watching.next_save();

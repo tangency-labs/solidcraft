@@ -635,8 +635,71 @@ pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
     )
 }
 
+/// How many times its own size a surface may lie from the origin before [`near_point`] gives it a
+/// point of its own.
+const FAR: f64 = 16.0;
+
+/// The point to give a surface's or a curve's homogeneous control points `ctrl` about, for an
+/// evaluation in f32, exact in f32 itself; `None` where they lie near the origin for their size.
+///
+/// In f32 a tangent is the difference of numbers as large as the coordinates: 13 m out it is wrong
+/// by a micrometre, which near the tip of a small cone is more than the tangent. The point lies
+/// outside the surface, so that a pole is never at zero, where a test of one relative to its
+/// coordinates fails.
+#[must_use]
+pub fn near_point(ctrl: &[[f64; 4]]) -> Option<[f64; 3]> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for [x, y, z, w] in ctrl {
+        if w.is_nan() || *w <= 0.0 {
+            return None;
+        }
+        for ((lo, hi), c) in lo.iter_mut().zip(&mut hi).zip([x, y, z]) {
+            *lo = lo.min(c / w);
+            *hi = hi.max(c / w);
+        }
+    }
+    let size = lo
+        .iter()
+        .zip(&hi)
+        .map(|(lo, hi)| hi - lo)
+        .fold(0.0, f64::max);
+    let far = lo.iter().chain(&hi).map(|c| c.abs()).fold(0.0, f64::max);
+    (size > 0.0 && far.is_finite() && far > FAR * size)
+        .then(|| lo.map(|c| f64::from((c - size) as f32)))
+}
+
+/// The homogeneous control points `ctrl` about the point `o`.
+#[must_use]
+pub fn homogeneous_about(ctrl: &[[f64; 4]], [ox, oy, oz]: [f64; 3]) -> Vec<[f64; 4]> {
+    ctrl.iter()
+        .map(|[x, y, z, w]| [x - ox * w, y - oy * w, z - oz * w, *w])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    /// Two points 2 apart in x, of weights 1 and 2, 100 away: about 98, one size before the first,
+    /// they lie at 2 and 4. At the origin, or with a weight of 0, there is no such point.
+    #[test]
+    fn control_points_far_away_are_given_about_a_point_beside_them() {
+        let ctrl = [[100.0, 0.0, 0.0, 1.0], [204.0, 0.0, 0.0, 2.0]];
+        let o = near_point(&ctrl).unwrap();
+        assert_eq!(o, [98.0, -2.0, -2.0]);
+        assert_eq!(
+            homogeneous_about(&ctrl, o),
+            [[2.0, 2.0, 2.0, 1.0], [8.0, 4.0, 4.0, 2.0]]
+        );
+        assert_eq!(
+            near_point(&[[1.0, 0.0, 0.0, 1.0], [3.0, 0.0, 0.0, 1.0]]),
+            None
+        );
+        assert_eq!(
+            near_point(&[[100.0, 0.0, 0.0, 0.0], [102.0, 0.0, 0.0, 1.0]]),
+            None
+        );
+        assert_eq!(near_point(&[]), None);
+    }
+
     use super::*;
 
     /// (1, 0, 0) and (cos 30°, sin 30°, 0) are 30° apart, also with either turned round or longer. A

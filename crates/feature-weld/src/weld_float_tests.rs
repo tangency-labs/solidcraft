@@ -218,6 +218,34 @@ fn a_groove_hangs_under_the_sketch_only_when_asked_groovebelow() {
     }
 }
 
+/// An angle read from a plane 60 degrees off the sketch, through a line along x (left is y): a fillet's
+/// legs 60 apart, 120 with the first leg on the other side; a V's flank 30 from square, so its α 60, a
+/// bevel's β 30. The sketch's own plane and one square to the line give none, nor has a square groove any.
+#[test]
+fn a_weld_s_angle_is_read_from_a_plane_w890() {
+    let path = FloatPath { paths: vec![lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)])], regions: Vec::new(), up: UP };
+    let sin: f64 = 60f64.to_radians().det_sin();
+    let tilted = AnglePick::Plane([0.0, -sin, 0.5]);
+    let weld = |kind: &str, groove: &str, side: &str| crate::weld::WeldSettings {
+        weld_type: kind.into(),
+        groove: groove.into(),
+        side: side.into(),
+        ..Default::default()
+    };
+    for (s, angle) in [
+        (weld("fillet", "v", "arrow"), 60.0),
+        (weld("fillet", "v", "other"), 120.0),
+        (weld("butt", "v", "arrow"), 60.0),
+        (weld("butt", "bevel", "arrow"), 30.0),
+    ] {
+        assert_eq!(angle_along(&s, &path, tilted).unwrap(), angle, "{} {} {}", s.weld_type, s.groove, s.side);
+        for none in [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]] {
+            assert!(angle_along(&s, &path, AnglePick::Plane(none)).is_err(), "{} {none:?}", s.weld_type);
+        }
+    }
+    assert!(angle_along(&weld("butt", "square", "arrow"), &path, tilted).is_err());
+}
+
 /// A groove's dimensions with what is not asked filled in, the whole angle its symbol writes (a
 /// U's both flanks), its width at the top, and the angle back from that width; a root face and a
 /// radius of one's own. Every groove of the list builds at the depth it opens with. A flare's and a
@@ -299,6 +327,28 @@ fn a_length_of_a_path_and_shaped_ends_build_as_on_parts() {
     assert!((ends - none).abs() < 1e-9, "a closed path has no ends");
 }
 
+/// A taper is as long as the bead is high with unequal legs too (B10-7): legs 6 and 10 at a right
+/// angle stand h = 60 / √136 = 5.145 high, not the 7.07 their longer toe reaches halfway between
+/// the legs. The section shrinks to its root evenly over h, so an end loses 2/3 · A · h, with
+/// h = 2 A / c and c the line between the toes; whichever way the section is flipped, and at 60°.
+#[test]
+fn a_taper_on_unequal_legs_is_as_long_as_the_bead_is_high() {
+    let straight = lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0)]);
+    for (legs, degrees, flip_side, flip_up) in
+        [([6.0, 10.0], 90.0_f64, false, false), ([10.0, 6.0], 90.0, true, false), ([6.0, 10.0], 90.0, false, true), ([6.0, 10.0], 60.0, false, false)]
+    {
+        let angle = degrees.to_radians();
+        let section = FloatSection::Fillet { legs, angle, flip_side, flip_up };
+        let got = float_weld_ended(&straight, UP, &section, &flat(), [End::Taper; 2]).unwrap();
+        let what = format!("{legs:?} at {degrees}, flipped {flip_side} {flip_up}");
+        assert_eq!(got.welds.len(), 1, "{what}");
+        check(&got.welds[0], &what);
+        let area = 0.5 * legs[0] * legs[1] * angle.det_sin();
+        let across = (legs[0] * legs[0] + legs[1] * legs[1] - 2.0 * legs[0] * legs[1] * angle.det_cos()).sqrt();
+        close(volume(&got.welds[0]), area * 40.0 - 2.0 * (2.0 / 3.0) * area * (2.0 * area / across), &what);
+    }
+}
+
 /// A floating edge weld's cap 6 wide melted 2 into the edges, flat: 12 mm² along 100. Tacks 10
 /// long at 10..20 and 50..60: half ellipsoids ½ · 4/3 π · 5 · r² with r a tack's radius, each valid,
 /// standing on the sketch (none of them below it). A layer 2 thick on a 10 mm square, run either
@@ -309,8 +359,8 @@ fn an_edge_cap_tacks_and_a_layer_float_on_a_sketch() {
     let (cap, _) = one(&path, &edge_section(6.0, 2.0, false).unwrap(), &flat());
     close(volume(&cap), 1200.0, "edge cap");
     let r = crate::weld_tack::RADIUS;
-    let tacks = float_tacks(&path, UP, &[[10.0, 20.0], [50.0, 60.0]], r).unwrap();
-    assert_eq!(tacks.len(), 2);
+    let (tacks, straight) = float_tacks(&path, UP, &[[10.0, 20.0], [50.0, 60.0]], r).unwrap();
+    assert_eq!((tacks.len(), straight.len()), (2, 0));
     for tack in &tacks {
         check(tack, "tack");
         close(volume(tack), 0.5 * 4.0 / 3.0 * PI * 5.0 * r * r, "tack");
@@ -327,6 +377,198 @@ fn an_edge_cap_tacks_and_a_layer_float_on_a_sketch() {
         close(volume(&layer), 200.0, "layer");
     }
     assert!(float_layer(&lines(&square[..4]), UP, 2.0).is_err(), "an open profile");
+}
+
+/// A fillet in a corner sharper than 90 degrees between a line and an arc ends at the other's wall: inside the
+/// segment a chord 40 long cuts off a circle of radius 25 (corners of 53 degrees), legs 6, nothing lies past the
+/// chord or outside the circle. Each bead is a ring's or a prism's part, so together they are less than
+/// the two swept alone: 18 x 40 and 18 x (25 - 2) x 2 asin 0.8.
+#[test]
+fn a_fillet_in_a_sharp_corner_with_an_arc_stops_at_its_wall_arccorner() {
+    // the circle's centre 15 above the chord, the arc over the top is the short one below: taken round the bottom
+    let half = 0.8_f64.det_asin();
+    let path = [
+        line(v(20.0, 0.0, 0.0), v(-20.0, 0.0, 0.0)),
+        PathSeg::Arc { a: v(-20.0, 0.0, 0.0), center: v(0.0, 15.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: 2.0 * half },
+    ];
+    let got = float_weld(&path, UP, &fillet(), &flat()).unwrap();
+    assert_eq!(got.welds.len(), 1);
+    check(&got.welds[0], "a fillet in a segment");
+    let b = got.welds[0].exact_bounds().unwrap();
+    assert!(b.max.y < 1e-6 && b.min.y > -10.0 - 1e-6 && b.min.x > -20.0 - 1e-6 && b.max.x < 20.0 + 1e-6, "{b:?}");
+    let swept = AREA * 40.0 + AREA * 23.0 * 2.0 * half;
+    assert!(volume(&got.welds[0]) < swept - 50.0, "{} of {swept}", volume(&got.welds[0]));
+}
+
+/// B27-6: a tack 20 long on a circle of radius 20, over the circle's start, follows it. Its half disc is as
+/// wide on both sides of the circle, so its volume is the straight dome's (Pappus) but for its blunt tips
+/// (0.03² / 2 of it, 0.05 %). Its ends lie at half a radian, 20 sin 0.5 = 9.59 up and down and at most
+/// 9.82 with its width; the straight dome reached 10, 2.4 off the circle. On a circle of radius 2, tighter than a
+/// tack is wide, the second of two is the straight dome and named (W538).
+#[test]
+fn a_tack_on_a_bend_follows_the_path_bendtack() {
+    let circle = [PathSeg::Arc { a: v(20.0, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle: 2.0 * PI }];
+    let r = crate::weld_tack::RADIUS;
+    let across = 20.0 * PI;
+    let (tacks, straight) = float_tacks(&circle, UP, &[[-10.0, 10.0], [across - 10.0, across + 10.0]], r).unwrap();
+    assert_eq!((tacks.len(), straight.len()), (2, 0));
+    let tight = [
+        line(v(-30.0, 0.0, 0.0), v(0.0, 0.0, 0.0)),
+        PathSeg::Arc { a: v(0.0, 0.0, 0.0), center: v(0.0, 2.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: PI },
+    ];
+    let (both, straight) = float_tacks(&tight, UP, &[[5.0, 15.0], [24.0, 34.0]], r).unwrap();
+    assert_eq!((both.len(), straight), (2, vec![1]));
+    close(volume(&both[1]), 0.5 * 4.0 / 3.0 * PI * 5.0 * r * r, "the straight dome");
+    for (tack, side) in tacks.iter().zip([1.0, -1.0]) {
+        check(tack, "bent tack");
+        let (got, want) = (volume(tack), 0.5 * 4.0 / 3.0 * PI * 10.0 * r * r);
+        assert!((got - want).abs() < 2e-3 * want, "{got} for {want}");
+        let b = tack.exact_bounds().unwrap();
+        assert!(b.min.z > -1e-6 && (b.max.z - r).abs() < 2e-3, "{b:?}");
+        assert!(b.min.y < -9.6 && b.min.y > -9.85 && b.max.y > 9.6 && b.max.y < 9.85, "{b:?}");
+        let (near, far) = if side > 0.0 { (b.min.x, b.max.x) } else { (-b.max.x, -b.min.x) };
+        assert!((near - (20.0 - r)).abs() < 2e-3 && (far - (20.0 + r)).abs() < 2e-3, "{b:?}");
+    }
+}
+
+/// W522: a tack 20 long, 14 of it on a line and 6 round the corner on a bend of radius 20: at the corner, 0.4 of
+/// its half length on from its middle, it is r √0.84 = 3.888 high. Together its two sides are the whole dome
+/// (⅔ π 10 r²; Pappus on the bend); the corner's outside is a quarter of a half ball that high, and inside the
+/// corner they share at most the inner half of the side on the bend, a half ellipsoid's end from 0.4 to 1:
+/// ½ · ½ π r² 10 (⅔ - 0.4 + 0.4³ / 3).
+#[test]
+fn a_tack_turns_a_corner_into_a_bend_w522() {
+    let path = [
+        line(v(-30.0, 0.0, 0.0), v(0.0, 0.0, 0.0)),
+        PathSeg::Arc { a: v(0.0, 0.0, 0.0), center: v(-20.0, 0.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: FRAC_PI_2 },
+    ];
+    let r = crate::weld_tack::RADIUS;
+    let (tacks, straight) = float_tacks(&path, UP, &[[16.0, 36.0]], r).unwrap();
+    let ([tack], []) = (&tacks[..], &straight[..]) else { panic!("one tack, bent: {} {straight:?}", tacks.len()) };
+    check(tack, "a tack round a corner into a bend");
+    let high = r * 0.84_f64.sqrt();
+    let most = 2.0 / 3.0 * PI * 10.0 * r * r + PI * high.det_powi(3) / 6.0;
+    let shared = 0.25 * PI * r * r * 10.0 * (2.0 / 3.0 - 0.4 + 0.064 / 3.0);
+    assert!(volume(tack) < most * 1.002 && volume(tack) > (most - shared) * 0.998, "{} of {most}", volume(tack));
+    let b = tack.exact_bounds().unwrap();
+    assert!((b.min.x + 14.0).abs() < 1e-3 && (b.max.x - high).abs() < 5e-3 && (b.min.y + r).abs() < 1e-3, "{b:?}");
+    // its end lies 0.3 radian round the bend, 20 sin 0.3 = 5.91 up
+    assert!(b.min.z > -1e-6 && b.max.y > 5.9 && b.max.y < 6.3, "{b:?}");
+}
+
+/// W948: a tack of 15 set on the corner of a foot, its section the quarter disc against the walls, is the same wherever the
+/// parts stand and however they are turned; the kernel refused it with its corner at (550, 496, 30). By hand: the quarter
+/// of the ellipsoid along the two walls, 1/4 · 4/3 π 7.5 r² = 45 π, and an eighth of a ball round the corner, π r³ / 6 = 9 √2 π.
+#[test]
+fn a_tack_round_a_corner_is_the_same_wherever_it_lies_w948() {
+    let r = crate::weld_tack::RADIUS;
+    let want = PI * (45.0 + 9.0 * 2.0_f64.sqrt());
+    let mut wrong = Vec::new();
+    for at in [v(0.0, 0.0, 0.0), v(-50.0, -4.0, 0.0), v(-50.0, 496.0, 0.0), v(550.0, 496.0, 30.0), v(650.0, 496.0, 30.0)] {
+        for quarters in 0..4 {
+            let place = |x: f64, y: f64| {
+                at + match quarters {
+                    0 => v(x, y, 0.0),
+                    1 => v(-y, x, 0.0),
+                    2 => v(-x, -y, 0.0),
+                    _ => v(y, -x, 0.0),
+                }
+            };
+            let part = [line(place(0.0, 7.5), place(0.0, 0.0)), line(place(0.0, 0.0), place(7.5, 0.0))];
+            // (the stem is on the path's left)
+            let got = tack_over(&part, UP, TackAcross { radius: r, side: Some(-1.0) }).map(|tack| volume(&tack)).map_err(|e| e.to_string());
+            if !got.as_ref().is_ok_and(|laid| (laid - want).abs() < 1e-4 * want) {
+                wrong.push(format!("corner at {at:?}, turned {quarters} quarters: {got:?}, not {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// W675: W493's second tack, 10 up a step and 5 on to the right, built from either end, with the kernel's own words
+/// where it refuses one: x from 20 - r to 25, y from 10 to 20 + 4.
+#[test]
+fn a_tack_round_a_step_is_built_from_either_end_w675() {
+    let part = [line(v(20.0, 10.0, 0.0), v(20.0, 20.0, 0.0)), line(v(20.0, 20.0, 0.0), v(25.0, 20.0, 0.0))];
+    let r = crate::weld_tack::RADIUS;
+    let across = TackAcross { radius: r, side: None };
+    let (back, up, over) = from_the_other_end(&part, UP, across).unwrap();
+    let ways = [turned_tack(&part, UP, across, false), turned_tack(&back, up, over, false)];
+    let said: Vec<String> = ways.iter().map(|way| way.as_ref().map_or_else(ToString::to_string, |_| "built".to_owned())).collect();
+    assert!(ways.iter().any(Result::is_ok), "from its start: {}; from its end: {}", said[0], said[1]);
+    for tack in ways.into_iter().flatten().flatten() {
+        let b = tack.exact_bounds().unwrap();
+        let got = [b.min.x, b.max.x, b.min.y, b.max.y];
+        assert!(got.iter().zip([20.0 - r, 25.0, 10.0, 24.0]).all(|(g, w)| (g - w).abs() < 1e-3), "{got:?}, {said:?}");
+    }
+}
+
+/// W614: a tack 5 long, so half h = 2.5, and r = 4.243 to each side, with a corner of `turn` in its middle. Seen from
+/// the corner, a side's height falls off the slower the nearer the way out is to square to its path, so where both
+/// sides lie the nearer one is the higher and they part halfway. A wedge of the half ellipsoid from square to its path
+/// round by `d` is h r² / 3 · atan2(r sin d, h cos d); the outside is a wedge `turn` of a half ball. Together
+/// 2 · h r² / 3 · (F(180° - turn) + F(turn / 2)) + turn r³ / 3: 106.87, 118.26 and 127.89 mm³ at 60°, 90° and 120°. Cut
+/// halfway round as a longer one is, 97.65, 103.08 and 110.28.
+/// Against the walls of an inside corner of 90° only F(45°) twice, 31.15 (15.97); where the walls stand 60° to each other
+/// F(60°) - F(30°) twice, 14.03: nothing of it in a wall.
+#[test]
+fn a_tack_shorter_than_it_is_wide_keeps_its_weld_at_a_corner_w614() {
+    let (r, h) = (crate::weld_tack::RADIUS, 2.5_f64);
+    let wedge = |d: f64| h * r * r / 3.0 * (r * d.det_sin()).det_atan2(h * d.det_cos());
+    let path = |turn: f64, long: f64| [line(v(-long, 0.0, 0.0), Vec3::ZERO), line(Vec3::ZERO, v(long * turn.det_cos(), long * turn.det_sin(), 0.0))];
+    for degrees in [60.0_f64, 90.0, 120.0] {
+        let turn = degrees.to_radians();
+        let (tacks, straight) = float_tacks(&path(turn, 30.0), UP, &[[27.5, 32.5]], r).unwrap();
+        let ([tack], []) = (&tacks[..], &straight[..]) else { panic!("{degrees}: one tack, bent: {} {straight:?}", tacks.len()) };
+        check(tack, "a short tack round a corner");
+        near(volume(tack), 2.0 * (wedge(PI - turn) + wedge(turn / 2.0)) + turn * r.det_powi(3) / 3.0, &format!("{degrees} degrees"));
+        let b = tack.exact_bounds().unwrap();
+        assert!(b.min.z > -1e-6 && (b.max.z - r).abs() < 1e-3 && (b.min.y + r).abs() < 1e-3, "{degrees}: {b:?}");
+    }
+    for (degrees, half) in [(90.0_f64, wedge(FRAC_PI_4)), (120.0, wedge(PI / 3.0) - wedge(PI / 6.0))] {
+        let tack = tack_over(&path(degrees.to_radians(), h), UP, TackAcross { radius: r, side: Some(1.0) }).unwrap();
+        check(&tack, "a short tack in an inside corner");
+        near(volume(&tack), 2.0 * half, &format!("between walls, {degrees} degrees"));
+        let b = tack.exact_bounds().unwrap();
+        assert!(b.min.y > -1e-5 && b.min.z > -1e-6, "{degrees}: in a wall: {b:?}");
+    }
+}
+
+/// W679: a corner of 90° off the middle of a tack, by the first try and by the second, whose pieces only meet. The two
+/// sides' ellipsoids (half length h, r = 3 √2) and the quarter of a half ball outside, summed on a fine grid: h 10 with
+/// the corner 3 past the middle, or 3 before it, 371.65 (the second try gave 369.31); h 2.5 and 1 past it, 114.97
+/// (97.03).
+#[test]
+fn a_corner_off_a_tack_s_middle_loses_no_weld_either_way_w679() {
+    let r = crate::weld_tack::RADIUS;
+    for (h, past, want) in [(10.0, 3.0, 371.65), (10.0, -3.0, 371.65), (2.5, 1.0, 114.97)] {
+        let path = [line(v(-h - past, 0.0, 0.0), Vec3::ZERO), line(Vec3::ZERO, v(0.0, h - past, 0.0))];
+        for mitred in [false, true] {
+            let what = format!("half {h}, {past} past the middle, second try {mitred}");
+            let tack = turned_tack(&path, UP, TackAcross { radius: r, side: None }, mitred).unwrap().unwrap();
+            check(&tack, &what);
+            near(volume(&tack), want, &what);
+        }
+    }
+}
+
+/// W679: a tack of 40 at a point of a circle of radius 6, 37.70 round: it goes all round but the 0.05 between its ends,
+/// told, half the ellipsoid of that length (Pappus): 2/3 π 18.82 18. It was laid 2.30 long.
+#[test]
+fn a_tack_longer_than_its_ring_goes_all_round_it_w679() {
+    let circle = [PathSeg::Arc { a: v(6.0, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle: 2.0 * PI }];
+    let r = crate::weld_tack::RADIUS;
+    let long = 12.0 * PI - crate::weld_build::TOUCH;
+    let laid = crate::weld_tack::point_spans(&[tack_path(&circle).unwrap()], &[], 40.0, &[[0.0, 6.0, 0.0]]).unwrap();
+    let (spans, told) = &laid[0];
+    assert!(matches!(told[..], [crate::weld_tack::TackNotice::Cut { tack: 0, length }] if (length - long).abs() < 1e-9), "{told:?}");
+    for spans in [&spans[..], &[[-20.0, 20.0]][..]] {
+        let (tacks, straight) = float_tacks(&circle, UP, spans, r).unwrap();
+        let ([tack], []) = (&tacks[..], &straight[..]) else { panic!("one tack, bent: {} {straight:?}", tacks.len()) };
+        check(tack, "a tack all round a ring");
+        let want = PI * long * r * r / 3.0;
+        assert!((volume(tack) - want).abs() < 2e-3 * want, "{} for {want}", volume(tack));
+    }
 }
 
 #[test]
@@ -423,6 +665,57 @@ fn a_sketched_rectangle_unites_its_inside_corners_and_wraps_its_outside_ones() {
     let (outside, notes) = one(&path, &out, &flat());
     close(volume(&outside), prisms + 4.0 * 18.0 * PI, "outside");
     assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// B27-4: inside a corner sharper than 90 degrees each line's bead stops halfway round, so none
+/// sticks through the other line. A corner of angle t takes 2 * 36 * cot(t / 2) off the prisms (36 is
+/// the integral of the distance from the line over the section; 72 at a right angle, as in the
+/// rectangle). The hunter's corner, 80 and sqrt(4500) long at tan t = 0.5, so cot(t / 2) = 2 + sqrt 5:
+/// 2342.5. A closed triangle of sides 80, 60 and 100 started at a sharp corner: cotangents 3, 1 and 2,
+/// 18 * 240 - 72 * 6 = 3888. Outside the same corner the wrap is as before, 36 mm3 a radian turned.
+#[test]
+fn a_fillet_inside_a_sharp_corner_stops_at_the_other_line_acutecorner() {
+    let sharp = lines(&[v(0.0, 0.0, 0.0), v(80.0, 0.0, 0.0), v(20.0, 30.0, 0.0)]);
+    let prisms = AREA * (80.0 + 4500f64.sqrt());
+    let (inside, _) = one(&sharp, &fillet(), &flat());
+    close(volume(&inside), prisms - 72.0 * (2.0 + 5f64.sqrt()), "inside");
+    let bb = inside.exact_bounds().unwrap();
+    assert!(bb.min.y > -1e-6, "through the first line: {bb:?}");
+    let out = FloatSection::Fillet { legs: [LEG, LEG], angle: FRAC_PI_2, flip_side: true, flip_up: false };
+    let (outside, _) = one(&sharp, &out, &flat());
+    close(volume(&outside), prisms + 36.0 * (PI - 0.5f64.det_atan()), "outside");
+    let triangle = lines(&[v(80.0, 0.0, 0.0), v(0.0, 60.0, 0.0), v(0.0, 0.0, 0.0), v(80.0, 0.0, 0.0)]);
+    close(volume(&one(&triangle, &fillet(), &flat()).0), 3888.0, "triangle");
+}
+
+/// B27-2, B27-3: a path that starts straight up off its sketch gets an up of its own. Up 20 and then
+/// 30 along x, it is the one that has turned into the sketch's normal on the second line, -x, so the bead lies
+/// outside the bend (18 pi, as one turning down). Straight up all the way it is square to the
+/// line. A loop standing in the xz plane is laid on its own plane, on the same side whichever way
+/// it is drawn; one lying in the sketch, or a path along it, keeps the sketch's normal.
+#[test]
+fn a_path_straight_up_and_a_standing_loop_have_an_up_of_their_own_ownup() {
+    let is = |got: [f64; 3], want: [f64; 3]| assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-9), "{got:?}, want {want:?}");
+    let bent = lines(&[v(0.0, 0.0, 0.0), v(0.0, 0.0, 20.0), v(30.0, 0.0, 20.0)]);
+    let up = start_up(&bent, UP).unwrap();
+    is(up, [-1.0, 0.0, 0.0]);
+    let got = float_weld(&bent, up, &fillet(), &flat()).unwrap();
+    close(volume(&got.welds[0]), AREA * 50.0 + 18.0 * PI, "up and along");
+    let straight = lines(&[v(0.0, 0.0, 0.0), v(0.0, 0.0, 100.0)]);
+    let up = start_up(&straight, UP).unwrap();
+    assert!(up[2].abs() < 1e-9, "{up:?}");
+    let got = float_weld(&straight, up, &fillet(), &flat()).unwrap();
+    close(volume(&got.welds[0]), AREA * 100.0, "straight up");
+    is(start_up(&lines(&[v(0.0, 0.0, 0.0), v(30.0, 0.0, 0.0), v(30.0, 0.0, 20.0)]), UP).unwrap(), UP);
+    let corners = [v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0), v(100.0, 0.0, 80.0), v(0.0, 0.0, 80.0), v(0.0, 0.0, 0.0)];
+    let back: Vec<Vec3> = corners.iter().rev().copied().collect();
+    for standing in [lines(&corners), lines(&back)] {
+        let up = layer_up(&standing, UP).unwrap();
+        is(up, [0.0, 1.0, 0.0]);
+        close(volume(&float_layer(&standing, up, 3.0).unwrap()), 100.0 * 80.0 * 3.0, "a standing layer");
+    }
+    let lying = lines(&[v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0), v(0.0, 0.0, 0.0)]);
+    is(layer_up(&lying, UP).unwrap(), UP);
 }
 
 #[test]
@@ -720,7 +1013,7 @@ fn time_a_weld_along_a_long_3d_spline() {
     let l = 4.0_f64.min(piece_length(&arcs[0]).unwrap());
     let first = sub_path(&arcs, [0.0, l]).unwrap();
     let shape = EndShape::of(&fillet(), &region).unwrap();
-    let cut = end_body(first[0], l, UP, &fillet(), &flat(), &shape, End::Round, true);
+    let cut = end_body(first[0], l, UP, &region, &shape, End::Round, true);
     let joined = cut.and_then(|tip| united(&[weld.clone(), tip]));
     eprintln!("TIME ends before: one rounded end cut and united {:.0} ms ({})", ms(from), if joined.is_ok() { "built" } else { "refused" });
     eprintln!("TIME limit: the kernel's plainest solid (a straight bar of this section) {plainest:.2} ms, checking a finished weld {checked:.2} ms");
@@ -900,6 +1193,6 @@ fn a_groove_s_lengths_follow_their_expressions() {
         ..Default::default()
     };
     saved.validate().unwrap();
-    let now = saved.followed(|text, _| text.parse().map_err(|_| "no number".into())).unwrap().unwrap();
+    let now = saved.followed(|text, _, _| text.parse().map_err(|_| "no number".into())).unwrap().unwrap();
     assert_eq!([now.root_gap, now.root_face, now.root_radius, now.pass_height], [1.0, 2.0, 3.0, 4.0].map(Some));
 }

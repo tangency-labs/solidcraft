@@ -516,6 +516,10 @@ pub struct Dimension {
     /// dimension saved before then, so an older drawing draws as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extension_from_point: bool,
+    /// Its extension lines start beside the round of a rounded corner, as before #44296, not past it:
+    /// set only on a dimension saved before then, so an older drawing draws as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extension_beside_round: bool,
 }
 
 impl Dimension {
@@ -3580,8 +3584,9 @@ impl<'a> Lookup<'a> {
             Err(why) => (None, Some(why)),
         };
         let shows = if own.is_plain() { followed.clone().unwrap_or_default() } else { own };
+        let tolerance_number = drawing.tolerance_number_format();
         let (mut text, mut tolerance, mut warnings) =
-            resolve_display(d, shows.tolerance.as_ref(), measured, label, bare.as_deref(), unit, units, format);
+            resolve_display(d, shows.tolerance.as_ref(), measured, label, bare.as_deref(), unit, units, format, tolerance_number);
         warnings.extend(unfollowed);
         if let (Some(theirs), Some(from)) = (&followed, &d.tolerance_from)
             && *theirs != shows
@@ -5464,7 +5469,8 @@ pub fn in_role(role: DimensionRole, text: String) -> String {
 /// Formats `d`'s displayed text with `shown`, the tolerance it shows, an optional structured ISO
 /// 129-1 tolerance layout, and any warnings from `measured` and `label` in `units`. `after` is what
 /// follows its `bare` number, the unit's sign ([`unit_after`]): it stands once, after a numeric
-/// tolerance (`80 ±0.1 mm`) and before a fit (`80 mm H7`).
+/// tolerance (`80 ±0.1 mm`) and before a fit (`80 mm H7`). A tolerance's own numbers are in
+/// `tolerance_number`.
 fn resolve_display(
     d: &Dimension,
     shown: Option<&DimensionTolerance>,
@@ -5474,6 +5480,7 @@ fn resolve_display(
     after: &str,
     units: &str,
     format: LengthFormat,
+    tolerance_number: NumberFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let number = bare.map(|bare| format!("{bare}{after}"));
     let number = number.as_deref();
@@ -5503,13 +5510,8 @@ fn resolve_display(
         DimensionTolerance::PlusMinus { plus, minus } => {
             let decimals = if is_angle { d.decimals } else { nominal_places(m.value, units, d.decimals, format) };
             let tol_decimals = tolerance_places(decimals, [*plus, *minus], display_scale);
-            let style = DimensionStyle {
-                unit: unit.into(),
-                number: NumberFormat::default(),
-                decimals,
-                tolerance_decimals: tol_decimals,
-                repeat: Repeat::Times,
-            };
+            let style =
+                DimensionStyle { unit: unit.into(), number: tolerance_number, decimals, tolerance_decimals: tol_decimals, repeat: Repeat::Times };
             let tol_enum = if is_symmetric(*plus, *minus) {
                 Tolerance::Symmetric { deviation: *plus }
             } else {
@@ -5571,7 +5573,7 @@ fn resolve_display(
             let tol_decimals = tolerance_places(d.decimals, [*upper, *lower], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
-                number: NumberFormat::default(),
+                number: tolerance_number,
                 decimals: d.decimals,
                 tolerance_decimals: tol_decimals,
                 repeat: Repeat::Times,

@@ -368,7 +368,7 @@ existing mesh-to-B-rep mapping, resolved through document appearance references;
 they are not new persistent names or triangle-derived face identities.
 
 There are no grid/axis/edge lines, sketches, construction objects, section cuts,
-analysis shading, active-component fading, canvases or decals in the product scene. Browser visibility still controls which bodies appear.
+analysis shading, active-component fading, or reference canvases in the product scene. Face-attached decals show in the Render preview and ray-traced Render Image (following body and Canvases-folder visibility). Browser visibility still controls which bodies appear.
 The existing Design viewport and CPU snapshot routes keep their current policies.
 
 Extraction refuses a stale live-drag model. The explicit model-reading `render.scene {}`
