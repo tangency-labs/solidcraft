@@ -90,10 +90,29 @@ pub(crate) fn shape_picks(s: &Session) -> HashSet<ShapeKey> {
 /// A body's face or edge names before and after a command.
 type Renamed = (Arc<Vec<String>>, Arc<Vec<String>>);
 
-/// Whether one of two face names is a piece of the other: a split adds `#…` to the name.
-fn piece_of(a: &str, b: &str) -> bool {
-    let cut = |long: &str, short: &str| long.strip_prefix(short).is_some_and(|rest| rest.starts_with('#'));
-    cut(a, b) || cut(b, a)
+/// Whether two face names are pieces of one face: they differ only in their `#[…]` parts, which a
+/// split adds or rewrites. A copy's suffix and a piece's number stay part of the name.
+fn pieces_of_one_face(a: &str, b: &str) -> bool {
+    fn whole(name: &str) -> String {
+        let mut out = String::new();
+        // How deep in `#[…]` parts, which may hold brackets of their own.
+        let mut depth = 0usize;
+        let mut chars = name.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '#' if chars.peek() == Some(&'[') => {
+                    chars.next();
+                    depth += 1;
+                }
+                '[' if depth > 0 => depth += 1,
+                ']' if depth > 0 => depth -= 1,
+                _ if depth == 0 => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    }
+    whole(a) == whole(b)
 }
 
 /// A command changed the model from `before`: a face's or edge's number is its place among its
@@ -131,7 +150,8 @@ pub(crate) fn follow_picks(s: &mut Session, before: &solidcraft_doc::ModelState,
                 // the whole of it where a piece was picked, if either is there.
                 (None, _) => {
                     let piece = if face {
-                        solidcraft_doc::appearance::face_index_at(b, *point).filter(|&at| new.get(at).is_some_and(|other| piece_of(name, other)))
+                        solidcraft_doc::appearance::face_index_at(b, *point)
+                            .filter(|&at| new.get(at).is_some_and(|other| pieces_of_one_face(name, other)))
                     } else {
                         solidcraft_doc::naming::locate_edge(b, name, *point).ok().map(|hit| hit.edge)
                     };

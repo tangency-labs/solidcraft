@@ -4712,6 +4712,16 @@ fn a_selected_face_stays_selected_when_features_renumber_the_faces() {
     let now = selected(&mut s);
     assert!(now.len() == 1 && now[0]["name"].as_str().is_some_and(|n| n.starts_with("F1:+z")), "{now:?}");
     assert!(now[0]["area_mm2"].as_f64().is_some_and(|a| a < 400.0), "{now:?}");
+    // Split again, which rewrites the piece's name, and take that split away.
+    let again =
+        run(&mut s, "solid.split_face", json!({"body": "A", "faces": [now[0]["name"]], "plane": {"origin": [0, 20, 0], "normal": [0, 1, 0]}}));
+    for step in [None, Some(again["feature"].clone())] {
+        if let Some(feature) = step {
+            run(&mut s, "timeline.suppress", json!({"feature": feature}));
+        }
+        let now = selected(&mut s);
+        assert!(now.len() == 1 && now[0]["name"].as_str().is_some_and(|n| n.starts_with("F1:+z")), "{now:?}");
+    }
     // And the whole face again without the split.
     run(&mut s, "timeline.suppress", json!({"feature": split["feature"]}));
     let now = selected(&mut s);
