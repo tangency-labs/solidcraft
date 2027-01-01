@@ -1291,6 +1291,24 @@ fn measure_shift_click_extends_an_open_path_but_a_plain_third_click_starts_over(
     assert!((result(&h)["items"][0]["length_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6);
 }
 
+/// Add mode is for the model's selection (#24826): with it on, a plain third click in Measure still
+/// starts a new measurement, and only Shift adds the curve to the path.
+#[test]
+fn in_add_mode_a_plain_third_click_in_measure_starts_over() {
+    let (mut h, path) = open_path();
+    h.app.preferences.selection_click_adds = true;
+    h.app.session.selection = path[..2].to_vec();
+    h.app.start("inspect.measure");
+    h.frames(3);
+    h.step(&json!({"click":{"sketch":[10,5]}})).unwrap();
+    h.frames(3);
+    assert_eq!(measure_picks(&h), 1, "the line clicked, alone");
+    assert!((result(&h)["items"][0]["length_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+    h.step(&json!({"click":{"sketch":[-20,-10]}})).unwrap();
+    h.frames(3);
+    assert_eq!(measure_picks(&h), 2, "a second plain click makes a pair, as without the mode");
+}
+
 #[test]
 fn measure_shift_pick_through_select_other_extends_the_path() {
     let (mut h, path) = open_path();

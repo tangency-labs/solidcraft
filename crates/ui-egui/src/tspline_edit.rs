@@ -2172,6 +2172,35 @@ mod tests {
         }
     }
 
+    /// Add mode is for the model's selection (#24826): with it on, a plain click on a rim edge picked
+    /// for the fill's Opening still marks the rim there, and does not take the edge out as Ctrl+click does.
+    #[test]
+    fn in_add_mode_a_plain_click_on_the_rim_still_marks_it() {
+        let mut h = crate::scenario::Harness::new();
+        for (id, p) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Round"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+            ("sketch.finish", json!({})),
+            ("surface.extrude", json!({"sketch": "Round", "distance": "10 mm", "name": "Pipe", "body_name": "Pipe"})),
+        ] {
+            h.app.run(id, p).unwrap();
+        }
+        h.app.preferences.selection_click_adds = true;
+        h.call("ui.view", json!({"view": "home"}));
+        h.app.start("surface.tspline");
+        h.settle();
+        h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+        h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+        let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        h.step(&json!({"click": {"world": [r, r, 10]}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().expect("the T-spline dialog");
+        let Kind::Tspline(k) = &d.kind else { panic!("T-spline") };
+        assert_eq!(k.marks.len(), 1, "the rim is marked: {:?}", h.app.status);
+        assert!(d.inputs.iter().any(|i| !i.items.is_empty()), "and its edge stays picked");
+    }
+
     /// A click on the rim marks it whichever of the click's frames the preview of the mark before
     /// comes with. Where that preview moved a turn from under the pointer just as the button went
     /// down, the turn's drag had the press and the click made no mark.

@@ -15520,8 +15520,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // In Add mode the second click of a double-click keeps what its first click selected: the
     // double-click's own action (editing a text, taking a chain or a loop) reads that selection.
     let allow_toggle = allow_toggle && !(resp.double_clicked() && add && !keys.0);
-    // Add mode is for the model's selection: a dialog's input, a pattern's skip list and a canvas
-    // being traced or calibrated take the keys as they are, so a plain click there still picks.
+    // Add mode is for the model's selection: a dialog's input, a pattern's skip list, a T-spline's
+    // cage and a canvas being traced or calibrated take the keys as they are, so a plain click
+    // there still picks.
     let (key_add, key_toggle) = keys;
     // A double-click opens the text it lands on, read from what is under the pointer rather than
     // from the selection: in Add mode the selection keeps earlier picks (a line beside the text,
@@ -15756,17 +15757,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::tspline_edit::owns_pointer(app, &proj, p) {
                 // A click on a T-spline weight ring's band or a fill's rim marker is the ring's or
                 // the marker's: it picks nothing under it and keeps the cage picks.
-            } else if crate::dialogs_tspline::click(app, &proj, p, cand.as_ref().map(|(hit, _)| hit), add) {
+            } else if crate::dialogs_tspline::click(app, &proj, p, cand.as_ref().map(|(hit, _)| hit), key_add) {
                 // T-spline Fill's Opening: a click on a rim marker is the marker's, and a plain
                 // click on a rim edge already picked marks the rim at the point clicked, from this
                 // same edge pick (Ctrl or Shift+click still unpicks it, below).
             } else if let Some((Hit::TsplineMarker { handle }, None)) = &cand {
                 // A control point or grid square of the T-spline net editor.
-                crate::tspline_edit::apply_picks(app, std::iter::once(*handle), add, allow_toggle);
+                crate::tspline_edit::apply_picks(app, std::iter::once(*handle), key_add, key_toggle);
             } else if cand.is_none() && crate::tspline_edit::active(app) {
                 // Empty canvas in the cage editor: a plain click clears the cage picks and the
                 // selection, as an empty box does; with Shift or Ctrl held it keeps them.
-                if !add {
+                if !key_add {
                     crate::tspline_edit::apply_picks(app, std::iter::empty(), false, false);
                     select(app, None, false, false);
                 }
@@ -15802,7 +15803,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         d.pick(&app.session, Sel::SketchPoint { id: format!("{wire}@{index}") });
                         app.dialog = Some(d);
                     }
-                } else if !add
+                } else if !key_add
                     && let Some(name) = app.viewport.hover_preview_body.clone()
                     && crate::dialogs::split_trim::pick_piece(app, &name)
                 {
@@ -15830,7 +15831,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         app.dialog = Some(d);
                     }
                 } else if let Some((_, Some(sel))) = &cand
-                    && add
+                    && key_add
                     && crate::dialogs::section::shift_click(app, sel, held_mods)
                 {
                     // Apply will start the next cut. Do not also replace the current support.
@@ -15846,7 +15847,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         let before = crate::dialogs_move::before_model_pick(app);
                         let point = before.as_ref().and_then(|_| crate::dialogs_move::snapped_point(app, &hit, &proj, p));
-                        dialog_pick_with_add(app, &hit, sel, add);
+                        dialog_pick_with_add(app, &hit, sel, key_add);
                         crate::dialogs_move::after_model_pick(app, point, before);
                     }
                 } else if body_row_click(app, key_add && key_toggle) {
