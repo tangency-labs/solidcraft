@@ -43,6 +43,15 @@ impl Reach {
     fn covers(&self, feature: u64) -> bool {
         feature < self.before && !self.beyond.contains(&feature)
     }
+
+    /// What it covers among features with other ids: of a copy of the design it was set in, or of a
+    /// history that came in for a body. `became` names each of them with the one it was there, or
+    /// `None` where the marked body had its faces from the start, which every mark covers. `next` is
+    /// the next feature's id here.
+    fn among(&self, next: u64, became: impl IntoIterator<Item = (u64, Option<u64>)>) -> Reach {
+        let left_out = |was: Option<u64>| was.is_some_and(|was| !self.covers(was));
+        Reach { before: next, beyond: became.into_iter().filter(|(_, was)| left_out(*was)).map(|(now, _)| now).collect() }
+    }
 }
 
 /// A body's mark with what it covers, to give to another body: a copy, a piece, a clone.
@@ -443,8 +452,40 @@ impl Document {
         }
     }
 
+    /// Whether someone set an identification colour anywhere in the design: also by Component Color,
+    /// which older designs have alone.
+    pub fn has_identification_marks(&self) -> bool {
+        !self.identification.is_empty() || self.components.iter().any(|c| c.identification_color.is_some())
+    }
+
+    /// `mark` of a body of a design whose features became `features` here (old id to new), for the
+    /// body that came of it: it covers the features here that it covered there.
+    pub fn identification_mark_of_copy(&self, mark: Option<BodyMark>, features: &BTreeMap<u64, u64>) -> Option<BodyMark> {
+        let next = self.next_feature_id();
+        let became = || features.iter().map(|(old, new)| (*new, Some(*old)));
+        mark.map(|BodyMark { tint, reach }| BodyMark { tint, reach: reach.map(|reach| reach.among(next, became())) })
+    }
+
+    /// The features `made` came into this design for bodies it had without a history (Break Link).
+    /// Give body `name` `mark`, which it had before: what these features made or took in was the
+    /// marked body's own, so the mark covers it. Any other feature it left out stays left out.
+    pub fn identification_mark_with_history(&self, mark: Option<BodyMark>, made: &BTreeSet<u64>) -> Option<BodyMark> {
+        mark.map(|BodyMark { tint, reach }| BodyMark { tint, reach: reach.map(|reach| self.reach_with_history(&reach, made)) })
+    }
+
+    /// The same for the marks of the design's components and its root.
+    pub fn components_marks_with_history(&mut self, made: &BTreeSet<u64>) {
+        let reach = self.identification.component_reach.iter().map(|(id, reach)| (*id, self.reach_with_history(reach, made))).collect();
+        self.identification.component_reach = reach;
+    }
+
+    fn reach_with_history(&self, reach: &Reach, made: &BTreeSet<u64>) -> Reach {
+        reach.among(self.next_feature_id(), self.features.iter().map(|f| (f.id, (!made.contains(&f.id)).then_some(f.id))))
+    }
+
     /// Give the marks of what was cloned from `source` the reach they have there: `features`,
-    /// `bodies` and `components` say what each became here.
+    /// `bodies` and `components` say what each became here. `components` has only those the clone
+    /// made: one that was there before keeps its own mark and what that covers.
     pub fn clone_identification_reach(
         &mut self,
         source: &Document,
@@ -452,8 +493,8 @@ impl Document {
         bodies: &BTreeMap<String, String>,
         components: &BTreeMap<u64, u64>,
     ) {
-        let before = self.next_feature_id();
-        let here = |reach: &Reach| Reach { before, beyond: features.iter().filter(|(old, _)| !reach.covers(**old)).map(|(_, new)| *new).collect() };
+        let next = self.next_feature_id();
+        let here = |reach: &Reach| reach.among(next, features.iter().map(|(old, new)| (*new, Some(*old))));
         for (old, new) in bodies {
             if let Some(reach) = source.identification.body_reach.get(old) {
                 self.identification.body_reach.insert(new.clone(), here(reach));
@@ -1157,6 +1198,88 @@ mod tests {
             all(&faces, 2, Some(RED));
             all(&faces, 1, Some(BLUE));
             all(&faces, 6, Some(BLUE));
+            let kept = crate::Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap();
+            assert_eq!(shown(&doc, &kept.state(), "Plate"), faces);
+        }
+    }
+
+    #[test]
+    fn a_kept_tool_named_by_its_feature_takes_its_colour_along_when_renamed() {
+        for tools in [serde_json::json!({"tools": [], "tool_features": [2]}), serde_json::json!({"tools": ["Tool"]})] {
+            let mut join = combine("Plate", "Tool", "join");
+            join["keep_tools"] = true.into();
+            join.as_object_mut().unwrap().extend(tools.as_object().unwrap().clone());
+            let mut doc = plate_and_tool(vec![join]);
+            doc.mark_identification_body("Tool", plain(RED));
+            let mut model = built(&doc);
+            let faces = shown(&doc, &model.state(), "Plate");
+            all(&faces, 2, Some(RED));
+            doc.rename_body_keys("Tool", "Pin");
+            doc.feature_mut(2).unwrap().body_names = vec!["Pin".into()];
+            if let FeatureKind::Combine { tools, .. } = &mut doc.feature_mut(4).unwrap().kind {
+                tools.iter_mut().for_each(|tool| *tool = "Pin".into());
+            }
+            assert!(model.rename_body(&doc, "Tool", "Pin"), "the model follows the name alone");
+            assert!(doc.identification_body("Pin").is_some());
+            assert_eq!(shown(&doc, &model.state(), "Plate"), faces, "before the next recompute");
+            assert_eq!(shown(&doc, &built(&doc).state(), "Plate"), faces, "and after it");
+        }
+    }
+
+    #[test]
+    fn copies_of_a_kept_tool_changed_since_keep_the_faces_it_had() {
+        // The tool is cut between its Combine and the pattern of that: the copies are of the whole one.
+        let mut join = combine("Plate", "Tool", "join");
+        join["keep_tools"] = true.into();
+        let cut = serde_json::json!({"id": 5, "name": "Notch", "type": "box", "corner": ["9", "9", "4"], "length": "4", "width": "12",
+            "height": "12", "operation": "cut", "participants": ["Tool"]});
+        let copies = serde_json::json!({"id": 6, "name": "Copies", "type": "pattern", "features": [4], "pattern": {"type": "rectangular",
+            "dir1": [1.0, 0.0, 0.0], "count1": "2", "spacing1": "15"}});
+        let mut doc = plate_and_tool(vec![join, cut, copies]);
+        doc.identification.features.insert(5, GREEN);
+        let model = built(&doc);
+        let state = model.state();
+        assert_eq!(shown(&doc, &state, "Tool")[&5].len(), 1, "the notch is the tool's");
+        let faces = shown(&doc, &state, "Plate");
+        assert!(!faces.contains_key(&5), "no face of the plate comes from the notch: {faces:?}");
+        assert_eq!(faces[&2].len(), 10);
+        all(&faces, 2, None);
+        doc.mark_identification_body("Tool", plain(RED));
+        let faces = shown(&doc, &state, "Plate");
+        all(&faces, 2, Some(RED));
+        all(&faces, 1, None);
+        let kept = crate::Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap();
+        assert_eq!(shown(&doc, &kept.state(), "Plate"), faces);
+    }
+
+    #[test]
+    fn a_blend_on_one_of_two_copies_goes_with_the_faces_beside_it() {
+        // Two copies of the tool, marked apart and joined to the plate: the faces of both have one
+        // name but for the copy.
+        let row = serde_json::json!({"id": 5, "name": "Row", "type": "pattern", "features": [], "bodies": ["Tool"], "pattern": {"type":
+            "rectangular", "dir1": [1.0, 0.0, 0.0], "count1": "3", "spacing1": "13"}});
+        let mut doc = plate_and_tool(vec![row]);
+        doc.features.iter_mut().find(|f| f.id == 2).unwrap().kind =
+            serde_json::from_value::<crate::Feature>(block(2, "Tool", ["1", "10", "5"], ["12", "10", "10"])).unwrap().kind;
+        let copies: Vec<String> = built(&doc).state().bodies.iter().filter(|b| b.feature == 5).map(|b| b.name.clone()).collect();
+        assert_eq!(copies.len(), 2);
+        let marks = [("Tool", RED), (&copies[0], GREEN), (&copies[1], BLUE)];
+        for (body, color) in marks {
+            doc.mark_identification_body(body, plain(color));
+        }
+        let join = serde_json::json!({"id": 6, "name": "Join", "type": "combine", "target": "Plate", "tools": ["Tool", copies[0], copies[1]], "operation": "join"});
+        doc.features.push(serde_json::from_value(join).unwrap());
+        // The front top edge of each in turn.
+        for (at, (_, color)) in marks.into_iter().enumerate() {
+            let mut doc = doc.clone();
+            let round =
+                serde_json::json!({"id": 7, "name": "Round", "type": "fillet", "edges": [[7.0 + 13.0 * at as f64, 10.0, 15.0]], "radius": "2"});
+            doc.features.push(serde_json::from_value(round).unwrap());
+            doc.next_id = 8;
+            let model = built(&doc);
+            let faces = shown(&doc, &model.state(), "Plate");
+            assert_eq!(faces[&7].len(), 1);
+            all(&faces, 7, Some(color));
             let kept = crate::Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap();
             assert_eq!(shown(&doc, &kept.state(), "Plate"), faces);
         }

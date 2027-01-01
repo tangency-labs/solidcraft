@@ -261,7 +261,7 @@ impl Session {
     /// Whether Component Colors shows identification colours alone and leaves everything unmarked
     /// its own look. Without an identification colour it is the components' automatic palette.
     pub fn shows_marks_only(&self) -> bool {
-        self.colored_components.is_some() && self.keep_original_looks && (self.identification_marked || !self.doc.identification.is_empty())
+        self.colored_components.is_some() && self.keep_original_looks && (self.identification_marked || self.doc.has_identification_marks())
     }
 
     /// Current effects, derived without evaluating the model or changing any session state.

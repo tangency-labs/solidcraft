@@ -2919,12 +2919,15 @@ fn history_brought_in(
     // This design's looks and materials of the linked bodies stay, over the design's own.
     {
         let d = next.doc_mut();
+        d.components_marks_with_history(&ids);
         for old in matched.iter().filter(|(_, p)| p.first).map(|(old, _)| old) {
             match s.doc.appearances.bodies.get(&old.name) {
                 Some(look) => d.appearances.bodies.insert(old.name.clone(), look.clone()),
                 None => d.appearances.bodies.remove(&old.name),
             };
-            d.set_identification_body_mark(&old.name, s.doc.identification_body_mark(&old.name));
+            // It covered the linked body whole, so all its history makes of it now.
+            let mark = d.identification_mark_with_history(s.doc.identification_body_mark(&old.name), &ids);
+            d.set_identification_body_mark(&old.name, mark);
             match s.doc.materials.get(&old.name) {
                 Some(m) => d.materials.insert(old.name.clone(), m.clone()),
                 None => d.materials.remove(&old.name),
@@ -4309,6 +4312,57 @@ mod tests {
         let result = run(&mut s, "component.break_link", json!({"component":link["component"]}));
         assert_eq!(result["history"], true);
         assert_eq!(s.doc.identification_body("Plate").unwrap().color, [0, 0, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #45740: the mark a linked body had covered it whole. After Break Link it covers the history
+    /// that body has now, on its faces, and still not what a later Combine here joined to it. So do
+    /// its component's mark and the design's.
+    #[test]
+    fn break_link_keeps_what_the_marks_cover_on_the_faces() {
+        let dir = folder("break-reach");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        let block = |corner: [i32; 3], size: [i32; 3], name: &str| json!({"corner":corner,"length":size[0],"width":size[1],"height":size[2],"operation":"new_body","body_name":name});
+        run(&mut part, "solid.box", block([0, 0, 0], [40, 20, 5], "Plate"));
+        run(&mut part, "solid.box", block([10, 0, 0], [10, 10, 10], "Boss"));
+        run(&mut part, "solid.combine", json!({"operation":"join","target":"Plate","tools":["Boss"]}));
+        // The design's own mark, which covers all it has, is not the component's here.
+        run(&mut part, "appearance.identification_color", json!({"component":0,"color":"#00ff00"}));
+        run(&mut part, "file.save", json!({"path":file}));
+        let (red, late) = ([255, 0, 0], "Late");
+        for of in ["body", "component", "design"] {
+            let mut s = Session::default();
+            let link = run(&mut s, "component.insert_design", json!({"path":file}));
+            let mark = match of {
+                "body" => json!({"body":"Plate","color":"#ff0000"}),
+                "component" => json!({"component":link["component"],"color":"#ff0000"}),
+                _ => json!({"component":0,"color":"#ff0000"}),
+            };
+            run(&mut s, "appearance.identification_color", mark);
+            run(&mut s, "solid.box", block([35, 5, 1], [20, 10, 3], late));
+            let made = s.doc.features.last().unwrap().id;
+            run(&mut s, "solid.combine", json!({"operation":"join","target":"Plate","tools":[late]}));
+            // (faces of the linked design, faces of the later tool)
+            let counts = |s: &Session| {
+                let state = s.model.state();
+                let body = state.body("Plate").unwrap();
+                let marks = s.doc.identification_marks(body);
+                let names = solidcraft_doc::naming::face_names(body);
+                let color = |face: usize| marks.faces.iter().find(|(f, _)| *f == face).map(|(_, c)| *c).or(marks.body.map(|t| t.color));
+                let is_late = |name: &str| solidcraft_doc::persistent_name::made_by(name) == Some(made);
+                let all: Vec<_> = names.iter().enumerate().map(|(face, name)| (is_late(name), color(face))).collect();
+                // The later tool is a body of the design itself, which its mark covers.
+                let marked = |late: bool| !late || of == "design";
+                assert!(all.iter().all(|(late, c)| *c == marked(*late).then_some(red)), "{of}: {names:?} {all:?}");
+                (all.iter().filter(|(late, _)| !late).count(), all.iter().filter(|(late, _)| *late).count())
+            };
+            let before = counts(&s);
+            assert!(before.0 >= 9 && before.1 >= 2, "{before:?}");
+            let result = run(&mut s, "component.break_link", json!({"component":link["component"]}));
+            assert_eq!(result["history"], true);
+            assert_eq!(counts(&s), before, "{of}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

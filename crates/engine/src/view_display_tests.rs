@@ -789,10 +789,15 @@ fn pattern_copies_and_their_own_marks_come_and_go() {
 
 #[test]
 fn a_tool_renamed_after_its_combine_still_gives_its_faces_its_colour() {
-    for keep_tools in [false, true] {
+    for (keep_tools, by_feature) in [(false, false), (true, false), (true, true)] {
         let mut s = Session::default();
         let [_, tool, _] = plate_tool_and_control(&mut s);
-        let join = json!({"operation": "join", "target": "Plate", "tools": ["Tool"], "keep_tools": keep_tools});
+        let mut join = json!({"operation": "join", "target": "Plate", "keep_tools": keep_tools});
+        if by_feature {
+            join["tool_features"] = json!([tool]);
+        } else {
+            join["tools"] = json!(["Tool"]);
+        }
         s.execute("solid.combine", &join).unwrap();
         if !keep_tools {
             s.execute("timeline.rollback", &json!({"position": 2})).unwrap();
@@ -800,7 +805,7 @@ fn a_tool_renamed_after_its_combine_still_gives_its_faces_its_colour() {
         s.execute("body.rename", &json!({"body": "Tool", "name": "Pin"})).unwrap();
         s.execute("appearance.identification_color", &json!({"body": "Pin", "color": "#E02040"})).unwrap();
         s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
-        assert_eq!(marked_faces(&mut s, "Plate")[&tool], [(Some(MARK), 5)].into(), "tools kept: {keep_tools}");
+        assert_eq!(marked_faces(&mut s, "Plate")[&tool], [(Some(MARK), 5)].into(), "tools kept: {keep_tools}, by feature: {by_feature}");
     }
 }
 
@@ -821,6 +826,65 @@ fn a_cloned_component_s_marks_reach_as_far_as_the_original_s() {
     let copy = state.bodies.iter().find(|b| !before.contains(&b.name) && b.body.face_count() == 11).unwrap().name.clone();
     let counts = |faces: std::collections::BTreeMap<u64, _>| faces.into_values().collect::<Vec<_>>();
     assert_eq!(counts(marked_faces(&mut s, &copy)), counts(faces));
+}
+
+/// #45740: a history pasted whole has the looks of its original: the tools its mark covers, and not
+/// those it leaves out.
+#[test]
+fn a_pasted_history_keeps_the_reach_of_its_mark() {
+    for covered in [true, false] {
+        for gone in [false, true] {
+            let mut s = Session::default();
+            let [plate, tool, _] = plate_tool_and_control(&mut s);
+            let mark = json!({"body": "Plate", "color": "#E02040"});
+            let join = json!({"operation": "join", "target": "Plate", "tools": ["Tool"]});
+            if !covered {
+                s.execute("appearance.identification_color", &mark).unwrap();
+            }
+            let combine = s.execute("solid.combine", &join).unwrap()["feature"].as_u64().unwrap();
+            if covered {
+                s.execute("appearance.identification_color", &mark).unwrap();
+            }
+            let faces = marked_faces(&mut s, "Plate");
+            assert_eq!(faces[&tool], [(covered.then_some(MARK), 5)].into());
+            s.execute("timeline.copy", &json!({"features": [plate, tool, combine]})).unwrap();
+            if gone {
+                // The originals are deleted before the paste.
+                s.execute("timeline.delete", &json!({"features": [plate, tool, combine]})).unwrap();
+            }
+            let before: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+            s.execute("timeline.paste", &json!({"translate": [0, 80, 0]})).unwrap();
+            let copy = s.world_state().unwrap().bodies.iter().find(|b| !before.contains(&b.name)).unwrap().name.clone();
+            let pasted: Vec<_> = marked_faces(&mut s, &copy).into_values().collect();
+            assert_eq!(pasted, faces.into_values().collect::<Vec<_>>(), "covered {covered}, originals deleted {gone}");
+        }
+    }
+}
+
+/// #45740: a component's own colour (Component Color, all an older design has) is a mark like any
+/// other: what has none keeps its own look beside it.
+#[test]
+fn a_component_s_own_colour_alone_leaves_the_rest_its_look() {
+    let mut s = Session::default();
+    stock_with_two_pockets(&mut s);
+    s.execute("component.create", &json!({"name":"Other","activate":true})).unwrap();
+    let other = s.doc.components.last().unwrap().id;
+    s.execute("solid.box", &json!({"corner":[200,0,0],"length":5,"width":5,"height":5,"operation":"new_body"})).unwrap();
+    s.execute("component.activate", &json!({"component":0})).unwrap();
+    let own = drawn_looks(&s);
+    s.execute("component.set_color", &json!({"component":other,"color":[224,32,64]})).unwrap();
+    assert!(s.doc.identification.is_empty(), "no other mark in the design");
+    let mut open = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut open] {
+        s.execute("inspect.colored_components", &json!({"enabled":true})).unwrap();
+        let shown = drawn_looks(s);
+        assert!(s.shows_marks_only());
+        assert_eq!(shown.len(), own.len());
+        assert_eq!(shown[..own.len() - 1], own[..own.len() - 1], "the unmarked bodies");
+        assert_eq!(component_color(s, other), Some(MARK));
+        s.execute("component.set_color", &json!({"component":other})).unwrap();
+        assert!(!s.shows_marks_only(), "without a mark the automatic colours");
+    }
 }
 
 #[test]

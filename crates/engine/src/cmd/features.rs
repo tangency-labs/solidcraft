@@ -2657,7 +2657,13 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
 /// Give each body a pasted feature made (`(body, original)`) what the original has in `from`: its
 /// physical material, body appearance, what `body.mass` says of it, edge lines and collision shape
 /// (#41598). The two are independent, so unlike a pattern's copy it does not follow the original.
-pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::Document, pasted: &[(String, String)]) {
+/// `features` has the pasted features' ids by their originals'.
+pub(super) fn pasted_bodies_keep_looks(
+    s: &mut Session,
+    from: &solidcraft_doc::Document,
+    pasted: &[(String, String)],
+    features: &std::collections::BTreeMap<u64, u64>,
+) {
     let state = s.model.state();
     let pasted: Vec<_> = pasted.iter().filter(|(body, _)| state.body(body).is_some()).collect();
     if pasted.is_empty() {
@@ -2675,7 +2681,8 @@ pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::D
             Some(look) => doc.appearances.bodies.insert(body.clone(), look.clone()),
             None => doc.appearances.bodies.remove(body),
         };
-        doc.set_identification_body_mark(body, from.identification_body_mark(original));
+        let mark = doc.identification_mark_of_copy(from.identification_body_mark(original), features);
+        doc.set_identification_body_mark(body, mark);
         doc.set_mass_choice(body, from.mass_choice(original));
         if from.edgeless_bodies.contains(original) {
             doc.edgeless_bodies.insert(body.clone());
