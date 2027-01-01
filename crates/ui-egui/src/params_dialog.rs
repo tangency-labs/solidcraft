@@ -3590,6 +3590,25 @@ mod tests {
     }
 
     #[test]
+    fn variants_keep_metric_and_current_units_visible_at_both_widths() {
+        for width in [900, 1280] {
+            let mut h = variants_dialog(width, 720);
+            h.app.params.as_mut().unwrap().comparison.as_mut().unwrap().fill_first_row(&["32 mm", "0 mm"]);
+            h.frames(2);
+            h.step(&json!({"click":{"handle":"variants:evaluate"}})).unwrap();
+            h.frames(3);
+            for expected in ["Volume (mm³)", "24.0000 mm", "1728.000"] {
+                let visible = h.shapes.iter().any(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else { return false };
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    text.galley.text() == expected && !text.galley.elided && shape.clip_rect.expand(0.5).contains_rect(rect)
+                });
+                assert!(visible, "{width}: missing or clipped {expected}");
+            }
+        }
+    }
+
+    #[test]
     fn variants_compare_independent_columns_and_discard_without_history() {
         let mut h = variants_dialog(1280, 720);
         let before = escape_state(&h);
