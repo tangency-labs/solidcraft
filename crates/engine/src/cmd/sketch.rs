@@ -8439,8 +8439,11 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
     };
     // Lines retain the grabbed material point through rotation. Other entities report how the
     // moving point that got furthest toward `to` moved (`Dragged::at`).
-    let grabbed = |d: drag::Dragged, sk: &Sketch| (d.at(sk, from, to), d);
-    let ((at, d), rep) = edit_solved_reading(s, id, false, analysis, step, |out, sk| Ok(grabbed(out, sk)))?;
+    let grabbed = |d: drag::Dragged, sk: &Sketch| {
+        let collapse_limit: Vec<String> = d.collapse_limit.iter().filter_map(|&i| sk.curves.get(i).map(|c| c.id.clone())).collect();
+        (d.at(sk, from, to), collapse_limit, d)
+    };
+    let ((at, collapse_limit, d), rep) = edit_solved_reading(s, id, false, analysis, step, |out, sk| Ok(grabbed(out, sk)))?;
     let rep = rep.or_else(|| last.map(|ss| SolveReport { status: solidcraft_sketch::SolveStatus::Solved, failing: Vec::new(), ..ss.report.clone() }));
     let out = reply(
         cmd,
@@ -8449,7 +8452,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
             reached: d.reached,
             at: [at.x, at.y],
             retry: d.retry,
-            collapse_limit: d.collapse_limit.iter().filter_map(|&i| sk.curves.get(i).map(|c| c.id.clone())).collect(),
+            collapse_limit,
             param_warnings: Vec::new(),
         },
     )?;
