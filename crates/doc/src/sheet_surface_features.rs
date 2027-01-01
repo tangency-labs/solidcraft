@@ -19,6 +19,7 @@
 use cad_geom::det::DetMath;
 
 pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_feature_holes::ops::bore_copies::across;
 use solidcraft_feature_sheet_metal::Cut;
 use solidcraft_feature_sheet_metal::set_back_past_to_line;
 use solidcraft_feature_sheet_metal::{
@@ -939,7 +940,33 @@ impl SurfaceSheet {
     /// free along the line where its lap leaves its material (see
     /// [`SurfaceSheet::free_rip_stretches`]).
     pub fn free_edge_at(&self, p: Vec3) -> Result<Option<FreeEdge>> {
-        self.edge_near(p)?.map(|(_, edge)| edge).transpose()
+        self.free_edge_near(p, None)
+    }
+
+    /// The free edge of the sheet that a copy of one of its edges lies along: the copy passes the
+    /// point `p` and runs the way `way` (its length), and the edge is on that line to within `tol`,
+    /// anywhere across the sheet's rim. Of several it is the one nearest `p`, which may lie past the
+    /// end of a shorter edge by as much as [`SurfaceSheet::free_edge_at`] allows a pick. `None`, and
+    /// refused, as there: an edge beside the line is another edge (#42005).
+    pub fn free_edge_along(&self, p: Vec3, way: Vec3, tol: f64) -> Result<Option<FreeEdge>> {
+        self.free_edge_near(p, Some((way, Some(tol))))
+    }
+
+    /// The free edge nearest a copied edge that no edge of the sheet lies along (see
+    /// [`SurfaceSheet::free_edge_along`]): as near as [`SurfaceSheet::free_edge_at`] reads a pick, and
+    /// running more along the copied edge than across it. A wall a little lower than the one copied
+    /// from has its top there. With how far beside the edge's line the point `p` of the copy lies.
+    pub fn free_edge_beside(&self, p: Vec3, way: Vec3) -> Result<Option<(FreeEdge, f64)>> {
+        let Some(edge) = self.free_edge_near(p, Some((way, None)))? else { return Ok(None) };
+        let (on, run) = self.free_edge_run(&edge, p)?;
+        let Some(d) = cad_geom::affine::directed_unit(run.into()) else { return Ok(None) };
+        Ok(Some((edge, across(on.into(), d, p.into()))))
+    }
+
+    /// [`SurfaceSheet::free_edge_at`], or with the way of a copied edge and the tolerance it is met
+    /// to [`SurfaceSheet::free_edge_along`], or without that [`SurfaceSheet::free_edge_beside`].
+    fn free_edge_near(&self, p: Vec3, copied: Option<(Vec3, Option<f64>)>) -> Result<Option<FreeEdge>> {
+        self.edge_near(p, copied)?.map(|(_, edge)| edge).transpose()
     }
 
     /// Whether the point `p` (the body's coordinates) lies at an end of the free edge `edge`, not
@@ -965,12 +992,12 @@ impl SurfaceSheet {
         if !self.sheet.cuts.is_empty() {
             sheet.to_mut().take_cuts_into_panel_at(p);
         }
-        sheet.edge_near(p).ok().flatten().map(|(off, _)| off)
+        sheet.edge_near(p, None).ok().flatten().map(|(off, _)| off)
     }
 
-    /// The edge [`SurfaceSheet::free_edge_at`] reads at the point `p` and how far off it lies:
+    /// The edge [`SurfaceSheet::free_edge_near`] reads at the point `p` and how far off it lies:
     /// why it is refused in place of the edge where a bend's is nearer than any free one.
-    fn edge_near(&self, p: Vec3) -> Result<Option<(f64, Result<FreeEdge>)>> {
+    fn edge_near(&self, p: Vec3, copied: Option<(Vec3, Option<f64>)>) -> Result<Option<(f64, Result<FreeEdge>)>> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         let t = self.sheet.thickness;
@@ -1005,6 +1032,20 @@ impl SurfaceSheet {
         for (i, (panel, place)) in self.sheet.panels.iter().zip(&folded.places).enumerate() {
             let (Surface::Plane, Some(place)) = (&panel.surface, place) else { continue };
             let Some((at, off, far_face)) = pick_in_chart(place, p, t) else { continue };
+            // Whether the line from `a` to `b` is the copied edge's: both ends of that edge's run from
+            // the pick lie on it, and level with the sheet. Without a tolerance, whether it runs more
+            // that way than across it.
+            let on_line = |a: Vec2, b: Vec2| {
+                copied.is_none_or(|(way, tol)| {
+                    let Some(d) = cad_geom::affine::directed_unit((b - a).extend(0.0).into()) else { return false };
+                    let w = place.inverse().vector(way);
+                    let Some(tol) = tol else {
+                        return cad_geom::affine::distance_along([0.0; 3], d, w.into()).abs() > across([0.0; 3], d, w.into());
+                    };
+                    let gap = |x: Vec2| across(a.extend(0.0).into(), d, x.extend(0.0).into());
+                    off <= tol && w.z.abs() <= tol && [at, at + Vec2::new(w.x, w.y)].into_iter().all(|x| gap(x) <= tol)
+                })
+            };
             // The straight edges of its outline, then the free stretches of its rips' edges (which
             // lie inside the outline, at the rips' laps).
             let mut edges: Vec<(Vec2, Vec2, bool)> = std::iter::once(&panel.region.outer)
@@ -1017,6 +1058,9 @@ impl SurfaceSheet {
                 .collect();
             edges.extend(self.free_rip_stretches(i, at, reach).into_iter().map(|(a, b)| (a, b, false)));
             for (a, b, own) in edges {
+                if !on_line(a, b) {
+                    continue;
+                }
                 let s = Seg2::Line { a, b };
                 let d = s.point_at(s.closest_param(at).clamp(0.0, 1.0)).dist(at);
                 let dist = (d * d + off * off).sqrt();
@@ -1068,7 +1112,7 @@ impl SurfaceSheet {
     /// closed one wins, as at a corner point.
     pub(crate) fn refuse_closed_corner(&self, p: Vec3, taken: Option<&FreeEdge>) -> Result<()> {
         // Where the nearest edge is refused, as a bend's is, `free_edge_at` gives that reason.
-        let free = match self.edge_near(p) {
+        let free = match self.edge_near(p, None) {
             Err(_) | Ok(Some((_, Err(_)))) => return Ok(()),
             Ok(Some((off, Ok(_)))) => off,
             Ok(None) => f64::INFINITY,
@@ -6131,7 +6175,7 @@ fn ccw_region(r: Region2) -> Region2 {
 /// one. None where it is too far off them to pick the panel.
 fn pick_in_chart(place: &Rigid3, p: Vec3, t: f64) -> Option<(Vec2, f64, bool)> {
     let q = place.inverse().point(p);
-    (q.z >= -t - 1e-6 && q.z <= 2.0 * t + 1e-6).then(|| (Vec2::new(q.x, q.y), (q.z.clamp(0.0, t) - q.z).abs(), q.z > t / 2.0))
+    (q.z >= -t - 1e-6 && q.z <= 2.0 * t + 1e-6).then(|| (Vec2::new(q.x, q.y), cad_geom::plane_geom::off_layer(q, t), q.z > t / 2.0))
 }
 
 /// How far a point lies from the segment `a`–`b`.

@@ -792,6 +792,13 @@ pub fn gaps_beside_segment(
     Some(left.into_iter().chain(right).collect())
 }
 
+/// How far the point `p` is above or below the flat layer between the heights 0 and `thickness`:
+/// 0 in it and on either face.
+#[must_use]
+pub fn off_layer(p: Vec3, thickness: f64) -> f64 {
+    (p.z.clamp(0.0, thickness.max(0.0)) - p.z).abs()
+}
+
 /// The gap to a plane of a connected shape that reaches from level `low` to level `high` along
 /// the plane's normal, and the side it stands on (1 above, -1 below). `(0, 0)` where the reach
 /// spans the plane.
@@ -2067,6 +2074,20 @@ mod gap_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under, in, on and above a layer 2 thick, wherever the point is along it.
+    #[test]
+    fn a_point_is_off_a_layer_by_what_it_stands_out() {
+        for (z, off) in [
+            (-0.5, 0.5),
+            (0.0, 0.0),
+            (1.2, 0.0),
+            (2.0, 0.0),
+            (3.25, 1.25),
+        ] {
+            assert_eq!(off_layer(Vec3::new(7.0, -3.0, z), 2.0), off);
+        }
+    }
 
     #[test]
     fn normal_towards_keeps_either_side_at_the_grazing_limit() {
