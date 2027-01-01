@@ -217,6 +217,14 @@ second build of main and repeated runs on every kernel change):
   that `SLOWDOWNS_ACCEPTED` does not accept, opens one issue ("Nightly speed gate: main got
   dramatically slower or worse"), or adds a comment to it while it is open, with the cases and the
   pull requests merged since last night. A night with no change to what the rig grades runs nothing.
+- **Over weeks, in the same workflow:** a step under the nightly's 2× is not reported, and the next
+  night it is the base, so small steps add up. On Sundays tonight's main also runs beside its build
+  of a week before, and on a month's first Sunday beside that of four weeks before, each pair on one
+  runner, where a case fails from 1.5× and 0.25 s slower (`--slower-than 1.5`). The findings go to an
+  issue of their own ("Weekly speed gate: main got slower over a week or a month"). It names the
+  night each case's time jumped, read from what every night recorded
+  (`scripts/ci/kernel_speed_long_term.py`), and what was merged that day. By hand: the workflow's
+  `spans` input (`week`, `month` or both).
 
 Pull requests, merge groups and batches keep the rig's correctness checks (the case status against
 `KNOWN_FAILING`, the ladder's golden) and the **result-number check** below, which reads what main
