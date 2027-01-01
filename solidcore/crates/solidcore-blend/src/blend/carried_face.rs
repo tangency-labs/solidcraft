@@ -291,6 +291,36 @@ pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom 
     }
 }
 
+/// Extent of the box `[fill_min, fill_max]` along the normal (`x × y`) of the plane through
+/// `origin`, expanded by `margin` on both sides, so an extrusion in that plane clears the box
+/// even when a hole lies far from `origin`.
+#[must_use]
+pub fn span_along(
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    fill_min: [f64; 3],
+    fill_max: [f64; 3],
+    margin: f64,
+) -> [f64; 2] {
+    let axis = Vec3::new(x[0], x[1], x[2]).cross(Vec3::new(y[0], y[1], y[2]));
+    let xs = [fill_min[0], fill_max[0]];
+    let ys = [fill_min[1], fill_max[1]];
+    let zs = [fill_min[2], fill_max[2]];
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &px in &xs {
+        for &py in &ys {
+            for &pz in &zs {
+                let d = Vec3::new(px - origin[0], py - origin[1], pz - origin[2]);
+                let t = d.dot(axis);
+                lo = lo.min(t);
+                hi = hi.max(t);
+            }
+        }
+    }
+    [lo - margin, hi + margin]
+}
+
 /// Whether `kept_vol` (the volume of the material kept inside the carried face's outline) is
 /// noticeably smaller than `fill_vol` (the full material added on the carried-on body), showing
 /// that clipping to the carried face's outline chopped off part of the blend.
@@ -1221,9 +1251,19 @@ const FOOT_SAMPLES: usize = 32;
 /// # Errors
 /// The evaluators' and the topology queries' errors.
 pub fn run_on_in_plane(k: &Kernel, b: &mut Brep, c: &CarriedFace) -> Result<Vec<FaceId>> {
-    let up = c.along.cross(c.across);
+    in_plane_from(k, b, c.face, c.origin, c.along.cross(c.across))
+}
+
+/// [`run_on_in_plane`] from the flat face `face` through `origin`, with the outward normal `up`.
+fn in_plane_from(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    origin: Point3,
+    up: Vec3,
+) -> Result<Vec<FaceId>> {
     let tol = b.tolerance();
-    let mut faces = vec![c.face];
+    let mut faces = vec![face];
     let mut next = 0;
     while let Some(&face) = faces.get(next) {
         next += 1;
@@ -1236,7 +1276,7 @@ pub fn run_on_in_plane(k: &Kernel, b: &mut Brep, c: &CarriedFace) -> Result<Vec<
                     continue;
                 }
                 let p = face_internal_point(k, b, f)?;
-                if (p - c.origin).dot(up).abs() > tol {
+                if (p - origin).dot(up).abs() > tol {
                     continue;
                 }
                 if face_normal_at(k, b, f, p, tol)?.is_some_and(|n| n.dot(up) > 1.0 - SAME_PLANE) {
@@ -1691,17 +1731,20 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         let mut under = under_mouths.iter().filter(|h| {
             halfway.iter().any(|o| still(h, o, shallow)) && mouth.holds(middle(h)) == Some(true)
         });
-        // the axis tells a small lean however shallow the hole is, up to the angle `still` lets by
-        // over half the depth
+        // Any prismatic hole leaning off the face's normal (as through a leaning wall,
+        // tangency-labs/solidcraft#45474) continues along its own axis rather than square to the
+        // face; strip its mouth from the thickened face sheet so `carry_on` opens it along that
+        // axis too.
         let leans = hole_axis(k, b, piece, &faces, rim)?.filter(|a| {
             let aside = a.cross(up).length();
-            aside > SQUARE && aside <= 2.0 * BORE_ASIDE
+            aside > SQUARE && a.dot(up) > 1e-3
         });
         let outer = match leans {
             None => None,
             Some(axis) => aside_outline(k, b, piece, rim, axis, tol)?,
         };
         if let Some(aside) = outer {
+            out.rims.extend(rim.iter().map(|&(e, _)| e));
             out.open_aside.push(aside);
             continue;
         }
@@ -2013,7 +2056,13 @@ fn hole_axis(
                     AnalyticSupport::Cylinder { placement, .. }
                     | AnalyticSupport::Cone { placement, .. },
                 ) => placement.z_axis(),
-                _ => return Ok(None),
+                _ => {
+                    if let Some(n) = plane_normal(k, b, wall, b.tolerance())? {
+                        flat.push(n);
+                        continue;
+                    }
+                    return Ok(None);
+                }
             };
             if axis.is_some_and(|a| a.cross(here).length() > SQUARE) {
                 return Ok(None);
@@ -2679,8 +2728,16 @@ pub fn any_sample_tilted_from_face(
     Ok(false)
 }
 
+/// The straight sharp edge a flat face of an edge ends in ([`sharp_end`]).
+struct SharpEnd {
+    /// How far along the picked edge and how far from its line it starts and stops.
+    at: [[f64; 2]; 2],
+    /// The face beyond it, with its outward unit normal at the middle of that end.
+    beyond: Option<(FaceId, Vec3)>,
+}
+
 /// Where a flat face of an edge ends in a straight sharp edge, seen square to the picked one from its
-/// middle: how far along the picked edge and how far from its line that end starts and stops.
+/// middle.
 fn sharp_end(
     k: &Kernel,
     b: &mut Brep,
@@ -2689,7 +2746,7 @@ fn sharp_end(
     [along, off, normal]: [Vec3; 3],
     middle: f64,
     tol: f64,
-) -> Result<Option<[[f64; 2]; 2]>> {
+) -> Result<Option<SharpEnd>> {
     let mut end = None;
     for rim in face_p4::edges(b, face, None, false, None)? {
         if rim == e {
@@ -2712,23 +2769,153 @@ fn sharp_end(
         let (Some(&from), Some(&to)) = (points.first(), points.last()) else {
             return Ok(None);
         };
-        let straight = match edge::curve(b, rim)? {
-            Some(c) => c.is_linear(k, tol, false)?.linear,
-            None => false,
-        };
-        if !straight {
+        end = straight_sharp(k, b, (face, rim), normal, [from, to], tol)?;
+        if end.is_none() {
             return Ok(None);
+        }
+    }
+    Ok(end)
+}
+
+/// The edge `rim` of the flat face `face`, which starts and stops `at` two points, as a [`SharpEnd`].
+/// `None` where it is not straight, or where the face runs on smoothly over it.
+fn straight_sharp(
+    k: &Kernel,
+    b: &mut Brep,
+    (face, rim): (FaceId, EdgeId),
+    normal: Vec3,
+    at: [[f64; 2]; 2],
+    tol: f64,
+) -> Result<Option<SharpEnd>> {
+    let straight = match edge::curve(b, rim)? {
+        Some(c) => c.is_linear(k, tol, false)?.linear,
+        None => false,
+    };
+    if !straight {
+        return Ok(None);
+    }
+    let t = b.edge(rim)?.interval.evaluate(0.5);
+    let mut beyond = None;
+    for u in edge::edgeuses(b, rim, None, None)? {
+        let (next, turned) = outward(k, b, u, t)?;
+        if next == face {
+            continue;
+        }
+        if turned.dot(normal) >= 1.0 - SMOOTH {
+            return Ok(None);
+        }
+        beyond = Some((next, turned));
+    }
+    Ok(Some(SharpEnd { at, beyond }))
+}
+
+/// The furthest of the edges that a flat face of an edge has across from its middle, as [`sharp_end`]
+/// gives it. Nearer ones, the rim of a hole or the foot of a pin, don't end the face.
+fn furthest_sharp_end(
+    k: &Kernel,
+    b: &mut Brep,
+    (face, e): (FaceId, EdgeId),
+    origin: Point3,
+    [along, off, normal]: [Vec3; 3],
+    middle: f64,
+    tol: f64,
+) -> Result<Option<SharpEnd>> {
+    let mut last: Option<(f64, EdgeId, [[f64; 2]; 2])> = None;
+    for rim in face_p4::edges(b, face, None, false, None)? {
+        if rim == e {
+            continue;
+        }
+        let points = seen_along(k, b, rim, origin, [along, off])?;
+        let (Some(&from), Some(&to)) = (points.first(), points.last()) else {
+            return Ok(None);
+        };
+        let Some(far) = furthest_between(&points, middle, middle) else {
+            continue;
+        };
+        if last.is_none_or(|(least, ..)| far > least) {
+            last = Some((far, rim, [from, to]));
+        }
+    }
+    match last {
+        Some((_, rim, at)) => straight_sharp(k, b, (face, rim), normal, at, tol),
+        None => Ok(None),
+    }
+}
+
+/// [`points_along`] in the two directions `dirs`.
+fn seen_along(
+    k: &Kernel,
+    b: &Brep,
+    rim: EdgeId,
+    origin: Point3,
+    dirs: [Vec3; 2],
+) -> Result<Vec<[f64; 2]>> {
+    let points = points_along(k, b, rim, origin)?;
+    Ok(points.iter().map(|p| dirs.map(|d| p.dot(d))).collect())
+}
+
+/// The greatest second coordinate of the lines between `points` where the first lies from `low` to
+/// `high`. `None` where it never does.
+fn furthest_between(points: &[[f64; 2]], low: f64, high: f64) -> Option<f64> {
+    points
+        .iter()
+        .zip(points.iter().skip(1))
+        .filter_map(|(&from, &to)| RimHull::Line([from, to]).furthest(low, high))
+        .reduce(f64::max)
+}
+
+/// Whether the face `face` reaches `width` off the edge's line, along the second of `dirs`, somewhere
+/// beside the edge, which runs from `origin` as far as `length` along the first. Its rims are read at
+/// points.
+fn reaches(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    origin: Point3,
+    dirs: [Vec3; 2],
+    [length, width]: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    for rim in face_p4::edges(b, face, None, false, None)? {
+        let points = seen_along(k, b, rim, origin, dirs)?;
+        if furthest_between(&points, tol, length - tol).is_some_and(|far| far >= width) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the flat face `face` of the edge `e` runs on smoothly, over a rim beside `e`, into a face that
+/// [`reaches`] as far as `width`: the round's rail may lie there.
+fn runs_on_to(
+    k: &Kernel,
+    b: &mut Brep,
+    (face, e): (FaceId, EdgeId),
+    origin: Point3,
+    [along, off, normal]: [Vec3; 3],
+    [length, width]: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    for rim in face_p4::edges(b, face, None, false, None)? {
+        if rim == e {
+            continue;
+        }
+        let points = seen_along(k, b, rim, origin, [along, off])?;
+        if furthest_between(&points, tol, length - tol).is_none() {
+            continue;
         }
         let t = b.edge(rim)?.interval.evaluate(0.5);
         for u in edge::edgeuses(b, rim, None, None)? {
             let (next, turned) = outward(k, b, u, t)?;
-            if next != face && turned.dot(normal) >= 1.0 - SMOOTH {
-                return Ok(None);
+            if next != face
+                && turned.dot(normal) >= 1.0 - SMOOTH
+                && reaches(k, b, next, origin, [along, off], [length, width], tol)?
+            {
+                return Ok(true);
             }
         }
-        end = Some([from, to]);
     }
-    Ok(end)
+    Ok(false)
 }
 
 /// How high the ledge is that a ball of `radius` leaves at the end of a flat face carried on past it.
@@ -2752,6 +2939,81 @@ fn ledge_of_ball(radius: f64, cos: f64, own: f64, other: f64) -> f64 {
     past * past / (radius + (radius * radius - past * past).max(0.0).sqrt())
 }
 
+/// A straight concave edge between two flat faces that hold its direction.
+struct FlatSides {
+    /// The edge's ends.
+    ends: [crate::topology::VertexId; 2],
+    /// The point of the first.
+    origin: Point3,
+    /// The unit direction to the second.
+    along: Vec3,
+    /// The edge's length.
+    length: f64,
+    /// How far apart two points may lie to be one here.
+    tol: f64,
+    /// The faces, each with its outward unit normal.
+    sides: [(FaceId, Vec3); 2],
+    /// The cosine between the two normals.
+    cos: f64,
+}
+
+impl FlatSides {
+    /// The edge's direction, the unit direction in `own` away from the edge, on the side `other` looks
+    /// to, and `own`'s normal.
+    fn frame(&self, own: Vec3, other: Vec3) -> [Vec3; 3] {
+        let off = own.cross(self.along);
+        let off = if off.dot(other) < 0.0 { -off } else { off };
+        [self.along, off, own]
+    }
+}
+
+/// `e` as [`FlatSides`], for a round of `radius`. `None` where it is no such edge.
+fn flat_sides(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result<Option<FlatSides>> {
+    let (Some(start), Some(stop)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+        return Ok(None);
+    };
+    let (origin, to) = (vertex::point(b, start)?, vertex::point(b, stop)?);
+    let length = (to - origin).length();
+    if !(length > 0.0 && radius > 0.0) {
+        return Ok(None);
+    }
+    let along = (to - origin) * (1.0 / length);
+    let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(None);
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(None);
+    };
+    let tol = ((length + radius) * 1e-9).max(1e-9);
+    let straight = match edge::curve(b, e)? {
+        Some(c) => c.is_linear(k, tol, false)?.linear,
+        None => false,
+    };
+    if !straight || !is_concave_edge(k, b, e)? {
+        return Ok(None);
+    }
+    let t = b.edge(e)?.interval.evaluate(0.5);
+    let sides = [outward(k, b, u0, t)?, outward(k, b, u1, t)?];
+    let cos = sides[0].1.dot(sides[1].1);
+    if cos.abs() > 1.0 - SMOOTH {
+        return Ok(None);
+    }
+    for (face, normal) in sides {
+        if plane_normal(k, b, face, tol)?.is_none() || normal.dot(along).abs() > SQUARE {
+            return Ok(None);
+        }
+    }
+    Ok(Some(FlatSides {
+        ends: [start, stop],
+        origin,
+        along,
+        length,
+        tol,
+        sides,
+        cos,
+    }))
+}
+
 /// For a round of `radius` of the straight edge `e` between two flat faces that both end before the
 /// ball touches them: each face, with the height of the ledge the round leaves at that face's end when
 /// it is built with the face carried on ([`carried_faces`]) and cut off there. The ball needs both ends
@@ -2771,48 +3033,24 @@ pub fn ledges_past_both_ends(
     e: EdgeId,
     radius: f64,
 ) -> Result<Vec<(FaceId, f64)>> {
-    let (Some(start), Some(stop)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+    let Some(flat) = flat_sides(k, b, e, radius)? else {
         return Ok(Vec::new());
     };
-    let (origin, to) = (vertex::point(b, start)?, vertex::point(b, stop)?);
-    let length = (to - origin).length();
-    if !(length > 0.0 && radius > 0.0) {
-        return Ok(Vec::new());
-    }
-    let along = (to - origin) * (1.0 / length);
-    let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
-        return Ok(Vec::new());
-    };
-    let Some(u1) = eu1::radial(b, u0)? else {
-        return Ok(Vec::new());
-    };
-    let tol = ((length + radius) * 1e-9).max(1e-9);
-    let straight = match edge::curve(b, e)? {
-        Some(c) => c.is_linear(k, tol, false)?.linear,
-        None => false,
-    };
-    if !straight || !is_concave_edge(k, b, e)? {
-        return Ok(Vec::new());
-    }
-    let t = b.edge(e)?.interval.evaluate(0.5);
-    let sides = [outward(k, b, u0, t)?, outward(k, b, u1, t)?];
-    let cos = sides[0].1.dot(sides[1].1);
-    if cos.abs() > 1.0 - SMOOTH {
-        return Ok(Vec::new());
-    }
+    let FlatSides {
+        origin,
+        length,
+        tol,
+        sides,
+        cos,
+        ..
+    } = flat;
     let mut ends = Vec::new();
     for ((face, normal), other) in [(sides[0], sides[1].1), (sides[1], sides[0].1)] {
-        if plane_normal(k, b, face, tol)?.is_none() || normal.dot(along).abs() > SQUARE {
-            return Ok(Vec::new());
-        }
-        // away from the edge, on the side the other face looks to
-        let off = normal.cross(along);
-        let off = if off.dot(other) < 0.0 { -off } else { off };
-        let frame = [along, off, normal];
+        let frame = flat.frame(normal, other);
         let Some(end) = sharp_end(k, b, (face, e), origin, frame, 0.5 * length, tol)? else {
             return Ok(Vec::new());
         };
-        ends.push(end);
+        ends.push(end.at);
     }
     let [first, second] = ends.as_slice() else {
         return Ok(Vec::new());
@@ -2836,6 +3074,369 @@ pub fn ledges_past_both_ends(
         return Ok(Vec::new());
     }
     Ok(vec![(sides[0].0, ledges[0]), (sides[1].0, ledges[1])])
+}
+
+/// How far the volume a round adds may be from the one worked out for it ([`EndRound::is_added`]), as a
+/// share of that one and of the body's: the first for the round's own measure, the second for the
+/// rounding in the two bodies' measures. Every face the round leaves alone gives both the same, so
+/// their difference is off by about the last bit of the body's volume, and this is some fifty times
+/// that. A share fit for the measure itself would let a round on a large body bury what stands in it.
+const SAME_VOLUME: [f64; 2] = [1e-6, 1e-14];
+
+/// The round of a straight concave edge whose ball touches one of its flat faces and rolls on the
+/// straight sharp edge the other one ends in, as the prism it adds.
+///
+/// Its section, in the frame (`x`, `y`) from the edge: from the edge along the first face to the
+/// contact `(contact, 0)`, round the ball's circle about `(contact, radius)`, clockwise by `turn`, to
+/// the sharp edge `end`, and back along the second face.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndRound {
+    /// The edge's start vertex.
+    pub origin: Point3,
+    /// The unit direction in the face the ball touches, away from the edge.
+    pub x: Vec3,
+    /// That face's outward unit normal.
+    pub y: Vec3,
+    /// From where to where along `x` × `y` the edge runs from `origin`.
+    pub run: [f64; 2],
+    /// How far from the edge the ball touches the face.
+    pub contact: f64,
+    /// The sharp edge the ball rolls on.
+    pub end: [f64; 2],
+    /// The ball's radius.
+    pub radius: f64,
+    /// How far the ball's circle turns between the two (radians).
+    pub turn: f64,
+}
+
+impl EndRound {
+    /// The volume the round adds.
+    ///
+    /// The section is the quadrilateral of the edge `O`, the contact `F = (c, 0)`, the centre
+    /// `C = (c, r)` and the sharp edge `T = (a, h)`, less the ball's sector `F C T`. By the shoelace
+    /// formula the first is `(c r + c h - a r) / 2`; the second is `r² turn / 2`.
+    #[must_use]
+    pub fn volume(&self) -> f64 {
+        let ([a, h], c, r) = (self.end, self.contact, self.radius);
+        let section = 0.5 * (c * h + (c - a) * r - r * r * self.turn);
+        section * (self.run[1] - self.run[0])
+    }
+
+    /// The ball's arc in the section as its start angle about the centre and its turn: from the
+    /// contact, straight under the centre, clockwise to the sharp edge.
+    #[must_use]
+    pub fn arc(&self) -> [f64; 2] {
+        [-0.5 * PI, -self.turn]
+    }
+
+    /// Whether a body that held `before` and now holds `after` has got this round and nothing else
+    /// ([`Self::volume`], within [`SAME_VOLUME`]).
+    #[must_use]
+    pub fn is_added(&self, before: f64, after: f64) -> bool {
+        let want = self.volume();
+        let near = SAME_VOLUME[0] * want + SAME_VOLUME[1] * before.abs();
+        (after - before - want).abs() <= near
+    }
+}
+
+/// A flat face of an edge that ends, in a straight sharp edge, before a round's ball touches it
+/// anywhere ([`past_sharp_ends`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PastEnd {
+    /// The face.
+    pub face: FaceId,
+    /// How high the ledge is, at the least, that the round leaves along that end when it is built with
+    /// the face carried on and cut off there, the ball touching the other face.
+    pub ledge: f64,
+    /// Whether the ball needs the ends of both faces ([`ledges_past_both_ends`]), or the other face isn't
+    /// seen to reach the ball's contact beside the edge: the ball may then rest on that one's end, and
+    /// touch this face nearer than it would otherwise.
+    pub both: bool,
+    /// The round that rolls on that end and touches the other face, where it is certain that this is
+    /// the round asked for ([`end_round`]).
+    pub round: Option<EndRound>,
+}
+
+/// The flat faces of the straight concave edge `e` that a round of `radius` leaves altogether: beside
+/// `e`, the ball would touch the face's plane further from the edge than any point of the face lies, and
+/// the furthest edge the face has across from the middle of `e` is straight and sharp. The round's rail
+/// is then nowhere on that face, so a round built with the face carried on and cut off at its end is not
+/// the one asked for: it stands over that end by a ledge. The ball rolls on the end itself
+/// (tangency-labs/solidcraft#41855). A hole or a pin nearer than that end changes nothing here, nor does
+/// what the face does past the ends of `e`.
+///
+/// Proved on the face's boundary, not sampled: an edge beside `e` that is neither straight nor held in a
+/// certain box ([`crate::curve::curve::Curve::certified_bounding_box`]) leaves the face out. So does an
+/// end that is curved, and a face that runs on smoothly into one the rail may lie on.
+///
+/// # Errors
+/// Those of the topology, curve and surface queries.
+pub fn past_sharp_ends(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result<Vec<PastEnd>> {
+    let Some(flat) = flat_sides(k, b, e, radius)? else {
+        return Ok(Vec::new());
+    };
+    let (origin, length, tol) = (flat.origin, flat.length, flat.tol);
+    let tangent = radius * ((1.0 - flat.cos) / (1.0 + flat.cos)).sqrt();
+    let need_both = !ledges_past_both_ends(k, b, e, radius)?.is_empty();
+    let [first, second] = flat.sides;
+    let mut out = Vec::new();
+    for (own, other) in [(first, second), (second, first)] {
+        let frame = flat.frame(own.1, other.1);
+        let [along, off, _] = frame;
+        let middle = 0.5 * length;
+        let end = furthest_sharp_end(k, b, (own.0, e), origin, frame, middle, tol)?;
+        let Some(end) = end else {
+            continue;
+        };
+        let mut far = Some(0.0_f64);
+        for rim in face_p4::edges(b, own.0, None, false, None)? {
+            let hull = rim_hull(k, b, rim, origin, [along, off], tol)?;
+            // (a rim that lies elsewhere along the edge's line says nothing of the face beside it)
+            far = far.zip(hull).map(|(far, hull)| {
+                let here = hull.furthest(tol, length - tol);
+                here.map_or(far, |here| far.max(here))
+            });
+        }
+        let Some(far) = far else {
+            continue;
+        };
+        // (the other face, taken as endless, holds the ball)
+        let ledge = ledge_of_ball(radius, flat.cos, far, f64::INFINITY);
+        if ledge <= 0.0 || runs_on_to(k, b, (own.0, e), origin, frame, [length, tangent], tol)? {
+            continue;
+        }
+        let [_, across, _] = flat.frame(other.1, own.1);
+        let held = reaches(
+            k,
+            b,
+            other.0,
+            origin,
+            [along, across],
+            [length, tangent],
+            tol,
+        )?;
+        out.push(PastEnd {
+            face: own.0,
+            ledge,
+            both: need_both || !held,
+            round: end_round(k, b, e, &flat, (own, other), &end, radius)?,
+        });
+    }
+    Ok(out)
+}
+
+/// What is certain to hold an edge, seen in a flat face's frame.
+enum RimHull {
+    /// The straight line between two points.
+    Line([[f64; 2]; 2]),
+    /// The rectangle between its least and its greatest coordinates.
+    Box([[f64; 2]; 2]),
+}
+
+impl RimHull {
+    /// The greatest second coordinate where the first lies from `low` to `high`. `None` where it never
+    /// does.
+    fn furthest(&self, low: f64, high: f64) -> Option<f64> {
+        match *self {
+            Self::Box([[u0, _], [u1, most]]) => (u0 <= high && u1 >= low).then_some(most),
+            Self::Line([[u0, v0], [u1, v1]]) => {
+                if u0.max(u1) < low || u0.min(u1) > high {
+                    return None;
+                }
+                let d = u1 - u0;
+                if d == 0.0 {
+                    return Some(v0.max(v1));
+                }
+                // where the line comes into the band and leaves it, as shares of its length
+                let at = |u: f64| v0 + (v1 - v0) * ((u - u0) / d).clamp(0.0, 1.0);
+                Some(at(low).max(at(high)))
+            }
+        }
+    }
+
+    /// Whether some of it may lie inside the rectangle from `low` to `high`, its sides left out.
+    fn enters(&self, low: [f64; 2], high: [f64; 2]) -> bool {
+        match *self {
+            Self::Box([least, most]) => {
+                let apart = |i: [f64; 4]| i[1] <= i[2] || i[0] >= i[3];
+                let ([u0, v0], [u1, v1]) = (least, most);
+                !apart([u0, u1, low[0], high[0]]) && !apart([v0, v1, low[1], high[1]])
+            }
+            Self::Line([from, to]) => {
+                // the part of the line between each pair of sides, as shares of its length
+                let (mut first, mut last) = (0.0_f64, 1.0_f64);
+                let sides = low.into_iter().zip(high);
+                for ((p, q), (low, high)) in from.into_iter().zip(to).zip(sides) {
+                    let d = q - p;
+                    if d == 0.0 {
+                        if p <= low || p >= high {
+                            return false;
+                        }
+                        continue;
+                    }
+                    let (a, c) = ((low - p) / d, (high - p) / d);
+                    first = first.max(a.min(c));
+                    last = last.min(a.max(c));
+                }
+                first < last
+            }
+        }
+    }
+}
+
+/// The edge `rim` along the two directions `[along, off]` from `origin`. `None` where nothing is certain
+/// to hold it.
+fn rim_hull(
+    k: &Kernel,
+    b: &Brep,
+    rim: EdgeId,
+    origin: Point3,
+    [along, off]: [Vec3; 2],
+    tol: f64,
+) -> Result<Option<RimHull>> {
+    let Some(curve) = edge::curve(b, rim)? else {
+        return Ok(None);
+    };
+    let interval = b.edge(rim)?.interval;
+    let seen = |p: Point3| {
+        let d = p - origin;
+        [d.dot(along), d.dot(off)]
+    };
+    if curve.is_linear(k, tol, false)?.linear {
+        return Ok(Some(RimHull::Line([
+            seen(curve.evaluate_point(k, interval.min())?),
+            seen(curve.evaluate_point(k, interval.max())?),
+        ])));
+    }
+    Ok(curve.certified_bounding_box(k, &interval)?.map(|held| {
+        let (mut least, mut most) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for [u, v] in held.corners().map(seen) {
+            least = [least[0].min(u), least[1].min(v)];
+            most = [most[0].max(u), most[1].max(v)];
+        }
+        RimHull::Box([least, most])
+    }))
+}
+
+/// Whether the flat face `face` of the edge `e`, with the faces it runs on into in its own plane
+/// ([`in_plane_from`]), holds the whole rectangle that lies beside `e`, `length` along it and `width` off
+/// it: `e` is one side of that, and no edge where they end runs inside.
+fn holds_beside(
+    k: &Kernel,
+    b: &mut Brep,
+    (face, e): (FaceId, EdgeId),
+    origin: Point3,
+    [along, off, normal]: [Vec3; 3],
+    [length, width]: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    let faces = in_plane_from(k, b, face, origin, normal)?;
+    for &piece in &faces {
+        for rim in face_p4::edges(b, piece, None, false, None)? {
+            // (between two of the faces nothing ends)
+            let between = edge::faces(b, rim, None)?;
+            if rim == e || between.iter().all(|f| faces.contains(f)) {
+                continue;
+            }
+            let hull = rim_hull(k, b, rim, origin, [along, off], tol)?;
+            if hull.is_none_or(|hull| hull.enters([tol, tol], [length - tol, width - tol])) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The round of `radius` of the edge `e` between `own`, which ends in the sharp edge `end`, and `other`,
+/// its ball touching `other` and rolling on that end. `None` unless all of this is certain:
+///
+/// - at each end of `e` a face square to it ends the round, for both faces;
+/// - the sharp end runs along `e` past both its ends, and `own` is whole up to it;
+/// - `other` is whole up to the ball's contact;
+/// - the ball passes the end where it would still have to come down on `own`: its centre's foot on `own`'s
+///   plane lies past the end, so that the circle meets `own` in the end alone;
+/// - the face beyond the end is flat, falls away from `own` there, and the ball does not reach it: the
+///   direction from the end to the centre has no part along the way into that face.
+///
+/// With the frame `x`, `y` of [`EndRound`] and the end at `(a, h)`, the ball touches `y = 0` and passes
+/// the end: its centre is `(a + s, radius)` with `s² = radius² - (radius - h)² = h (2 radius - h)`.
+fn end_round(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    flat: &FlatSides,
+    (own, other): ((FaceId, Vec3), (FaceId, Vec3)),
+    end: &SharpEnd,
+    radius: f64,
+) -> Result<Option<EndRound>> {
+    let (origin, length, tol) = (flat.origin, flat.length, flat.tol);
+    let (own_frame, other_frame) = (flat.frame(own.1, other.1), flat.frame(other.1, own.1));
+    for frame in [own_frame, other_frame] {
+        for v in flat.ends {
+            let trace = end_trace(k, b, v, [own.0, other.0], frame, tol)?;
+            if trace.is_none_or(|trace| trace.abs() > SQUARE) {
+                return Ok(None);
+            }
+        }
+    }
+    let [along, off, normal] = own_frame;
+    let [_, x, y] = other_frame;
+    let [[from, near], [to, far]] = end.at;
+    if (near - far).abs() > tol || from.min(to) > tol || from.max(to) < length - tol {
+        return Ok(None);
+    }
+    let high = 0.5 * (near + far);
+    let top = off * high;
+    let (a, h) = (top.dot(x), top.dot(y));
+    if !(h > tol && h < 2.0 * radius) {
+        return Ok(None);
+    }
+    let contact = a + (h * (2.0 * radius - h)).sqrt();
+    let centre = x * contact + y * radius;
+    if contact <= tol || centre.dot(off) < high {
+        return Ok(None);
+    }
+    let Some((beyond, turned)) = end.beyond else {
+        return Ok(None);
+    };
+    if plane_normal(k, b, beyond, tol)?.is_none() || turned.dot(along).abs() > SQUARE {
+        return Ok(None);
+    }
+    // The end's direction runs one way round `own` and the other way round the face beyond, so with
+    // `-off` leading into `own` from the end, `off (n · turned) - n (off · turned)` leads into the other.
+    let falls = turned.dot(off);
+    let into_beyond = off * turned.dot(normal) - normal * falls;
+    if falls <= 0.0 || (centre - top).dot(into_beyond) > tol {
+        return Ok(None);
+    }
+    if !holds_beside(k, b, (own.0, e), origin, own_frame, [length, high], tol)?
+        || !holds_beside(
+            k,
+            b,
+            (other.0, e),
+            origin,
+            other_frame,
+            [length, contact],
+            tol,
+        )?
+    {
+        return Ok(None);
+    }
+    let run = if x.cross(y).dot(along) > 0.0 {
+        [0.0, length]
+    } else {
+        [-length, 0.0]
+    };
+    Ok(Some(EndRound {
+        origin,
+        x,
+        y,
+        run,
+        contact,
+        end: [a, h],
+        radius,
+        turn: crate::math::det::acos(((radius - h) / radius).clamp(-1.0, 1.0)),
+    }))
 }
 
 #[cfg(test)]
@@ -2907,6 +3508,90 @@ mod tests {
             let found = ledges_past_both_ends(&k, &mut b, e, 25.0).unwrap();
             assert!(found.is_empty(), "{high} {wide}: {found:?}");
         }
+    }
+
+    /// A wall that leans 2 over the floor and ends 3.5 up in a wedge, 8 degrees thin or 90 thick, its
+    /// foot along z. A ball of 5 touches the floor and passes the top edge `(2, 3.5)`: its centre is 5
+    /// up and `(5² - 1.5²)^½ = 4.769696` on from that edge. The faces open by `atan(3.5 / 2)`, so the
+    /// largest ball the wall takes has a radius of `|(2, 3.5)| tan(half of that) = 2.339`.
+    #[test]
+    fn a_wall_too_low_for_the_ball_gives_the_round_on_its_top_edge() {
+        let mut k = Kernel::default();
+        let foot = Point3::new(0.0, 0.0, 10.0);
+        let slope = crate::math::det::atan2(3.5, 2.0);
+        for (wedge, floor, mirrored) in [
+            (8.0_f64, 12.0, false),
+            (8.0, 12.0, true),
+            (90.0, 12.0, false),
+            (8.0, 6.7, false), // less than the contact, 6.7697
+        ] {
+            let back = slope - wedge.to_radians();
+            let low = 3.5 - 12.0 * crate::math::det::tan(back);
+            let mut pts = vec![
+                (-10.0, low),
+                (-10.0, -30.0),
+                (floor, -30.0),
+                (floor, 0.0),
+                (0.0, 0.0),
+                (2.0, 3.5),
+            ];
+            if mirrored {
+                pts = pts.iter().rev().map(|&(x, y)| (-x, y)).collect();
+            }
+            let mut b = prism(&mut k, &pts, 20.0);
+            let e = edge_at(&k, &b, foot);
+            let fits = past_sharp_ends(&k, &mut b, e, 2.33).unwrap();
+            assert!(fits.is_empty(), "{wedge}: {fits:?}");
+            let found = past_sharp_ends(&k, &mut b, e, 5.0).unwrap();
+            if floor < 7.0 {
+                // the ball would need the ends of both faces
+                assert!(found.iter().all(|p| p.both && p.round.is_none()));
+                assert_eq!(found.len(), 2);
+                continue;
+            }
+            let [past] = found.as_slice() else {
+                panic!("{wedge}: {found:?}");
+            };
+            let round = past.round.unwrap();
+            assert!(!past.both && past.ledge > 1.0, "{wedge}: {past:?}");
+            assert!((round.contact - 6.769_696_007).abs() < 1e-8, "{round:?}");
+            assert!((round.end[0] - 2.0).abs() < 1e-9, "{round:?}");
+            assert!((round.end[1] - 3.5).abs() < 1e-9, "{round:?}");
+            // ((2 + s) 3.5 + 5 s - 25 acos(1.5 / 5)) / 2 along 20, s = 4.769696
+            assert!((round.volume() - 158.898_242_407).abs() < 1e-6, "{round:?}");
+        }
+    }
+
+    /// A wall 4 high beside an edge 20 long, and 8 high further along: beside the edge it is 4, whichever
+    /// way its rims run. A line that climbs from 0 to 10 over 20 is at 6 where the band ends at 12. A rim
+    /// in a box counts with the box's top wherever it may lie in the band.
+    #[test]
+    fn a_face_is_as_far_as_its_rims_beside_the_edge() {
+        let rims = [
+            [[0.0, 0.0], [0.0, 4.0]],
+            [[0.0, 4.0], [20.0, 4.0]],
+            [[20.0, 4.0], [20.0, 8.0]],
+            [[30.0, 8.0], [20.0, 8.0]],
+        ];
+        let far = |low: f64, high: f64| {
+            rims.iter()
+                .filter_map(|rim| furthest_between(rim, low, high))
+                .reduce(f64::max)
+        };
+        assert_eq!(far(1e-9, 20.0 - 1e-9), Some(4.0));
+        assert_eq!(far(1e-9, 25.0), Some(8.0));
+        assert_eq!(far(31.0, 40.0), None);
+        assert_eq!(
+            furthest_between(&[[0.0, 0.0], [20.0, 10.0]], 2.0, 12.0),
+            Some(6.0)
+        );
+        assert_eq!(
+            furthest_between(&[[20.0, 10.0], [0.0, 0.0]], 2.0, 12.0),
+            Some(6.0)
+        );
+        let held = RimHull::Box([[5.0, 1.0], [9.0, 3.0]]);
+        assert_eq!(held.furthest(8.0, 12.0), Some(3.0));
+        assert_eq!(held.furthest(9.5, 12.0), None);
     }
 
     /// The edge of `b` through `p`.

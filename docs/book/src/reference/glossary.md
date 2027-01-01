@@ -724,6 +724,18 @@ exports ignore it.
 - **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
   **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
 
+### inset faces
+
+A Form edit that puts a border of four-sided faces inside the selected cage faces, so that a
+smaller area stays in the middle.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "inset_faces"`, `faces`, and `distance` or
+  `fraction`; Edit Form › Topology tools › Inset faces.
+- **Don't use:** offset, shell, or Inset Surface (that one makes a smaller surface body).
+- **Elsewhere:** inset, face inset.
+- **For translators:** the border lies inside the outline of the faces. This is not an offset: nothing
+  is raised, lowered or cut out.
+
 ### interleaved grooves
 
 The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
@@ -1020,6 +1032,37 @@ library can't be changed.
 - **Don't use:** catalogue for the library itself (the single-file format is the catalog), pack.
 - **Elsewhere:** material library, material database, appearance library.
 - **For translators:** a collection of materials; not a code library or a book library.
+
+### Merge Edge
+
+A Form edit that makes two open rims of a cage one: the points pair one to one along the rims,
+and each pair becomes one point.
+
+A rim is a whole opening or a stretch of one. Both rims are on the edited Form, or the second is
+on another Form, which then joins the edited one.
+
+- **In SolidCraft:** `form.prototype.merge_edge` with `first`, `second`, `other` and `keep`;
+  **Merge Edge** in the Forms panel's topology section; the reply's `merge_edge` reports `merged`,
+  `gap`, `flipped`, `second` and `copies`.
+- **Don't use:** zip, join edges, sew (for this command).
+- **Elsewhere:** merge edges, weld edges.
+- **For translators:** not Weld, which joins two Forms at whole openings; not Bridge, which builds
+  new faces between two rims; not Collapse, which merges two points.
+
+### mirror plane (of an edge)
+
+Plane that contains an edge of a surface and that the surface leaves at a right angle, so that the
+surface's mirror image in the plane carries on from the edge smoothly.
+
+A curved edge lies in one plane, which is found from it. A straight edge lies in many, so its plane
+is picked.
+
+- **In SolidCraft:** the **Mirror Plane** choice beside the continuity levels of Patch, Boundary
+  Surface and Match Surface, and the input its plane is picked in; `mirror` with `plane` in
+  `surface.patch`, `surface.boundary` and `surface.match`.
+- **Don't use:** symmetry continuity, normal to plane.
+- **Elsewhere:** symmetry plane, normal to a plane.
+- **For translators:** the same words as the plane a Mirror copies bodies in; here nothing is copied.
 
 ### modeling track
 
@@ -1344,6 +1387,20 @@ design's parameters.
 - **Elsewhere:** quantity, BOM quantity, base quantity.
 - **For translators:** not a count of placements (`count`).
 
+### cable branch
+
+A cable route that starts at an anchor of another route, its trunk, as a wire that leaves a harness.
+
+It takes that anchor as its own first one, so the two stay joined as the design moves. The *split*
+is the place where they part. Each route's length is its own cable only; the conductor length
+runs from the start of the harness, along every trunk before the branch, to the branch's end.
+
+- **In SolidCraft:** `from` of `route.create` and `route.edit`; `branch` in the reply of
+  `route.check`; `conductor_length_mm` in `route.list`.
+- **Don't use:** child route (for a branch), fork.
+- **Elsewhere:** breakout, branch, harness leg.
+- **For translators:** not a branch of a design's version history.
+
 ### reference edge
 
 A straight edge of a flat face that a Single hole's centre, or a cylinder's or cone's base
@@ -1490,7 +1547,8 @@ A named set of input and interface preferences that can be switched, exported an
 one.
 
 A settings profile holds the Interface, Navigation and Sketch preferences, the interface
-language, keyboard shortcuts, the toolbar and the S box favourites. Settings that belong to one
+language, keyboard shortcuts, the toolbar, the S box favourites and the personal weld presets.
+Settings that belong to one
 computer (the 3D mouse, graphics, units) stay out. It is an app setting, not part of a design.
 
 - **In SolidCraft:** `settings.profile.list`, `settings.profile.save`, `settings.profile.apply`,
@@ -1838,6 +1896,14 @@ The space left between frame members where they meet, for a weld to fill.
 - **Elsewhere:** weld gap, root gap, root opening.
 - **For translators:** not a sheet metal hem gap and not a clearance.
 
+### weld-on part
+
+A stud, weld nut, weld screw, earthing part or pin that is placed on a flat face together with its weld.
+
+- **In SolidCraft:** `weld.part.place`, `weld.part.edit` and `weld.part.library`; the design-file key `weld_parts`.
+- **Don't use:** fastener, which is a part put in without a weld; stud for the whole group.
+- **For translators:** the part, not the weld. The panel's title names the tool that places it.
+
 ### weld symbol
 
 A mark identifying the type of weld required at a joint.
@@ -1919,9 +1985,9 @@ Normal line type as "normal vector".
 
 ## Weld graphic
 
-A saved record of a weld's manufacturing settings and optional manual symbol.
-It is separate from timeline features and bodies; creating it does not add a
-solid bead or change mass properties.
+A saved weld: its settings, its picks and its symbol. It is separate from timeline features and bodies.
+Where its picks place it, its bead is built and drawn; the bead is not a body and does not change mass
+properties until it is converted to one. See [Welds](../guide/welds.md).
 
 ## Mounting plate
 

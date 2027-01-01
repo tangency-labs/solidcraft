@@ -277,5 +277,7 @@ fn edit_curve(s: &mut Session, p: &Value) -> Result<Value> {
         let eq = equation(p, cmd, Some(&old))?;
         place(sk, doc, p, cmd, &eq, Some(&old))
     })?;
+    // A dimension on one of the points made again went with it, and its parameter goes too.
+    s.doc_mut().prune_model_params();
     Ok(made.reply(info))
 }

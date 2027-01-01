@@ -16,6 +16,7 @@ use super::motion::PartRef;
 use super::motion::require;
 use super::motion_play::{ContactStop, LoopStop};
 use super::motion_trace::{TraceMotionParams, occurrence_schema, point_schema, some_occurrence, some_point};
+use super::routes::RouteBranchListed;
 use super::types::present;
 
 /// The most anchors a route lists, as `cmd/route_check.rs` checks.
@@ -497,9 +498,80 @@ pub struct RouteChecked {
     /// (edgewise or over its face) and the twist between the anchors that hold its face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ribbon: Option<RouteRibbon>,
+    /// With a saved route that branches from a parent route or has child branches: the breakout
+    /// tree relationship, trunk prefix and end-to-end conductor lengths at every reached pose,
+    /// and (for a trunk or intermediate branch) the subtree harness summary without
+    /// double-counting shared trunks. Omitted on standalone routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<RouteBranchCheck>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Breakout / harness tree relationship and cutting lengths for a saved route that branches from
+/// another route or has child branches leaving it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteBranchCheck {
+    /// The parent route and split anchor this branch starts from, when it is a branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RouteBranchListed>,
+    /// Direct child branches leaving this route, when any do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<RouteBranchListed>,
+    /// At each reached pose, the trunk/ancestor prefix length from the harness root up to this
+    /// branch's split anchor, in mm (`null` where an ancestor could not be laid). Omitted when
+    /// this route has no parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trunk_prefix_mm: Option<Vec<Option<f64>>>,
+    /// At each reached pose, the end-to-end conductor length from the harness root to this
+    /// branch's end (`trunk_prefix_mm + routed_mm`), in mm (`null` where either could not be
+    /// laid). Omitted when this route has no parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductor_mm: Option<Vec<Option<f64>>>,
+    /// Envelope of `conductor_mm` over the reached poses when every pose laid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductor_length: Option<RouteLength>,
+    /// Harness subtree summary when this route has child branches: total physical segment length
+    /// without double-counting shared trunks, plus per-segment and end-to-end conductor lengths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<RouteHarnessSummary>,
+}
+
+/// Summary of the harness subtree rooted at the checked route (this route plus every descendant
+/// branch), counting each physical segment once and reporting end-to-end conductor paths.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteHarnessSummary {
+    /// Total physical segment length of this route plus all descendant branches at each reached
+    /// pose, in mm (each segment counted once, never double-counting shared trunks; `null` where
+    /// any segment could not be laid).
+    pub total_segment_mm: Vec<Option<f64>>,
+    /// Envelope of `total_segment_mm` over the reached poses when every pose laid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_segment_length: Option<RouteLength>,
+    /// Every segment in this subtree (this route first, followed by descendant branches), with
+    /// its own segment length and end-to-end conductor length from the harness root.
+    pub segments: Vec<RouteHarnessSegment>,
+}
+
+/// One segment of a harness subtree summary in `route.check`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteHarnessSegment {
+    /// The route's id.
+    pub route: u64,
+    /// The route's name.
+    pub name: String,
+    /// Parent route and split anchor. Omitted for a root trunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RouteBranchListed>,
+    /// Whether this segment has no child branches (a terminal breakout where a conductor ends).
+    pub leaf: bool,
+    /// This segment's own routed length at every reached pose, in mm (`null` where it could not be
+    /// laid, or its set lengths do not reach its anchors).
+    pub segment_mm: Vec<Option<f64>>,
+    /// End-to-end conductor length from the harness root to this segment's end at every reached
+    /// pose, in mm.
+    pub conductor_mm: Vec<Option<f64>>,
 }
 
 /// A flat cable along its route over the motion. Its face is held at the anchors with a
