@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
-use solidcraft_doc::face_anchor::KeptFace;
+use solidcraft_doc::face_anchor::{KeptFace, KeptPieces};
 use solidcraft_doc::{BodyName, Document, Feature, FeatureKind, ModelBody, ModelState};
 
 use super::CommandSpec;
@@ -28,7 +28,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Use Rebuilt Body"
     .contract(&CONTRACT)
     .output(output_schema_for::<TimelineUseRebuiltResult>)
     .params(
-        "bodies?: [names of bodies kept as they were saved] (default: every one) → bodies: the bodies shown as rebuilt now; no_longer_built?: saved bodies this version no longer builds, taken away with them (all of them when `bodies` is not given, else those lying wholly in a rebuilt body); still_saved?: bodies still kept as they were saved; deleted: the features that kept them as saved, by id; failing?: [{feature, error}] (later features that worked and now fail). When a design opens and a body comes out differently from the saved one, the saved one is kept by two features (Remove <body>, <body> Saved Model), and edits of earlier features do not show in it. This deletes the two, in one undo step. A body a join keeps as one because it was saved so, though its pieces only touch, is one of these bodies too: its pieces become separate bodies and no feature is deleted",
+        "bodies?: [names of bodies kept as they were saved] (default: every one) → bodies: the bodies shown as rebuilt now; no_longer_built?: saved bodies this version no longer builds, taken away with them (all of them when `bodies` is not given, else those lying wholly in a rebuilt body); still_saved?: bodies still kept as they were saved; deleted: the features that kept them as saved, by id; failing?: [{feature, error}] (later features that worked and now fail). When a design opens and a body comes out differently from the saved one, the saved one is kept by two features (Remove <body>, <body> Saved Model), and edits of earlier features do not show in it. This deletes the two, in one undo step. A body a join keeps as one because it was saved so, though its pieces only touch, is one of these bodies too: its pieces become separate bodies and no feature is deleted. A weld whose bead came out differently is one too, by the weld's name (W1): its bead is shown as rebuilt, and no feature is deleted",
     )];
 
 /// A body kept as it was saved, in a design's history.
@@ -115,18 +115,23 @@ struct Hidden {
     bodies: Vec<ModelBody>,
     /// Every body they build and every body of the finished model, by name.
     names: BTreeSet<String>,
+    /// The bodies they build, by name and the feature that makes them.
+    built: BTreeSet<(String, u64)>,
+    /// Those features, suppressed ones too.
+    steps: BTreeSet<u64>,
     /// The pieces they split off a body, in the order they are built.
     pieces: Vec<Piece>,
     /// The body is what they build, not a stand-in for a result the file left out.
     known: bool,
 }
 
-/// Which pieces cut off a rebuilt body are not hidden with it. Kept while the cut is suppressed or
-/// makes them no longer, so a piece that comes back is not taken for a new one (#44174).
+/// Which bodies are hidden with a rebuilt body, and which pieces cut off it are not. Kept while the
+/// feature that makes them is suppressed or makes them no longer, so one that comes back is not
+/// taken for a new one (#44174).
 #[derive(Clone, Debug, Default)]
 struct Pieces {
-    /// Those that stand as bodies of their own, by name and the feature that cuts them off.
-    own: BTreeSet<(String, u64)>,
+    /// Built now or not: a save writes those that are not ([`Document::kept_pieces`]).
+    known: KeptPieces,
     /// The features before the kept body that have been suppressed since it was first looked at:
     /// whether a piece that comes with one of them stood on its own was never seen.
     off: BTreeSet<u64>,
@@ -301,6 +306,27 @@ impl Session {
     }
 }
 
+impl Session {
+    /// What a save writes into [`Document::kept_pieces`]: of what this session knows of the bodies
+    /// behind each kept one, those not built now. The others can be read from the design.
+    pub(crate) fn kept_pieces_to_save(&self) -> BTreeMap<u64, KeptPieces> {
+        if self.model.is_stale() {
+            return self.doc.kept_pieces.clone();
+        }
+        let one = |k: KeptBody| {
+            let Some(pieces) = self.kept_watch.pieces.get(&k.base) else {
+                return self.doc.kept_pieces.get(&k.base).cloned().map(|known| (k.base, known));
+            };
+            let state = self.model.state_before(k.remove.unwrap_or(k.base));
+            let gone = |all: &BTreeSet<(String, u64)>| all.iter().filter(|(name, _)| state.body(name).is_none()).cloned().collect();
+            let known = KeptPieces { hidden: gone(&pieces.known.hidden), own: gone(&pieces.known.own) };
+            (known != KeptPieces::default()).then_some((k.base, known))
+        };
+        // One whose base feature is suppressed is not looked behind, and keeps what was saved.
+        find_kept(&self.doc, true).into_iter().filter_map(one).collect()
+    }
+}
+
 /// The name the body `k` brings in is shown under, which `timeline.use_rebuilt` takes: one kept
 /// again by a later pair has that one's.
 pub fn shown_name<'a>(kept: &'a [KeptBody], k: &'a KeptBody) -> &'a str {
@@ -333,6 +359,11 @@ impl Session {
                 names.push(name);
             }
         }
+        for (_, name) in self.beads_as_saved() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         names
     }
 
@@ -353,6 +384,13 @@ impl Session {
     /// back with it is hidden only where it lies in the kept body, since hiding any other would lose
     /// it. Part of the edit's own undo step, so called with the edit evaluated and before anything
     /// else is done.
+    ///
+    /// A hidden body that an earlier edit took away and this one brings back is hidden again: the
+    /// kept body contains it (#44254). Where neither this session nor the file knows it, one that comes
+    /// from a feature that was there is hidden where it lies in the kept body and not in the rebuilt
+    /// one, so where the saved material would be there twice. A body that a feature added since makes
+    /// under a listed name is the user's, and is taken off the list, unless it is a piece cut off a
+    /// listed body.
     pub(crate) fn hide_split_pieces(&mut self) {
         if self.provisional || self.live_links.is_some() || self.model.is_stale() || self.kept_watch.traversals != self.history_traversals {
             return;
@@ -370,23 +408,45 @@ impl Session {
             let saved = self.model.result(k.base).filter(|r| !r.skipped && !r.stale).and_then(|r| r.state.body(&k.body));
             let brought_back = pieces.is_some_and(|p| p.off.iter().any(|id| self.model.result(*id).is_some_and(|r| !r.skipped)));
             let stands = |b: &ModelBody| {
-                pieces.is_some_and(|p| p.own.contains(&(b.name.clone(), b.feature)))
+                pieces.is_some_and(|p| p.known.own.contains(&(b.name.clone(), b.feature)))
                     || brought_back && saved.is_some_and(|saved| !lies_in(&b.body, &saved.body))
             };
             // With the rebuilt body gone there is nothing its Remove could keep out.
-            if state.body(&k.rebuilt).is_none() {
-                continue;
-            }
-            let mut now: Vec<BodyName> = listed.iter().filter(|b| state.body(&b.0).is_some()).cloned().collect();
+            let Some(rebuilt) = state.body(&k.rebuilt) else { continue };
+            let made = |b: &ModelBody| (b.name.clone(), b.feature);
+            let was_hidden = |b: &ModelBody| pieces.is_some_and(|p| p.known.hidden.contains(&made(b)));
+            // One of the bodies its feature made is not there under its name any more: this is it, renamed.
+            let renamed = |own: &(String, u64), b: &ModelBody| {
+                own.1 == b.feature && seen.built.contains(own) && state.body(&own.0).is_none_or(|now| now.feature != own.1)
+            };
+            let back = |b: &ModelBody| {
+                if was_hidden(b) {
+                    return true;
+                }
+                if seen.built.contains(&made(b)) || pieces.is_some_and(|p| p.known.own.iter().any(|own| *own == made(b) || renamed(own, b))) {
+                    return false;
+                }
+                seen.steps.contains(&b.feature) && saved.is_some_and(|saved| lies_in(&b.body, &saved.body)) && !lies_in(&b.body, &rebuilt.body)
+            };
+            let users = |b: &ModelBody| {
+                let of_listed = || self.split_from(b).is_some_and(|parent| listed.iter().any(|n| n.0 == parent));
+                b.name != k.rebuilt && !seen.built.contains(&made(b)) && !was_hidden(b) && !seen.steps.contains(&b.feature) && !of_listed()
+            };
+            let mut now: Vec<BodyName> = listed.iter().filter(|b| state.body(&b.0).is_some_and(|b| !users(b))).cloned().collect();
             // Built again, where only others were taken away.
             if !now.iter().any(|b| b.0 == k.rebuilt) {
                 now.push(BodyName(k.rebuilt.clone()));
+            }
+            for body in &state.bodies {
+                if !now.iter().any(|n| n.0 == body.name) && back(body) {
+                    now.push(BodyName(body.name.clone()));
+                }
             }
             loop {
                 let split = state.bodies.iter().find(|b| {
                     !seen.had(b, &state)
                         && !now.iter().any(|n| n.0 == b.name)
-                        && b.split_from.as_ref().is_some_and(|parent| now.iter().any(|n| n.0 == *parent))
+                        && self.split_from(b).is_some_and(|parent| now.iter().any(|n| n.0 == *parent))
                         && !stands(b)
                 });
                 let Some(split) = split else { break };
@@ -405,6 +465,21 @@ impl Session {
             }
         }
         self.refresh();
+    }
+
+    /// The Remove feature of `k` where it is suppressed: `k.remove` leaves it out.
+    fn suppressed_remove(&self, k: &KeptBody) -> Option<u64> {
+        let before = self.doc.features.get(..self.doc.feature_index(k.base)?)?;
+        let removes = before.iter().rev().skip_while(|f| matches!(f.kind, FeatureKind::Import { .. }));
+        let mut removes = removes.map_while(|f| if let FeatureKind::Remove { bodies, .. } = &f.kind { Some((f, bodies)) } else { None });
+        removes.find(|(f, bodies)| f.suppressed && bodies.iter().any(|b| b.0 == k.rebuilt || b.0 == k.body)).map(|(f, _)| f.id)
+    }
+
+    /// The body that `piece` was cut off. A later feature that joins to a piece or moves it does not
+    /// carry that on (#40814), so where it is gone it is read where the piece was made.
+    fn split_from(&self, piece: &ModelBody) -> Option<String> {
+        let made = || self.model.result(piece.feature)?.state.body(&piece.name).filter(|b| b.feature == piece.feature)?.split_from.clone();
+        piece.split_from.clone().or_else(made)
     }
 
     /// A saved body the features before it no longer built has no Remove feature. When an edit makes
@@ -546,15 +621,16 @@ impl Session {
         self.kept_watch.pieces.retain(|base, _| kept.iter().any(|k| k.base == *base));
         self.kept_watch.ignored.retain(|body| kept.iter().any(|k| k.body == *body));
         self.kept_watch.noted().retain(|base, _| kept.iter().any(|k| k.base == *base));
-        // One that any of them hides does not stand on its own behind another.
-        let hidden: BTreeSet<&str> = kept
-            .iter()
-            .filter_map(|k| match &self.doc.feature(k.remove?)?.kind {
-                FeatureKind::Remove { bodies, .. } => Some(bodies.iter().map(|b| b.0.as_str())),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        // One that any of them hides does not stand on its own behind another. By name and maker: a
+        // name can be another cut's piece while its own is not built. A Remove feature that is
+        // suppressed hides them again when it is back.
+        let made = |b: &ModelBody| (b.name.clone(), b.feature);
+        let mut hidden = BTreeSet::new();
+        for remove in kept.iter().filter_map(|k| k.remove.or_else(|| self.suppressed_remove(k))) {
+            let Some(FeatureKind::Remove { bodies, .. }) = self.doc.feature(remove).map(|f| &f.kind) else { continue };
+            let state = self.model.state_before(remove);
+            hidden.extend(bodies.iter().filter_map(|b| state.body(&b.0)).map(made));
+        }
         let mut changed = Vec::new();
         for k in &kept {
             // With no rebuilt body to use, there is nothing to switch to, until an edit builds one.
@@ -570,14 +646,28 @@ impl Session {
                 _ => vec![k.rebuilt.as_str()],
             };
             // Looked at even where nothing before the body changed: the Remove's list may have.
-            let off = || earlier.iter().filter(|r| r.skipped).map(|r| r.id).collect();
-            let pieces = self.kept_watch.pieces.entry(k.base).or_insert_with(|| Pieces { own: BTreeSet::new(), off: off() });
-            pieces.off.retain(|id| earlier.iter().any(|r| r.id == *id && r.skipped));
-            let own = &mut pieces.own;
-            own.retain(|(name, _)| !hidden.contains(name.as_str()));
             let state = self.model.state_before(remove);
-            let standing = state.bodies.iter().filter(|b| b.split_from.is_some() && !hidden.contains(b.name.as_str()));
-            own.extend(standing.map(|b| (b.name.clone(), b.feature)));
+            let (with, others): (Vec<&ModelBody>, Vec<&ModelBody>) = state.bodies.iter().partition(|b| listed.contains(&b.name.as_str()));
+            let own: Vec<_> = others.into_iter().map(made).filter(|one| !hidden.contains(one)).collect();
+            let put_aside = k.remove.is_none() && self.suppressed_remove(k).is_some();
+            let off = || earlier.iter().filter(|r| r.skipped).map(|r| r.id).collect();
+            let pieces = self
+                .kept_watch
+                .pieces
+                .entry(k.base)
+                .or_insert_with(|| Pieces { known: self.doc.kept_pieces.get(&k.base).cloned().unwrap_or_default(), off: off() });
+            pieces.off.retain(|id| earlier.iter().any(|r| r.id == *id && r.skipped));
+            // With the Remove feature suppressed nothing is hidden, and what it hid is known until it is back.
+            if !put_aside {
+                // Without the rebuilt body the list is not kept up: one that shows then is still a hidden one.
+                if k.remove.is_none() || state.body(&k.rebuilt).is_some() {
+                    pieces.known.hidden.retain(|one| !own.contains(one));
+                }
+                pieces.known.own.retain(|one| !hidden.contains(one));
+                let new: Vec<_> = own.into_iter().filter(|one| !pieces.known.hidden.contains(one)).collect();
+                pieces.known.own.extend(new);
+                pieces.known.hidden.extend(with.into_iter().map(made));
+            }
             if self.kept_watch.hidden.get(&k.base).is_some_and(|seen| seen.inputs == inputs && seen.known) {
                 continue;
             }
@@ -588,6 +678,8 @@ impl Session {
                 pieces: pieces_of(&state, &listed),
                 bodies: listed.into_iter().filter_map(|name| state.body(name)).cloned().collect(),
                 names: state.bodies.iter().chain(&shown.bodies).map(|b| b.name.clone()).collect(),
+                built: state.bodies.iter().map(made).collect(),
+                steps: earlier.iter().map(|r| r.id).collect(),
                 known,
             };
             if known && let Some(body) = state.body(&k.rebuilt) {
@@ -799,7 +891,7 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
         if same && !configured.contains(&k.base) {
             let (doc, kept) = (s.doc.clone(), s.kept_as_saved());
             let shown = shown_name(&kept, &k).to_string();
-            let used = use_rebuilt(s, &json!({ "bodies": [shown] }));
+            let used = use_rebuilt_bodies(s, &json!({ "bodies": [shown] }));
             // The column of a face that was not found on the rebuilt body goes with the copy.
             let columns_stay = s.doc.configs.columns.len() == doc.configs.columns.len();
             if used.is_ok_and(|reply| reply.get("failing").is_none_or(Value::is_null)) && columns_stay && !still_named(&s.doc, k.base) {
@@ -1070,11 +1162,60 @@ fn separate_joined(s: &mut Session, names: Option<&Value>) -> Result<(Option<Val
     Ok((left, bodies.into_iter().collect()))
 }
 
-/// `timeline.use_rebuilt`: delete the two features that keep a body as saved, and the saved bodies
+/// `timeline.use_rebuilt`: [`use_rebuilt_bodies`], and the beads of welds kept as they were saved
+/// ([`Session::beads_as_saved`]), by the weld's name: those are shown as rebuilt from here on.
+fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
+    let given = p.get("bodies").filter(|v| !v.is_null());
+    let asked = given.and_then(Value::as_array);
+    let is_asked = |name: &str| given.is_none() || asked.is_some_and(|a| a.iter().any(|n| n.as_str() == Some(name)));
+    let (chosen, staying): (Vec<_>, Vec<_>) = s.beads_as_saved().into_iter().partition(|(_, name)| is_asked(name));
+    let kept = s.kept_as_saved();
+    let is_body = |name: &str| kept.iter().any(|k| shown_name(&kept, k) == name) || super::piece_names::kept_as_one(s).iter().any(|(_, n)| n == name);
+    let is_bead = |n: &Value| n.as_str().is_some_and(|n| chosen.iter().any(|(_, weld)| weld == n) && !is_body(n));
+    let left = match asked {
+        _ if chosen.is_empty() => Some(p.clone()),
+        None => (kept.iter().any(|k| k.remove.is_some()) || !super::piece_names::kept_as_one(s).is_empty()).then(|| p.clone()),
+        Some(asked) => {
+            let left: Vec<&Value> = asked.iter().filter(|n| !is_bead(n)).collect();
+            (!left.is_empty()).then(|| json!({ "bodies": left }))
+        }
+    };
+    let still: Vec<String> = kept.iter().map(|k| shown_name(&kept, k).to_string()).collect();
+    // Refused before any bead changes.
+    let mut out = match left {
+        Some(left) => use_rebuilt_bodies(s, &left)?,
+        None => serde_json::to_value(TimelineUseRebuiltResult {
+            bodies: Vec::new(),
+            no_longer_built: Vec::new(),
+            still_saved: still,
+            deleted: Vec::new(),
+            failing: None,
+            param_warnings: Vec::new(),
+        })
+        .map_err(|e| bad(CMD, e.to_string()))?,
+    };
+    let mut add = |list: &str, welds: &[(u64, String)]| {
+        if let Some(out) = out.as_object_mut().filter(|_| !welds.is_empty())
+            && let Some(names) = out.entry(list).or_insert_with(|| json!([])).as_array_mut()
+        {
+            names.extend(welds.iter().map(|(_, name)| json!(name)));
+        }
+    };
+    add("bodies", &chosen);
+    add("still_saved", &staying);
+    if !chosen.is_empty() {
+        let mut doc = (*s.doc).clone();
+        doc.beads_rebuilt.extend(chosen.iter().map(|(id, _)| *id));
+        s.set_doc(doc);
+    }
+    Ok(out)
+}
+
+/// `timeline.use_rebuilt` for bodies: delete the two features that keep a body as saved, and the saved bodies
 /// the features before them no longer build. What was built or put on the saved body's faces since
 /// (later features, joints, face appearances) moves to the same faces of the rebuilt body, where it
 /// has them. A body a join keeps as one because it was saved so becomes the bodies its pieces are.
-fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
+fn use_rebuilt_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let worked = super::working_features(s);
     let (names, separated) = separate_joined(s, p.get("bodies").filter(|v| !v.is_null()))?;
     if !separated.is_empty() && names.is_none() {

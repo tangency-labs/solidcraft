@@ -1026,6 +1026,15 @@ keyword_param!(
     "Which way the wall grows: in_plane (the default; plane is an alias), normal to the sketch, or custom along the given growth vector or reference. Matching ignores case."
 );
 keyword_param!(
+    /// `solid.rib`'s and `solid.web`'s `thickness_side`.
+    RibThicknessSideParam,
+    "thickness side",
+    &["center", "centre", "centered", "centred", "symmetric", "side1", "side_1", "one_side", "side2", "side_2", "other_side"],
+    "center, side1 or side2",
+    "Which side of the sketch curve (with direction: normal) or sketch plane (with direction: in_plane) the wall places its thickness on: center (the default; centre, centered, centred, symmetric), side1 (side_1, one_side: whole thickness on side 1), or side2 (side_2, other_side: whole thickness on side 2). Matching ignores case."
+);
+
+keyword_param!(
     /// Operation for a rib or web.
     RibOperationParam,
     "operation",
@@ -1913,7 +1922,7 @@ impl JsonSchema for SweepOrientationParam {
 }
 
 /// A sweep's `twist`: an expression as [`AngleExpr`] reads one, with the handler's message for
-/// anything else. Whether it evaluates, and to within four turns, is the handler's to check.
+/// anything else. Whether it evaluates, and to within 50 turns, is the handler's to check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SweepTwist(pub Expr);
 
@@ -1985,6 +1994,35 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
     None
 }
 
+/// [`guide_rails_problem`] for rails whose pieces may be edges of a body too (#15267), as
+/// `edge_rail::included` reads them.
+pub(super) fn edge_rails_problem(v: &Value, count_for: Option<&str>, default_sketch: bool) -> Option<String> {
+    let Value::Array(given) = v else { return guide_rails_problem(v, count_for, default_sketch) };
+    let read: Result<Vec<Value>, String> = given.iter().map(|rail| crate::cmd::edges_as_curves(rail).map(Cow::into_owned)).collect();
+    match read {
+        Ok(read) => guide_rails_problem(&Value::Array(read), count_for, default_sketch),
+        Err(why) => Some(whole(why)),
+    }
+}
+
+/// The schema of a rail's or a centerline's piece that is an edge of a body.
+pub(super) fn rail_edge_schema() -> Value {
+    json!({"type": "object", "required": ["edge"], "additionalProperties": false, "properties": {
+        "edge": {"description": "A point [x, y, z] on an edge of a body.", "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+        "body": {"description": "The edge's body, needed where edges of two bodies lie on each other.", "type": ["string", "null"]}
+    }})
+}
+
+/// The schema of one rail's `curves` where a piece may be an edge of a body: [`rail_curves_schema`]
+/// and [`rail_edge_schema`].
+pub(super) fn rail_pieces_schema() -> Value {
+    let mut curves = rail_curves_schema();
+    if let Some(pieces) = curves.pointer_mut("/anyOf/1/items/anyOf").and_then(Value::as_array_mut) {
+        pieces.push(rail_edge_schema());
+    }
+    curves
+}
+
 /// The schema of one rail's `curves`: curve ids of the rail's sketch, or `{sketch, curve}` for a
 /// piece of the rail drawn in another sketch (#15267); one id may be given as text.
 pub(super) fn rail_curves_schema() -> Value {
@@ -2008,7 +2046,7 @@ pub struct SweepRails(pub Value);
 impl<'de> Deserialize<'de> for SweepRails {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        match guide_rails_problem(&v, Some("sweep"), true) {
+        match edge_rails_problem(&v, Some("sweep"), true) {
             Some(why) => Err(D::Error::custom(why)),
             None => Ok(SweepRails(v)),
         }
@@ -2021,9 +2059,9 @@ impl JsonSchema for SweepRails {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let sketch = generator.subschema_for::<SketchRef>();
-        let curves = rail_curves_schema();
+        let curves = rail_pieces_schema();
         json_schema!({
-            "description": "One or two guide rails, each {\"sketch\"?: the sketch its curves are in (default: the path's sketch), \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end.",
+            "description": "One or two guide rails, each {\"sketch\"?: the sketch its curves are in (default: the path's sketch), \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end. A piece on a body is {\"edge\": [x, y, z], \"body\"?: <name>}: the edge comes into a new 3D sketch as a linked curve, so the rail follows it; a rail of edges alone needs no sketch.",
             "type": "array",
             "minItems": 1,
             "maxItems": 2,
@@ -2195,6 +2233,48 @@ impl JsonSchema for GeoRefParam {
                 {"type": "object", "properties": {"axis": text}, "required": ["axis"], "not": earlier(&["type", "sketch", "plane"])},
                 {"type": "object", "properties": {"construct_point": text}, "required": ["construct_point"], "not": earlier(&["type", "sketch", "plane"])},
                 text
+            ]
+        })
+    }
+}
+
+/// A point a plane is fitted to, as `construct::fit_point` reads it: a point of a point cloud, or
+/// a [`GeoRefParam`]. Kept as given, for the handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FitPointParam(pub Value);
+
+impl<'de> Deserialize<'de> for FitPointParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let problem = match crate::cmd::scan_point_form(&v) {
+            Some(form) => form.err(),
+            None => geo_problem(&v),
+        };
+        match problem {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(FitPointParam(v)),
+        }
+    }
+}
+
+impl JsonSchema for FitPointParam {
+    fn schema_name() -> Cow<'static, str> {
+        "FitPoint".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<Point3>();
+        let reference = generator.subschema_for::<GeoRefParam>();
+        json_schema!({
+            "description": "A point to fit to: a point of a point cloud {\"cloud\": its id or name, \"point\": [x, y, z] in mm in the design}, which takes the shown point nearest there; one as saved ({\"type\": \"cloud_point\", …}, as timeline.inspect gives it back); or any other point reference.",
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {"cloud": {"type": ["integer", "string"]}, "point": point},
+                    "required": ["cloud", "point"],
+                    "not": {"required": ["type"]}
+                },
+                {"type": "object", "properties": {"type": {"const": "cloud_point"}}, "required": ["type"]},
+                reference
             ]
         })
     }

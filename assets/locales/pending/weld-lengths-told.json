@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.weld.notice.lengths_gap": "The gaps between the lengths are up to {gap}, over the {limit} of {source}. Which limit counts depends on the load: Weld Check says more. A notice only: the weld is not changed for it.",
+    "ui.weld.notice.lengths_short": "The shortest length is {length}, under the {limit} of {source}. A notice only: the weld is not changed for it."
+  },
+  "ar": {
+    "ui.weld.notice.lengths_gap": "تصل الفجوات بين الأطوال إلى {gap}، أي أكثر من {limit} وفق {source}. يتوقف الحد المعتبر على الحمل: يوضح فحص اللحام المزيد. ملاحظة فقط: لا يتغيّر اللحام بسببها.",
+    "ui.weld.notice.lengths_short": "أقصر طول هو {length}، أي أقل من {limit} وفق {source}. ملاحظة فقط: لا يتغيّر اللحام بسببها."
+  },
+  "de": {
+    "ui.weld.notice.lengths_gap": "Die Lücken zwischen den Nahtlängen betragen bis zu {gap}, mehr als {limit} nach {source}. Welche Grenze gilt, hängt von der Belastung ab: Die Nahtprüfung sagt mehr dazu. Nur ein Hinweis: Die Naht wird dafür nicht geändert.",
+    "ui.weld.notice.lengths_short": "Die kürzeste Nahtlänge ist {length}, weniger als {limit} nach {source}. Nur ein Hinweis: Die Naht wird dafür nicht geändert."
+  },
+  "he": {
+    "ui.weld.notice.lengths_gap": "המרווחים בין הקטעים מגיעים עד {gap}, יותר מ-{limit} לפי {source}. הגבול הקובע תלוי בעומס: בדיקת הריתוך מפרטת יותר. הערה בלבד: הריתוך אינו משתנה בגללה.",
+    "ui.weld.notice.lengths_short": "הקטע הקצר ביותר הוא {length}, פחות מ-{limit} לפי {source}. הערה בלבד: הריתוך אינו משתנה בגללה."
+  },
+  "ja": {
+    "ui.weld.notice.lengths_gap": "溶接長どうしの間隔が最大 {gap} あり、{source} の {limit} を超えています。どの限度が適用されるかは荷重によります。詳しくは溶接チェックに表示されます。通知のみで、溶接は変更されません。",
+    "ui.weld.notice.lengths_short": "最も短い溶接長は {length} で、{source} の {limit} を下回っています。通知のみで、溶接は変更されません。"
+  },
+  "ko": {
+    "ui.weld.notice.lengths_gap": "용접 길이 사이의 간격이 최대 {gap}(으)로 {source}의 {limit}을(를) 넘습니다. 어느 한계가 적용되는지는 하중에 따라 다르며 용접 검사에 자세히 나옵니다. 알림일 뿐이며 용접은 변경되지 않습니다.",
+    "ui.weld.notice.lengths_short": "가장 짧은 용접 길이는 {length}(으)로 {source}의 {limit}보다 짧습니다. 알림일 뿐이며 용접은 변경되지 않습니다."
+  },
+  "vi": {
+    "ui.weld.notice.lengths_gap": "Khoảng hở giữa các đoạn hàn lên đến {gap}, vượt quá {limit} theo {source}. Giới hạn nào áp dụng tùy thuộc vào tải trọng: Kiểm tra mối hàn cho biết thêm. Chỉ là thông báo: mối hàn không bị thay đổi.",
+    "ui.weld.notice.lengths_short": "Đoạn hàn ngắn nhất là {length}, dưới {limit} theo {source}. Chỉ là thông báo: mối hàn không bị thay đổi."
+  },
+  "zh": {
+    "ui.weld.notice.lengths_gap": "各焊段之间的间隔最大为 {gap}，超过 {source} 规定的 {limit}。适用哪个限值取决于载荷：焊缝检查中有更多说明。仅为提示：焊缝不会因此改变。",
+    "ui.weld.notice.lengths_short": "最短的焊段长 {length}，小于 {source} 规定的 {limit}。仅为提示：焊缝不会因此改变。"
+  }
+}

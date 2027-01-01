@@ -1113,6 +1113,8 @@ struct Object {
     material: Option<(u32, usize)>,
     /// The one colour all the triangles show, as bytes ([`triangles_colour`]).
     shown: Option<[u8; 4]>,
+    /// The triangles show more than one colour, which one body cannot keep.
+    painted: bool,
 }
 
 /// One model part. Positions and translations are in millimetres (converted with the part's
@@ -1211,8 +1213,12 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                     b"object" => {
                         if let Some((id, mut o)) = cur.take() {
                             // A part defines its materials before the objects that use them.
-                            if !more_props {
-                                o.shown = triangles_colour(&m, &o, &props);
+                            match triangles_colour(&m, &o, &props) {
+                                Ok(shown) if !more_props => o.shown = shown,
+                                // Past [`MAX_PROPS`] not every property was kept, so one colour
+                                // among the kept ones is not shown to be the only one.
+                                Ok(_) => {}
+                                Err(Painted) => o.painted = true,
                             }
                             m.objects.insert(id, o);
                         }
@@ -1460,8 +1466,9 @@ fn slicer_names(xml: &[u8]) -> std::result::Result<HashMap<u32, String>, String>
 
 /// The one colour all the triangles of `o` show, as bytes, where their attributes `props` give one.
 /// A triangle with a `p1` takes that entry of its `pid` group (the object's group without one), and
-/// each corner its own `p2` or `p3`; any other has the object's colour.
-fn triangles_colour(m: &Model, o: &Object, props: &BTreeSet<Props>) -> Option<[u8; 4]> {
+/// each corner its own `p2` or `p3`; any other has the object's colour. [`Painted`] where they show
+/// more than one.
+fn triangles_colour(m: &Model, o: &Object, props: &BTreeSet<Props>) -> std::result::Result<Option<[u8; 4]>, Painted> {
     let entry = |group: u32, index: usize| m.materials.get(&group).and_then(|g| g.get(index).copied().flatten());
     let own = o.material.and_then(|(g, i)| entry(g, i));
     let mut colours = BTreeSet::new();
@@ -1475,13 +1482,17 @@ fn triangles_colour(m: &Model, o: &Object, props: &BTreeSet<Props>) -> Option<[u
             });
         }
         if colours.len() > 1 {
-            return None;
+            return Err(Painted);
         }
     }
-    colours.into_iter().next().flatten()
+    Ok(colours.into_iter().next().flatten())
 }
 
-/// Append object `id` of model part `part` (and its components) placed by `xf` to `out`.
+/// The triangles of an object show more than one colour.
+struct Painted;
+
+/// Append object `id` of model part `part` (and its components) placed by `xf` to `out`. `true`
+/// when one of them has triangles of more than one colour.
 fn flatten<'a>(
     pkg: &'a Package,
     part: &'a str,
@@ -1490,7 +1501,7 @@ fn flatten<'a>(
     out: &mut MeshObject,
     stack: &mut Vec<(&'a str, u32)>,
     total: &mut usize,
-) -> Result<()> {
+) -> Result<bool> {
     // Loops are keyed by (part, object): parts number their objects on their own, so object 1 of
     // the root placing object 1 of another part is no loop.
     if stack.contains(&(part, id)) {
@@ -1564,12 +1575,13 @@ fn flatten<'a>(
         out.transparency = if base == 0 { through } else { out.transparency.min(through) };
     }
     stack.push((part, id));
+    let mut painted = o.painted;
     for c in &o.components {
         // Without `p:path` a component is in the part that names it, not in the root.
-        flatten(pkg, c.part.as_ref().map_or(part, |p| p.key.as_str()), c.id, &compose(&c.xf, xf), out, stack, total)?;
+        painted |= flatten(pkg, c.part.as_ref().map_or(part, |p| p.key.as_str()), c.id, &compose(&c.xf, xf), out, stack, total)?;
     }
     stack.pop();
-    Ok(())
+    Ok(painted)
 }
 
 /// Meshes of a 3MF package (one per build item, in millimetres) and warnings.
@@ -1674,11 +1686,13 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let mut total = 0usize;
     // Bodies of root model objects without a name of their own: (index in `out`, object id).
     let mut unnamed = Vec::new();
+    let mut painted_bodies = 0usize;
     for (k, item) in model.build.iter().enumerate() {
         let part = item.part.as_ref().map_or(pkg.root.as_str(), |p| p.key.as_str());
         let mut mo = MeshObject::default();
         match flatten(&pkg, part, item.id, &item.xf, &mut mo, &mut Vec::new(), &mut total) {
-            Ok(()) if !mo.triangles.is_empty() => {
+            Ok(painted) if !mo.triangles.is_empty() => {
+                painted_bodies += usize::from(painted);
                 let name = pkg.parts.get(part).and_then(|m| m.objects.get(&item.id)).map(|o| o.name.trim().to_string()).filter(|n| !n.is_empty());
                 if name.is_none() && part == pkg.root {
                     unnamed.push((out.len(), item.id));
@@ -1686,9 +1700,12 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
                 mo.name = name.unwrap_or_else(|| format!("Mesh{}", k + 1));
                 out.push(mo);
             }
-            Ok(()) => warnings.push(format!("build item {} has no triangles", k + 1)),
+            Ok(_) => warnings.push(format!("build item {} has no triangles", k + 1)),
             Err(e) => warnings.push(format!("build item {}: {e}", k + 1)),
         }
+    }
+    if painted_bodies > 0 {
+        warnings.push(format!("{painted_bodies} body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"));
     }
     // A slicer project names its objects in its settings (#3858). Those are read only when a body
     // needs a name, within what the model parts left of the budget, and settings that can't be
@@ -1824,7 +1841,8 @@ pub(crate) mod tests {
         // Read back: Loose, then the part with every triangle of its members.
         let bytes = write_3mf_parts_as(&objects, &parts, &[], None, PartsAs::OneMesh).unwrap();
         let (read, warnings) = read_3mf(&bytes).unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        // The part is one mesh of two colours, and reads back as one body with one of them.
+        assert_eq!(warnings, ["1 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
         assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
         assert_eq!(read[1].triangles.len(), 8);
         // Loose has no colour of its own and takes none from the file's base materials.
@@ -1972,6 +1990,44 @@ pub(crate) mod tests {
         assert_eq!(colors, [Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0]), Some([0.0, 1.0, 0.0]), None, None, None]);
     }
 
+    /// A body has one colour, so an import says how many bodies lose the colours of their faces.
+    #[test]
+    fn a_body_with_faces_of_several_colours_is_named_in_a_warning() {
+        // A tetrahedron of its object's colour, one triangle of it painted with entry `p1`.
+        let object = |id: u32, p1: &str| {
+            tet_object(id, "", 1.0).replacen(" type=", r#" pid="1" pindex="0" type="#, 1).replacen(r#"v3="1""#, &format!(r#"v3="1" p1="{p1}""#), 1)
+        };
+        // Two painted bodies, one of them placing its painted mesh as a component; and one whose
+        // painted triangle has the colour of the rest.
+        let model = format!(
+            r##"<?xml version="1.0"?><model unit="millimeter" xmlns="{CORE_NS}"><resources><basematerials id="1"><base name="red" displaycolor="#FF0000"/><base name="blue" displaycolor="#0000FF"/><base name="red too" displaycolor="#FF0000"/></basematerials>{}{}<object id="5"><components><component objectid="2"/></components></object></resources><build><item objectid="2"/><item objectid="3"/><item objectid="5"/></build></model>"##,
+            object(2, "1"),
+            object(3, "2"),
+        );
+        let (objects, warnings) = read_3mf(&package(&model, None)).unwrap();
+        assert_eq!(objects.len(), 3);
+        assert_eq!(warnings, ["2 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
+    }
+
+    /// More different triangle properties than are kept are no colours lost by themselves: the
+    /// warning needs two colours among them.
+    #[test]
+    fn many_triangle_properties_of_one_colour_raise_no_warning() {
+        let count = MAX_PROPS + 4;
+        // Each triangle names an entry of its own; `second` is the colour of every other entry.
+        let read = |second: &str| {
+            let bases: String =
+                (0..count).map(|i| format!(r#"<base name="m{i}" displaycolor="{}"/>"#, if i % 2 == 0 { "#FF0000" } else { second })).collect();
+            let triangles: String = (0..count).map(|i| format!(r#"<triangle v1="0" v2="1" v3="2" p1="{i}"/>"#)).collect();
+            let model = format!(
+                r#"<?xml version="1.0"?><model unit="millimeter" xmlns="{CORE_NS}"><resources><basematerials id="1">{bases}</basematerials><object id="2" pid="1" pindex="0"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles>{triangles}</triangles></mesh></object></resources><build><item objectid="2"/></build></model>"#
+            );
+            read_3mf(&package(&model, None)).unwrap().1
+        };
+        assert_eq!(read("#FF0000"), Vec::<String>::new());
+        assert_eq!(read("#0000FF"), ["1 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
+    }
+
     /// A triangle's own `pid` and `p1` colour it in place of its object's (Core specification,
     /// triangle properties). A body takes one colour: the one all its triangles show, or else its
     /// object's.
@@ -2035,7 +2091,8 @@ pub(crate) mod tests {
             &[2, 3, 4, 5, 6, 7, 8],
         );
         assert_eq!(objects.iter().map(|o| o.color).collect::<Vec<_>>(), [grey, blue, grey, grey, grey, grey, grey]);
-        assert!(warnings.is_empty(), "{warnings:?}");
+        // The first three show several colours; the others show none.
+        assert_eq!(warnings, ["3 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
     }
 
     /// A package of these parts (name, contents).

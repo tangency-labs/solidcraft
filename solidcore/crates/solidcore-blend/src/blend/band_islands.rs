@@ -14,12 +14,13 @@ use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
-use crate::math::{Point3, Vec3};
+use crate::math::{det, Point3, Vec3};
 use crate::query::api_queries::{
     edge_closest_point, face_get_boundary_loops, face_internal_point, face_normal_at_edge,
     face_normal_at_point,
 };
 use crate::query::brep::BrepClassifier;
+use crate::surface::procedural_blend::chamfer::ChamferSize;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edge, loopuse, Brep, EdgeId, FaceId};
 
@@ -35,7 +36,41 @@ const RIM_SAMPLES: usize = 8;
 /// normals are `wedge` apart: `r tan(wedge / 2)` (the round's rail is that far from the edge
 /// on each face, for planes).
 fn band_width(r: f64, wedge: f64) -> f64 {
-    r * crate::math::det::tan(wedge / 2.0)
+    r * det::tan(wedge / 2.0)
+}
+
+/// The widest setback along either face of an edge whose outward normals are `wedge` apart,
+/// for a chamfer of `size`.
+fn chamfer_width(size: ChamferSize, wedge: f64) -> f64 {
+    match size {
+        ChamferSize::Distances([a, c]) => a.max(c),
+        ChamferSize::DistanceAngle { distance, angle } => {
+            let other = if angle > 0.0 && angle < wedge {
+                let denom = det::sin(wedge - angle);
+                if denom > 0.0 {
+                    distance * det::sin(angle) / denom
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            distance.max(other)
+        }
+        ChamferSize::Chord(chord) => band_width(radius_of_chord(chord, wedge), wedge),
+    }
+}
+
+/// The widest setback along either face of edge `e` for a chamfer of `size`, read at the edge's
+/// middle: the larger of the two distances, or for a distance-and-angle chamfer the larger of the
+/// given distance and the other face's setback `d sin(angle) / sin(wedge - angle)`.
+pub fn chamfer_band_width(k: &Kernel, b: &mut Brep, e: EdgeId, size: ChamferSize) -> Result<f64> {
+    Ok(match size {
+        ChamferSize::Distances([a, c]) => a.max(c),
+        ChamferSize::DistanceAngle { .. } | ChamferSize::Chord(_) => {
+            chamfer_width(size, wedge_at_middle(k, b, e)?)
+        }
+    })
 }
 
 /// The radius of the circular round of edge `e` of `b` whose chord is `chord` wide, at the edge's
@@ -47,7 +82,7 @@ pub fn chord_radius(k: &Kernel, b: &mut Brep, e: EdgeId, chord: f64) -> Result<f
 
 /// [`chord_radius`] between faces whose outward normals are `wedge` apart.
 fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
-    chord / (2.0 * crate::math::det::sin(wedge / 2.0))
+    chord / (2.0 * det::sin(wedge / 2.0))
 }
 
 /// The islands of `b` whose rim reaches into the band of the round of radius `r` on each
@@ -61,6 +96,21 @@ pub fn islands_in_band(
     b: &mut Brep,
     picked: &[(EdgeId, f64)],
 ) -> Result<Vec<BandIsland>> {
+    let mut widths = Vec::new();
+    for &(e, r) in picked {
+        let wedge = wedge_at_middle(k, b, e)?;
+        widths.push((e, band_width(r, wedge)));
+    }
+    islands_in_widths(k, b, &widths)
+}
+
+/// [`islands_in_band`] with each edge's face band width given directly (before [`BAND_MARGIN`]):
+/// a round's `r tan(wedge / 2)`, or a chamfer's setback width ([`chamfer_band_width`]).
+pub fn islands_in_widths(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[(EdgeId, f64)],
+) -> Result<Vec<BandIsland>> {
     let supports: BTreeSet<FaceId> = picked
         .iter()
         .map(|&(e, _)| edge::faces(b, e, None))
@@ -69,9 +119,8 @@ pub fn islands_in_band(
         .flatten()
         .collect();
     let mut found: Vec<BandIsland> = Vec::new();
-    for &(e, r) in picked {
-        let wedge = wedge_at_middle(k, b, e)?;
-        let width = band_width(r, wedge) * BAND_MARGIN;
+    for &(e, raw_width) in picked {
+        let width = raw_width * BAND_MARGIN;
         if !(width.is_finite() && width > 0.0) {
             continue;
         }
@@ -129,6 +178,24 @@ pub fn islands_rolled_onto(
     picked: &[(EdgeId, f64)],
     found: &[BandIsland],
 ) -> Result<Vec<BandIsland>> {
+    let mut widths = Vec::new();
+    for &(e, r) in picked {
+        let wedge = wedge_at_middle(k, b, e)?;
+        widths.push((e, band_width(r, wedge)));
+    }
+    islands_rolled_onto_widths(k, b, &widths, found)
+}
+
+/// [`islands_rolled_onto`] with each edge's face band width given directly (before [`BAND_MARGIN`]).
+///
+/// # Errors
+/// Those of [`islands_in_widths`].
+pub fn islands_rolled_onto_widths(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[(EdgeId, f64)],
+    found: &[BandIsland],
+) -> Result<Vec<BandIsland>> {
     let known =
         |out: &[BandIsland], f: &FaceId| found.iter().chain(out).any(|i| i.faces.contains(f));
     let mut supports: BTreeSet<FaceId> = BTreeSet::new();
@@ -136,8 +203,8 @@ pub fn islands_rolled_onto(
         supports.extend(edge::faces(b, e, None)?);
     }
     let mut out: Vec<BandIsland> = Vec::new();
-    for &(e, r) in picked {
-        let width = band_width(r, wedge_at_middle(k, b, e)?) * BAND_MARGIN;
+    for &(e, raw_width) in picked {
+        let width = raw_width * BAND_MARGIN;
         if !(width.is_finite() && width > 0.0) {
             continue;
         }
@@ -255,6 +322,157 @@ pub fn may_roll_onto_islands(b: &Brep, e: EdgeId) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The holes of `b` that open on more than one of the faces the rounds roll on (a bore right through
+/// a rib with both sides rounded), with a mouth in the band of the round of radius `r` on a picked
+/// edge `e`. None is an island ([`islands_in_band`]), whose boundary is on one face. Where the
+/// rounds cover every mouth, the faces they take run down one and out of the next, and the hole goes
+/// with them.
+///
+/// # Errors
+/// A failed read, and a cancellation.
+pub fn passages_in_band(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[(EdgeId, f64)],
+) -> Result<Vec<BandIsland>> {
+    let mut beside = Vec::new();
+    for &(e, _) in picked {
+        beside.push(edge::faces(b, e, None)?);
+    }
+    let supports: BTreeSet<FaceId> = beside.iter().flatten().copied().collect();
+    let mut tried: BTreeSet<FaceId> = BTreeSet::new();
+    let mut found = Vec::new();
+    for (&(e, r), sides) in picked.iter().zip(&beside) {
+        let width = band_width(r, wedge_at_middle(k, b, e)?) * BAND_MARGIN;
+        if !(width.is_finite() && width > 0.0) {
+            continue;
+        }
+        for &face in sides {
+            for mouth in inner_loops(b, face)? {
+                let Some(&first) = mouth.first() else {
+                    continue;
+                };
+                let across = edge::faces(b, first, None)?;
+                let Some(wall) = across.into_iter().find(|f| *f != face) else {
+                    continue;
+                };
+                if tried.contains(&wall) || !rim_in_band(k, b, &mouth, e, width)? {
+                    continue;
+                }
+                let Some(faces) = passage(k, b, wall, &supports)? else {
+                    tried.insert(wall);
+                    continue;
+                };
+                tried.extend(faces.iter().copied());
+                found.extend(in_void(k, b, (faces, wall), &mouth)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The edges of each inner loop of `face`.
+fn inner_loops(b: &Brep, face: FaceId) -> Result<Vec<Vec<EdgeId>>> {
+    let mut inner = Vec::new();
+    for l in crate::topology::face::p2::loops(b, face, false, None)? {
+        if !loopuse::is_outer_loop(b, l)? {
+            inner.push(loopuse::loop_edges(b, l)?.into_iter().flatten().collect());
+        }
+    }
+    Ok(inner)
+}
+
+/// The faces of the hole reached from its `wall` without crossing `supports`, where it opens on two or
+/// more of them and nowhere else, each mouth an inner loop with convex edges alone. `None` otherwise,
+/// and for more than [`MOST_ISLAND_FACES`].
+fn passage(
+    k: &Kernel,
+    b: &mut Brep,
+    wall: FaceId,
+    supports: &BTreeSet<FaceId>,
+) -> Result<Option<BTreeSet<FaceId>>> {
+    let (mut faces, mut opens_on) = (BTreeSet::new(), BTreeSet::new());
+    let mut rim = BTreeSet::new();
+    let mut visit = vec![wall];
+    while let Some(f) = visit.pop() {
+        if supports.contains(&f) || !faces.insert(f) {
+            continue;
+        }
+        if faces.len() > MOST_ISLAND_FACES {
+            return Ok(None);
+        }
+        for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            for g in edge::faces(b, e, None)? {
+                if supports.contains(&g) {
+                    opens_on.insert(g);
+                    rim.insert(e);
+                } else {
+                    visit.push(g);
+                }
+            }
+        }
+    }
+    if opens_on.len() < 2 {
+        return Ok(None);
+    }
+    let mut mouths = BTreeSet::new();
+    for &f in &opens_on {
+        mouths.extend(inner_loops(b, f)?.into_iter().flatten());
+    }
+    for &e in &rim {
+        if !mouths.contains(&e) || is_concave_edge(k, b, e)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(faces))
+}
+
+/// The hole of `faces` as an island whose probe lies a little off its `wall`, nearer than the hole is
+/// wide at `mouth`: `None` where that is not in its void.
+fn in_void(
+    k: &Kernel,
+    b: &mut Brep,
+    (faces, wall): (BTreeSet<FaceId>, FaceId),
+    mouth: &[EdgeId],
+) -> Result<Option<BandIsland>> {
+    let Some((points, middle)) = rim_points(k, b, mouth)? else {
+        return Ok(None);
+    };
+    let near = points
+        .iter()
+        .map(|&p| (p - middle).length())
+        .fold(f64::INFINITY, f64::min);
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, wall)? else {
+        return Ok(None);
+    };
+    let p = match face_internal_point(k, b, wall) {
+        Ok(p) => p,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let normal = match face_normal_at_point(k, b, wall, p, b.tolerance(), fu) {
+        Ok(Some(normal)) => normal,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let off = normal.value * probe_step(near, zone);
+    if in_material(k, b, &[p + off])?.first() != Some(&Some(false)) {
+        return Ok(None);
+    }
+    Ok(Some(BandIsland {
+        faces,
+        at: middle,
+        probe: p + off,
+        around: Vec::new(),
+        bores: Vec::new(),
+        brim: Vec::new(),
+        fills: false,
+        far: wall,
+        off,
+    }))
 }
 
 /// How far from the edge, in band widths, every point of an island's rim lies: the islands
@@ -554,6 +772,30 @@ fn probe_step(depth: f64, zone: f64) -> f64 {
     (depth * PROBE_STEP).max((2.0 * zone).min(0.5 * depth))
 }
 
+/// Points along each edge of `rim`, and their middle. `None` where an edge has no curve, and for no
+/// edges.
+fn rim_points(k: &Kernel, b: &Brep, rim: &[EdgeId]) -> Result<Option<(Vec<Point3>, Point3)>> {
+    let mut points = Vec::new();
+    for &r in rim {
+        let Some(curve) = b.edge(r)?.curve.as_ref() else {
+            return Ok(None);
+        };
+        let span = edge::interval(b, r)?;
+        for i in 0..RIM_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let t = span.evaluate(i as f64 / RIM_SAMPLES as f64);
+            points.push(curve.evaluate_point(k, t)?);
+        }
+    }
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let sum = points.iter().fold(Vec3::ZERO, |sum, &p| sum + p);
+    #[allow(clippy::cast_precision_loss)]
+    let middle = sum * (1.0 / points.len() as f64);
+    Ok(Some((points, middle)))
+}
+
 /// The middle of `rim` and the island's probes. The far face is the island's face whose
 /// interior point ([`face_internal_point`], a point of the face) lies deepest below, or
 /// highest above, the face the rim is on, along that face's normal at the rim: a hole's
@@ -568,24 +810,9 @@ fn probe(
     faces: BTreeSet<FaceId>,
     rim: &[EdgeId],
 ) -> Result<Option<BandIsland>> {
-    let mut sum = Vec3::new(0.0, 0.0, 0.0);
-    let mut n = 0.0;
-    for &r in rim {
-        let Some(curve) = b.edge(r)?.curve.as_ref() else {
-            return Ok(None);
-        };
-        let span = edge::interval(b, r)?;
-        for i in 0..RIM_SAMPLES {
-            #[allow(clippy::cast_precision_loss)]
-            let t = span.evaluate(i as f64 / RIM_SAMPLES as f64);
-            sum += curve.evaluate_point(k, t)?;
-            n += 1.0;
-        }
-    }
-    if n == 0.0 {
+    let Some((_, middle)) = rim_points(k, b, rim)? else {
         return Ok(None);
-    }
-    let middle = sum * (1.0 / n);
+    };
     // the face the rim is on (the one beside the rim's first edge that is not the island's),
     // and its normal there: the depth is measured along it
     let Some(&first) = rim.first() else {
@@ -851,7 +1078,9 @@ pub(crate) fn in_material(k: &Kernel, b: &Brep, points: &[Point3]) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{band_width, left_open, probe_step, radius_of_chord};
+    use crate::surface::procedural_blend::chamfer::ChamferSize;
+
+    use super::{band_width, chamfer_width, left_open, probe_step, radius_of_chord};
 
     /// Most points beside the boss covered, and most of those with none over the boss.
     #[test]
@@ -891,5 +1120,30 @@ mod tests {
             let w = band_width(radius_of_chord(chord, wedge), wedge);
             assert!((w - d).abs() < 1e-12, "{degrees}: {w}");
         }
+    }
+
+    /// Distance-angle chamfer band width is the larger of the two face setbacks: equal at half
+    /// the normal angle (`angle = wedge / 2`, an isosceles triangle), and `d tan(angle)` at 90°.
+    #[test]
+    fn a_distance_angle_chamfer_band_width_matches_the_larger_setback() {
+        for degrees in [30.0_f64, 60.0, 90.0, 120.0, 150.0] {
+            let wedge = degrees.to_radians();
+            let half = chamfer_width(
+                ChamferSize::DistanceAngle {
+                    distance: 8.0,
+                    angle: 0.5 * wedge,
+                },
+                wedge,
+            );
+            assert!((half - 8.0).abs() < 1e-12, "{degrees}: {half}");
+        }
+        let right = chamfer_width(
+            ChamferSize::DistanceAngle {
+                distance: 8.0,
+                angle: crate::math::det::atan2(10.0, 8.0),
+            },
+            std::f64::consts::FRAC_PI_2,
+        );
+        assert!((right - 10.0).abs() < 1e-12, "{right}");
     }
 }

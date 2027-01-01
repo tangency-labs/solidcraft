@@ -188,6 +188,19 @@ pub struct Arc {
     pub sweep: f64,
 }
 
+/// The axes `x`, `y` of a circle about `axis` made unit and square ([`cc::square_axes`]).
+#[must_use]
+pub fn square_axes(x: [f64; 3], y: [f64; 3], axis: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    cc::square_axes(vec(x), vec(y), vec(axis)).map(|(x, y)| (arr(x), arr(y)))
+}
+
+/// An arc's end angle, on the whole quarter turn it lies within `tol` of
+/// ([`cc::angle_to_quarter`]).
+#[must_use]
+pub fn angle_to_quarter(angle: f64, radius: f64, tol: f64) -> f64 {
+    cc::angle_to_quarter(angle, radius, tol)
+}
+
 /// The arc from `a` to `b` about `centre` whose middle lies on `out`'s side ([`cc::arc_toward`]).
 #[must_use]
 pub fn arc_toward(

@@ -1,0 +1,14 @@
+{
+  "en": {
+    "cmd.weld.procedure.apply": "Apply Weld Procedure",
+    "cmd.weld.procedure.delete": "Delete Weld Procedure",
+    "cmd.weld.procedure.list": "List Weld Procedures",
+    "cmd.weld.procedure.set": "Set Weld Procedure"
+  },
+  "de": {
+    "cmd.weld.procedure.apply": "Schweißanweisung anwenden",
+    "cmd.weld.procedure.delete": "Schweißanweisung löschen",
+    "cmd.weld.procedure.list": "Schweißanweisungen auflisten",
+    "cmd.weld.procedure.set": "Schweißanweisung festlegen"
+  }
+}

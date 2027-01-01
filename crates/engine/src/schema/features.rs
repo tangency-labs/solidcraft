@@ -102,6 +102,14 @@ pub struct FingerJointParams {
     /// Two to 32 distinct body names in processing order. Default: the selected bodies.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// Upstream features whose live created bodies are joined, tracked across rebuilds as their
+    /// body counts change. Combined with `bodies` when both are given.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList>,
+    /// Place `body_features`' resolved bodies ahead of `bodies` so the first feature pick is the
+    /// anchor plate. Default: false.
+    #[serde(default)]
+    pub features_first: Option<bool>,
     /// The number of alternating finger/slot pairs, producing 2 * count + 1 segments. Default: 3.
     #[serde(default)]
     #[schemars(range(min = 1, max = 64))]
@@ -989,7 +997,7 @@ pub struct SweepShape {
     #[serde(default)]
     pub orientation: Option<super::types::SweepOrientationParam>,
     /// How far the profile turns about the path over its length, from none at the start: within
-    /// four turns (1440 deg) either way. Default: none.
+    /// 50 turns (18000 deg) either way. Default: none.
     #[serde(default)]
     #[schemars(with = "Option<AngleExpr>")]
     pub twist: Option<super::types::SweepTwist>,
