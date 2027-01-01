@@ -443,7 +443,7 @@ fn fill_step_poses(copy: &StudyCopy, playing: bool) {
         let listed = copy.poses.listed();
         nearer(copy.warm.as_ref(), listed.warm.as_ref(), listed.shown).cloned()
     };
-    let _ = std::thread::Builder::new().name("study poses".into()).spawn(move || {
+    let _ = solidcraft_engine::kernel::kernel_thread("study poses").spawn(move || {
         loop {
             let Some(made) = poses.upgrade() else { return };
             let step = match made.next(std::time::Duration::from_millis(100)) {

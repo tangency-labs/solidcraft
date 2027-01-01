@@ -305,6 +305,12 @@ pub(super) fn eval(
                 for g in std::iter::once(continuity.all).chain(continuity.edges.iter().map(|e| e.g)) {
                     kernel::built_by(g, kernel::Construction::Patch).map_err(kernel::KernelError::from)?;
                 }
+                // In the feature's component whatever frame the loop is found in below: a picked face
+                // is read from the model as it is kept.
+                let mut planes = Vec::new();
+                for side in continuity.edges.iter().filter_map(|e| e.mirror.as_ref()) {
+                    planes.push(mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("an edge's mirror plane: {e}")))?);
+                }
                 let patches = from_shown(doc, st, f, *shown_pick, |st| {
                     let i = body_at(st, body, &crate::plain(edges))?;
                     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("body".into()))?;
@@ -316,9 +322,12 @@ pub(super) fn eval(
                     let (held, own_held) = (Held::of(f, 0, edges.len()), Held::of(f, edges.len(), own.len()));
                     let (edges, own) = (followed(&on, held, edges, &mut doubts)?, followed(&on, own_held, &own, &mut doubts)?);
                     doubts.say(warning);
+                    let mirrored = continuity.edges.iter().zip(&own).filter(|(e, _)| e.mirror.is_some()).map(|(_, at)| *at);
+                    let mirrors = mirrored.zip(planes).collect();
                     let spec = kernel::PatchSpec {
                         continuity: continuity.all,
-                        edges: continuity.edges.iter().zip(own).map(|(e, at)| (at, e.g)).collect(),
+                        edges: continuity.edges.iter().zip(own).filter(|(e, _)| e.mirror.is_none()).map(|(e, at)| (at, e.g)).collect(),
+                        mirrors,
                         points: crate::plain(points),
                         crown: *crown,
                     };
@@ -1185,7 +1194,7 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side, keep_other_faces } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
@@ -1217,7 +1226,13 @@ pub(super) fn eval(
             // A trim at the kept side the match could not keep is named in the warning: the face
             // is rebuilt without it, as before such trims were carried (#34302). So is a face of
             // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
-            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, *order, *turned_side, *keep_other_faces)?;
+            let seam = match mirror {
+                Some(side) => kernel::MatchSeam::Mirror(
+                    mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("the match's mirror plane: {e}")))?,
+                ),
+                None => kernel::MatchSeam::Continue(*order),
+            };
+            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, seam, *turned_side, *keep_other_faces)?;
             if let Some(lost) = lost {
                 append_warning(warning, lost);
             }
@@ -1272,6 +1287,9 @@ pub(super) fn eval(
                 report.steps,
                 report.movement
             ));
+            if report.held_faces > 0 {
+                append_warning(warning, "Some faces stayed as they were: their edges hold every control point.".into());
+            }
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet, ..ModelBody::new(mb.name, faired, mb.feature) };
             }
@@ -2675,6 +2693,8 @@ enum NetSource {
     Path(kernel::PointPath),
     Edges(kernel::Body, Vec<Vec3>),
     Point(Vec3),
+    /// A curve in a mirror plane, with the plane where one is picked.
+    Mirrored(Box<NetSource>, Option<cad_values::Plane>),
 }
 
 /// The bodies a patch's picked edges are looked for on: the body named or picked (`first`), then
@@ -2923,9 +2943,49 @@ fn network_sources(
             Some(e) => val(vals, e, Kind::Unitless).map_err(|err| DocError::Invalid(format!("{label}: tangent strength: {err}")))?,
             None => 1.0,
         };
+        let source = match &c.mirror {
+            Some(side) => {
+                let plane = mirror_plane(doc, vals, st, f, side).map_err(|e| DocError::Invalid(format!("{label}: its mirror plane: {e}")))?;
+                NetSource::Mirrored(Box::new(source), plane)
+            }
+            None => source,
+        };
         out.push((label, source, c.continuity, strength));
     }
     Ok(out)
+}
+
+/// The plane of a mirror side in the frame of the feature's component, where its curves are; `None`
+/// for the plane the edge lies in itself.
+fn mirror_plane(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    side: &crate::MirrorSide,
+) -> Result<Option<cad_values::Plane>> {
+    side.plane.as_ref().map(|plane| plane_in_component(doc, vals, st, f.component, plane)).transpose()
+}
+
+/// Where `plane` is in the frame of `component`, whose feature names it: a construction plane of
+/// another component where that one puts it, and a picked face where its body has it in `st`, the
+/// model as it is kept.
+///
+/// # Errors
+/// A plane that is gone, or a face that cannot be found on its body.
+pub fn plane_in_component(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    plane: &PlaneRef,
+) -> Result<cad_values::Plane> {
+    if let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) {
+        let framed = crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, component)?;
+        return doc.resolve_attached_plane(vals, plane, component, st, &framed);
+    }
+    let named = crate::eval::construction_planes_in_frame(doc, st, component, plane)?;
+    doc.resolve_plane_in(vals, &named, 0, component, Some(st))
 }
 
 /// What Boundary Surface says of a side whose tangent, at its full length, turns the surface back
@@ -2940,6 +3000,17 @@ pub fn boundary_notice(note: &kernel::BoundaryNote) -> String {
             "Boundary Surface: the surface turns back over itself near {label}, so Stitch refuses it: \
              try another tangent strength or continuity there"
         ),
+    }
+}
+
+/// The kernel's source of a resolved one (borrowing its body).
+fn curve_source(source: &NetSource) -> kernel::CurveSource<'_> {
+    match source {
+        NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
+        NetSource::Path(path) => kernel::CurveSource::Path(path),
+        NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
+        NetSource::Point(p) => kernel::CurveSource::Point(*p),
+        NetSource::Mirrored(curve, plane) => kernel::CurveSource::Mirrored { curve: Box::new(curve_source(curve)), plane: *plane },
     }
 }
 
@@ -3006,12 +3077,7 @@ fn network_curves(sources: &[Resolved]) -> Vec<kernel::BoundaryCurve<'_>> {
         .iter()
         .map(|(label, src, g, strength)| kernel::BoundaryCurve {
             label: label.clone(),
-            source: match src {
-                NetSource::Sketch(plane, segs) => kernel::CurveSource::Sketch { plane: *plane, segs: segs.clone() },
-                NetSource::Path(path) => kernel::CurveSource::Path(path),
-                NetSource::Edges(body, at) => kernel::CurveSource::Edges { body, at: at.clone() },
-                NetSource::Point(p) => kernel::CurveSource::Point(*p),
-            },
+            source: curve_source(src),
             continuity: *g,
             strength: *strength,
         })

@@ -5406,7 +5406,8 @@ mod native {
     }
 
     /// A last failed run belongs to the package that ran: after the plugin is replaced or removed,
-    /// its panel and `plugin.last_failure` do not report it. A dry run installs nothing.
+    /// its panel and `plugin.last_failure` do not report it. A dry run installs nothing. So do its
+    /// listeners' failures (shown in Preferences and its panels) and what they returned.
     #[test]
     fn replacing_or_removing_a_plugin_forgets_its_last_failed_run() {
         let f = Fixture::new("call $box");
@@ -5421,16 +5422,27 @@ mod native {
         let fail = |s: &mut Session| {
             for plugin in ["sample", "another"] {
                 s.plugin_state.run_failures.record(plugin, "make", "an earlier trap");
+                s.plugin_state.listener_failures.insert(plugin.into(), "watch: an earlier trap".into());
+                s.plugin_state.listener_entry_failures.entry(plugin.into()).or_default().insert("watch".into(), "an earlier trap".into());
+                std::sync::Arc::make_mut(&mut s.plugin_state.listener_data).insert(format!("{plugin}.watch"), json!(1));
             }
+        };
+        let kept = |s: &Session| {
+            let state = &s.plugin_state;
+            let mut kept: Vec<String> = state.listener_failures.keys().chain(state.listener_entry_failures.keys()).cloned().collect();
+            kept.extend(state.listener_data.keys().cloned());
+            kept
         };
         fail(&mut s);
         s.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
         assert!(s.plugin_state.run_failures.get("sample").is_some(), "a dry run replaces nothing");
         s.execute("plugin.install", &json!({"path":zip,"replace":true})).unwrap();
         assert!(s.plugin_state.run_failures.get("sample").is_none(), "replaced");
+        assert_eq!(kept(&s), ["another", "another", "another.watch"], "replaced");
         fail(&mut s);
         s.execute("plugin.remove", &json!({"id":"sample","remove_user_data":false})).unwrap();
         assert!(s.plugin_state.run_failures.get("sample").is_none(), "removed");
+        assert_eq!(kept(&s), ["another", "another", "another.watch"], "removed");
         assert!(s.plugin_state.run_failures.get("another").is_some(), "another plugin keeps its own");
         std::fs::remove_dir_all(&f.0).unwrap();
     }
