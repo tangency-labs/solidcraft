@@ -3222,30 +3222,32 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         });
     }
     if let Some((cmd, params)) = act {
-        let deleted = (cmd == "inspect.section.delete").then(|| params.get("section").and_then(Value::as_str).map(str::to_string)).flatten();
+        let deleted = cmd == "inspect.section.delete";
+        // A section of an older design has no id to find it by under its new name.
+        let no_id = d.extra.get("saved_id").and_then(Value::as_u64) == Some(0);
+        let opened = no_id
+            && cmd == "inspect.section.rename"
+            && crate::dialogs::section::saved_now(&app.session, d)
+                .is_some_and(|x| params.get("section").and_then(Value::as_str) == Some(x.name.as_str()));
+        let renamed = params.get("name").filter(|_| opened).and_then(Value::as_str).map(|name| name.trim().to_string());
+        let picked = params.get("section").filter(|_| cmd == "inspect.section.show").and_then(Value::as_str).map(str::to_string);
         match app.run(cmd, params) {
             Ok(_) => {
                 draft.error.clear();
                 if cmd == "inspect.section.show" {
                     // The dialog's preview and OK now stand for the section just shown.
-                    crate::dialogs::load_shown_section(app, d);
+                    if let Some(name) = &picked {
+                        crate::dialogs::load_shown_section(app, d, name);
+                    }
                 } else {
                     draft.name.clear();
                     draft.renaming = None;
                 }
-                // The deleted section's planes left the section with it (#32599). A dialog that
-                // was editing one of them, or the section itself, goes on as a new plane: Done
-                // would otherwise replace a plane that is gone, and save the deleted name back.
-                if let Some(name) = deleted {
-                    if d.extra.get("saved").and_then(Value::as_str) == Some(name.as_str()) {
-                        d.extra.remove("saved");
-                    }
-                    let here = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
-                    if let crate::dialogs::Kind::Section { edit, .. } = &mut d.kind
-                        && edit.is_some_and(|id| !here(id))
-                    {
-                        *edit = None;
-                    }
+                if let Some(name) = renamed {
+                    crate::dialogs::section::renamed_without_id(&app.session, d, &name);
+                }
+                if deleted {
+                    crate::dialogs::section::saved_deleted(app, d);
                 }
             }
             Err(e) => draft.error = e,
