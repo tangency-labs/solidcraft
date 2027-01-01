@@ -7,6 +7,9 @@
 //! and the blend's contact line leaves the wall's near strip and the top's near piece there at once.
 //! The blend's end then lies on two faces of the top. It was made on the near one alone, which left
 //! the other uncut, and the trim leaked.
+//!
+//! An end on two faces has no cap of its own: the whole body cuts the round, which goes on past the
+//! top as far as it was traced. What stands on the top there is not the round's to take.
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
@@ -18,8 +21,11 @@ mod common;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use common::{edge_at, kernel_copy};
+use solidcore_ops::boolean::boolean;
 use solidcore_ops::split::{split_faces, Tool};
-use solidcore_ops::{blend, make_box, session, Blend, Body, CheckLevel, Corners};
+use solidcore_ops::{
+    blend, make_box, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel, Corners,
+};
 use solidcore_record::brep::Surface as RecordSurface;
 
 /// The plate: the corner that is blended at the origin, its walls y = 0 and x = 0.
@@ -317,5 +323,161 @@ fn lines_that_split_one_face_at_a_time_or_lie_past_the_blend_leave_it_as_it_was(
             let got = blended(&body, kind, &[[0.0; 2]], taken, &what);
             assert_eq!(got, left, "{what}");
         }
+    }
+}
+
+/// A pin, a hole or a rib on the top, over the edge of what the round takes off.
+enum On {
+    /// A pin 1.8 across at (4.5, 1.2), this high.
+    Pin(f64),
+    /// A hole 1.8 across there, 2 deep.
+    Hole,
+    /// A rib 1 wide and 1 high from x = 4, flush with the wall y = 0.
+    Rib,
+}
+
+/// The plate with `on` made on its top, split along `lines`.
+fn plate_with(on: &On, lines: &[Line<'_>]) -> Body {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (tool, op) = match *on {
+        On::Pin(high) => (
+            make_cylinder([4.5, 1.2, PLATE[2]], 0.9, high),
+            BooleanOp::Union,
+        ),
+        On::Hole => (
+            make_cylinder([4.5, 1.2, PLATE[2] - 2.0], 0.9, 4.0),
+            BooleanOp::Subtract,
+        ),
+        On::Rib => (
+            make_box([4.0, 0.0, PLATE[2]], [1.0, 12.0, 1.0]),
+            BooleanOp::Union,
+        ),
+    };
+    let plate = make_box([0.0; 3], PLATE).unwrap();
+    split(boolean(plate, tool.unwrap(), op).unwrap().unwrap(), lines)
+}
+
+/// The places the plate is blended in: the images of x, y and z, and of the origin. Askew no
+/// direction of the plate is near an axis, and a traced round goes on farther past its end.
+fn upright_and_askew() -> [(&'static str, [[f64; 4]; 4]); 2] {
+    let unit = |[x, y, z]: [f64; 3]| {
+        let long = (x * x + y * y + z * z).sqrt();
+        [x / long, y / long, z / long]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let x = unit([2.0, 1.0, 0.5]);
+    let z = unit(cross(x, [-0.3, 1.0, 0.7]));
+    let row = |[x, y, z]: [f64; 3], w| [x, y, z, w];
+    [
+        (
+            "upright",
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        ),
+        (
+            "askew",
+            [
+                row(x, 0.0),
+                row(cross(z, x), 0.0),
+                row(z, 0.0),
+                row([11.0, -7.0, 5.0], 1.0),
+            ],
+        ),
+    ]
+}
+
+/// Where the corner's edge is half way up once the plate is moved by `to`.
+fn corner_edge(to: &[[f64; 4]; 4]) -> [f64; 3] {
+    [0, 1, 2].map(|i| to[2][i] * PLATE[2] / 2.0 + to[3][i])
+}
+
+/// A pin that stands partly on what the round takes off is left whole, standing out over the round,
+/// where a line splits the top alone as where none does. The round that ends on both pieces of the
+/// top runs on past them, and cut the pin as far up as it went, 0.68 mm³ for each millimetre: one 1
+/// high, and one 4 high askew. Without the line the round ends on the one top.
+#[test]
+fn a_pin_on_a_top_split_by_a_line_is_left_whole() {
+    let [(round, taken), _] = round_and_chamfer();
+    for (place, to) in upright_and_askew() {
+        for high in [1.0, 4.0] {
+            for lines in [vec![], vec![at_x(3.0, &[TOP])]] {
+                let what = format!("{place}, a pin {high} high, {} lines", lines.len());
+                let body = plate_with(&On::Pin(high), &lines);
+                body.transform(&to).unwrap();
+                blended_along(&body, round, &[corner_edge(&to)], taken, &what);
+            }
+        }
+    }
+}
+
+/// Past a line that splits the wall and the top together nothing builds the round beside such a pin
+/// yet. It is refused, and the plate left as it was, never built with a part of the pin gone: the
+/// line square to the wall, which refused it before too, and one leaning 30 degrees, which cut the
+/// pin.
+#[test]
+fn a_pin_beside_a_line_that_splits_the_wall_and_the_top_is_never_cut() {
+    let all = [TOP, BOTTOM, WALL_Y0];
+    let lean = || Line {
+        through: [3.0, 0.0],
+        along: [-0.5, 3.0_f64.sqrt() / 2.0],
+        faces: &all,
+    };
+    for (place, to) in upright_and_askew() {
+        for high in [1.0, 4.0] {
+            for (name, line) in [("square", at_x(3.0, &all)), ("leaning", lean())] {
+                let what = format!("{place}, a pin {high} high, a {name} line");
+                let body = plate_with(&On::Pin(high), &[line]);
+                body.transform(&to).unwrap();
+                let before = body.volume(1e-9).unwrap();
+                let edge = edge_at(&body, corner_edge(&to));
+                let built = blend(&body, Blend::Round, &[edge], &[SIZE], &[], Corners::Filled);
+                let gone = before - body.volume(1e-9).unwrap();
+                assert!(built.is_err(), "{what}: builds, and takes {gone}");
+                assert!(gone.abs() < 1e-9, "{what}: refused, and takes {gone}");
+            }
+        }
+    }
+}
+
+/// What does not stand on the top is taken as it was. A hole is no longer there to take. The wall
+/// runs on up the end of a rib that is flush with it, and so does the round, which takes the rib's
+/// end over its own footprint.
+#[test]
+fn a_hole_or_a_rib_flush_with_the_wall_is_rounded_over_as_before() {
+    // the area between the walls and the round, over x from `from` to `to` and y from low to high
+    let under = |from: f64, to: f64, span: &dyn Fn(f64) -> [f64; 2]| {
+        let pieces = 20_000;
+        let step = (to - from) / f64::from(pieces);
+        (0..pieces)
+            .map(|i| {
+                let x = from + (f64::from(i) + 0.5) * step;
+                let round = SIZE - (SIZE * SIZE - (SIZE - x) * (SIZE - x)).sqrt();
+                let [low, high] = span(x);
+                (round.min(high) - low).max(0.0) * step
+            })
+            .sum::<f64>()
+    };
+    let hole = under(3.6, 5.4, &|x| {
+        let half = (0.81 - (x - 4.5) * (x - 4.5)).max(0.0).sqrt();
+        [1.2 - half, 1.2 + half]
+    });
+    let rib = under(4.0, 5.0, &|_| [0.0, 12.0]);
+    let [(round, taken), _] = round_and_chamfer();
+    for (name, on, taken) in [
+        ("a hole", On::Hole, taken - 2.0 * hole),
+        ("a rib", On::Rib, taken + rib),
+    ] {
+        let body = plate_with(&on, &[at_x(3.0, &[TOP])]);
+        blended(&body, round, &[[0.0; 2]], taken, name);
     }
 }
