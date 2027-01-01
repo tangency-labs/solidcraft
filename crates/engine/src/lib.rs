@@ -7090,7 +7090,7 @@ impl Session {
             return false;
         }
         let before_ptr = Arc::as_ptr(&self.doc) as usize;
-        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        let mut keep = self.model.pinned_prefix(&self.doc, &[]);
         let refreshed_before = self.refreshed_doc.clone();
         let mut changed = false;
         for (id, sources) in candidates {
@@ -7139,6 +7139,12 @@ impl Session {
                 if !self.doc.triangle_edge_bodies.contains(&copy) && self.doc.triangle_edge_bodies.contains(&source) {
                     self.doc_mut().triangle_edge_bodies.insert(copy.clone());
                     changed = true;
+                }
+                // A copy whose name was stored is back, not new: its rule may have been taken off.
+                if !prev_names.contains(&copy) && cmd::take_plastic_rule(self, &copy, &source) {
+                    changed = true;
+                    // The rules are in the fingerprints of the plastic features, though none stands on the copy.
+                    keep = 0;
                 }
                 if self.doc.adds_mass(&copy) && !self.doc.adds_mass(&source) {
                     self.doc_mut().massless_bodies.insert(copy.clone());

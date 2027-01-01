@@ -693,6 +693,10 @@ pub struct UiState {
     /// Show only constraints of selected geometry in the Sketch Palette (view-only).
     #[serde(skip)]
     pub constraint_glyphs_selected_only: bool,
+    /// Show the open sketch's grid on the face it lies on (#6799), which hides it otherwise: the grid
+    /// is drawn under the bodies. A Sketch Palette display choice, off by default.
+    #[serde(skip)]
+    pub sketch_grid_on_faces: bool,
     /// Which camera to reuse when reopening an existing sketch; chosen in the Sketch Palette.
     /// The saved design and Preferences remain unchanged.
     #[serde(skip)]
@@ -771,6 +775,7 @@ impl UiState {
             ribbon_context,
             dimension_hide_design_unit,
             constraint_glyphs_selected_only,
+            sketch_grid_on_faces,
             sketch_open_view,
             ..
         } = now;
@@ -782,6 +787,7 @@ impl UiState {
         self.ribbon_context.clone_from(ribbon_context);
         self.dimension_hide_design_unit = *dimension_hide_design_unit;
         self.constraint_glyphs_selected_only = *constraint_glyphs_selected_only;
+        self.sketch_grid_on_faces = *sketch_grid_on_faces;
         self.sketch_open_view = *sketch_open_view;
         self.last_shaded_style = now.shaded_style();
     }
@@ -810,6 +816,7 @@ impl Default for UiState {
             palette_open: false,
             dimension_hide_design_unit: false,
             constraint_glyphs_selected_only: false,
+            sketch_grid_on_faces: false,
             sketch_open_view: Default::default(),
             dark: true,
             pick_off: Vec::new(),
@@ -933,6 +940,7 @@ pub struct Services {
     pub save_as_ended: Option<Box<dyn Fn(save_job::SaveAsEnd)>>,
     /// The system keychain, for API agents' keys; None: keys can't be stored.
     pub secrets: Option<std::sync::Arc<dyn agent_chat::backend::Secrets>>,
+    /// Show a file in its folder, in the system's file manager; a folder is opened itself.
     pub show_in_folder: Option<Box<dyn Fn(&str)>>,
     /// Where the ticket server's sign-in is kept: the system keyring (the browser's storage on
     /// the web). Never a plain file.
