@@ -3162,6 +3162,22 @@ fn a_piece_used_up_before_the_component_was_made_keeps_none_back() {
     }
 }
 
+/// Not so with a slot before the cut that made the offcut. It can be in the offcut, as here, and then
+/// splits 8 x 20 x 10 = 1600 mm³ off that. The piece stays, and the step names it.
+#[test]
+fn a_piece_of_a_used_up_offcut_stays_out() {
+    let mut s = bar(100, "5 mm");
+    slot(&mut s, 88, 4, "depth");
+    slot(&mut s, 80, 5, "10 mm");
+    run(&mut s, "body.rename", json!({"body": "Bar (1)", "name": "Offcut"}));
+    run(&mut s, "solid.remove", json!({"bodies": ["Offcut"]}));
+    let part = raised(&mut s, "Bar");
+    is_shown(&s, &[("Bar", part, 100, 16_000)], "the offcut is gone");
+    set(&mut s, "depth", "10 mm");
+    is_shown(&s, &[("Bar", part, 100, 16_000), ("Bar (1)", 0, 0, 1_600)], "cut through");
+    is_said_to_leave(&mut s, "`Bar (1)`");
+}
+
 /// A step made once the piece is in the component finds it there: a hole that is now in the piece is
 /// repeated and mirrored in it, and an edge of it is rounded, as where both pieces were put into the
 /// component by name. Each 4 mm hole takes 40π of the 4000 mm³, and the 2 mm round 40 - 10π.
