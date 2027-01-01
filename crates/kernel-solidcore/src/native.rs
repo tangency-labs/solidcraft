@@ -1077,6 +1077,36 @@ mod tests {
         let _ = placed.record();
         let cached_bytes = encode_native_body(&placed).unwrap();
         assert_eq!(uncached_bytes, cached_bytes, "uncached and materialized offset encodings must match bit-for-bit");
+
+        // A Stop pressed when `LazyMove::record()` is first called must not strip offset
+        // definitions from the cached record (`made`): encoding afterwards must match a clean
+        // placement bit-for-bit.
+        let placed_after_stop = crate::transform_matrix(&body, turn).unwrap();
+        let placed_clean = crate::transform_matrix(&body, turn).unwrap();
+        let _ = stop.within(|| placed_after_stop.record());
+        let bytes_after_stop = encode_native_body(&placed_after_stop).unwrap();
+        let bytes_clean = encode_native_body(&placed_clean).unwrap();
+        assert_eq!(bytes_after_stop, bytes_clean, "stopped LazyMove::record() must keep offset definitions");
+
+        // A non-Stop offset-bound proof error in `moved_strict` falls back to keeping the face's
+        // net alone (just like `moved`) rather than refusing to save the body.
+        let mut bad = body.record().clone();
+        let mut corrupted = false;
+        for f in &mut bad.faces {
+            if let solidcore_record::brep::Surface::Blend { definition } = &f.surface
+                && matches!(definition.as_ref(), solidcore_record::brep::blend::BlendDefinition::Offset(_))
+                && f.nurbs.is_some()
+            {
+                f.nurbs = Some(solidcore_record::brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] }.into());
+                corrupted = true;
+                break;
+            }
+        }
+        assert!(corrupted, "oval shell should have an offset face with a NURBS net");
+        let motion = crate::placement::Rigid::of_matrix(&turn).unwrap();
+        let strict = crate::placement::moved_strict(&bad, &motion).expect("rigid move succeeds").expect("non-Stop proof error falls back to net");
+        let plain = crate::placement::moved(&bad, &motion).expect("plain rigid move succeeds");
+        assert_eq!(strict, plain, "moved_strict must match moved on non-Stop offset-bound proof errors");
     }
 
     #[test]

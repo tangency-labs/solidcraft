@@ -47,6 +47,12 @@ impl std::fmt::Debug for HeldCell {
     }
 }
 
+/// Run `ask` with no stop active over it: not the work's own, not the one over its direct calls of
+/// solidcore-ops ([`crate::watch::under_stop`]), and not its watch.
+pub(crate) fn run_unstopped<T>(ask: impl FnOnce() -> T) -> T {
+    solidcraft_smlib::stop::unstoppable(|| solidcore_ops::cancel::without(|| crate::watch::scoped(None, ask)))
+}
+
 /// What `ask` gives of a held body, for a cell every later user of the body reads: run so that no
 /// stop reaches it: not the work's own, not the one over its direct calls of solidcore-ops
 /// ([`crate::watch::under_stop`]), and not its watch. A kernel that says it was stopped all the
@@ -54,7 +60,7 @@ impl std::fmt::Debug for HeldCell {
 /// left open for the next work: what this work reads of the body meanwhile (its bounds, its edges) is
 /// kept with it, and would be of an empty record.
 fn unstopped<T>(what: &str, ask: impl Fn() -> crate::Result<T>) -> crate::Result<T> {
-    let run = || solidcraft_smlib::stop::unstoppable(|| solidcore_ops::cancel::without(|| crate::watch::scoped(None, &ask)));
+    let run = || run_unstopped(&ask);
     match run() {
         Err(crate::KernelError::Stopped(why)) => {
             log::warn!("{what}: the kernel says it was stopped ({why}), and nothing stops it here; it is asked again");

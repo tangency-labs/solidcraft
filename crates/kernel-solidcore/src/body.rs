@@ -152,7 +152,9 @@ impl LazyMove {
     }
 
     fn record(&self) -> &std::sync::Arc<Brep> {
-        self.made.get_or_init(|| match self.compute_moved() {
+        // Run with no stop active over it: this record is made once and kept for every later
+        // caller, so a Stop in the first caller must not poison the cached offset definitions.
+        self.made.get_or_init(|| match crate::held::run_unstopped(|| self.compute_moved()) {
             Some(r) => std::sync::Arc::new(r),
             None => {
                 log::error!("a lazily placed record could not be moved; it is drawn where its part is");
@@ -164,8 +166,8 @@ impl LazyMove {
     /// The moved record without populating [`Self::made`]: borrows the cached record if it was
     /// already materialized, or computes a temporary moved [`Brep`] for one-shot callers (such as
     /// native serialization) so saving or caching does not permanently retain a copy per placed
-    /// instance. Propagates offset-bound proof failures (for example cancellation or exhausted
-    /// fuel) instead of silently serializing a degraded NURBS-only face.
+    /// instance. Propagates a Stop during offset-bound proof instead of serializing a degraded
+    /// NURBS-only face, while falling back to the net on non-Stop proof failures like [`moved`].
     pub(crate) fn try_record_uncached(&self) -> Result<std::borrow::Cow<'_, Brep>> {
         if let Some(made) = self.made.get() {
             return Ok(std::borrow::Cow::Borrowed(made.as_ref()));
