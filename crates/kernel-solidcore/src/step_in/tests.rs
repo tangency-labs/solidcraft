@@ -16519,10 +16519,11 @@ fn a_part_whose_gap_is_too_wide_for_a_tolerance_still_needs_repair() {
 }
 
 /// #43478: a tilted 9-face STEP block with three sides 0.001 to 0.003 mm wide is healed down to
-/// 6 faces; the first ray of `find_infinite_region` hits near a tiny edge on one face and reads
-/// the inside region, so `SmBrep::Test #8 Bad Infinite Region` used to drop the valid repair and
-/// leave the part refusing cuts. Consulting the clear-ray vote on disagreement keeps the repair,
-/// passes the full check, and lets a 0.6 x 0.6 mm cut succeed.
+/// 6 faces; the first ray of `find_infinite_region` grazes one face and crosses its plane just
+/// outside its domain (`ray_tol + face_tol`), where clamping `uv` onto the boundary edge used to
+/// still classify against the single face and fail `SmBrep::Test #8 Bad Infinite Region`. Snapping
+/// a clamped-UV face hit onto its boundary edge keeps the repair, passes the full check, and lets
+/// a 0.6 x 0.6 mm cut succeed.
 #[test]
 fn a_repaired_tiny_edge_step_part_keeps_its_heal_and_accepts_a_cut() {
     let text = r#"ISO-10303-21;

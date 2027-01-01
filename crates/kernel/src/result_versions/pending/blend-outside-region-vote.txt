@@ -1,1 +1,1 @@
-blend: a body whose outside one ray misread is now decided by several clear rays, so a result refused before can stand (#43478)
+blend: a ray hit clamped onto a face boundary now classifies on that boundary edge or vertex (#43478)
