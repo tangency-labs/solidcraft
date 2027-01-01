@@ -4179,3 +4179,35 @@ fn a_copied_component_has_the_piece_its_transfer_took_along() {
     let there = target.doc.occurrences.iter().find(|o| o.id == placed).unwrap().component;
     assert_eq!(spans(&target, there), [[20_000, 50_000, 0], [60_000, 80_000, 0]], "{pasted}");
 }
+
+/// A component made in another of a bar whose offcut was removed (#46122): in a copy of both, the list
+/// of the transfer names the copied step that cut it off, and a later piece goes along as well.
+#[test]
+fn a_copied_transfer_names_the_copied_step_that_made_the_piece_it_leaves() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"depth","expression":"5 mm"}));
+    let outer = component(&mut s, "Outer");
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":100,"width":20,"height":10,"body_name":"Bar"}));
+    let slot = |x: i32, length: u32, height: &str| {
+        let corner = [x, -5, 0];
+        json!({"corner":corner,"length":length,"width":30,"height":height,"operation":"cut","targets":["Bar"]})
+    };
+    run(&mut s, "solid.box", slot(80, 5, "10 mm"));
+    run(&mut s, "solid.remove", json!({"bodies":["Bar (1)"]}));
+    run(&mut s, "solid.box", slot(40, 10, "depth"));
+    run(&mut s, "component.from_bodies", json!({"bodies":["Bar"]}));
+    copy(&mut s, outer);
+    run(&mut s, "parameters.change", json!({"name":"depth","expression":"10 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let (state, steps) = (s.model.state(), &s.doc.features);
+    let mut inner = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let solidcraft_doc::FeatureKind::BodyTransfer { to, pieces_left: Some(left), .. } = &step.kind else { continue };
+        // The bar, the cut, the Remove and the slot are the four steps before it.
+        let [solidcraft_doc::PieceLeft::Piece { split_by, used_up: true, .. }] = left.as_slice() else { panic!("{left:?}") };
+        assert_eq!(*split_by, steps[i - 3].id);
+        assert_eq!(state.bodies.iter().filter(|b| b.component == *to).count(), 2, "both pieces");
+        inner.push(*to);
+    }
+    assert!(inner.len() == 2 && inner[0] != inner[1], "{inner:?}");
+}

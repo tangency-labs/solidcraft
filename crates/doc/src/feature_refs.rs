@@ -468,6 +468,14 @@ impl FeatureKind {
         if let Some(axis) = self.turning_axis_mut() {
             axis.remap_owner(ids);
         }
+        // Nor is a transfer built from the steps that made the pieces it leaves.
+        for piece in self.pieces_left_mut() {
+            if let crate::PieceLeft::Piece { split_by, .. } = piece
+                && let Some(n) = ids.get(split_by)
+            {
+                *split_by = *n;
+            }
+        }
     }
 
     /// Point references to bodies (by name) at their copies.
@@ -479,13 +487,18 @@ impl FeatureKind {
                 *name = BodyName(n.clone());
             }
         });
-        // The pieces a transfer leaves are not bodies it works on, so the walk does not list them.
-        if let FeatureKind::BodyTransfer { pieces_left: Some(left), .. } = self {
-            for name in left {
-                if let Some(n) = bodies.get(name.as_str()) {
-                    name.clone_from(n);
-                }
+        for piece in self.pieces_left_mut() {
+            if let Some(n) = bodies.get(piece.body()) {
+                piece.body_mut().clone_from(n);
             }
+        }
+    }
+
+    /// The pieces a transfer leaves. It does not work on them, so the walk does not list them.
+    fn pieces_left_mut(&mut self) -> &mut [crate::PieceLeft] {
+        match self {
+            FeatureKind::BodyTransfer { pieces_left: Some(left), .. } => left,
+            _ => &mut [],
         }
     }
 }

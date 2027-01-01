@@ -2699,25 +2699,38 @@ fn kept_measurements_go_with_a_bodys_history_into_another_frame() {
     }
 }
 
+/// A bar of `length` x 20 x 10 mm, and a parameter `depth`.
+fn bar(length: u32, depth: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "depth", "expression": depth}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": length, "width": 20, "height": 10, "body_name": "Bar"}));
+    s
+}
+
+/// A slot across the bar: `length` long from `x`, and `height` up from the underside.
+fn slot(s: &mut Session, x: i32, length: u32, height: &str) {
+    let corner = [x, -5, 0];
+    let slot = json!({"corner": corner, "length": length, "width": 30, "height": height, "operation": "cut", "targets": ["Bar"], "name": "Slot"});
+    run(s, "solid.box", slot);
+}
+
+fn set(s: &mut Session, name: &str, value: &str) {
+    run(s, "parameters.change", json!({"name": name, "expression": value}));
+}
+
 /// A bar of 60 x 20 x 10 mm with a slot 10 mm wide at x = 30 to 40, `depth` deep, put into a
 /// component by Create Components from Bodies, or by the Combine with New Component that cuts the
 /// slot, and moved up by 100 mm (#46122). Returned with the component.
 fn raised_bar(combined: bool, depth: &str) -> (Session, u64) {
-    let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "depth", "expression": depth}));
-    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10, "body_name": "Bar"}));
-    let slot = json!({"corner": [30, -5, "10 - depth"], "length": 10, "width": 30, "height": "depth", "name": "Slot"});
-    let mut slot = slot.as_object().unwrap().clone();
-    let component = if combined {
-        slot.extend([("operation".into(), "new".into()), ("body_name".into(), "Tool".into())]);
-        run(&mut s, "solid.box", slot.into());
-        let combine = json!({"target": "Bar", "tools": ["Tool"], "operation": "cut", "new_component": true, "component_name": "Part"});
-        run(&mut s, "solid.combine", combine)["component"].as_u64().unwrap()
-    } else {
-        slot.extend([("operation".into(), "cut".into()), ("targets".into(), json!(["Bar"]))]);
-        run(&mut s, "solid.box", slot.into());
-        run(&mut s, "component.from_bodies", json!({"bodies": ["Bar"]}))["components"][0]["component"].as_u64().unwrap()
-    };
+    let mut s = bar(60, depth);
+    if !combined {
+        slot(&mut s, 30, 10, "depth");
+        let component = raised(&mut s, "Bar");
+        return (s, component);
+    }
+    run(&mut s, "solid.box", json!({"corner": [30, -5, 0], "length": 10, "width": 30, "height": "depth", "body_name": "Tool"}));
+    let combine = json!({"target": "Bar", "tools": ["Tool"], "operation": "cut", "new_component": true, "component_name": "Part"});
+    let component = run(&mut s, "solid.combine", combine)["component"].as_u64().unwrap();
     raise(&mut s, component);
     (s, component)
 }
@@ -2774,9 +2787,10 @@ fn transfer_id(s: &Session) -> u64 {
     s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })).unwrap().id
 }
 
+/// The names of the pieces that the first transfer leaves.
 fn pieces_left(s: &Session) -> Option<Vec<String>> {
     let FeatureKind::BodyTransfer { pieces_left, .. } = &s.doc.feature(transfer_id(s)).unwrap().kind else { panic!("a transfer") };
-    pieces_left.clone()
+    pieces_left.as_ref().map(|left| left.iter().map(|piece| piece.body().to_string()).collect())
 }
 
 /// What the timeline says of step `feature` beside its warning. Both commands that read it say the same.
@@ -2787,6 +2801,14 @@ fn note(s: &mut Session, feature: u64) -> Option<String> {
     let row = rows.iter().find(|row| row["id"] == json!(feature)).unwrap();
     assert_eq!(one["note"].as_str(), row["note"].as_str(), "{one} {row}");
     one["note"].as_str().map(str::to_string)
+}
+
+/// The first transfer says that it left these bodies, as information and not as a warning.
+fn is_said_to_leave(s: &mut Session, left: &str) {
+    let step = transfer_id(s);
+    assert_eq!(s.model.result(step).unwrap().warning, None);
+    let said = note(s, step).unwrap();
+    assert!(said.starts_with(&format!("pieces of the moved bodies left where they were: {left}. ")), "{said}");
 }
 
 /// The two scripts of #46122: made deeper, the slot cuts the bar into 30 x 20 x 10 = 6000 and
@@ -2800,7 +2822,7 @@ fn a_piece_split_off_later_goes_into_the_component_too() {
         let both = [("Bar", part, 100, 6_000), ("Bar (1)", part, 100, 4_000)];
         is_shown(&s, &whole, "as made");
         assert_eq!(pieces_left(&s), Some(Vec::new()));
-        run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
+        set(&mut s, "depth", "10 mm");
         is_shown(&s, &both, "made deeper");
         let properties = run(&mut s, "component.properties", json!({"component": part}));
         let volume = properties["total"]["volume_mm3"].as_f64().unwrap();
@@ -2808,7 +2830,7 @@ fn a_piece_split_off_later_goes_into_the_component_too() {
         is_shown(&reopened(&s), &both, "saved and opened");
         let step = transfer_id(&s);
         assert_eq!((s.model.result(step).unwrap().warning.clone(), note(&mut s, step)), (None, None));
-        run(&mut s, "parameters.change", json!({"name": "depth", "expression": "5 mm"}));
+        set(&mut s, "depth", "5 mm");
         is_shown(&s, &whole, "made shallow again");
         run(&mut s, "edit.undo", json!({}));
         is_shown(&s, &both, "undone");
@@ -2827,9 +2849,9 @@ fn a_piece_that_a_join_keeps_apart_later_goes_into_the_component_too() {
     let part = raised(&mut s, "Block");
     for _ in 0..2 {
         is_shown(&s, &[("Block", part, 100, 12_000)], "side by side");
-        run(&mut s, "parameters.change", json!({"name": "along", "expression": "20 mm"}));
+        set(&mut s, "along", "20 mm");
         is_shown(&s, &[("Block", part, 100, 8_000), ("Block (1)", part, 100, 4_000)], "edge to edge");
-        run(&mut s, "parameters.change", json!({"name": "along", "expression": "10 mm"}));
+        set(&mut s, "along", "10 mm");
     }
 }
 
@@ -2838,11 +2860,8 @@ fn a_piece_that_a_join_keeps_apart_later_goes_into_the_component_too() {
 #[test]
 fn a_piece_left_out_of_a_component_on_purpose_stays_out() {
     for command in ["component.from_bodies", "component.move_bodies"] {
-        let mut s = Session::default();
-        run(&mut s, "parameters.add", json!({"name": "depth", "expression": "10 mm"}));
-        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10, "body_name": "Bar"}));
-        let slot = json!({"corner": [30, -5, "10 - depth"], "length": 10, "width": 30, "height": "depth", "operation": "cut", "targets": ["Bar"]});
-        run(&mut s, "solid.box", slot);
+        let mut s = bar(60, "10 mm");
+        slot(&mut s, 30, 10, "depth");
         let part = if command == "component.from_bodies" {
             run(&mut s, command, json!({"bodies": ["Bar"]}))["components"][0]["component"].as_u64().unwrap()
         } else {
@@ -2854,9 +2873,9 @@ fn a_piece_left_out_of_a_component_on_purpose_stays_out() {
         let apart = [("Bar", part, 0, 6_000), ("Bar (1)", 0, 0, 4_000)];
         is_shown(&s, &apart, command);
         assert_eq!(pieces_left(&s), Some(vec!["Bar (1)".to_string()]), "{command}");
-        run(&mut s, "parameters.change", json!({"name": "depth", "expression": "5 mm"}));
+        set(&mut s, "depth", "5 mm");
         is_shown(&s, &[("Bar", part, 0, 11_000)], command);
-        run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
+        set(&mut s, "depth", "10 mm");
         is_shown(&s, &apart, command);
         is_shown(&reopened(&s), &apart, command);
         assert_eq!(note(&mut s, step), None, "{command}: it was meant");
@@ -2869,132 +2888,252 @@ fn a_piece_left_out_of_a_component_on_purpose_stays_out() {
     }
 }
 
+/// A bar of 100 x 20 x 10 mm with a slot 5 mm deep at x = 70 to 80, which `command` then leaves in
+/// two bodies.
+fn bar_apart(command: &str, params: Value) -> Session {
+    let mut s = bar(100, "5 mm");
+    slot(&mut s, 70, 10, "depth");
+    run(&mut s, command, params);
+    s
+}
+
+fn halved_bar() -> Session {
+    bar_apart("solid.split_body", json!({"body": "Bar", "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}))
+}
+
+/// A component made of one half of a bar that Split Body halved has only that. With the slot in the
+/// other half cut through, the two pieces of that one stay, 4000 mm³ each, and the step names them.
+#[test]
+fn the_other_half_of_a_split_body_stays_out() {
+    let mut s = halved_bar();
+    let part = raised(&mut s, "Bar");
+    is_shown(&s, &[("Bar", part, 100, 10_000), ("Bar (1)", 0, 0, 9_000)], "halved");
+    assert_eq!(pieces_left(&s), Some(vec!["Bar (1)".to_string()]));
+    let step = transfer_id(&s);
+    assert_eq!(note(&mut s, step), None, "it was meant");
+    set(&mut s, "depth", "10 mm");
+    is_shown(&s, &[("Bar", part, 100, 10_000), ("Bar (1)", 0, 0, 4_000), ("Bar (1)'", 0, 0, 4_000)], "cut through");
+    is_said_to_leave(&mut s, "`Bar (1)`, `Bar (1)'`");
+}
+
+/// Nor does a component made of each half take a piece of the other, which the next step moves.
+#[test]
+fn each_half_of_a_split_body_goes_into_its_own_component() {
+    let mut s = halved_bar();
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Bar", "Bar (1)"]}));
+    let [one, two] = [0_usize, 1].map(|i| made["components"][i]["component"].as_u64().unwrap());
+    is_shown(&s, &[("Bar", one, 0, 10_000), ("Bar (1)", two, 0, 9_000)], "halved");
+    set(&mut s, "depth", "10 mm");
+    is_shown(&s, &[("Bar", one, 0, 10_000), ("Bar (1)", two, 0, 4_000), ("Bar (1)'", 0, 0, 4_000)], "cut through");
+}
+
+/// What a cut keeps of the material it removes, from x = 60 on, is no part of the bar either.
+#[test]
+fn the_material_a_cut_kept_stays_out() {
+    let cut = json!({"corner": [60, -5, -5], "length": 50, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "keep_removed": true});
+    let mut s = bar_apart("solid.box", cut);
+    let part = raised(&mut s, "Bar");
+    is_shown(&s, &[("Bar", part, 100, 12_000), ("Body1", 0, 0, 7_000)], "cut off");
+    assert_eq!(pieces_left(&s), Some(vec!["Body1".to_string()]));
+    set(&mut s, "depth", "10 mm");
+    is_shown(&s, &[("Bar", part, 100, 12_000), ("Bar (1)", 0, 0, 4_000), ("Body1", 0, 0, 2_000)], "cut through");
+    is_said_to_leave(&mut s, "`Bar (1)`, `Body1`");
+}
+
 /// The copies a pattern makes of a body with a cut are numbered after it and are no pieces of it: a
 /// leg of 20 x 20 x 10 - 5 x 5 x 10 = 3750 mm³ put into a component takes no other leg along, nor one
-/// that the pattern makes later. A model saved by 0.80.0 counts the copies as pieces, and is read
-/// without that.
+/// that the pattern makes later. Nor does the larger part of a leg cut in two, 2000 of 3000 mm³, and
+/// the copies of its smaller part are pieces of those legs. A model saved by 0.80.0 counts all these
+/// as pieces of the first leg, and is read without that.
 #[test]
 fn the_copies_of_a_body_are_not_its_pieces() {
-    for older in [false, true] {
+    for (through, older) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("cut in two: {through}, older: {older}");
         let mut s = Session::default();
         run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": "none"}));
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "name": "Block", "body_name": "Leg"}));
-        let bore = json!({"corner": [5, 5, 0], "length": 5, "width": 5, "height": 10, "operation": "cut", "targets": ["Leg"], "name": "Bore"});
-        run(&mut s, "solid.box", bore);
-        let pattern = json!({"features": ["Block", "Bore"], "count1": "n", "spacing1": 40, "dir1": [1, 0, 0]});
+        let (corner, width) = if through { ([5, -5, 0], 30) } else { ([5, 5, 0], 5) };
+        let cut = json!({"corner": corner, "length": 5, "width": width, "height": 10, "operation": "cut", "targets": ["Leg"], "name": "Cut"});
+        let cut = run(&mut s, "solid.box", cut)["feature"].as_u64().unwrap();
+        let pattern = json!({"features": ["Block", "Cut"], "count1": "n", "spacing1": 40, "dir1": [1, 0, 0]});
         let pattern = run(&mut s, "solid.pattern.rectangular", pattern)["feature"].as_u64().unwrap();
         if older {
+            let record = |step: u64, pieces: &[&str]| json!([step, {"cut_split": [["Leg", pieces]]}]);
+            let records = if through {
+                vec![record(cut, &["Leg", "Leg (1)"]), record(pattern, &["Leg", "Leg (2)", "Leg (2) (1)"])]
+            } else {
+                vec![record(pattern, &["Leg", "Leg (2)"])]
+            };
             let mut saved = s.model.saved(&s.doc).unwrap();
-            saved.records["feature_notes"] = json!([[pattern, {"cut_split": [["Leg", ["Leg", "Leg (2)"]]]}]]);
             for state in saved.records["states"].as_array_mut().unwrap() {
-                state["feature_notes"] = json!([[0, 1]]);
+                state["feature_notes"] = json!([[0, records.len()]]);
             }
+            saved.records["feature_notes"] = json!(records);
             s = Session::opened((*s.doc).clone(), Some(&saved));
             assert_eq!(s.model.last_recomputed, 0, "taken from the file");
         }
-        assert_eq!(note(&mut s, pattern), None, "older: {older}");
+        assert_eq!(note(&mut s, pattern), None, "{what}");
         let part = raised(&mut s, "Leg");
-        assert_eq!(pieces_left(&s), Some(Vec::new()), "older: {older}");
-        let two = [("Leg", part, 100, 3_750), ("Leg (2)", 0, 0, 3_750)];
-        is_shown(&s, &two, "two legs");
-        run(&mut s, "parameters.change", json!({"name": "n", "expression": "3"}));
-        is_shown(&s, &[two[0], two[1], ("Leg (3)", 0, 0, 3_750)], "three legs");
+        assert_eq!(pieces_left(&s).unwrap(), if through { vec!["Leg (1)"] } else { Vec::new() }, "{what}");
+        let (each, rest) = if through { (2_000, 1_000) } else { (3_750, 0) };
+        let mut legs = vec![("Leg", part, 100, each), ("Leg (1)", 0, 0, rest), ("Leg (2)", 0, 0, each), ("Leg (2) (1)", 0, 0, rest)];
+        let there = |legs: &[(&'static str, u64, i64, i64)]| legs.iter().copied().filter(|leg| leg.3 > 0).collect::<Vec<_>>();
+        is_shown(&s, &there(&legs), &what);
+        set(&mut s, "n", "3");
+        legs.extend([("Leg (3)", 0, 0, each), ("Leg (3) (1)", 0, 0, rest)]);
+        is_shown(&s, &there(&legs), &what);
         let step = transfer_id(&s);
-        assert_eq!(note(&mut s, step), None, "older: {older}");
+        assert_eq!(note(&mut s, step), None, "{what}");
     }
 }
 
-/// A component made of one piece of a bar: when a cut then leaves more pieces, their names are handed
-/// out anew, and which of them was part of the piece that was moved isn't known. All that the
-/// component did not get stay where they are, and the step names them.
-///
-/// Two slots through a bar of 100 x 20 x 10 mm leave it in three: with a third at x = 70 to 75, the
-/// piece at x = 25 to 45 changes from `Bar (2)` to `Bar (3)`. And where one slot goes through the
-/// bar, a slot before it cut through as well makes the piece at x = 70 to 100 `Bar (2)`, which was
-/// `Bar (1)`.
+/// A pattern or mirror that joins its copies leaves one that no longer reaches the body as a body of
+/// its own. It is another leg and no piece, whether or not the legs have a hole. It was part of what
+/// was moved, though, so the step names it. Two legs of 40 x 20 x 10 mm in one become two of 10.
+#[test]
+fn a_joined_copy_that_comes_apart_later_stays_and_is_named() {
+    let pattern = |features: &[&str]| json!({"features": features, "count1": 2, "spacing1": 20, "dir1": [1, 0, 0], "join": true});
+    let mirror = json!({"bodies": ["Leg"], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}, "combine": true});
+    for (command, params, each) in [
+        ("solid.pattern.rectangular", pattern(&["Block"]), 2_000),
+        ("solid.pattern.rectangular", pattern(&["Block", "Bore"]), 1_750),
+        ("solid.mirror", mirror, 2_000),
+    ] {
+        let what = format!("{command} {params}");
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "long", "expression": "20 mm"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": "long", "width": 20, "height": 10, "name": "Block", "body_name": "Leg"}));
+        if each == 1_750 {
+            let bore = json!({"corner": [2, 5, 0], "length": 5, "width": 5, "height": 10, "operation": "cut", "targets": ["Leg"], "name": "Bore"});
+            run(&mut s, "solid.box", bore);
+        }
+        run(&mut s, command, params);
+        let copier = s.doc.features.last().unwrap().id;
+        let part = raised(&mut s, "Leg");
+        is_shown(&s, &[("Leg", part, 100, 4_000 + 2 * each)], &what);
+        assert_eq!(pieces_left(&s), Some(Vec::new()), "{what}");
+        set(&mut s, "long", "10 mm");
+        is_shown(&s, &[("Leg", part, 100, each), ("Leg (2)", 0, 0, each)], &what);
+        assert_eq!(note(&mut s, copier), None, "no cut split the leg: {what}");
+        is_said_to_leave(&mut s, "`Leg (2)`");
+    }
+}
+
+/// Where only a copy was left, joined or not, a piece of the leg itself goes along: 1000 of 3000 mm³.
+#[test]
+fn a_piece_goes_along_where_only_a_copy_was_left() {
+    for join in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "depth", "expression": "5 mm"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "name": "Block", "body_name": "Leg"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Block"], "count1": 2, "spacing1": 40, "dir1": [1, 0, 0], "join": join}));
+        let slot = json!({"corner": [5, -5, 0], "length": 5, "width": 30, "height": "depth", "operation": "cut", "targets": ["Leg"]});
+        run(&mut s, "solid.box", slot);
+        let part = raised(&mut s, "Leg");
+        is_shown(&s, &[("Leg", part, 100, 3_500), ("Leg (2)", 0, 0, 4_000)], "two legs");
+        set(&mut s, "depth", "10 mm");
+        is_shown(&s, &[("Leg", part, 100, 2_000), ("Leg (1)", part, 100, 1_000), ("Leg (2)", 0, 0, 4_000)], "cut through");
+        let step = transfer_id(&s);
+        assert_eq!(note(&mut s, step), None, "joined: {join}");
+    }
+}
+
+/// What a slot repeated with a boss leaves of the bar is pieces, and no copies, also where the
+/// pattern joins its copies.
+#[test]
+fn a_slot_repeated_with_join_still_splits_the_bar() {
+    let mut s = bar(100, "5 mm");
+    slot(&mut s, 20, 5, "10 mm");
+    let boss = json!({"corner": [30, 5, 10], "length": 4, "width": 4, "height": 4, "operation": "join", "targets": ["Bar"], "name": "Boss"});
+    run(&mut s, "solid.box", boss);
+    let pattern = json!({"features": ["Slot", "Boss"], "count1": 3, "spacing1": 25, "dir1": [1, 0, 0], "join": true});
+    let pattern = run(&mut s, "solid.pattern.rectangular", pattern)["feature"].as_u64().unwrap();
+    let said = note(&mut s, pattern).unwrap();
+    assert!(said.contains("the cut split `Bar` into 5 bodies"), "{said}");
+}
+
+/// A component made of one piece of a bar: when a cut then leaves other pieces, their names are
+/// handed out anew, and which of them was part of the piece that was moved isn't known. All that the
+/// component did not get stay where they are, and the step names them. In a bar of 100 x 20 x 10 mm:
+/// - two slots leave three pieces. With a third at x = 70 to 75, the piece at x = 25 to 45 changes
+///   from `Bar (2)` to `Bar (3)`;
+/// - a slot before the one that goes through is cut through as well. The piece at x = 70 to 100 is
+///   `Bar (2)` then, which was `Bar (1)`;
+/// - one slot is made shallow and the other cut through. `Bar (1)` is at x = 70 to 100 then, which
+///   was at x = 0 to 20.
 #[test]
 fn a_new_piece_of_a_body_already_in_pieces_stays_and_is_named() {
-    let slot = |x: i32, length: u32, height: &str, name: &str| {
-        let corner = [x, -5, 0];
-        json!({"corner": corner, "length": length, "width": 30, "height": height, "operation": "cut", "targets": ["Bar"], "name": name})
-    };
-    let bar = json!({"corner": [0, 0, 0], "length": 100, "width": 20, "height": 10, "body_name": "Bar"});
-    for patterned in [true, false] {
-        let mut s = Session::default();
-        let value = if patterned { json!({"name": "v", "expression": "2", "unit": "none"}) } else { json!({"name": "v", "expression": "5 mm"}) };
-        run(&mut s, "parameters.add", value);
-        run(&mut s, "solid.box", bar.clone());
-        let (before, left, more, after): (&[(&str, i64)], &[&str], _, &[(&str, i64)]) = if patterned {
-            run(&mut s, "solid.box", slot(20, 5, "10 mm", "Slot"));
-            run(&mut s, "solid.pattern.rectangular", json!({"features": ["Slot"], "count1": "v", "spacing1": 25, "dir1": [1, 0, 0]}));
-            (
-                &[("Bar", 10_000), ("Bar (1)", 4_000), ("Bar (2)", 4_000)],
-                &["Bar (1)", "Bar (2)"],
-                "3",
-                &[("Bar", 4_000), ("Bar (1)", 4_000), ("Bar (2)", 5_000), ("Bar (3)", 4_000)],
-            )
+    type Bodies = &'static [(&'static str, i64)];
+    let cases: [(&str, Bodies, Bodies); 3] = [
+        (
+            "repeated",
+            &[("Bar", 10_000), ("Bar (1)", 4_000), ("Bar (2)", 4_000)],
+            &[("Bar", 4_000), ("Bar (1)", 4_000), ("Bar (2)", 5_000), ("Bar (3)", 4_000)],
+        ),
+        ("deeper", &[("Bar", 11_500), ("Bar (1)", 6_000)], &[("Bar", 7_000), ("Bar (1)", 4_000), ("Bar (2)", 6_000)]),
+        ("the other", &[("Bar", 14_000), ("Bar (1)", 4_000)], &[("Bar", 11_500), ("Bar (1)", 6_000)]),
+    ];
+    for (case, before, after) in cases {
+        let mut s = bar(100, "5 mm");
+        let (name, more) = if case == "repeated" { ("n", "3") } else { ("depth", "10 mm") };
+        if case == "repeated" {
+            run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": "none"}));
+            slot(&mut s, 20, 5, "10 mm");
+            run(&mut s, "solid.pattern.rectangular", json!({"features": ["Slot"], "count1": "n", "spacing1": 25, "dir1": [1, 0, 0]}));
         } else {
-            run(&mut s, "solid.box", slot(20, 5, "v", "Early"));
-            run(&mut s, "solid.box", slot(60, 10, "10 mm", "Late"));
-            (&[("Bar", 11_500), ("Bar (1)", 6_000)], &["Bar (1)"], "10 mm", &[("Bar", 7_000), ("Bar (1)", 4_000), ("Bar (2)", 6_000)])
-        };
+            let (early, late) = if case == "deeper" { ("depth", "10 mm") } else { ("15 mm - depth", "depth") };
+            slot(&mut s, 20, 5, early);
+            slot(&mut s, 60, 10, late);
+        }
         let part = raised(&mut s, "Bar");
         let step = transfer_id(&s);
         // The piece that has the bar's name is in the component, and the others where they were.
-        let stand = |bodies: &[(&'static str, i64)]| -> Vec<(&str, u64, i64, i64)> {
+        let stand = |bodies: Bodies| -> Vec<(&str, u64, i64, i64)> {
             bodies.iter().map(|(name, volume)| if *name == "Bar" { (*name, part, 100, *volume) } else { (*name, 0, 0, *volume) }).collect()
         };
-        is_shown(&s, &stand(before), "as made");
-        assert_eq!(pieces_left(&s).unwrap(), left);
-        assert_eq!(note(&mut s, step), None, "these were left on purpose");
+        let others = |bodies: Bodies| -> Vec<&str> { bodies.iter().map(|(name, _)| *name).filter(|name| *name != "Bar").collect() };
+        is_shown(&s, &stand(before), case);
+        assert_eq!(pieces_left(&s).unwrap(), others(before), "{case}");
+        assert_eq!(note(&mut s, step), None, "{case}: these were left on purpose");
 
-        run(&mut s, "parameters.change", json!({"name": "v", "expression": more}));
-        is_shown(&s, &stand(after), "with one piece more");
-        is_shown(&reopened(&s), &stand(after), "saved and opened");
-        assert_eq!(s.model.result(step).unwrap().warning, None);
-        let said = note(&mut s, step).unwrap();
-        let others: Vec<&str> = after.iter().map(|(name, _)| *name).filter(|name| *name != "Bar").collect();
-        assert!(said.starts_with("pieces of the moved bodies left where they were: "), "{said}");
-        assert!(others.iter().all(|name| said.contains(&format!("`{name}`"))) && !said.contains("`Bar`"), "{said}");
+        set(&mut s, name, more);
+        is_shown(&s, &stand(after), case);
+        is_shown(&reopened(&s), &stand(after), case);
+        let others = others(after);
+        is_said_to_leave(&mut s, &others.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", "));
 
-        // What the step says to do: one more goes along, and the others are left on purpose.
+        // What the step says to do: one goes along, and the others are left on purpose.
         let (one, rest) = others.split_last().unwrap();
         run(&mut s, "timeline.edit", json!({"feature": step, "set": {"bodies": ["Bar", one], "pieces_left": rest}}));
         let moved = stand(after).into_iter().map(|b| if b.0 == *one { (b.0, part, 100, b.3) } else { b });
-        is_shown(&s, &moved.collect::<Vec<_>>(), "with the edit the step names");
-        assert_eq!(note(&mut s, step), None);
+        is_shown(&s, &moved.collect::<Vec<_>>(), case);
+        assert_eq!(note(&mut s, step), None, "{case}");
     }
 }
 
-/// A piece that a step between used up, before a component was made of the bar, comes back where it
-/// was when that step is switched off: it was not part of what was moved. So does one of a bar that
-/// a Combine cut, which uses up its tool and leaves as many bodies as there were. A model saved by
-/// 0.80.0 has no record that this Combine cut the bar in two.
+/// A piece cut off a bar and used up, by a Remove or a Join, before a component was made of the bar
+/// was not part of what was moved: with that step switched off it comes back where it was. What a
+/// later slot splits off the bar was, and goes along: 2000 of 5000 mm³. So with a Combine, which uses
+/// up its tool and leaves as many bodies as there were. A model saved by 0.80.0 has no record that
+/// this Combine cut the bar in two.
 #[test]
-fn a_piece_used_up_before_the_component_was_made_comes_back_where_it_was() {
+fn a_piece_used_up_before_the_component_was_made_keeps_none_back() {
     for (joined, combined, older) in [(false, false, false), (true, false, false), (false, true, false), (false, true, true)] {
         let what = format!("joined: {joined}, combined: {combined}, older: {older}");
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10, "body_name": "Bar"}));
-        let mut slot = json!({"corner": [30, -5, 0], "length": 10, "width": 30, "height": 10});
+        let mut s = bar(60, "5 mm");
         if combined {
-            slot["body_name"] = json!("Tool");
-            run(&mut s, "solid.box", slot);
-            let cut = run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Tool"], "operation": "cut", "name": "Cut"}));
+            run(&mut s, "solid.box", json!({"corner": [30, -5, 0], "length": 10, "width": 30, "height": 10, "body_name": "Tool"}));
+            let cut = run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Tool"], "operation": "cut"}));
             let cut = cut["feature"].as_u64().unwrap();
             assert!(note(&mut s, cut).unwrap().contains("split `Bar` into 2 bodies"), "{what}");
         } else {
-            slot["operation"] = json!("cut");
-            slot["targets"] = json!(["Bar"]);
-            run(&mut s, "solid.box", slot);
+            slot(&mut s, 30, 10, "10 mm");
         }
         // (the block the piece is joined to: 4000 mm³ of its own)
-        let (mut before, mut after) = (Vec::new(), vec![("Bar (1)", 0, 0, 4_000)]);
+        let stop = |volume: i64| joined.then_some(("Stop", 0, 0, volume));
         if joined {
             run(&mut s, "solid.box", json!({"corner": [60, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Stop"}));
             run(&mut s, "solid.combine", json!({"target": "Stop", "tools": ["Bar (1)"], "operation": "join", "name": "Use up"}));
-            before.push(("Stop", 0, 0, 8_000));
-            after.push(("Stop", 0, 0, 4_000));
         } else {
             run(&mut s, "solid.remove", json!({"bodies": ["Bar (1)"], "name": "Use up"}));
         }
@@ -3007,13 +3146,17 @@ fn a_piece_used_up_before_the_component_was_made_comes_back_where_it_was() {
             s = Session::opened((*s.doc).clone(), Some(&saved));
             assert_eq!(s.model.last_recomputed, 0, "taken from the file");
         }
+        slot(&mut s, 10, 5, "depth");
         let part = raised(&mut s, "Bar");
         assert_eq!(pieces_left(&s), Some(vec!["Bar (1)".to_string()]), "{what}");
-        before.insert(0, ("Bar", part, 100, 6_000));
-        after.insert(0, ("Bar", part, 100, 6_000));
-        is_shown(&s, &before, &what);
+        let expect = |s: &Session, bodies: &[(&'static str, u64, i64, i64)], volume: i64| {
+            is_shown(s, &bodies.iter().copied().chain(stop(volume)).collect::<Vec<_>>(), &what);
+        };
+        expect(&s, &[("Bar", part, 100, 5_500)], 8_000);
+        set(&mut s, "depth", "10 mm");
+        expect(&s, &[("Bar", part, 100, 3_000), ("Bar (1)", part, 100, 2_000)], 8_000);
         run(&mut s, "timeline.suppress", json!({"feature": "Use up", "suppressed": true}));
-        is_shown(&s, &after, &what);
+        expect(&s, &[("Bar", part, 100, 3_000), ("Bar (1)", 0, 0, 4_000), ("Bar (2)", part, 100, 2_000)], 4_000);
         let step = transfer_id(&s);
         assert_eq!(note(&mut s, step), None, "{what}");
     }
@@ -3033,21 +3176,14 @@ fn a_step_made_later_finds_the_piece_in_the_component() {
     for (command, params, taken) in steps {
         for named in [true, false] {
             let what = format!("{command}, both pieces named: {named}");
-            let mut s = Session::default();
-            let depth = if named { "10 mm" } else { "5 mm" };
-            run(&mut s, "parameters.add", json!({"name": "depth", "expression": depth}));
-            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10, "body_name": "Bar"}));
-            let slot =
-                json!({"corner": [30, -5, "10 - depth"], "length": 10, "width": 30, "height": "depth", "operation": "cut", "targets": ["Bar"]});
-            run(&mut s, "solid.box", slot);
+            let mut s = bar(60, if named { "10 mm" } else { "5 mm" });
+            slot(&mut s, 30, 10, "depth");
             run(&mut s, "solid.hole", json!({"position": [50, 5, 10], "direction": [0, 0, -1], "diameter": 4, "name": "Hole"}));
             let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
             let bodies = if named { json!(["Bar", "Bar (1)"]) } else { json!(["Bar"]) };
             run(&mut s, "component.move_bodies", json!({"bodies": bodies, "component": part}));
             raise(&mut s, part);
-            if !named {
-                run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
-            }
+            set(&mut s, "depth", "10 mm");
             run(&mut s, command, params.clone());
             for r in &s.model.results {
                 assert!(r.error.is_none(), "{what}, {}: {:?}", r.name, r.error);
@@ -3073,7 +3209,7 @@ fn a_saved_transfer_says_which_piece_it_leaves() {
     assert!(!s.doc.to_json().contains("pieces_left"));
     let mut s = reopened(&s);
     assert_eq!(note(&mut s, step), None, "there is no piece yet");
-    run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
+    set(&mut s, "depth", "10 mm");
     let apart = [("Bar", part, 100, 6_000), ("Bar (1)", 0, 0, 4_000)];
     is_shown(&s, &apart, "made deeper");
     for opened in [false, true] {
@@ -3081,9 +3217,8 @@ fn a_saved_transfer_says_which_piece_it_leaves() {
             s = reopened(&s);
         }
         is_shown(&s, &apart, "nothing is moved");
-        assert_eq!(s.model.result(step).unwrap().warning, None, "a check for warnings passes as before");
+        is_said_to_leave(&mut s, "`Bar (1)`");
         let said = note(&mut s, step).unwrap();
-        assert!(said.starts_with("pieces of the moved bodies left where they were: `Bar (1)`. "), "{said}");
         assert!(said.contains("set its `pieces_left` to [] to take them, or to their names to keep them there"), "{said}");
     }
     let both = [("Bar", part, 100, 6_000), ("Bar (1)", part, 100, 4_000)];

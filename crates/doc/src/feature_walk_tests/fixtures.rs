@@ -121,7 +121,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         (
             "body_transfer",
-            json!({"type": "body_transfer", "bodies": ["B"], "from": 0, "to": 1, "transform": [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]], "pieces_left": ["B"]}),
+            json!({"type": "body_transfer", "bodies": ["B"], "from": 0, "to": 1, "transform": [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]], "pieces_left": ["B", {"body": "B", "split_by": 1}]}),
         ),
         ("sketch", json!({"type": "sketch", "plane": plane("sketch"), "sketch": sk.clone()})),
         ("sketch_along_path", json!({"type": "sketch", "plane": along("sketch"), "sketch": sk})),

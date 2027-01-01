@@ -1842,14 +1842,13 @@ pub enum FeatureKind {
         from: u64,
         to: u64,
         transform: crate::Mat,
-        /// The pieces split off `bodies` that were there when the transfer was made, in the model
-        /// or used up by a step between: they stay where they are. Empty for bodies moved whole: a
-        /// piece split off them since (a slot made deeper cuts a bar in two) was part of what was
-        /// moved, and goes along (#46122). Plain names: the transfer does not work on these bodies.
-        /// `None` in a design saved before this was kept: pieces stay behind, as they did
-        /// ([`crate::pieces_left_notes`]).
+        /// What had been taken off `bodies` when the transfer was made: it stays where it is. Empty
+        /// for bodies moved whole: a piece split off them since (a slot made deeper cuts a bar in
+        /// two) was part of what was moved, and goes along (#46122). The transfer does not work on
+        /// these bodies, so they are no references. `None` in a design saved before this was kept:
+        /// pieces stay behind, as they did ([`crate::pieces_left_notes`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pieces_left: Option<Vec<String>>,
+        pieces_left: Option<Vec<crate::PieceLeft>>,
     },
     Sketch {
         plane: PlaneRef,

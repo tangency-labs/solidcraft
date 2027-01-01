@@ -1,7 +1,9 @@
 //! A Body Transfer (Create Components from Bodies, Move Bodies to Component, Combine with New
-//! Component) keeps the pieces of its bodies that were there when it was made and that it leaves
-//! where they are (`pieces_left`, a list of body names). With an empty list it moved its bodies
-//! whole, and a piece split off them since goes along with them (#46122). With names in the list,
-//! or in an older design without one, pieces stay where they were, and the step's timeline row says
-//! which ones. The last release warns about the newer format number, opens the design, keeps the
-//! list and moves only the bodies the step names.
+//! Component) keeps what had been taken off its bodies when it was made, and stays where it is
+//! (`pieces_left`): each piece by its name and the step that made it, and whether a later step had
+//! used it up. With an empty list it moved its bodies whole, and a piece split off them since goes
+//! along with them (#46122). With pieces in the list, one that may be a part of those stays where it
+//! was, as all do in an older design without a list, and the step's timeline row says which ones.
+//! `timeline.edit` also takes the pieces to leave by their names alone. The last release warns about
+//! the newer format number, opens the design, keeps the list and moves only the bodies the step
+//! names.

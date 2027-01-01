@@ -472,12 +472,12 @@ const CUTS_KEPT: usize = 2;
 const SECTIONS_KEPT: usize = 2;
 
 impl ModelBody {
-    /// Whether a pattern or mirror made it, while the feature being evaluated is that one or from
-    /// its record since: a copy of a body, or of what a feature builds, and not a piece that a
-    /// copied cut split off a body.
+    /// Whether a pattern or mirror made it as a copy of a body, or of what a feature builds, or as a
+    /// piece of such a copy: while that feature is evaluated, or from its record since. Not a piece
+    /// that a copied cut split off a body, nor one of a pattern that joins its copies ([`is_no_piece`]).
     pub(crate) fn is_copy(&self) -> bool {
         use crate::lineage::{Made, Operand};
-        let made_as_one = match &self.made {
+        let made_as_copy = match &self.made {
             Made::Traced(lineage) => {
                 let own = lineage.own_sources();
                 let of_a_body = own.iter().any(|op| matches!(op, Operand::Body(_)));
@@ -485,7 +485,7 @@ impl ModelBody {
             }
             _ => false,
         };
-        self.split_from.is_none() && (made_as_one || self.copied_from.as_ref().is_some_and(|(_, copy)| *copy > 0))
+        made_as_copy || self.copied_from.as_ref().is_some_and(|(_, copy)| *copy > 0)
     }
 
     /// This body, an operand of the feature being evaluated, cut (`bop`) by `tools` in turn;
@@ -3458,7 +3458,7 @@ impl ModelState {
         let split = || self.bodies.len() > before.bodies.len() || self.bodies.iter().any(|b| b.feature == f.id && b.split_from.is_some());
         let names_before: Option<Vec<String>> =
             (takes_material(doc, f, 0) && split()).then(|| before.bodies.iter().map(|b| b.name.clone()).collect());
-        match names_before.and_then(|names| kernel::guard(&f.name, || Ok(cut_split_note(&names, self))).ok().flatten()) {
+        match names_before.and_then(|names| kernel::guard(&f.name, || Ok(cut_split_note(doc, &names, self))).ok().flatten()) {
             Some(note) => self.cut_splits.insert(f.id, note),
             None => self.cut_splits.remove(&f.id),
         };
@@ -5518,46 +5518,63 @@ impl ModelState {
         self.bodies.iter().find(|b| b.name == name)
     }
 
-    /// The name of the body that `body`, one of this state, was split off by a cut or a join. A
-    /// later step that changes the piece takes `split_from` off it; the cut still says it.
-    pub(crate) fn split_off_from<'a>(&'a self, body: &'a ModelBody) -> Option<&'a str> {
+    /// The name of the body that `body`, one of this state of `doc`, was split off by a cut or a
+    /// join. A later step that changes the piece takes `split_from` off it; the cut still says it.
+    pub(crate) fn split_off_from<'a>(&'a self, doc: &Document, body: &'a ModelBody) -> Option<&'a str> {
         match &body.split_from {
             Some(from) => Some(from.as_str()),
-            None => self.cut_splits.get(&body.feature)?.split_off_from(&body.name),
+            None => self.cut_splits.get(&body.feature)?.split_off_from(&body.name).filter(|_| !is_no_piece(doc, body)),
         }
     }
 
-    /// The step that split `piece` off another body ([`Self::split_off_from`]): the cut that made
-    /// it, or the join that kept it apart, whose pieces stay those of the body's own feature.
+    /// The step that made `piece` a body of its own: the cut that split it off, or the join that kept
+    /// it apart, whose pieces stay those of the body's own feature.
     pub(crate) fn split_by(&self, piece: &ModelBody) -> u64 {
-        let join = self.split_off.iter().find(|(_, pieces)| pieces.contains(&piece.name));
-        join.map_or(piece.feature, |(join, _)| *join)
+        let join = self.split_off.iter().rev().find(|(_, pieces)| pieces.contains(&piece.name));
+        // (a cut can since have given its piece the name of one of a join that is gone)
+        let cut = || self.cut_splits.get(&piece.feature).is_some_and(|cut| cut.split_off_from(&piece.name).is_some());
+        join.filter(|_| !cut()).map_or(piece.feature, |(join, _)| *join)
     }
 
-    /// The names of the pieces split off each body of this state of `doc`, by that body's, those
-    /// that a later step used up too. A join keeps only the names of its pieces: one that is gone
-    /// goes by its number, after the body it was part of.
-    pub(crate) fn split_from_each<'a>(&'a self, doc: &'a Document) -> std::collections::HashMap<&'a str, Vec<&'a str>> {
-        let mut pieces: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
-        for (i, from) in self.split_pieces() {
-            pieces.entry(from).or_default().extend(self.bodies.get(i).map(|b| b.name.as_str()));
+    /// What was taken off each body of this state of `doc`, by that body's name, each with the step
+    /// that did: the pieces a cut or a join split off it, those that a later step used up too, and
+    /// what a step without such a record left beside it. A join keeps only the names of its pieces:
+    /// one that is gone goes by its number, after the body it was part of.
+    pub(crate) fn taken_off_each<'a>(&'a self, doc: &'a Document) -> std::collections::HashMap<&'a str, Vec<(&'a str, u64)>> {
+        let mut pieces: std::collections::HashMap<&str, Vec<(&str, u64)>> = std::collections::HashMap::new();
+        for (i, from) in self.split_pieces(doc) {
+            pieces.entry(from).or_default().extend(self.bodies.get(i).map(|b| (b.name.as_str(), self.split_by(b))));
         }
-        for (piece, from) in self.cut_splits.values().flat_map(CutSplit::split_off) {
-            pieces.entry(from).or_default().push(piece);
-        }
-        for piece in self.split_off.values().flatten() {
-            if let Some((from, _)) = piece.rsplit_once(" (") {
-                pieces.entry(from).or_default().push(piece);
+        let by_name = self.bodies_by_name();
+        for (&cut, splits) in &self.cut_splits {
+            for (piece, from) in splits.split_off() {
+                if by_name.get(piece).is_none_or(|b| !is_no_piece(doc, b)) {
+                    pieces.entry(from).or_default().push((piece, cut));
+                }
             }
         }
-        // A model saved by 0.80.0 or before has no record of a Combine that used up its tools and
-        // left as many bodies as there were. What it changed is its target and the pieces of that.
-        for f in doc.features.iter().filter(|f| !self.cut_splits.contains_key(&f.id)) {
-            let FeatureKind::Combine { target, .. } = &f.kind else { continue };
-            let numbered = |name: &&str| name.strip_prefix(target.0.as_str()).is_some_and(|rest| rest.starts_with(" ("));
-            let changed = self.feature_bodies.get(&f.id).into_iter().flat_map(|names| names.iter()).map(String::as_str);
-            for piece in changed.filter(numbered) {
-                pieces.entry(target.0.as_str()).or_default().push(piece);
+        for (&join, names) in &self.split_off {
+            for piece in names {
+                if let Some((from, _)) = piece.rsplit_once(" (") {
+                    pieces.entry(from).or_default().push((piece, join));
+                }
+            }
+        }
+        // Split Body, a cut that keeps what it removes, joined copies that don't reach the body, and
+        // a Combine of a model saved by 0.80.0 or before that left as many bodies as there were.
+        let unrecorded = |f: &Feature| match &f.kind {
+            FeatureKind::Split { .. } => true,
+            FeatureKind::Combine { .. } => f.keep_removed || !self.cut_splits.contains_key(&f.id),
+            _ => f.keep_removed || joins_copies(doc, f),
+        };
+        for (at, f) in doc.features.iter().enumerate().filter(|(_, f)| unrecorded(f)) {
+            let names = self.feature_bodies.get(&f.id).into_iter().flat_map(|names| names.iter()).map(String::as_str);
+            // What the step changed was there before it. A body that is gone, or that is a later
+            // step's by now, was one it left.
+            let (changed, beside): (Vec<&str>, Vec<&str>) =
+                names.partition(|name| by_name.get(*name).is_some_and(|b| doc.feature_index(b.feature) < Some(at)));
+            for from in changed {
+                pieces.entry(from).or_default().extend(beside.iter().map(|name| (*name, f.id)));
             }
         }
         pieces
@@ -5565,14 +5582,17 @@ impl ModelState {
 
     /// Every body that was split off another ([`Self::split_off_from`]), by its place, with that
     /// body's name.
-    pub(crate) fn split_pieces(&self) -> Vec<(usize, &str)> {
+    pub(crate) fn split_pieces(&self, doc: &Document) -> Vec<(usize, &str)> {
         // Each cut's record is read once, however many pieces it made.
         let mut cuts: std::collections::HashMap<u64, std::collections::HashMap<&str, &str>> = std::collections::HashMap::new();
         let mut found = Vec::new();
         for (i, b) in self.bodies.iter().enumerate() {
             let from = match (&b.split_from, self.cut_splits.get(&b.feature)) {
                 (Some(from), _) => Some(from.as_str()),
-                (None, Some(cut)) => cuts.entry(b.feature).or_insert_with(|| cut.split_off()).get(b.name.as_str()).copied(),
+                (None, Some(cut)) => {
+                    let from = cuts.entry(b.feature).or_insert_with(|| cut.split_off()).get(b.name.as_str()).copied();
+                    from.filter(|_| !is_no_piece(doc, b))
+                }
                 (None, None) => None,
             };
             found.extend(from.map(|from| (i, from)));
@@ -5830,7 +5850,7 @@ impl FeatureResult {
         if self.skipped || self.error.is_some() {
             return None;
         }
-        self.state.cut_splits.get(&self.id).map(|split| split.note(&self.state))
+        self.state.cut_splits.get(&self.id).and_then(|split| split.note(&self.state))
     }
 
     /// What the command that made or edited a Cell Grid says of its size: a grid of more than
@@ -44852,7 +44872,7 @@ fn eval_feature_on_any(
 ///
 /// The copies of a pattern or mirror are named so too, and are no pieces (#46122): `Leg (2)` is
 /// another leg, and what a copied cut splits off it is a piece of that leg.
-fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
+fn cut_split_note(doc: &Document, before: &[String], st: &ModelState) -> Option<CutSplit> {
     let added: Vec<&ModelBody> = st.bodies.iter().filter(|b| !before.contains(&b.name)).collect();
     // The body of `before` that an added one was split off.
     let cut = |piece: &ModelBody| -> Option<&String> {
@@ -44866,7 +44886,7 @@ fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
             let Some(above) = added.iter().copied().find(|b| b.name == from) else { break };
             at = above;
         }
-        if at.is_copy() || at.kept_removed {
+        if is_no_piece(doc, at) || at.kept_removed {
             return None;
         }
         // A piece that the cut changed again after it was split off no longer says so: its name
@@ -44889,6 +44909,25 @@ fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
     (!splits.is_empty()).then(|| CutSplit(Arc::new(splits)))
 }
 
+/// Whether `f` is a pattern or mirror that joins its copies of a body to the one they are made of.
+/// One that repeats only cuts and joins on a body makes no copy of it, and can split it.
+pub(crate) fn joins_copies(doc: &Document, f: &Feature) -> bool {
+    match &f.kind {
+        FeatureKind::Mirror { combine, .. } => *combine,
+        FeatureKind::Pattern { join: true, features, bodies, .. } => {
+            !bodies.is_empty() || replayed_sources(doc, features).into_iter().any(|g| feature_operation(g) == Some(Operation::NewBody))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `body`, numbered after another, is a copy and no piece of that one. The copies a pattern
+/// joins are built with the body as one, so that one it leaves apart has no mark of being a copy.
+/// What a cut in the same pattern splits off has one of being a piece.
+fn is_no_piece(doc: &Document, body: &ModelBody) -> bool {
+    body.is_copy() || (body.split_from.is_none() && doc.feature(body.feature).is_some_and(|f| joins_copies(doc, f)))
+}
+
 /// The pieces a cut split each body into (#29302): each body's name with its pieces' names, the
 /// one that kept the name first, as [`cut_split_note`] found them. Worded only when read
 /// ([`CutSplit::note`]), from the bodies of the cut's own result: each piece's volume is an exact
@@ -44901,18 +44940,6 @@ fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
 pub(crate) struct CutSplit(Arc<Vec<(String, Vec<String>)>>);
 
 impl CutSplit {
-    /// This record without the bodies `is_copy` names, `None` when nothing else was split off.
-    /// Until 0.80.0 the copies a pattern made of a body with a cut counted as pieces of it, and a
-    /// saved model still says so ([`cut_split_note`]).
-    pub(crate) fn without_copies(&self, is_copy: impl Fn(&str) -> bool) -> Option<CutSplit> {
-        let mut splits = (*self.0).clone();
-        for (base, pieces) in &mut splits {
-            pieces.retain(|piece| *piece == *base || !is_copy(piece));
-        }
-        splits.retain(|(_, pieces)| pieces.len() > 1);
-        (!splits.is_empty()).then(|| CutSplit(Arc::new(splits)))
-    }
-
     /// The body `piece` was split off ([`Self::split_off`]).
     fn split_off_from(&self, piece: &str) -> Option<&str> {
         let from = self.0.iter().filter(|(base, pieces)| base != piece && pieces.iter().any(|name| name == piece));
@@ -44948,21 +44975,21 @@ impl CutSplit {
     }
 
     /// What the cut says: the piece that kept the body's name and the ones named `<name> (n)`,
-    /// with their volumes.
-    fn note(&self, cut: &ModelState) -> String {
+    /// with their volumes. Until 0.80.0 the copies a pattern made of a body with a cut counted as
+    /// pieces of it, and a saved model still has them in its record.
+    fn note(&self, cut: &ModelState) -> Option<String> {
         let volume = |name: &str| {
             #[cfg(test)]
             cost_tests::count(|c| c.measures += 1);
             cut.body(name).and_then(|b| b.body.volume_at(0.0)).map_or_else(|| "?".to_string(), |v| format!("{} mm³", v.round()))
         };
-        self.0
-            .iter()
-            .map(|(base, pieces)| {
-                let each = pieces.iter().map(|name| format!("`{name}` ({})", volume(name))).collect::<Vec<_>>().join(", ");
-                format!("the cut split `{base}` into {} bodies: {each}", pieces.len())
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
+        let split = |(base, pieces): &(String, Vec<String>)| {
+            let pieces: Vec<&String> = pieces.iter().filter(|name| *name == base || cut.body(name).is_none_or(|b| !b.is_copy())).collect();
+            let each = || pieces.iter().map(|name| format!("`{name}` ({})", volume(name))).collect::<Vec<_>>().join(", ");
+            (pieces.len() > 1).then(|| format!("the cut split `{base}` into {} bodies: {}", pieces.len(), each()))
+        };
+        let splits: Vec<String> = self.0.iter().filter_map(split).collect();
+        (!splits.is_empty()).then(|| splits.join("; "))
     }
 }
 

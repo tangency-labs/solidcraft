@@ -21,6 +21,7 @@ mod browser_tree;
 pub mod newer_file;
 pub mod pbr_appearance;
 pub mod placement_order;
+pub use body_transfer::PieceLeft;
 pub use body_transfer::carried_between;
 pub use body_transfer::pieces_left_notes;
 pub use body_transfer::pieces_split_off;
