@@ -966,7 +966,7 @@ fn arcs_and_area(h: &crate::scenario::Harness) -> (usize, f64) {
 
 /// A Fillet (`chamfer` false) or Chamfer window's settings: size 3, Distance 2 of 2, Angle 30.
 fn corner_mod(chamfer: bool, ctype: usize, flip: bool) -> crate::sketch_modify_ui::Mod {
-    crate::sketch_modify_ui::Mod::Corner { chamfer, ctype, size: "3".into(), distance2: "2".into(), angle: "30".into(), flip }
+    crate::sketch_modify_ui::Mod::Corner { chamfer, ctype, size: "3".into(), distance2: "2".into(), angle: "30".into(), flip, lead_in: "1".into() }
 }
 
 /// What the corner window would run with `picks` in its Corners row.
@@ -982,6 +982,59 @@ fn corner_commands(
 
 fn curve_sel(id: &str) -> solidcraft_engine::Sel {
     solidcraft_engine::Sel::SketchCurve { id: id.to_string(), sketch: None }
+}
+
+/// Curvature (G2) in the Fillet window's Continuity row asks for the curvature-continuous round
+/// for every way corners are picked, and Tangent (G1), the default, sends no `type`.
+#[test]
+fn the_fillet_windows_continuity_row_asks_for_a_curvature_continuous_round() {
+    use crate::sketch_modify_ui::{ROUND_CURVATURE, ROUND_TANGENT};
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[45,25]})).unwrap();
+    let lines: Vec<_> = ["l1", "l2", "l3", "l4"].map(curve_sel).to_vec();
+    let point = solidcraft_engine::Sel::SketchPoint { id: "l1.end".into() };
+    for picks in [vec![point], lines[..2].to_vec(), lines.clone()] {
+        let arc = corner_commands(&h, &corner_mod(false, ROUND_TANGENT, false), &picks).unwrap();
+        assert_eq!(arc[0].1.get("type"), None, "{arc:?}");
+        let mut round = corner_commands(&h, &corner_mod(false, ROUND_CURVATURE, false), &picks).unwrap();
+        assert_eq!(round[0].1.as_object_mut().unwrap().remove("type"), Some(json!("curvature")), "{round:?}");
+        assert_eq!(round, arc, "nothing else changes");
+        // A lead-in of another length than the usual goes with such a round, and never with an arc.
+        for (ctype, sent) in [(ROUND_CURVATURE, Some(json!("0.4"))), (ROUND_TANGENT, None)] {
+            let mut k = corner_mod(false, ctype, false);
+            if let crate::sketch_modify_ui::Mod::Corner { lead_in, .. } = &mut k {
+                *lead_in = " 0.4 ".into();
+            }
+            assert_eq!(corner_commands(&h, &k, &picks).unwrap()[0].1.get("lead_in"), sent.as_ref());
+        }
+    }
+    // Chosen in the window: OK makes the four rounds, each touching the 3 mm arc's middle.
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = lines;
+    set_size(&mut h.app, "3");
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
+    // The preview draws the rounds, the shortened lines and the points where they meet, and none
+    // of the rounds' helper points.
+    h.step(&json!({"until":{"count":{"name":"sketch_preview_curves","value":8}}})).unwrap();
+    h.frames(2);
+    let previewed = &h.app.preview.sketches[0];
+    assert!((0..4).all(|i| previewed.sketch.sketch.lead_in_round(previewed.curves[4 + i]).is_some()), "{:?}", previewed.curves);
+    assert_eq!(previewed.points.len(), 8, "{:?}", previewed.points);
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let radii: Vec<f64> = (0..ss.sketch.curves.len()).filter_map(|i| ss.sketch.lead_in_round(i).map(|(_, r)| r)).collect();
+    assert_eq!(radii.len(), 4, "{:?}", ss.sketch.curves);
+    assert!(radii.iter().all(|r| (r - 3.0).abs() < 1e-9), "{radii:?}");
+    // None of their helper points is there to pick.
+    let shown = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
+    assert_eq!(ss.sketch.points.iter().filter(|p| shown.takes(p)).count(), 9, "the origin and the ends of the four lines");
 }
 
 /// #27497: picking the four sides of a centre rectangle (the report's sketch) rounds all four

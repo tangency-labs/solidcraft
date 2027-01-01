@@ -1,0 +1,1 @@
+offset: a shell leaves no wall solid round a pocket's corner that a hole cut away (#46038)

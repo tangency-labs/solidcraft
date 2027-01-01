@@ -1,0 +1,42 @@
+{
+  "en": {
+    "keymap.take_key": "Take {taken} from {from} and use {key} for {to}",
+    "ui.shortcut_capture_second": "Press a second key for a shortcut of two keys, or wait to confirm. Escape cancels.",
+    "ui.shortcut_two_keys_at_most": "Press one key, or two one after the other, each with its modifiers. Click the binding to try again."
+  },
+  "ar": {
+    "keymap.take_key": "إزالة {taken} من {from} واستخدام {key} للأمر {to}",
+    "ui.shortcut_capture_second": "اضغط مفتاحًا ثانيًا لاختصار من مفتاحين، أو انتظر للتأكيد. Escape يلغي.",
+    "ui.shortcut_two_keys_at_most": "اضغط مفتاحًا واحدًا أو مفتاحين متتاليين، كلٌّ مع مفاتيح التعديل الخاصة به. انقر على الربط للمحاولة مرة أخرى."
+  },
+  "de": {
+    "keymap.take_key": "{taken} von {from} entfernen und {key} für {to} verwenden",
+    "ui.shortcut_capture_second": "Zweite Taste für ein Kürzel aus zwei Tasten drücken oder zum Bestätigen warten. Escape bricht ab.",
+    "ui.shortcut_two_keys_at_most": "Eine Taste oder zwei nacheinander drücken, jeweils mit ihren Modifikatortasten. Zum Wiederholen die Belegung anklicken."
+  },
+  "he": {
+    "keymap.take_key": "הסרת {taken} מ-{from} ושימוש ב-{key} עבור {to}",
+    "ui.shortcut_capture_second": "יש ללחוץ על מקש שני לקיצור של שני מקשים, או להמתין לאישור. Escape מבטל.",
+    "ui.shortcut_two_keys_at_most": "יש ללחוץ על מקש אחד, או על שניים בזה אחר זה, כל אחד עם מקשי השינוי שלו. יש ללחוץ על הקישור כדי לנסות שוב."
+  },
+  "ja": {
+    "keymap.take_key": "{from}から{taken}を外し、{key}を{to}に使用",
+    "ui.shortcut_capture_second": "2つのキーを続けて押すショートカットにするには次のキーを押し、確定するにはそのまま待ちます。Escでキャンセルします。",
+    "ui.shortcut_two_keys_at_most": "1つのキー、または続けて2つのキーを、それぞれ修飾キーとともに押してください。割り当てをクリックしてやり直してください。"
+  },
+  "ko": {
+    "keymap.take_key": "{from}에서 {taken} 제거 후 {to}에 {key} 사용",
+    "ui.shortcut_capture_second": "두 키를 차례로 누르는 단축키는 두 번째 키를 누르고, 확인하려면 기다리세요. Esc를 누르면 취소됩니다.",
+    "ui.shortcut_two_keys_at_most": "키 하나 또는 차례로 두 개를 각각 보조 키와 함께 누르세요. 단축키를 클릭하여 다시 시도하세요."
+  },
+  "vi": {
+    "keymap.take_key": "Gỡ {taken} khỏi {from} và dùng {key} cho {to}",
+    "ui.shortcut_capture_second": "Nhấn phím thứ hai để tạo phím tắt gồm hai phím, hoặc chờ để xác nhận. Nhấn Escape để hủy.",
+    "ui.shortcut_two_keys_at_most": "Nhấn một phím, hoặc hai phím lần lượt, mỗi phím kèm các phím bổ trợ của nó. Nhấp vào phím tắt để thử lại."
+  },
+  "zh": {
+    "keymap.take_key": "从 {from} 移除 {taken}，并将 {key} 用于 {to}",
+    "ui.shortcut_capture_second": "按第二个键可设为依次按两个键的快捷键，或等待确认。按 Esc 取消。",
+    "ui.shortcut_two_keys_at_most": "请按一个键，或依次按两个键，每个键可带修饰键。点击快捷键重试。"
+  }
+}

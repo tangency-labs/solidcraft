@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.drawing_dimension_card": "Use a card for drawing dimensions",
+    "prefs.drawing_dimension_card_help": "Place dimensions with a card and Finish instead of the docked panel and Cancel. Editing stays docked."
+  },
+  "ar": {
+    "prefs.drawing_dimension_card": "استخدام بطاقة لأبعاد الرسم",
+    "prefs.drawing_dimension_card_help": "ضع الأبعاد باستخدام بطاقة وزر إنهاء بدلاً من اللوحة المثبتة وزر إلغاء. يظل التحرير في اللوحة المثبتة."
+  },
+  "de": {
+    "prefs.drawing_dimension_card": "Karte für Zeichnungsmaße verwenden",
+    "prefs.drawing_dimension_card_help": "Maße mit Karte und „Fertigstellen“ statt mit angedocktem Panel und „Abbrechen“ platzieren. Die Bearbeitung bleibt angedockt."
+  },
+  "he": {
+    "prefs.drawing_dimension_card": "שימוש בכרטיס למידות בשרטוט",
+    "prefs.drawing_dimension_card_help": "הצבת מידות באמצעות כרטיס וסיום במקום הלוח המעוגן וביטול. העריכה נשארת בלוח המעוגן."
+  },
+  "ja": {
+    "prefs.drawing_dimension_card": "図面の寸法にカードを使用",
+    "prefs.drawing_dimension_card_help": "固定パネルと「キャンセル」の代わりにカードと「完了」で寸法を配置します。編集には引き続き固定パネルを使います。"
+  },
+  "ko": {
+    "prefs.drawing_dimension_card": "도면 치수에 카드 사용",
+    "prefs.drawing_dimension_card_help": "고정 패널과 취소 대신 카드와 완료를 사용해 치수를 배치합니다. 편집은 고정 패널에서 합니다."
+  },
+  "vi": {
+    "prefs.drawing_dimension_card": "Dùng thẻ cho kích thước bản vẽ",
+    "prefs.drawing_dimension_card_help": "Đặt kích thước bằng thẻ và nút Hoàn tất thay cho bảng cố định và nút Hủy bỏ. Việc chỉnh sửa vẫn dùng bảng cố định."
+  },
+  "zh": {
+    "prefs.drawing_dimension_card": "使用卡片标注图纸尺寸",
+    "prefs.drawing_dimension_card_help": "使用卡片和“完成”代替停靠面板和“取消”来放置尺寸。编辑仍在停靠面板中进行。"
+  }
+}
