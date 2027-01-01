@@ -51,8 +51,11 @@ on. A base flange's panel: its sketch profile. A contour flange's: its sketch li
 sheet's: the source body's face. A flange's, hem's or path flange's: the rim it was made on. A
 fold's moving piece: the panel folded and what bounds the piece.
 
-Pieces are told apart by the names of what bounds them. Two pieces that still can't be told apart
-are a question for the user, never a number and never the nearest one (sections 4 and 5 of the
+Pieces are told apart by the names of what bounds them. The line where the kernel starts a wall that
+goes all the way round, such as a hole's, is no boundary: pieces that only that line splits share
+one name, and a pick takes them all. A seam of the sheet, such as where a flat panel becomes a
+rolled one, is an edge of its own and does bound them. Two pieces that still can't be told apart are
+a question for the user, never a number and never the nearest one (sections 4 and 5 of the
 [naming plan](persistent-naming-proposal.md)).
 
 The engine compares the report with the previous build's. A face whose part existed before keeps
@@ -150,9 +153,10 @@ sheets meet each of them:
 7. **A reference to an alias finds nothing.** After a join merges a tab into a panel's cap, a
    sketch on the tab is lost rather than following the merged face.
 8. **Some faces are still told apart by a number or a place.** A made face can carry an `ordinal`
-   (`lineage.rs`), and tied pieces are sorted by it (`history_names.rs`). `end0`, `end1`, `past0`
-   and `past1` go by where the joint's anchor starts. Both break the rule at the top of this page.
-   Saved designs hold these names, so replacing them is a step of its own.
+   (`lineage.rs`), and tied pieces are sorted by it (`history_names.rs`). `end0`, `end1`,
+   `bend.end0`, `bend.end1`, `past0` and `past1` go by where the joint's anchor starts. Both break
+   the rule at the top of this page. Saved designs hold these names, so replacing them is a step of
+   its own.
 
 We are not fixing these in the sheet work. Each change touches every feature, one changes the save
 format, and others are working in the same code now (#5861, #11359, #11658, #13147). They get one
