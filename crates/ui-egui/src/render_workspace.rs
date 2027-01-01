@@ -1055,7 +1055,23 @@ pub(crate) fn apply_memory_policy(app: &SolveApp) {
     }
 }
 
+// A Render tile can temporarily borrow the ribbon and camera while Design
+// owns focus. Only a committed Render receiver may establish the shot baseline.
+fn sync_focused_setup(app: &mut SolveApp) {
+    if app.preferences.workspace_follows_view
+        && prepare::enabled(app)
+        && active(app)
+        && app.docs.views.active().kind == solidcraft_views::ViewKind::Render
+        && app.viewport.compass_view.is_none()
+        && app.render_workspace.revision != app.session.revision
+    {
+        setups::refresh_dirty(app);
+        setups::sync_revision(app);
+    }
+}
+
 pub fn sync_backend(app: &mut SolveApp) {
+    sync_focused_setup(app);
     #[cfg(not(target_arch = "wasm32"))]
     penumbra::sync(app);
     #[cfg(not(target_arch = "wasm32"))]

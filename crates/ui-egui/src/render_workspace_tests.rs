@@ -3214,6 +3214,151 @@ mod penumbra_one_click {
     }
 
     #[test]
+    fn compact_render_focus_and_history_resolve_the_shot_before_the_inspector_is_painted() {
+        fn check(h: &mut Harness, penumbra: bool) {
+            h.frames(1);
+            assert!(test_panel(&h.app, "render-inspector").is_none());
+            let reply = h.call("ui.inspect", json!({}));
+            let state = &reply["result"]["render"];
+            assert_eq!(state["draft_dirty"], false);
+            assert_eq!(state["method"], "gpu_path", "{reply}");
+            assert_eq!(state["penumbra"], penumbra);
+            assert_eq!(state["penumbra_preparing"], false);
+            assert_eq!(state["queue"]["running"], 0);
+            assert_eq!(state["queue"]["waiting"], 0);
+            assert!(state["job"].is_null());
+            assert_eq!(state["results"], json!([]));
+        }
+
+        let mut h = Harness::new();
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        h.app.home.open = false;
+        h.app.preferences.workspace_follows_view = true;
+        h.call("ui.resize", json!({"width":900,"height":560}));
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":3})).unwrap();
+        let before = h.app.session.doc.clone();
+        let history = h.app.session.undo.len();
+        let reply = h.call("ui.workspace", json!({"workspace":"render"}));
+        assert_eq!(reply["result"]["workspace"], "render");
+        check(&mut h, true);
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc));
+        assert_eq!(h.app.session.undo.len(), history);
+
+        // Stay compact while a legacy GPU setup replaces the unsaved default.
+        h.app.run("view.render_stage", json!({"stage":"output"})).unwrap();
+        h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
+        h.app
+            .run(
+                "render.settings.set",
+                json!({"name":"Studio","set":{
+                    "backend":"builtin","width":321,"height":241,
+                    "job":{"method":"gpu_path","options":{"samples":37,"max_depth":11,"seed":1977,"denoise":false}}
+                }}),
+            )
+            .unwrap();
+        let legacy = h.app.session.doc.render.setups["Studio"].clone();
+        check(&mut h, false);
+        h.app.run("edit.undo", json!({})).unwrap();
+        check(&mut h, true);
+        assert!(h.app.session.doc.render.setups.is_empty());
+        h.app.run("edit.redo", json!({})).unwrap();
+        check(&mut h, false);
+        assert_eq!(h.app.session.doc.render.setups["Studio"], legacy);
+        assert_eq!(h.app.session.undo.len(), history + 1);
+    }
+
+    #[test]
+    fn compact_render_tile_syncs_only_the_committed_camera_and_first_job_after_undo() {
+        use crate::documents::{view_activate, view_beside, view_open};
+        use solidcraft_views::{Edge, ViewKind};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.workspace_follows_view = true;
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        h.call("ui.resize", json!({"width":900,"height":560}));
+        h.app.run("solid.box", json!({"length":10,"width":20,"height":3})).unwrap();
+        let app = &mut h.app;
+        app.pending_fit = None;
+        app.cancel_view_animation();
+        let model = app.docs.views.active().id;
+        app.cam.yaw = 0.25;
+        let design = app.cam;
+        let render = view_open(app, ViewKind::Render, None, false);
+        app.cam.yaw = 1.25;
+        let shot = app.cam;
+        assert_ne!(design, shot);
+        assert_eq!(view_beside(app, Some(model), Edge::Left), Some(model));
+        assert!(view_activate(app, model));
+        assert!(tiled(app));
+        let before = app.session.doc.clone();
+        let lights = app.render_workspace.view.lights.visibility.clone();
+        with_tile_camera(app, |app| {
+            assert_eq!(app.cam, shot);
+            sync_backend(app);
+            assert!(app.render_workspace.view.clean_setup.is_none());
+        });
+        assert_eq!(app.cam, design);
+        assert!(view_activate(app, render));
+        assert_eq!(app.cam, shot);
+        sync_backend(app);
+        assert_eq!(app.render_workspace.view.clean_setup.as_ref().unwrap().camera, shot);
+        assert!(penumbra_selected(app));
+        assert!(!app.render_workspace.view.dirty);
+        assert_eq!(app.render_workspace.view.lights.visibility, lights);
+        assert!(Arc::ptr_eq(&before, &app.session.doc));
+        assert!(matches!(app.render_workspace.penumbra_host, PathHost::NotStarted));
+        assert!(app.render_workspace.view.job.is_none());
+
+        app.run(
+            "render.settings.set",
+            json!({"name":"Studio","set":{
+                "backend":"builtin","width":321,"height":241,
+                "job":{"method":"gpu_path","options":{"samples":37,"max_depth":11,"seed":1977,"denoise":false}}
+            }}),
+        )
+        .unwrap();
+        sync_backend(app);
+        assert!(!penumbra_selected(app));
+        assert_eq!(app.render_workspace.view.draft.width, 321);
+        let saved = app.session.doc.render.setups["Studio"].clone();
+        app.render_workspace.view.draft.width = 419;
+        assert!(view_activate(app, model));
+        with_tile_camera(app, |app| {
+            assert_eq!(app.cam, shot);
+            sync_backend(app);
+        });
+        assert_eq!(app.cam, design);
+        assert!(view_activate(app, render));
+        assert_eq!(app.cam, shot);
+        assert_eq!(app.session.doc.render.setups["Studio"], saved);
+
+        // Keep driver preparation pending. Dispatch through the real action before
+        // another frame, inspector paint, status request or backend tick can run.
+        let (_tx, rx) = mpsc::channel();
+        app.render_workspace.penumbra_host = PathHost::Preparing(rx, Instant::now());
+        app.run("edit.undo", json!({})).unwrap();
+        app.start("render.start");
+        let pending = app.render_workspace.penumbra_pending.as_ref().expect("first action must use the restored producer");
+        assert!(ribbon::pending_current(app, pending));
+        let request = image_request(app).unwrap();
+        assert_eq!(request["settings"]["backend"], "penumbra");
+        assert_eq!(request["settings"]["camera"], json!(shot));
+        assert_eq!(request["settings"]["width"], 419);
+        assert!(app.render_workspace.view.dirty);
+        assert!(app.session.doc.render.setups.is_empty());
+        assert!(app.render_workspace.view.job.is_none());
+        app.start("render.cancel");
+        assert!(!penumbra_pending(app));
+        app.run("edit.redo", json!({})).unwrap();
+        sync_backend(app);
+        assert!(!penumbra_selected(app));
+        assert_eq!(app.render_workspace.view.draft.width, 419);
+        assert_eq!(app.session.doc.render.setups["Studio"], saved);
+        assert_eq!(app.cam, shot);
+    }
+
+    #[test]
     fn cancel_or_edit_while_initializing_cannot_submit_a_late_job() {
         enum Change {
             Cancel,

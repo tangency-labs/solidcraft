@@ -188,6 +188,10 @@ pub(super) fn command_info(app: &SolveApp, command: &CommandSpec) -> CommandInfo
 /// Execute the same explicit request from either the ribbon or the sticky footer.
 /// No action falls back to a default executor, saved shot or a different result.
 pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
+    // Undo and the next action can arrive before another frame.
+    if matches!(id, "render.start" | "render.preflight" | "render.batch") {
+        super::sync_focused_setup(app);
+    }
     action_ready(app, id)?;
     if matches!(id, "render.start" | "render.batch" | "render.result.regrade") {
         let params = match id {
