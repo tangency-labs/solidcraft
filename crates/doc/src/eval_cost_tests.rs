@@ -16018,6 +16018,7 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
         "sheet-contour-drawn-bend-34077".hash(&mut h);
         "sheet-contour-chain-as-drawn".hash(&mut h);
         "sheet-relief-along-a-slant".hash(&mut h);
+        "sheet-flat-lies-over-itself".hash(&mut h);
         "sheet-pieces-apart".hash(&mut h);
         "det-maths-28481".hash(&mut h);
         let placed = placement_digest(&doc, f, Some(&before.state), &super::FeatureComponents::new(&doc));
@@ -17984,6 +17985,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
     let import = |n: usize| CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -18024,6 +18026,7 @@ fn kept_results_are_bounded_by_bytes() {
     let e = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -18056,6 +18059,7 @@ fn rebuilt_kept_results_share_one_byte_budget() {
     let e = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -18095,6 +18099,7 @@ fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
     let result = |warning: Option<&str>| CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: warning.map(str::to_string),
         import_report: None,
         repair: None,

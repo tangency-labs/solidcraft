@@ -1405,6 +1405,14 @@ impl PluginHost for SolidCraftHost {
             .collect()
     }
     fn run_command(&mut self, name: &str, params: &Value) -> craft_plugin::Result<Value> {
+        // Directory browsing (`file.list`) and folder creation (`create_folders: true`) stay outside
+        // the plugin host, including workspace hooks, whatever folder grants the plugin holds.
+        if name.trim().eq_ignore_ascii_case("file.list") {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
+        }
+        if params.get("create_folders").and_then(Value::as_bool) == Some(true) {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} cannot create folders from a plugin") });
+        }
         // A deviation sweep starts its own parallel work, outside the guest's fuel/deadline.
         // It remains a read command for explicit invocations, but never starts from a listener.
         if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {
