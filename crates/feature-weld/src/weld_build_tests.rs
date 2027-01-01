@@ -618,6 +618,28 @@ fn a_flare_takes_its_other_side_all_around_and_one_click_w421() {
     assert!(flat.iter().any(|n| matches!(n, WeldNotice::Curved(t) if t.contains("drawn flat"))), "{flat:?}");
 }
 
+/// W241: a square tube 60 x 4 leaning 20 degrees, throat 2.5 all around in six lengths of 44 at 46. The last gap lies at the corner the
+/// row starts at, and stays open: the corner's fill is nearest to the corner itself, where the first length starts, and was taken for a
+/// piece of it (a seventh bead of 13.6 mm3).
+#[test]
+fn a_gap_at_the_corner_the_lengths_start_at_stays_open_w241() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let tube = cut(&block([-30.0, -30.0, -120.0], [30.0, 30.0, 220.0]), &block([-26.0, -26.0, -121.0], [26.0, 26.0, 221.0]));
+    let tube = solidcraft_kernel::transform(&tube, [0.0; 3].into(), [0.0; 3].into(), [0.0, 1.0, 0.0].into(), 20f64.to_radians()).unwrap();
+    let tube = cut(&tube, &block([-300.0, -300.0, -300.0], [300.0, 300.0, 0.0]));
+    let plate = block([-150.0, -150.0, -8.0], [150.0, 150.0, 0.0]);
+    let at = [0.0, -30.0, 0.0];
+    let pick = edge_pick("tube", tube.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0, at);
+    for (length_mm, lengths) in [(44.0, 6), (45.5, 6), (30.0, 6)] {
+        let s = saved("fillet", &[("a", 2.5)], vec![("line", vec![pick.clone()])], |s| {
+            (s.face, s.all_around) = ("flat".into(), true);
+            s.spans = Some(WeldSpans { count: 6, length_mm, pitch_mm: 46.0 });
+        });
+        let volumes: Vec<f64> = built(&s, &[("plate", &plate), ("tube", &tube)]).iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+        assert_eq!(volumes.len(), lengths, "{length_mm} at 46: {volumes:?}");
+    }
+}
+
 /// B8-6: two channels 80 x 40 x 4, bends r 8, back to back, a butt weld picked on their two bottom flats: the
 /// flare-V at the bottom, 2 x 64 (1 - π/4), whatever their length; 150 and 300 long it was laid at the top.
 #[test]

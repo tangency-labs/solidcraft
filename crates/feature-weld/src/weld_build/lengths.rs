@@ -2380,21 +2380,25 @@ fn pieces(beads: &[Body], cuts: &[Cut]) -> Result<Vec<Body>> {
 }
 
 /// How much of `piece` lies along the lengths `spans` (each its course and its two ends along it),
-/// 0 to 1: read at three points of each of its edges but the ones on the `cuts`, the long edges the
-/// most.
+/// 0 to 1: read at three points of each of its edges but the ones on the `cuts` and the ones nearest to
+/// the very end of a length, the long edges the most.
 fn share_along(piece: &Body, paths: &[Path], spans: &[(usize, [f64; 2])], cuts: &[Cut]) -> f64 {
-    let inside = |p: [f64; 3]| {
+    // whether a point lies along a length, and whether right at an end of one: a corner's whole fill is nearest to the corner,
+    // where a length may end and a gap start (W241)
+    let along = |p: [f64; 3]| {
         let nearest = paths.iter().enumerate().map(|(k, path)| (k, path.place(p))).min_by(|x, y| x.1.0.total_cmp(&y.1.0));
-        let Some((k, (_, s))) = nearest else { return false };
+        let Some((k, (_, s))) = nearest else { return [false; 2] };
         let round = paths.get(k).filter(|p| p.closed).map_or(0.0, Path::length);
         // (within half the cut: a piece past it starts farther off)
         let holds = |[from, to]: [f64; 2], s: f64| s >= from - 0.5 * KERF && s <= to + 0.5 * KERF;
-        spans
-            .iter()
-            .filter(|(on, _)| *on == k)
-            .any(|&(_, span)| holds(span, s) || (round > 0.0 && (holds(span, s + round) || holds(span, s - round))))
+        let ends = |[from, to]: [f64; 2], s: f64| (s - from).abs() <= 0.5 * KERF || (s - to).abs() <= 0.5 * KERF;
+        let any = |is: &dyn Fn([f64; 2], f64) -> bool| {
+            let on = |span: [f64; 2]| is(span, s) || (round > 0.0 && (is(span, s + round) || is(span, s - round)));
+            spans.iter().filter(|(on, _)| *on == k).any(|&(_, span)| on(span))
+        };
+        [any(&holds), any(&ends)]
     };
-    // by whether the point lies on a cut, then whether it lies along a length
+    // by whether the point lies on a cut or at a length's end, then whether it lies along a length
     let mut share = [[0.0; 2]; 2];
     for e in 0..piece.edge_count() {
         let Some(curve) = piece.edge_curve(e) else { continue };
@@ -2403,10 +2407,11 @@ fn share_along(piece: &Body, paths: &[Path], spans: &[(usize, [f64; 2])], cuts: 
         let [Some(p), Some(q), Some(r), Some(u), Some(v)] = [0.0, 0.25, 0.5, 0.75, 1.0].map(at) else { continue };
         let long = far(p, q) + far(q, r) + far(r, u) + far(u, v);
         for x in [q, r, u] {
-            share[usize::from(cuts.iter().any(|c| c.holds(x)))][usize::from(inside(x))] += long;
+            let [inside, at_end] = along(x);
+            share[usize::from(at_end || cuts.iter().any(|c| c.holds(x)))][usize::from(inside)] += long;
         }
     }
-    // (what lies on a cut counts only where nothing else does)
+    // (what lies on a cut or at an end counts only where nothing else does)
     let [out, within] = if share[0][0] + share[0][1] > 0.0 { share[0] } else { share[1] };
     if out + within > 0.0 { within / (out + within) } else { 0.0 }
 }
