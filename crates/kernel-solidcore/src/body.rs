@@ -2482,7 +2482,7 @@ impl Body {
         if let Some(own) = self.own() {
             return own.smlib_as_read();
         }
-        let again = || self.smlib_import().and_then(|form| form.try_clone());
+        let again = || solidcraft_smlib::stop::unstoppable(|| self.smlib_import()).and_then(|form| form.try_clone());
         self.smlib()?.copy_as_made().and_then(|copy| copy.map_or_else(again, Ok)).map_err(|e| crate::smlib_error("SMLib copy", e))
     }
 

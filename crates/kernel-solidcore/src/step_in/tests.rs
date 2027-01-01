@@ -12212,28 +12212,52 @@ fn a_waiter_stopped_by_its_own_token_leaves_the_deferred_checks() {
     assert_eq!(checks.wait().as_deref(), Some(&want), "a waiter runs the rest");
 }
 
-/// A run of the checks that fails in the kernel outside any one check has checked nothing: it says
-/// so of every part, never that they are sound (#46277).
+/// A run of the checks that fails in the kernel outside any one check keeps what it found, and says
+/// of the parts it has not checked that it could not, never that they are sound (#46277).
 #[test]
-fn checks_that_fail_as_a_whole_say_so_of_every_part() {
+fn checks_that_fail_as_a_whole_say_so_of_the_parts_left() {
     let part = box_solid(Vec3::ZERO, Vec3::new(4.0, 5.0, 6.0)).unwrap();
     let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
     let _defer = DeferredHere::on();
     let (jobs, heals) = part_jobs(&part, &[IDENTITY, stretch]);
-    let whats: Vec<String> = jobs.iter().map(|j| j.what.clone()).collect();
-    assert_eq!(whats.len(), 2);
+    let [_, left] = &jobs[..] else { panic!("two parts to check") };
+    let want = format!("{}: needs repair before it can be modelled: SMLib's check could not run: it failed in the kernel", left.what);
     let checks = ImportChecks::start(jobs, heals, 2, None);
+    let ImportCheckWait::Finished(issues) = fail_after_one_part(&checks) else { panic!("the run ends") };
+    let said: Vec<(IssueKind, &str)> = issues.iter().map(|i| (i.kind, i.detail.as_str())).collect();
+    assert_eq!(said, [(IssueKind::NeedsRepair, want.as_str())], "the first part passed its check");
+}
+
+/// Waits for deferred checks as a command does, and fails once the first part is checked.
+fn fail_after_one_part(checks: &ImportChecks) -> ImportCheckWait {
     let mut asked = 0;
-    let end = checks.wait_until(|| {
+    checks.wait_until(|| {
         asked += 1;
         assert!(asked < 2, "a failure between two parts' checks (made by the test)");
         false
-    });
-    let ImportCheckWait::Finished(issues) = end else { panic!("{end:?}") };
-    let said: Vec<(IssueKind, &str)> = issues.iter().map(|i| (i.kind, i.detail.as_str())).collect();
-    let why = "needs repair before it can be modelled: SMLib's check could not run: it failed in the kernel";
-    let want: Vec<String> = whats.iter().map(|what| format!("{what}: {why}")).collect();
-    assert_eq!(said, want.iter().map(|w| (IssueKind::NeedsRepair, w.as_str())).collect::<Vec<_>>());
+    })
+}
+
+/// An import whose checks failed as a whole is not kept in the store: kept, it would come back with
+/// that for good, and its parts would never be checked (#46277). The next read checks them.
+#[test]
+fn an_import_whose_checks_failed_as_a_whole_is_checked_again_when_read_again() {
+    let text = boxes_step(2, "failed as a whole");
+    let store = Arc::new(MemoryStore::default());
+    let read = || {
+        super::forget_recent_step_imports();
+        super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap()
+    };
+    let _defer = DeferredHere::on();
+    let first = read();
+    let ImportCheckWait::Finished(issues) = fail_after_one_part(&first.report.checks) else { panic!("the run ends") };
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    super::wait_for_kept_imports();
+    assert!(store.entries.lock().unwrap().is_empty(), "the failed run is not kept");
+    drop(first);
+    let again = read();
+    assert_eq!(again.report.checks.wait().as_deref(), Some(&Vec::new()), "both parts pass");
+    store.wait_for(1);
 }
 
 /// The wall's faces lack trims and one corner of it lies off its edges. A measure makes the trims
