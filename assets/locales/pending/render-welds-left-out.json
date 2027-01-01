@@ -1,6 +1,6 @@
 {
   "en": { "render.welds_left_out": "The welds are left out of the render: with them the design is more than it can take. Hide parts or welds in Design, or for a CPU picture choose a larger CPU profile." },
-  "ar": { "render.welds_left_out": "تُركت اللحامات خارج العرض: معها يتجاوز التصميم ما يمكنه استيعابه. أخفِ أجزاءً أو لحامات في مساحة التصميم، أو اختر ملف CPU أكبر لصورة CPU." },
+  "ar": { "render.welds_left_out": "تُركت اللحامات خارج التصيير: معها يتجاوز التصميم ما يمكن للتصيير استيعابه. أخفِ أجزاءً أو لحامات في «التصميم»، أو اختر ملف موارد CPU أكبر لصورة على CPU." },
   "de": { "render.welds_left_out": "Die Schweißnähte fehlen im Rendering: mit ihnen ist die Konstruktion zu groß dafür. Teile oder Nähte in der Konstruktion ausblenden oder für ein CPU-Bild ein größeres CPU-Profil wählen." },
   "he": { "render.welds_left_out": "הריתוכים הושמטו מהרינדור: איתם התכן גדול ממה שהוא יכול להכיל. הסתר חלקים או ריתוכים בתכן, או בחר פרופיל CPU גדול יותר לתמונת CPU." },
   "ja": { "render.welds_left_out": "溶接はレンダリングから省かれています。溶接を含めると設計が上限を超えます。デザインで部品か溶接を非表示にするか、CPU 画像ではより大きい CPU プロファイルを選んでください。" },

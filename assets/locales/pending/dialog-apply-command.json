@@ -1,7 +1,7 @@
 {
   "ar": {
     "cmd.ui.dialog_apply": "تطبيق في مربع الحوار",
-    "ui.dialog_apply_none": "لا يوجد مربع حوار مفتوح فيه زر تطبيق."
+    "ui.dialog_apply_none": "لا يوجد مربع حوار مفتوح فيه زر «تطبيق»."
   },
   "de": {
     "cmd.ui.dialog_apply": "Dialog anwenden",

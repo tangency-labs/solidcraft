@@ -158,7 +158,7 @@
     "cmd.weld.part.edit": "تحرير قطعة ملحومة",
     "cmd.weld.part.library": "مكتبة القطع التي تُلحم",
     "cmd.weld.part.place": "قطع تُلحم",
-    "error.weld_part_choose": "اختر قطعة أولاً",
+    "error.weld_part_choose": "اختر قطعة أولًا",
     "error.weld_part_count": "يجب أن يكون العدد رقمًا صحيحًا من 1 إلى 1000",
     "error.weld_part_direction": "اختر حافة مستقيمة أو خطًا للاتجاه",
     "error.weld_part_one_place": "يبدأ الصف أو الشبكة أو الدائرة من موضع واحد: اختر موضعًا واحدًا فقط",

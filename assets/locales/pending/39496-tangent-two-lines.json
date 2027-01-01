@@ -3,7 +3,7 @@
     "sketch.error.tangent_two_lines": "Tangent needs at least one circle, arc or other curve. For a circle that touches both lines use {circle}, for a rounded corner use {fillet}."
   },
   "ar": {
-    "sketch.error.tangent_two_lines": "يلزم وجود دائرة أو قوس أو منحنٍ آخر واحد على الأقل. لرسم دائرة تمس الخطين استخدم «{circle}»، ولتقويس الزاوية استخدم «{fillet}»."
+    "sketch.error.tangent_two_lines": "يحتاج «مماس» إلى دائرة أو قوس أو منحنٍ آخر واحد على الأقل. لرسم دائرة تمس الخطين استخدم «{circle}»، ولتقويس الزاوية استخدم «{fillet}»."
   },
   "de": {
     "sketch.error.tangent_two_lines": "Tangential braucht mindestens einen Kreis, Bogen oder eine andere Kurve. Für einen Kreis, der beide Linien berührt, nehmen Sie „{circle}“, für eine abgerundete Ecke „{fillet}“."

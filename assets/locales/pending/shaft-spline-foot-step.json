@@ -1,6 +1,6 @@
 {
   "ar": {
-    "diagnostic.shaft_spline_foot_step": "تبقى درجة صغيرة عند قاعدة العمود لأن تدويرها أو شطفها لم يتمكن من اتباع قطر المسننات"
+    "diagnostic.shaft_spline_foot_step": "تبقى درجة صغيرة عند قاعدة العمود لأن تقويس القاعدة أو شطفها لم يتمكن من اتباع قطر المسننات"
   },
   "de": {
     "diagnostic.shaft_spline_foot_step": "am Fuß der Welle bleibt eine kleine Stufe, weil ihre Verrundung oder Fase dem Durchmesser der Verzahnung nicht folgen konnte"

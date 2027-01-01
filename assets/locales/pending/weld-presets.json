@@ -19,7 +19,7 @@
     "weld_presets.confirm_delete": "تأكيد الحذف",
     "weld_presets.delete": "حذف",
     "weld_presets.delete_prompt": "هل تحذف هذا الإعداد المسبق الشخصي؟ اللحامات الموجودة لا تتغير.",
-    "weld_presets.invalid_settings": "أكمل إعدادات اللحام أولاً. تحتاج الأطوال المتقطعة إلى عدد، أو إلى اختيار وصلتها.",
+    "weld_presets.invalid_settings": "أكمل إعدادات اللحام أولًا. تحتاج الأطوال المتقطعة إلى عدد، أو إلى اختيار وصلتها.",
     "weld_presets.overwrite": "حفظ التغييرات في الإعداد المسبق المحدد",
     "weld_presets.preset": "الإعداد المسبق",
     "weld_presets.rename": "إعادة تسمية",

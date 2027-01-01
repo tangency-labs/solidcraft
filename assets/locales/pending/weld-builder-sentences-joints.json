@@ -1,8 +1,8 @@
 {
   "ar": {
     "ui.weld.copy_left": "لم يُنسخ {weld} مع الأجزاء: {why}.",
-    "ui.weld.copy_left_more": "وكذلك {more} من اللحامات الأخرى.",
-    "ui.weld.copy_left_one": "وكذلك لحام آخر واحد.",
+    "ui.weld.copy_left_more": "ولا {more} من اللحامات الأخرى.",
+    "ui.weld.copy_left_one": "ولا لحام آخر واحد.",
     "ui.weld.notice.copy_moved": "نسخ أجزائه ليست حيث تضعها {feature}",
     "ui.weld.notice.copy_nothing": "لا يقع اختيار على {part} على أي شيء في نسخته",
     "ui.weld.notice.copy_off": "ليس حيث جرت اختياراته",
@@ -47,7 +47,7 @@
     "ui.weld.notice.said_hollow_not_closed": "الجدران المتعامدة مع هذه الوصلة لا تدور حولها دورة مغلقة",
     "ui.weld.notice.said_inside_hollow": "درزة حول داخل هذا الجزء المجوف",
     "ui.weld.notice.said_inside_not_flat": "تعذر جعل داخل هذا اللحام مسطحًا حول الثنيات: يمتد هناك إلى الزاوية مستويًا مع الصفيحتين.",
-    "ui.weld.notice.said_interface_thin": "أحد الأجزاء أرق من 0.2 mm عند هذا اللحام: يبرز اللحام المرسوم من خلفه.",
+    "ui.weld.notice.said_interface_thin": "أحد الأجزاء أرق من ‎0.2 mm‎ عند هذا اللحام: يبرز اللحام المرسوم من خلفه.",
     "ui.weld.notice.said_layer_contour": "تحتاج طبقة التكسية على جزء من وجه إلى محيط مغلق من رسم",
     "ui.weld.notice.said_layer_edges_square": "تعذر تشكيل حواف الطبقة هنا كما طُلب: تبقى قائمة",
     "ui.weld.notice.said_layer_not_flat": "يضع المحيط الطبقة على جزء من وجه مستوٍ: هذا الوجه ليس مستويًا، أزل المحيط",
@@ -106,7 +106,7 @@
     "ui.weld.notice.said_stud_on_face": "تقف قاعدة المسمار على وجه الجزء: لا يسمح أي معيار بفجوة تحتها",
     "ui.weld.notice.said_surface_arrow": "يلتقي السطحان هنا عند حافتيهما وبينهما زاوية واحدة: لا جانب آخر للحام. اختر جانب السهم",
     "ui.weld.notice.said_surface_each": "تقع الوصلات المختارة على جانبي سطح واحد: الحم كلًّا منها على حدة",
-    "ui.weld.notice.said_surface_edge": "لا تقع هنا أي حافة لأحد السطوح على الجزء الآخر: اختر الحافة التي تقف عليه",
+    "ui.weld.notice.said_surface_edge": "لا تقع هنا أي حافة لجسم سطحي على الجزء الآخر: اختر الحافة التي تقف عليه",
     "ui.weld.notice.said_surface_inside": "يقع السطح كله داخل الجزء الآخر بلا زاوية مكشوفة لدرزة",
     "ui.weld.notice.said_surface_other_type": "نوع آخر من اللحام على الجانب الآخر من سطح: لا يوضع عليه إلا لحام زاوي أو لحامات تثبيت",
     "ui.weld.notice.said_surface_thin": "ليس للسطح سماكة، وعمق هذا اللحام بقدر سماكة الأجزاء: أعط السطح سماكة ليصبح مصمتًا، أو استخدم لحامًا زاويًا",

@@ -4,8 +4,8 @@
     "prefs.drawing_dimension_card_help": "Place dimensions with a card and Finish instead of the docked panel and Cancel. Editing stays docked."
   },
   "ar": {
-    "prefs.drawing_dimension_card": "استخدام بطاقة لأبعاد الرسم",
-    "prefs.drawing_dimension_card_help": "ضع الأبعاد باستخدام بطاقة وزر إنهاء بدلاً من اللوحة المثبتة وزر إلغاء. يظل التحرير في اللوحة المثبتة."
+    "prefs.drawing_dimension_card": "استخدام بطاقة لأبعاد اللوحة",
+    "prefs.drawing_dimension_card_help": "ضع الأبعاد باستخدام بطاقة وزر «إنهاء» بدلًا من اللوحة المثبتة وزر «إلغاء». يظل التحرير في اللوحة المثبتة."
   },
   "de": {
     "prefs.drawing_dimension_card": "Karte für Zeichnungsmaße verwenden",

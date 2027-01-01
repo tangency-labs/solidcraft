@@ -5,7 +5,7 @@
   },
   "ar": {
     "plugin_install.command_pattern": "{pattern} - {count} أوامر",
-    "plugin_install.commands_left_out": "غير مشمولة، لأن الملحق لا يطلب الإذن الذي تحتاج إليه: {names}"
+    "plugin_install.commands_left_out": "غير مشمولة، لأن الإضافة لا تطلب الإذن الذي تحتاج إليه: {names}"
   },
   "de": {
     "plugin_install.command_pattern": "{pattern} - {count} Befehle",
