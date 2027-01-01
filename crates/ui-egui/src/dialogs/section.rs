@@ -99,14 +99,15 @@ fn twins<'a>(s: &'a Session, d: &Dialog, but: &str) -> Vec<&'a str> {
 
 /// Save keeps the section the dialog was opened on, and only as it was opened: with the plane it edits, or
 /// the same box, still in it. Undo, or saving the section again, can have put other planes in its place, and
-/// one of an older design, which has no id, can't be told from another like it once their names changed.
+/// one of an older design, which has no id, can't be told from another like it that got a new name since.
 /// Save then says so and changes nothing (#46082).
 pub(super) fn still_opened(s: &Session, d: &Dialog) -> Result<(), String> {
     use serde_json::Value;
     let Some(saved) = saved_now(s, d) else { return Ok(()) };
     let boxed = d.extra.get("saved_box").and_then(Value::as_array);
     let mut kept = ["edited_plane", "saved_plane"].into_iter().filter_map(|key| d.extra.get(key)).chain(boxed.into_iter().flatten());
-    let known = saved.id != 0 || d.extra.get("saved_twins").is_none_or(|before| *before == json!(twins(s, d, &saved.name)));
+    let before: Vec<&str> = d.extra.get("saved_twins").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let known = saved.id != 0 || twins(s, d, &saved.name).iter().all(|name| before.contains(name));
     if known && boxed.is_none_or(|planes| planes.len() == saved.planes.len()) && kept.all(|plane| plane_now(saved, plane).is_some()) {
         return Ok(());
     }

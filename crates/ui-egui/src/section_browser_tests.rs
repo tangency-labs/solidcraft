@@ -2273,7 +2273,10 @@ fn a_dialog_whose_saved_section_changed_says_so_and_leaves_it() {
             rename_in_browser(&mut h, "Twin", "Cut");
             name = "Mine";
         } else {
-            h.app.run("edit.undo", json!({})).unwrap();
+            // Taken off show is a step of its own, undone first.
+            for _ in 0..if case.ends_with("off show") { 2 } else { 1 } {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
             h.frames(3);
         }
         let before = h.app.session.doc.saved_sections.clone();
@@ -2287,6 +2290,28 @@ fn a_dialog_whose_saved_section_changed_says_so_and_leaves_it() {
         assert!(said.contains("“Cut” was changed"), "{case}: {said:?}");
         assert_eq!(h.app.session.doc.saved_sections, before, "{case}");
     }
+}
+
+/// Two sections of an older design just like each other, neither with an id, and the other one deleted
+/// while the dialog is open: the dialog's own is still known by its name, and Save moves it.
+#[test]
+fn a_dialog_on_a_section_that_has_no_id_outlives_its_twin() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Cut"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Twin"})).unwrap();
+    h.app.run("inspect.section", json!({"clear":true})).unwrap();
+    for saved in &mut h.app.session.doc_mut().saved_sections {
+        saved.id = 0;
+    }
+    crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+    h.frames(3);
+    crate::browser::delete_saved_section(&mut h.app, "Twin");
+    h.frames(3);
+    set_offset(&mut h, "6 mm");
+    ok(&mut h);
+    assert_eq!(saved_names(&h), [("Cut".to_string(), 1)]);
+    assert!((planes_of(&h, "Cut")[0].origin.z.abs() - 6.0).abs() < 1e-9);
 }
 
 /// Undo brings a section deleted in the browser back, under the dialog opened on it: Save is that
