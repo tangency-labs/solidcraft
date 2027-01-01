@@ -1472,7 +1472,7 @@ fn a_copy_turned_about_an_edge_is_right_where_placements_are_easily_mixed_up() {
 }
 
 /// The edge is edited after the copied part has moved, or seen from another placement than the one
-/// the copy was made in: no placement gives the saved line any more.
+/// the copy was made in.
 #[test]
 fn a_copy_turned_about_an_edge_follows_an_edit_of_it_after_its_part_has_moved() {
     // One placement only: the block's own edge x = 10 is at 20 once the part has moved, and at 14
@@ -1602,10 +1602,10 @@ fn a_copy_turned_about_an_edge_follows_an_edit_of_it_after_its_part_has_moved() 
     assert_copy_at(&s, &copy, [[100.0, 110.0], [-6.0, 0.0], [0.0, 4.0]], "the assembly moved, then the post in it");
 }
 
-/// Put under an assembly placed twice, an occurrence keeps its own transform while its part gets
-/// another place: the copy comes out as it does when the design is opened again.
+/// Another placement of the block comes to stand as far from the post as the copied one was: the
+/// copy is still of the one it was made of.
 #[test]
-fn a_copy_turned_about_an_edge_is_found_again_when_a_placement_gets_another_parent() {
+fn a_copy_turned_about_an_edge_keeps_its_placement_when_another_one_takes_its_place() {
     let (mut s, [first, second], names) = block_twice_beside_a_post();
     let copy = copy_about_edge(&mut s, &names[1], "Post", [50, 0], "180 deg");
     shift(&mut s, second, [10, 0, 0]);
@@ -1618,7 +1618,7 @@ fn a_copy_turned_about_an_edge_is_found_again_when_a_placement_gets_another_pare
     // The block then also stands at x = 105, 50 mm from the post, as the copied one was.
     let into = json!({"occurrence": first, "parent": assembly["component"], "parent_path": [assembly["occurrence"]]});
     run(&mut s, "occurrence.reparent", into);
-    assert_copy_at(&s, &copy, [[-10.0, 0.0], [-6.0, 0.0], [0.0, 4.0]], "another placement as far from the post");
+    assert_copy_at(&s, &copy, [[0.0, 10.0], [-6.0, 0.0], [0.0, 4.0]], "another placement as far from the post");
 }
 
 /// Without `origin` the copy keeps where the edge was as its own placement sees it: it stays when
@@ -1661,4 +1661,135 @@ fn a_copy_turned_about_an_edge_is_right_where_placements_stand_at_equal_distance
     run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
     let copy = copy_about_edge(&mut s, &name, "Post", [50, 0], "180 deg");
     assert_copy_at(&s, &copy, [[-110.0, -100.0], [-6.0, 0.0], [0.0, 4.0]], "made in a second placement");
+}
+
+/// A part moves and is then edited by just as much, or an edge comes to lie as another placement had
+/// it: the copy goes by the placement it was made of, not by where the numbers are the same.
+#[test]
+fn a_copy_turned_about_an_edge_is_right_when_an_edit_undoes_a_move() {
+    // One placement. The block's edge x = 10 goes to 16 with the part and back to 10 with the block
+    // 4 mm long. The copy is of the block where it stood, x 0 to 4, about x = 4.
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new", "name": "Block box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = copy_about_edge(&mut s, "Block", "Block", [10, 0], "180 deg");
+    shift(&mut s, part, [6, 0, 0]);
+    let block = s.doc.find_feature("Block box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": 4}}));
+    assert_copy_at(&s, &copy, [[4.0, 8.0], [-6.0, 0.0], [0.0, 4.0]], "moved 6 mm, 6 mm shorter");
+
+    // Two placements, the same about the first one's own edge.
+    let (mut s, [first, _], names) = block_twice_beside_a_post();
+    let copy = copy_about_edge(&mut s, &names[0], &names[0], [10, 0], "180 deg");
+    shift(&mut s, first, [10, 0, 0]);
+    let block = s.doc.find_feature("Block box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": 4}}));
+    assert_copy_at(&s, &copy, [[4.0, 8.0], [-6.0, 0.0], [0.0, 4.0]], "one of two moved, then shorter");
+
+    // Made in a component of the first block. The post goes 100 mm, as far as the blocks are apart:
+    // x 300 - (0 to 10).
+    let (mut s, _, names) = block_twice_beside_a_post();
+    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
+    let copy = copy_about_edge(&mut s, &names[0], "Post", [50, 0], "180 deg");
+    let post = s.doc.find_feature("Post box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [150, 0, 0]}}));
+    assert_copy_at(&s, &copy, [[290.0, 300.0], [-6.0, 0.0], [0.0, 4.0]], "the post as far on as the other block");
+
+    // That component goes 10 mm along X with its copy, then the post to x = 56: 10 + 112 - (0 to 10).
+    let (mut s, _, names) = block_twice_beside_a_post();
+    let stand = run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}))["occurrence"].as_u64().unwrap();
+    let copy = copy_about_edge(&mut s, &names[0], "Post", [50, 0], "180 deg");
+    shift(&mut s, stand, [10, 0, 0]);
+    let post = s.doc.find_feature("Post box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [56, 0, 0]}}));
+    assert_copy_at(&s, &copy, [[112.0, 122.0], [-6.0, 0.0], [0.0, 4.0]], "the component moved along X, then the post");
+}
+
+/// A copy saved before its placement was (`turn_seen_from`) turns as it did: about the line as the
+/// block's first placement has it. Editing its angle doesn't change that.
+#[test]
+fn an_older_copy_turned_about_an_edge_stays_as_it_was() {
+    for (picked, edge, x) in [(0, 10, [10.0, 20.0]), (1, 110, [110.0, 120.0])] {
+        let (mut s, [first, _], names) = block_twice_beside_a_post();
+        let copy = copy_about_edge(&mut s, &names[picked], &names[picked], [edge, 0], "180 deg");
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let features = saved["features"].as_array_mut().unwrap();
+        let old = features.iter_mut().filter_map(|f| f.as_object_mut()?.remove("turn_seen_from")).count();
+        assert_eq!(old, 1, "the copy saves what its turn goes with");
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        if picked == 1 {
+            // The edge of the second placement, 100 mm further on than the block has it.
+            let wrong = s.world_state().unwrap().body(&copy).unwrap().body.exact_bounds().unwrap();
+            assert!((wrong.min.x - 310.0).abs() < 1e-6, "as the last release turns it: {wrong:?}");
+            continue;
+        }
+        let at = [x, [-6.0, 0.0], [0.0, 4.0]];
+        assert_copy_at(&s, &copy, at, "an older copy");
+        shift(&mut s, first, [10, 0, 0]);
+        assert_copy_at(&s, &copy, at, "its part moved");
+        let move1 = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Move { .. })).unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": move1, "set": {"angle": "90 deg"}}));
+        assert_copy_at(&s, &copy, [[4.0, 10.0], [-10.0, 0.0], [0.0, 4.0]], "turned by less");
+    }
+}
+
+/// Edit Feature gives the copy's bodies and edge back as they are: it stays with its placement.
+#[test]
+fn a_copy_turned_about_an_edge_keeps_its_placement_when_it_is_edited() {
+    let (mut s, [_, second], names) = block_twice_beside_a_post();
+    let copy = copy_about_edge(&mut s, &names[1], &names[1], [110, 0], "180 deg");
+    let (id, saved) = s
+        .doc
+        .features
+        .iter()
+        .find_map(|f| match &f.kind {
+            FeatureKind::Move { rotate_about, turn_seen_from: Some(seen), .. } => Some((f.id, (rotate_about.clone().unwrap(), *seen))),
+            _ => None,
+        })
+        .expect("the copy saves what its turn goes with");
+    shift(&mut s, second, [10, 0, 0]);
+    let params = json!({"bodies": ["Block"], "origin": [110, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "about": saved.0, "copy": true});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.move", "params": params}));
+    let Some(FeatureKind::Move { turn_seen_from, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("no move") };
+    assert_eq!(*turn_seen_from, Some(saved.1));
+    // A quarter about the block's own edge (110, 0): x 110 - y and y from -10 to 0.
+    assert_copy_at(&s, &copy, [[104.0, 110.0], [-10.0, 0.0], [0.0, 4.0]], "edited after its part moved");
+}
+
+/// An assembly with such a copy in it, pasted as a new one: the new copy goes by the new block and
+/// post.
+#[test]
+fn a_copy_turned_about_an_edge_is_pasted_with_its_assembly() {
+    let mut s = Session::default();
+    let assembly = run(&mut s, "component.create", json!({"name": "Assembly", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false, "parent": "Assembly"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"}));
+    run(&mut s, "component.create", json!({"name": "Stake", "grounded": false, "parent": "Assembly"}));
+    let post = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new", "name": "Post box"});
+    run(&mut s, "solid.box", post);
+    run(&mut s, "component.activate", json!({"component": "Assembly"}));
+    copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
+    let seen = |s: &Session| -> Vec<u64> {
+        let of = |f: &solidcraft_doc::Feature| match &f.kind {
+            FeatureKind::Move { turn_seen_from: Some(seen), .. } => Some(seen.component),
+            _ => None,
+        };
+        s.doc.features.iter().filter_map(of).collect()
+    };
+    assert_eq!(seen(&s), [assembly]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pasted = run(&mut s, "component.paste_new", json!({"component": assembly, "translate": [0, 100, 0]}));
+    let new = pasted["component"].as_u64().unwrap();
+    assert_eq!(seen(&s), [assembly, new]);
+    // The new post 5 mm along X takes the new copy with it, to x 110 - (0 to 10), and not the old one.
+    let posts: Vec<u64> = s.doc.features.iter().filter(|f| f.name.starts_with("Post box")).map(|f| f.id).collect();
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    run(&mut s, "timeline.edit", json!({"feature": posts[1], "set": {"corner": [55, 0, 0]}}));
+    let world = s.world_state().unwrap();
+    for x in [[90.0, -6.0], [100.0, 94.0]] {
+        let there =
+            |b: &solidcraft_doc::ModelBody| b.body.exact_bounds().is_ok_and(|b| (b.min.x - x[0]).abs() < 1e-6 && (b.min.y - x[1]).abs() < 1e-6);
+        assert!(world.bodies.iter().any(there), "no copy at {x:?}");
+    }
 }

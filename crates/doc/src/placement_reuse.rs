@@ -1004,6 +1004,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             angle: _,
             copy: _,
             copy_frames: _,
+            turn_seen_from: _,
             carry,
             leave,
             // A turn about the bodies' centre is found from their own geometry.

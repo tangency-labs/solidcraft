@@ -1294,6 +1294,16 @@ impl PartingMethod {
     }
 }
 
+/// What the line of a turned copy goes with ([`FeatureKind::Move`]'s `turn_seen_from`): the closest
+/// component around both the copied body and the edge its turn was picked on, 0 for the root. When
+/// that moves, both have moved, and the copy turns about the same line of its body (#45276).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnSeenFrom {
+    pub component: u64,
+    /// That component's frame as the copied body saw it when it was copied.
+    pub frame: crate::Mat,
+}
+
 /// Where a thin wall lies against its curves. A closed loop's inside is the area it encloses;
 /// an open chain's is the side it bends toward (a straight one's, the left of its first
 /// curve as drawn).
@@ -5430,6 +5440,11 @@ pub enum FeatureKind {
         /// after the source-local move. Empty in older designs, which copy local geometry.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         copy_frames: Vec<crate::Mat>,
+        /// For a copy turned about an edge or round face (`rotate_about`), what the turn's line goes
+        /// with ([`TurnSeenFrom`]). Older copies have none and take the line into the frame of the
+        /// body's first placement, as a move does (`format/pending/copy-turn-seen-from.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_seen_from: Option<TurnSeenFrom>,
         /// Set when the turn is about the bodies' own centre: `origin` less the centre of their
         /// exact bounding box as the move was made, zero for a turn made at the centre. The turn
         /// then goes about that centre, where the earlier steps leave the bodies, plus this.

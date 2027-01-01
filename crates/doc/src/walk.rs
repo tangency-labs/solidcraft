@@ -169,6 +169,7 @@ impl Walk for crate::document::MeshData {}
 impl Walk for crate::document::MeshConvertMethod {}
 impl Walk for crate::document::RevolveConvention {}
 impl Walk for crate::document::LoftTip {}
+impl Walk for crate::document::TurnSeenFrom {}
 // A loft connector names the sections' own curves and edges, and holds no expression.
 impl Walk for crate::document::LoftConnector {}
 impl Walk for crate::document::LoftEndLeave {}

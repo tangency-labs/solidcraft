@@ -154,6 +154,7 @@ mod tests {
             angle: Some(angle.into()),
             copy: false,
             copy_frames: vec![],
+            turn_seen_from: None,
             carry: vec![],
             leave: vec![],
             follows_bodies: None,

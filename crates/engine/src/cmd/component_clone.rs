@@ -2881,6 +2881,12 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
         }
     }
+    // A component outside the copy is around the copy too.
+    if let FeatureKind::Move { turn_seen_from: Some(seen), .. } = kind
+        && let Some(mapped) = components.get(&seen.component)
+    {
+        seen.component = *mapped;
+    }
     Ok(())
 }
 
