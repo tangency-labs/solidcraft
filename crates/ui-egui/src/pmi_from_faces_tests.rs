@@ -1,5 +1,6 @@
 use super::*;
 use crate::scenario::Harness;
+use solidcraft_engine::geom::prelude::*;
 
 /// The plate of #36625's example: four like bores, looked at from the front and above.
 fn plate() -> Harness {
@@ -98,6 +99,10 @@ fn the_panel_shows_what_ok_makes_and_writes_nothing_before() {
     assert!(ready(open_panel(&mut h)), "{}", reply(&mut h)["issues"]);
     let shown = open_panel(&mut h).answer.as_ref().unwrap().preview.clone();
     assert_eq!((shown.boxes.len(), shown.sizes.len()), (4, 1), "every annotation OK makes is shown");
+    // The dimension's text shows where OK puts it, beside the part, like the other labels.
+    let place = list(&reply(&mut h), "suggestions").iter().find(|x| text(x, "id") == "size:f4").unwrap()["at"].clone();
+    let on_plane = shown.planes["size:f4"].to_local(shown.sizes[0].1);
+    assert!((on_plane.x - place[0].as_f64().unwrap()).abs() < 1e-9 && (on_plane.y - place[1].as_f64().unwrap()).abs() < 1e-9, "{on_plane:?} {place}");
     assert!(Arc::ptr_eq(&doc, &h.app.session.doc) && h.app.session.undo.len() == steps, "the preview writes nothing");
 
     let k = panel_mut(&mut h).clone();

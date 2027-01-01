@@ -333,11 +333,12 @@ pub(crate) fn dimension_in(app: &SolveApp, copy: &Session, plane: u64, constrain
     let saved = copy.doc.annotations.plane(plane)?;
     let sketch = view.now.as_ref().map_or(&saved.sketch, |n| &n.sketch);
     let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
-    let at = c.text.map_or_else(|| sized_point(sketch, constraint), Some)?;
     let ends = sketch.constraint_points(&c.kind).into_iter().filter_map(|i| sketch.point(i)).map(|p| frame.to_world(p)).collect();
     let (units, decimals) = (&copy.doc.units, app.preferences.length_decimals);
     let expr = c.param.as_ref().and_then(|p| copy.doc.param(p)).map(|p| p.expr.as_str());
     let shown = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sketch, &c.kind, c.text)?;
+    // The text is saved relative to what the dimension measures.
+    let at = c.text.map_or_else(|| sized_point(sketch, constraint), |stored| Some(solidcraft_engine::sketch::decode_text(&shown, stored)))?;
     let label = crate::dim_view::frame_label(&shown, &c.kind, expr, false, units, decimals, app.preferences.angle_decimals);
     let scale = solidcraft_engine::doc::display_units::unit_scale(units).0;
     let tolerance = c.tolerance.as_ref().map(|t| t.suffix(|v| v * scale)).unwrap_or_default();
