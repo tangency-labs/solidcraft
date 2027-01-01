@@ -1540,6 +1540,27 @@ fn pairs_measured_at_once_answer_as_one_by_one() {
     assert!(ahead() > 60, "{} measured ahead", ahead());
 }
 
+/// The pairs of a position really are measured at the same time, where there is more than one core: the
+/// first waits until another is under way.
+#[test]
+fn pairs_are_measured_at_the_same_time() {
+    if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+        return;
+    }
+    let (mut s, g) = comb();
+    let mut met = 0;
+    for value in [-15, -5, 0, 5, 15] {
+        drive(&mut s, json!(value));
+        let meeting = std::sync::Arc::new(super::Meeting::default());
+        super::MEETING.with(|m| m.replace(Some(meeting.clone())));
+        uncached(&g, |fresh| fresh.hits(&s, &mut 0, usize::MAX, true)).unwrap();
+        super::MEETING.with(|m| m.replace(None));
+        assert!(!meeting.alone.load(std::sync::atomic::Ordering::Relaxed), "one at a time at {value}");
+        met += usize::from(*meeting.came.lock().unwrap() > 1);
+    }
+    assert!(met > 0, "no position had two pairs to measure");
+}
+
 /// A budget that runs out at a pair held still runs out there as before, though the pair is not
 /// measured again: its work is counted all the same.
 #[test]

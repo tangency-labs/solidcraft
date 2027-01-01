@@ -1941,7 +1941,13 @@ impl ContactGeometry {
         }
         let threads = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_MEASURING_THREADS);
         let spent = AtomicUsize::new(0);
+        #[cfg(test)]
+        let meeting = MEETING.with(|m| m.borrow().clone());
         let measured = solidcraft_kernel::map_on_threads(&jobs, threads, |job| {
+            #[cfg(test)]
+            if let Some(meeting) = &meeting {
+                meeting.wait_for_another();
+            }
             if job.hit.load(Ordering::Relaxed) < job.pair || spent.load(Ordering::Relaxed) > allowed {
                 return None;
             }
@@ -2607,6 +2613,30 @@ thread_local! {
     static OCCURRENCES_READ: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Holds the first pair to be measured until a second is under way, which only another thread can
+/// begin while the first waits (tests).
+#[cfg(test)]
+#[derive(Default)]
+struct Meeting {
+    came: std::sync::Mutex<usize>,
+    another: std::sync::Condvar,
+    /// The wait ran out: nothing else was measured beside the first.
+    alone: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl Meeting {
+    fn wait_for_another(&self) {
+        let mut came = self.came.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *came += 1;
+        self.another.notify_all();
+        let waited = self.another.wait_timeout_while(came, std::time::Duration::from_secs(20), |came| *came < 2);
+        if waited.unwrap_or_else(std::sync::PoisonError::into_inner).1.timed_out() {
+            self.alone.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Pairs [`ContactGeometry::depth`] measured on the exact bodies (tests).
@@ -2614,6 +2644,8 @@ thread_local! {
     /// Pairs [`ContactGeometry::measured_ahead`] measured, and whether it measures none (tests).
     static AHEAD: Cell<usize> = const { Cell::new(0) };
     static ONE_BY_ONE: Cell<bool> = const { Cell::new(false) };
+    /// Where the pairs [`ContactGeometry::measured_ahead`] measures wait for each other (tests).
+    static MEETING: RefCell<Option<Arc<Meeting>>> = const { RefCell::new(None) };
     /// Pairs of bodies [`ContactGeometry::flat_pair`] made flat parts of where they stand (tests).
     static FLAT_PAIRS: Cell<usize> = const { Cell::new(0) };
     /// Whether every search on curved faces is taken as out of steps, with half the gap found (tests).
