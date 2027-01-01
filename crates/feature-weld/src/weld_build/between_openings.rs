@@ -115,7 +115,11 @@ fn stretches(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face:
         return None;
     }
     let line = corner_line(pair, on, parts)?;
-    let CornerLine { root, along, ways, ends: [from, to] } = line;
+    let CornerLine { root, along, ways, ends: [from, to], .. } = line;
+    // (a side at an angle is no opening: the bead is cut along it, [`direct::cut_along`])
+    if !line.sides.is_empty() {
+        return None;
+    }
     let half = Some(((1.0 + dot(ways[0], ways[1])) / 2.0).max(0.0).sqrt()).filter(|h| *h > 1e-6)?;
     let dip = if let FilletFace::Concave { depth } = face { depth } else { 0.0 };
     let legs = match size {
@@ -176,14 +180,14 @@ fn stretches(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face:
 
 /// The fillet of `size` along such a joint ([`stretches`]).
 pub(super) fn laid(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<Body> {
-    let Stretches { line: CornerLine { root, along, ways, .. }, legs, runs, .. } = stretches(pick, parts, size, face)?;
+    let Stretches { line: CornerLine { root, along, ways, ends, sides }, legs, runs, .. } = stretches(pick, parts, size, face)?;
     let y = cross(along, ways[0]);
     let toes = [Vec2::new(legs[0], 0.0), Vec2::new(legs[1] * dot(ways[1], ways[0]), legs[1] * dot(ways[1], y))];
     let region = straight_section(Vec2::new(0.0, 0.0), toes, face, None)?;
     let frame = solidcraft_kernel::api::Plane { origin: Vec3::from(root), x: Vec3::from(ways[0]), y: Vec3::from(y) };
     let ([from, _], [_, to]) = (*runs.first()?, *runs.last()?);
     let toes = [vscale(ways[0], legs[0]), vscale(ways[1], legs[1])];
-    let corner = StraightCorner { frame, region, root, along, from, to, toes, runs };
+    let corner = StraightCorner { run_outs: [None; 2], ends, frame, region, root, along, from, to, toes, runs, sides, follow: None };
     corner.prisms(&corner.region)
 }
 

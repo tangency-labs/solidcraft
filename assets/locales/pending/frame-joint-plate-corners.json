@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "ui.joint_plate.sharp_corner_angle": "زاوية حادة < الزاوية",
+    "ui.joint_plate.sharp_corner_cutback": "قطع الزاوية الحادة",
+    "ui.joint_plate.member_hole_diameter": "قطر ثقب العنصر",
+    "ui.joint_plate.member_hole_smaller": "أصغر من قطر ثقب الصفيحة"
+  },
+  "de": {
+    "ui.joint_plate.sharp_corner_angle": "Spitze Ecke < Winkel",
+    "ui.joint_plate.sharp_corner_cutback": "Rückschnitt spitzer Ecken",
+    "ui.joint_plate.member_hole_diameter": "Bohrungsdurchmesser im Profil",
+    "ui.joint_plate.member_hole_smaller": "Kleiner als der Bohrungsdurchmesser im Blech"
+  },
+  "en": {
+    "ui.joint_plate.sharp_corner_angle": "Sharp corner < Angle",
+    "ui.joint_plate.sharp_corner_cutback": "Sharp corner Cut-back",
+    "ui.joint_plate.member_hole_diameter": "Member hole diameter",
+    "ui.joint_plate.member_hole_smaller": "Smaller than plate hole diameter"
+  },
+  "he": {
+    "ui.joint_plate.sharp_corner_angle": "פינה חדה < זווית",
+    "ui.joint_plate.sharp_corner_cutback": "חיתוך פינה חדה",
+    "ui.joint_plate.member_hole_diameter": "קוטר חור ברכיב",
+    "ui.joint_plate.member_hole_smaller": "קטן מקוטר החור בפלטה"
+  },
+  "ja": {
+    "ui.joint_plate.sharp_corner_angle": "鋭角コーナー < 角度",
+    "ui.joint_plate.sharp_corner_cutback": "鋭角コーナー切り欠き",
+    "ui.joint_plate.member_hole_diameter": "部材穴径",
+    "ui.joint_plate.member_hole_smaller": "プレート穴径より小さい"
+  },
+  "ko": {
+    "ui.joint_plate.sharp_corner_angle": "예각 모서리 < 각도",
+    "ui.joint_plate.sharp_corner_cutback": "예각 모서리 절삭",
+    "ui.joint_plate.member_hole_diameter": "부재 구멍 지름",
+    "ui.joint_plate.member_hole_smaller": "판 구멍 지름보다 작음"
+  },
+  "vi": {
+    "ui.joint_plate.sharp_corner_angle": "Góc nhọn < Góc",
+    "ui.joint_plate.sharp_corner_cutback": "Cắt góc nhọn",
+    "ui.joint_plate.member_hole_diameter": "Đường kính lỗ thanh",
+    "ui.joint_plate.member_hole_smaller": "Nhỏ hơn đường kính lỗ tấm"
+  },
+  "zh": {
+    "ui.joint_plate.sharp_corner_angle": "锐角 < 角度",
+    "ui.joint_plate.sharp_corner_cutback": "锐角切除",
+    "ui.joint_plate.member_hole_diameter": "构件孔径",
+    "ui.joint_plate.member_hole_smaller": "小于板孔径"
+  }
+}

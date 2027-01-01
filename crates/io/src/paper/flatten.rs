@@ -96,24 +96,7 @@ mod tests {
     }
 
     fn distance_to_lines(p: Vec2, points: &[Vec2]) -> f64 {
-        let mut best_sq = f64::INFINITY;
-        for w in points.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            let (abx, aby) = (b.x - a.x, b.y - a.y);
-            let (apx, apy) = (p.x - a.x, p.y - a.y);
-            let len_sq = abx * abx + aby * aby;
-            let (dx, dy) = if len_sq == 0.0 {
-                (apx, apy)
-            } else {
-                let t = ((apx * abx + apy * aby) / len_sq).clamp(0.0, 1.0);
-                (apx - t * abx, apy - t * aby)
-            };
-            let d_sq = dx * dx + dy * dy;
-            if d_sq < best_sq {
-                best_sq = d_sq;
-            }
-        }
-        best_sq.sqrt()
+        points.windows(2).map(|w| p.extend(0.0).dist_to_segment(w[0].extend(0.0), w[1].extend(0.0))).fold(f64::INFINITY, f64::min)
     }
 
     fn check_samples_parallel(points: &[Vec2], tolerance: f64, sample: impl Fn(usize) -> Vec2 + Sync, label: impl Fn(usize) -> String + Sync) {

@@ -101,6 +101,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         rotation: 0.0,
         branches: Vec::new(),
         hardware: Some(hole),
+        joint: None,
         format: false,
     };
     if let Some(view) = note.anchor.view() {
