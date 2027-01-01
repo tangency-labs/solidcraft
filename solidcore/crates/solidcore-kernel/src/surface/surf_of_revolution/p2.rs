@@ -1141,6 +1141,50 @@ impl SurfOfRevolution {
         Ok(self.position.x_axis() * facing)
     }
 
+    /// Not upstream (#42739): whether this surface's generator may be read against the sides of
+    /// the axis of `source` ([`Self::generator_behind_axis`] with `source`'s
+    /// [`Self::generatrix_direction`]): the two sweep their generators about the same axis from
+    /// the same half plane. A surface of revolution is its generator turned about its axis by
+    /// the angles of its domain ([`Self::make_nurb_with_sweep_params`]), so where the axes are
+    /// one line pointing the same way, both generators lie on their frames' X/Z planes
+    /// ([`Self::planar_generator`], the constructor's own test) and the frames' X axes are one
+    /// direction, both generators turned by the same angle lie in the same half plane, and a
+    /// side of the axis read on one is that side on the other. Judged within `approx_tol_3d` at
+    /// the size of the generators (as far from the axis's origin as their ends and middles): the
+    /// axes by
+    /// [`Axis2Placement::are_coaxial`](crate::geom::axis2_placement::Axis2Placement::are_coaxial),
+    /// the directions by the points that far along them. [`Self::create_offset_surface`] keeps
+    /// `source`'s frame, so its surface passes; a surface recognised from a B-spline takes its
+    /// frame from its first circle and its generator from the B-spline's first iso curve, which
+    /// need not keep it.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR_NULL_POINTER` without a generator; those of the generators' evaluations.
+    pub fn sweeps_as(&self, k: &Kernel, source: &Self, approx_tol_3d: f64) -> Result<bool> {
+        if !(self.planar_generator && source.planar_generator) {
+            return Ok(false);
+        }
+        let origin = source.position.origin();
+        let mut size = 0.0_f64;
+        for gen in [self.gen()?, source.gen()?] {
+            let ivl = gen.natural_interval();
+            for t in [ivl.min(), 0.5 * (ivl.min() + ivl.max()), ivl.max()] {
+                size = size.max((gen.evaluate_point(k, t)? - origin).length());
+            }
+        }
+        let tol = crate::geom::tol::tol3d(approx_tol_3d);
+        let size = size.max(tol);
+        let along = |a: crate::geom::vector3d::Vec3, b: crate::geom::vector3d::Vec3| {
+            ((a - b) * size).length() <= tol
+        };
+        Ok(self
+            .position
+            .are_coaxial(&source.position, approx_tol_3d, size)
+            && along(self.position.z_axis(), source.position.z_axis())
+            && along(self.position.x_axis(), source.position.x_axis()))
+    }
+
     /// Not upstream (#42739): the stretches of this surface's own generator, in its STEP
     /// parameters (the surface's STEP V), that lie behind the axis from `toward`: of the
     /// stretches between the generator's crossings of the axis within `approx_tol_3d` (found as
@@ -1932,6 +1976,61 @@ mod tests {
         );
         assert!(behind(&[[1.0, 0.0, 0.0], [2.0, 0.0, 3.0]]).is_empty());
         assert!(behind(&[[0.0, 0.0, 0.0], [2.0, 0.0, 3.0]]).is_empty());
+    }
+
+    /// #42739: [`SurfOfRevolution::sweeps_as`]: the offset
+    /// [`SurfOfRevolution::create_offset_surface`] makes of a barrel (the cubic Bézier
+    /// (5, 0, 0), (7, 0, 1), (7, 0, 2), (5, 0, 3) about +z) sweeps as the barrel, and so does
+    /// the barrel itself; the same barrel with its frame turned a quarter about the axis (its
+    /// generator on the y-z plane), about an axis 0.01 off, or about the axis pointing down (its
+    /// frame's y reversed) does not.
+    #[test]
+    fn issue_42739_a_revolution_sweeps_as_another_only_from_its_axis_and_half_plane() {
+        let k = Kernel::default();
+        let barrel = |origin: Vec3, x: Vec3, y: Vec3| {
+            let points: Vec<CPoint> = [5.0, 7.0, 7.0, 5.0]
+                .into_iter()
+                .zip([0.0, 1.0, 2.0, 3.0])
+                .map(|(r, z)| {
+                    let p = origin + x * r + x.cross(y) * z;
+                    CPoint::new(p.x, p.y, p.z, NOW)
+                })
+                .collect();
+            let gen = Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(points, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap(),
+                3,
+                false,
+            ));
+            let mut s = SurfOfRevolution::new(
+                &k,
+                gen,
+                origin,
+                x,
+                y,
+                Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0),
+                false,
+            )
+            .unwrap();
+            s.make_nurb(&k).unwrap();
+            s
+        };
+        let (o, x, y) = (
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let source = barrel(o, x, y);
+        let tol = 1e-6;
+        let offset = source.create_offset_surface(&k, -1.0, tol).unwrap();
+        assert!(offset.sweeps_as(&k, &source, tol).unwrap());
+        assert!(source.sweeps_as(&k, &source, tol).unwrap());
+        let turned = barrel(o, y, x * -1.0);
+        assert!(turned.planar_generator());
+        assert!(!turned.sweeps_as(&k, &source, tol).unwrap());
+        let off_axis = barrel(Vec3::new(0.01, 0.0, 0.0), x, y);
+        assert!(!off_axis.sweeps_as(&k, &source, tol).unwrap());
+        let down = barrel(o, x, y * -1.0);
+        assert!(!down.sweeps_as(&k, &source, tol).unwrap());
     }
 
     /// tangency-labs/solidcore#973: a surface of revolution about +z through the origin

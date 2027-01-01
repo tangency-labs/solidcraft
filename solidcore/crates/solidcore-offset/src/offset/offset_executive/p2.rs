@@ -1045,8 +1045,10 @@ fn generator_stretch(
 ///
 /// A merged face whose surface is no revolution has no generator to read its kept stretch on:
 /// the extension before the merge ([`OffsetExecutive::extend_result_faces_prefix`]) carries an
-/// offset revolution on past the face as a B-spline, which the merge may leave so. Its source is
-/// then refused as not certified where the source's own offset generator (as
+/// offset revolution on past the face as a B-spline, which the merge may leave so. Nor has a
+/// revolution the merge recognised about another axis, or from another half plane, than the
+/// source's ([`SurfOfRevolution::sweeps_as`]): its generator's sides are not the source's. Its
+/// source is then refused as not certified where the source's own offset generator (as
 /// [`SurfOfRevolution::create_offset_surface`] makes it of a planar generator) keeps a stretch
 /// behind the axis anywhere on its domain, and passed where it keeps none; as before, the
 /// extension past the generator's own domain is not examined. A source whose generator is not
@@ -1066,6 +1068,7 @@ fn generator_stretch(
 /// [`SurfOfRevolution::generator_behind_axis`]: crate::surface::surf_of_revolution::SurfOfRevolution::generator_behind_axis
 /// [`SurfOfRevolution::create_offset_surface`]: crate::surface::surf_of_revolution::SurfOfRevolution::create_offset_surface
 /// [`SurfOfRevolution::stretch_under_offset`]: crate::surface::surf_of_revolution::SurfOfRevolution::stretch_under_offset
+/// [`SurfOfRevolution::sweeps_as`]: crate::surface::surf_of_revolution::SurfOfRevolution::sweeps_as
 ///
 /// # Errors
 ///
@@ -1128,7 +1131,8 @@ pub(crate) fn refuse_kept_past_axis(
 
 /// What [`refuse_kept_past_axis`] finds of `face` of `original`, through its use `faceuse`,
 /// whose offset faces in `built` are `made`: `None` where none keeps a stretch past the axis,
-/// and none is on a surface other than a revolution whose source's offset generator keeps one;
+/// and, where the kept stretch of one is not read (its surface is no revolution, or does not
+/// sweep as the source's), the source's offset generator keeps none;
 /// else the signed distance and the fold, the least wall over the source's stretches under
 /// the kept ones and its point, or `None` for a wall the search does not name or not read.
 ///
@@ -1174,6 +1178,12 @@ fn kept_past_axis_fold(
             unread = true;
             continue;
         };
+        // a revolution about another axis or from another half plane: the source's side means
+        // nothing on its generator
+        if !off.sweeps_as(kernel, rev, approx_tol_3d)? {
+            unread = true;
+            continue;
+        }
         let past = off.generator_behind_axis(kernel, toward, approx_tol_3d)?;
         if past.is_empty() {
             continue;
