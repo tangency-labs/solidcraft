@@ -1106,6 +1106,9 @@ The plane that the tip lies on closes over the place the cone leaves, so the wal
 shorter are asked too whether a face comes through them or lies on them (`faces_run_into`). A
 hole that ends under the cone, or a pin in the groove, is refused there. The slide of a smooth
 face above does not ask that (`a_cone_to_its_tip_is_not_moved_past_a_hole_or_a_pin`).
+A taper between two cylinders about its own axis slides by the same code where all of its offset
+lies past the axis, which the general move refuses
+(`a_taper_between_two_cylinders_slides_where_its_offset_passes_the_axis`).
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the

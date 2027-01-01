@@ -9432,9 +9432,8 @@ fn a_half_ball_does_not_move_through_another_face() {
     }
 }
 
-/// The 30 x 30 x 12 block whose top is at `top`, and the closed outline `corners` of the plane z = 0
-/// turned once about the x axis, taken from it or added to it.
-fn block_with_turned(corners: &[[f64; 2]], top: f64, op: crate::BooleanOp) -> Body {
+/// The closed outline `corners` of the plane z = 0, turned by `turn` about the x axis.
+fn outline_turned(corners: &[[f64; 2]], turn: f64) -> Body {
     use crate::sweep::{revolve, Curve};
     let at = |[x, r]: [f64; 2]| [x, r, 0.0];
     let profile: Vec<Curve> = corners
@@ -9445,7 +9444,13 @@ fn block_with_turned(corners: &[[f64; 2]], top: f64, op: crate::BooleanOp) -> Bo
             end: at(end),
         })
         .collect();
-    let tool = revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], 2.0 * PI, true).unwrap();
+    revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], turn, true).unwrap()
+}
+
+/// The 30 x 30 x 12 block whose top is at `top`, and the closed outline `corners` of the plane z = 0
+/// turned once about the x axis, taken from it or added to it.
+fn block_with_turned(corners: &[[f64; 2]], top: f64, op: crate::BooleanOp) -> Body {
+    let tool = outline_turned(corners, 2.0 * PI);
     let block = make_box([-15.0, -15.0, top - 12.0], [30.0, 30.0, 12.0]).unwrap();
     crate::boolean::boolean(block, tool, op).unwrap().unwrap()
 }
@@ -9609,14 +9614,7 @@ fn move_refused(b: &Body, at: &[[f64; 3]], d: f64) -> Error {
 #[test]
 #[allow(clippy::disallowed_methods)] // placement, not ops geometry
 fn part_turns_with_cones_to_their_tips_move_them() {
-    use crate::sweep::{revolve, Curve};
     all_fixes();
-    let corners = POINTED_GROOVE.map(|[x, r]| [x, r, 0.0]);
-    let profile: Vec<Curve> = corners
-        .iter()
-        .zip(corners.iter().cycle().skip(1))
-        .map(|(&start, &end)| Curve::Line { start, end })
-        .collect();
     for quarters in [1.0, 2.0, 3.0, 4.0] {
         let turn = 0.5 * PI * quarters;
         // in the middle of the turn, where no side and no seam is
@@ -9628,10 +9626,33 @@ fn part_turns_with_cones_to_their_tips_move_them() {
             (&[on(-6.5), on(6.5)], -0.5),
             (&[on(-6.5), on(6.5)], 0.5),
         ] {
-            let b = revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], turn, true).unwrap();
+            let b = outline_turned(&POINTED_GROOVE, turn);
             let long = 12.0 + 1.25 * d * cones.len() as f64;
             offsets(&b, cones, d, 4.0 * PI * quarters * long);
         }
+    }
+}
+
+/// A taper between two cylinders about its own axis slides along them too. Moved in by more than
+/// 5.6 all of its offset lies past the axis, which the general move refuses. It loses 1 in radius
+/// over 2 in length, so moved `d` along its normals it is the same taper `sqrt(5) d` further along
+/// the axis.
+#[test]
+fn a_taper_between_two_cylinders_slides_where_its_offset_passes_the_axis() {
+    all_fixes();
+    let shaft = [
+        [0.0, 0.0],
+        [0.0, 5.0],
+        [30.0, 5.0],
+        [34.0, 3.0],
+        [44.0, 3.0],
+        [44.0, 0.0],
+    ];
+    for d in [-6.0, -8.0] {
+        let b = outline_turned(&shaft, 2.0 * PI);
+        let on = d * 5.0_f64.sqrt();
+        let want = PI * (25.0 * (30.0 + on) + 4.0 / 3.0 * 49.0 + 9.0 * (10.0 - on));
+        offsets(&b, &[[32.0, 0.0, -4.0]], d, want);
     }
 }
 
