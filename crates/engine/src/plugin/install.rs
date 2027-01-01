@@ -284,11 +284,18 @@ pub fn installed(plugins: &Path, id: &str) -> Option<(String, String)> {
     if !folder.exists() {
         return None;
     }
-    let text = std::fs::read(folder.join("plugin.json")).ok().filter(|t| t.len() <= super::MAX_MANIFEST_BYTES);
-    Some(match text.and_then(|t| super::parse_package_manifest(&t, id, &folder).ok()) {
+    Some(match installed_manifest(plugins, id) {
         Some(m) => (m.name, m.version),
         None => (id.to_string(), String::new()),
     })
+}
+
+/// The manifest of the installed plugin of this id, if it can be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn installed_manifest(plugins: &Path, id: &str) -> Option<craft_plugin::Manifest> {
+    let folder = plugins.join(id);
+    let text = std::fs::read(folder.join("plugin.json")).ok().filter(|t| t.len() <= super::MAX_MANIFEST_BYTES)?;
+    super::parse_package_manifest(&text, id, &folder).ok()
 }
 
 /// [`install_locked`] under the write lock.

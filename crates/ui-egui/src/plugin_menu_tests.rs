@@ -4984,6 +4984,144 @@ mod native {
         std::fs::write(folder.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
     }
 
+    /// The plugin of [`write_panel_plugin`], whose row click also asks `craft:plugin/timer` to call
+    /// `make` again in 30 s. That call is no click, so it writes "ready" where the click wrote "posted".
+    fn write_timer_plugin(folder: &std::path::Path) {
+        write_panel_plugin(folder);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("plugin.json")).unwrap()).unwrap();
+        manifest["capabilities"].as_array_mut().unwrap().push(json!("timer@0.1"));
+        std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
+        let (package, version) = solidcraft_engine::plugin::API.split_once('@').unwrap();
+        let mut source = include_str!("../../craft-plugin-wasm/src/ui_fixture.wat")
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "inspect.measure")
+            .replace("__COMMAND_LEN__", "15")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2");
+        let mut edit = |old: &str, new: &str, times: usize| {
+            assert_eq!(source.matches(old).count(), times, "{old}");
+            source = source.replace(old, new);
+        };
+        edit(
+            "  (core module $main (;0;)\n",
+            r#"  (type $timer-import (instance
+    (alias outer 1 $plugin-error (type $error))
+    (export "plugin-error" (type $export-error (eq $error)))
+    (type $done (result (error $export-error)))
+    (type $after (func (param "ms" u64) (param "entry" string) (result $done)))
+    (export "after" (func (type $after)))))
+  (import "craft:plugin/timer@0.2.0" (instance $timer (type $timer-import)))
+  (alias export $timer "after" (func $after))
+  (core module $main (;0;)
+"#,
+            1,
+        );
+        edit(
+            "    (import \"ui\" \"set-data\" (func $set-data (type 0)))\n",
+            "    (import \"ui\" \"set-data\" (func $set-data (type 0)))\n    (import \"timer\" \"after\" (func $after (param i64 i32 i32 i32)))\n",
+            1,
+        );
+        edit(
+            "(result i32)\n      call $box\n",
+            "(result i32)\n      call $box\n      global.get $selected\n      if\n        i64.const 30000 i32.const 4040 i32.const 4 i32.const 5120 call $after\n      end\n",
+            1,
+        );
+        // The shim and its fix-up carry one more function, with the timer's own signature.
+        edit("(table (;0;) 2 2 funcref)", "(table (;0;) 3 3 funcref)", 2);
+        edit(
+            "    (func $shim-set-data (type 0)",
+            r#"    (type $after (func (param i64 i32 i32 i32)))
+    (export "2" (func $shim-after))
+    (func $shim-after (type $after) (param i64 i32 i32 i32)
+      local.get 0 local.get 1 local.get 2 local.get 3 i32.const 2 call_indirect (type $after))
+    (func $shim-set-data (type 0)"#,
+            1,
+        );
+        edit(
+            "    (import \"\" \"$imports\" (table",
+            "    (import \"\" \"2\" (func (;2;) (param i64 i32 i32 i32)))\n    (import \"\" \"$imports\" (table",
+            1,
+        );
+        edit("(i32.const 0) func 0 1)", "(i32.const 0) func 0 1 2)", 1);
+        edit(
+            "  (core instance $main (;2;)",
+            r#"  (alias core export $wit-component-shim-instance "2" (core func $indirect-after))
+  (core instance $timer-shim (export "after" (func $indirect-after)))
+  (core instance $main (;2;)"#,
+            1,
+        );
+        edit(
+            "      (with \"ui\" (instance $ui-shim))\n",
+            "      (with \"ui\" (instance $ui-shim))\n      (with \"timer\" (instance $timer-shim))\n",
+            1,
+        );
+        edit(
+            "  (core instance $fixup-args (;3;)\n",
+            r#"  (core func $lower-after (canon lower (func $after) (memory $memory) (realloc $realloc)))
+  (core instance $fixup-args (;3;)
+    (export "2" (func $lower-after))
+"#,
+            1,
+        );
+        std::fs::write(folder.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+    }
+
+    /// A real plugin sets a timer from a click in its panel, and its callback fills the panel, also
+    /// when the design changes while the callback runs.
+    #[test]
+    fn a_plugin_timer_set_by_a_click_fills_the_panel_later() {
+        use solidcraft_engine::plugin::ui::UiValue;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let folder = h.dir.join("sample");
+        write_timer_plugin(&folder);
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":folder.to_string_lossy()})).unwrap();
+        h.app.preferences.plugin_grants.insert(
+            "sample".into(),
+            solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() },
+        );
+        h.frames(1);
+        let (initial, _) = h.call_queued("engine.execute", json!({"command":"sample.make","params":{"approval":inspected["approval"],"params":{}}}));
+        assert_eq!(initial["ok"], true, "{initial}");
+        h.frames(3);
+        assert!(h.app.session.plugin_state.timers.is_empty(), "only the click sets the timer");
+        let at = crate::scenario::rect_of("plugin-panel:sample:jobs:row:op1").expect("a real shared-host table row").center();
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(at, pressed));
+        }
+        settle(&mut h);
+        h.frames(2);
+        let state = |h: &crate::scenario::Harness| {
+            let mut data = h.app.session.plugin_panels()[0].data.clone();
+            // The window shows what a run wrote from its next frame on; no frame is drawn here.
+            data.merge_frame();
+            data.get("/jobs/0/state").cloned()
+        };
+        assert_eq!(state(&h), Some(UiValue::Text("posted".into())));
+        let timers = &h.app.session.plugin_state.timers;
+        assert_eq!(timers.len(), 1, "{timers:?}");
+        assert_eq!((timers[0].entry.as_str(), timers[0].interval_ms), ("make", None));
+        // Nothing else may wait for its turn when the timer comes due.
+        crate::plugin_events::drain(&mut h.app).unwrap();
+
+        // The design changes while the callback runs, so what it read is out of date.
+        h.app.now += 60.0;
+        crate::plugin_events::tick(&mut h.app, &h.ctx);
+        assert!(h.app.session.plugin_state.timers[0].running);
+        h.app.session.execute("document.metadata.set", &json!({"key":"description","value":"Edited meanwhile"})).unwrap();
+        crate::plugin_events::drain(&mut h.app).unwrap();
+        assert_eq!(state(&h), Some(UiValue::Text("posted".into())), "an outdated answer isn't shown");
+
+        h.app.now += 1.0;
+        crate::plugin_events::tick(&mut h.app, &h.ctx);
+        crate::plugin_events::drain(&mut h.app).unwrap();
+        assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+        assert_eq!(state(&h), Some(UiValue::Text("ready".into())), "the callback ran again and filled the panel");
+        assert!(h.app.session.plugin_state.timers.is_empty(), "a one-time timer ends with its answer");
+    }
+
     /// Another design comes to the front: it gets the installed plugins' panels at once. The Model
     /// tab no longer reads the plugins, and so no longer syncs the panels, on every frame (#21594).
     #[test]

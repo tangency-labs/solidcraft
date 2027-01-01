@@ -1411,8 +1411,12 @@ fn an_older_drawings_sections_with_a_hidden_letter_keep_their_cutting_line_hidde
     assert!(!saved.contains("show_cutting_line"), "a line that shows saves nothing: {saved}");
 
     let mut older: Value = serde_json::from_str(&saved).unwrap();
-    let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "section-cutting-line-shown").collect();
-    older["format_pending"] = json!(before);
+    // As a build just before the change saved it: format 39, the one that holds it, with that
+    // format's other changes in its list, so this one alone of them runs as it opens. Not
+    // `DRAWING.current()` with `pending_names()`: a pending change moves the current number past 39,
+    // and this one never ran.
+    older["format"] = json!(DRAWING.format_string(39));
+    older["format_pending"] = json!(["dimension-text-direction", "linear-diameter", "table-cell-padding", "view-thread-symbols"]);
     let opened = Drawing::from_json(&older.to_string()).unwrap();
     let line = |id: u64| opened.view(id).unwrap().label.as_ref().unwrap().show_cutting_line;
     assert_eq!([line(cuts[0]), line(cuts[1]), line(cuts[2]), line(top)], [true, false, true, true]);
@@ -2340,6 +2344,7 @@ fn a_flipped_section_keeps_its_numbers_and_what_its_leaders_end_on() {
                     first_end: None,
                     second_end: None,
                     extension_from_point: false,
+                    extension_beside_round: false,
                 })]);
                 // Its model points, on the view's plane, and whether its numbers' signs are the view's.
                 let signs = at == 3 && !matches!(direction, LinearDirection::Along(_));
@@ -2650,6 +2655,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
+        joint: None,
         format: false,
     })]);
     drawing.validate().unwrap();

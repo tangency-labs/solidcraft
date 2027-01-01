@@ -896,6 +896,37 @@ fn imported_mesh_for_conversion() -> Harness {
     h
 }
 
+/// Check Mesh picked in the command search repairs a copy of the mesh, which takes seconds on a
+/// large scan: beside the window too. The window's run then finds the report kept.
+#[test]
+fn check_mesh_picked_in_the_window_is_computed_beside_it() {
+    let mut h = imported_mesh_for_conversion();
+    crate::dialogs::cancel(&mut h.app);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.app.start("mesh.check");
+    assert!(h.app.computing_since().is_some(), "computing beside the window");
+    for _ in 0..3000 {
+        if h.app.session.has_mesh_check("Mesh") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.session.has_mesh_check("Mesh"), "repaired by the worker");
+    assert!(h.app.computing_since().is_some(), "the window waits for it");
+    finish.send(()).unwrap();
+    for _ in 0..3000 {
+        h.frames(1);
+        if h.app.computing_since().is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.computing_since().is_none(), "done");
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+}
+
 /// Convert Mesh has no preview but takes seconds on a large mesh: OK computes it beside the
 /// window, which goes on drawing, and applies it once it is in, without evaluating it again.
 #[test]
@@ -1966,6 +1997,69 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The answer of a model render (`ui.render`) of a small box at `width` × `height`.
+fn model_render_answer(width: f64, height: f64) -> serde_json::Value {
+    use crate::control::ControlRequest;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let (req, reply) = ControlRequest::new("ui.render", json!({"width": width, "height": height}));
+    tx.send(req).unwrap();
+    h.frames(1);
+    let answer = reply.try_recv().unwrap_or_else(|_| panic!("{width}x{height}: not answered in the frame"));
+    assert_eq!(answer["ok"], true, "{width}x{height}: {answer}");
+    answer["result"].clone()
+}
+
+fn render_size(reply: &serde_json::Value) -> (Option<u64>, Option<u64>) {
+    (reply["width"].as_u64(), reply["height"].as_u64())
+}
+
+fn render_warns_of(reply: &serde_json::Value, text: &str) -> bool {
+    reply["warning"].as_str().is_some_and(|w| w.contains(text))
+}
+
+/// A model render (`ui.render`) says the size it drew: a side outside 16..8192 is drawn at the
+/// nearest limit and the reply's `width` and `height` say so, and its `warning` names the side.
+#[test]
+fn a_model_render_reports_its_clamped_width() {
+    let reply = model_render_answer(100_000.0, 24.0);
+    assert_eq!(render_size(&reply), (Some(8192), Some(24)), "{reply}");
+}
+
+#[test]
+fn a_model_render_reports_its_clamped_height() {
+    let reply = model_render_answer(32.0, 3.0);
+    assert_eq!(render_size(&reply), (Some(32), Some(16)), "{reply}");
+}
+
+#[test]
+fn a_model_render_warns_of_a_clamped_width() {
+    let reply = model_render_answer(100_000.0, 24.0);
+    assert!(render_warns_of(&reply, "`width` 100000"), "{reply}");
+    assert!(!render_warns_of(&reply, "`height`"), "{reply}");
+}
+
+#[test]
+fn a_model_render_warns_of_a_clamped_height() {
+    let reply = model_render_answer(32.0, 3.0);
+    assert!(render_warns_of(&reply, "`height` 3"), "{reply}");
+    assert!(!render_warns_of(&reply, "`width`"), "{reply}");
+}
+
+#[test]
+fn a_model_render_inside_the_limits_reports_its_own_size_without_a_clamp_warning() {
+    let reply = model_render_answer(48.0, 32.0);
+    assert_eq!(render_size(&reply), (Some(48), Some(32)), "{reply}");
+    assert!(!render_warns_of(&reply, "`width`") && !render_warns_of(&reply, "`height`"), "{reply}");
+}
+
 /// Cancelling a `ui.render` waiting beside the window (active design or background tab): when the
 /// request names a `path`, the stopped reply warns that its file may still be written; without a
 /// `path`, it reports that nothing was applied.
@@ -2132,6 +2226,79 @@ fn ok_that_adopts_a_computed_result_drops_an_earlier_notices_undo() {
         assert!(!h.app.status_undo, "{wait:?}: the earlier Undo is still offered: {:?}", h.app.status);
         assert!(!h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("an earlier move")), "{wait:?}: {:?}", h.app.status);
     }
+}
+
+/// #44490: OK on an edited web ended the app on Linux. Its worker had the 2 MiB a thread gets by
+/// default, and took more. A stack overflow ends the whole process, and `cargo xtask test` gives
+/// every thread 8 MiB by `RUST_MIN_STACK`, so this runs in a child process without that variable.
+/// The build without solidcore makes no webs, and its threads ask for no stack.
+#[cfg(feature = "solidcore")]
+#[test]
+fn ok_on_an_edited_web_has_the_stack_it_needs() {
+    /// `depth` frames that each hold 64 KiB of stack, twice that unoptimised.
+    #[inline(never)]
+    #[allow(clippy::large_stack_arrays)]
+    fn hold(depth: usize) -> usize {
+        let frame = std::hint::black_box([1u8; 64 << 10]);
+        let below = if depth > 1 { hold(depth - 1) } else { 0 };
+        std::hint::black_box(&frame);
+        below + 1
+    }
+
+    const TEST: &str = "apply_off_thread_tests::ok_on_an_edited_web_has_the_stack_it_needs";
+    const CHILD: &str = "SOLIDCRAFT_APPLY_STACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env_remove("RUST_MIN_STACK")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}\n{stdout}\n{stderr}", output.status);
+        assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"), "the child must run the test: {stdout}");
+        return;
+    }
+
+    // The window's part, on a stack like the app's main thread has: only its workers are tested.
+    let window = solidcraft_engine::kernel::kernel_thread("window").spawn(|| {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        h.app.run("solid.box", json!({"length": 40, "width": 50, "height": 3})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "Walls"})).unwrap();
+        for (id, y) in [("a", 5), ("b", 35)] {
+            h.app.run("sketch.line", json!({"points": [[5, y], [35, y]], "ids": [id]})).unwrap();
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let web = json!({"sketch": "Walls", "curves": ["a", "b"], "direction": "normal", "thickness": 2, "operation": "new"});
+        let feature = h.app.run("solid.web", web).unwrap()["feature"].as_u64().unwrap();
+        // The plate, and two walls of 30 × 2 × (15 - 3) mm.
+        h.step(&json!({"expect": {"bodies": 2, "volume": 6000 + 2 * 720}})).unwrap();
+
+        h.call("ui.editFeature", json!({"feature": feature}));
+        let dialog = h.app.dialog.as_mut().unwrap();
+        let crate::dialogs::Kind::Rib { thickness, .. } = &mut dialog.kind else { panic!("the web's dialog") };
+        *thickness = "3".into();
+        let dialog = dialog.clone();
+        h.app.applying = crate::dialogs::begin_applying(&h.app, &dialog);
+        assert!(h.app.applying.is_some(), "OK computes on its worker");
+        until_applied(&mut h);
+        assert!(h.app.dialog.is_none(), "OK did not apply: {:?}", h.app.dialog);
+        // The walls are 3 mm thick now.
+        h.step(&json!({"expect": {"bodies": 2, "volume": 6000 + 2 * 1080}})).unwrap();
+    });
+    window.unwrap().join().unwrap();
+
+    // How much the web takes depends on the build, so the size is checked too: 2.5 MiB, more
+    // than the default, fit on the worker (5 MiB unoptimised).
+    let (tx, held) = std::sync::mpsc::channel();
+    let _applying = crate::dialogs::start_applying(Vec::new(), Default::default(), 0.0, Duration::ZERO, move || {
+        let _ = tx.send(hold(40));
+        Err("only the stack is tested".into())
+    });
+    assert_eq!(held.recv_timeout(Duration::from_secs(60)), Ok(40));
 }
 
 fn background_dry_run_setup() -> (Harness, String, u64) {

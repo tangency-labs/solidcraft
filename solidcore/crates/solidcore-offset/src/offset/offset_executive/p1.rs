@@ -338,6 +338,9 @@ pub struct OffsetExecutive {
     /// edge on the kept edge of two faces that meet nearly tangentially
     /// ([`Self::set_exact_blunt_ends`]).
     exact_blunt_ends: bool,
+    /// Not upstream (solidcraft#38616): whether a local operation's body has a free edge
+    /// ([`Self::set_moves_open_sheet`]).
+    moves_open_sheet: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
     /// (not upstream, #37378) whether a skin of the body moved over another whole
@@ -489,7 +492,8 @@ pub struct OffsetExecutive {
     pub(super) mated_edgeuses: BTreeSet<EdgeuseId>,
     /// Not upstream (#26099): in a local operation, the original edge uses whose offset
     /// closes to a point, and that point (`trim_extended_edge`); the gap search squeezes
-    /// their offset edges out (`squeeze_edges_closed_at_points`).
+    /// their offset edges out (`squeeze_edges_closed_at_points`). In an inset
+    /// (tangency-labs/solidcore#3411), [`OffsetExecutive::squeeze_closed_inset_edges`] does.
     pub(super) closed_edgeuses: BTreeMap<EdgeuseId, crate::math::Point3>,
     /// Not upstream: the source uses whose mated offset reached no neighbour's offset at
     /// either end (the trim took the drop of both its vertices): where both edges of a
@@ -696,6 +700,7 @@ impl OffsetExecutive {
             thread_reach: None,
             thread_ends: ThreadEnds::default(),
             exact_blunt_ends: false,
+            moves_open_sheet: false,
             blunt_end_made: false,
             skin_swallowed: false,
             drop_swallowed: false,
@@ -1622,6 +1627,17 @@ impl OffsetExecutive {
     ) {
         self.thread_reach = Some(reach);
         self.thread_ends = ends;
+    }
+
+    /// Not upstream (solidcraft#38616): the body of this local operation has a free edge, so the open
+    /// edges it continues end on their own turn. A closed body's end as they always did.
+    pub(crate) fn set_moves_open_sheet(&mut self) {
+        self.moves_open_sheet = true;
+    }
+
+    /// Whether [`Self::set_moves_open_sheet`] was called.
+    pub(super) fn moves_open_sheet(&self) -> bool {
+        self.moves_open_sheet
     }
 
     /// Not upstream (tangency-labs/solidcraft#36673): a local operation's moved edges end on the
