@@ -118,6 +118,10 @@ pub(super) fn resolve(s: &Session, scene: &ProductScene, bindings: &SurfaceBindi
                 }
             }
             SurfaceSource::Embedded(source) => {
+                // Ambient occlusion is retained for exchange, never multiplied into base color.
+                if source.base_color.is_none() && source.normal_open_gl.is_none() && source.roughness.is_none() && source.metallic.is_none() {
+                    continue;
+                }
                 wire["flip_v"] = json!(source.flip_v);
                 for (field, id) in [
                     ("base_color_srgb", source.base_color),

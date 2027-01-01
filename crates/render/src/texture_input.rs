@@ -179,6 +179,7 @@ impl TextureSource {
         if cancelled() {
             return Err(invalid("texture decoding cancelled"));
         }
+        let channels = image.color();
         let pixels = guarded(|| Ok(image.into_rgba8().into_raw()))?;
         if cancelled() {
             return Err(invalid("texture decoding cancelled"));
@@ -186,7 +187,7 @@ impl TextureSource {
         if pixels.len() as u64 != self.info.rgba_bytes {
             return Err(invalid("decoded texture dimensions changed"));
         }
-        Ok(DecodedTexture { info: self.info.clone(), pixels })
+        Ok(DecodedTexture { info: self.info.clone(), pixels, channels })
     }
 }
 /// Completed pixels retain encoded channel values. sRGB conversion, normal basis handling
@@ -194,8 +195,19 @@ impl TextureSource {
 pub struct DecodedTexture {
     info: TextureInfo,
     pixels: Vec<u8>,
+    channels: image::ColorType,
 }
 impl DecodedTexture {
+    /// Distinguish source data from channels synthesized during RGBA expansion.
+    pub fn has_channel(&self, channel: char) -> bool {
+        match channel {
+            'r' => true,
+            'g' | 'b' => self.channels.has_color(),
+            'a' => self.channels.has_alpha(),
+            _ => false,
+        }
+    }
+
     pub fn info(&self) -> &TextureInfo {
         &self.info
     }

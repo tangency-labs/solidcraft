@@ -336,7 +336,15 @@ impl RenderSettings {
                 for (role, id) in source.role_resources() {
                     let resource = self.texture_resources.required(&id)?;
                     resource.validate_role(role)?;
-                    if matches!(setup.job, Some(RenderJob::CpuRaytrace { .. })) {
+                    if let Some(recipe) = source.recipes.iter().find(|r| r.role == role) {
+                        let original = self.texture_resources.required(&recipe.original)?;
+                        original.validate_role(role)?;
+                        if original.dimensions() != resource.dimensions() {
+                            return Err(DocError::Invalid("prepared map dimensions differ from the original".into()));
+                        }
+                    }
+                    if role != solidcraft_render::texture_input::MapRole::AmbientOcclusion && matches!(setup.job, Some(RenderJob::CpuRaytrace { .. }))
+                    {
                         resource.validate_cpu_encoding()?;
                     }
                 }
