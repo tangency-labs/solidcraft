@@ -36,6 +36,22 @@ pub struct NamingOrigin {
     pub mats: Vec<crate::Mat>,
 }
 
+impl NamingOrigin {
+    /// The bodies the feature makes faces with that its history does not hold, by name: those a Split
+    /// Body cuts with (a surface body, a body whose face is the tool, each whole body), and the one a
+    /// Solid Sweep carries. None for any other feature, whose history names the faces of its tools.
+    pub(crate) fn tools_without_history(&self) -> Vec<&str> {
+        match &self.feature.kind {
+            FeatureKind::Split { tool, tool_bodies, tool_body_features, .. } => {
+                let named = tool.iter().map(|face| &face.body).chain(tool_bodies).map(AsRef::as_ref);
+                named.chain(tool_body_features.iter().flat_map(|made| self.before.feature_body_names(made.0))).collect()
+            }
+            FeatureKind::SolidSweep { tool, .. } => vec![tool.as_ref()],
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// Cached persistent edge names of a body, with an O(1) exact-name index.
 #[derive(Debug)]
 pub(crate) struct EdgeNameIndex {

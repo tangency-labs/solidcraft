@@ -1899,6 +1899,15 @@ pub struct CapturePositionParams {
     /// Optional timeline feature name.
     #[serde(default)]
     pub name: Option<String>,
+    /// Whether to add a Capture Position entry to the timeline (default true). `false` keeps every
+    /// pending move as the component's placement, with no entry. A move that follows a parameter
+    /// stays pending then: only an entry keeps what it follows.
+    #[serde(default)]
+    pub timeline: Option<bool>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What `component.capture_position` returns.
@@ -1911,6 +1920,9 @@ pub struct CapturePositionResult {
     /// The timeline feature created, when at least one move or joint was captured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature: Option<u64>,
+    /// With `timeline: false`: how many moves stay pending because they follow a parameter.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pending: usize,
     /// The occurrences whose move was not kept, by name: the joints put them back where they hold
     /// them. Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
