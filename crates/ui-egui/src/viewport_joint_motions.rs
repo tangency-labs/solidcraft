@@ -96,6 +96,13 @@ pub(crate) fn world(app: &SolveApp) -> Option<Arc<ModelState>> {
     drawn(app).map(|l| l.world.clone())
 }
 
+/// The world the frames of the drag under way began on, whether they are drawn by moving its bodies or, without a GPU
+/// for it (Wireframe, a section view), placed one by one.
+pub(crate) fn began_world(app: &SolveApp) -> Option<Arc<ModelState>> {
+    let (doc, world, pending) = began_on(app)?;
+    (Arc::ptr_eq(doc, &app.session.doc) && *pending == app.session.pending_moves).then(|| world.clone())
+}
+
 /// The move this frame draws body `i` of [`world`] by (world coordinates, after its placement):
 /// `None` for a body that stays, or when the frame is not drawn by moving the bodies.
 pub(crate) fn moved_by(app: &SolveApp, i: usize) -> Option<Mat> {
@@ -136,6 +143,7 @@ pub(crate) fn follow(app: &mut SolveApp) {
 fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
     crate::joint_drag::began_on(app)
         .or_else(|| crate::joint_handles::began_on(app))
+        .or_else(|| crate::weld_drag::began_on(app))
         .or_else(|| crate::dialogs_motion::began_on(app))
         .or_else(|| crate::joint_drag::released_on(app))
         // A step that shows poses is drawn from the placed world: the GPU moves only occurrences.
@@ -345,13 +353,14 @@ fn first_path(doc: &Document, comp: u64) -> Vec<u64> {
 /// the CPU from where they are (a section's outlines, an analysis's colours, a preview, an open
 /// dialog's feedback, kept print faces, a face or an edge lit on a moving part, a sketch or
 /// construction moving with one, the picture while a design opens, Wireframe's outlines on
-/// curved surfaces, #12789, see-through moving bodies where their order is sorted on the CPU).
+/// curved surfaces, #12789, in the whole view or on a moving body alone, see-through moving bodies where their order is sorted on the CPU).
 fn drawable(app: &SolveApp, l: &DragMotions) -> bool {
     // See-through surfaces blended without sorting need nothing from the CPU.
     let sorted_on_the_cpu = !app.viewport.gpu.is_some_and(|g| g.oit);
     !l.stale
         && !(l.see_through && sorted_on_the_cpu)
         && app.ui.visual_style != 2
+        && !l.world.bodies.iter().zip(&l.carried).any(|(b, carrier)| carrier.is_some() && super::body_style(app, b.definition_name()) == 2)
         // A dialog draws what it previews or picks where the world shown has it.
         // The Motion Study dialog shows its steps only as these moves (`dialogs_motion::began_on`).
         && (app.dialog.is_none() || crate::dialogs_motion::began_on(app).is_some())

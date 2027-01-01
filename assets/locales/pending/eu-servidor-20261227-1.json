@@ -1,0 +1,27 @@
+{
+  "eu": {
+    "ai.prefs.permission_override_tip": "Aukeratu zer egin dezakeen agente honek SolidCraft-en tresnekin galdetu gabe. “{global}”-ek agente guztientzat ezarritako baimenak erabiltzen ditu.",
+    "cmd.inspect.check_body": "Egiaztatu gorputza",
+    "diagnostic.delete_face_grew_continued": "Ezabatu aurpegia: {count} aurpegi gehiago ere kendu dira (aurpegi kurbatu beraren gainerakoa)",
+    "diagnostic.delete_face_grew_continued_one": "Ezabatu aurpegia: aurpegi 1 gehiago ere kendu da (aurpegi kurbatu beraren gainerakoa)",
+    "revision.date_unread": "“{date}” idatzitako bezala gordetzen da: ezin da marrazki honetako egun bakar gisa irakurri. {format} garbia da.",
+    "timeline.already_in_folder": "Dagoeneko karpeta honetan dago",
+    "timeline.move_out_of_folder": "Atera karpetatik",
+    "timeline.move_to_folder_none": "Aukeratu lehenik eragiketak edo karpetak Historian, eta gero Eraman eragiketak karpetara.",
+    "timeline.no_other_folder": "Historian ez dago mugitzeko beste karpetarik. Sortu bat Eragiketa-karpeta berria aukerarekin.",
+    "ui.drawing_panel.as_drawing": "Marrazki gisa",
+    "ui.drawing_panel.block_180x49": "SolidCraft · 180 × 49 mm",
+    "ui.drawing_panel.iso_7200": "SolidCraft · ISO 7200",
+    "ui.drawing_panel.second_unit": "Bigarren unitatea",
+    "ui.drawing_panel.second_unit_after": "Ondoren",
+    "ui.drawing_panel.second_unit_below": "Azpian",
+    "ui.drawing_panel.second_unit_place": "Kokalekua",
+    "ui.drawing_settings.dates": "Datak honela",
+    "ui.drawing_settings.dates_computer": "Ordenagailu honetan bezala",
+    "ui.drawing_settings.dates_computer_help": "Data berria ordenagailu honek erabiltzen duen ordenan idazten da eta testu gisa gordetzen da, eta ez da formaturik inprimatzen haren ondoan. Aukeratu formatu bat data berriak egun gisa gordetzeko; lehendik dauden datak bere horretan geratzen dira.",
+    "ui.drawing_settings.dates_help": "Berrikuspen baten data nola agertzen den titulu-blokean eta berrikuspen-taulan. Formatu honetan idatzitako data YYYY-MM-DD gisa gordetzen da, beraz formatua aldatzean data guztiak berriro agertzen dira; beste testua, adibidez TBC, idatzitako bezala agertzen da. Titulu-bloke berri batek formatua erakusten du, txikia, dataren etiketaren ondoan, lekua dagoenean.",
+    "ui.drawing_settings.second_unit_help": "Bigarren balioa neurtutako luzeratik bihurtzen da, ez biribildutako lehen balioatik. Angeluek ez dute bigarren unitaterik.",
+    "ui.joint_drag_kept_by_expression": "{joint} {expression} adierazpenak ezartzen du, beraz arrastatzeak ez du mugitzen. Aldatu parametroa, edo eragin juntura.",
+    "ui.rib_root_fillet": "Errotik biribiltzea"
+  }
+}

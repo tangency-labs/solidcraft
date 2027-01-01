@@ -5,18 +5,25 @@
 //! tolerance on as the caller gives it and reads the kernel's verdict; it computes no
 //! distance or plane test of its own.
 
+use std::sync::Mutex;
+
+use cad_geom::affine::IDENTITY;
 use solidcore::geom::certified::Verdict;
 use solidcore::kernel::Kernel;
+use solidcore::query::contact::GapBody;
 use solidcore::query::contact::{self as c, Contact, Prepared};
 pub use solidcore::query::contact::{GapPlacement, PlacedGap};
 use solidcore::query::flush_contact;
 use solidcore::query::line_contact;
+use solidcore::query::touching_faces::touching_faces;
+use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::Brep;
 use solidcore::Point3;
 
-use crate::body::Body;
-use crate::session::{run_on, Answer};
+use crate::body::{Body, BodyStamp};
+use crate::order::Order;
+use crate::session::{run_on, with_body, Answer};
 use crate::{Error, Result};
 
 impl Answer for Contact {}
@@ -33,6 +40,25 @@ pub struct Gap {
     pub upper: f64,
     /// A point on each operand at most `upper` apart, when known (the first on this body).
     pub witness: Option<[[f64; 3]; 2]>,
+}
+
+/// What the kernel made ready of a body for its gaps at many placements ([`Body::placed_gap`]),
+/// kept from one measurement to the next. Empty until the first; one that is in use elsewhere, or
+/// was made of another body or of this one before a change, is made again.
+#[derive(Default)]
+pub struct GapReady(Mutex<Option<(BodyStamp, GapBody)>>);
+
+impl GapReady {
+    fn take(&self, now: &BodyStamp) -> Option<GapBody> {
+        let (of, body) = self.0.lock().ok()?.take()?;
+        (of == *now).then_some(body)
+    }
+
+    fn keep(&self, now: BodyStamp, body: Option<GapBody>) {
+        if let Ok(mut held) = self.0.lock() {
+            *held = body.map(|body| (now, body));
+        }
+    }
 }
 
 /// Run a contact search with the caller's remaining kernel polls. An explicit
@@ -153,6 +179,21 @@ impl Body {
         decided(&contact, 0)
     }
 
+    /// [`Body::meets`] with little work: at most `splits` pairs of pieces are split past the
+    /// first ones.
+    ///
+    /// # Errors
+    /// [`Error::ContactUndecided`] where that does not decide it; those of [`Body::meets`].
+    pub fn meets_within(&self, other: &Body, tol: f64, splits: usize) -> Result<bool> {
+        poisoned(&[self, other])?;
+        let contact = run_on("contact::meets", &[("a", self), ("b", other)], |k| {
+            let mut a = copy_of(k, self)?;
+            let mut b = copy_of(k, other)?;
+            c::meets_within(k, &mut a, &mut b, tol, splits)
+        })?;
+        decided(&contact, 0)
+    }
+
     /// [`Body::meets`] against each of `others`, each with its own tolerance, this body
     /// prepared once (its faces' pieces about the centre of its box,
     /// [`Prepared::about`]).
@@ -209,7 +250,8 @@ impl Body {
         })
     }
 
-    /// The minimum gap between two solids already moved into `placement`'s common frame.
+    /// The minimum gap between two solids where `placement` puts them. The bodies stand as they are:
+    /// copies of them are moved, so a body measured at many placements is converted once.
     /// Returns the measured distance and world witness, or `None` beyond the cutoff.
     ///
     /// # Errors
@@ -226,9 +268,61 @@ impl Body {
             run_on(CALL, &[("a", self), ("b", other)], |k| {
                 let mut a = copy_of(k, self)?;
                 let mut b = copy_of(k, other)?;
+                let [frame_a, frame_b] = placement.frames();
+                for (body, frame) in [(&mut a, frame_a), (&mut b, frame_b)] {
+                    if frame != IDENTITY {
+                        transform_matrix(k, body, &frame, true)?;
+                    }
+                }
                 c::solid_gap(k, &mut a, &mut b, placement)
             })
         })?;
+        placement
+            .answer(contact)
+            .map_err(|[lower, upper]| Error::ContactUndecided {
+                other: 0,
+                lower,
+                upper,
+            })
+    }
+
+    /// [`Body::solid_gap`] with what was made ready of the two bodies at other placements. The two
+    /// stay in their own frames, so nothing of them is moved or made again. A gap this does not
+    /// decide is left to [`Body::solid_gap`], which has the closed forms and moves both bodies.
+    ///
+    /// # Errors
+    /// Those of [`Body::solid_gap`].
+    pub fn placed_gap(
+        &self,
+        ready: &GapReady,
+        (other, other_ready): (&Self, &GapReady),
+        placement: &GapPlacement,
+        remaining: &mut usize,
+    ) -> Result<Option<PlacedGap>> {
+        const CALL: &str = "contact::placed_gap";
+        poisoned(&[self, other])?;
+        let (now, other_now) = (self.stamp(), other.stamp());
+        let (mut a, mut b) = (ready.take(&now), other_ready.take(&other_now));
+        let contact = with_contact_fuel(CALL, remaining, || {
+            run_on(CALL, &[("a", self), ("b", other)], |k| {
+                for (body, made) in [(self, &mut a), (other, &mut b)] {
+                    if made.is_none() {
+                        let copy = copy_of(k, body)?;
+                        *made = Some(GapBody::new(k, copy)?);
+                    }
+                }
+                match (&mut a, &mut b) {
+                    (Some(a), Some(b)) => c::placed_gap(k, a, b, placement),
+                    _ => Ok(None),
+                }
+            })
+        });
+        ready.keep(now, a);
+        other_ready.keep(other_now, b);
+        let contact = match contact? {
+            Some(contact) if contact.verdict != Verdict::Undecided => contact,
+            _ => return self.solid_gap(other, placement, remaining),
+        };
         placement
             .answer(contact)
             .map_err(|[lower, upper]| Error::ContactUndecided {
@@ -262,6 +356,22 @@ impl Body {
             Verdict::Undecided => None,
         })
     }
+
+    /// [`Self::interiors_disjoint`] with `remaining` kernel polls to spend: what it spent is
+    /// taken off them.
+    ///
+    /// # Errors
+    /// Those of [`Self::interiors_disjoint`], and [`Error::OutOfFuel`] where the polls ran out
+    /// before the answer.
+    pub fn interiors_disjoint_within(
+        &self,
+        other: &Body,
+        remaining: &mut usize,
+    ) -> Result<Option<bool>> {
+        with_contact_fuel("contact::interiors_disjoint", remaining, || {
+            self.interiors_disjoint(other)
+        })
+    }
 }
 
 /// Centroids of `tool`'s planar faces that lie back-to-back on a planar face of
@@ -282,6 +392,42 @@ pub fn flush_contact_points(target: &Body, tool: &Body) -> Result<Vec<[f64; 3]>>
         },
     )?;
     Ok(points.into_iter().map(array).collect())
+}
+
+/// A face of a body of several solids, against the faces of its other solids
+/// ([`Body::touching_faces`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TouchingFace {
+    /// A point inside the face where no face of another solid lies. `None` where one lies at every
+    /// point tried.
+    pub free: Option<[f64; 3]>,
+    /// A point inside the face: `free`, or else one where another solid's face lies.
+    pub point: Option<[f64; 3]>,
+    /// Whether a face of another solid lies on part of it or all of it.
+    pub touched: bool,
+}
+
+impl Body {
+    /// Each face of this body, in the record's order, against the faces of its other solids
+    /// ([`solidcore::query::touching_faces`]): two solids of one body that touch have faces that
+    /// lie on each other, where a point names either. `None` where a face lies between two solids
+    /// or bounds none. The body doesn't change.
+    ///
+    /// # Errors
+    /// Those of [`with_body`].
+    pub fn touching_faces(&self, order: &Order) -> Result<Option<Vec<TouchingFace>>> {
+        let found = with_body("touching_faces", self, |k, b| {
+            touching_faces(k, b, &order.faces)
+        })?;
+        Ok(found.map(|faces| {
+            let face = |t: solidcore::query::touching_faces::TouchingFace| TouchingFace {
+                free: t.free.map(array),
+                point: t.point.map(array),
+                touched: t.touched,
+            };
+            faces.into_iter().map(face).collect()
+        }))
+    }
 }
 
 /// Whether `a` and `b` have a pair of analytic faces (parallel cylinders, or a cylinder and a
@@ -365,6 +511,18 @@ mod tests {
         let overlap = make_box([9.9, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
         assert_eq!(a.interiors_disjoint(&flush).unwrap(), Some(true));
         assert_eq!(a.interiors_disjoint(&overlap).unwrap(), Some(false));
+
+        // With enough polls the answer is the same, and they are charged; without, it is none.
+        let mut remaining = 100_000;
+        assert_eq!(
+            a.interiors_disjoint_within(&flush, &mut remaining).unwrap(),
+            Some(true)
+        );
+        assert!(remaining < 100_000);
+        assert!(matches!(
+            a.interiors_disjoint_within(&flush, &mut 1),
+            Err(Error::OutOfFuel { limit: 1, .. })
+        ));
     }
 
     /// solidcraft#33609: `flush_contact_points` must require positive-area in-plane overlap

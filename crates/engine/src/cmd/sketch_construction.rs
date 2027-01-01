@@ -27,7 +27,7 @@ macro_rules! variant {
         .enabled(in_sketch)
         .contract(&CONTRACT)
         .output(output_schema_for::<ConstructionLineResult>)
-        .params(concat!("Construction line, ", $mode, ". at: point; through?: second point; curve?, curve2?: sketch references; angle?: degrees from sketch X; offset?: positive length (parallel: distance from the reference line; horizontal: distance from sketch X; vertical: distance from sketch Y; the side follows at) and a driving dimension at that value; near?: solution selector, and the side a line with a length runs towards; solution?: zero-based solution index; length?: a segment of this length from `at`, held by a length dimension, instead of an infinite line (horizontal, vertical, angle, parallel, perpendicular); construction?: false makes that segment a normal line. Tangents take circles/arcs, or an open spline/conic endpoint for tangent_at", sketch_target_doc!(), created_doc!()))
+        .params(concat!("Construction line, ", $mode, ". at: point; through?: second point; curve?, curve2?: sketch references; angle?: degrees from sketch X; offset?: positive length (parallel: distance from the reference line; horizontal: distance from sketch X; vertical: distance from sketch Y; the side follows at) and a driving dimension at that value; near?: solution selector, and the side a line with a length runs towards; solution?: zero-based solution index; length?: a segment of this length from `at`, held by a length dimension, instead of an infinite line (horizontal, vertical, angle, parallel, perpendicular); bounded?: true makes a common tangent a segment between its two touching points; construction?: false makes that segment a normal line. Tangents take circles/arcs, or an open spline/conic endpoint for tangent_at", sketch_target_doc!(), created_doc!()))
     };
 }
 
@@ -85,11 +85,19 @@ fn crosshairs(s: &mut Session, p: &Value) -> Result<Value> {
 pub struct ConstructionLine {
     pub start: Vec2,
     pub direction: Vec2,
+    /// Where a common tangent touches the second curve; `start` is where it touches the first.
+    pub contact: Option<Vec2>,
 }
 
 impl ConstructionLine {
     fn distance(self, p: Vec2) -> f64 {
         (p - self.start).cross(self.direction).abs()
+    }
+
+    /// The two ends of a `bounded` common tangent. None where the two curves touch each other: the
+    /// tangent there touches both at one point and has no length.
+    fn touching_points(self) -> Option<(Vec2, Vec2)> {
+        self.contact.filter(|end| !cad_geom::edge_ends::same_place(self.start, *end, CONNECT_TOL)).map(|end| (self.start, end))
     }
 }
 
@@ -104,6 +112,12 @@ pub fn construction_segment(line: ConstructionLine, length: f64, near: Option<Ve
     let behind = near.is_some_and(|q| (q - line.start).dot(line.direction) < 0.0);
     let direction = if behind { -line.direction } else { line.direction };
     (line.start, line.start + direction * length)
+}
+
+/// The methods that take `bounded`: the ones whose line touches two curves, and so has two ends
+/// of its own (#11053).
+pub fn construction_line_takes_bounds(mode: &str) -> bool {
+    mode == "tangent_two"
 }
 
 /// The method belonging to an interactive command. The generic command defaults to two points.
@@ -224,41 +238,41 @@ fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str, paper
 pub fn construction_line_solutions(sk: &Sketch, p: &Value, mode: &str) -> Result<Vec<ConstructionLine>> {
     let at = point(sk, p.get("at"), "at")?;
     let mut out = Vec::new();
-    let mut push = |start: Vec2, d: Vec2| {
+    let mut push = |start: Vec2, d: Vec2, contact: Option<Vec2>| {
         if let Some(direction) = d.normalized()
             && start.is_finite()
             && direction.is_finite()
         {
-            out.push(ConstructionLine { start, direction });
+            out.push(ConstructionLine { start, direction, contact });
         }
     };
     match mode {
-        "free" => push(at, point(sk, p.get("through"), "through")? - at),
+        "free" => push(at, point(sk, p.get("through"), "through")? - at, None),
         "horizontal" => {
             let y = positive_offset(p).map_or(at.y, |d| offset_side(at.y) * d);
-            push(Vec2::new(at.x, y), Vec2::X);
+            push(Vec2::new(at.x, y), Vec2::X, None);
         }
         "vertical" => {
             let x = positive_offset(p).map_or(at.x, |d| offset_side(at.x) * d);
-            push(Vec2::new(x, at.y), Vec2::Y);
+            push(Vec2::new(x, at.y), Vec2::Y, None);
         }
         "angle" => {
             let a = num(p, "angle").ok_or_else(|| bad(CMD, "`angle` must be finite degrees"))?;
-            push(at, Vec2::from_angle(a.rem_euclid(360.0).to_radians()));
+            push(at, Vec2::from_angle(a.rem_euclid(360.0).to_radians()), None);
         }
         "parallel" | "perpendicular" => {
             let (a, b) = line(sk, p, "curve")?;
             let along = b - a;
             if mode == "perpendicular" {
-                push(at, along.perp());
+                push(at, along.perp(), None);
             } else if let Some(distance) = positive_offset(p) {
                 let dir = along.normalized().ok_or_else(|| bad(CMD, "the reference has no direction"))?;
                 let normal = dir.perp();
                 let side = offset_side(normal.dot(at - a));
                 let origin = a + normal * (side * distance);
-                push(origin + dir * (at - origin).dot(dir), dir);
+                push(origin + dir * (at - origin).dot(dir), dir, None);
             } else {
-                push(at, along);
+                push(at, along, None);
             }
         }
         "bisector" => {
@@ -271,8 +285,8 @@ pub fn construction_line_solutions(sk: &Sketch, p: &Value, mode: &str) -> Result
                 return Err(bad(CMD, "the two lines must intersect"));
             }
             let origin = a + u * ((c - a).cross(v) / cross);
-            push(origin, u + v);
-            push(origin, u - v);
+            push(origin, u + v, None);
+            push(origin, u - v, None);
         }
         "tangent_at" => {
             let i = reference(sk, p, "curve")?;
@@ -280,10 +294,10 @@ pub fn construction_line_solutions(sk: &Sketch, p: &Value, mode: &str) -> Result
                 let radial = (at - c).normalized().ok_or_else(|| bad(CMD, "the point must differ from the centre"))?;
                 let q = c + radial * r;
                 if on_sweep(sk, i, q) {
-                    push(q, radial.perp());
+                    push(q, radial.perp(), None);
                 }
             } else if let Some((pi, d)) = endpoint_tangent(sk, i, at) {
-                push(sk.point(pi).unwrap_or(at), d);
+                push(sk.point(pi).unwrap_or(at), d, None);
             } else {
                 return Err(bad(CMD, "pick a point on a circle/arc, or an endpoint of an open spline or conic"));
             }
@@ -301,7 +315,7 @@ pub fn construction_line_solutions(sk: &Sketch, p: &Value, mode: &str) -> Result
             for side in [1.0, -1.0] {
                 let contact = c + (u * ratio + u.perp() * (side * (1.0 - ratio * ratio).max(0.0).sqrt())) * r;
                 if on_sweep(sk, i, contact) {
-                    push(at, contact - at);
+                    push(at, contact - at, None);
                 }
             }
         }
@@ -327,7 +341,7 @@ pub fn construction_line_solutions(sk: &Sketch, p: &Value, mode: &str) -> Result
                     let q1 = c1 + n * r1;
                     let q2 = c2 + n * (sign * r2);
                     if on_sweep(sk, a, q1) && on_sweep(sk, b, q2) {
-                        push(q1, n.perp());
+                        push(q1, n.perp(), Some(q2));
                     }
                 }
             }
@@ -344,7 +358,8 @@ pub fn construction_line_solutions(sk: &Sketch, p: &Value, mode: &str) -> Result
     Ok(out)
 }
 
-/// Which preview solution a click selects. Equal distances keep the deterministic first one.
+/// Which preview solution a click selects. Equal distances keep the deterministic first one. A click
+/// for a `bounded` tangent passes over one without length, which can't be made.
 pub fn construction_line_choice(lines: &[ConstructionLine], p: &Value) -> Result<usize> {
     if let Some(v) = p.get("solution") {
         let i = v.as_u64().and_then(|i| usize::try_from(i).ok()).filter(|i| *i < lines.len());
@@ -352,9 +367,13 @@ pub fn construction_line_choice(lines: &[ConstructionLine], p: &Value) -> Result
     }
     if let Some(near) = p.get("near") {
         let near = vec2(near).ok_or_else(|| bad(CMD, "`near` must be a finite point"))?;
+        let bounded = p.get("bounded").and_then(Value::as_bool).unwrap_or(false);
+        let has_length = |line: &ConstructionLine| line.touching_points().is_some();
+        let skip = bounded && lines.iter().any(has_length);
         return lines
             .iter()
             .enumerate()
+            .filter(|(_, line)| !skip || has_length(line))
             .min_by(|(_, a), (_, b)| a.distance(near).total_cmp(&b.distance(near)))
             .map(|(i, _)| i)
             .ok_or_else(|| bad(CMD, "there are no solutions"));
@@ -431,13 +450,25 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
                 Some((e, value))
             }
         };
+        let bounded = match p.get("bounded") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(bad(CMD, "`bounded` must be a boolean")),
+        };
+        if bounded && !construction_line_takes_bounds(mode) {
+            return Err(bad(CMD, "`bounded` is for a common tangent, which ends where it touches the two curves"));
+        }
+        let segment = length.is_some() || bounded;
         let construction = match p.get("construction") {
             None | Some(Value::Null) => true,
             Some(Value::Bool(value)) => *value,
             Some(_) => return Err(bad(CMD, "`construction` must be a boolean")),
         };
-        if !construction && length.is_none() {
-            return Err(bad(CMD, "only a line with a `length` can be a normal line: an infinite line is construction geometry"));
+        if !construction && !segment {
+            return Err(bad(
+                CMD,
+                "only a line with a `length`, or a `bounded` common tangent, can be a normal line: an infinite line is construction geometry",
+            ));
         }
         let solutions = construction_line_solutions(sk, &params, mode)?;
         let choice = construction_line_choice(&solutions, &params)?;
@@ -462,11 +493,14 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         let near = p.get("near").and_then(vec2);
         let (start, end) = match &length {
             Some((_, value)) => construction_segment(*chosen, *value, near),
+            None if bounded => chosen
+                .touching_points()
+                .ok_or_else(|| bad(CMD, "the two curves touch each other there, so the tangent has no length between them"))?,
             None => (chosen.start, through.as_ref().map_or(chosen.start + chosen.direction * 10.0, |q| q.pos())),
         };
         let l = sk.add_line(start, end, start_ref, through.as_ref().and_then(|q| q.idx()), None)?;
         if let Some(c) = sk.curves.get_mut(l) {
-            c.infinite = length.is_none();
+            c.infinite = !segment;
             c.construction = construction;
         }
         let (_, mut cons) = untie_offset_corners(sk, l)?;
@@ -491,7 +525,12 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         if let ("tangent_two", Some(b)) = (mode, second) {
             cons.push(add_c(sk, ConstraintKind::Tangent { a: l, b })?);
         }
-        let start = sk.curves.get(l).and_then(|c| c.kind.ends()).map(|(a, _)| a).ok_or_else(|| bad(CMD, "no line start"))?;
+        let (start, end) = sk.curves.get(l).and_then(|c| c.kind.ends()).ok_or_else(|| bad(CMD, "no line start"))?;
+        // Each end stays where the line touches its curve, so the segment follows both curves.
+        if let (true, Some(first), Some(second)) = (bounded, reference, second) {
+            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: start, c: first })?);
+            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: end, c: second })?);
+        }
         if let Some((pname, mm)) = offset {
             let distance = match mode {
                 "parallel" => {

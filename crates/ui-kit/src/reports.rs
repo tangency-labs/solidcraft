@@ -13,7 +13,37 @@ pub fn report_list<'a, R>(
     empty: &str,
     add: impl FnOnce(&mut Ui, &mut crate::Table<'a>) -> R,
 ) -> R {
-    let output = egui::ScrollArea::vertical()
+    bounded_list(ui, key, height, None, columns, empty, add)
+}
+
+/// [`report_list`] in a form that scrolls: as high as its rows up to `height`, whatever stands above
+/// it. In a short window the form scrolls to it, rather than the table to a row or two.
+pub fn report_list_in_form<'a, R>(
+    ui: &mut Ui,
+    key: &str,
+    height: f32,
+    columns: &'a [crate::Column<'a>],
+    empty: &str,
+    add: impl FnOnce(&mut Ui, &mut crate::Table<'a>) -> R,
+) -> R {
+    bounded_list(ui, key, height, Some(height), columns, empty, add)
+}
+
+/// `least`: the height it keeps where less is left, unless its rows need less.
+fn bounded_list<'a, R>(
+    ui: &mut Ui,
+    key: &str,
+    height: f32,
+    least: Option<f32>,
+    columns: &'a [crate::Column<'a>],
+    empty: &str,
+    add: impl FnOnce(&mut Ui, &mut crate::Table<'a>) -> R,
+) -> R {
+    let mut area = egui::ScrollArea::vertical();
+    if let Some(least) = least {
+        area = area.min_scrolled_height(least);
+    }
+    let output = area
         .id_salt(("report_list", key))
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .content_margin(egui::Margin::ZERO)

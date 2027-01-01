@@ -1149,6 +1149,51 @@ fn a_curve_away_from_a_fold_stays_its_curve_in_the_dxf() {
     assert!(count(&es, "LINE") < 12, "the arc went to chords: {} lines", count(&es, "LINE"));
 }
 
+/// A tear already parts the flange from the hole along each side of the bend (#40420).
+/// The 1 mm relief width puts the sides at x = 30 + 1 and 199 - 1. The 90° setback puts
+/// the tangent at y = 30 - (1 + 2) = 27, and the tear starts 1 mm deeper at y = 26.
+#[test]
+fn a_hole_flange_cuts_each_torn_side_once() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "T", "thickness": "2 mm", "k_factor": "0.4", "bend_radius": "1 mm",
+            "relief_width": "1 mm", "relief_depth": "1 mm", "active": true, "bend_relief_shape": "tear"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [229, 0], [229, 164], [0, 164]], "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 30], [199, 30], [199, 134], [30, 134]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "S", "body_name": "P"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[114.5, 30.0, 0]], "height": 27.0}));
+    let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+    let outline = outline_lines(&mut s);
+    let cuts = flat["slits"].as_array().unwrap();
+    assert_eq!(cuts.len(), 2, "{cuts:?}");
+    for x in [31.0, 198.0] {
+        let start = Vec2::new(x, 26.0);
+        let tear = cuts.iter().find(|cut| vec2(&cut[0]).dist(start) < 1e-7).unwrap();
+        let end = vec2(&tear[1]);
+        // Only the stretch through material is at issue. At x = 31 the tear can continue
+        // along the hole outline (#39560) to the end of the bend and the 27 - 3 mm leg.
+        let tip = 27.0 + PI / 2.0 * (1.0 + 0.4 * 2.0) + 24.0;
+        assert!(end.dist(Vec2::new(x, 30.0)) < 1e-7 || (x == 31.0 && end.dist(Vec2::new(x, tip)) < 1e-7), "{tear}");
+
+        // Count even partial extra lines on the shared y = 27..30 stretch. The DXF
+        // follows the full tear once in each direction.
+        let shared: Vec<_> = outline
+            .iter()
+            .copied()
+            .filter(|(a, b)| (a.x - x).abs() < 1e-7 && (b.x - x).abs() < 1e-7 && a.y.max(b.y) > 27.0 && a.y.min(b.y) < 30.0)
+            .collect();
+        assert_eq!(shared.len(), 2, "{shared:?}");
+        for (from, to) in [(start, end), (end, start)] {
+            assert!(shared.iter().any(|&(a, b)| a.dist(from) < 1e-7 && b.dist(to) < 1e-7), "{shared:?}");
+        }
+    }
+}
+
 /// Two stretches of one edge that bend to opposite sides are parted in the blank: the flat pattern
 /// carries a zero-width cut at their junction, from the bend line out to the far edge, and the DXF
 /// writes both of its lines on the outline. A blank still joined there cannot fold, one stretch up

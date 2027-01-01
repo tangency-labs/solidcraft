@@ -70,6 +70,10 @@ pub struct SelectionDeleteParams {
     /// false.
     #[serde(default)]
     pub dry_run: Option<bool>,
+    /// With the history rolled back, check only the features before the marker: the ones after it
+    /// are not built, and `unchecked` names them. Default: false, the whole history is checked.
+    #[serde(default)]
+    pub to_marker: Option<bool>,
 }
 
 fn contents_schema(_: &mut SchemaGenerator) -> Schema {
@@ -130,6 +134,8 @@ impl JsonSchema for SelectionItems {
                 item("edge", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("face", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("cut_face", &[("body", &text), ("plane", &count), ("point", &point)], &[]),
+                item("cut_edge", &[("body", &text), ("plane", &count), ("point", &point)], &[]),
+                item("cut_vertex", &[("body", &text), ("plane", &count), ("point", &point)], &[]),
                 item("feature", &[("id", &count)], &[]),
                 item("drawing", &[("drawing", &id), ("object", &id)], &[]),
                 item("sketch_curve", &[("id", &text)], &[("sketch", &count)]),
@@ -138,6 +144,7 @@ impl JsonSchema for SelectionItems {
                 item("external_sketch_curve", &[("sketch", &count), ("id", &text)], &[]),
                 item("external_sketch_point", &[("sketch", &count), ("id", &text)], &[]),
                 item("sketch_constraint", &[("id", &text)], &[]),
+                item("sketch_pattern", &[("id", &text)], &[]),
                 item("profile", &[("sketch", &count), ("index", &count)], &[]),
                 item("plane", &[("name", &text)], &[]),
                 item("construction_point", &[("name", &text)], &[]),
@@ -251,10 +258,17 @@ pub struct SelectionDeleteResult {
     /// The names of the features that would fail (or now fail) to rebuild without what went,
     /// also those after a rolled-back marker.
     pub would_fail: Vec<String>,
+    /// The features after the marker that `to_marker` left unchecked. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// The names of the joints and mates that solved before and cannot now (the face, edge or
     /// origin they hold would go or went). They stay in the design. Left out when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub would_fail_joints: Vec<String>,
+    /// The names of the canvases that take their size and place from a sketch that would go or
+    /// went. They stay in the design, at the size and place set by hand. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_canvases: Vec<String>,
     /// Why some items were not deleted (an origin plane, an edge or vertex, …), each reason once.
     pub skipped: Vec<String>,
     /// A drawing's delete: the ids of the views that went, asked for or with them.

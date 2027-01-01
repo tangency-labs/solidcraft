@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.weld.inspection": "Test Results"
+  },
+  "ar": {
+    "cmd.weld.inspection": "نتائج الاختبار"
+  },
+  "de": {
+    "cmd.weld.inspection": "Prüfergebnisse"
+  },
+  "he": {
+    "cmd.weld.inspection": "תוצאות בדיקה"
+  },
+  "ja": {
+    "cmd.weld.inspection": "試験結果"
+  },
+  "ko": {
+    "cmd.weld.inspection": "시험 결과"
+  },
+  "vi": {
+    "cmd.weld.inspection": "Kết quả thử nghiệm"
+  },
+  "zh": {
+    "cmd.weld.inspection": "检验结果"
+  }
+}

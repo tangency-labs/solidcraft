@@ -31,7 +31,8 @@ pub struct PointSetSummary {
 pub enum EdgeEnd {
     /// Not an edge pick: the face the pick lies on stands.
     NotEdge,
-    /// The one face at the edge that can end the extrusion, by its index in the record.
+    /// The one face at the edge that can end the extrusion, by its index in the record
+    /// (its kernel's face id in an answer from [`crate::HeldBody::edge_end`] with topology).
     Face(usize),
     /// An edge between faces that can all end it but do not meet smoothly there (a ridge, a
     /// valley or two cones of different slope): no face to choose, so the pick's own level
@@ -77,6 +78,20 @@ pub enum ClassifiedPoint {
         /// Unit normal facing out of material.
         normal: UnitNormal,
     },
+}
+
+/// Where a point lies against a body, for a question that needs no face and no normal there.
+/// Unlike [`crate::PointClass`] it names a region the kernel cannot tell the material of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointLocation {
+    /// Inside a material region.
+    Inside,
+    /// Outside material, including holes and cavities.
+    Outside,
+    /// Within the body's modelling tolerance of a face, an edge or a vertex.
+    On,
+    /// In a region of which the kernel cannot tell whether it is material.
+    Undecided,
 }
 
 /// The points and picks of one kernel ([`crate::OpKind::Points`]).

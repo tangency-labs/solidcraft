@@ -82,12 +82,16 @@ impl Sketch {
         previous: Option<f64>,
     ) -> Result<()> {
         let previous = previous.filter(|d| d.to_bits() != raw.d.to_bits()).ok_or_else(shape_changed)?;
-        let was = Raw::chain(self, order, previous)?;
+        let Ok(was) = Raw::chain(self, order, previous) else { return Err(shape_changed()) };
         let corner = |p: &Src| matches!(p, Src::Corner { .. });
         if was.pieces.len() != raw.pieces.len() || was.pieces.iter().zip(&raw.pieces).any(|(a, b)| corner(a) != corner(b)) {
             return Err(shape_changed());
         }
         let Ok(Some((old_fit, _, mode))) = self.rebuild_fit(&was, order, held) else { return Err(shape_changed()) };
+        // Its pieces are not counted as `raw`'s, so they don't say which curve is which.
+        if mode == Mode::Joined {
+            return Err(shape_changed());
+        }
         let new_fit = self.refit(raw, mode)?;
         fn flat(fitted: &[Fitted]) -> Vec<(&Out, &Run)> {
             fitted.iter().flat_map(|arc| arc.outs.iter().zip(&arc.runs)).collect()

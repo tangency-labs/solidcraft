@@ -1,0 +1,26 @@
+{
+  "en": {
+    "render.page_settings": "Render settings"
+  },
+  "ar": {
+    "render.page_settings": "إعدادات التصيير"
+  },
+  "de": {
+    "render.page_settings": "Rendereinstellungen"
+  },
+  "he": {
+    "render.page_settings": "הגדרות רינדור"
+  },
+  "ja": {
+    "render.page_settings": "レンダリング設定"
+  },
+  "ko": {
+    "render.page_settings": "렌더링 설정"
+  },
+  "vi": {
+    "render.page_settings": "Cài đặt kết xuất"
+  },
+  "zh": {
+    "render.page_settings": "渲染设置"
+  }
+}

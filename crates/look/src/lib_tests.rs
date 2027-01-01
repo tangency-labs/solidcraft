@@ -128,6 +128,20 @@ fn every_builtin_theme_keeps_text_and_icons_readable_on_their_surfaces() {
     assert!(failures.is_empty(), "below the floor:\n{}", failures.join("\n"));
 }
 
+#[test]
+fn cadmium_status_marks_are_readable_on_their_fills() {
+    install_tables();
+    let themes = theme_files::read_builtin(themes::BUILTIN).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
+    for id in ["cadmium-dark", "cadmium-light"] {
+        let theme = themes.iter().find(|theme| theme.id == id).unwrap_or_else(|| panic!("missing {id}"));
+        let t = theme_files::resolve(theme);
+        for (mark, ink, fill) in [("error", t.form_error, t.form_error_fill), ("success", t.form_success, t.form_success_fill)] {
+            let ratio = solidcraft_theme::contrast_ratio(ink, fill);
+            assert!(ratio >= 3.0, "{id} {mark} on its fill: {ratio:.2}:1");
+        }
+    }
+}
+
 /// The app bar's edit palette keeps its three levels apart and its hovered text readable on Onyx,
 /// which sets the app bar's own colours over Dark. The kit checks its Dark and Light the same way
 /// (`app_bar_edit_palette_has_three_distinct_levels_and_readable_foreground`), and the theme files
@@ -146,4 +160,82 @@ fn app_bar_edit_palette_reads_on_onyx() {
     let (a, b, foreground) = (c(p.card, p.item), c(p.item, p.hover), c(t.app_bar_text, p.hover));
     assert!(a >= 1.25 && b >= 1.25, "Onyx: separate levels {a}/{b}");
     assert!(foreground >= 4.5, "Onyx: hovered text remains legible {foreground}");
+}
+
+/// The themes in which a line is below 3:1 against what it is drawn on, by line (#39159). This list
+/// only gets shorter: a colour that is raised leaves it, and a new theme or colour isn't added. Cadmium
+/// Dark and Light are on it because they came before this check did.
+const FAINT_LINES: &[(&str, &[&str])] = &[
+    (
+        "control_border on dialog_body",
+        &[
+            "akari",
+            "amber-phosphor",
+            "blueprint",
+            "cadmium-dark",
+            "cadmium-light",
+            "catppuccin-mocha",
+            "clay",
+            "clay-dark",
+            "cupertino",
+            "dark",
+            "graphite",
+            "green-phosphor",
+            "gruvbox-light",
+            "light",
+            "nord",
+            "nosferatu",
+            "okibi",
+            "one-dark",
+            "onyx",
+            "solarized-dark",
+            "solarized-light",
+            "solidcraft-95",
+            "tokyo-night",
+        ],
+    ),
+    ("sketch_projected on the view", &["cadmium-light", "dark", "solidcraft-95"]),
+    ("sketch_lost on the view", &["cadmium-dark", "cadmium-light", "dark", "solidcraft-95"]),
+    ("sketch_construction on the view", &["cadmium-light", "cupertino", "light", "platinum-9", "solarized-light", "solidcraft-95"]),
+    ("construction_geom on the view", &["cadmium-light", "dark", "solidcraft-95"]),
+    ("axis_x on the view", &["cadmium-dark", "cadmium-light", "cupertino", "dark", "light", "solidcraft-95"]),
+    ("axis_y on the view", &["cadmium-light", "cupertino", "gruvbox-light", "light", "platinum-9", "solarized-light"]),
+    ("axis_z on the view", &["cadmium-light", "cupertino", "dark", "solarized-dark", "solidcraft-95"]),
+];
+
+/// Outlines of fields and the thin colours on the 3D view reach the 3:1 that WCAG 2.2 asks of what
+/// is needed to recognise a control or a graphic, in Dark, Light and every built-in theme, except
+/// where [`FAINT_LINES`] says so (#39159). On the view the weaker end of its gradient counts.
+#[test]
+fn outlines_and_view_lines_reach_three_to_one_except_the_known_faint_ones() {
+    install_tables();
+    let read = theme_files::read_builtin(themes::BUILTIN).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
+    let mut themes = vec![("dark".to_string(), solidcraft_theme::Tokens::dark()), ("light".to_string(), solidcraft_theme::Tokens::light())];
+    themes.extend(read.iter().map(|t| (t.id.clone(), theme_files::resolve(t))));
+    // Translucent colours count as they show over the ground.
+    let ratio = |ink, ground| solidcraft_theme::contrast_ratio(solidcraft_theme::composite(ink, ground), ground);
+    let mut faint = std::collections::BTreeMap::new();
+    for (id, t) in &themes {
+        let on_view = |ink| ratio(ink, t.viewport_top).min(ratio(ink, t.viewport_bottom));
+        for (line, contrast) in [
+            ("control_border on dialog_body", ratio(t.control_border, t.dialog_body)),
+            ("sketch_projected on the view", on_view(t.sketch_projected)),
+            ("sketch_lost on the view", on_view(t.sketch_lost)),
+            ("sketch_construction on the view", on_view(t.sketch_construction)),
+            ("construction_geom on the view", on_view(t.construction_geom)),
+            ("axis_x on the view", on_view(t.axis_x)),
+            ("axis_y on the view", on_view(t.axis_y)),
+            ("axis_z on the view", on_view(t.axis_z)),
+        ] {
+            if contrast < 3.0 {
+                faint.insert((line, id.as_str()), contrast);
+            }
+        }
+    }
+    let known: std::collections::BTreeSet<_> = FAINT_LINES.iter().flat_map(|(line, ids)| ids.iter().map(move |id| (*line, *id))).collect();
+    let new: Vec<String> =
+        faint.iter().filter(|(at, _)| !known.contains(*at)).map(|((line, id), ratio)| format!("{id}: {line} {ratio:.2}:1")).collect();
+    assert!(new.is_empty(), "below 3:1:\n{}", new.join("\n"));
+    let passing: Vec<_> = known.iter().filter(|at| !faint.contains_key(*at)).collect();
+    assert!(passing.is_empty(), "these reach 3:1 now, or are gone: take them off FAINT_LINES: {passing:?}");
 }

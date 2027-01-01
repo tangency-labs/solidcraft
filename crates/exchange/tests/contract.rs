@@ -684,3 +684,80 @@ fn one_call_forms_and_helpers_match_the_long_forms() {
         }
     }
 }
+
+/// #36051: a hole's feature gives the diameter it is drilled at, its print allowance included
+/// (3 mm + 0.2 mm), as the cylinder face it cuts has it (radius 1.6 mm); its inputs keep the
+/// size without the allowance.
+#[test]
+fn a_holes_feature_gives_the_diameter_it_is_drilled_at() {
+    let mut doc = Document::new("plate");
+    doc.set_param("print_allowance", "0.2 mm", Some("mm"), None).unwrap();
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "20".into(),
+            width: "20".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    let hole = serde_json::json!({"type": "hole", "position": [10, 10, 10], "direction": [0, 0, -1], "diameter": "3", "depth": null,
+        "hole": {"type": "simple"}, "allowance": "print_allowance"});
+    doc.add_feature(serde_json::from_value(hole).unwrap(), None).unwrap();
+    let s = snap(&doc);
+    let drilled = s.features.iter().find_map(|f| match &f.kind {
+        solidcraft_exchange::FeatureKind::Hole { diameter, .. } => Some(*diameter),
+        _ => None,
+    });
+    assert_eq!(drilled.flatten().map(|Mm(d)| (d * 1e9).round() / 1e9), Some(3.2));
+    let [b] = s.bodies.as_slice() else { panic!("one body") };
+    let radii: Vec<f64> = b
+        .faces
+        .iter()
+        .filter_map(|f| if let Surface::Cylinder { radius: Mm(r), .. } = f.surface { Some((r * 1e9).round() / 1e9) } else { None })
+        .collect();
+    assert!(!radii.is_empty() && radii.iter().all(|r| *r == 1.6), "{radii:?}");
+}
+
+/// #36051: in an inch design a hole's feature gives the diameter it is drilled at, a bare number in
+/// its diameter read in inches as the cut reads it: `base + 0.1` with `base` 5 mm is
+/// 5 + 2.54 = 7.54 mm, as the cylinder face it cuts has it (radius 3.77 mm), with no allowance.
+#[test]
+fn a_holes_feature_in_an_inch_design_gives_the_diameter_it_is_drilled_at() {
+    let mut doc = Document::new("plate");
+    doc.units = "in".into();
+    doc.set_param("base", "5 mm", Some("mm"), None).unwrap();
+    doc.add_feature(
+        FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "2 in".into(),
+            width: "2 in".into(),
+            height: "1 in".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        },
+        None,
+    )
+    .unwrap();
+    let hole = serde_json::json!({"type": "hole", "position": [25.4, 25.4, 25.4], "direction": [0, 0, -1], "diameter": "base + 0.1", "depth": null,
+        "hole": {"type": "simple"}});
+    doc.add_feature(serde_json::from_value(hole).unwrap(), None).unwrap();
+    let s = snap(&doc);
+    let drilled = s.features.iter().find_map(|f| match &f.kind {
+        solidcraft_exchange::FeatureKind::Hole { diameter, .. } => Some(*diameter),
+        _ => None,
+    });
+    assert_eq!(drilled.flatten().map(|Mm(d)| (d * 1e9).round() / 1e9), Some(7.54));
+    let [b] = s.bodies.as_slice() else { panic!("one body") };
+    let radii: Vec<f64> = b
+        .faces
+        .iter()
+        .filter_map(|f| if let Surface::Cylinder { radius: Mm(r), .. } = f.surface { Some((r * 1e9).round() / 1e9) } else { None })
+        .collect();
+    assert!(!radii.is_empty() && radii.iter().all(|r| *r == 3.77), "{radii:?}");
+}

@@ -317,7 +317,7 @@ fn gusset_plan_keeps_the_joint_offset_contacts_and_fabrication_cuts() {
     assert_eq!(plan.plane.origin, Vec3::new(0.0, -5.0, 0.0));
     assert_eq!((plan.start, plan.end), (-3.0, 3.0));
     // A right triangle of legs 100 has area 5000; each contact is 100 x 6.
-    assert!((gusset::loop_signed_area(&plan.profile.outer).unwrap() - 5000.0).abs() < 1e-9);
+    assert!((gusset::loop_signed_area(&plan.profile.as_ref().unwrap().outer).unwrap() - 5000.0).abs() < 1e-9);
     for contact in &plan.contacts {
         assert!((gusset::loop_signed_area(&contact.region.outer).unwrap() - 600.0).abs() < 1e-9);
     }
@@ -325,7 +325,7 @@ fn gusset_plan_keeps_the_joint_offset_contacts_and_fabrication_cuts() {
     assert_eq!((cut.start, cut.end), (0.0, 6.0));
     // Relief removes 10*10/2. Each tip removes 10*10/(2*sqrt(2)).
     let expected_area = 5000.0 - 50.0 - 100.0 / 2.0_f64.sqrt();
-    assert!((gusset::loop_signed_area(&cut.profile.outer).unwrap() - expected_area).abs() < 1e-9);
+    assert!((gusset::loop_signed_area(&cut.profile.as_ref().unwrap().outer).unwrap() - expected_area).abs() < 1e-9);
     for contact in &cut.contacts {
         assert!((gusset::loop_signed_area(&contact.region.outer).unwrap() - 480.0).abs() < 1e-9);
     }

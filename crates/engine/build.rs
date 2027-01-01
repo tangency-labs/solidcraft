@@ -8,7 +8,7 @@ fn main() {
         std::process::exit(1);
     }
     // The code deciding whether to keep a saved body or accept its rebuild is separate
-    // from the modelling source in crates/io/build.rs. Include the comparison and the
+    // from the modelling source in apps/solidcraft-cli/evaluation_source.rs. Include the comparison and the
     // modules that settle kept bodies, piece names and saved geometry around it.
     let mut comparison = Sha256::new();
     for (path, source) in [

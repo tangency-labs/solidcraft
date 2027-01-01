@@ -8,15 +8,15 @@ use serde_json::{Value, json};
 use solidcraft_doc::project::resolve_at;
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
+use solidcraft_sketch::{ConstraintKind, Link, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
-    IsoCurveParams, LinkMade, MAX_REFS, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink,
-    SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
+    IsoCurveParams, LinkMade, MAX_REFS, MAX_TARGET_FACES, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult,
+    ProjectedLink, SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -49,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         concat!(refs_doc!(), "; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), sketch_target_doc!(), created_doc!()),
     ),
     CommandSpec::new("sketch.intersect", "Intersect", crate::checked!("sketch.intersect", intersect_cmd)).at("SKETCH", "REFERENCE").icon("intersect").enabled(in_sketch).contract(&INTERSECT_CONTRACT).output(output_schema_for::<ProjectResult>).params(
-        concat!("refs: [{body}, {face: [x,y,z], body?}, {edge: [x,y,z], body?}, {sketch, curve}]: section curves (or points) with the sketch plane; projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
+        concat!("refs: [{body}, {face: [x,y,z], body?}, {edge: [x,y,z], body?}, {sketch, curve}, {plane}, {axis}]: section curves (or points) with the sketch plane (a plane gives the line where it crosses it; an axis is projected onto it, as sketch.project does); projection_link?: bool (default true); construction?: bool (default the session's preference, off: the created curves are construction geometry)", occurrence_doc!(), created_doc!()),
     ),
     CommandSpec::new("sketch.include_3d", "Include 3D Geometry", crate::checked!("sketch.include_3d", include_cmd))
         .at("SKETCH", "REFERENCE")
@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("project_surface")
         .enabled(in_sketch)
-        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches), face: [x,y,z] point on the target face, body?, direction?: sketch|curve (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in): projected onto the face, as linked 3D curves; a curve that misses the face is left out and listed in `skipped` (refused only when none lands)", created_doc!())),
+        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches, a sketch's curves or its 3D curves), face: [x,y,z] point on the target face, body?, direction?: sketch|curve|face_normal (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in, refused for a 3D curve; face_normal: each point to its nearest point on the face's surface, square to it, onto a solid's or a surface's face): projected onto the face, as linked 3D curves; a curve that misses the face is left out and listed in `skipped` (refused only when none lands)", created_doc!())),
     CommandSpec::new("sketch.intersection_curve", "Intersection Curve", crate::checked!("sketch.intersection_curve", intersection_curve))
         .at("SKETCH", "REFERENCE")
         .icon("intersection_curve")
@@ -106,6 +106,8 @@ pub(crate) enum RefForm<'a> {
     Sketch { key: String, curve: Option<&'a str>, point: Option<&'a str> },
     /// `{body: name}`.
     Body(&'a str),
+    /// `{feature: id or name}`: every live body of an upstream feature.
+    Feature(String),
     /// `{point: name}`: a construction point (#12075).
     Point(&'a str),
     /// `{axis: X|Y|Z|name}`.
@@ -146,6 +148,14 @@ pub(crate) fn ref_form(v: &Value) -> std::result::Result<RefForm<'_>, String> {
     }
     if let Some(b) = str_(v, "body") {
         return Ok(RefForm::Body(b));
+    }
+    if let Some(feat) = v.get("feature") {
+        let key = match feat {
+            Value::Number(n) => n.to_string(),
+            Value::String(x) => x.clone(),
+            _ => return Err("`feature` must be an id or a name".into()),
+        };
+        return Ok(RefForm::Feature(key));
     }
     if let Some(a) = str_(v, "axis") {
         return Ok(RefForm::Axis(a));
@@ -242,6 +252,40 @@ fn source_into(s: &Session, v: &Value, cmd: &str, target: Option<u64>) -> Result
             Err(bad(cmd, "a sketch reference needs `curve` or `point`"))
         }
         RefForm::Body(b) => Ok(LinkSource::Body { body: b.to_string() }),
+        RefForm::Feature(key) => {
+            let f = if let Ok(id) = key.parse::<u64>() {
+                s.doc.feature(id)
+            } else {
+                let owner = target.and_then(|t| s.doc.feature(t)).map_or(s.active_component, |f| f.component);
+                let in_owner: Vec<_> = s.doc.features.iter().filter(|f| f.component == owner && f.name == key).collect();
+                match in_owner.as_slice() {
+                    [only] => Some(*only),
+                    _ if in_owner.len() > 1 => return Err(bad(cmd, format!("feature name `{key}` is ambiguous; pass its numeric id"))),
+                    _ => {
+                        let all: Vec<_> = s.doc.features.iter().filter(|f| f.name == key).collect();
+                        match all.as_slice() {
+                            [only] => Some(*only),
+                            [] => None,
+                            _ => return Err(bad(cmd, format!("feature name `{key}` is ambiguous across components; pass its numeric id"))),
+                        }
+                    }
+                }
+            }
+            .ok_or_else(|| bad(cmd, format!("no feature `{key}`")))?;
+            if !f.kind.can_supply_bodies() {
+                return Err(bad(cmd, format!("feature `{}` does not supply bodies", f.name)));
+            }
+            if Some(f.id) == target {
+                return Err(bad(cmd, "a sketch cannot project its own geometry"));
+            }
+            if let Some(target) = target
+                && let (Some(source_index), Some(target_index)) = (s.doc.feature_index(f.id), s.doc.feature_index(target))
+                && source_index > target_index
+            {
+                return Err(bad(cmd, format!("feature `{}` comes after this sketch in the timeline, so its bodies cannot be used here.", f.name)));
+            }
+            Ok(LinkSource::FeatureBodies { feature: f.id })
+        }
         RefForm::Point(p) => point_source(s, p, cmd),
         RefForm::Axis(a) => axis_source(s, a, cmd),
         RefForm::Plane(p) => plane_source(s, p, cmd),
@@ -288,7 +332,7 @@ fn axis_source(s: &Session, name: &str, cmd: &str) -> Result<LinkSource> {
 /// Counts the paths [`Document::placements`] gives: active occurrences only (not the copies of
 /// a component pattern the timeline has rolled back or suppressed), down to paths of
 /// `MAX_PLACEMENT_DEPTH + 1` occurrences.
-fn is_singly_placed(doc: &Document, component: u64) -> bool {
+pub(super) fn is_singly_placed(doc: &Document, component: u64) -> bool {
     fn count(doc: &Document, inactive: &std::collections::BTreeSet<u64>, c: u64, depth: usize, seen: &mut Vec<u64>, steps: &mut usize) -> usize {
         if c == 0 {
             return 1;
@@ -501,6 +545,46 @@ pub(super) fn author_path(s: &Session, doc: &Document, id: u64, sk: &Sketch) -> 
     Ok(doc.first_path(comp))
 }
 
+/// The placement of sketch `id`'s component in whose frame points given in `from` are. A body of the
+/// component picked at that placement is the one the sketch reads by the body's own name, with the
+/// point as it is given (#45591). `None` for a sketch on a face of another placement of its own
+/// component: it reads the body that face is on, by its own name, at that other placement.
+fn picked_through(s: &Session, doc: &Document, id: u64, from: PickedIn) -> Option<Vec<u64>> {
+    let component = doc.sketch_component(id);
+    let anchor = attachment(doc, id);
+    if anchor.is_some_and(|a| a.component == component && a.path != a.author_path) {
+        return None;
+    }
+    match (from, anchor) {
+        (PickedIn::Sketch, Some(anchor)) => Some(anchor.author_path.clone()),
+        _ if component == s.active_component => Some(s.feature_path(component)),
+        _ => Some(doc.first_path(component)),
+    }
+}
+
+/// `src`, picked for the sketch being edited, with the bodies of the sketch's own part by their own
+/// names (`Bar`) where they are named by the placement it is edited through (`Bar (Part:2)`, #45591).
+/// The sketch is one for every placement of the part and is evaluated in the first one's frame, where
+/// a body kept by the other name is that placement's, away from the part. A body picked at any other
+/// placement keeps its name (#9957).
+pub(super) fn own_part_source(s: &Session, mut src: LinkSource) -> LinkSource {
+    let Some(id) = sketch_store::active(s) else { return src };
+    let Some(through) = picked_through(s, &s.doc, id, PickedIn::Component) else { return src };
+    let component = s.doc.sketch_component(id);
+    let state = s.model.state();
+    let own: std::collections::HashMap<String, String> = src
+        .bodies()
+        .into_iter()
+        .filter(|name| !name.is_empty() && state.body(name).is_none())
+        .filter_map(|name| {
+            let found = world_body(s, name, None)?;
+            (found.component == component && found.path == through).then(|| (name.to_string(), found.own))
+        })
+        .collect();
+    rename_link_body(&mut src, &own);
+    src
+}
+
 /// A pick in the sketch's frame (as `frames` put it there), in the picked body's own frame.
 fn body_point(s: &Session, receiver: u64, found: &WorldBody, at: Vec3, cmd: &str) -> Result<Vec3> {
     let placed = s.placed_document();
@@ -611,7 +695,8 @@ impl Session {
 /// component the exact placement it is read from (its `path`, or the instance its world body
 /// name names: "Body1 (A:2)"), with picked points moved into that body's own frame. A part
 /// placed only once keeps the ordinary link path, including uncaptured source moves. Geometry
-/// of the sketch's own component at its own placement is also an ordinary link. Another placement
+/// of the sketch's own component at its own placement is also an ordinary link, and names the body
+/// by its own name at the placement it was picked through ([`picked_through`]). Another placement
 /// of the sketch's own component, or a part inside one, is refused only with `strict`: the sketch
 /// would shape every copy of the part from one copy's position. Otherwise main's source and ordinary
 /// placement are kept. Unambiguous references to another component still follow the picked copy.
@@ -644,6 +729,7 @@ pub(super) fn pick(
         let inside = path.iter().any(|o| doc.occurrences.iter().any(|x| x.id == *o && x.component == receiver));
         inside && !path.starts_with(author)
     };
+    let through = picked_through(s, doc, id, from);
     match &mut src {
         LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at } => {
             let Some(found) = projection_body(s, id, &legacy, body, explicit.as_deref(), cmd)? else {
@@ -655,7 +741,9 @@ pub(super) fn pick(
             let author = author_path(s, doc, id, sk)?;
             *body = found.own.clone();
             if found.component == receiver {
-                return if found.path == author || !strict {
+                return if through.as_ref() == Some(&found.path) {
+                    Ok((src, None))
+                } else if found.path == author || !strict {
                     Ok((legacy, None))
                 } else {
                     Err(bad(cmd, "a sketch cannot read another placement of its own component"))
@@ -688,7 +776,9 @@ pub(super) fn pick(
             let author = author_path(s, doc, id, sk)?;
             *body = found.own.clone();
             if found.component == receiver {
-                return if found.path == author || !strict {
+                return if through.as_ref() == Some(&found.path) {
+                    Ok((src, None))
+                } else if found.path == author || !strict {
                     Ok((legacy, None))
                 } else {
                     Err(bad(cmd, "a sketch cannot read another placement of its own component"))
@@ -705,6 +795,16 @@ pub(super) fn pick(
                 return Ok((src, None));
             }
             Ok((src, Some(LinkPlacement { source: found.path, author, seen: None })))
+        }
+        LinkSource::FeatureBodies { feature } => {
+            if explicit.is_some() {
+                return Err(bad(cmd, "a `path` cannot be given for a feature reference"));
+            }
+            let comp = doc.feature(*feature).map(|f| f.component).unwrap_or(0);
+            if comp != receiver && comp != 0 && !is_singly_placed(doc, comp) {
+                return Err(bad(cmd, "a feature of a component placed more than once cannot be projected dynamically; pick a placed body instead"));
+            }
+            Ok((src, None))
         }
         LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {
             let comp = doc.feature(*sketch).map(|f| f.component).unwrap_or(0);
@@ -758,15 +858,14 @@ fn sketch_plane_with(
     id: u64,
     st: &solidcraft_doc::ModelState,
 ) -> Result<Plane> {
-    match doc.feature(id).map(|f| &f.kind) {
-        Some(FeatureKind::Sketch { plane, sketch }) => {
+    match doc.feature(id).map(|f| (f, &f.kind)) {
+        Some((f, FeatureKind::Sketch { plane, sketch })) => {
             let component = doc.sketch_component(id);
-            let plane = doc.resolve_plane_in(vals, plane, 0, component, Some(st))?;
-            Ok(solidcraft_doc::project::translated_sketch_plane(plane, sketch)?)
+            Ok(doc.resolve_sketch_plane_in(vals, plane, sketch, component, Some(&doc.state_to_build(st, f)))?)
         }
         _ => match doc.annotations.plane(id) {
             // An annotation plane is evaluated after the timeline: `st` is the whole model.
-            Some(plane) if doc.feature(id).is_none() => Ok(doc.annotation_plane_frame(vals, st, plane)?),
+            Some(plane) if doc.feature(id).is_none() => Ok(doc.annotation_sketch_plane(vals, st, plane)?),
             _ => Err(EngineError::Other(format!("feature {id} is not a sketch"))),
         },
     }
@@ -864,9 +963,10 @@ fn state_for_sketch_scoped<'a>(
 /// name, component, occurrence path and frame.
 pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)>;
 
-/// Sketch links and 3D constraints' faces, combine tools and Split Body's other surface bodies keep a
-/// further placement's body by the name the world gives it (`Block (Part:2)`, #9957), which a rename
-/// of the body or of its component changes: each reference naming one of
+/// Sketch links and 3D constraints' faces, combine tools, Split Body's other surface bodies and a
+/// Bounding Solid's bodies keep a further placement's body by the name the world gives it
+/// (`Block (Part:2)`, #9957), which a rename of the body or of its component changes: each
+/// reference naming one of
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
 pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
@@ -944,8 +1044,9 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
                     }
                 }
             }
-            // So do a combine's tools (#20040), and a Split Body's other surface bodies.
-            FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } => {
+            // So do a combine's tools (#20040), a Split Body's other surface bodies and the bodies
+            // a Bounding Solid is around (#44514).
+            FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } | FeatureKind::BoundingSolid { bodies: tools, .. } => {
                 for tool in tools {
                     if let Some(new) = renames.get(tool.0.as_str()) {
                         tool.0.clone_from(new);
@@ -959,7 +1060,8 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
     changed
 }
 
-fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
+/// Each body `source` reads that `renames` names is called what it gives. Returns whether any was.
+pub(super) fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap<String, String>) -> bool {
     match source {
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
@@ -1040,6 +1142,15 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
     }
 }
 
+fn has_pierces(sk: &Sketch) -> bool {
+    sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Pierce { .. }))
+}
+
+/// Whether [`refresh`] reads the model for `sk`: it has links, 3D curves or Pierce constraints.
+pub(super) fn refresh_reads_model(sk: &Sketch) -> bool {
+    !sk.links.is_empty() || !sk.wires.is_empty() || has_pierces(sk)
+}
+
 /// Re-resolve the links of a sketch being edited (`sk`, a copy of the stored sketch `id`)
 /// against the model before it, so edits see current reference geometry. Returns warnings.
 ///
@@ -1072,8 +1183,8 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     // A 3D sketch's curves may be held to its 2D geometry and to model planes (#10616): their
     // places are refreshed with the links.
     // So are the curves its Pierce constraints read.
-    let pierces = sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Pierce { .. }));
-    if sk.links.is_empty() && sk.wires.is_empty() && !pierces {
+    let pierces = has_pierces(sk);
+    if !refresh_reads_model(sk) {
         return Vec::new();
     }
     #[cfg(test)]
@@ -1119,6 +1230,8 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
         let name_now = solidcraft_doc::project::saved_name_now;
         sk.find_kept_dimensions(|link, name| name_now(&st, link, name).or_else(|| name_now(&raw, link, name)));
     }
+    // The links that are still found have moved, and with one lost no solve follows.
+    solidcraft_sketch::keep_driven_angles_inside(sk);
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
     let warnings = match refreshed {
@@ -1229,9 +1342,7 @@ fn resolve_new_placed_fit(
     // A mesh body's face is found again by its point, not a name (#13464), as on the ordinary path.
     let named = |body: &str| raw.body(body).filter(|body| !body.body.is_mesh());
     let face_name = match (&r.source, r.face_index) {
-        (LinkSource::Face { body, .. }, Some(index)) => {
-            named(body).and_then(|body| solidcraft_doc::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned())
-        }
+        (LinkSource::Face { body, at }, Some(index)) => named(body).and_then(|body| body.picked_face_name(index, *at)),
         (LinkSource::Face { body, at }, None) => named(body).and_then(|body| solidcraft_doc::naming::face_name_at_body(body, *at)),
         _ => None,
     };
@@ -1269,6 +1380,111 @@ pub(super) fn link_pieces(
             (link.id, pieces)
         })
         .collect()
+}
+
+/// A scratch session holding `doc` evaluated to the end of its timeline.
+fn unrolled_scratch(s: &Session, mut doc: Document) -> Session {
+    let mut scratch = s.scratch();
+    doc.marker = None;
+    scratch.set_doc(doc);
+    scratch.evaluate_in_place();
+    scratch
+}
+
+/// A Break or Trim cut curves of sketch `source`: a later sketch that projects, includes or
+/// intersects a cut curve gets a link for each new piece too, so it keeps the whole of what the
+/// cut left, as the features listing the curve do
+/// ([`solidcraft_doc::Document::follow_split_curve`]). `cuts` gives each cut curve with its
+/// pieces. A link that is lost or frozen is left alone.
+pub(super) fn follow_split_links(s: &mut Session, source: u64, cuts: &[(String, Vec<String>)]) -> Result<()> {
+    let Ok(cut_sketch) = sketch_store::read(&s.doc, source) else { return Ok(()) };
+    // A stroke may cut a piece it made itself: that piece's pieces are the first curve's too.
+    let mut whole: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (cut, pieces) in cuts {
+        let pieces = pieces.iter().map(String::as_str);
+        match whole.iter_mut().find(|(_, held)| held.contains(&cut.as_str())) {
+            Some((_, held)) => held.extend(pieces.filter(|p| *p != cut)),
+            None => whole.push((cut, pieces.collect())),
+        }
+    }
+    // The pieces each cut curve gained, less those a later crossing of the same stroke took away.
+    let gained: Vec<(&str, Vec<&str>)> = whole
+        .iter()
+        .filter(|(cut, _)| cut_sketch.curve_index(cut).is_some())
+        .map(|(cut, pieces)| (*cut, pieces.iter().copied().filter(|p| p != cut && cut_sketch.curve_index(p).is_some()).collect::<Vec<_>>()))
+        .filter(|(_, pieces)| !pieces.is_empty())
+        .collect();
+    let follows = |link: &Link| match &link.source {
+        LinkSource::SketchCurve { sketch, curve } if *sketch == source && !link.lost && !link.frozen => gained.iter().find(|(cut, _)| cut == curve),
+        _ => None,
+    };
+    let later: Vec<u64> = s
+        .doc
+        .features
+        .iter()
+        .map(|f| f.id)
+        .filter(|&id| id != source && sketch_store::read(&s.doc, id).is_ok_and(|sk| sk.links.iter().any(|l| follows(l).is_some())))
+        .collect();
+    for id in later {
+        // The new pieces are read from a model that holds the cut and reaches this sketch: the
+        // open edit of the cut sketch rolls the session's own model back to before it.
+        let whole_model = unrolled_scratch(s, (*s.doc).clone());
+        let mut doc = (*s.doc).clone();
+        let mut sk = sketch_store::read(&doc, id)?.clone();
+        let mut chained = Vec::new();
+        for link in sk.links.clone() {
+            let Some((_, pieces)) = follows(&link) else { continue };
+            let curves: Vec<_> = sk.link_curves(&link.id).into_iter().filter_map(|i| sk.curves.get(i)).collect();
+            let construction = curves.iter().all(|c| c.construction) && !curves.is_empty();
+            let held = match curves.as_slice() {
+                [one] => Some(one.id.clone()),
+                _ => None,
+            };
+            let mut made = Vec::new();
+            for piece in pieces {
+                let src = LinkSource::SketchCurve { sketch: source, curve: (*piece).to_string() };
+                // A piece that gives this link's kind nothing here (one that misses the plane an
+                // Intersect reads) adds nothing. One that fails with a link half added (the sketch
+                // is at its size limit) refuses the cut.
+                let held_links = sk.links.len();
+                let new = match add_link(&whole_model, &doc, id, &mut sk, link.kind, src, link.placement.clone()) {
+                    Ok(new) => new,
+                    Err(e) if sk.links.len() > held_links => return Err(e),
+                    Err(_) => continue,
+                };
+                // The new piece is read in the frames the cut curve's link was made in, and is
+                // hidden as that link is.
+                if let Some(l) = sk.links.iter_mut().find(|l| l.id == new) {
+                    l.sketch_placements.clone_from(&link.sketch_placements);
+                    l.hidden = link.hidden;
+                }
+                for i in sk.link_curves(&new) {
+                    if let Some(c) = sk.curves.get_mut(i) {
+                        c.construction = construction;
+                        made.push(c.id.clone());
+                    }
+                }
+            }
+            if let Some(held) = held
+                && !made.is_empty()
+            {
+                made.insert(0, held.clone());
+                chained.push((held, made));
+            }
+        }
+        sketch_store::write(&mut doc, id, sk)?;
+        // A projected circle that was broken is now an arc with an id of its own: what names the
+        // circle has lost it, and is left to say so rather than be given the new piece beside it.
+        let whole_model = unrolled_scratch(s, doc.clone());
+        chained.retain(|(held, _)| whole_model.model.state().sketch(id).is_some_and(|read| read.sketch.curve_index(held).is_some()));
+        for (curve, pieces) in &chained {
+            doc.follow_split_curve(id, curve, pieces);
+        }
+        s.set_doc(doc);
+        // A later sketch may project this sketch's projection in turn.
+        follow_split_links(s, id, &chained)?;
+    }
+    Ok(())
 }
 
 /// Add a link for `src` to sketch `id` in `doc` (not stored in the session), reading the exact
@@ -1361,9 +1577,11 @@ fn add_link_unless_present(
         sk.set_link_wire_curves(&link, &r.exact)?;
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.face_name = new.face_name;
+            l.numbered_piece = new.edge_name.as_deref().is_some_and(solidcraft_doc::project::names_numbered_piece);
             l.edge_name = new.edge_name;
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
             l.scan_fit = r.scan_fit;
+            l.closed_control_spline = r.closed_control_spline;
         }
         return Ok(Added::Link(link, r.cut_at_edge));
     }
@@ -1410,11 +1628,7 @@ fn add_link_unless_present(
     // the point instead (#13464), as an edge of a mesh body keeps no name.
     let name = if let LinkSource::Face { body, at } = &r.source {
         st.body(body).filter(|body| !body.body.is_mesh()).and_then(|body| {
-            if let Some(index) = r.face_index {
-                solidcraft_doc::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
-            } else {
-                solidcraft_doc::naming::face_name_at_body(body, *at)
-            }
+            if let Some(index) = r.face_index { body.picked_face_name(index, *at) } else { solidcraft_doc::naming::face_name_at_body(body, *at) }
         })
     } else {
         None
@@ -1428,6 +1642,7 @@ fn add_link_unless_present(
     };
     let cut_at_edge = r.cut_at_edge;
     let read_planes = edge_name.as_ref().and_then(|_| solidcraft_doc::project::unturned_planes(&doc, Some(id)));
+    let numbered_piece = edge_name.as_deref().is_some_and(solidcraft_doc::project::names_numbered_piece);
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
     // the face is read in another order (#18711).
@@ -1441,7 +1656,9 @@ fn add_link_unless_present(
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
         l.scan_fit = r.scan_fit;
+        l.closed_control_spline = r.closed_control_spline;
         l.read_planes = read_planes;
+        l.numbered_piece = numbered_piece;
     }
     Ok(Added::Link(link, cut_at_edge))
 }
@@ -1653,13 +1870,15 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
 
 /// A model's or other sketch's reference among a command's operands (#6348, #25898): an
 /// `{edge: [x,y,z], body?}`, `{vertex: [x,y,z], body?}`, another sketch's `{sketch, curve}` or
-/// `{sketch, point}`, or an origin axis `{axis: X|Y|Z}`.
+/// `{sketch, point}`, an origin axis `{axis: X|Y|Z}`, or an origin or construction plane
+/// `{plane: name or id}`, which stands for the line where it cuts the sketch (#7705).
 pub(crate) fn model_ref(v: &Value) -> bool {
     // Either case, as `source` takes it.
     v.get("edge").is_some()
         || v.get("vertex").is_some()
         || (v.get("sketch").is_some() && (v.get("curve").is_some() || v.get("point").is_some()))
         || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+        || v.get("plane").is_some_and(Value::is_string)
 }
 
 /// What takes a point picked in the world into the frame sketch `id` reads the model in: the
@@ -1692,7 +1911,7 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     // An edge of another component's copy follows that copy, as Project does.
     let (src, placement) = pick(s, doc, id, sk, v, cmd, false, PickedIn::Sketch)?;
     let what = src.describe();
-    let wants_curve = v.get("edge").is_some() || v.get("axis").is_some() || v.get("curve").is_some();
+    let wants_curve = ["edge", "axis", "curve", "plane"].iter().any(|key| v.get(*key).is_some());
     let link = if kind == LinkKind::Include
         && let Some(existing) = sk.links.iter().find(|l| {
             l.kind == LinkKind::Include
@@ -1711,8 +1930,8 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     {
         return Ok(wire.id.clone());
     }
-    // An edge, another sketch's curve, or an axis stands for its curve (a point when it is seen end
-    // on), a vertex or another sketch's point for its point.
+    // An edge, another sketch's curve, a plane or an axis stands for its curve (a point when it is
+    // seen end on), a vertex or another sketch's point for its point.
     let curve = if wants_curve { sk.link_curves(&link).first().and_then(|c| sk.curves.get(*c)).map(|c| c.id.clone()) } else { None };
     curve
         .or_else(|| sk.link_points(&link).first().and_then(|q| sk.points.get(*q)).map(|q| q.id.clone()))
@@ -1796,22 +2015,22 @@ pub(super) fn project_entities(s: &mut Session, p: &Value, cmd: &str) -> Result<
 
 /// Add one link from `src` to the active sketch and report it.
 pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<LinkMade> {
-    one_link_noting_cut(s, cmd, kind, src).map(|(made, _)| made)
-}
-
-/// [`one_link`], and whether a projection continued past its face's edge stopped short of the
-/// curve's end ([`add_link_noting_cut`]).
-pub(super) fn one_link_noting_cut(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSource) -> Result<(LinkMade, bool)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     check_link_source(s, id, &src, cmd)?;
+    let src = own_part_source(s, src);
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let what = src.describe();
-        let (l, cut) = add_link_noting_cut(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
-        let (curves, points) = link_parts(sk, &l);
-        let wires: Vec<String> = sk.link_wires(&l).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        Ok((LinkMade { link: l, curves, points, wires }, cut))
+        let link = add_link(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        Ok(link_made(sk, link))
     })
+}
+
+/// What `link` made in `sk`, for a reply.
+fn link_made(sk: &Sketch, link: String) -> LinkMade {
+    let (curves, points) = link_parts(sk, &link);
+    let wires = sk.link_wires(&link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
+    LinkMade { link, curves, points, wires }
 }
 
 /// Change link `link` of the active sketch, a link that makes only 3D curves and whose source
@@ -1829,11 +2048,12 @@ pub(super) fn relink<T>(
     s: &mut Session,
     cmd: &str,
     link: &str,
-    mut src: LinkSource,
+    src: LinkSource,
     is_kind: impl Fn(&LinkSource) -> bool,
     check: impl FnOnce(&solidcraft_doc::ModelState, &LinkSource, &mut LinkSource) -> std::result::Result<T, solidcraft_doc::DocError>,
 ) -> Result<(LinkMade, T)> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+    let mut src = own_part_source(s, src);
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let old = match sk.link(link) {
@@ -1891,7 +2111,7 @@ pub(super) fn relink<T>(
 /// Whether `e`, a Project to Surface link's refusal, says the curve misses the face: the
 /// projection found no curve on it (SMLib's empty answer, `curves_error`'s `Empty` in
 /// kernel-solidcore), or every piece it found lies behind the side the projection meets first
-/// (the link's "projects to nothing"). `one_link` gives its refusals as words, so the words are
+/// (the link's "projects to nothing"). A link's refusal comes as words, so the words are
 /// read; any other refusal is not a miss.
 fn misses_the_face(e: &EngineError) -> bool {
     const MISSES: [&str; 2] = ["no curve on the face", "projects to nothing on this sketch plane"];
@@ -1899,15 +2119,38 @@ fn misses_the_face(e: &EngineError) -> bool {
     MISSES.iter().any(|m| said.contains(m))
 }
 
+/// The faces `sketch.project_to_surface` projects onto, each its body (empty: any body the point is
+/// on) and a point on it: `face`, on `body`, then the `faces`, each `{face, body?}` (#41886). The
+/// same face given twice in the same words counts once.
+fn target_faces(p: &Value, cmd: &str) -> Result<Vec<(String, Vec3)>> {
+    const FACES: &str = "`faces` must list 1…100 faces, each {face: [x,y,z], body?}";
+    let mut faces = Vec::new();
+    let more = p.get("faces").filter(|v| !v.is_null());
+    if more.is_none() || p.get("face").is_some() {
+        let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
+        faces.push((str_(p, "body").unwrap_or("").to_string(), at));
+    }
+    if let Some(more) = more {
+        let list = more.as_array().filter(|list| (1..=MAX_TARGET_FACES).contains(&list.len())).ok_or_else(|| bad(cmd, FACES))?;
+        for v in list {
+            let Ok(RefForm::Face { body, at }) = ref_form(v) else { return Err(bad(cmd, FACES)) };
+            if !faces.contains(&(body.clone(), at)) {
+                faces.push((body, at));
+            }
+        }
+    }
+    Ok(faces)
+}
+
 fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.project_to_surface";
-    let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
-    let body = str_(p, "body").unwrap_or("").to_string();
+    let faces = target_faces(p, cmd)?;
     let direction = match p.get("direction") {
         None => SurfaceDirection::Sketch,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("sketch") => SurfaceDirection::Sketch,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
-        Some(_) => return Err(bad(cmd, "`direction` must be sketch or curve")),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("face_normal") => SurfaceDirection::FaceNormal,
+        Some(_) => return Err(bad(cmd, "`direction` must be sketch, curve or face_normal")),
     };
     let past_edge = match p.get("past_edge") {
         None | Some(Value::Null) => false,
@@ -1924,47 +2167,80 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "each entry must be {sketch, curve}"));
         };
         // A curve that is not there is a bad request, not a miss: refused before anything is
-        // projected, so it can't be listed as missing the face beside curves that land.
-        if sketch_store::read(&s.doc, sketch)?.curve_index(&curve).is_none() {
+        // projected, so it can't be listed as missing the face beside curves that land. A curve
+        // of the sketch's plane or a 3D curve of the sketch (a wire) is there.
+        let from = sketch_store::read(&s.doc, sketch)?;
+        if from.curve_index(&curve).is_none() && from.wire_index(&curve).is_none() {
             return Err(bad(cmd, format!("unknown curve `{curve}` in sketch {sketch}")));
         }
         sources.push((sketch, curve));
     }
-    // A curve that misses the face (it lies beside it, seen along the direction) is left out and
+    if sources.len() * faces.len() > MAX_PROJECTED_ENTITIES {
+        return Err(bad(cmd, format!("{} curves onto {} faces: at most {MAX_PROJECTED_ENTITIES} curves times faces", sources.len(), faces.len())));
+    }
+    // Each curve goes onto each face, so one that runs over several faces gets its piece on each.
+    // A curve that misses every face (it lies beside them, seen along the direction) is left out and
     // named, so the curves that do land are still projected: a logo wider than the face, or a
     // rectangle whose sides run past it. Only when none lands is the command refused, with the
     // first curve's reason. Any other failure (a lost face, a projection that failed on a curve
     // that does land) refuses the command with its own reason: a curve is never dropped as a miss
     // when it did not miss.
+    let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     let mut out = Vec::new();
     let mut cut_at_edge = Vec::new();
     let mut skipped = Vec::new();
-    let mut first_error = None;
-    for (sketch, curve) in sources {
-        let on_surface =
-            LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction, past_edge, whole: false, fitted_turns: false };
-        match one_link_noting_cut(s, cmd, LinkKind::Project, on_surface) {
-            Ok((made, cut)) => {
-                if cut {
-                    cut_at_edge.push(made.link.clone());
+    let mut landed = 0;
+    // One change to the sketch for them all: its other links are worked out again once, not once for
+    // each curve and face.
+    sketch_store::update(s, id, |s, doc, sk| {
+        refresh(s, doc, id, sk);
+        let mut first_error = None;
+        for (sketch, curve) in sources {
+            let mut missed = None;
+            let before = out.len();
+            for (body, at) in &faces {
+                let src = LinkSource::OnSurface {
+                    sketch,
+                    curve: curve.clone(),
+                    body: body.clone(),
+                    at: *at,
+                    direction,
+                    past_edge,
+                    whole: false,
+                    fitted_turns: false,
+                };
+                check_link_source(s, id, &src, cmd)?;
+                let src = own_part_source(s, src);
+                let what = src.describe();
+                match add_link_noting_cut(s, doc, id, sk, LinkKind::Project, src, None).map_err(|e| bad(cmd, format!("{what}: {e}"))) {
+                    Ok((link, cut)) => {
+                        if cut {
+                            cut_at_edge.push(link.clone());
+                        }
+                        out.push(link_made(sk, link));
+                    }
+                    Err(e) if misses_the_face(&e) => {
+                        missed.get_or_insert(e);
+                    }
+                    Err(e) => return Err(e),
                 }
-                out.push(made);
             }
-            Err(e) if misses_the_face(&e) => {
+            if out.len() > before {
+                landed += 1;
+            } else if let Some(e) = missed {
                 skipped.push(SkippedCurve { sketch, curve, reason: e.to_string() });
                 first_error.get_or_insert(e);
             }
-            Err(e) => return Err(e),
         }
-    }
-    if out.is_empty()
-        && let Some(e) = first_error
-    {
-        return Err(e);
-    }
+        match first_error {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(()),
+        }
+    })?;
     let warning = (!skipped.is_empty()).then(|| {
         let names: Vec<&str> = skipped.iter().map(|c| c.curve.as_str()).collect();
-        format!("{} of {} curves miss the face and were left out: {}", skipped.len(), skipped.len() + out.len(), names.join(", "))
+        let target = if faces.len() == 1 { "the face" } else { "the faces" };
+        format!("{} of {} curves miss {target} and were left out: {}", skipped.len(), skipped.len() + landed, names.join(", "))
     });
     reply(cmd, ProjectToSurfaceResult { links: out, skipped, warning, cut_at_edge, created: None, param_warnings: Vec::new() })
 }
@@ -2046,6 +2322,22 @@ fn fit_section(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, FitSectionResult { curves, created: None, param_warnings: Vec::new() })
 }
 
+/// A link with a curve in a group, or outside the group open for editing, is not broken.
+pub(super) fn refuse_break_link(sk: &Sketch, link: &str, cmd: &str) -> Result<()> {
+    let link_curves = sk.link_curves(link);
+    if let Some(why) = link_curves.iter().filter_map(|&ci| sk.curves.get(ci)).find_map(|c| sk.group_refusal(&c.id)) {
+        return Err(bad(cmd, why));
+    }
+    if let Some(open) = sk.open_group_now()
+        && let Some((_, inside)) = sk.open_contents()
+        && let Some(cid) =
+            link_curves.iter().find(|&&ci| !inside.get(ci).copied().unwrap_or(false)).and_then(|&ci| sk.curves.get(ci)).map(|c| c.id.clone())
+    {
+        return Err(bad(cmd, format!("`{cid}` is outside group {}, which is open for editing its contents: close the group first", open.label())));
+    }
+    Ok(())
+}
+
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.break_link";
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
@@ -2074,20 +2366,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "give `link` or `entities`"));
         }
         for l in &links {
-            let link_curves = sk.link_curves(l);
-            if let Some(why) = link_curves.iter().filter_map(|&ci| sk.curves.get(ci)).find_map(|c| sk.group_refusal(&c.id)) {
-                return Err(bad(cmd, why));
-            }
-            if let Some(open) = sk.open_group_now()
-                && let Some((_, inside)) = sk.open_contents()
-                && let Some(cid) =
-                    link_curves.iter().find(|&&ci| !inside.get(ci).copied().unwrap_or(false)).and_then(|&ci| sk.curves.get(ci)).map(|c| c.id.clone())
-            {
-                return Err(bad(
-                    cmd,
-                    format!("`{cid}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
-                ));
-            }
+            refuse_break_link(sk, l, cmd)?;
         }
         refresh(s, doc, id, sk);
         for l in &links {
@@ -2153,12 +2432,23 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
         if sheet
             && (v.get("vertex").is_some()
                 || v.get("on_edge").is_some()
-                || v.as_str().is_some_and(|text| ["vertex:", "mid:", "on:", "x:"].iter().any(|prefix| text.starts_with(prefix))))
+                || v.as_str().is_some_and(|text| super::sketch::SNAP_PREFIXES.iter().any(|prefix| text.starts_with(prefix))))
         {
             return Err(bad(cmd, "not supported yet: automatic snap or projection in a sheet sketch; use a 2D point or exact local point id"));
         }
         let (vertex, edge) = (v.get("vertex").and_then(vec3), v.get("on_edge").and_then(vec3));
-        // String forms from interactive snapping: "vertex:x,y,z" and "mid:<line>".
+        // String forms from interactive snapping: "vertex:x,y,z", "mid:<line>", and
+        // "sketch:<id>:p:<point>" / "sketch:<id>:mid:<curve>".
+        let ext_sketch = v.as_str().and_then(|t| t.strip_prefix("sketch:")).and_then(|t| {
+            let (sk_id, tail) = t.split_once(':')?;
+            let sk_id = sk_id.parse::<u64>().ok()?;
+            if let Some(pid) = tail.strip_prefix("p:").filter(|s| !s.is_empty()) {
+                Some((sk_id, true, pid.to_string()))
+            } else {
+                let cid = tail.strip_prefix("mid:").filter(|s| !s.is_empty())?;
+                Some((sk_id, false, cid.to_string()))
+            }
+        });
         let vertex = vertex.or_else(|| {
             let t = v.as_str()?.strip_prefix("vertex:")?;
             let n: Vec<f64> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -2179,7 +2469,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             }
         });
         let crossing = curve_intersection_arg(v, cmd)?;
-        if vertex.is_none() && edge.is_none() && mid.is_none() && on.is_none() && crossing.is_none() {
+        if vertex.is_none() && edge.is_none() && mid.is_none() && on.is_none() && crossing.is_none() && ext_sketch.is_none() {
             return Ok(());
         }
         let id = target.ok_or_else(|| bad(cmd, "no model sketch is being edited"))?;
@@ -2220,6 +2510,39 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             let pi = sk.add_point((a + b) * 0.5, None)?;
             sk.add_constraint(ConstraintKind::Midpoint { p: pi, l }, None)?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+        } else if let Some((source_sketch, is_point, entity)) = ext_sketch {
+            let picked = if is_point { json!({"sketch": source_sketch, "point": entity}) } else { json!({"sketch": source_sketch, "curve": entity}) };
+            let (src, placement) = pick(s, d, id, sk, &picked, cmd, false, PickedIn::Sketch)?;
+            let existing = sk
+                .links
+                .iter()
+                .find(|l| l.kind == LinkKind::Project && !l.frozen && !l.lost && l.source == src && l.placement == placement)
+                .map(|l| l.id.clone());
+            let l = match existing {
+                Some(l) => l,
+                None => {
+                    let l = add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("sketch: {e}")))?;
+                    if !is_point {
+                        mark_construction(sk, &l);
+                    }
+                    l
+                }
+            };
+            if is_point {
+                let pi = sk.link_points(&l).first().copied().ok_or_else(|| bad(cmd, "sketch point projects to nothing"))?;
+                sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+            } else if let Some(ci) = sk.link_curves(&l).first().copied() {
+                let Some(solidcraft_sketch::Shape::Line { a, b }) = sk.shape(ci) else {
+                    return Err(bad(cmd, "the projected curve is not a line"));
+                };
+                let pi = sk.add_point((a + b) * 0.5, None)?;
+                sk.add_constraint(ConstraintKind::Midpoint { p: pi, l: ci }, None)?;
+                sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+            } else if let Some(pi) = sk.link_points(&l).first().copied() {
+                sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+            } else {
+                return Err(bad(cmd, "sketch curve projects to nothing"));
+            }
         } else if let Some(point) = vertex {
             // A further placement's vertex follows that placement, as Project's does (#33715).
             let at = in_sketch_frame(point);
@@ -2277,13 +2600,14 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
 
 /// Private compatibility projection for generated face profiles. Named legacy links follow
 /// edits, but cannot provide the construction certificate required by public attachments.
-pub(super) fn project_internal_face(s: &mut Session, id: u64, body: &str, index: usize) -> Result<String> {
-    project_internal_faces(s, id, body, &[index])?.pop().ok_or_else(|| bad("face profile", "empty face projection"))
+pub(super) fn project_internal_face(s: &mut Session, id: u64, body: &str, face: (usize, Vec3)) -> Result<String> {
+    project_internal_faces(s, id, body, &[face])?.pop().ok_or_else(|| bad("face profile", "empty face projection"))
 }
 
-/// Capture individual replay names together, against the same unchanged source body.
-pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indices: &[usize]) -> Result<Vec<String>> {
-    if indices.len() > 1024 {
+/// Capture individual replay names together, against the same unchanged source body: each face's
+/// index and where it was picked, in the body's own coordinates.
+pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, faces: &[(usize, Vec3)]) -> Result<Vec<String>> {
+    if faces.len() > 1024 {
         return Err(bad("face profile", "too many faces"));
     }
     let mut doc = (*s.doc).clone();
@@ -2291,17 +2615,16 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, indic
     let component = doc.sketch_component(id);
     let state = solidcraft_doc::state_in_frame_at(&doc, &raw, component, owner_frame(s, &doc, component))?;
     let plane = sketch_plane(&doc, id, &state)?;
-    let names = state.body(body).map(solidcraft_doc::naming::face_names).unwrap_or_default();
 
     let mut sk = sketch_store::read(&doc, id)?.clone();
-    let mut links = Vec::with_capacity(indices.len());
-    for &index in indices {
+    let mut links = Vec::with_capacity(faces.len());
+    for &(index, clicked) in faces {
         let resolved =
             solidcraft_doc::project::resolve_face_indices(&state, &plane, LinkKind::Project, body, &[index], &Default::default(), None, false)?;
         let link = sk.add_link_with_wires(LinkKind::Project, resolved.source, &resolved.geom, &resolved.wires)?;
         sk.set_link_curve_edges(&link, &resolved.geom, &resolved.edge_names);
         if let Some(entry) = sk.links.iter_mut().find(|entry| entry.id == link) {
-            entry.face_name = names.get(index).cloned();
+            entry.face_name = raw.body(body).and_then(|source| source.picked_face_name(index, clicked));
         }
         links.push(link);
     }

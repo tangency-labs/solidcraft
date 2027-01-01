@@ -199,7 +199,7 @@ pub fn is_scanned(rel: &str) -> bool {
         && !dirs.iter().any(|d| d.starts_with('.') || *d == "target" || *d == "node_modules")
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+pub fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for e in entries {
         let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;

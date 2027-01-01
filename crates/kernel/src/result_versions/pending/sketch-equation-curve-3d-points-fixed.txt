@@ -1,0 +1,1 @@
+sketch: a 3D equation curve's points stay where its formulas place them, where a 3D constraint could pull them off, and count as no freedoms (#45530)

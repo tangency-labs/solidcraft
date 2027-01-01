@@ -106,7 +106,7 @@ use std::ops::Deref;
 
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::{Extent2d, SS_NONE};
@@ -114,10 +114,10 @@ use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::tol;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec2, Vec3};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p3 as face3;
@@ -1483,15 +1483,6 @@ fn drop_point(k: &Kernel, s: &Surface, dom: &Extent2d, p: Point3) -> Result<Opti
     Ok(r.filter(|d| d.success).map(|d| d.result_uv))
 }
 
-/// Ignores a status upstream ignores ([`SolidError::Unported`] still propagates).
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
-
 /// `GetUVCornerBoundaries`: the sides of `uv_domain` (within `tol`) touched by the UV
 /// ends of the loop's edge uses (their UV trim curves, made when missing, or the
 /// dropped edge end points when one cannot be made), with each end's edge, sides and
@@ -1687,17 +1678,68 @@ pub fn is_loopuse_side_in_surface(
     Ok(out)
 }
 
+/// Plane projection takes (point − origin) · axis / scale. Bound each world
+/// coordinate over the trim box and weight it by the projection axis, so
+/// coordinates orthogonal to an axis do not inflate its rounding allowance.
+/// A curved surface's parameters can be angles, so they keep their own scales.
+fn projection_size(surface: &Surface, span: Extent2d) -> Vec2 {
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Vec2::ZERO;
+    };
+    let (origin, x_axis, y_axis) = plane.position().canonical();
+    let scale = plane.uv_scale();
+    let abs = |v: Vec3| Vec3::new(v.x.abs(), v.y.abs(), v.z.abs());
+    let (ax, ay) = (abs(x_axis), abs(y_axis));
+    let world = abs(origin)
+        + ax * (span.u_interval().max_dimension() * scale.x.abs())
+        + ay * (span.v_interval().max_dimension() * scale.y.abs());
+    Vec2::new(world.dot(ax) / scale.x.abs(), world.dot(ay) / scale.y.abs())
+}
+
+/// A single edge may have zero width in one direction, but an inverted or
+/// non-finite bound must not disappear into the union with another edge.
+fn valid_trim_box(b: Extent2d) -> bool {
+    [b.u_min(), b.v_min(), b.u_max(), b.v_max()]
+        .iter()
+        .all(|x| x.is_finite())
+        && !b.has_negative_area()
+}
+
+/// The trim and the surface compute a shared end independently. Apply the
+/// kernel's rounding bound for those copies to the face builder's absolute
+/// zero. Leave larger excursions, including periodic wraps, untouched.
+fn trim_span_on_surface(span: Extent2d, domain: Extent2d, projected: Vec2) -> Result<Extent2d> {
+    if !valid_trim_box(span) || !valid_trim_box(domain) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "invalid trim or surface bounds",
+        ));
+    }
+    let fits = |trim: Extent1d, natural: Extent1d, size: f64| {
+        let reach = tol::contact_reach(crate::math::EFF_ZERO, trim.max_dimension().max(size));
+        size.is_finite() && trim.is_contained_by(&natural, reach)
+    };
+    if fits(span.u_interval(), domain.u_interval(), projected.x)
+        && fits(span.v_interval(), domain.v_interval(), projected.y)
+    {
+        span.intersect(&domain)
+    } else {
+        Ok(span)
+    }
+}
+
 /// The box of loop `l` in its face's surface parameters: the union of the tight boxes of its
 /// first loop use's edge uses' UV trim curves (made where the face has none yet), each the
-/// trim's 3D box's first two coordinates. `None` when a trim curve can't be made (the fetch
+/// trim's 3D box's first two coordinates, limited to the natural domain at rounded ends.
+/// `None` for a missing face or surface, when a trim curve can't be made (the fetch
 /// records a failing status, or fails with an operation failure,
 /// [`SolidError::is_operation_failure`]) or bounded (an operation failure), or the box isn't
 /// finite with some width both ways.
 ///
 /// # Errors
 ///
-/// Those of the loop and edge use lookups, and the errors the trim curve's fetch or bound
-/// returns that are not operation failures.
+/// Those of the loop, edge use and surface domain queries, the intersection of disjoint
+/// boxes, and errors from the trim curve's fetch or bound that are not operation failures.
 pub fn loop_uv_span(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Extent2d>> {
     use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
     let op_failure = SolidError::is_operation_failure;
@@ -1720,16 +1762,27 @@ pub fn loop_uv_span(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Extent
             Err(e) if op_failure(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let e = Extent2d::from_bounds(e.min().x, e.min().y, e.max().x, e.max().y);
+        let e = Extent2d::from_extent3d(&e);
+        if !valid_trim_box(e) {
+            return Ok(None);
+        }
         span = Some(match span {
             Some(s) => s.union(&e),
             None => e,
         });
     }
-    Ok(span.filter(|s| {
-        let (lo, hi) = (s.min(), s.max());
-        [lo.x, lo.y, hi.x, hi.y].iter().all(|x| x.is_finite()) && hi.x > lo.x && hi.y > lo.y
-    }))
+    let Some(span) = span.filter(|s| !s.is_degenerate(0.0)) else {
+        return Ok(None);
+    };
+    let Some(f) = loop_face(b, l)? else {
+        return Ok(None);
+    };
+    let Some(surface) = &b.face(f)?.surface else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let span = trim_span_on_surface(span, domain, projection_size(surface, span))?;
+    Ok((!span.is_degenerate(0.0)).then_some(span))
 }
 
 #[cfg(test)]
@@ -1742,6 +1795,80 @@ mod tests {
     use crate::topology::{
         Edge, Edgeuse, Face, Faceuse, Loop, Loopuse, Region, RegionId, Shell, Vertex, Vertexuse,
     };
+
+    #[test]
+    fn untrim_limits_rounding_to_each_parameter_interval() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 9000.0, 1.0);
+        let spacing = 9000.0_f64.next_up() - 9000.0;
+        let trim = Extent2d::from_bounds(-spacing, 0.25, 9000.0 + spacing, 0.75);
+        assert_eq!(
+            trim_span_on_surface(trim, domain, Vec2::ZERO).unwrap(),
+            Extent2d::from_bounds(0.0, 0.25, 9000.0, 0.75)
+        );
+        // The same excess in the other direction is too large for that parameter.
+        let outside = Extent2d::from_bounds(0.0, -spacing, 9000.0, 1.0);
+        assert_eq!(
+            trim_span_on_surface(outside, domain, Vec2::ZERO).unwrap(),
+            outside
+        );
+    }
+
+    #[test]
+    fn reprojected_distant_plane_keeps_its_domain_and_rejects_real_cuts() {
+        use crate::topology::brep::sheet::{face_on, sheet_on};
+        use crate::topology::trimming_tools::clear_uv_trim_curves;
+
+        let mut k = Kernel::default();
+        for (degrees, width) in [
+            (17.0_f64, 0.1),
+            (37.0, 90.0),
+            (53.0, 9000.0),
+            (17.0, 1e5),
+            (37.0, 1e6),
+        ] {
+            let domain = Extent2d::from_bounds(0.0, 0.0, width, 20.0);
+            let (sin, cos) = crate::math::det::sin_cos(degrees.to_radians());
+            let plane = Plane::new(
+                Point3::new(1_000_000.0, -700_000.0, 777.7),
+                Vec3::new(cos, sin, 0.0),
+                Vec3::Z,
+                Vec2::new(1.0, 1.0),
+                &domain,
+            );
+            let (mut b, f) = sheet_on(&mut k, Surface::from(plane), 1e-5).unwrap();
+            let l = crate::topology::face::p2::loops(&b, f, false, None).unwrap()[0];
+            clear_uv_trim_curves(&mut b, f).unwrap();
+            let span = loop_uv_span(&k, &mut b, l).unwrap().unwrap();
+            assert!(span.is_contained_by(&domain, 0.0));
+            assert!(span.are_equal(&domain, 1e-9));
+
+            for cut in [1e-6, 1e-4, 1e-2, 1.0].into_iter().filter(|&c| c < width) {
+                let surface = b.face_mut(f).unwrap().surface.as_mut().unwrap();
+                let smaller = Extent2d::from_bounds(cut, 0.0, width, 20.0);
+                surface.adjust_step_uv_domain(&k, &smaller).unwrap();
+                let copy = surface.copy(&k).unwrap();
+                let span = loop_uv_span(&k, &mut b, l).unwrap().unwrap();
+                let error = face_on(&mut k, &mut b, copy, &span).unwrap_err();
+                assert_eq!(
+                    error.topology_failure(),
+                    Some(&TopologyFailure::UvDomainOutsideSurface)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_trim_bounds_cannot_be_clipped_into_a_valid_span() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 90.0, 20.0);
+        for bad in [
+            Extent2d::from_bounds(f64::NAN, 0.0, 90.0, 20.0),
+            Extent2d::from_bounds(0.0, 0.0, 90.0, f64::INFINITY),
+            Extent2d::from_bounds(0.0, 20.0, 90.0, 0.0),
+        ] {
+            assert!(trim_span_on_surface(bad, domain, Vec2::ZERO).is_err());
+            assert!(trim_span_on_surface(domain, bad, Vec2::ZERO).is_err());
+        }
+    }
 
     fn line(a: Point3, c: Point3) -> Curve {
         let pw = vec![
@@ -2068,7 +2195,7 @@ mod tests {
             Vec3::ZERO,
             Vec3::X,
             Vec3::Y,
-            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 1.0),
             &Extent2d::from_bounds(-2.0, -2.0, 2.0, 2.0),
         ));
         // Keep UV ends tied to the geometric curves, independently of the
