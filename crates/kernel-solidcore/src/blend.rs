@@ -2650,8 +2650,11 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 /// walls' rims builds ([`filled_past_rim`]), with its result. The walls are carried on once, far
 /// enough for `reach`, how far the chamfer of `size` reaches, and `blend` is searched on that body:
 /// what a size adds there and what is kept of it do not depend on how far past the rims the walls go
-/// on. `None` where the chamfer is not carried on so, or no size builds. With it how many sizes were
-/// tried, whether or not one built.
+/// on. A size whose result takes away a face the chamfer does not meet ([`keeps_faces_not_met`])
+/// does not fit: it fills a hole or covers a pin beside the edges. Where the largest that builds is
+/// such a size, the sizes under it are each built whole and the largest whose result keeps those
+/// faces is the answer. `None` where the chamfer is not carried on so, or no size builds. With it
+/// how many sizes were tried, whether or not one built.
 fn largest_past_rim(
     body: &Body,
     edges: &[Vec3],
@@ -2678,7 +2681,57 @@ fn largest_past_rim(
         // Deliberate: a step that fails after the chamfer built names no size.
         Err(_) => None,
     };
-    Ok((found, tried.get()))
+    let Some((at, made)) = found else { return Ok((None, tried.get())) };
+    let met = faces_met(body, edges)?;
+    if keeps_faces_not_met(body, &met, &made) {
+        return Ok((Some((at, made)), tried.get()));
+    }
+    let lost = || KernelError::TooLarge("the chamfer takes away a face it does not meet: it fills a hole or covers a pin beside its edges".into());
+    let search = attempts::run("app.fit.filled_past_rim_keeping_faces", || {
+        largest_that_fits(size, None, |d| {
+            // `at` takes a face away, and the search above refused the size after it
+            if d >= at {
+                return Err(lost());
+            }
+            let made = filled_past_rim(body, edges, reach, |carried| blend(carried, d))?.ok_or_else(lost)?;
+            if keeps_faces_not_met(body, &met, &made) { Ok(made) } else { Err(lost()) }
+        })
+    });
+    if cancelled() {
+        return Err(search_cancelled());
+    }
+    // Deliberate: where the search itself fails, no size is named past the rims.
+    let search = search.ok();
+    let more = search.as_ref().map_or(0, |s| s.tried);
+    Ok((search.and_then(|s| s.found), tried.get() + more))
+}
+
+/// The faces a chamfer of the edges `picks` select on `body` meets: those of the edges, and those
+/// at their ends.
+fn faces_met(body: &Body, picks: &[Vec3]) -> Result<BTreeSet<usize>> {
+    let (picked, _) = crate::blend_smlib::picked_edges(body, picks)?;
+    let rec = crate::native::shared_brep_record(body)?;
+    let ends: BTreeSet<u32> = picked.iter().filter_map(|&e| rec.edges.get(e)).flat_map(|e| e.vertices).collect();
+    Ok(rec.edges.iter().filter(|e| e.vertices.iter().any(|v| ends.contains(v))).flat_map(crate::history::faces_of).collect())
+}
+
+/// Whether `made`, a chamfer of `body`, keeps by its history every face of `body` but those in
+/// `met`, the faces the chamfer meets ([`faces_met`]). A chamfer that takes another face away
+/// whole has filled a hole or covered a pin beside its edges. Without a history nothing says a
+/// face was taken away.
+fn keeps_faces_not_met(body: &Body, met: &BTreeSet<usize>, made: &Body) -> bool {
+    use crate::history::FaceOrigin;
+    let Some(history) = made.history() else { return true };
+    let kept: BTreeSet<usize> = history
+        .faces
+        .iter()
+        .flat_map(|f| &f.origins)
+        .filter_map(|o| match *o {
+            FaceOrigin::Face { operand: 0, face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    (0..body.face_count()).all(|f| met.contains(&f) || kept.contains(&f))
 }
 
 /// The largest size below `size` of `blend`, a chamfer of pieces of a post's rim, and what trying
@@ -8453,6 +8506,48 @@ mod tests {
             let refused = refused.to_string();
             assert!(refused.ends_with(&format!("the largest that fits is {scale} times the distances given")), "{refused}");
         }
+    }
+
+    /// #45198: the 32 x 22 pocket above with a blind hole in its floor, of radius 1 and 3 deep, its
+    /// middle 19 from the chamfered wall. A chamfer of d past the rim meets the floor d from the
+    /// wall. Under 20, the hole's far rim, the hole stays open and runs on up through the chamfer;
+    /// from 20 on the chamfer covers its mouth whole and fills it, as 22, the largest without the
+    /// hole, does. So asked 22.5 the largest named is 19.99, the last of the search's steps of 0.01
+    /// under 20. It adds the triangle of 19.99 cut off 16 above the floor, less the hole's column
+    /// under the chamfer: the chamfer stands d - u over the floor u from the wall, so with u = 19 + t
+    /// and a = d - 19 the column is the integral of (a - t) 2 sqrt(1 - t^2) from -1 to a,
+    /// a (a sqrt(1 - a^2) + asin a + pi / 2) + 2/3 (1 - a^2)^(3/2). By two distances, 24 along the
+    /// floor and 30 up the wall, the largest scale is 0.833 (19.992 along the floor), not the 0.916
+    /// that reaches 21.984 of the floor's 22.
+    #[test]
+    fn the_largest_chamfer_past_a_pocket_s_rim_keeps_a_hole_in_its_floor() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let pocket = crate::box_solid(Vec3::new(4.0, 4.0, 4.0), Vec3::new(36.0, 26.0, 21.0)).unwrap();
+        let hole = crate::cylinder(Vec3::new(20.0, 23.0, 1.0), Vec3::Z, 1.0, 4.0).unwrap();
+        let body = crate::boolean(&block, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+        let body = crate::boolean(&body, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+        let edge = [Vec3::new(20.0, 4.0, 4.0)];
+        let before = crate::measure(&body).unwrap().volume;
+        assert!((before - (40.0 * 30.0 * 20.0 - 32.0 * 22.0 * 16.0 - 3.0 * PI)).abs() < 1e-6, "{before}");
+        assert!(matches!(chamfer_carrying_face(&body, &edge, 22.5), Err(KernelError::TooLarge(_))));
+        let added = |size: f64| {
+            let a = size - 19.0;
+            let column = a * (a * (1.0 - a * a).sqrt() + a.det_asin() + PI / 2.0) + 2.0 / 3.0 * (1.0 - a * a) * (1.0 - a * a).sqrt();
+            32.0 * (size * size - (size - 16.0) * (size - 16.0)) / 2.0 - column
+        };
+        for hint in [None, Some(16.0)] {
+            let (size, made) = chamfer_max_why(&body, &edge, 22.5, hint).unwrap().found.unwrap();
+            assert!((size - 19.99).abs() < 1e-9, "{hint:?}: {size}");
+            crate::validation::check_kept(&made).unwrap();
+            let got = crate::measure(&made).unwrap().volume - before;
+            assert!((got - added(size)).abs() < 1e-6, "{hint:?}: added {got}, not {}", added(size));
+        }
+        let made = chamfer_carrying_face(&body, &edge, 19.99).unwrap();
+        let got = crate::measure(&made).unwrap().volume - before;
+        assert!((got - added(19.99)).abs() < 1e-6, "added {got}, not {}", added(19.99));
+        let first = FirstFace { along: Some(Vec3::Z), flip: false, sewn_from: None };
+        let refused = chamfer_sides_carrying_face(&body, &edge, 24.0, ChamferSide::Distance(30.0), first).unwrap_err().to_string();
+        assert!(refused.ends_with("the largest that fits is 0.833 times the distances given"), "{refused}");
     }
 
     /// #38749: a post of radius 2.06 whose top slants 45 degrees, a flat top cutting the slant's rim
