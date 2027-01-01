@@ -515,8 +515,11 @@ mod tests {
         let sid = h.app.session.active_sketch.unwrap();
         let inside = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[0].centroid;
         h.step(&json!({"click":{"sketch":[inside.x,inside.y]}})).unwrap();
-        h.frames(2);
+        // Past egui's double-click delay (0.3 s), or the next press would count as the second click
+        // of this one, and Edit Text would open before the text is taken off and put back.
+        h.frames(30);
         assert!(crate::sketch_text::selected_entity(&h.app).is_some(), "the first click selected the text");
+        assert!(h.app.dialog.is_none(), "one click opens nothing");
         h.step(&json!({"click":{"sketch":[inside.x,inside.y]},"double":true})).unwrap();
         h.frames(2);
         match h.app.dialog.as_ref().map(|d| &d.kind) {
