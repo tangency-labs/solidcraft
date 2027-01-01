@@ -856,6 +856,8 @@ fn a_recess_beside_a_concave_round_is_shelled_by_more_than_the_strip_between_the
         (0.2, 0.0, false, &[0.21, 0.5, 0.75][..]),
         (0.2, 10.0, false, &[0.05, 0.3]),
         (0.2, -5.0, false, &[0.5]),
+        (0.2, -9.0, false, &[0.45]),
+        (0.2, -12.0, false, &[0.76, 0.8, 0.84]),
         (0.6, 30.0, false, &[0.3]),
         (0.2, 0.0, true, &[0.5]),
     ] {

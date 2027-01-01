@@ -264,9 +264,13 @@ fn one_face(
         return Ok(false);
     };
     fp2::set_uv_domain(b, one, &on.natural_uv_domain_with_nurb(k)?)?;
-    // the edges that ran along both faces are one curve again
-    let ends: Vec<_> = [start, end].into_iter().flatten().collect();
-    p5::remove_topological_joins_between_curves(k, b, &ends)?;
+    // the edges that ran along both faces are one edge again: tangent where the faces met, their
+    // curvature different there, as the ball starts to roll on the curved face. Left in two, the
+    // offset found no neighbour to end either at, and put the corner between them anywhere. Each end
+    // on its own: one whose join would grow a tolerance does not undo the other's
+    for v in [start, end].into_iter().flatten() {
+        p5::remove_topological_joins_between_tangent_curves(k, b, &[v])?;
+    }
     b.refresh_cached_topology();
     let tolerance = b.face(one)?.tolerance;
     check_face(k, b, one, tolerance, None, false)?;

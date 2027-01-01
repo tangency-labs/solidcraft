@@ -1890,6 +1890,11 @@ each half is joined at its own end. The join is made only where
   the rounding of its points and weights (`surface::implicit::off_surface_bound`), and
 - the joined face passes `check_face`.
 
+The edges that ran along both faces become one edge as well
+(`remove_topological_joins_between_tangent_curves`). Such an edge is tangent where the faces met,
+but its curvature changes there. Left in two, its offset had a corner in the middle that no
+neighbour places, and the shell was refused.
+
 The body itself keeps both faces. The corners of a cavity made so are corners where a curved wall
 touches its neighbours, so the rules for a touching wall hold as well. Such a cavity has fewer
 faces than one made without the join, so it is for a shell refused every other way: `shell_with`

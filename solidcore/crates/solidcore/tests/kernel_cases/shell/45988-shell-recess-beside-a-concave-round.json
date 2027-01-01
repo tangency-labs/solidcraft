@@ -422,9 +422,9 @@
  "outcome": {
   "ran": true,
   "raw_counts": {
-   "edges": 96,
+   "edges": 94,
    "faces": 35,
-   "vertices": 64
+   "vertices": 62
   }
  },
  "records": "45988-shell-recess-beside-a-concave-round.bodies.json.gz",
