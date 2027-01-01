@@ -1,0 +1,1 @@
+blend: chamfers of a flat-sided part that ran through each other, leaving a body inside out or a sliver off, build the part cut by each chamfer's plane or are refused (#39335)
