@@ -1001,6 +1001,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
                 mm(*below)
             ),
             Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
+            Why::CutsTakeHollow { .. } => "the walls around the part's holes and cuts leave no room for a hollow".into(),
             // the kernel's statement only in words: its own, never a cause read into it
             Why::Phrase { .. } => "the kernel cannot offset this body's faces into that wall".into(),
             why => format!("the kernel refuses the offset: {why}"),

@@ -11,7 +11,7 @@
 //! when model parts are there too ([`measure`]).
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -631,17 +631,36 @@ pub enum LeftOut {
     InDesign { set_by: SetBy },
 }
 
-/// [`left_out`] for a body a pick or a saved reference names in the design of `s`. An empty `path`
-/// there means the placement the design gives the body's component, its first one, so the view is
-/// asked about that occurrence: its `hide` and `source` name a component's body by its occurrences
-/// (#44553, #44554).
-pub fn left_out_named(s: &Session, view: &DrawnView, path: &[u64], body: &str) -> Option<LeftOut> {
-    if path.is_empty()
-        && let Some(placed) = s.model.state().body(body)
-    {
-        return left_out(view, &s.doc.first_path(s.doc.model_body_component(placed)), body);
+/// [`left_out`] for the bodies that picks and saved references name in a design. An empty path there
+/// means the placement the design gives the body's component, its first one, so the view is asked
+/// about that occurrence: its `hide` and `source` name a component's body by its occurrences
+/// (#44553, #44554). The placement is the one in the configuration the view draws, which can keep
+/// the body in another component; a body that configuration leaves out keeps its place in the design.
+/// That session is made once, when the first such body needs it.
+pub struct NamedBodies<'a> {
+    pub view: &'a DrawnView,
+    placed: &'a Session,
+    sessions: RefCell<ViewSessions<'a>>,
+}
+
+impl<'a> NamedBodies<'a> {
+    /// The bodies the design of `s` names, on saved view `view`.
+    pub fn new(s: &'a Session, view: &'a DrawnView) -> NamedBodies<'a> {
+        NamedBodies { view, placed: s, sessions: RefCell::new(ViewSessions::new(s)) }
     }
-    left_out(view, path, body)
+
+    /// Why the view doesn't draw body `body` named through occurrence path `path`, if it doesn't.
+    pub fn left_out(&self, path: &[u64], body: &str) -> Option<LeftOut> {
+        if !path.is_empty() || Filter::of_view(self.view).keeps_all() {
+            return left_out(self.view, path, body);
+        }
+        let mut sessions = self.sessions.borrow_mut();
+        let from = sessions.of(self.view).unwrap_or(self.placed);
+        let first = [from, self.placed]
+            .into_iter()
+            .find_map(|s| s.model.state().body(body).map(|placed| s.doc.first_path(s.doc.model_body_component(placed))));
+        left_out(self.view, first.as_deref().unwrap_or_default(), body)
+    }
 }
 
 /// Why saved view `view` doesn't draw body `body` (its definition's body name) placed by occurrence
