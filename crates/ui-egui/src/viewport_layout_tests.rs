@@ -1681,8 +1681,10 @@ fn gizmo_orbit_keeps_tracking_after_the_cursor_hits_the_window_edge() {
 #[test]
 fn navigator_position_places_in_each_corner_without_overlap() {
     use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
-    use crate::prefs::{NavigatorPosition, NavigatorStyle};
+    use crate::prefs::{NavigatorPosition, NavigatorSize, NavigatorStyle};
 
+    // Test change: the corner is one part of the navigator to place, beside its type and size (#38988).
+    let at = |style, position| Navigator { style, position, size: NavigatorSize::Normal };
     let vp = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
     let nav_bottom = bar_rect(vp);
     let nav_top = Rect::from_min_size(pos2(vp.center().x - nav_bottom.width() * 0.5, vp.top() + 8.0), nav_bottom.size());
@@ -1696,7 +1698,7 @@ fn navigator_position_places_in_each_corner_without_overlap() {
         let mut host_centers = Vec::new();
         for pos in NavigatorPosition::ALL {
             for nav in [nav_bottom, nav_top] {
-                let c_layout = Layout::with_content_at(vp, vp, &[], 1.0, style, pos, confirm, nav);
+                let c_layout = Layout::with_content_at(vp, vp, &[], 1.0, at(style, pos), confirm, nav);
                 assert!(c_layout.axis_view.is_positive(), "{style:?} {pos:?}");
                 assert!(vp.contains_rect(c_layout.axis_view), "{style:?} {pos:?}");
                 assert!(!c_layout.axis_view.intersect(nav).is_positive(), "{style:?} {pos:?}");
@@ -1712,7 +1714,7 @@ fn navigator_position_places_in_each_corner_without_overlap() {
                     assert!(c_layout.axis_view.center().y > vp.center().y, "{style:?} {pos:?}");
                 }
 
-                let h_layout = Layout::host_at(vp, &usable, style, pos, confirm, nav);
+                let h_layout = Layout::host_at(vp, &usable, at(style, pos), confirm, nav);
                 assert!(h_layout.axis_view.is_positive(), "host {style:?} {pos:?}");
                 assert!(vp.contains_rect(h_layout.axis_view), "host {style:?} {pos:?}");
                 assert!(!h_layout.axis_view.intersect(left_panel).is_positive(), "host clears left panel {pos:?}");
@@ -1722,8 +1724,8 @@ fn navigator_position_places_in_each_corner_without_overlap() {
                 assert!(usable.contains_rect(logical_rect(h_layout.axis_view)), "host usable contains axis {pos:?}");
                 assert!(egui_rect(usable.domain).contains_rect(h_layout.axis_view));
             }
-            content_centers.push(Layout::with_content_at(vp, vp, &[], 1.0, style, pos, egui::Vec2::ZERO, nav_bottom).axis_view.center());
-            host_centers.push(Layout::host_at(vp, &usable, style, pos, egui::Vec2::ZERO, nav_bottom).axis_view.center());
+            content_centers.push(Layout::with_content_at(vp, vp, &[], 1.0, at(style, pos), egui::Vec2::ZERO, nav_bottom).axis_view.center());
+            host_centers.push(Layout::host_at(vp, &usable, at(style, pos), egui::Vec2::ZERO, nav_bottom).axis_view.center());
         }
         // All four corners produce distinct positions.
         for i in 0..4 {
@@ -1739,7 +1741,7 @@ fn navigator_position_places_in_each_corner_without_overlap() {
         for (width, height) in [(160.0, 140.0), (240.0, 180.0), (320.0, 200.0)] {
             let tiny = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, height));
             let nav = bar_rect(tiny);
-            let placed = Layout::with_content_at(tiny, tiny, &[], 1.0, NavigatorStyle::Axes, pos, confirm, nav);
+            let placed = Layout::with_content_at(tiny, tiny, &[], 1.0, at(NavigatorStyle::Axes, pos), confirm, nav);
             if placed.axis_view.is_positive() {
                 assert!(tiny.contains_rect(placed.axis_view), "{pos:?} {width}x{height}");
                 assert!(!placed.axis_view.intersect(nav).is_positive(), "{pos:?} {width}x{height}");
@@ -1747,6 +1749,124 @@ fn navigator_position_places_in_each_corner_without_overlap() {
             }
         }
     }
+}
+
+/// #38988: a size without room steps down to the next smaller one, never below Normal, so the
+/// navigator is there wherever the Normal one is; Small stays Small.
+#[test]
+fn navigator_size_steps_down_where_it_has_no_room() {
+    use crate::panel_runtime::{logical_rect, resolve_usable_region};
+    use crate::prefs::{NavigatorPosition, NavigatorSize, NavigatorStyle};
+
+    for position in NavigatorPosition::ALL {
+        // Room for the axes at 232, 174 and 116 points, and for none of them.
+        for (side, chosen, drawn) in [
+            (300.0, NavigatorSize::ExtraLarge, 232.0),
+            (220.0, NavigatorSize::ExtraLarge, 174.0),
+            (150.0, NavigatorSize::ExtraLarge, 116.0),
+            (150.0, NavigatorSize::Large, 116.0),
+            (300.0, NavigatorSize::Small, 92.8),
+            (90.0, NavigatorSize::ExtraLarge, 0.0),
+        ] {
+            let vp = Rect::from_min_size(pos2(10.0, 20.0), vec2(side, side));
+            let usable = resolve_usable_region(logical_rect(vp), &[]).unwrap();
+            let navigator = Navigator { style: NavigatorStyle::Axes, position, size: chosen };
+            let placed = [
+                Layout::with_content_at(vp, vp, &[], 1.0, navigator, egui::Vec2::ZERO, Rect::NOTHING).axis_view,
+                Layout::host_at(vp, &usable, navigator, egui::Vec2::ZERO, Rect::NOTHING).axis_view,
+            ];
+            for axis in placed {
+                let width = if axis.is_positive() { axis.width() } else { 0.0 };
+                assert!((width - drawn).abs() < 0.01, "{position:?} {chosen:?} in {side}: {axis:?}");
+                assert!(drawn == 0.0 || vp.expand(0.01).contains_rect(axis), "{position:?} {chosen:?} in {side}: {axis:?}");
+            }
+        }
+    }
+}
+
+/// #38988: at every size the axes and the custom navigator stay in their corner of the view, clear
+/// of the panels, the navigation bar and the angles below them, and an axis tip, Home and a face
+/// are clicked where they are drawn.
+#[test]
+fn navigator_sizes_keep_their_corner_and_their_targets() {
+    use crate::prefs::{NavigatorPosition, NavigatorSize, NavigatorStyle};
+
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.call("ui.prefs", json!({"look_at_anim": false, "show_view_angles": true}));
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.settle();
+    let body_name = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    h.app.run("view.navigator", json!({"body": body_name, "arrows": true, "home": true})).unwrap();
+    for style in NavigatorStyle::ALL {
+        for position in NavigatorPosition::ALL {
+            for size in NavigatorSize::ALL {
+                let case = format!("{style:?} {position:?} {size:?}");
+                h.call("ui.prefs", json!({"navigator_style": style, "navigator_position": position, "navigator_size": size}));
+                h.call("ui.view", json!({"view": "home"}));
+                h.settle();
+                let vp = h.app.viewport.rect.expect("viewport rect");
+                let outer = crate::scenario::rect_of("axis_view:outer").expect("navigator outer rect");
+                assert!((outer.width() - crate::viewport::axis_view_size(style, size)).abs() < 0.01, "{case}: {outer:?}");
+                assert!(vp.contains_rect(outer), "{case}: {outer:?} inside {vp:?}");
+                assert_eq!(outer.center().x < vp.center().x, position.is_left(), "{case}");
+                assert_eq!(outer.center().y < vp.center().y, position.is_top(), "{case}");
+                let layout = h.app.viewport.layout.as_ref().expect("viewport layout");
+                assert!(!outer.intersect(layout.navigation).is_positive(), "{case}: clears the navigation bar");
+                let usable = crate::shell::host_usable(&h.app).unwrap();
+                assert!(usable.contains_rect(crate::panel_runtime::logical_rect(outer)), "{case}: clears the panels");
+                let readout = crate::scenario::rect_of("view_angles:readout").expect("the angles show in every corner");
+                assert!(vp.contains_rect(readout) && !readout.intersect(outer).is_positive(), "{case}: {readout:?}");
+
+                let home = h.app.cam.back();
+                // The outer half of a target counts too, so its reach grows and shrinks with the drawing.
+                let (target, reach) = match style {
+                    NavigatorStyle::Axes => (crate::scenario::handle_at("axis_view:z").expect("Z tip"), 14.0 * size.scale()),
+                    NavigatorStyle::Custom => {
+                        let faces = crate::scenario::count_of("body_gizmo:faces").expect("the body's faces") as u32;
+                        let shown = (0..faces.max(6)).find_map(|face| crate::scenario::handle_at(&format!("body_gizmo:face:{face}")));
+                        (shown.expect("a face to click"), 0.0)
+                    }
+                };
+                assert!(outer.contains(target), "{case}: {target:?} in {outer:?}");
+                let at = target + vec2(0.0, -reach);
+                h.step(&json!({"click": [at.x, at.y]})).unwrap();
+                h.settle();
+                assert!(h.app.cam.back().dist(home) > 0.1, "{case}: a click on it turns the view");
+                let button = crate::scenario::rect_of("axis_view:home").expect("Home button");
+                assert!(outer.contains_rect(button), "{case}: {button:?} in {outer:?}");
+                h.step(&json!({"click": [button.center().x, button.center().y]})).unwrap();
+                h.settle();
+                assert!(h.app.cam.back().dist(home) < 1e-6, "{case}: Home goes back");
+            }
+        }
+    }
+}
+
+/// #38988: a window made small steps a large navigator down instead of hiding it, as long as the
+/// Normal one shows, and the chosen size comes back with the room.
+#[test]
+fn a_large_navigator_shrinks_with_the_window_and_comes_back() {
+    use crate::prefs::NavigatorSize;
+
+    let side = |h: &mut Harness, width: f32, height: f32, size: NavigatorSize| {
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.call("ui.prefs", json!({"navigator_size": size}));
+        h.frames(6);
+        h.app.viewport.layout.as_ref().map(|layout| layout.axis_view).filter(|axis| axis.is_positive()).map(|axis| axis.width().round())
+    };
+    let mut h = Harness::new();
+    assert_eq!(side(&mut h, 1280.0, 720.0, NavigatorSize::ExtraLarge), Some(232.0));
+    for (width, height) in [(960.0, 600.0), (900.0, 560.0), (800.0, 500.0), (640.0, 480.0), (500.0, 400.0), (320.0, 240.0)] {
+        let normal = side(&mut h, width, height, NavigatorSize::Normal);
+        for size in [NavigatorSize::Large, NavigatorSize::ExtraLarge] {
+            let drawn = side(&mut h, width, height, size);
+            assert_eq!(drawn.is_some(), normal.is_some(), "{width}x{height} {size:?}: there wherever Normal is");
+            assert!(drawn >= normal, "{width}x{height} {size:?}: {drawn:?}");
+            assert_eq!(h.app.preferences.navigator_size, size, "the choice is kept");
+        }
+    }
+    assert_eq!(side(&mut h, 1280.0, 720.0, NavigatorSize::ExtraLarge), Some(232.0));
 }
 
 /// #28233: Switching `navigator_position` moves both the signed-axes and custom View Navigator to
