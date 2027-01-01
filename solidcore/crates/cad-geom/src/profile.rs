@@ -1419,6 +1419,11 @@ pub trait Region2Geom {
     /// higher-order segment on `self.outer` (in which case the hole is also flattened so a
     /// flattened outer chord cannot cross a retained hole arc).
     fn flatten_higher_order(&self, flatten_mm: f64, join_tol: f64) -> Region2;
+    /// `self` with every non-full-circle loop flattened to within `flatten_mm` by straight sides,
+    /// keeping canonical full-circle holes exact unless their box meets a flattened curved
+    /// segment on `self.outer`. Used as a per-face fallback when exact arc clipping refuses an
+    /// uncertain contact.
+    fn flatten_non_circles(&self, flatten_mm: f64, join_tol: f64) -> Region2;
 }
 
 /// Maximum trig-rounding gap accepted when closing an arc endpoint against an adjacent
@@ -1734,6 +1739,45 @@ impl Region2Geom for Region2 {
         };
         Region2 {
             outer: keep_arcs_ring(&self.outer, false),
+            holes: self.holes.iter().map(hole).collect(),
+        }
+    }
+    fn flatten_non_circles(&self, flatten_mm: f64, join_tol: f64) -> Region2 {
+        let flatten_ring = |l: &Loop2| {
+            let mut points: Vec<Vec2> = l.polyline(flatten_mm).into_vec();
+            points.dedup();
+            if points.len() > 1 && points.first() == points.last() {
+                points.pop();
+            }
+            Loop2::polygon(&points)
+        };
+        let curved_outer_boxes: Vec<Aabb2> = self
+            .outer
+            .segs
+            .iter()
+            .filter(|seg| !matches!(seg, Seg2::Line { .. }))
+            .map(|seg| {
+                let b = seg.bounds();
+                Aabb2 {
+                    min: Vec2::new(b.min.x - flatten_mm, b.min.y - flatten_mm),
+                    max: Vec2::new(b.max.x + flatten_mm, b.max.y + flatten_mm),
+                }
+            })
+            .collect();
+        let hole = |l: &Loop2| {
+            if let Some((center, radius)) = l.full_circle(join_tol) {
+                let hb = Aabb2 {
+                    min: Vec2::new(center.x - radius, center.y - radius),
+                    max: Vec2::new(center.x + radius, center.y + radius),
+                };
+                if !curved_outer_boxes.iter().any(|cb| cb.meets(&hb)) {
+                    return Loop2::circle(center, radius).reversed();
+                }
+            }
+            flatten_ring(l)
+        };
+        Region2 {
+            outer: flatten_ring(&self.outer),
             holes: self.holes.iter().map(hole).collect(),
         }
     }

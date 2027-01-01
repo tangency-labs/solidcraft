@@ -3139,3 +3139,286 @@ fn perforated_saw_blade_with_semicircle_teeth_validates_and_clips() {
         marks.len()
     );
 }
+
+#[test]
+fn bherbruck_round_plate_half_round_hole_and_slotted_plate() {
+    // Plate 1: Round plate R=55 at (55, 55) with half-round hole R=6 at (52, 52),
+    // arc from (58, 52) over (52, 58) to (46, 52) and closing line.
+    let plate1 = Region2 {
+        outer: single_turn_circle(p(55.0, 55.0), 55.0),
+        holes: vec![Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: p(52.0, 52.0),
+                    radius: 6.0,
+                    start: PI,
+                    sweep: -PI,
+                },
+                Seg2::Line {
+                    a: p(58.0, 52.0),
+                    b: p(46.0, 52.0),
+                },
+            ],
+        }],
+    };
+    // Plate 2: 110 x 90 plate with slot: semicircles R=2 at (30, 72) and (34, 72),
+    // joined by y = 70 and y = 74.
+    let plate2 = Region2 {
+        outer: rectangle(0.0, 0.0, 110.0, 90.0),
+        holes: vec![Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(30.0, 74.0),
+                    b: p(34.0, 74.0),
+                },
+                Seg2::Arc {
+                    center: p(34.0, 72.0),
+                    radius: 2.0,
+                    start: FRAC_PI_2,
+                    sweep: -PI,
+                },
+                Seg2::Line {
+                    a: p(34.0, 70.0),
+                    b: p(30.0, 70.0),
+                },
+                Seg2::Arc {
+                    center: p(30.0, 72.0),
+                    radius: 2.0,
+                    start: -FRAC_PI_2,
+                    sweep: -PI,
+                },
+            ],
+        }],
+    };
+    let offset_origin = |r: &Region2, angle: f64, spacing: f64| -> Vec2 {
+        let n = Vec2::from_angle(angle).perp();
+        let mut h: Vec<f64> = r
+            .outer
+            .segs
+            .iter()
+            .chain(r.holes.iter().flat_map(|l| &l.segs))
+            .map(|s| {
+                let st = match *s {
+                    Seg2::Line { a, .. } => a,
+                    Seg2::Arc {
+                        center,
+                        radius,
+                        start,
+                        ..
+                    } => center + Vec2::from_angle(start) * radius,
+                    _ => Vec2::ZERO,
+                };
+                (st.x * n.x + st.y * n.y).rem_euclid(spacing)
+            })
+            .collect();
+        h.sort_by(f64::total_cmp);
+        let mut best_gap = -1.0_f64;
+        let mut best_mid = 0.0_f64;
+        for i in 0..h.len() {
+            let a = h[i];
+            let b = if i + 1 < h.len() {
+                h[i + 1]
+            } else {
+                h[0] + spacing
+            };
+            let gap = b - a;
+            if gap > best_gap {
+                best_gap = gap;
+                best_mid = (a + 0.5 * gap).rem_euclid(spacing);
+            }
+        }
+        p(n.x * best_mid, n.y * best_mid)
+    };
+
+    // Exact 3D-projected Regions from bherbruck's two plates where |sweep| = PI + 2..3 ULPs
+    // splits a semicircle into two 90-degree arcs whose 45/135-degree chord lies within 1e-14
+    // of the k = 0 hatch line through origin (0, 0).
+    let plate1_projected = Region2 {
+        outer: single_turn_circle(Vec2::ZERO, 55.0),
+        holes: vec![Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: p(-3.0, -2.999999999999993),
+                    radius: 5.9999999999999964,
+                    start: 3.1415926535897944,
+                    sweep: -3.141592653589796,
+                },
+                Seg2::Line {
+                    a: p(2.9999999999999964, -3.000000000000001),
+                    b: p(-8.999999999999996, -3.0),
+                },
+            ],
+        }],
+    };
+    let plate2_projected = Region2 {
+        outer: rectangle(-55.0, -45.0, 55.0, 45.0),
+        holes: vec![Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(-21.0, -29.00000000000002),
+                    b: p(-25.0, -28.999999999999996),
+                },
+                Seg2::Arc {
+                    center: p(-25.0, -27.0),
+                    radius: 1.9999999999999971,
+                    start: -FRAC_PI_2,
+                    sweep: -3.141592653589795,
+                },
+                Seg2::Line {
+                    a: p(-24.999999999999996, -25.000000000000004),
+                    b: p(-21.0, -25.000000000000007),
+                },
+                Seg2::Arc {
+                    center: p(-21.000000000000007, -27.000000000000014),
+                    radius: 2.0000000000000075,
+                    start: 1.570796326794893,
+                    sweep: -3.141592653589786,
+                },
+            ],
+        }],
+    };
+    for (name, r) in [
+        ("plate1_projected", &plate1_projected),
+        ("plate2_projected", &plate2_projected),
+    ] {
+        for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
+            for spacing in [1.5, 2.5, 4.0] {
+                let family = [LineFamily {
+                    angle,
+                    origin: Vec2::ZERO,
+                    delta_x: 0.0,
+                    delta_y: spacing,
+                    dashes: vec![],
+                }];
+                let marks = clip(&family, r).unwrap_or_else(|e| {
+                    panic!("{name} angle={angle} spacing={spacing} failed: {e:?}")
+                });
+                assert!(
+                    marks.len() >= 25,
+                    "{name} angle={angle} spacing={spacing} produced too few marks: {}",
+                    marks.len()
+                );
+            }
+        }
+    }
+
+    for (name, base_region) in [("plate1", &plate1), ("plate2", &plate2)] {
+        for (shift_x, shift_y) in [(0.0, 0.0), (155.0, 13.5), (155.0, 33.5)] {
+            for flip_y in [false, true] {
+                let xform_pt =
+                    |v: Vec2| p(v.x + shift_x, if flip_y { -v.y } else { v.y } + shift_y);
+                let xform_loop = |l: &Loop2| Loop2 {
+                    segs: l
+                        .segs
+                        .iter()
+                        .map(|s| match *s {
+                            Seg2::Line { a, b } => Seg2::Line {
+                                a: xform_pt(a),
+                                b: xform_pt(b),
+                            },
+                            Seg2::Arc {
+                                center,
+                                radius,
+                                start,
+                                sweep,
+                            } => {
+                                if sweep.abs() == TAU {
+                                    Seg2::Arc {
+                                        center: xform_pt(center),
+                                        radius,
+                                        start: 0.0,
+                                        sweep: TAU,
+                                    }
+                                } else {
+                                    Seg2::Arc {
+                                        center: xform_pt(center),
+                                        radius,
+                                        start: if flip_y { -start } else { start },
+                                        sweep: if flip_y { -sweep } else { sweep },
+                                    }
+                                }
+                            }
+                            other => other,
+                        })
+                        .collect(),
+                };
+                let region = Region2 {
+                    outer: xform_loop(&base_region.outer),
+                    holes: base_region.holes.iter().map(xform_loop).collect(),
+                };
+                for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
+                    for spacing in [1.5, 2.5, 4.0] {
+                        let orig = offset_origin(&region, angle, spacing);
+                        let family = [LineFamily {
+                            angle,
+                            origin: orig,
+                            delta_x: 0.0,
+                            delta_y: spacing,
+                            dashes: vec![],
+                        }];
+                        let marks = clip(&family, &region).unwrap_or_else(|e| {
+                            panic!("{name} shift=({shift_x},{shift_y}) flip_y={flip_y} angle={angle} spacing={spacing} orig={orig:?} failed: {e:?}")
+                        });
+                        assert!(
+                            marks.len() >= 25,
+                            "expected >=25 strokes on {name} angle={angle} spacing={spacing}, got {}",
+                            marks.len()
+                        );
+                        // Verify every stroke midpoint lies strictly inside outer and outside hole,
+                        // and endpoints land on the exact analytic boundaries (within 1e-6 mm).
+                        for m in &marks {
+                            let Mark::Line { a, b } = *m else {
+                                panic!("expected line mark");
+                            };
+                            let mid = p(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+                            let unxform = |v: Vec2| {
+                                p(
+                                    v.x - shift_x,
+                                    if flip_y {
+                                        -(v.y - shift_y)
+                                    } else {
+                                        v.y - shift_y
+                                    },
+                                )
+                            };
+                            let um = unxform(mid);
+                            if name == "plate1" {
+                                assert!(um.dist(p(55.0, 55.0)) <= 55.0 + 1e-9);
+                                assert!(
+                                    !(um.y > 52.0 + 1e-9 && um.dist(p(52.0, 52.0)) < 6.0 - 1e-9)
+                                );
+                                for ep in [unxform(a), unxform(b)] {
+                                    let on_outer = (ep.dist(p(55.0, 55.0)) - 55.0).abs() < 1e-6;
+                                    let on_arc = ep.y >= 52.0 - 1e-6
+                                        && (ep.dist(p(52.0, 52.0)) - 6.0).abs() < 1e-6;
+                                    let on_flat = (ep.y - 52.0).abs() < 1e-6
+                                        && ep.x >= 46.0 - 1e-6
+                                        && ep.x <= 58.0 + 1e-6;
+                                    assert!(
+                                        on_outer || on_arc || on_flat,
+                                        "plate1 endpoint {ep:?} off exact boundary"
+                                    );
+                                }
+                            } else {
+                                assert!(um.x > 0.0 && um.x < 110.0 && um.y > 0.0 && um.y < 90.0);
+                                let sd = |q: Vec2| q.dist(p(q.x.clamp(30.0, 34.0), 72.0));
+                                assert!(sd(um) > 2.0 - 1e-6);
+                                for ep in [unxform(a), unxform(b)] {
+                                    let on_outer = ep.x.abs() < 1e-6
+                                        || (ep.x - 110.0).abs() < 1e-6
+                                        || ep.y.abs() < 1e-6
+                                        || (ep.y - 90.0).abs() < 1e-6;
+                                    let on_slot = (sd(ep) - 2.0).abs() < 1e-6;
+                                    assert!(
+                                        on_outer || on_slot,
+                                        "plate2 endpoint {ep:?} off exact boundary"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

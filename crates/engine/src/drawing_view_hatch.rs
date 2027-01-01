@@ -266,9 +266,11 @@ fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) 
     let origin = if offset { offset_hatch_origin(&boundaries, angle, spacing_mm) } else { Vec2::ZERO };
     let mut out = Vec::new();
     for (region, boundary) in regions.iter().zip(&boundaries) {
-        // Near a sharp tip, or in a sliver, the thinned sides can meet where the full outline's don't.
+        // Near a sharp tip, or in a sliver, the thinned sides can meet where the full outline's don't;
+        // if exact arc clipping still cannot decide a doubtful corner, fall back to the flattened
+        // outline for that face so one doubtful contact never costs the whole part its hatching.
         let lines = |boundary: &Region2| clipped_lines(std::slice::from_ref(boundary), angle, spacing_mm, origin);
-        out.extend(lines(boundary).or_else(|_| lines(&polygonal(region)))?);
+        out.extend(lines(boundary).or_else(|_| lines(&polygonal(region))).or_else(|_| lines(&flattened(region)))?);
     }
     Ok(out)
 }
@@ -315,7 +317,7 @@ fn thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64, tolerance_m
         };
         all.extend(match circular_boundary(region) {
             Some(boundary) => across(&boundary)?,
-            None => across(&polygonal(&thinned(region))).or_else(|_| across(&polygonal(region)))?,
+            None => across(&polygonal(&thinned(region))).or_else(|_| across(&polygonal(region))).or_else(|_| across(&flattened(region)))?,
         });
     }
     Ok(all)
@@ -361,6 +363,12 @@ fn thinned(region: &Region2) -> Region2 {
 /// hole's box meets a flattened higher-order curve on `region.outer`.
 pub(crate) fn polygonal(region: &Region2) -> Region2 {
     region.flatten_higher_order(FLATTEN_MM, EPS)
+}
+
+/// `region` with all non-full-circle loops flattened to within [`FLATTEN_MM`], used as a
+/// per-face fallback when exact arc clipping cannot decide a doubtful contact.
+fn flattened(region: &Region2) -> Region2 {
+    region.flatten_non_circles(FLATTEN_MM, EPS)
 }
 
 /// Whether `region` is narrower than `spacing` everywhere: it would get one hatch line at most.
@@ -1662,5 +1670,140 @@ mod tests {
         let d_strokes = lines_across(std::slice::from_ref(&cubic_with_d_hole), FRAC_PI_4, 2.5, false)
             .expect("cubic outer with near-boundary D-shaped hole must hatch without crossing");
         assert!(!d_strokes.is_empty());
+    }
+
+    #[test]
+    fn round_plate_with_half_round_hole_and_slotted_plate_hatch_with_verified_strokes() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+
+        // Plate 1: Round plate R=55 at (55, 55) with a half-round hole R=6 at (52, 52),
+        // arc from (58, 52) over (52, 58) to (46, 52), closed by straight line y = 52.
+        let round_plate = Region2 {
+            outer: Loop2::circle(Vec2::new(55.0, 55.0), 55.0),
+            holes: vec![Loop2 {
+                segs: vec![
+                    Seg2::Arc { center: Vec2::new(52.0, 52.0), radius: 6.0, start: 0.0, sweep: PI },
+                    Seg2::Line { a: Vec2::new(46.0, 52.0), b: Vec2::new(58.0, 52.0) },
+                ],
+            }],
+        };
+        let outer_c = Vec2::new(55.0, 55.0);
+        let hole_c = Vec2::new(52.0, 52.0);
+        for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
+            for spacing in [1.5, 2.5, 4.0] {
+                let strokes =
+                    lines_across(std::slice::from_ref(&round_plate), angle, spacing, true).expect("round plate with half-round hole must hatch");
+                assert!(strokes.len() >= 25, "expected >=25 strokes at angle={angle} spacing={spacing}, got {}", strokes.len());
+                let mut hit_hole_arc = 0usize;
+                let mut hit_hole_flat = 0usize;
+                for seg in &strokes {
+                    let Seg2::Line { a, b } = *seg else { panic!("expected line stroke") };
+                    let mid = (a + b) * 0.5;
+                    assert!(mid.dist(outer_c) <= 55.0 + 1e-9, "stroke midpoint {mid:?} outside round plate");
+                    let inside_half_round = mid.y > 52.0 + 1e-9 && mid.dist(hole_c) < 6.0 - 1e-9;
+                    assert!(!inside_half_round, "stroke midpoint {mid:?} entered half-round hole");
+                    for pt in [a, b] {
+                        let on_outer = (pt.dist(outer_c) - 55.0).abs() <= 1e-6;
+                        let on_arc = pt.y >= 52.0 - 1e-6 && (pt.dist(hole_c) - 6.0).abs() <= 1e-6;
+                        let on_flat = (pt.y - 52.0).abs() <= 1e-6 && pt.x >= 46.0 - 1e-6 && pt.x <= 58.0 + 1e-6;
+                        assert!(on_outer || on_arc || on_flat, "stroke endpoint {pt:?} not on exact plate or half-round hole boundary");
+                        if on_arc && !on_flat {
+                            hit_hole_arc += 1;
+                        }
+                        if on_flat && !on_arc {
+                            hit_hole_flat += 1;
+                        }
+                    }
+                }
+                assert!(hit_hole_arc > 0 && hit_hole_flat > 0, "expected strokes to terminate on both arc and flat sides of half-round hole");
+            }
+        }
+
+        // Plate 2: 110 x 90 mm plate with a slot: two semicircles R=2 about (30, 72) and (34, 72),
+        // joined by y = 70 and y = 74.
+        let slotted_plate = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(110.0, 0.0), Vec2::new(110.0, 90.0), Vec2::new(0.0, 90.0)]),
+            holes: vec![Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::new(30.0, 74.0), b: Vec2::new(34.0, 74.0) },
+                    Seg2::Arc { center: Vec2::new(34.0, 72.0), radius: 2.0, start: FRAC_PI_2, sweep: -PI },
+                    Seg2::Line { a: Vec2::new(34.0, 70.0), b: Vec2::new(30.0, 70.0) },
+                    Seg2::Arc { center: Vec2::new(30.0, 72.0), radius: 2.0, start: -FRAC_PI_2, sweep: -PI },
+                ],
+            }],
+        };
+        let slot_dist = |pt: Vec2| {
+            let clamped_x = pt.x.clamp(30.0, 34.0);
+            pt.dist(Vec2::new(clamped_x, 72.0))
+        };
+        for angle in [FRAC_PI_4, 3.0 * FRAC_PI_4] {
+            for spacing in [1.5, 2.5, 4.0] {
+                let strokes = lines_across(std::slice::from_ref(&slotted_plate), angle, spacing, true).expect("slotted plate must hatch");
+                assert!(strokes.len() >= 30, "expected >=30 strokes at angle={angle} spacing={spacing}, got {}", strokes.len());
+                let mut hit_slot = 0usize;
+                for seg in &strokes {
+                    let Seg2::Line { a, b } = *seg else { panic!("expected line stroke") };
+                    let mid = (a + b) * 0.5;
+                    assert!(mid.x > 0.0 && mid.x < 110.0 && mid.y > 0.0 && mid.y < 90.0, "stroke midpoint {mid:?} outside plate");
+                    assert!(slot_dist(mid) > 2.0 - 1e-6, "stroke midpoint {mid:?} entered slot hole");
+                    for pt in [a, b] {
+                        let on_outer = pt.x.abs() <= 1e-6 || (pt.x - 110.0).abs() <= 1e-6 || pt.y.abs() <= 1e-6 || (pt.y - 90.0).abs() <= 1e-6;
+                        let on_slot = (slot_dist(pt) - 2.0).abs() <= 1e-6;
+                        assert!(on_outer || on_slot, "stroke endpoint {pt:?} not on exact outer rectangle or slot boundary");
+                        if on_slot {
+                            hit_slot += 1;
+                        }
+                    }
+                }
+                assert!(hit_slot >= 2, "expected strokes to split cleanly on slot boundary at angle={angle} spacing={spacing}");
+            }
+        }
+    }
+
+    #[test]
+    fn trace_bherbruck_3d_section_plates() {
+        use serde_json::json;
+        let mut s = crate::Session::default();
+        for (cmd, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Plate1"})),
+            ("sketch.circle.center", json!({"center": [55, 55], "radius": 55, "connect": false})),
+            ("sketch.arc.center_point", json!({"center": [52, 52], "start": [58, 52], "sweep": 180, "connect": false})),
+            ("sketch.line", json!({"points": [[46, 52], [58, 52]], "connect": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 10, "body_name": "Body1", "profiles": [{"point": [20, 55]}]})),
+            ("drawing.create", json!({"name": "D1", "standard_views": false})),
+        ] {
+            s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd} failed: {e}"));
+        }
+        let base = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1"})).unwrap();
+        let base_id = base["view"].as_str().unwrap();
+        s.execute("drawing.view.section", &json!({"parent": base_id, "line": {"kind": "full", "points": [[-5, 5], [115, 5]], "arrows": "right"}}))
+            .unwrap();
+        let exp = s.execute("drawing.export", &json!({"sheet": "Sheet 1", "format": "svg"})).unwrap();
+        let views = exp["views"].as_array().expect("views array");
+        let sec = views.iter().find(|v| v.get("hatches").is_some()).expect("Plate 1 section view must hatch");
+        let strokes = sec["hatches"][0]["strokes"].as_u64().unwrap_or(0);
+        assert!(strokes >= 50, "expected >=50 hatch strokes on Plate 1, got {strokes}");
+
+        let mut s2 = crate::Session::default();
+        for (cmd, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Plate2"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [110, 90]})),
+            ("sketch.slot.center_point", json!({"center": [32, 72], "end": [34, 72], "width": 4, "connect": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 10, "body_name": "A", "profiles": [{"point": [10, 10]}]})),
+            ("drawing.create", json!({"name": "D2", "standard_views": false})),
+        ] {
+            s2.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd} failed: {e}"));
+        }
+        let base2 = s2.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1"})).unwrap();
+        let base_id2 = base2["view"].as_str().unwrap();
+        s2.execute("drawing.view.section", &json!({"parent": base_id2, "line": {"kind": "full", "points": [[-5, 5], [115, 5]], "arrows": "left"}}))
+            .unwrap();
+        let exp2 = s2.execute("drawing.export", &json!({"sheet": "Sheet 1", "format": "svg"})).unwrap();
+        let views2 = exp2["views"].as_array().expect("views array");
+        let sec2 = views2.iter().find(|v| v.get("hatches").is_some()).expect("Plate 2 section view must hatch");
+        let strokes2 = sec2["hatches"][0]["strokes"].as_u64().unwrap_or(0);
+        assert!(strokes2 >= 50, "expected >=50 hatch strokes on Plate 2, got {strokes2}");
     }
 }

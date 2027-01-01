@@ -298,7 +298,10 @@ impl ArcEdge {
                 // By parity on S^1, when neither endpoint lies on the line, both circle-line
                 // roots lie on the same side of the chord iff `a` and `b` lie on the same side
                 // of the line (`a_sign == b_sign`). If one root is within rounding of an
-                // endpoint, the opposite root (far across the circle) certifies both.
+                // endpoint, the opposite root (far across the circle) certifies both. If BOTH
+                // roots are within rounding of `{a, b}` (the hatch line is nearly coincident
+                // with the chord `a -> b`), exact tangent direction (`enters_above`) at both
+                // endpoints certifies which root(s) lie on the open arc.
                 let [ev0, ev1] = eval;
                 let (keep_left, keep_right) = match (ev0, ev1) {
                     (Some(Ok(l)), Some(Ok(r))) => (l, r),
@@ -307,6 +310,32 @@ impl ArcEdge {
                     }
                     (Some(Err(_)), Some(Ok(r))) if a_sign != 0 && b_sign != 0 => {
                         (if a_sign == b_sign { r } else { !r }, r)
+                    }
+                    (Some(Err(_)), Some(Err(_))) if a_sign != 0 && b_sign != 0 => {
+                        let a_is_left = if a_t.hi < center_t.lo && b_t.lo > center_t.hi {
+                            true
+                        } else if a_t.lo > center_t.hi && b_t.hi < center_t.lo {
+                            false
+                        } else {
+                            return Err(UNCERTAIN);
+                        };
+                        let near_a_on = (a_sign > 0)
+                            != enters_above(self.a, self.center, self.ccw, normal, budget)?;
+                        let near_b_on = (b_sign > 0)
+                            != enters_above(self.b, self.center, !self.ccw, normal, budget)?;
+                        let expected_b = if a_sign == b_sign {
+                            near_a_on
+                        } else {
+                            !near_a_on
+                        };
+                        if near_b_on != expected_b {
+                            return Err(UNCERTAIN);
+                        }
+                        if a_is_left {
+                            (near_a_on, near_b_on)
+                        } else {
+                            (near_b_on, near_a_on)
+                        }
                     }
                     (Some(Ok(l)), None) => (l, false),
                     (None, Some(Ok(r))) => (false, r),
