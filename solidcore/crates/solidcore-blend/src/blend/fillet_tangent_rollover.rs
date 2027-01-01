@@ -30,7 +30,8 @@
 //! | `cylinder_rollover_supports`, `cylinder_section`, `CylinderSection`, `prismatic_profile`, `Profile`, `offset_meet`, `full_span_line` (private) | none (solidcore-native) |
 //! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `band_within_cylinder_face`, `RolledBand` (private) | none (solidcore-native) |
 //! | [`rolled_edge_point`], [`rolled_chord_radius`] | none (solidcore-native) |
-//! | `carried_flat_offsets`, `CarriedFlat` (crate) | none (solidcore-native) |
+//! | `carried_flat_offsets`, `flat_past_round_sides`, `CarriedFlat` (crate) | none (solidcore-native) |
+//! | `flat_on_feet`, `run_on_past_far_edges` (private) | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
 //! | `planar_section`, `planar_section_of_stretch`, `PlanarSection` (crate) | none (solidcore-native) |
 //! | `straight_stretch`, `section_along` (private) | none (solidcore-native) |
@@ -40,6 +41,7 @@
 //! [`FilletSolver::process_full_roll_over`]: crate::blend::fillet_solver::p1::FilletSolver::process_full_roll_over
 
 use crate::blend::blend_corner::tight_corner::{edge_convexity_readonly, EdgeConvexity};
+use crate::blend::chamfer_section::AskedFeet;
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -52,6 +54,7 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
+use crate::surface::procedural_blend::chamfer::ChamferDefinition;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::edgeuse::p1 as eu1;
@@ -93,6 +96,34 @@ pub struct Rollover {
     /// The ball rolls on `edge` itself, a sharp far edge: `face` is the face beyond it that
     /// keeps the edge, and the rolled support is the edge's pipe ([`crate::blend::edge_support`]).
     pub onto_edge: bool,
+}
+
+/// Whether two prismatic profiles lie on the same geometric surface (the same plane or the same
+/// circular cylinder) within `tol`.
+fn same_profile(a: Profile, b: Profile, tol: f64) -> bool {
+    match (a, b) {
+        (Profile::Line { n: n0, h: h0 }, Profile::Line { n: n1, h: h1 }) => {
+            let dot = n0.0 * n1.0 + n0.1 * n1.1;
+            if dot.is_nan() || dot.abs() < 1.0 - DIR_TOL {
+                return false;
+            }
+            let h_aligned = if dot >= 0.0 { h1 } else { -h1 };
+            (h0 - h_aligned).abs() <= tol
+        }
+        (
+            Profile::Circle {
+                c: c0, radius: r0, ..
+            },
+            Profile::Circle {
+                c: c1, radius: r1, ..
+            },
+        ) => {
+            let (dx, dy) = (c0.0 - c1.0, c0.1 - c1.1);
+            let dc = (dx * dx + dy * dy).sqrt();
+            dc <= tol && (r0 - r1).abs() <= tol
+        }
+        _ => false,
+    }
 }
 
 /// The faces a constant round's ball rolls onto across a smooth far edge of the face on each
@@ -144,69 +175,118 @@ pub fn tangent_rollover_supports(
         (v.dot(x), v.dot(y))
     };
     let mut out = none;
+    let frame = [d, x, y];
     for (((slot, &(na, nb)), &offset), &face) in out.iter_mut().zip(&n2).zip(&offsets).zip(&faces) {
         // the contact: the centre's foot on the face's line
         let contact = (centre.0 - na * offset, centre.1 - nb * offset);
-        for e in face_p4::edges(target, face, None, false, None)? {
-            if e == filleted {
-                continue;
+        let contact_dist = (contact.0 * contact.0 + contact.1 * contact.1).sqrt();
+        if contact_dist.is_nan() || contact_dist <= tol {
+            continue;
+        }
+        let u = (contact.0 / contact_dist, contact.1 / contact_dist);
+        let own_profile = Profile::Line {
+            n: (na, nb),
+            h: 0.0,
+        };
+        let mut cur = face;
+        let mut cur_width = 0.0;
+        let mut parity = false;
+        let mut last_smooth: Option<EdgeId> = None;
+        let mut visited = vec![face];
+        loop {
+            k.check_cancelled(OP)?;
+            // nearest full-span parallel edge of `cur` on the face's line past `cur_width`
+            let mut next_edge: Option<(EdgeId, f64, (f64, f64))> = None;
+            for e in face_p4::edges(target, cur, None, false, None)? {
+                if e == filleted || Some(e) == last_smooth {
+                    continue;
+                }
+                let Some(point) = full_span_line(
+                    k,
+                    target,
+                    (cur, last_smooth.unwrap_or(filleted)),
+                    e,
+                    d,
+                    ends,
+                    m,
+                    tol,
+                )?
+                else {
+                    continue;
+                };
+                let t = to2(point);
+                if (t.0 * na + t.1 * nb).abs() > tol {
+                    continue;
+                }
+                let width = t.0 * u.0 + t.1 * u.1;
+                if width.is_nan() || width <= cur_width + tol {
+                    continue;
+                }
+                if next_edge.is_none_or(|(_, best_w, _)| width < best_w) {
+                    next_edge = Some((e, width, t));
+                }
             }
-            let Some(far_curve) = edge::curve(target, e)?.cloned() else {
-                continue;
+            let Some((e, width, t)) = next_edge else {
+                if let Some(edge) = last_smooth {
+                    *slot = Some(Rollover {
+                        edge,
+                        face: cur,
+                        opposite_normals: parity,
+                        prismatic_beyond: true,
+                        onto_edge: false,
+                    });
+                }
+                break;
             };
-            let Some((point, far_vector)) = far_curve.is_line(k, 3, CURVE_TOL)? else {
-                continue;
-            };
-            let Ok(fd) = far_vector.unitize() else {
-                continue;
-            };
-            if d.cross(fd).length() > DIR_TOL {
-                continue;
-            }
-            // it runs the filleted edge's whole length
-            let far_ivl = edge::interval(target, e)?;
-            let along = |p: Point3| (p - point).dot(d);
-            let r0 = along(far_curve.evaluate_point(k, far_ivl.min())?);
-            let r1 = along(far_curve.evaluate_point(k, far_ivl.max())?);
-            let filleted_span = (filleted, ends.map(along));
-            if !runs_alongside(k, target, face, filleted_span, (e, [r0, r1]), tol)? {
-                continue;
-            }
-            // the far edge's point in the section, and how far along the face it lies
-            let t = to2(point);
-            let width = (t.0 * t.0 + t.1 * t.1).sqrt();
-            if width <= tol {
-                continue;
-            }
-            let reach = (contact.0 * t.0 + contact.1 * t.1) / width;
-            if reach.is_nan() || reach <= width + tol {
-                continue;
+            if contact_dist <= width + tol {
+                if let Some(edge) = last_smooth {
+                    *slot = Some(Rollover {
+                        edge,
+                        face: cur,
+                        opposite_normals: parity,
+                        prismatic_beyond: true,
+                        onto_edge: false,
+                    });
+                }
+                break;
             }
             let (tangent, opposite_normals) =
                 test_manifold_tangent_rollover(k, target, e, tangency_tol_rad)?;
             if !tangent {
-                continue;
+                // `e` is sharp and the contact lies past it: no smooth face carries the ball here
+                // (leaving the side unrolled for edge-contact rollover onto `e`)
+                break;
             }
-            let Some(&beyond) = edge::faces(target, e, None)?.iter().find(|&&f| f != face) else {
-                continue;
+            let Some(&beyond) = edge::faces(target, e, None)?.iter().find(|&&f| f != cur) else {
+                break;
             };
+            if visited.contains(&beyond) {
+                break;
+            }
+            let new_parity = parity != opposite_normals;
             // the face beyond must carry the ball: its offset by the ball's offset (signed by the
             // normals across the edge) may not fold across the edge, or no ball rolls on it (a
             // convex round larger than the convex round beyond); the side is then left to the
             // refusals as before
-            let offset_beyond = if opposite_normals { -offset } else { offset };
+            let offset_beyond = if new_parity { -offset } else { offset };
             let far_point = m + x * t.0 + y * t.1;
             if offset_folds(k, target, beyond, far_point, d, offset_beyond)? {
+                break;
+            }
+            let beyond_profile = prismatic_profile(k, target, beyond, far_point, m, frame, tol)?;
+            if beyond_profile.is_some_and(|bp| same_profile(own_profile, bp, tol)) {
+                cur = beyond;
+                cur_width = width;
+                parity = new_parity;
+                last_smooth = Some(e);
+                visited.push(beyond);
                 continue;
             }
-            let frame = [d, x, y];
-            let prismatic_beyond =
-                prismatic_profile(k, target, beyond, far_point, m, frame, tol)?.is_some();
             *slot = Some(Rollover {
                 edge: e,
                 face: beyond,
-                opposite_normals,
-                prismatic_beyond,
+                opposite_normals: new_parity,
+                prismatic_beyond: beyond_profile.is_some(),
                 onto_edge: false,
             });
             break;
@@ -301,7 +381,6 @@ pub(crate) fn carried_flat_offsets(
         (v.dot(x), v.dot(y))
     };
     let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
-    let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
     // the flat: through each face's contact, the foot of the section's centre on its line
     let [c0, c1] = [0, 1].map(|rail| {
         let (n, offset) = (n2.get(rail).copied(), offsets.get(rail).copied());
@@ -381,17 +460,30 @@ pub(crate) fn carried_flat_offsets(
             return Ok(None);
         }
     }
-    // the point on both faces' normals at the feet: p + s n = q + t o
     let [(n, _, first, _), (o, _, second, _)] = supports;
-    let [p, q] = feet;
+    Ok(flat_on_feet([n, o], feet, [first, second]))
+}
+
+/// The chamfer between the feet `feet` on two faces of unit normals `normals` there, in the
+/// section: the offsets of the point on both faces' normals at the feet ([`CarriedFlat`]). `None`
+/// where the normals are parallel or an offset is not on the side of its one in `was`.
+fn flat_on_feet(
+    normals: [(f64, f64); 2],
+    feet: [(f64, f64); 2],
+    was: [f64; 2],
+) -> Option<CarriedFlat> {
+    let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
+    let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+    let ([n, o], [p, q], [first, second]) = (normals, feet, was);
+    // the point on both faces' normals at the feet: p + s n = q + t o
     let turn = cross(n, o);
     if turn.is_nan() || turn.abs() <= DIR_TOL {
-        return Ok(None);
+        return None;
     }
     let gap = (q.0 - p.0, q.1 - p.1);
     let (s, t) = (cross(gap, o) / turn, cross(gap, n) / turn);
     if !(s * first > 0.0 && t * second > 0.0) {
-        return Ok(None);
+        return None;
     }
     // each normal turned into the wedge, towards the other face's foot: the faces meet at pi less
     // the angle between them. That point lies outside the wedge where one leg is shorter than
@@ -402,11 +494,267 @@ pub(crate) fn carried_flat_offsets(
     );
     let (inward_n, inward_o) = ((n.0 * into_n, n.1 * into_n), (o.0 * into_o, o.1 * into_o));
     let wedge = det::atan2(cross(inward_n, inward_o).abs(), -dot(inward_n, inward_o));
-    Ok(Some(CarriedFlat {
+    Some(CarriedFlat {
         offsets: [s, t],
         into_wedge: [s * into_n, t * into_o],
         wedge,
-    }))
+    })
+}
+
+/// The chamfer whose flat ends at `asked` ([`FilletSolver::chamfer_asked_feet`]) along the straight edge `filleted`, between faces each a
+/// plane or a circular cylinder parallel to it, where a face beside the edge is shorter than
+/// the chamfer is long: the flat between its two feet, each on its own face carried on, run on until
+/// it meets the face beyond that one's smooth far edge. With the sides that roll over, the
+/// offsets that keep the flat there.
+///
+/// No offset from a round face holds a foot whose normals meet past the face's centre, so the
+/// offsets `offsets` such a chamfer comes with are the straight section's. A ball of those
+/// rolled onto the face beyond ([`supports_past_unmet_strip`]) cuts another, larger flat, so where
+/// this flat isn't proved, `decided` stands without its rolls from such a face: the chamfer is
+/// refused as too large.
+///
+/// Proved in the section, which is the same all along the edge: the flat crosses the face beyond
+/// once from the other foot on, past the far edge; the band from there to that crossing lies in the
+/// face as trimmed ([`band_within_plane_face`], [`band_within_cylinder_face`]); and the flat's
+/// line doesn't cross the face rolled off, which then lies wholly past the chamfer.
+///
+/// # Errors
+///
+/// Those of the topology queries, the curves' recognisers, the evaluations, the binormals and
+/// the tangency test.
+pub(crate) fn flat_past_round_sides(
+    k: &Kernel,
+    target: &mut Brep,
+    (filleted, faces): (EdgeId, [FaceId; 2]),
+    offsets: [f64; 2],
+    asked: AskedFeet,
+    decided: [Option<Rollover>; 2],
+    tangency_tol_rad: f64,
+) -> Result<([Option<Rollover>; 2], Option<CarriedFlat>)> {
+    let tol = target.tolerance();
+    let Some(CylinderSection {
+        d,
+        ends,
+        m,
+        t_mid,
+        x,
+        y,
+        profiles,
+    }) = cylinder_section(k, target, filleted, faces, tol)?
+    else {
+        return Ok((decided, None));
+    };
+    let section = FarEdgeSection {
+        filleted,
+        d,
+        ends,
+        m,
+        x,
+        y,
+        tol,
+    };
+    let run_on = match asked {
+        AskedFeet::At(asked) => run_on_past_far_edges(
+            k,
+            target,
+            &section,
+            t_mid,
+            faces,
+            profiles,
+            offsets,
+            asked,
+            tangency_tol_rad,
+        )?,
+        AskedFeet::Nowhere => None,
+    };
+    if let Some((rollovers, flat)) = run_on {
+        return Ok((rollovers, Some(flat)));
+    }
+    let mut kept = decided;
+    if offset_meet(profiles, offsets, (0.0, 0.0), tol).is_none() {
+        for (slot, profile) in kept.iter_mut().zip(profiles) {
+            if matches!(profile, Profile::Circle { .. }) {
+                *slot = None;
+            }
+        }
+    }
+    Ok((kept, None))
+}
+
+/// [`flat_past_round_sides`] in the section `section`: `None` where no side's foot lies past a
+/// smooth far edge of its face, or the flat isn't proved to run on there.
+#[allow(clippy::too_many_arguments)]
+fn run_on_past_far_edges(
+    k: &Kernel,
+    target: &mut Brep,
+    section: &FarEdgeSection,
+    t_mid: f64,
+    faces: [FaceId; 2],
+    profiles: [Profile; 2],
+    offsets: [f64; 2],
+    asked: [[f64; 2]; 2],
+    tangency_tol_rad: f64,
+) -> Result<Option<([Option<Rollover>; 2], CarriedFlat)>> {
+    let FarEdgeSection {
+        filleted,
+        d,
+        m,
+        x,
+        y,
+        tol,
+        ..
+    } = *section;
+    let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
+    let mut into = [(0.0, 0.0); 2];
+    for (slot, face) in into.iter_mut().zip(faces) {
+        let Some(binormal) = face_binormal(k, target, filleted, face, t_mid)? else {
+            return Ok(None);
+        };
+        *slot = section.to2(m + binormal);
+    }
+    let [b0, b1] = into;
+    // each foot in the section: along its face from the edge, and square to that towards the other
+    let foot = |own: (f64, f64), other: (f64, f64), [along, towards]: [f64; 2]| {
+        let across = dot(own, other);
+        let v = (other.0 - own.0 * across, other.1 - own.1 * across);
+        let wide = dot(v, v).sqrt();
+        (wide > DIR_TOL).then(|| {
+            let towards = towards / wide;
+            (own.0 * along + v.0 * towards, own.1 * along + v.1 * towards)
+        })
+    };
+    let [a0, a1] = asked;
+    let (Some(f0), Some(f1)) = (foot(b0, b1, a0), foot(b1, b0, a1)) else {
+        return Ok(None);
+    };
+    let feet = [f0, f1];
+    if !profiles.iter().zip(feet).all(|(p, f)| p.holds(f, tol)) {
+        return Ok(None);
+    }
+    let mut rollovers = [None, None];
+    let (mut supports, mut was, mut ends) = (profiles, offsets, feet);
+    let sides = faces.into_iter().zip(profiles).zip(offsets).zip(into);
+    let slots = rollovers
+        .iter_mut()
+        .zip(&mut supports)
+        .zip(&mut was)
+        .zip(&mut ends);
+    for ((((((face, own), offset), towards), foot), from), (((slot, support), was), end)) in
+        sides.zip(feet).zip([f1, f0]).zip(slots)
+    {
+        let Some(far) = nearest_far_edge(k, target, section, face, own, towards)? else {
+            continue;
+        };
+        let Some(reach) = own.travel(towards, foot, tol) else {
+            return Ok(None);
+        };
+        if reach <= far.along + tol {
+            continue;
+        }
+        let (tangent, opposite_normals) =
+            test_manifold_tangent_rollover(k, target, far.edge, tangency_tol_rad)?;
+        let other = edge::faces(target, far.edge, None)?;
+        let (true, Some(&beyond)) = (tangent, other.iter().find(|&&f| f != face)) else {
+            return Ok(None);
+        };
+        let far_point = m + x * far.point.0 + y * far.point.1;
+        let Some(profile) = prismatic_profile(k, target, beyond, far_point, m, [d, x, y], tol)?
+        else {
+            return Ok(None);
+        };
+        // the flat's line, 0 at the other foot and 1 at this one
+        let line = (foot.0 - from.0, foot.1 - from.1);
+        let length = dot(line, line).sqrt();
+        if length.is_nan() || length <= tol {
+            return Ok(None);
+        }
+        let on = |t: f64| (from.0 + line.0 * t, from.1 + line.1 * t);
+        // it doesn't come back through the face rolled off
+        let on_strip = |t: f64| {
+            own.travel(towards, on(t), tol)
+                .is_none_or(|s| s <= far.along + tol || s >= own.round_length() - tol)
+        };
+        if (own.crossings(from, line).into_iter().flatten())
+            .any(|t| (t - 1.0).abs() * length > tol && on_strip(t))
+        {
+            return Ok(None);
+        }
+        // and meets the face beyond first there
+        let mut ahead = profile
+            .crossings(from, line)
+            .map(|t| t.filter(|t| *t > 0.0));
+        ahead.sort_by(|a, b| {
+            let at = |t: &Option<f64>| t.unwrap_or(f64::INFINITY);
+            at(a).total_cmp(&at(b))
+        });
+        let [Some(first), _] = ahead else {
+            return Ok(None);
+        };
+        let contact = on(first);
+        let Some(normal) = profile.normal(contact) else {
+            return Ok(None);
+        };
+        let sine = dot(normal, line).abs() / length;
+        if sine.is_nan() || sine <= DIR_TOL {
+            return Ok(None);
+        }
+        let middle = edge::interval(target, far.edge)?.evaluate(0.5);
+        let Some(binormal) = face_binormal(k, target, far.edge, beyond, middle)? else {
+            return Ok(None);
+        };
+        let run = section.to2(m + binormal);
+        let past = dot((contact.0 - far.point.0, contact.1 - far.point.1), run);
+        let band = RolledBand {
+            far_edge: far.edge,
+            far_point: far.point,
+            into: run,
+            reach: past,
+            margin: tol + section.drift(sine),
+        };
+        let within = match profile {
+            Profile::Line { .. } => {
+                past > band.margin && band_within_plane_face(k, target, section, beyond, &band)?
+            }
+            Profile::Circle { .. } => {
+                band_within_cylinder_face(k, target, section, beyond, profile, contact, &band)?
+            }
+        };
+        if !within {
+            return Ok(None);
+        }
+        *slot = Some(Rollover {
+            edge: far.edge,
+            face: beyond,
+            opposite_normals,
+            prismatic_beyond: true,
+            onto_edge: false,
+        });
+        *support = profile;
+        *was = if opposite_normals { -offset } else { offset };
+        *end = contact;
+    }
+    if rollovers.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let ([p, q], [e, f]) = (supports, ends);
+    let (Some(n), Some(o)) = (p.normal(e), q.normal(f)) else {
+        return Ok(None);
+    };
+    let Some(flat) = flat_on_feet([n, o], ends, was) else {
+        return Ok(None);
+    };
+    // each offset short of its cylinder's axis, and the setbacks a chamfer's definition takes
+    let holds = supports
+        .iter()
+        .zip(flat.offsets)
+        .all(|(p, r)| match p.offset(r) {
+            Profile::Circle { radius, .. } => radius > tol,
+            Profile::Line { .. } => true,
+        });
+    if !holds || ChamferDefinition::of_offsets(flat.into_wedge, flat.wedge).is_err() {
+        return Ok(None);
+    }
+    Ok(Some((rollovers, flat)))
 }
 
 /// The section of the constant round of signed offsets `offsets` on `faces` across the middle
@@ -708,6 +1056,54 @@ impl Profile {
         cos > 0.5
     }
 
+    /// The surface's unit normal at the point `q` of the profile; `None` at a circle's axis.
+    fn normal(self, q: (f64, f64)) -> Option<(f64, f64)> {
+        match self {
+            Self::Line { n, .. } => Some(n),
+            Self::Circle { c, side, .. } => {
+                let v = (q.0 - c.0, q.1 - c.1);
+                let l = (v.0 * v.0 + v.1 * v.1).sqrt();
+                (l > 0.0).then(|| (side * v.0 / l, side * v.1 / l))
+            }
+        }
+    }
+
+    /// The length once round the profile: a circle's, and no end of a line.
+    fn round_length(self) -> f64 {
+        match self {
+            Self::Line { .. } => f64::INFINITY,
+            Self::Circle { radius, .. } => 2.0 * std::f64::consts::PI * radius,
+        }
+    }
+
+    /// Where the line `from + t line` meets the profile, as `t`: once or never a line, twice or
+    /// never a circle. A line along the profile, and one that only touches a circle within
+    /// rounding, meets it nowhere.
+    fn crossings(self, from: (f64, f64), line: (f64, f64)) -> [Option<f64>; 2] {
+        let square = line.0 * line.0 + line.1 * line.1;
+        match self {
+            Self::Line { n, h } => {
+                let rate = n.0 * line.0 + n.1 * line.1;
+                let meets = rate.abs() > DIR_TOL * square.sqrt();
+                [
+                    meets.then(|| (h - n.0 * from.0 - n.1 * from.1) / rate),
+                    None,
+                ]
+            }
+            Self::Circle { c, radius, .. } => {
+                let v = (from.0 - c.0, from.1 - c.1);
+                let half = (v.0 * line.0 + v.1 * line.1) / square;
+                let rest = (v.0 * v.0 + v.1 * v.1 - radius * radius) / square;
+                let under = half * half - rest;
+                if !(under > 0.0 && under.is_finite()) {
+                    return [None, None];
+                }
+                let root = under.sqrt();
+                [Some(-half - root), Some(-half + root)]
+            }
+        }
+    }
+
     /// The profile's surface offset by `offset` along its normal (where the ball's centre lies):
     /// a line moved along its normal, a circle of radius `radius + side offset`.
     fn offset(self, offset: f64) -> Self {
@@ -820,10 +1216,12 @@ fn offset_meet(
     Some((centre, sine))
 }
 
-/// Whether a prismatic support's exact section contains `point`, irrespective of
-/// its trimmed angular domain. A cylindrical seam does not change that support.
-/// `None` means the support is outside the certified plane/cylinder classes.
-pub(crate) fn prismatic_support_contains_point(
+/// Whether the whole surface a face lies on contains `point`, irrespective of the face's
+/// trimmed angular domain: a seam in a cylinder or a cone does not change its support. A plane
+/// or circular cylinder is read in its section square to `along`, a circular cone (the corner
+/// between two drafted walls, which has no such section) by its distance from `point`.
+/// `None` means the support is outside these classes.
+pub(crate) fn support_contains_point(
     k: &Kernel,
     target: &Brep,
     face: FaceId,
@@ -831,15 +1229,53 @@ pub(crate) fn prismatic_support_contains_point(
     along: Vec3,
     point: Point3,
 ) -> Result<Option<bool>> {
+    let tol = target.tolerance();
+    if let Some(contains) = cone_contains_point(k, target, face, point, tol)? {
+        return Ok(Some(contains));
+    }
     let d = along.unitize()?;
     let axis = if d.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
     let x = (axis - d * axis.dot(d)).unitize()?;
     let y = d.cross(x);
-    let tol = target.tolerance();
     Ok(
         prismatic_profile(k, target, face, at, point, [d, x, y], tol)?
             .map(|profile| profile.holds((0.0, 0.0), tol)),
     )
+}
+
+/// Whether the circular cone `face` lies on contains `point` within `tol`. `None` for any other
+/// surface, a cylinder included, and for a face without one.
+///
+/// # Errors
+///
+/// Those of the evaluation and of reading the quadric.
+fn cone_contains_point(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    point: Point3,
+    tol: f64,
+) -> Result<Option<bool>> {
+    use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
+    use crate::surface::surface::SurfaceKind;
+    let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
+        return Ok(None);
+    };
+    if !matches!(surface.kind(), SurfaceKind::Cone(cone) if !cone.is_cylinder()) {
+        return Ok(None);
+    }
+    let surface = surface.clone_for_evaluation()?;
+    let uv = surface.natural_uv_domain_with_nurb(k)?.mid();
+    let q = match BlendQuadric::from_surface(k, &surface, uv, tol) {
+        Ok(q) => q,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    if q.kind != QuadricKind::Cone {
+        return Ok(None);
+    }
+    let distance = q.distance(point);
+    Ok(distance.is_finite().then(|| distance.abs() <= tol))
 }
 
 /// The profile of `face` in the section through `m` square to the unit `d`, with axes `x` and
@@ -1150,45 +1586,86 @@ fn cylinder_rollover_supports(
         if !profile.leads_into(contact, to2(m + binormal), tol) {
             continue;
         }
-        // the face's nearest other edge along its profile, in the contact's sense, of those that
-        // run the filleted edge's whole length
-        let Some(FarEdge {
-            edge: e,
-            along,
-            point: t,
-        }) = nearest_far_edge(k, target, &section, face, profile, contact)?
-        else {
-            continue;
-        };
-        if reach.is_nan() || reach <= along + tol + drift {
-            continue;
+        // walk across any split pieces sharing `profile` until the face holding `contact` or a
+        // sharp/different-surface far edge is reached
+        let mut cur = face;
+        let mut cur_along = 0.0;
+        let mut parity = false;
+        let mut last_smooth: Option<EdgeId> = None;
+        let mut visited = vec![face];
+        loop {
+            k.check_cancelled(OP)?;
+            let Some(FarEdge {
+                edge: e,
+                along,
+                point: t,
+            }) = nearest_far_edge_past(k, target, &section, cur, profile, contact, cur_along)?
+            else {
+                if let Some(edge) = last_smooth {
+                    *slot = Some(Rollover {
+                        edge,
+                        face: cur,
+                        opposite_normals: parity,
+                        prismatic_beyond: true,
+                        onto_edge: false,
+                    });
+                }
+                break;
+            };
+            if reach.is_nan() || reach <= along + tol + drift {
+                if let Some(edge) = last_smooth {
+                    *slot = Some(Rollover {
+                        edge,
+                        face: cur,
+                        opposite_normals: parity,
+                        prismatic_beyond: true,
+                        onto_edge: false,
+                    });
+                }
+                break;
+            }
+            let (tangent, opposite_normals) =
+                test_manifold_tangent_rollover(k, target, e, tangency_tol_rad)?;
+            if !tangent {
+                break;
+            }
+            let Some(&beyond) = edge::faces(target, e, None)?.iter().find(|&&f| f != cur) else {
+                break;
+            };
+            if visited.contains(&beyond) {
+                break;
+            }
+            let new_parity = parity != opposite_normals;
+            // the face beyond carries the ball all along the edge: a plane or a circular cylinder
+            // parallel to it (the same in every section), whose offset by the ball's offset (signed
+            // by the normals across the edge) does not fold across the edge
+            let far_point = m + x * t.0 + y * t.1;
+            let Some(beyond_profile) =
+                prismatic_profile(k, target, beyond, far_point, m, [d, x, y], tol)?
+            else {
+                break;
+            };
+            let offset_beyond = if new_parity { -offset } else { offset };
+            if offset_folds(k, target, beyond, far_point, d, offset_beyond)? {
+                break;
+            }
+            if same_profile(profile, beyond_profile, tol) {
+                cur = beyond;
+                cur_along = along;
+                parity = new_parity;
+                last_smooth = Some(e);
+                visited.push(beyond);
+                continue;
+            }
+            *slot = Some(Rollover {
+                edge: e,
+                face: beyond,
+                opposite_normals: new_parity,
+                prismatic_beyond: true,
+                onto_edge: false,
+            });
+            break;
         }
-        let (tangent, opposite_normals) =
-            test_manifold_tangent_rollover(k, target, e, tangency_tol_rad)?;
-        if !tangent {
-            continue;
-        }
-        let Some(&beyond) = edge::faces(target, e, None)?.iter().find(|&&f| f != face) else {
-            continue;
-        };
-        // the face beyond carries the ball all along the edge: a plane or a circular cylinder
-        // parallel to it (the same in every section), whose offset by the ball's offset (signed
-        // by the normals across the edge) does not fold across the edge
-        let far_point = m + x * t.0 + y * t.1;
-        if prismatic_profile(k, target, beyond, far_point, m, [d, x, y], tol)?.is_none() {
-            continue;
-        }
-        let offset_beyond = if opposite_normals { -offset } else { offset };
-        if offset_folds(k, target, beyond, far_point, d, offset_beyond)? {
-            continue;
-        }
-        *slot = Some(Rollover {
-            edge: e,
-            face: beyond,
-            opposite_normals,
-            prismatic_beyond: true,
-            onto_edge: false,
-        });
     }
     Ok(Some(out))
 }
@@ -1252,6 +1729,20 @@ fn nearest_far_edge(
     profile: Profile,
     towards: (f64, f64),
 ) -> Result<Option<FarEdge>> {
+    nearest_far_edge_past(k, target, section, face, profile, towards, 0.0)
+}
+
+/// Like [`nearest_far_edge`], considering only edges strictly farther along `profile` than
+/// `min_along + tol`.
+fn nearest_far_edge_past(
+    k: &Kernel,
+    target: &Brep,
+    section: &FarEdgeSection,
+    face: FaceId,
+    profile: Profile,
+    towards: (f64, f64),
+    min_along: f64,
+) -> Result<Option<FarEdge>> {
     let FarEdgeSection {
         filleted,
         d,
@@ -1275,7 +1766,7 @@ fn nearest_far_edge(
         let Some(along) = profile.travel(towards, t, tol) else {
             continue;
         };
-        if along > tol && nearest.is_none_or(|n| along < n.along) {
+        if along > min_along + tol && nearest.is_none_or(|n| along < n.along) {
             nearest = Some(FarEdge {
                 edge: e,
                 along,

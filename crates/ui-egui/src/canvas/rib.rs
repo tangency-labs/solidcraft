@@ -118,7 +118,7 @@ fn end_mode<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut usize> {
 }
 
 pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<()> {
-    let Kind::Rib { direction, flip, symmetric, extend, ref thickness, ref depth, .. } = d.kind else { return None };
+    let Kind::Rib { direction, flip, symmetric, extend, thickness_side, ref thickness, ref depth, .. } = d.kind else { return None };
     let normal = along_normal(direction)?;
     let doc = &app.session.doc;
     let length = |v: &str| crate::length_input::eval(doc, v, ValueKind::Length).ok().filter(|x| x.is_finite());
@@ -154,6 +154,8 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             head_on_value: true,
             give_way: None,
             base_dot: false,
+            rests: false,
+            wall: None,
         };
         let id = egui::Id::unique("sc_rib_arrow").with(key);
         let mut text = String::new();
@@ -189,12 +191,18 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         Some((text, snapped.is_some(), double))
     };
 
-    if let Some((text, _, _)) = arrow("thickness", frame.middle, frame.across, stations.half_width, false, None)
+    // To one side, the arrow spans the whole wall there: left of the curves, or along the normal.
+    let (across, reach, parts) = match thickness_side {
+        1 => (frame.across, width, 1.),
+        2 => (-frame.across, width, 1.),
+        _ => (frame.across, stations.half_width, 2.),
+    };
+    if let Some((text, _, _)) = arrow("thickness", frame.middle, across, reach, false, None)
         && !text.is_empty()
-        && let Some(half) = length(&text)
+        && let Some(part) = length(&text)
         && let Kind::Rib { thickness, .. } = &mut d.kind
     {
-        *thickness = format_len(doc, half * 2.);
+        *thickness = format_len(doc, part * parts);
     }
     if let Some((text, _, double)) = arrow("depth", frame.middle, stations.direction, height, false, stop)
         && let Kind::Rib { depth, flip, .. } = &mut d.kind

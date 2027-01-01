@@ -21,21 +21,23 @@ const UNPACKED_INCLINED_FORMAT: &str = "solidcraft-model-cache/11";
 // So does one with distances that an older reader keeps but doesn't build by (`own_distances`
 // lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
 fn model_format(records: &Value, packed: bool) -> String {
-    let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
-    let version = match (packed, has("rib_growth_records")) {
+    let version = |key: &str| records.get(key).and_then(Value::as_u64);
+    let has = |key: &str| version(key) == Some(1);
+    let base = match (packed, has("rib_growth_records")) {
         (true, false) => FORMAT,
         (true, true) => INCLINED_FORMAT,
         (false, false) => UNPACKED_FORMAT,
         (false, true) => UNPACKED_INCLINED_FORMAT,
     };
-    let walls = match (has("rib_draft_records"), has("rib_new_body_records")) {
-        (true, true) => "+rib-draft+rib-new-body",
-        (true, false) => "+rib-draft",
-        (false, true) => "+rib-new-body",
-        (false, false) => "",
+    // Version 2 has a wall with its thickness on its support.
+    let draft = match version("rib_draft_records") {
+        Some(1) => "+rib-draft",
+        Some(2) => "+rib-draft-2",
+        _ => "",
     };
+    let separate = if has("rib_new_body_records") { "+rib-new-body" } else { "" };
     let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
-    format!("{version}{walls}{distances}")
+    format!("{base}{draft}{separate}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
@@ -83,7 +85,7 @@ pub(super) fn evaluation() -> String {
 }
 
 pub(super) fn identity() -> Value {
-    identity_for_route(solidcraft_kernel::active_backend(), &solidcraft_kernel::held_kernel::route().spelling())
+    identity_for_route(solidcraft_kernel::active_backend(), solidcraft_kernel::held_kernel::route_for_a_cache())
 }
 
 /// What a model kept for an opened design is keyed by ([`super::ImportCache::design_key`]): the
@@ -91,34 +93,27 @@ pub(super) fn identity() -> Value {
 /// kernels), never the version, commit or source of the build that computed it, so the next
 /// day's build takes it too, as a design's own saved model.
 pub(super) fn kept_identity() -> Value {
-    let route = solidcraft_kernel::held_kernel::route().spelling();
     let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(solidcraft_kernel::active_backend())];
-    if !route.is_empty() {
-        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
-        identity.push(json!(format!("route:{}", spelled.join(","))));
-    }
+    identity.extend(solidcraft_kernel::held_kernel::route_for_a_cache().map(Value::from));
     Value::Array(identity)
 }
 
 /// Keep the normal import identity unchanged and separate caches from other kernels.
 #[cfg(test)]
 pub(super) fn identity_for_kernel(kernel: &str) -> Value {
-    identity_for_route(kernel, &std::collections::BTreeMap::new())
+    identity_for_route(kernel, None)
 }
 
 /// [`identity_for_kernel`] on a route that asks registered kernels for some operations (its
 /// spelling, `docs/design/kernel-layer.md` §8: "the route enters the evaluation cache key only
 /// when it isn't all-solidcore"): its bodies are those kernels', so its caches are its own. The
 /// all-solidcore route (empty) keeps the identity every cache has today.
-pub(super) fn identity_for_route(kernel: &str, route: &std::collections::BTreeMap<String, String>) -> Value {
+pub(super) fn identity_for_route(kernel: &str, route: Option<String>) -> Value {
     let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(env!("CARGO_PKG_VERSION")), json!(build())];
     if kernel != "solidcore" {
         identity.push(json!(kernel));
     }
-    if !route.is_empty() {
-        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
-        identity.push(json!(format!("route:{}", spelled.join(","))));
-    }
+    identity.extend(route.map(Value::from));
     Value::Array(identity)
 }
 

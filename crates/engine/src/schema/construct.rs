@@ -8,7 +8,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, LengthExpr, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::features::FeatureResult;
+use super::types::{
+    AngleExpr, AxisCommon, ConstructionCommon, FitPointParam, GeoRefParam, LengthExpr, NumberExpr, PlaneCommon, Point3, feature_common, present,
+};
 
 /// Which in-plane axis to align with a direction.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -48,7 +51,7 @@ pub struct AxisThroughCylinderParams {
     pub common: AxisCommon,
 }
 
-/// Add a construction axis square to a face, through a point.
+/// Add a construction axis square to a face, through a point or the middle of the face.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisNormalToFaceParams {
@@ -57,8 +60,10 @@ pub struct AxisNormalToFaceParams {
     /// The point the axis goes through, square to the face where the face is nearest it: a
     /// vertex, a construction point, a sketch point, a fixed point, or the centre of a circular
     /// edge, a sketch circle or arc, or a spherical or toroidal face. Not on the axis of a round
-    /// face.
-    pub point: GeoRefParam,
+    /// face. Left out, the axis goes through the middle of the face, which has to be a flat face
+    /// of a body, and follows it as the face changes.
+    #[serde(default)]
+    pub point: Option<GeoRefParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: AxisCommon,
 }
@@ -258,6 +263,36 @@ pub struct PlaneThreePointsParams {
     pub common: PlaneCommon,
 }
 
+/// Add a construction plane nearest three or more points, as those picked on a scanned face:
+/// through three, as `construct.plane.three_points` makes it, and the least-squares plane of more.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneBestFitParams {
+    /// The points, not all on one line: points of point clouds and fixed points, or vertices,
+    /// construction points, sketch points and fixed points. A plane on scan points moves with their cloud; once the cloud
+    /// has lost one of them, it stays where it was and says so.
+    #[schemars(length(min = 3, max = 1000))]
+    pub points: Vec<FitPointParam>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: PlaneCommon,
+}
+
+/// The new plane, and how well it fits: left out of a plane that failed and was kept.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlaneBestFitResult {
+    #[serde(flatten)]
+    pub feature: FeatureResult,
+    /// How many points the plane was fitted to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<usize>,
+    /// The root mean square of the points' distances from the plane, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rms: Option<f64>,
+    /// The largest of those distances, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub largest: Option<f64>,
+}
+
 /// Add a construction plane that touches a face at a point.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -274,11 +309,13 @@ pub struct PlaneTangentParams {
     pub at: Option<Point3>,
     /// A plane or planar face to line the plane up with: it touches where the face turns
     /// towards the reference, parallel to it, on the side of `at`. On a planar, cylindrical,
-    /// conical, spherical or toroidal face only.
+    /// conical, spherical or toroidal face only. Or, for a cylindrical face, another
+    /// cylindrical face whose axis is parallel: the plane touches both, on the sides where they
+    /// were picked.
     #[serde(default)]
     pub reference: Option<GeoRefParam>,
     /// With `reference`, how far the plane is turned from it about the face's axis. Not on a
-    /// sphere. Default: 0 deg.
+    /// sphere, nor with a cylindrical reference. Default: 0 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// A point to touch at, found again whenever the design changes, such as a construction
@@ -302,6 +339,11 @@ pub struct PlaneAlongPathParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,
+    /// A length along the path from `t`: the plane goes on by it towards the path's end, or back
+    /// towards its start for a negative one, and must stay on the path. With `t` 0 it is measured
+    /// from the start, with `t` 1 and a negative length from the end. Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<LengthExpr>,
     /// Whether the path brings what continues it tangentially, so `t` runs along the whole
     /// chain: an edge the edges Fillet's Tangent chain takes, a sketch curve the curves of its
     /// sketch (#26900). Default: false.
@@ -353,6 +395,10 @@ pub struct PlaneSquareToLineParams {
     /// The point the new plane passes through: a vertex, sketch point, construction point or
     /// fixed point, on the line or off it.
     pub point: GeoRefParam,
+    /// How far the plane is moved from the point along the line, the way the line runs (a
+    /// negative length: the other way). Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<LengthExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
 }

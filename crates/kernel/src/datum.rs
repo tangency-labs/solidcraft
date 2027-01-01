@@ -150,6 +150,21 @@ pub fn plane_through_points(a: Vec3, b: Vec3, c: Vec3) -> Result<Plane> {
     }
 }
 
+/// The plane nearest three or more points, and the root mean square and the largest of their
+/// distances from it: for three points [`plane_through_points`] and 0, for more the least-squares
+/// plane.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn plane_nearest_points(points: &[Vec3]) -> Result<(Plane, f64, f64)> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_nearest_points(points)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_nearest_points")),
+    }
+}
+
 /// The plane through a line and a point off it.
 ///
 /// # Errors
@@ -253,6 +268,22 @@ pub fn facing_point(s: FaceSurface, at: Vec3, towards: Vec3, angle: f64) -> Resu
         Which::Solidcore => Ok(Solidcore.facing_point(s, at, towards, angle)?),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("facing_point")),
+    }
+}
+
+/// The point on cylinder `a`, at `at_a`'s height, where a plane that touches cylinder `b` as well
+/// touches it, and that plane's sides: whether it runs between the cylinders, and whether it touches
+/// `a` on the left of the way to `b`, seen along `a`'s axis. Of the up to four such planes it is the
+/// one on `sides`, or with none the one nearest the two picks.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn shared_tangent(a: FaceSurface, at_a: Vec3, b: FaceSurface, at_b: Vec3, sides: Option<[bool; 2]>) -> Result<([Vec3; 2], [bool; 2])> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.shared_tangent(a, at_a, b, at_b, sides)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("shared_tangent")),
     }
 }
 

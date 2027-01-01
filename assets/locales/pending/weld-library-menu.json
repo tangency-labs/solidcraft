@@ -1,0 +1,25 @@
+{
+  "en": {
+    "ui.weld.library.menu.papers": "Weld Procedures and Fillers"
+  },
+  "ar": {
+    "ui.weld.data.asked": "المطلوب",
+    "ui.weld.library.menu.papers": "إجراءات اللحام ومواد الحشو"
+  },
+  "he": {
+    "ui.weld.data.asked": "נדרש",
+    "ui.weld.library.menu.papers": "נוהלי ריתוך וחומרי מילוי"
+  },
+  "ja": {
+    "ui.weld.data.asked": "要求",
+    "ui.weld.library.menu.papers": "溶接施工要領と溶加材"
+  },
+  "vi": {
+    "ui.weld.data.asked": "Được yêu cầu",
+    "ui.weld.library.menu.papers": "Quy trình hàn và vật liệu hàn"
+  },
+  "zh": {
+    "ui.weld.data.asked": "要求",
+    "ui.weld.library.menu.papers": "焊接工艺规程和填充材料"
+  }
+}

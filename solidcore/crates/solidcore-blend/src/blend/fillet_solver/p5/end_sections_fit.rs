@@ -24,9 +24,9 @@
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId, FilletGeomType};
-use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
+use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfCurves, SrfSrfOptions};
 use crate::blend::fillet_solver::p1::{
-    test_manifold_tangent_rollover, FilletSolver, FilletSolverOps,
+    test_manifold_tangent_rollover, FilletSolver, FilletSolverOps, FilletSurfaceGenerator,
 };
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
@@ -54,6 +54,43 @@ use crate::topology::{edge, edgeuse::p1 as eu, vertex, Brep, EdgeId, FaceId, Ver
 use super::rails_fit::{edge_bounds_material, is_concave_edge};
 use crate::blend::band_room::plane_normal;
 use crate::blend::fillet_cliff_overflow::continued_surface;
+
+/// The end section from one crossing to the other: the intersection of the fillet's surface with
+/// the end face's (`surfaces`).
+///
+/// Not upstream: a rim chamfer's cone all but touches an older chamfer of its own size along a
+/// line, and on a body held at a coarse tolerance the crossings lie too far from that line for a
+/// curve of the intersection to pass through them (`side_face_intersection`). The section is then
+/// the line between them on one surface, taken only where it is proved to lie on the other within
+/// `tol` ([`FilletBrep::line_between_points`]). Only a chamfer's (`chamfer`): straight from rail to
+/// rail is its cross-section, never a round's. A round without a curve here is one too large for
+/// the faces beside it, and is refused as that.
+fn end_section(
+    k: &Kernel,
+    [from, to]: [Point3; 2],
+    [fillet, end]: [&Surface; 2],
+    tol: f64,
+    ang_tol: f64,
+    chamfer: bool,
+) -> Result<SrfSrfCurves> {
+    let options = SrfSrfOptions::default();
+    let (from_pnt, to_pnt) = (Some(from), Some(to));
+    match srf_srf_intersection(
+        k, from_pnt, to_pnt, None, None, fillet, end, tol, ang_tol, options,
+    ) {
+        Err(err)
+            if chamfer
+                && matches!(
+                    err.blend_failure(),
+                    Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+                ) =>
+        {
+            let line = FilletBrep::line_between_points(k, [from, to], [fillet, end], tol);
+            FilletBrep::line_or(line, err)
+        }
+        traced => traced,
+    }
+}
 
 /// `smos_Min(a, b)`: `a < b ? a : b`.
 fn smos_min(a: f64, b: f64) -> f64 {
@@ -989,6 +1026,7 @@ impl FilletSolver {
         let approx_tol = solver.solver().this_approx_tol_3d();
         let ang_tol = solver.solver().this_ang_tol_rad();
         let tangency_tol = solver.solver().tangency_tolerance;
+        let chamfer = matches!(solver.solver().fsg, Some(FilletSurfaceGenerator::Linear));
         for id in solver.solver().fillet_geoms() {
             if !fit {
                 break;
@@ -1266,18 +1304,8 @@ impl FilletSolver {
                 let end_surface = end_surface.clone();
                 // the end section, and whether the end face holds it
                 let [from, to] = cross;
-                let curves = srf_srf_intersection(
-                    k,
-                    Some(from),
-                    Some(to),
-                    None,
-                    None,
-                    &fillet_surface,
-                    &end_surface,
-                    approx_tol,
-                    ang_tol,
-                    SrfSrfOptions::default(),
-                )?;
+                let surfaces = [&fillet_surface, &end_surface];
+                let curves = end_section(k, [from, to], surfaces, approx_tol, ang_tol, chamfer)?;
                 let section = curves.curve_3d.ok_or_else(|| {
                     SolidError::blend_null_defect(
                         OP,

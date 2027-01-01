@@ -52,28 +52,19 @@ pub(crate) fn captures_history(params: &Value) -> bool {
 
 /// Mixed annotation/joint setters preserve calls that only rename, hide or show their receiver.
 pub(crate) fn changes_editor_fields(params: &Value) -> bool {
-    let fields = params.get("set").unwrap_or(params);
-    let Some(fields) = fields.as_object() else { return true };
+    let set = params.get("set");
+    let Some(fields) = set.unwrap_or(params).as_object() else { return true };
     if fields.is_empty() {
         return true;
     }
     fields.keys().any(|key| {
+        // joint.edit names its receiver at the top level. A note's set.joint edits the callout.
+        if key == "joint" {
+            return set.is_some();
+        }
         !matches!(
             key.as_str(),
-            "id" | "note"
-                | "joint"
-                | "table"
-                | "view"
-                | "fill"
-                | "tag"
-                | "drawing"
-                | "sheet"
-                | "name"
-                | "hidden"
-                | "visible"
-                | "hide"
-                | "show"
-                | "shown"
+            "id" | "note" | "table" | "view" | "fill" | "tag" | "drawing" | "sheet" | "name" | "hidden" | "visible" | "hide" | "show" | "shown"
         )
     })
 }
@@ -173,6 +164,7 @@ impl Session {
                             | crate::Sel::SketchPoint { .. }
                             | crate::Sel::SketchMidpoint { .. }
                             | crate::Sel::SketchConstraint { .. }
+                            | crate::Sel::SketchPattern { .. }
                     ) || matches!(item, crate::Sel::Profile { sketch, .. } if Some(*sketch) == self.active_sketch)
                 })
             {
