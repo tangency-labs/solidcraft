@@ -1381,7 +1381,9 @@ pub(crate) fn prepare(
         (vec![f64::INFINITY; nodes.len()], Vec::new())
     };
     let kept_strict = relax_crowded_faces(b, &jobs, &rules, &gaps, &mut nodes);
-    for (ei, e) in split_thin_loops(b, &mut nodes) {
+    let thin = split_thin_loops(b, &mut nodes);
+    let short_steps = split_half_period_steps(b, &evals, &params, &mut nodes);
+    for (ei, e) in thin.into_iter().chain(short_steps) {
         for &fi in edge_faces.get(ei).map_or(&[][..], Vec::as_slice) {
             if let (Some(slot @ None), Some(f)) = (why.get_mut(fi), faces.get(fi)) {
                 *slot = Some(unsupported(format!(
@@ -1783,7 +1785,14 @@ fn boundary(
                 && matches!(&*oe.pcurve, brep::Curve2::Spline { knots, points }
                     if knots.len() == 4 && points.len() == 2);
             if straight {
-                out.lines.push(ep.clone());
+                let on = if let brep::Curve2::Spline { points, .. } = &*oe.pcurve
+                    && let (Some(a), Some(c)) = (points.first(), points.get(1))
+                {
+                    (0..2).find(|&d| comp(a, d) == comp(c, d)).map(|d| (d, comp(a, d).to_bits()))
+                } else {
+                    None
+                };
+                out.lines.push(Line { nodes: ep.clone(), on });
             }
             end = eq.last().copied();
             ep.pop();
@@ -2061,15 +2070,34 @@ fn retraced_sides(b: &brep::Brep, fi: usize, edges: &[brep::OrientedEdge]) -> Ve
 /// A face's boundary loops, and for each loop node the edge segment that starts there: the
 /// edge, and the segment's place along it from its start vertex. `reach`: how near a pole a
 /// point of the face is taken as one (see [`poles::Face::pole`]): the tolerance of a vertex
-/// of it on a patch side collapsed to within that tolerance, else 0. `lines`: the nodes of each
-/// edge use whose pcurve is a straight line in (u, v), in loop order, both ends included
-/// ([`ring_on_boundary`]).
+/// of it on a patch side collapsed to within that tolerance, else 0. `lines`: each edge use
+/// whose pcurve is a straight line in (u, v) ([`ring_on_boundary`]).
 #[derive(Default)]
 struct Boundary {
     loops: Vec<seam::Loop>,
     segments: Vec<Vec<(u32, u32)>>,
-    lines: Vec<Vec<Vec3>>,
+    lines: Vec<Line>,
     reach: f64,
+}
+
+/// An edge use whose pcurve is a straight line in (u, v): its nodes in loop order, both ends
+/// included, and the parameter line it lies on where it lies on one, as its pcurve's two points
+/// give it (the direction whose parameter they share, bit for bit, and that parameter): a circle
+/// of a sphere, a cone or a cylinder. Uses on one parameter line are one straight line by
+/// construction, whatever the rounding of their nodes, where a vertex between them took
+/// another edge's parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Line {
+    pub(crate) nodes: Vec<Vec3>,
+    pub(crate) on: Option<(usize, u64)>,
+}
+
+#[cfg(test)]
+impl Line {
+    /// A straight edge use's nodes, on no parameter line known.
+    pub(crate) fn new(nodes: Vec<Vec3>) -> Self {
+        Line { nodes, on: None }
+    }
 }
 
 /// Edges are sampled to the chord tolerance each on its own, so where two curves of one face
@@ -3043,6 +3071,92 @@ fn split_thin_loops(b: &brep::Brep, nodes: &mut [edges::Nodes]) -> Vec<(usize, T
     failed
 }
 
+/// Most rounds of halving the steps of [`split_half_period_steps`]: each round at least halves
+/// every step it splits, in its curve's parameter, so a pcurve whose closed parameter changes by
+/// at most a whole period over the edge needs one round per halving of that span, and 32 rounds
+/// take a step to 2^-32 of it (an edge's node budget, [`edges::MAX_EDGE_NODES`], ends any longer
+/// run first).
+const MAX_STEP_HALVINGS: usize = 32;
+
+/// Every edge whose nodes are a step of half a period or more apart in a closed parameter of a
+/// face it bounds, as that face's pcurve of it gives them, has those segments halved on the
+/// curve until none is (tangency-labs/solidcraft#43471). Whether a loop winds round a closed
+/// direction ([`seam::drift`]) and where it is cut take each step between two nodes the short
+/// way round, which is the way the pcurve runs exactly when the step is under half a period
+/// (the condition for unwrapping a sampled phase, Itoh, Applied Optics 21 (1982) 2470). An edge
+/// passing close by a pole is short in 3D and turns little, so its sag and length rules leave it
+/// a single chord, while its pcurve sweeps half the way round the pole: a ball whose pole lies
+/// 0.03 mm outside the cylinder it is joined to has such an edge, and its face was taken to wind
+/// round the sphere and left out. The nodes are on the edges' curves and shared by every face
+/// that runs them, as all edge nodes are. A step at a pole is the pcurve's own (the loop gives a
+/// pole node its neighbours' parameter later): it is split like any other.
+fn split_half_period_steps(
+    b: &brep::Brep,
+    evals: &[poles::Face],
+    params: &[surface::Params],
+    nodes: &mut [edges::Nodes],
+) -> Vec<(usize, TessError)> {
+    let mut failed: Vec<(usize, TessError)> = Vec::new();
+    for ((f, s), map) in b.faces.iter().zip(evals).zip(params) {
+        let periods: Vec<(usize, f64)> = uv::domain(s)
+            .period
+            .into_iter()
+            .enumerate()
+            .filter_map(|(d, per)| per.filter(|p| p.is_finite() && *p > 0.0).map(|p| (d, p)))
+            .collect();
+        if periods.is_empty() {
+            continue;
+        }
+        for oe in face_edges(f) {
+            let e = oe.edge as usize;
+            if failed.iter().any(|(k, _)| *k == e) {
+                continue;
+            }
+            let Some(pcurve) = solidcore_convert::curve2(&oe.pcurve).evaluator() else {
+                continue;
+            };
+            let Some([p0, p1]) = oe.pcurve.interval() else {
+                continue;
+            };
+            let at = |t: f64| pcurve.eval(t.clamp(p0, p1)).map(|q| map.to_eval(q));
+            for _ in 0..MAX_STEP_HALVINGS {
+                let Some(slot) = nodes.get_mut(e) else {
+                    break;
+                };
+                // A pcurve that does not evaluate is the boundary's to refuse, with its reason.
+                let Some(qs) = slot.params.iter().map(|&t| at(t)).collect::<Option<Vec<[f64; 2]>>>() else {
+                    break;
+                };
+                let long: Vec<u32> = qs
+                    .windows(2)
+                    .enumerate()
+                    .filter(|(_, w)| {
+                        let (Some(a), Some(c)) = (w.first(), w.get(1)) else {
+                            return false;
+                        };
+                        periods.iter().any(|&(d, per)| (comp(c, d) - comp(a, d)).abs() >= 0.5 * per)
+                    })
+                    .filter_map(|(k, _)| u32::try_from(k).ok())
+                    .collect();
+                if long.is_empty() {
+                    break;
+                }
+                let before = slot.params.len();
+                if let Err(why) = edges::split_segments(b, e, slot, &long) {
+                    failed.push((e, why));
+                    break;
+                }
+                // Segments too short to halve in floating point keep their nodes: no step is
+                // shorter for another round.
+                if slot.params.len() == before {
+                    break;
+                }
+            }
+        }
+    }
+    failed
+}
+
 /// Bounded work for the facet angle: a face whose boundary would get more than
 /// [`size::MAX_ANGLE_BOUNDARY`] segments has the curved edges of its small loops sampled again at
 /// twice the angle, as often as it takes, down to the tolerance alone (a plate with a thousand
@@ -3818,7 +3932,7 @@ fn plan_or_fill(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,
@@ -3842,7 +3956,7 @@ fn plan_or_fill_split(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,
@@ -4487,7 +4601,7 @@ fn ring_on_boundary(
     cap: &PoleCap,
     fixed: &[Vec3],
     ranges: &[std::ops::Range<usize>],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     ring_has_inner: impl FnOnce() -> bool,
 ) -> bool {
     let Some(r) = ranges.get(cap.lp) else {
@@ -4516,7 +4630,23 @@ fn ring_on_boundary(
     if chain.len() == 2 {
         return ring_has_inner();
     }
-    lines.contains(&chain)
+    // One straight edge use, or several end to end on one parameter line (a circle the face's
+    // other faces split at a vertex): the chain from its first node, a use at a time.
+    let mut k = 0;
+    let mut on: Option<Option<(usize, u64)>> = None;
+    let mut uses = 0;
+    while k + 1 < chain.len() {
+        let Some(line) = lines.iter().find(|l| l.nodes.len() >= 2 && chain.get(k..k + l.nodes.len()) == Some(l.nodes.as_slice())) else {
+            return false;
+        };
+        if on.is_some_and(|o| o != line.on || o.is_none()) {
+            return false;
+        }
+        on = Some(line.on);
+        uses += 1;
+        k += line.nodes.len() - 1;
+    }
+    uses == 1 || on.flatten().is_some()
 }
 
 /// The inner nodes of the ring of `cap`: the line in (u, v) from the boundary node before the
@@ -4874,7 +5004,7 @@ fn plan_face(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,
@@ -4898,7 +5028,7 @@ fn plan_face_split(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
-    lines: &[Vec<Vec3>],
+    lines: &[Line],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,

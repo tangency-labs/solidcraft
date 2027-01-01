@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(VERIFY, "Verify Export"
     .noundo()
     .contract(&VERIFY_CONTRACT)
     .output(output_schema_for::<VerifyExportResult>)
-    .params("path: an exported .pdf, .svg or .step file; design? (default: the design's current file) → {path, kind, design, status: match | changed | not_stamped, stamp?: {design, drawing?, revision?, design_hash, provenance_head?, signer?, signer_fingerprint?, version}, design_hash, provenance_head?, provenance_head_matches?, revision_in_design?, newest_revision?, signature: {status: unsigned | valid | not_covered | invalid | unsupported, reason?, covers_export, record?, signer?, fingerprint?}}. Checks the provenance stamp a drawing export (stamp, on by default for PDF) or a STEP export (stamp: true) carries against the design file: match when the export was made from exactly the file's content, changed when the design changed since; which drawing revision it shows and whether the design still lists it; and whether a verified signed save of the design signed the exported content. An unsigned design reports signature status unsigned, not an error. Reads local files only.")];
+    .params("path: an exported .pdf, .svg, .step or .obj file; design? (default: the design's current file) → {path, kind, design, status: match | changed | not_stamped, stamp?: {design, drawing?, revision?, design_hash, provenance_head?, signer?, signer_fingerprint?, version}, design_hash, provenance_head?, provenance_head_matches?, revision_in_design?, newest_revision?, signature: {status: unsigned | valid | not_covered | invalid | unsupported, reason?, covers_export, record?, signer?, fingerprint?}}. Checks the provenance stamp a drawing export (stamp, on by default for PDF) or a STEP or OBJ export (stamp: true) carries against the design file: match when the export was made from exactly the file's content, changed when the design changed since; which drawing revision it shows and whether the design still lists it; and whether a verified signed save of the design signed the exported content. An unsigned design reports signature status unsigned, not an error. Reads local files only.")];
 
 /// The design's stamp facts as it is now: its file's when nothing changed since it was opened or
 /// saved, else those of what saving now would write.
@@ -146,7 +146,7 @@ fn verify(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let bytes =
         solidcraft_io::vfs::read(&path, solidcraft_io::export_stamp::MAX_STAMPED_BYTES).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let (kind, stamp) = solidcraft_io::export_stamp::read(&bytes).ok_or_else(|| bad(VERIFY, format!("{path}: not a PDF, SVG or STEP file")))?;
+    let (kind, stamp) = solidcraft_io::export_stamp::read(&bytes).ok_or_else(|| bad(VERIFY, format!("{path}: not a PDF, SVG, STEP or OBJ file")))?;
     let facts = solidcraft_io::design_stamp_facts_file(&design).map_err(|e| EngineError::Other(format!("{design}: {e}")))?;
     let mut signature = match &facts.provenance {
         None => ExportSignature { status: "unsigned".into(), reason: None, covers_export: false, record: None, signer: None, fingerprint: None },
@@ -199,9 +199,9 @@ fn verify(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether the design's drawing the stamp names still lists the stamped revision, and its newest
-/// revision now. Nothing for a STEP file or a stamp naming no drawing.
+/// revision now. Nothing for a STEP or OBJ file or a stamp naming no drawing.
 fn drawing_revisions(design: &str, kind: StampedKind, stamp: &ExportStamp) -> (Option<bool>, Option<String>) {
-    let Some(name) = stamp.drawing.as_deref().filter(|_| kind != StampedKind::Step) else { return (None, None) };
+    let Some(name) = stamp.drawing.as_deref().filter(|_| !matches!(kind, StampedKind::Step | StampedKind::Obj)) else { return (None, None) };
     let Ok(bytes) = solidcraft_io::vfs::read(design, solidcraft_io::limits::max_design_bytes()) else { return (None, None) };
     let Ok(doc) = solidcraft_io::read_design(&bytes) else { return (None, None) };
     let Some(drawing) = doc.drawings.iter().find(|d| d.name == name) else { return (None, None) };

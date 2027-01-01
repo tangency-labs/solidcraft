@@ -1664,16 +1664,83 @@ fn net_strictly_off_cylinder(
     p_bounds: (f64, f64),
     err_terms: (f64, f64, f64, f64, f64),
 ) -> Result<bool> {
+    let (tol, off_len, tilt, origin_shift, h_abs) = err_terms;
+    if ![radius, tol, off_len, tilt, origin_shift, h_abs]
+        .into_iter()
+        .all(f64::is_finite)
+    {
+        return Ok(false);
+    }
+    net_radial_spans(
+        k,
+        net,
+        sweep,
+        origin,
+        axis,
+        p_bounds,
+        |r_min, r_max, arc_margin| {
+            let margin = tol
+                + off_len
+                + tilt * (r_max + origin_shift + h_abs)
+                + arc_margin
+                + 128.0 * f64::EPSILON * (r_max + radius + h_abs + 1.0);
+            margin.is_finite() && (r_max < radius - margin || r_min > radius + margin)
+        },
+    )
+}
+
+/// Bound the radius of a trimmed screw net from its own control grid. A label
+/// supplies the chart to verify. It does not supply the radial bound.
+pub(crate) fn net_radius_upper(
+    k: &Kernel,
+    net: &BSplineSurface,
+    sweep: &ProceduralSweep,
+    domain: &Extent2d,
+) -> Result<Option<f64>> {
+    let Some(screw) = sweep.screw() else {
+        return Ok(None);
+    };
+    let natural = net.natural_uv_domain();
+    if !natural.contains_point(domain.min(), 0.0) || !natural.contains_point(domain.max(), 0.0) {
+        return Ok(None);
+    }
+    let p = if sweep.definition_map().2 {
+        domain.v_interval()
+    } else {
+        domain.u_interval()
+    };
+    let mut upper: f64 = 0.0;
+    let proved = net_radial_spans(
+        k,
+        net,
+        sweep,
+        screw.origin(),
+        screw.axis(),
+        (p.min(), p.max()),
+        |_, r_max, arc_margin| {
+            upper = upper.max((Ivl::from(r_max) + Ivl::from(arc_margin)).hi);
+            upper.is_finite()
+        },
+    )?;
+    Ok(proved.then_some(upper))
+}
+
+/// Verify that the net's turn rows have one rigid radial motion throughout.
+/// `accept` sees each trimmed span's radial extrema and the allowance for
+/// control-point movement, weights, and rounding.
+fn net_radial_spans(
+    k: &Kernel,
+    net: &BSplineSurface,
+    sweep: &ProceduralSweep,
+    origin: Point3,
+    axis: Vec3,
+    (p_lo, p_hi): (f64, f64),
+    mut accept: impl FnMut(f64, f64, f64) -> bool,
+) -> Result<bool> {
     use crate::math::det;
     use crate::nurbs::math::{CPoint, NOW, NOZ};
 
-    let (p_lo, p_hi) = p_bounds;
-    let (tol, off_len, tilt, origin_shift, h_abs) = err_terms;
-    if !(p_lo < p_hi
-        && [radius, tol, off_len, tilt, origin_shift, h_abs]
-            .into_iter()
-            .all(f64::is_finite))
-    {
+    if !(p_lo < p_hi) {
         return Ok(false);
     }
     let Some(nurb) = net.gw_nurb() else {
@@ -1799,12 +1866,16 @@ fn net_strictly_off_cylinder(
                 }
             }
         }
-        let margin = tol
-            + off_len
-            + tilt * (r_max + origin_shift + h_abs)
-            + 2.0 * ARC_SLACK * r_max.max(1.0)
-            + 128.0 * f64::EPSILON * (r_max + radius + h_abs + 1.0);
-        if !(margin.is_finite() && (r_max < radius - margin || r_min > radius + margin)) {
+        // The row check allows ARC_SLACK times the full endpoint radii, even
+        // where the trimmed radii nearly cancel. The weight ratios have two
+        // factors within ARC_SLACK of one. After normalization the relative
+        // change is below 5*ARC_SLACK, applied to arc controls of radius at
+        // most R/cos(MAX_HALF_ANGLE). Eight times the slack covers this and
+        // the point shifts. Use the same full scale for the rounding allowance.
+        let row_radius = safe_len(ra).max(safe_len(rb)).max(1.0);
+        let arc_margin =
+            8.0 * ARC_SLACK * row_radius + 128.0 * f64::EPSILON * (2.0 * row_radius + 1.0);
+        if !accept(r_min, r_max, arc_margin) {
             return Ok(false);
         }
     }
@@ -1863,6 +1934,85 @@ mod tests {
     use super::*;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::surface::plane::Plane;
+
+    #[test]
+    fn a_screw_net_bounds_the_trimmed_radius_independently_of_its_label() {
+        use crate::math::det;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::procedural_sweep::ScrewMotion;
+
+        let k = Kernel::default();
+        let label_profile = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let motion = ScrewMotion::new(Point3::ZERO, Vec3::Z, 1.5, None).unwrap();
+        let mut label =
+            ProceduralSweep::create(&label_profile, motion, &[0.0, 0.5], &[0.25]).unwrap();
+        label.make_label();
+
+        let make_rows = |ends: [(f64, f64); 2]| {
+            ends.into_iter()
+                .map(|(r, z)| {
+                    [0.0, 0.25, 0.5]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            let (sin, cos) = det::sin_cos(a);
+                            let weight = if i == 1 { cos } else { 1.0 };
+                            let height = z + 1.5 * a / std::f64::consts::TAU;
+                            CPoint::new(r * cos, r * sin, weight * height, weight)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let make_net = |points| {
+            BSplineSurface::from_nurb(
+                NurbSurface::new(
+                    points,
+                    1,
+                    2,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.5],
+                )
+                .unwrap(),
+                false,
+            )
+        };
+        let mut rows = make_rows([(4.0, 0.0), (6.0, 1.0)]);
+        let net = make_net(rows.clone());
+        let mut domain = net.natural_uv_domain();
+        domain.set_u_interval(&Extent1d::from_min_max(0.25, 0.75));
+        // The generating row goes from radius 4 to 6. The trim stops at
+        // three quarters along that row, so the farthest point is at 5.5.
+        let upper = net_radius_upper(&k, &net, &label, &domain)
+            .unwrap()
+            .unwrap();
+        assert!((5.5..5.5 + 1e-8).contains(&upper), "{upper}");
+
+        rows[0][1].x += 0.1;
+        assert!(net_radius_upper(&k, &make_net(rows), &label, &domain)
+            .unwrap()
+            .is_none());
+
+        // The ideal generating row crosses the axis at u=0.5. Both middle
+        // control points can move by this much without exceeding the row
+        // check's allowance. At (0.5, 0.25), these moves add rather than cancel.
+        let mut crossing = make_rows([(1e8, 0.0), (-1e8, 1.0)]);
+        for row in &mut crossing {
+            row[1].x += 5e-4;
+        }
+        domain.set_u_interval(&Extent1d::from_min_max(0.5 - 1e-15, 0.5 + 1e-15));
+        let upper = net_radius_upper(&k, &make_net(crossing), &label, &domain)
+            .unwrap()
+            .unwrap();
+        let at_center = 5e-4 / (1.0 + det::cos(0.25));
+        assert!(upper >= at_center, "{upper} should enclose {at_center}");
+    }
 
     /// Where a round profile of radius 1 about `(x, 0, 0)`, two half circles, touches the radius 11
     /// about the z axis (#36481): at its outermost point from inside (`x = 10`), at its innermost from

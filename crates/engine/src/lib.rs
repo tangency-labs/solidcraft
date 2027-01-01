@@ -297,14 +297,15 @@ impl EngineError {
         }
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
-    /// the backend reported one (#10849).
+    /// the backend reported one (#10849). None where the refusal only names a size at which the
+    /// blend stays on its faces: larger ones may build (#36093 review).
     pub fn largest_fit(&self) -> Option<solidcraft_kernel::BlendFit> {
         let text = match self {
             EngineError::Feature(f) => f.error.as_str(),
             EngineError::Other(s) => s.as_str(),
             _ => return None,
         };
-        solidcraft_kernel::named_blend_fit(text)
+        solidcraft_kernel::largest_blend_fit(text)
     }
 }
 
@@ -2393,7 +2394,7 @@ pub struct Session {
     made_bodies: MadeBodies,
     /// The numbered face pieces whose counting was looked up ([`Session::piece_axes_to_keep`]).
     piece_axes_asked: cmd::piece_axes::PieceAxesAsked,
-    /// The picks of a Split Body whose piece could not be told ([`cmd::split_picks::settle`]).
+    /// The splits whose piece's side could not be told ([`cmd::split_picks::settle`]).
     split_picks_asked: cmd::split_picks::SplitPicksAsked,
     removed_later_cache: std::sync::Mutex<Option<occurrences::RemovedLaterCache>>,
     occurrence_bodies_cache: std::sync::Mutex<Option<occurrences::OccurrenceBodiesCache>>,
@@ -3322,9 +3323,12 @@ pub fn thickness_far(min: f64, max: Option<f64>) -> f64 {
 /// Whether the command `id` waits for the rebuild of a [`Session::provisional`] design (it is
 /// refused there with [`PROVISIONAL_REFUSAL`], and the app runs it once the rebuild is in): every
 /// command but the view's, what the document says of itself, and those that put another design
-/// in its place.
+/// in its place. A view command that changes the design waits too: the rebuilt design replaces the
+/// one shown, and the change would be lost with it (#45421).
 pub fn waits_for_rebuild(id: &str) -> bool {
-    !(id.starts_with("view.")
+    let kept_in_the_design =
+        matches!(id, "view.save" | "view.rename" | "view.delete" | "view.set_home" | "view.reset_home" | "view.frame" | "view.plane_size");
+    !((id.starts_with("view.") && !kept_in_the_design)
         || matches!(id, "doc.info" | "document.inspect" | "document.revision" | "engine.commands" | "file.new" | "doc.open" | "doc.recover"))
 }
 
@@ -3619,8 +3623,8 @@ impl Session {
     }
 
     /// Why a command is refused in a [`Session::provisional`] design, or `None` when it may run.
-    /// Only looking at it runs: the view's commands, what the document says of itself, and the
-    /// commands that put another design in its place. Everything else (an edit, a save, an
+    /// Only looking at it runs: the view's commands that change nothing in the design, what the
+    /// document says of itself, and the commands that put another design in its place. Everything else (an edit, a save, an
     /// export, a pick, a measurement, a plugin) would act on bodies this build did not compute.
     pub(crate) fn provisional_refusal(&self, spec: &CommandSpec) -> Option<EngineError> {
         if !self.provisional {
@@ -3916,6 +3920,7 @@ impl Session {
         session.refresh_section_attachments();
         session.saved = session.doc.clone();
         session.assume_rows_checked();
+        session.note_body_origins();
         session
     }
 
@@ -4020,7 +4025,7 @@ impl Session {
         self.replacements = replacements;
         self.ids = ids;
         self.redo_watch = redo_watch;
-        self.note_redo_changes(&previous_doc, hidden);
+        self.note_redo_changes(&previous_doc, hidden, false);
         old
     }
 
@@ -5832,6 +5837,7 @@ impl Session {
             self.sketching_view = None;
         }
         self.release_left();
+        self.note_body_origins();
         self.refreshed_doc = (!self.model.is_stale()
             && !self.model.no_cache
             && self.model.primed_count() == 0
@@ -6238,8 +6244,32 @@ impl Session {
             self.body_name_passes += 1;
         }
         self.pin_body_names_pass();
+        if !self.model.state().origins_known() && self.doc.features.iter().any(|f| f.material.is_some()) {
+            // A model from before origins were saved can't say which pieces this material is of.
+            let kept = self.model.kept().map(|k| k.rebuilt());
+            self.rebuild_from_nothing(kept);
+        }
+        self.note_body_origins();
         self.note_copied_bodies();
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Note in the design which Frame Member or Endplate Connector each body comes from, as the model
+    /// has them ([`solidcraft_doc::Document::body_origins`]): a body's material is that step's by it.
+    pub(crate) fn note_body_origins(&mut self) {
+        if self.model.is_stale() {
+            return;
+        }
+        let origins = self.model.state().body_origins(&self.doc);
+        if origins == *self.doc.body_origins {
+            return;
+        }
+        // No result reads it, so none is evaluated again.
+        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        self.doc_mut().body_origins = Arc::new(origins);
+        if !self.model.is_shown_only() {
+            self.model.refingerprint_shared(&self.doc, keep);
+        }
     }
 
     /// The Extrudes, Patches and Extract Faces that count their bodies (no `Feature::names_by_pick`)
@@ -6595,8 +6625,9 @@ impl Session {
                 split_pins.push((f.id, names));
             }
             // What a cut decided the first time it split bodies, the piece that kept the name or
-            // the face order: it holds from now on (#29302). So does the piece picked by a point (#45358).
-            if (f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || solidcraft_doc::split_pick_unrecorded(f))
+            // the face order: it holds from now on (#29302). So does the side of a split's piece (#45358, #45528).
+            let side_told = || solidcraft_doc::split_side_unrecorded(f) && r.state.name_kept_by(f.id) != f.name_kept_by.as_deref();
+            if (f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || side_told())
                 && let Some(kept_by) = r.state.name_kept_by(f.id)
             {
                 piece_pins.push((f.id, kept_by.to_vec()));
@@ -7089,7 +7120,7 @@ impl Session {
             return false;
         }
         let before_ptr = Arc::as_ptr(&self.doc) as usize;
-        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        let mut keep = self.model.pinned_prefix(&self.doc, &[]);
         let refreshed_before = self.refreshed_doc.clone();
         let mut changed = false;
         for (id, sources) in candidates {
@@ -7138,6 +7169,12 @@ impl Session {
                 if !self.doc.triangle_edge_bodies.contains(&copy) && self.doc.triangle_edge_bodies.contains(&source) {
                     self.doc_mut().triangle_edge_bodies.insert(copy.clone());
                     changed = true;
+                }
+                // A copy whose name was stored is back, not new: its rule may have been taken off.
+                if !prev_names.contains(&copy) && cmd::take_plastic_rule(self, &copy, &source) {
+                    changed = true;
+                    // The rules are in the fingerprints of the plastic features, though none stands on the copy.
+                    keep = 0;
                 }
                 if self.doc.adds_mass(&copy) && !self.doc.adds_mass(&source) {
                     self.doc_mut().massless_bodies.insert(copy.clone());
@@ -7611,10 +7648,10 @@ impl Session {
         // A command refused or cancelled applies nothing: not what it found in rows either.
         let found = (self.row_checks.clone(), self.row_failures.clone());
         let replacements = self.replacements;
-        // Selected edges are followed through whatever this command does to the model. Not on a
+        // Selected faces and edges are followed through whatever this command does to the model. Not on a
         // copy: a plugin's own commands run on one, and the live session follows its whole run.
-        let edges_picked = !self.is_copy && self.selection.iter().any(|x| matches!(x, Sel::Edge { .. }));
-        let picked_on = edges_picked.then(|| self.world_state().ok()).flatten().map(|world| (world, cmd::edge_picks(self)));
+        let shapes_picked = !self.is_copy && self.selection.iter().any(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. }));
+        let picked_on = shapes_picked.then(|| self.world_state().ok()).flatten().map(|world| (world, cmd::shape_picks(self)));
         let mut out = if keeps { self.keeping_row_checks(switches, run) } else { run(self) };
         // Refused on bodies another build saved: tried once more on those this build makes (#33240).
         let refused = matches!(&out, Err(EngineError::Feature(_) | EngineError::RefusedFaces(_) | EngineError::Other(_)));
@@ -7631,7 +7668,7 @@ impl Session {
             (self.row_checks, self.row_failures) = found;
         }
         if let Some((before, picked)) = picked_on.filter(|_| out.is_ok()) {
-            cmd::follow_edge_picks(self, &before, &picked);
+            cmd::follow_picks(self, &before, &picked);
         }
         out
     }
@@ -8202,6 +8239,7 @@ impl Session {
                     };
                     self.plugin_state.own_undo_applied = false;
                     let drawing_step = saves && before.part.is_some();
+                    let model_step = (saves || spec.undoable) && before.part.is_none();
                     if saves {
                         // An operation for usage statistics: the action that made this undo step
                         // (`usage`). A drag's frames make none until it ends; replays make none.
@@ -8304,6 +8342,19 @@ impl Session {
                         if !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
                             cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));
                         }
+                        // A drawing's dimensions, balloons and hidden parts follow a part moved into
+                        // another component and a body moved to another part (#41888), in the same
+                        // step. Undo and redo have done so already (`go_to`).
+                        if self.replacements == replacements && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                            let followed = self.doc.drawings_following_moves(&previous_doc);
+                            if !followed.is_empty() {
+                                let unfollowed = self.doc.clone();
+                                for drawing in followed {
+                                    self.doc_mut().put_drawing(drawing);
+                                }
+                                self.refresh_render(&unfollowed);
+                            }
+                        }
                         self.pin_body_names();
                         // Undo takes the mark back with the command that set it, and so does Cancel Sketch.
                         // Hiding a body leaves the design alone.
@@ -8372,7 +8423,7 @@ impl Session {
                                 cmd::append_reply_warning(&mut v, &note);
                             }
                         }
-                        self.note_redo_changes(&previous_doc, hidden);
+                        self.note_redo_changes(&previous_doc, hidden, model_step);
                     }
                 } else if sectioned && spec.undoable {
                     let part = before.part;
@@ -9560,6 +9611,16 @@ impl Session {
                 }
             }
         }
+        // ...and notes the pieces of a joined Pattern it takes past the marker (#40123).
+        if expected.features.len() == source.doc.features.len() {
+            for (i, s) in source.doc.features.iter().enumerate() {
+                if expected.features.get(i).is_some_and(|e| e.id == s.id && e.inactive_pattern_pieces != s.inactive_pattern_pieces)
+                    && let Some(e) = expected.features.get_mut(i)
+                {
+                    e.inactive_pattern_pieces.clone_from(&s.inactive_pattern_pieces);
+                }
+            }
+        }
         // ...and, in an older design, marks the features that name their bodies by pick from then on
         // ([`Self::to_name_by_pick`]). The commands run here mark them again.
         for (e, s) in expected.features.iter_mut().zip(&source.doc.features) {
@@ -10259,7 +10320,11 @@ impl Session {
     /// Drawing undo/redo and lifecycle commands cannot be classified by their
     /// generic CommandSpec part, so inspect the actual drawing/model delta.
     /// Visibility belongs to the model history even when the document is unchanged.
-    fn note_redo_changes(&mut self, previous: &Document, hidden: bool) {
+    ///
+    /// A step of the model's (`model_step`) can rewrite a drawing that is still there: its references follow
+    /// what the step moved or renamed. That is no edit of the drawing, whose own history goes on over it, as it
+    /// does when the command runs in the session itself.
+    fn note_redo_changes(&mut self, previous: &Document, hidden: bool, model_step: bool) {
         let Some(watch) = &mut self.redo_watch else { return };
         let model_changed = watch.get(&None) == Some(&false)
             && (hidden
@@ -10271,7 +10336,7 @@ impl Session {
                 *touched = match part {
                     None => model_changed,
                     Some(id) => match (self.doc.drawing(*id), previous.drawing(*id)) {
-                        (Some(after), Some(before)) => !Arc::ptr_eq(after, before),
+                        (Some(after), Some(before)) => !model_step && !Arc::ptr_eq(after, before),
                         (None, None) => false,
                         _ => true,
                     },
@@ -11495,6 +11560,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         beads_rebuilt,
         copied_bodies: _,
+        body_origins: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,
