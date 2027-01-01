@@ -512,13 +512,18 @@ fn bored_out(q: f64, c: f64, beside: f64) -> f64 {
     (0..steps).map(strip).sum()
 }
 
-/// The names of the faces on a ball, each once.
+/// The names of the faces on a ball, each once: a face that the ball's seam parts once more has a
+/// number behind its name in each part.
 fn dome_names(s: &Session) -> std::collections::BTreeSet<String> {
     use solidcraft_doc::kernel::{FaceSurface, FaceSurfaceKind, face_surface_kind};
     let state = s.model.state();
     let names = solidcraft_doc::naming::face_names(&state.bodies[0]);
     let on_ball = |f: &usize| matches!(face_surface_kind(&state.bodies[0].body, *f), FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }));
-    (0..names.len()).filter(on_ball).map(|f| names[f].clone()).collect()
+    let of_the_whole = |name: &str| match name.rsplit_once('#') {
+        Some((whole, part)) if part.parse::<usize>().is_ok() => whole.to_owned(),
+        _ => name.to_owned(),
+    };
+    (0..names.len()).filter(on_ball).map(|f| of_the_whole(&names[f])).collect()
 }
 
 /// Pins of radius 4 closed by a half ball, with a hole across their side and the dome split beside

@@ -6855,11 +6855,11 @@ fn taking_rims_whole(
 
 /// [`shell_trying_splits`], with the rims of open domes taken as the kernel says.
 ///
-/// (not upstream, solidcraft#46240) The cavity of an inward shell open at pieces of one surface is
-/// made of the body with those made one face first, so that its seams are turned clear as on a body
-/// never split. Turned on the pieces, they come to stand elsewhere, and the joined face could be
-/// refused. It is taken from the body as given, which keeps its split. Where that is refused the
-/// shell is made as before.
+/// (not upstream, solidcraft#46240) Where an inward shell open at pieces of one surface is refused,
+/// its cavity is made of the body with those made one face first, so that its seams are turned
+/// clear as on a body never split. Turned on the pieces, they come to stand elsewhere, and the
+/// joined face can be refused. The cavity is taken from the body as given, which keeps its split.
+/// Only then are the pieces taken apart, which can leave out the rim of a dome.
 ///
 /// # Errors
 ///
@@ -6870,18 +6870,6 @@ fn shell_joined_or_apart(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    if let Some((whole, open)) = with_open_pieces_joined(kernel, original, options, faces)? {
-        match shell_trying_clearances(
-            kernel,
-            &whole,
-            options,
-            &open,
-            OpenSplits::Of(original, faces),
-        ) {
-            Err(e) if !e.is_cancelled() => {}
-            r => return r,
-        }
-    }
     let refused =
         match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
             Err(e) if !e.is_cancelled() => e,
@@ -6895,6 +6883,13 @@ fn shell_joined_or_apart(
         Err(e) if e.is_cancelled() => return Err(e),
         // where even finding them fails, it fails the join too
         Ok(true) | Err(_) => {}
+    }
+    if let Some((whole, open)) = with_open_pieces_joined(kernel, original, options, faces)? {
+        let of_whole = OpenSplits::Of(original, faces);
+        match shell_trying_clearances(kernel, &whole, options, &open, of_whole) {
+            Err(e) if !e.is_cancelled() => {}
+            r => return r,
+        }
     }
     match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
         Err(e) if !e.is_cancelled() => Err(refused),
