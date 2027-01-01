@@ -1,1 +1,0 @@
-offset: two rounds that a face move puts back across a slight turn (0.05 to 0.1 degrees) between two walls on one plane meet in a mitre, as in the fillet, where that corner was refused (#43355)

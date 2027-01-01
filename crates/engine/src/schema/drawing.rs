@@ -194,6 +194,10 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// Whether a dimension writes the unit after its length, as `80 mm`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub show_units: Option<bool>,
     /// The second unit its dimensions' lengths show (#22084), or `null` for none.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<SecondUnitParam>")]

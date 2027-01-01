@@ -186,7 +186,7 @@ fn start_read(app: &mut SolveApp, command: &str, path: String, destination: Dest
         let (tx, done) = std::sync::mpsc::channel();
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
-        let worker = std::thread::Builder::new().name("drawing bounds".into()).spawn(move || {
+        let worker = solidcraft_engine::kernel::kernel_thread("drawing bounds").spawn(move || {
             let r = solidcraft_engine::doc::progress::watch(watching, || copy.execute("sketch.drawing_bounds", &given));
             let _ = tx.send(r.map_err(|e| e.to_string()));
         });
@@ -374,7 +374,7 @@ fn remeasure(app: &mut SolveApp, p: &mut Place) {
         let mut copy = app.session.scratch();
         let asked = given.clone();
         let (tx, done) = std::sync::mpsc::channel();
-        let worker = std::thread::Builder::new().name("drawing bounds".into()).spawn(move || {
+        let worker = solidcraft_engine::kernel::kernel_thread("drawing bounds").spawn(move || {
             let _ = tx.send(copy.execute("sketch.drawing_bounds", &asked).map_err(|e| e.to_string()));
         });
         if worker.is_ok() {

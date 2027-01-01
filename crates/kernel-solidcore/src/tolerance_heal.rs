@@ -88,10 +88,27 @@ pub(crate) fn heal_ahead_unless(body: &Body, unneeded: Option<&solidcore_ops::ca
     if unneeded.is_some_and(solidcore_ops::cancel::CancelToken::is_cancelled) {
         return None;
     }
-    let form = body.ops_body()?;
+    let form = match body.ops_body_as_read()? {
+        Ok(form) => form,
+        Err(e) => return Some(OpsHeal(Err(e))),
+    };
     let (ops, order) = &*form;
     let heal = || solidcore_ops::heal::heal_tolerance_defects_beside(ops, order, join_unless(unneeded));
     Some(OpsHeal(match stop_also(unneeded) {
+        Some(token) => solidcore_ops::cancel::within(&token, heal),
+        None => heal(),
+    }))
+}
+
+/// [`heal_ahead`], stopped once it makes more changes than `most`, which its caller would not take.
+fn heal_within(body: &Body, most: solidcore_ops::heal::Most) -> Option<OpsHeal> {
+    let form = match body.ops_body_as_read()? {
+        Ok(form) => form,
+        Err(e) => return Some(OpsHeal(Err(e))),
+    };
+    let (ops, order) = &*form;
+    let heal = || solidcore_ops::heal::heal_tolerance_defects_within(ops, order, most);
+    Some(OpsHeal(match stop_also(None) {
         Some(token) => solidcore_ops::cancel::within(&token, heal),
         None => heal(),
     }))
@@ -107,8 +124,9 @@ fn stop_also(also: Option<&solidcore_ops::cancel::CancelToken>) -> Option<solidc
 }
 
 /// [`heal_given_check`], taking solidcore-ops' heal of the body's form from `ahead` where the
-/// caller ran it ([`heal_ahead`]): it is a function of the form alone, which nothing writes
-/// between, so the heal decides as it would have.
+/// caller ran it ([`heal_ahead`]): it is a function of the record alone, as it runs on a form of its
+/// own as the record gives it ([`Body::ops_body_as_read`]), whatever was asked of the body's shared
+/// form meanwhile (#45447), so the heal decides as it would have.
 pub(crate) fn heal_given_check_ahead(
     body: &Body,
     own: Option<&CheckFailure>,
@@ -120,7 +138,7 @@ pub(crate) fn heal_given_check_ahead(
     if let Some(heal) = crate::validation::tried(body).tolerance.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again();
     }
-    let healed = tolerance_heal_of(body, own, ahead, cusps);
+    let healed = tolerance_heal_of(body, own, ahead, None, cusps);
     if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.tolerance = Some(crate::validation::Heal { untaken, on }));
@@ -128,16 +146,17 @@ pub(crate) fn heal_given_check_ahead(
     healed
 }
 
-/// [`heal_given_check`], run.
+/// [`heal_given_check`], run: with `most`, `None` also where the heal makes more changes than that.
 fn tolerance_heal_of(
     body: &Body,
     own: Option<&CheckFailure>,
     ahead: Option<OpsHeal>,
+    most: Option<solidcore_ops::heal::Most>,
     cusps: &mut Option<OpsCusps>,
 ) -> Result<Option<(Body, ToleranceHeal)>> {
     // a caller that ran the heal beside its check has a core free for the cusp heal too
     let beside = ahead.is_some();
-    let Some(OpsHeal(healed)) = ahead.or_else(|| heal_ahead(body)) else {
+    let Some(OpsHeal(healed)) = ahead.or_else(|| most.map_or_else(|| heal_ahead(body), |most| heal_within(body, most))) else {
         return Ok(None);
     };
     let (healed, report) = healed.map_err(|e| match e {
@@ -293,7 +312,11 @@ pub(crate) fn heal_narrow_sides(body: &Body, own: &CheckFailure) -> Result<Optio
     let (ops, order) = &*form;
     let widened = stoppable(|| solidcore_ops::narrow_sides::widened(body.record(), ops, order, &too_short(own), MOST_AT_A_NARROW_SIDE))?;
     let Some((record, sides)) = widened else { return Ok(None) };
-    let Some((healed, heal)) = heal_widened(body, record)? else { return Ok(None) };
+    let wide = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
+    // Two edges of each side squeezed and the side collapsed: a heal that does more is refused below,
+    // so it stops there. A large part with many defects of its own waited for all of it (#43399).
+    let most = solidcore_ops::heal::Most { squeezed: 2 * sides.len(), collapsed: sides.len() };
+    let Some((healed, heal)) = tolerance_heal_of(&wide, None, None, Some(most), &mut None)? else { return Ok(None) };
     let gone: Vec<usize> = (0..body.face_count()).filter(|f| !heal.face_source.contains(f)).collect();
     // (a hairpin folded or a piece cut out is an edit the heal of `body` itself did not keep)
     let more = heal.squeezed_edges > 2 * sides.len() || heal.folded_hairpins > 0 || heal.cut_pieces > 0;
@@ -1077,6 +1100,35 @@ mod tests {
         assert!(!part.ops_settled());
         assert!(heal_ahead_unless(&part, Some(&solidcore_ops::cancel::CancelToken::new())).is_some());
         assert!(part.ops_settled());
+    }
+
+    /// A heal starts from the part as it was read, though a question asked before made trims on the
+    /// shared form and raised an edge tolerance with them (#45447). This part has all its trims, so
+    /// the test raises the edge itself.
+    #[test]
+    fn a_heal_starts_from_the_part_as_read_after_a_question_raised_a_tolerance() {
+        use solidcore_record::brep::{Brep, Curve};
+        let part = || crate::step_in::tests::hair_step_body(3e-4, 1e-3);
+        let healed = |heal: Option<OpsHeal>| heal.expect("the part has a form").0.unwrap().0.expect("healed").record;
+        let tolerances = |r: &Brep| r.edges.iter().map(|e| e.tolerance).chain(r.vertices.iter().map(|v| v.tolerance)).collect::<Vec<_>>();
+        let read = healed(heal_ahead(&part()));
+        assert_eq!((part().face_count(), read.faces.len()), (8, 7), "the riser is healed away");
+
+        let asked = part();
+        let form = asked.ops_body().unwrap();
+        let on_the_bottom = |c: &Curve| matches!(c, Curve::Line { start, end } if start[2].abs() < 1e-6 && end[2].abs() < 1e-6);
+        let edge = form.1.edges[asked.record().edges.iter().position(|e| on_the_bottom(&e.curve)).unwrap()];
+        form.0.lock().edge_mut(edge).unwrap().tolerance = 2e-3;
+        let (carried, _) = solidcore_ops::heal::heal_tolerance_defects(&form.0, &form.1).unwrap();
+        assert_ne!(tolerances(&carried.expect("healed").record), tolerances(&read), "a heal of the shared form carries the raise on");
+
+        let most = solidcore_ops::heal::Most { squeezed: 2, collapsed: 1 };
+        for record in [healed(heal_ahead(&asked)), healed(heal_within(&asked, most))] {
+            assert_eq!(tolerances(&record), tolerances(&read));
+            assert_eq!(record, read);
+        }
+        assert!(std::sync::Arc::ptr_eq(&form, &asked.ops_body().unwrap()), "the heal's own form is not kept");
+        assert_eq!(form.0.lock().edge(edge).unwrap().tolerance, 2e-3, "the heal leaves the shared form as it is");
     }
 
     fn failed(tests: &[(&str, usize)]) -> CheckFailure {

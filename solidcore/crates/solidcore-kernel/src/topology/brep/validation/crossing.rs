@@ -38,6 +38,9 @@
 //!
 //! [`faces_through_others`] asks the same of a few faces, sheets included: it intersects them with
 //! the rest of the body face by face, so it also finds a crossing that no edge runs through.
+//!
+//! [`first_self_crossing`] also looks within each face for a transverse intersection of two
+//! different parts of its surface, keeping both parameter points inside the face's trims.
 
 use std::cell::Cell;
 
@@ -66,6 +69,145 @@ pub const MIN_CROSSING_ANGLE_DEG: f64 = 2.0;
 /// The sine of [`MIN_CROSSING_ANGLE_DEG`].
 pub(super) fn min_crossing_sin() -> f64 {
     crate::math::det::sin(MIN_CROSSING_ANGLE_DEG.to_radians())
+}
+
+/// One half of a UV trim leaving a loop contact. The two halves of a visit
+/// can belong to different edge uses at a vertex.
+#[derive(Clone, Copy)]
+pub(in crate::topology) struct TrimBranch<'a> {
+    curve: &'a Curve,
+    at: f64,
+    forward: bool,
+    pub(in crate::topology) tangent: Vec3,
+}
+
+impl<'a> TrimBranch<'a> {
+    pub(in crate::topology) fn new(
+        k: &Kernel,
+        curve: &'a Curve,
+        at: f64,
+        forward: bool,
+    ) -> Result<Option<Self>> {
+        // Side::Left (true) starts the span here, Side::Right ends it.
+        let eval = curve.evaluate(k, at, 1, forward, false)?;
+        Ok(eval.get(1).and_then(|v| v.unitize().ok()).map(|v| Self {
+            curve,
+            at,
+            forward,
+            tangent: if forward { v } else { -v },
+        }))
+    }
+}
+
+/// At a shallow contact a small error along the curves can make even a
+/// double root look transverse. Compare the actual trims on each side.
+/// Return None for corners and transverse contacts, where the one-sided
+/// tangent rays already give the cyclic order.
+pub(in crate::topology) fn shallow_crossing(
+    k: &Kernel,
+    [a, b]: [TrimBranch<'_>; 2],
+    [mut c, mut d]: [TrimBranch<'_>; 2],
+    tol: f64,
+) -> Result<Option<bool>> {
+    let smooth = |u: Vec3, v: Vec3| (u + v).length() <= crate::math::EFF_ZERO_SQRT;
+    if !smooth(a.tangent, b.tangent)
+        || !smooth(c.tangent, d.tangent)
+        || a.tangent.cross(c.tangent).z.abs() > min_crossing_sin()
+    {
+        return Ok(None);
+    }
+    if a.tangent.dot(c.tangent) < 0.0 {
+        std::mem::swap(&mut c, &mut d);
+    }
+    // Both comparisons look outwards. The reference direction reverses
+    // between them, so equal nonzero signs mean the trims exchanged sides.
+    // If either side cannot separate before ending, leave the decision to
+    // the one-sided tangent test.
+    let (Some(left), Some(right)) = (departure_side(k, a, c, tol)?, departure_side(k, b, d, tol)?)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(left == right))
+}
+
+/// Take equal chord lengths, independent of parameter speed. Use the first
+/// separation outside the intersection tolerance on this side. If a branch
+/// ends before the next step, test once more at the nearer end before
+/// giving up.
+fn departure_side(
+    k: &Kernel,
+    a: TrimBranch<'_>,
+    b: TrimBranch<'_>,
+    tol: f64,
+) -> Result<Option<bool>> {
+    use crate::curve::curve::p2::euclidian_step_off;
+    let p = a.curve.evaluate_point(k, a.at)?;
+    let q = b.curve.evaluate_point(k, b.at)?;
+    let step = |branch: TrimBranch<'_>, r: f64| -> Result<Option<Point3>> {
+        let span = branch.curve.natural_interval();
+        let found = euclidian_step_off(
+            k,
+            branch.curve,
+            &span,
+            branch.at,
+            branch.forward,
+            r,
+            crate::math::EFF_ZERO_SQRT,
+        )?;
+        if !found.converged {
+            return Ok(None);
+        }
+        Ok(Some(branch.curve.evaluate_point(k, found.end_param)?))
+    };
+    let end_point = |branch: TrimBranch<'_>| -> Result<Point3> {
+        let span = branch.curve.natural_interval();
+        let end_t = if branch.forward {
+            span.max()
+        } else {
+            span.min()
+        };
+        branch.curve.evaluate_point(k, end_t)
+    };
+    let judge = |x: Point3, y: Point3| -> Option<Option<bool>> {
+        let axis = (x - p) + (y - q);
+        if axis.dot(a.tangent) <= 0.0 || axis.dot(b.tangent) <= 0.0 {
+            return None;
+        }
+        let side = axis.cross(y - x).z;
+        if side.abs() > tol * axis.length() {
+            return Some(Some(side > 0.0));
+        }
+        Some(None)
+    };
+    let mut prev_radius = 0.0;
+    let mut radius = 2.0 * tol.max(crate::math::EFF_ZERO);
+    // Cover up to 2^32 tolerance lengths, with bounded work for overlaps.
+    for _ in 0..32 {
+        let (Some(x), Some(y)) = (step(a, radius)?, step(b, radius)?) else {
+            let ea = end_point(a)?;
+            let eb = end_point(b)?;
+            let (da, db) = (ea.distance(p), eb.distance(q));
+            let near = da.min(db);
+            if near > prev_radius && near < radius {
+                let x = if da <= db { Some(ea) } else { step(a, near)? };
+                let y = if db <= da { Some(eb) } else { step(b, near)? };
+                if let (Some(x), Some(y)) = (x, y) {
+                    if let Some(Some(side)) = judge(x, y) {
+                        return Ok(Some(side));
+                    }
+                }
+            }
+            break;
+        };
+        match judge(x, y) {
+            None => break,
+            Some(Some(side)) => return Ok(Some(side)),
+            Some(None) => {}
+        }
+        prev_radius = radius;
+        radius *= 2.0;
+    }
+    Ok(None)
 }
 
 /// A crossing found: an edge that runs through the inside of a face.
@@ -567,7 +709,15 @@ fn meeting_point(
         Err(_) => return Ok(None),
     };
     for curve in &curves {
-        let at = crossing_on(k, b, (f, g), curve, LOOKS, own_normal_inside)?;
+        let at = crossing_on(
+            k,
+            b,
+            (f, g),
+            curve,
+            LOOKS,
+            min_crossing_sin(),
+            own_normal_inside,
+        )?;
         if at.is_some() {
             return Ok(at);
         }
@@ -741,6 +891,188 @@ const CURVE_POINTS: [f64; 3] = [0.5, 0.21, 0.83];
 ///
 /// A cancellation; those of reading the topology and of copying the body; a face not of `b`.
 pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<FacesThrough> {
+    faces_through_others_at_sine(k, b, faces, min_crossing_sin())
+}
+
+/// A transverse crossing of a finished loft, including a wall through its own cap or itself.
+/// Unlike the diagnostic query's two-degree threshold, any turn above the kernel's angular
+/// zero counts: a strength just above the cap-crossing limit must not get a two-degree grace.
+/// This searches for witnesses on the exact trimmed surfaces, never on a mesh or cutting grid.
+/// No witness is not a certificate of disjointness; unread intersections remain undecided.
+///
+/// A wall that comes through its cap on one side only crosses it in an arc that begins and ends
+/// on the edge the two share, where intersecting the faces need not give the arc apart from that
+/// edge. So each curved wall is also asked line by line where it meets a flat cap
+/// ([`wall_through_cap`]).
+///
+/// # Errors
+///
+/// Cancellation, topology or copying failures, as in [`faces_through_others`].
+pub fn first_loft_crossing(k: &Kernel, b: &Brep) -> Result<Option<FaceCrossing>> {
+    let found = faces_through_others_at_sine(k, b, b.face_list(), crate::math::EFF_ZERO_RAD)?;
+    if let Some(crossing) = found.crossings.into_iter().next() {
+        return Ok(Some(crossing));
+    }
+    if let Some(crossing) = first_wall_through_cap(k, b, crate::math::EFF_ZERO_RAD)? {
+        return Ok(Some(crossing));
+    }
+    first_self_crossing(k, b, b.face_list())
+}
+
+/// The first point at which a curved face of `b` passes through a planar one, by
+/// [`wall_through_cap`] for each pair whose boxes do not settle it.
+fn first_wall_through_cap(k: &Kernel, b: &Brep, minimum_sine: f64) -> Result<Option<FaceCrossing>> {
+    let (mut caps, mut walls) = (Vec::new(), Vec::new());
+    for &f in b.face_list() {
+        let bbox = face_box(k, b, f)?;
+        match face_plane(b, f)? {
+            Some(plane) => caps.push((f, bbox, plane)),
+            None => walls.push((f, bbox)),
+        }
+    }
+    let mut copy: Option<Brep> = None;
+    for (wall, wall_box) in &walls {
+        for (cap, cap_box, plane) in &caps {
+            let reach = 4.0 * fp2::tolerance(b, *wall)?.max(fp2::tolerance(b, *cap)?);
+            if let (Some(x), Some(y)) = (wall_box, cap_box) {
+                if x.are_disjoint(y, reach) || on_one_side(Some(plane), x, reach) {
+                    continue;
+                }
+            }
+            let copy = match &mut copy {
+                Some(c) => c,
+                None => copy.insert(b.clone_for_trial_keeping_definitions()?),
+            };
+            if let Some(at) = wall_through_cap(k, copy, *wall, (*cap, *plane), minimum_sine)? {
+                return Ok(Some(FaceCrossing {
+                    face: *wall,
+                    through: *cap,
+                    at,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The steps the lines of [`wall_through_cap`] divide a wall into.
+const WALL_LINES: u32 = 32;
+
+/// A point where face `wall` passes through the planar face `cap`, inside both: the wall's own
+/// parameter lines, exact curves on it, are intersected with the cap, evenly spaced both ways
+/// and then closer about the line that reaches farthest to each side of the cap's plane. Two
+/// faces that share an edge meet along it as well, and a line crosses that edge at its end,
+/// apart from where it comes through the cap.
+fn wall_through_cap(
+    k: &Kernel,
+    b: &mut Brep,
+    wall: FaceId,
+    (cap, plane): (FaceId, (Point3, Vec3)),
+    minimum_sine: f64,
+) -> Result<Option<Point3>> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let domain = fp2::uv_domain(b, wall)?;
+    for way in [SurfParamType::U, SurfParamType::V] {
+        let across = match way {
+            SurfParamType::U => domain.u_interval(),
+            _ => domain.v_interval(),
+        };
+        let step = across.length() / f64::from(WALL_LINES);
+        let mut farthest = [(across.min(), 0.0_f64); 2];
+        for i in 0..=WALL_LINES {
+            let line = across.min() + step * f64::from(i);
+            let (at, reach) = line_through_cap(k, b, wall, (cap, plane), way, line, minimum_sine)?;
+            if at.is_some() {
+                return Ok(at);
+            }
+            for (best, reach) in farthest.iter_mut().zip(reach) {
+                if i == 0 || reach > best.1 {
+                    *best = (line, reach);
+                }
+            }
+        }
+        for (near, _) in farthest {
+            for i in 1..2 * WALL_LINES {
+                let line = near + step * (f64::from(i) / f64::from(WALL_LINES) - 1.0);
+                if i == WALL_LINES || line <= across.min() || line >= across.max() {
+                    continue;
+                }
+                let (at, _) = line_through_cap(k, b, wall, (cap, plane), way, line, minimum_sine)?;
+                if at.is_some() {
+                    return Ok(at);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Where the line of face `wall` at the fixed parameter `line` (of `way`) passes through the
+/// planar face `cap`, inside both, and how far it reaches to each side of the cap's plane at a
+/// few points between its ends. The reach only says where to look closer; it decides nothing.
+/// A line that cannot be read gives no point.
+fn line_through_cap(
+    k: &Kernel,
+    b: &mut Brep,
+    wall: FaceId,
+    (cap, (origin, normal)): (FaceId, (Point3, Vec3)),
+    way: crate::nurbs::b_spline_surface::SurfParamType,
+    line: f64,
+    minimum_sine: f64,
+) -> Result<(Option<Point3>, [f64; 2])> {
+    const PARTS: u32 = 9;
+    k.check_cancelled(OP)?;
+    let mut reach = [f64::NEG_INFINITY; 2];
+    let tol = fp2::tolerance(b, wall)?.max(fp2::tolerance(b, cap)?);
+    let domain = fp2::uv_domain(b, wall)?;
+    let made = match fp2::surface(b, wall)? {
+        Some(s) => s.create_iso_parametric_curve(k, way, line, 0.0, Some(&domain), false),
+        None => return Ok((None, reach)),
+    };
+    let curve = match made {
+        Ok(made) => made.curve,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok((None, reach)),
+    };
+    let along = curve.natural_interval();
+    for i in 1..PARTS {
+        let t = along.min() + along.length() * f64::from(i) / f64::from(PARTS);
+        if let Some(&p) = curve.evaluate(k, t, 0, false, false)?.first() {
+            let height = (p - origin).dot(normal);
+            reach = [reach[0].max(height), reach[1].max(-height)];
+        }
+    }
+    // A line in the cap's plane (its own rim, or a section level with it) touches the cap.
+    if reach.iter().all(|r| *r <= tol) {
+        return Ok((None, reach));
+    }
+    let hits = match crate::intersect::api_intersectors::intersect_curve_face_within(
+        k, &curve, b, cap, tol,
+    ) {
+        Ok(hits) => hits.points,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok((None, reach)),
+    };
+    for at in hits {
+        let (Some(n), Some(m)) = (
+            own_normal_inside(k, b, cap, at)?,
+            own_normal_inside(k, b, wall, at)?,
+        ) else {
+            continue;
+        };
+        if n.cross(m).length() > minimum_sine {
+            return Ok((Some(at), reach));
+        }
+    }
+    Ok((None, reach))
+}
+
+fn faces_through_others_at_sine(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    minimum_sine: f64,
+) -> Result<FacesThrough> {
     let mut out = FacesThrough::default();
     let mut all = Vec::new();
     for &f in b.face_list() {
@@ -774,7 +1106,7 @@ pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Fa
                 None => copy.insert(b.clone_for_trial_keeping_definitions()?),
             };
             let tol = tol.max(fp2::tolerance(b, *g)?);
-            match pair_crossings(k, copy, [f, *g], tol) {
+            match pair_crossings(k, copy, [f, *g], tol, minimum_sine) {
                 Ok(points) => out
                     .crossings
                     .extend(points.into_iter().map(|at| FaceCrossing {
@@ -790,6 +1122,148 @@ pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Fa
     Ok(out)
 }
 
+/// A transverse crossing within one of `faces`: two parameter points inside the same trimmed
+/// face with the same position and different tangent planes. The returned crossing names that
+/// face twice. Nothing is written on `b`.
+///
+/// This is a positive witness search, not a certificate that a face is free of intersections.
+/// The surface intersector searches for crossing curves; its paired UV curves seed a local
+/// root solve. Only a root inside both trims with transverse normals is reported. The trivial
+/// equal-parameter solution, a closed surface's seam, and tangent contact are not crossings.
+/// The absence of a witness, including an intersection curve whose tested points fall outside
+/// the trims, establishes nothing about the untested parts of the face.
+///
+/// # Errors
+///
+/// Cancellation, topology or copying failures. A failed surface intersection, refinement or
+/// trim classification gives no witness, never a crossing or a certificate of no crossing.
+pub fn first_self_crossing(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Option<FaceCrossing>> {
+    use crate::intersect::surface_intersector::p5::do_intersection;
+    use crate::surface::surface::p2::TsectCurveType;
+
+    let mut copy: Option<Brep> = None;
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        // A plane has a unique point at each pair of parameters and cannot cross itself.
+        if face_plane(b, f)?.is_some() {
+            continue;
+        }
+        let Some(surface) = fp2::surface(b, f)? else {
+            continue;
+        };
+        let mut surface = surface.clone_for_evaluation_keeping_definition()?;
+        // The copy is searched untrimmed, over the face's domain, so it belongs to no face: a
+        // surface that names one needs that face's trims in the intersector, which stops without
+        // them. `self_crossing_on` asks the face itself about each point.
+        surface.set_owner(None);
+        let domain = fp2::uv_domain(b, f)?;
+        let tol = fp2::tolerance(b, f)?;
+        // Both arguments must be the same surface object: pointer equality enables the
+        // intersector's self-intersection mode, which removes the surface's own closure.
+        let met = match do_intersection(
+            k,
+            &surface,
+            &domain,
+            &surface,
+            &domain,
+            [false, false],
+            Some(tol),
+            Some(MIN_CROSSING_ANGLE_DEG.to_radians()),
+        ) {
+            Ok(met) => met,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        for (i, curve) in met.curves_3d.iter().enumerate() {
+            if !matches!(
+                met.curve_types.get(i),
+                Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
+            ) {
+                continue;
+            }
+            let (Some(a), Some(c)) = (
+                met.surface1_uv_curves.get(i).and_then(Option::as_ref),
+                met.surface2_uv_curves.get(i).and_then(Option::as_ref),
+            ) else {
+                continue;
+            };
+            let copy = match &mut copy {
+                Some(c) => c,
+                None => copy.insert(b.clone_for_trial_keeping_definitions()?),
+            };
+            match self_crossing_on(k, copy, f, &surface, &domain, [a, c], curve, tol) {
+                Ok(Some(at)) => {
+                    return Ok(Some(FaceCrossing {
+                        face: f,
+                        through: f,
+                        at,
+                    }))
+                }
+                Err(e) if e.is_cancelled() => return Err(e),
+                Ok(None) | Err(_) => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Refine the two UV preimages of an intersection curve and retain an interior transverse root.
+fn self_crossing_on(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    surface: &crate::surface::surface::Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    uv_curves: [&Curve; 2],
+    curve: &Curve,
+    tol: f64,
+) -> Result<Option<Point3>> {
+    use crate::geom::vector2d::Point2;
+    use crate::query::api_queries::face_classify_uv;
+    use crate::surface::surface::p11::LocalSurfaceIntersectOptions;
+
+    let interval = curve.natural_interval();
+    for part in CURVE_POINTS {
+        k.check_cancelled(OP)?;
+        let t = interval.evaluate(part);
+        let [a, c] = uv_curves;
+        let (a, c) = (a.evaluate_point(k, t)?, c.evaluate_point(k, t)?);
+        let Some(root) = surface.local_surface_intersect(
+            k,
+            domain,
+            surface,
+            domain,
+            tol,
+            Point2::new(a.x, a.y),
+            Point2::new(c.x, c.y),
+            &LocalSurfaceIntersectOptions::default(),
+        )?
+        else {
+            continue;
+        };
+        if !(0.0..=tol).contains(&root.deviation)
+            || !domain.contains_point(root.uv, 0.0)
+            || !domain.contains_point(root.other_uv, 0.0)
+            || face_classify_uv(k, b, f, root.uv)? != PointClassType::Face
+            || face_classify_uv(k, b, f, root.other_uv)? != PointClassType::Face
+        {
+            continue;
+        }
+        let n = surface.evaluate_normal(k, root.uv, Side::Left, Side::Left)?;
+        let m = surface.evaluate_normal(k, root.other_uv, Side::Left, Side::Left)?;
+        let (nl, ml) = (n.length(), m.length());
+        if nl > 0.0
+            && ml > 0.0
+            && nl.is_finite()
+            && ml.is_finite()
+            && (n / nl).cross(m / ml).length() > crate::math::EFF_ZERO_RAD
+        {
+            return surface.evaluate_point(k, root.uv).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 /// Whether box `x` stays on one side of `plane`, but for `reach`: what it holds may touch a face
 /// in the plane, and does not pass through it.
 fn on_one_side(plane: Option<&(Point3, Vec3)>, x: &Extent3d, reach: f64) -> bool {
@@ -800,7 +1274,13 @@ fn on_one_side(plane: Option<&(Point3, Vec3)>, x: &Extent3d, reach: f64) -> bool
 }
 
 /// A point of each curve in which faces `pair` of `b` cross.
-fn pair_crossings(k: &Kernel, b: &mut Brep, pair: [FaceId; 2], tol: f64) -> Result<Vec<Point3>> {
+fn pair_crossings(
+    k: &Kernel,
+    b: &mut Brep,
+    pair: [FaceId; 2],
+    tol: f64,
+    minimum_sine: f64,
+) -> Result<Vec<Point3>> {
     use crate::intersect::api_intersectors::{intersect_faces, FaceBodies};
     let [f, g] = pair;
     let curves = match intersect_faces(k, FaceBodies::One(b), f, g, false) {
@@ -823,6 +1303,7 @@ fn pair_crossings(k: &Kernel, b: &mut Brep, pair: [FaceId; 2], tol: f64) -> Resu
             (f, g),
             curve,
             CURVE_POINTS,
+            minimum_sine,
             |k, b, f, p| normal_inside(k, b, f, p, tol),
         )?);
     }
@@ -830,7 +1311,7 @@ fn pair_crossings(k: &Kernel, b: &mut Brep, pair: [FaceId; 2], tol: f64) -> Resu
 }
 
 /// The first point at `parts` of `curve`, in which faces `f` and `g` of `b` meet, that `inside`
-/// finds in both, their normals there more than [`MIN_CROSSING_ANGLE_DEG`] apart: the faces cross
+/// finds in both, their normals there crossing by more than `minimum_sine`: the faces cross
 /// there. `inside` gives a face's unit normal at a point inside it.
 fn crossing_on(
     k: &Kernel,
@@ -838,6 +1319,7 @@ fn crossing_on(
     (f, g): (FaceId, FaceId),
     curve: &Curve,
     parts: [f64; 3],
+    minimum_sine: f64,
     inside: impl Fn(&Kernel, &mut Brep, FaceId, Point3) -> Result<Option<Vec3>>,
 ) -> Result<Option<Point3>> {
     let along = curve.natural_interval();
@@ -849,7 +1331,7 @@ fn crossing_on(
         let (Some(n), Some(m)) = (inside(k, b, f, p)?, inside(k, b, g, p)?) else {
             continue;
         };
-        if n.cross(m).length() > min_crossing_sin() {
+        if n.cross(m).length() > minimum_sine {
             return Ok(Some(p));
         }
     }
@@ -881,12 +1363,198 @@ fn normal_inside(
 
 #[cfg(test)]
 mod tests {
-    use super::{faces_run_into, faces_through_others, first_crossing};
+    use super::{faces_run_into, faces_through_others, first_crossing, first_self_crossing};
     use crate::boolean::apart::finish_side_by_side_tail;
     use crate::boolean::merge::p3::combine_brep;
     use crate::kernel::Kernel;
     use crate::math::Vec3;
     use crate::primitive::api_primitives::create_box;
+
+    /// The cubic ribbon (x, y, z) = (t^3 - t, t^2, 2v), -2 <= t <= 2 and
+    /// 0 <= v <= 1, crosses itself on x = 0, y = 1 at the two interior parameters
+    /// t = -1 and t = 1. Their tangents (2, -2) and (2, 2) are perpendicular.
+    /// With t = 4u - 2 its exact cubic Bezier controls are
+    /// (-6, 4), (26/3, -4/3), (-26/3, -4/3), (6, 4).
+    #[test]
+    fn a_face_crossing_itself_has_two_interior_parameter_points() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+
+        let rows = [
+            (-6.0, 4.0),
+            (26.0 / 3.0, -4.0 / 3.0),
+            (-26.0 / 3.0, -4.0 / 3.0),
+            (6.0, 4.0),
+        ]
+        .into_iter()
+        .map(|(x, y)| vec![CPoint::new(x, y, 0.0, 1.0), CPoint::new(x, y, 2.0, 1.0)])
+        .collect();
+        let net = NlSurface::new(
+            rows,
+            3,
+            1,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let keys = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &keys,
+        };
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face =
+            create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        let crossing = first_self_crossing(&k, &b, &[face])
+            .unwrap()
+            .expect("the two interior parts of the ribbon cross");
+        assert_eq!((crossing.face, crossing.through), (face, face));
+        assert!(crossing.at.x.abs() < 1e-6 && (crossing.at.y - 1.0).abs() < 1e-6);
+        assert!(crossing.at.z > 0.0 && crossing.at.z < 2.0);
+
+        let solid = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        assert_eq!(
+            first_self_crossing(&k, &solid, solid.face_list()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stopped_self_crossing_check_stays_stopped() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let stop = CancelToken::new();
+        stop.cancel();
+        k.set_cancel_token(stop);
+        assert!(first_self_crossing(&k, &b, b.face_list())
+            .unwrap_err()
+            .is_cancelled());
+    }
+
+    /// On y = x², a hit reported at x = 0.0001 misses the axis by only
+    /// 1e-8 but reads exactly the same slope as the crossing line y = 0.0002x.
+    #[test]
+    fn shallow_crossing_distinguishes_a_smooth_touch_from_a_side_change() {
+        use super::{shallow_crossing, TrimBranch};
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurveForm;
+        use crate::primitive::api_curves::{create_canonical_curve, CanonicalCurveParams};
+
+        let k = Kernel::default();
+        let graph = |a, b, c| {
+            Curve::from(
+                create_canonical_curve(&CanonicalCurveParams {
+                    points: &[
+                        Vec3::new(-1.0, a, 0.0),
+                        Vec3::new(0.0, b, 0.0),
+                        Vec3::new(1.0, c, 0.0),
+                    ],
+                    knots: &[-1.0, 1.0],
+                    knot_multiplicities: &[3, 3],
+                    weights: None,
+                    degree: 2,
+                    form: BSplineCurveForm::Unspecified,
+                })
+                .unwrap(),
+            )
+        };
+        let axis = graph(0.0, 0.0, 0.0);
+        let kiss = graph(1.0, -1.0, 1.0);
+        let line = graph(-0.0002, 0.0, 0.0002);
+        let check = |curve: &Curve, at, tol, crosses| {
+            let visit = |curve| {
+                [false, true]
+                    .map(|forward| TrimBranch::new(&k, curve, at, forward).unwrap().unwrap())
+            };
+            let a = visit(&axis);
+            let [c, d] = visit(curve);
+            for b in [[c, d], [d, c]] {
+                assert_eq!(shallow_crossing(&k, a, b, tol).unwrap(), Some(crosses));
+            }
+        };
+        for at in [-0.0001, 0.0, 0.0001] {
+            check(&kiss, at, 1e-6, false);
+            check(&line, at, 1e-6, true);
+        }
+        // Even an angle below the tangent comparison threshold can cross.
+        check(&graph(-5e-7, 0.0, 5e-7), 0.0, 1e-8, true);
+    }
+
+    /// A crossing branch that ends just past separation still reports a crossing,
+    /// and one too short to separate returns None instead of overruling the tangent test.
+    #[test]
+    fn shallow_crossing_does_not_clear_short_branches_that_end_early() {
+        use super::{shallow_crossing, TrimBranch};
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+
+        fn visit<'a>(k: &Kernel, curve: &'a Curve, at: f64) -> [TrimBranch<'a>; 2] {
+            [false, true].map(|forward| TrimBranch::new(k, curve, at, forward).unwrap().unwrap())
+        }
+
+        let k = Kernel::default();
+        let line = |x0, y0, x1, y1| {
+            Curve::from(
+                create_line_segment(Vec3::new(x0, y0, 0.0), Vec3::new(x1, y1, 0.0)).unwrap(),
+            )
+        };
+        let axis = line(-1.0, 0.0, 1.0, 0.0);
+        // Slope 1e-4 at tol = 1e-6 needs ~0.01 chord to exceed tol; 0.015 falls
+        // between doubling steps (0.008192 and 0.016384), so the endpoint check decides.
+        let ends_past = line(-1.0, -1e-4, 0.015, 1.5e-6);
+        let a = visit(&k, &axis, 0.5);
+        let b = visit(&k, &ends_past, 1.0 / 1.015);
+        assert_eq!(shallow_crossing(&k, a, b, 1e-6).unwrap(), Some(true));
+
+        // A very short segment spanning the crossing cannot separate past tol before ending;
+        // returning None lets the tangent test keep reporting the crossing.
+        let short_span = line(-0.005, -5e-7, 0.005, 5e-7);
+        let c = visit(&k, &short_span, 0.5);
+        assert_eq!(shallow_crossing(&k, a, c, 1e-6).unwrap(), None);
+    }
+
+    /// Opposite edges of the bow tie cross inside both trims, including
+    /// when the two diagonals are almost parallel.
+    #[test]
+    fn a_bow_tie_has_one_self_crossing_loop_even_at_a_shallow_angle() {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use crate::topology::face::assert_tests::self_crossing_loop_count;
+
+        let mut k = Kernel::default();
+        for h in [4.0, 0.001] {
+            // Unequal lobes give the planar face constructor a nonzero area normal.
+            let points = [(0., 0.), (10., h), (10., 0.), (0., 0.5 * h), (0., 0.)];
+            let curves: Vec<_> = points
+                .windows(2)
+                .map(|pair| {
+                    let point = |(x, y)| Vec3::new(x, y, 0.);
+                    Curve::from(create_line_segment(point(pair[0]), point(pair[1])).unwrap())
+                })
+                .collect();
+            let mut body = create_planar_faces(&mut k, &curves).unwrap();
+            let face = body.faces().ids().next().unwrap();
+            assert_eq!(self_crossing_loop_count(&k, &mut body, face).unwrap(), 1);
+        }
+    }
 
     /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
     /// at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5) (the quadratic
