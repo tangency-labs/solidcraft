@@ -30,13 +30,13 @@ const CLEAR_CONTRACT: TypedContract<RoleClearParams> = TypedContract::new();
 const LIST_CONTRACT: TypedContract<RoleListParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new(SET, "Set Function of Faces", crate::checked!("annotation.role.set", set))
+    CommandSpec::new(SET, "Set Face Function", crate::checked!("annotation.role.set", set))
         .icon("edit").contract(&SET_CONTRACT).output(output_schema_for::<RoleSetResult>)
         .params("role?: id of the function to change (without it a new one); set: {component? (default 0; a new one only), faces?: [faces], function?: support|centring|locating_pin|sliding_guide|press_fit|stop|seal|thread|bearing_seat|keyway|retaining_groove|free, with_compatible?: take the other pieces of a split plane or cylinder too, mates_with?: a face of another part, load?: rotating|stationary|unknown, fit?: {fit (\"\" takes it away), source?: chosen|required|supplier, why?}, budget_mm? (0 takes it away)}; dry_run? → the function, and compatible: other faces of the body that belong to them, such as the other half of a cut bore, that aren't part of it. Other faces keep the rest, the chosen fit too. Changes no annotation. One undo step if changed."),
-    CommandSpec::new(CLEAR, "Clear Function of Faces", crate::checked!("annotation.role.clear", clear))
+    CommandSpec::new(CLEAR, "Clear Face Function", crate::checked!("annotation.role.clear", clear))
         .icon("delete").doc_only().contract(&CLEAR_CONTRACT).output(output_schema_for::<RoleClearResult>)
         .params("role: id → removed, and kept: the annotations accepted from its suggestions, which stay. One undo step."),
-    CommandSpec::new(LIST, "List Functions of Faces", crate::checked!("annotation.role.list", list))
+    CommandSpec::new(LIST, "List Face Functions", crate::checked!("annotation.role.list", list))
         .icon("list").noundo().read_only().contract(&LIST_CONTRACT).output(output_schema_for::<RoleListResult>)
         .params("component?: id (default all) → roles: [{role, component, function, faces, status (ok|lost), why?, shape (flat|bore|shaft|other), mates_with?, load, fit?, budget_mm?, compatible, made: the annotations accepted from it that are still there}]. Read-only."),
 ];

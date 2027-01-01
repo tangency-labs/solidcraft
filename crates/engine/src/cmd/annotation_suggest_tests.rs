@@ -1,5 +1,6 @@
 use super::*;
 use solidcraft_derive::json;
+use solidcraft_doc::drawing::dimension::{ContactSurface, EdgePick};
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
@@ -518,6 +519,33 @@ fn a_function_follows_its_part_and_a_lost_face_is_said() {
     let cleared = run(&mut s, "annotation.role.clear", json!({"role": support}));
     assert_eq!((cleared["kept"].as_array().unwrap().len(), count(&s)), (1, (1, 0, 0)), "{cleared}");
     refused(&mut s, "annotation.role.clear", json!({"role": support}));
+}
+
+/// The face of another part a function works with is named, kept when the function changes, and
+/// saved. A point where the two parts touch is on both, so there the face is given by its index.
+#[test]
+fn a_mating_face_is_kept_with_its_function() {
+    let mut s = Session::default();
+    for (name, z) in [("Base", 0), ("Lid", 10)] {
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": name, "corner": [0, 0, z]}));
+    }
+    refused(&mut s, "annotation.role.set", json!({"set": {"faces": [[20, 10, 10]], "function": "support"}}));
+    let flat = |body: &str, z: f64| {
+        let doc = &s.doc;
+        let level = |i: &usize| {
+            let found = doc.face_reference(&s.model, &EdgePick::Index { body: body.into(), index: *i }, &[]).unwrap();
+            let surface = doc.contact_face(&s.model, &found).unwrap().surface;
+            matches!(surface, ContactSurface::Flat { point, normal } if (point.z - z).abs() < 1e-9 && normal.z.abs() > 0.9)
+        };
+        json!({"body": body, "index": (0..6).find(level).unwrap()})
+    };
+    let (top, under) = (flat("Base", 10.0), flat("Lid", 10.0));
+    let made = run(&mut s, "annotation.role.set", json!({"set": {"faces": [top], "function": "support", "mates_with": under}}));
+    assert_eq!((&made["faces"][0]["body"], &made["mates_with"]["body"]), (&json!("Base"), &json!("Lid")), "{made}");
+    let role = made["role"].clone();
+    let changed = run(&mut s, "annotation.role.set", json!({"role": role, "set": {"function": "seal", "faces": [[20, 10, 0]]}}));
+    assert_eq!(changed["mates_with"], made["mates_with"], "{changed}");
+    assert_eq!(serde_json::from_str::<solidcraft_doc::Document>(&saved(&s)).unwrap().face_roles, s.doc.face_roles);
 }
 
 /// A function can be left out to see what changes, and is taken away with the same step that makes

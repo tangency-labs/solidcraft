@@ -113,6 +113,9 @@ calls for. It never guesses the function from the shape, and it never makes up a
    `bearing_seat`, `keyway`, `retaining_groove` or `free`. The two halves of a bore are
    one function. When you pick one half, the reply names the other in `compatible`,
    and `with_compatible` takes it along.
+   `mates_with` names the face of the other part it works with. Where two parts touch, a
+   point is on both, so give such a face as `{"body", "index"}`. New `faces` for a saved
+   function move it there and keep its fit, load and budget.
 2. `annotation.suggest` replies with a datum order and a list of suggestions. It changes
    nothing. Give functions you have not saved yet in `draft`.
 3. `annotation.suggest.accept` makes the suggestions you name in `accept`, as one undo step.

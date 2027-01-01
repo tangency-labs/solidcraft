@@ -18,6 +18,14 @@ fn face(x: f64, y: f64, z: f64) -> Sel {
     Sel::Face { body: "Plate".into(), index: 0, point: Vec3::new(x, y, z) }
 }
 
+/// The pick with the index a click gives it.
+fn exact(h: &Harness, sel: Sel) -> Sel {
+    let Sel::Face { body, point, .. } = sel else { panic!("a face") };
+    let (doc, model) = (&h.app.session.doc, &h.app.session.model);
+    let found = doc.face_reference(model, &EdgePick::Point(point), &[]).unwrap();
+    Sel::Face { body, index: doc.contact_face(model, &found).unwrap().index, point }
+}
+
 fn panel_mut(h: &mut Harness) -> &mut Panel {
     match h.app.dialog.as_mut().map(|d| &mut d.kind) {
         Some(Kind::PmiFromFaces(k)) => k,
@@ -35,6 +43,7 @@ fn open_panel(h: &mut Harness) -> &mut Panel {
 
 /// Picks `at`, chooses the function and presses Set Function.
 fn set(h: &mut Harness, at: Sel, function: &str) {
+    let at = exact(h, at);
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![at];
     open_panel(h).new.function = FUNCTIONS.iter().position(|f| *f == function).unwrap();
     h.frames(2);
@@ -181,8 +190,7 @@ fn a_missing_datum_is_put_right_from_the_keyboard() {
     assert!(!ready(open_panel(&mut h)));
     let shown = open_panel(&mut h).answer.as_ref().unwrap().preview.clone();
     assert_eq!((shown.boxes.len(), shown.sizes.len()), (2, 1), "the rest is still shown");
-    let restore = text(&list(issue, "remedies")[0], "text").to_owned();
-    press_by_keyboard(&mut h, &restore);
+    press_by_keyboard(&mut h, "Accept Datum C Too");
     let k = open_panel(&mut h);
     assert!(k.picks["datum:f3"].on && k.picks["datum:f3"].letters == "C", "{:?}", k.picks);
     assert!(ready(k));
@@ -270,4 +278,55 @@ fn a_saved_function_changes_only_on_ok() {
     k.clear.insert(role);
     run(&mut h.app, &k).unwrap();
     assert!(h.app.session.doc.face_roles.is_empty());
+}
+
+/// Two blocks that touch have faces at the same point: the picked one is taken, with the face of the
+/// other block it works with. Use Picked Faces moves the function and keeps its fit and reason.
+#[test]
+fn touching_parts_are_told_apart_and_a_function_moves_with_its_fit() {
+    let mut h = Harness::new();
+    for (name, z) in [("Base", 0), ("Lid", 10)] {
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": name, "corner": [0, 0, z]})).unwrap();
+    }
+    let on = |h: &Harness, body: &str, z: f64| {
+        let index = (0..6)
+            .find(|i| {
+                let pick = EdgePick::Index { body: body.into(), index: *i };
+                let found = h.app.session.doc.face_reference(&h.app.session.model, &pick, &[]).unwrap();
+                let shape = h.app.session.doc.contact_face(&h.app.session.model, &found).unwrap().surface;
+                matches!(shape, solidcraft_engine::doc::drawing::dimension::ContactSurface::Flat { point, normal } if (point.z - z).abs() < 1e-9 && normal.z.abs() > 0.9)
+            })
+            .unwrap();
+        Sel::Face { body: body.into(), index, point: Vec3::new(20.0, 10.0, z) }
+    };
+    h.app.start(ACCEPT);
+    h.frames(2);
+    let (top, under) = (on(&h, "Base", 10.0), on(&h, "Lid", 10.0));
+    let d = h.app.dialog.as_mut().unwrap();
+    (d.inputs[0].items, d.inputs[1].items, d.active) = (vec![top], vec![under], 1);
+    h.frames(2);
+    h.step(&json!({"widget": "Set Function"})).unwrap();
+    let said = reply(&mut h)["roles"][0].clone();
+    assert_eq!((&said["faces"][0]["body"], &said["mates_with"]["body"]), (&json!("Base"), &json!("Lid")), "{said}");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.active == 0 && d.inputs.iter().all(|i| i.items.is_empty()), "the next function starts with its own faces");
+
+    // Another name for the body in between: the pick still means the same face.
+    h.app.run("body.rename", json!({"body": "Base", "name": "Foot"})).unwrap();
+    assert_eq!(reply(&mut h)["roles"][0]["faces"][0]["body"], "Foot");
+
+    let k = panel_mut(&mut h);
+    (k.rows[0].fit, k.rows[0].why) = ("H7".into(), "drawing 12".into());
+    let bottom = on(&h, "Foot", 0.0);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![bottom];
+    h.frames(2);
+    h.step(&json!({"widget": "Support · Faces: 1"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Use Picked Faces"})).unwrap();
+    let k = panel_mut(&mut h).clone();
+    run(&mut h.app, &k).unwrap();
+    let saved = h.app.session.doc.face_roles[0].clone();
+    assert!(saved.faces[0].at.z.abs() < 1e-9, "{saved:?}");
+    assert_eq!(saved.fit.as_ref().map(|f| (f.fit.as_str(), f.why.as_str())), Some(("H7", "drawing 12")));
+    assert_eq!(saved.mates_with.as_ref().map(|m| m.face.body.as_str()), Some("Lid"));
 }

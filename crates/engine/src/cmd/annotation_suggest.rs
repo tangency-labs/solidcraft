@@ -55,10 +55,10 @@ const SUGGEST_CONTRACT: TypedContract<SuggestParams> = TypedContract::new();
 const ACCEPT_CONTRACT: TypedContract<SuggestAcceptParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new(SUGGEST, "Suggest PMI from Functions", crate::checked!("annotation.suggest", suggest))
+    CommandSpec::new(SUGGEST, "List Suggested PMI", crate::checked!("annotation.suggest", suggest))
         .icon("drawing_gdt").noundo().read_only().contract(&SUGGEST_CONTRACT).output(output_schema_for::<SuggestResult>)
         .params("component? (default 0); roles?: [ids] (default all of the component, annotation.role.set); draft?: [{key?, role?: a saved one it changes, set}] functions that aren't saved; clear?: [ids] saved functions to leave out (accept takes them away); order?: [[function, ...], ...] the datum order (an id as text or a draft's key; two in one list are a common datum A-B); plane?: where annotations go that can lie on any; accept?: the suggestions picked so far, as annotation.suggest.accept takes them → order: each datum with how many of the six movements it adds and what stays free, alternatives, ambiguities, suggestions: [{id, role, kind (datum|frame|size|distance|finish), characteristic?, state (ready|needs_value|present|conflict|not_available), reason, remedy?, open, letters?, needs, datums, on_model?, plane, at, commands}], and issues: what stands in the way of each one picked, with remedies (restore|bind|omit|letters|value). A value is never suggested. Read-only."),
-    CommandSpec::new(ACCEPT, "Accept Suggested PMI", crate::checked!("annotation.suggest.accept", accept))
+    CommandSpec::new(ACCEPT, "PMI from Faces", crate::checked!("annotation.suggest.accept", accept))
         .icon("drawing_gdt").contract(&ACCEPT_CONTRACT).output(output_schema_for::<SuggestAcceptResult>)
         .params("as annotation.suggest, and accept: [{id, value_mm? (a frame's tolerance, or ± of a size or distance), source?: chosen|required|supplier, letters? (a datum's, as shown), datums?: [{letters, material?, common?}] in place of the suggested ones, at?}]; dry_run? → applied, created: [{suggestion, kind, id, plane}], planes, roles, issues. Makes the picked suggestions and saves the draft functions in one undo step, or, with an issue that blocks, changes nothing and says which suggestion and why (applied: false). Annotations the model has are never changed."),
 ];
@@ -1086,7 +1086,7 @@ struct Judge<'a> {
 }
 
 fn omit(id: &str) -> Remedy {
-    Remedy { act: RemedyAct::Omit, suggestion: id.into(), letters: None, datums: None, text: format!("leave {id} out") }
+    Remedy { act: RemedyAct::Omit, suggestion: id.into(), letters: None, datums: None, text: "leave it out".into() }
 }
 
 impl Judge<'_> {
@@ -1239,8 +1239,9 @@ impl Judge<'_> {
         if there || self.picked(&size).is_some() {
             return;
         }
-        let restore = Remedy { act: RemedyAct::Restore, suggestion: size.clone(), letters: None, datums: None, text: format!("accept {size} too") };
-        let reason = format!("it is on the diameter {size}, which isn't accepted and isn't on the model");
+        let restore =
+            Remedy { act: RemedyAct::Restore, suggestion: size.clone(), letters: None, datums: None, text: "accept the diameter too".into() };
+        let reason = "it is on the diameter, which isn't accepted and isn't on the model".to_owned();
         self.issue(&plan.shown.id, IssueCode::NeedsSize, reason, vec![restore]);
     }
 
@@ -1263,7 +1264,7 @@ impl Judge<'_> {
             let mut remedies = vec![restore];
             remedies.extend(self.bind(plan, *i));
             let reason =
-                format!("it needs datum {shown} ({id}), which isn't accepted: its datums stay {} until you decide", compartments(&plan.shown.datums));
+                format!("it needs datum {shown}, which isn't accepted: its datums stay {} until you decide", compartments(&plan.shown.datums));
             self.issue(&plan.shown.id, IssueCode::NeedsDatum, reason, remedies);
         }
     }
