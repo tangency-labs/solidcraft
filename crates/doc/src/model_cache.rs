@@ -442,6 +442,7 @@ struct BodyKey {
     source_name: Option<String>,
     source_transform: [u64; 16],
     support_frame: Option<[[u64; 4]; 4]>,
+    origin: Option<crate::BodyOrigin>,
     split_from: Option<String>,
     separated_from: Option<(String, u64)>,
     copied_from: Option<(String, u64)>,
@@ -473,6 +474,7 @@ impl BodyKey {
             source_name: b.source_name.clone(),
             source_transform,
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
+            origin: b.origin,
             split_from: b.split_from.clone(),
             separated_from: b.separated_from.clone(),
             copied_from: b.copied_from.clone(),
@@ -749,6 +751,9 @@ impl Writer {
         }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
+        }
+        if let Some(origin) = &b.origin {
+            r["origin"] = json!(origin);
         }
         if b.transferred {
             r["transferred"] = json!(true);
@@ -1027,6 +1032,9 @@ impl Writer {
         if self.keep_moved && !st.moved.is_empty() {
             r["moved"] = serde_json::to_value(&st.moved).ok()?;
         }
+        if !st.joint_welds.is_empty() {
+            r["joint_welds"] = serde_json::to_value(&st.joint_welds).ok()?;
+        }
         self.states.push(r);
         self.state_index.insert(id, self.states.len() - 1);
         Some(self.states.len() - 1)
@@ -1280,6 +1288,13 @@ impl Model {
             }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
+            }
+            // Its bodies say which frame or connector they come from: not in a model taken from an
+            // older release's and never evaluated since.
+            // What comes before the first of them has no origin to miss.
+            let first = doc.features.iter().find(|f| crate::body_origin::gives_origins(&f.kind));
+            if first.is_some_and(|first| self.results.iter().skip_while(|r| r.id != first.id).all(|r| r.state.origins_known())) {
+                records["body_origin_records"] = json!(1);
             }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
                 records["rib_new_body_records"] = json!(1);
@@ -1547,6 +1562,7 @@ impl SavedModel {
                 b.rim_anchor = Some(Arc::new(anchor));
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
+            b.origin = r.get("origin").map(decode).transpose().map_err(|_| bad("saved model: origin"))?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
             b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
             // Older saved models keep none: their pieces read as bodies of their own until the
@@ -1841,6 +1857,7 @@ impl SavedModel {
                 cut_splits.extend(notes.cut_split.clone().map(|split| (*feature, split)));
             }
             let mut st = ModelState {
+                origins_unknown: self.records.get("body_origin_records").is_none(),
                 merged_mirror_pieces: match s.get("merged_mirror_pieces") {
                     Some(v) => {
                         let map: BTreeMap<String, String> = decode(v).map_err(invalid)?;
@@ -1905,6 +1922,19 @@ impl SavedModel {
                         map
                     }
                     None => BTreeMap::new(),
+                },
+                // Kept since joint plate welds (#21885); a model saved before has none.
+                joint_welds: match s.get("joint_welds") {
+                    None => Vec::new(),
+                    Some(v) => {
+                        let welds: Vec<crate::joint_plate::JointWeld> = serde_json::from_value(v.clone()).map_err(invalid)?;
+                        if welds.len() > crate::joint_plate::MAX_WELD_RUNS
+                            || welds.iter().any(|w| w.points.len() > crate::joint_plate::MAX_RUN_POINTS)
+                        {
+                            return Err(bad("saved model: weld run"));
+                        }
+                        welds
+                    }
                 },
                 // Kept since frame trims (#4003); a model saved before keeps no members.
                 frame_members: match s.get("frame_members") {
@@ -1975,6 +2005,8 @@ impl SavedModel {
                 // A Tab and Slot's report is for the evaluation that made it too.
                 tab_slots: BTreeMap::new(),
                 mating: BTreeMap::new(),
+                // A Joint Plate's checks are computed when the feature evaluates.
+                joint_plate_checks: BTreeMap::new(),
                 plane_trim_pieces: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
@@ -2498,6 +2530,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("body_origin_records") {
+            records["body_origin_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
         }
@@ -2643,6 +2678,11 @@ impl Model {
     }
 
     fn adopt_on_its_kernel(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool, evaluate_missing: bool) -> Result<Model> {
+        let recovering = final_only && !fingerprints_match;
+        if !recovering && saved.records.get("body_origin_records").is_none() && doc.features.iter().any(|f| f.material.is_some()) {
+            // An older release saved over it: its pieces and copies would be weighed as the default.
+            return Err(bad("saved model: it does not say which frame its bodies come from"));
+        }
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -3025,6 +3065,11 @@ impl Model {
             if stale {
                 model.stamped_records = Some(doc.body_components.clone());
             }
+            // A failure the file kept stands only on the key of the components it reached, worked
+            // out here from the state it left, the one it failed on. Without it the failure would
+            // be evaluated again, and with it every kept feature after it (#37085).
+            let failures = doc.features.iter().zip(&model.results).filter(|(_, r)| !r.unkept && r.error.is_some());
+            model.component_keys = failures.map(|(f, r)| (f.id, component_digests.reachable_digest(doc, f, &r.state))).collect();
             model.evaluate(doc);
             // Backfill `feature_bodies` on any reused saved states that followed an omitted state
             // in a thinned file written before `feature_bodies` was saved.
@@ -3279,6 +3324,9 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         FeatureKind::SurfaceInset { .. } => Some(Family::Offset),
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
+        // A rebuild that takes the spline's cuts from the last few kept (`change_kept`) runs no
+        // operation, so a tag saved then leaves the cuts' family out.
+        FeatureKind::ShaftSpline { .. } => Some(Family::Boolean),
         // The copies of a path pattern stand on the path: along a 3D sketch arc or spline they
         // follow the curve itself (the make family's `make-3d-path-exact-curves` entry), and a
         // pattern's copies are moved, not made, so no operation of the kernel tags them.
@@ -4632,6 +4680,47 @@ mod tests {
         let another_build = Model::adopt_inner(&doc, &thinned, false, true).expect("fingerprints_match=false falls back cleanly");
         assert!(another_build.last_recomputed > 0);
         assert!(!another_build.has_unkept());
+    }
+
+    /// A saved model holding the one state `st`, as [`Model::saved_now`] writes it.
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn saved_state(st: ModelState) -> SavedModel {
+        let mut w = Writer::default();
+        assert_eq!(w.state(&Arc::new(st)), Some(0));
+        let records = json!({
+            "features": [], "states": w.states, "model_bodies": w.model_bodies, "names": w.names, "sketches": w.sketches,
+            "surface_sheets": w.surface_sheets, "threads": w.threads, "rounds": w.rounds,
+            "sketch_key_sets": w.sketch_key_sets, "named_faces": w.named_faces,
+        });
+        SavedModel { records, bodies: w.bodies }
+    }
+
+    /// A state's joint plate weld runs are written and read back as they were; a run of more
+    /// points than the kernel gives is refused, as bad data.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn joint_welds_round_trip_through_a_saved_model() {
+        use crate::joint_plate::{JointWeld, JointWeldKind};
+        let run = |points: usize| JointWeld {
+            feature: 7,
+            plate: "Joint plate".into(),
+            kind: JointWeldKind::Flare,
+            size: None,
+            length: 12.5,
+            member: Some(1),
+            hidden: true,
+            points: (0..points).map(|i| Vec3::new(i as f64, 0.5, -50.0)).collect(),
+        };
+        let welds = vec![run(2), JointWeld { kind: JointWeldKind::Fillet, size: Some(6.0), member: None, hidden: false, ..run(3) }];
+        let saved = saved_state(ModelState { joint_welds: welds.clone(), ..Default::default() });
+        let states = saved.states().unwrap();
+        assert_eq!(states.first().map(|s| &s.joint_welds), Some(&welds));
+        // A state without runs writes no key, and reads back none.
+        let saved = saved_state(ModelState::default());
+        assert!(saved.records["states"][0].get("joint_welds").is_none());
+        assert!(saved.states().unwrap()[0].joint_welds.is_empty());
+        let saved = saved_state(ModelState { joint_welds: vec![run(crate::joint_plate::MAX_RUN_POINTS + 1)], ..Default::default() });
+        assert!(saved.states().is_err());
     }
 
     /// #35622: a model saved by 0.72.0 or before says nothing of its sketches' side names, which were guessed.
