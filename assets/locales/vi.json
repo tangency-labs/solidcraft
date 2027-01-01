@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "Nhấp vào bên trong biên dạng cũng chọn các hình bên trong nó",
   "prefs.region_pick_takes_holes_note": "Dùng cho Biến đổi, Di chuyển/Sao chép, Tỷ lệ, Đối xứng và các mẫu phác thảo. Tắt: nhấp giữa hai hình chữ nhật lồng nhau chỉ chọn hình chữ nhật bên ngoài; nhấp vào bên trong hình chữ nhật bên trong để chọn thêm nó.",
   "prefs.remember_dialog_values": "Ghi nhớ giá trị hộp thoại lệnh",
-  "prefs.remember_dialog_values.help": "Tắt theo mặc định. Khi bật, sau khi lệnh thành công, các giá trị và tùy chọn an toàn của lệnh sẽ được dùng lại vào lần tiếp theo bạn mở cùng lệnh đó, cho đến khi SolidCraft đóng.",
+  "prefs.remember_dialog_values.help": "Khi bật, sau khi lệnh thành công, các giá trị và tùy chọn an toàn của lệnh sẽ được dùng lại vào lần tiếp theo bạn mở cùng lệnh đó, cho đến khi SolidCraft đóng.",
   "prefs.remember_stand_up": "Nhớ câu trả lời dựng đứng cho các tệp tôi đã mở",
   "prefs.remember_stand_up_note": "Áp dụng cùng câu trả lời dựng đứng khi mở lại tệp chưa thay đổi. Tắt để hỏi mỗi lần.",
   "prefs.render_legacy_image_defaults": "Dùng mặc định ảnh Kết xuất trước đây",

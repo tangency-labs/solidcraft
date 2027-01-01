@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "Un clic dins d'un perfil també tria les formes que hi ha a dins",
   "prefs.region_pick_takes_holes_note": "Per a Transformar, Moure/Copiar, Escalar, Simetria i els patrons d'esbós. Desactivat: un clic entre dos rectangles embuts tria només el rectangle exterior; feu clic dins del rectangle interior per triar-lo també.",
   "prefs.remember_dialog_values": "Recordar els valors dels diàlegs d'ordres",
-  "prefs.remember_dialog_values.help": "Desactivat de manera predeterminada. Si s'activa, quan una ordre acaba correctament, els seus valors i opcions segurs es reutilitzen la propera vegada que obriu la mateixa ordre, fins que es tanqui SolidCraft.",
+  "prefs.remember_dialog_values.help": "Si s'activa, quan una ordre acaba correctament, els seus valors i opcions segurs es reutilitzen la propera vegada que obriu la mateixa ordre, fins que es tanqui SolidCraft.",
   "prefs.remember_stand_up": "Recordar les respostes d'obertura per als fitxers que he obert",
   "prefs.remember_stand_up_note": "Aplica la mateixa resposta d'obertura quan es torna a obrir un fitxer sense canvis. Desactiveu-ho per preguntar cada vegada.",
   "prefs.render_legacy_image_defaults": "Fer servir els valors d'imatge anteriors de Render",

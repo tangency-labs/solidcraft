@@ -157,7 +157,7 @@
     "prefs.region_pick_takes_holes": "Profil baten barruko klikak barruko formak ere hautatzen ditu",
     "prefs.region_pick_takes_holes_note": "«Eraldatu», «Mugitu/Kopiatu», «Eskalatu», «Ispilatu» eta bozeto-patroietarako. Desaktibatuta: habiaratutako bi laukizuzenen arteko klikak kanpokoa soilik hautatzen du; egin klik barrukoaren barruan hura ere hautatzeko.",
     "prefs.remember_dialog_values": "Gogoratu komandoen elkarrizketa-koadroetako balioak",
-    "prefs.remember_dialog_values.help": "Lehenespenez desaktibatuta. Aktibatuta, komando batek arrakasta duenean, haren balio eta aukera seguruak berriro erabiltzen dira komando bera irekitzen duzun hurrengoan, SolidCraft itxi arte.",
+    "prefs.remember_dialog_values.help": "Aktibatuta, komando batek arrakasta duenean, haren balio eta aukera seguruak berriro erabiltzen dira komando bera irekitzen duzun hurrengoan, SolidCraft itxi arte.",
     "prefs.remember_stand_up": "Gogoratu ireki ditudan fitxategien zutik jartzeko erantzunak",
     "prefs.remember_stand_up_note": "Aplikatu zutik jartzeko erantzun bera aldatu gabeko fitxategi bat berriro irekitzean. Desaktibatu aldi bakoitzean galdetzeko.",
     "prefs.render_legacy_image_defaults": "Erabili errenderizazio-irudiaren aurreko balio lehenetsiak",

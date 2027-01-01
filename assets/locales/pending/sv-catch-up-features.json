@@ -1968,7 +1968,7 @@
     "prefs.region_pick_takes_holes": "Ett klick inuti en profil väljer även formerna inuti den",
     "prefs.region_pick_takes_holes_note": "För Transformera, Flytta/kopiera, Skala, Spegla och skissmönstren. Av: ett klick mellan två nästlade rektanglar väljer bara den yttre rektangeln; klicka inuti den inre rektangeln för att välja den också.",
     "prefs.remember_dialog_values": "Kom ihåg värden i kommandodialoger",
-    "prefs.remember_dialog_values.help": "Av som standard. När detta är på återanvänds säkra värden och alternativ från ett genomfört kommando nästa gång du öppnar samma kommando, tills SolidCraft stängs.",
+    "prefs.remember_dialog_values.help": "När detta är på återanvänds säkra värden och alternativ från ett genomfört kommando nästa gång du öppnar samma kommando, tills SolidCraft stängs.",
     "prefs.remember_stand_up": "Kom ihåg uppresningssvar för filer jag har öppnat",
     "prefs.remember_stand_up_note": "Använd samma svar om att resa upp när en oförändrad fil öppnas igen. Stäng av för att fråga varje gång.",
     "prefs.render_legacy_image_defaults": "Använd tidigare bildstandarder för rendering",

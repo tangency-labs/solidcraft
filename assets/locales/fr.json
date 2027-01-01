@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "Un clic à l’intérieur d’un profil sélectionne également les formes qu’il contient",
   "prefs.region_pick_takes_holes_note": "Pour Transformer, Déplacer/Copier, Échelle, Symétrie et les motifs d’esquisse. Désactivé : un clic entre deux rectangles imbriqués sélectionne uniquement le rectangle extérieur ; cliquez à l’intérieur du rectangle intérieur pour le sélectionner également.",
   "prefs.remember_dialog_values": "Mémoriser les valeurs des boîtes de dialogue des commandes",
-  "prefs.remember_dialog_values.help": "Désactivé par défaut. Lorsque cette option est activée, après la réussite d’une commande, ses valeurs et options réutilisables sont reprises la prochaine fois que vous ouvrez cette même commande, jusqu’à la fermeture de SolidCraft.",
+  "prefs.remember_dialog_values.help": "Lorsque cette option est activée, après la réussite d’une commande, ses valeurs et options réutilisables sont reprises la prochaine fois que vous ouvrez cette même commande, jusqu’à la fermeture de SolidCraft.",
   "prefs.remember_stand_up": "Mémoriser les réponses de redressement pour les fichiers ouverts",
   "prefs.remember_stand_up_note": "Réutilise la même réponse de redressement lorsqu’un fichier inchangé est rouvert. Désactivez cette option pour poser la question à chaque fois.",
   "prefs.render_legacy_image_defaults": "Utiliser les anciens paramètres par défaut des images de rendu",

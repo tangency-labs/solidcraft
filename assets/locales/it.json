@@ -2678,7 +2678,7 @@
   "prefs.project_options_dialog": "Finestra delle opzioni di Proietta",
   "prefs.project_options_dialog_note": "Attivo: scegli Geometria o Corpi e Collegamento di proiezione prima di proiettare. Disattivato: mantiene il flusso di lavoro precedente con selezione diretta.",
   "prefs.remember_dialog_values": "Ricorda i valori delle finestre dei comandi",
-  "prefs.remember_dialog_values.help": "Disattivato per impostazione predefinita. Se attivo, dopo che un comando riesce, i suoi valori e le sue opzioni sicuri vengono riutilizzati la prossima volta che apri lo stesso comando, finché SolidCraft non si chiude.",
+  "prefs.remember_dialog_values.help": "Se attivo, dopo che un comando riesce, i suoi valori e le sue opzioni sicuri vengono riutilizzati la prossima volta che apri lo stesso comando, finché SolidCraft non si chiude.",
   "prefs.render_legacy_image_defaults": "Usa le impostazioni predefinite precedenti delle immagini di Rendering",
   "prefs.render_previous_geometry_budget": "Usa il budget di geometria precedente per l'anteprima di Rendering",
   "prefs.reports_saved": "{n} salvati",

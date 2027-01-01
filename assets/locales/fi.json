@@ -3774,7 +3774,7 @@
   "prefs.region_pick_takes_holes": "Napsautus profiilin sisällä valitsee myös sen sisällä olevat muodot",
   "prefs.region_pick_takes_holes_note": "Koskee toimintoja Muunna, Siirrä/kopioi, Skaalaa, Peilaa ja luonnoskuvioita. Pois: napsautus kahden sisäkkäisen suorakulmion välissä valitsee vain ulomman suorakulmion; napsauta sisemmän suorakulmion sisällä valitaksesi myös sen.",
   "prefs.remember_dialog_values": "Muista komentoikkunoiden arvot",
-  "prefs.remember_dialog_values.help": "Oletuksena pois päältä. Kun tämä on käytössä, onnistuneen komennon turvalliset arvot ja asetukset otetaan uudelleen käyttöön, kun avaat saman komennon seuraavan kerran, kunnes SolidCraft suljetaan.",
+  "prefs.remember_dialog_values.help": "Kun tämä on käytössä, onnistuneen komennon turvalliset arvot ja asetukset otetaan uudelleen käyttöön, kun avaat saman komennon seuraavan kerran, kunnes SolidCraft suljetaan.",
   "prefs.remember_stand_up": "Muista pystyttämisvastaukset avaamilleni tiedostoille",
   "prefs.remember_stand_up_note": "Käytä samaa pystyttämisvastausta, kun muuttumaton tiedosto avataan uudelleen. Poista käytöstä, jos haluat kysymyksen joka kerta.",
   "prefs.render_legacy_image_defaults": "Käytä aiempia renderöintikuvan oletuksia",

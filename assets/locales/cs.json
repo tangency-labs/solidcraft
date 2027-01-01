@@ -4022,7 +4022,7 @@
   "prefs.region_pick_takes_holes": "Kliknutí dovnitř profilu vybere i tvary uvnitř něj",
   "prefs.region_pick_takes_holes_note": "Pro Transformovat, Posunout/kopírovat, Měřítko, Zrcadlit a pole v náčrtu. Vypnuto: kliknutí mezi dvěma vnořenými obdélníky vybere jen vnější obdélník; pro výběr i vnitřního klikněte dovnitř vnitřního obdélníku.",
   "prefs.remember_dialog_values": "Pamatovat si hodnoty v dialozích příkazů",
-  "prefs.remember_dialog_values.help": "Ve výchozím stavu vypnuto. Když je zapnuto, po úspěšném dokončení příkazu se jeho bezpečné hodnoty a volby použijí znovu při dalším otevření stejného příkazu, dokud se SolidCraft nezavře.",
+  "prefs.remember_dialog_values.help": "Když je zapnuto, po úspěšném dokončení příkazu se jeho bezpečné hodnoty a volby použijí znovu při dalším otevření stejného příkazu, dokud se SolidCraft nezavře.",
   "prefs.remember_stand_up": "Pamatovat si odpovědi na postavení u souborů, které jsem otevřel",
   "prefs.remember_stand_up_note": "Při opětovném otevření nezměněného souboru použít stejnou odpověď na postavení. Vypnutím se zeptá pokaždé.",
   "prefs.render_legacy_image_defaults": "Použít předchozí výchozí nastavení obrázku renderu",
