@@ -1,0 +1,145 @@
+{
+  "en": {
+    "parts.family.hex_bolt_din": "Hex head bolt",
+    "parts.family.hex_nut_din": "Hex nut"
+  },
+  "ar": {
+    "parts.family.hex_bolt_din": "برغي سداسي الرأس",
+    "parts.family.hex_nut_din": "صامولة سداسية"
+  },
+  "bs": {
+    "parts.family.hex_nut_din": "Šestougaona matica"
+  },
+  "ca": {
+    "parts.family.hex_bolt_din": "Cargol de cap hexagonal",
+    "parts.family.hex_nut_din": "Femella hexagonal"
+  },
+  "cs": {
+    "parts.family.hex_bolt_din": "Šroub se šestihrannou hlavou",
+    "parts.family.hex_nut_din": "Šestihranná matice"
+  },
+  "da": {
+    "parts.family.hex_nut_din": "Sekskantmøtrik",
+    "parts.family.hex_bolt_din": "Sekskantbolt"
+  },
+  "de": {
+    "parts.family.hex_bolt_din": "Sechskantschraube",
+    "parts.family.hex_nut_din": "Sechskantmutter"
+  },
+  "el": {
+    "parts.family.hex_bolt_din": "Κοχλίας εξαγωνικής κεφαλής",
+    "parts.family.hex_nut_din": "Εξαγωνικό περικόχλιο"
+  },
+  "es": {
+    "parts.family.hex_bolt_din": "Tornillo de cabeza hexagonal",
+    "parts.family.hex_nut_din": "Tuerca hexagonal"
+  },
+  "eu": {
+    "parts.family.hex_bolt_din": "Buru hexagonaleko pernoa",
+    "parts.family.hex_nut_din": "Azkoin hexagonala"
+  },
+  "fa": {
+    "parts.family.hex_bolt_din": "پیچ سرشش‌گوش",
+    "parts.family.hex_nut_din": "مهرهٔ شش‌گوش"
+  },
+  "fi": {
+    "parts.family.hex_bolt_din": "Kuusiokantapultti",
+    "parts.family.hex_nut_din": "Kuusiomutteri"
+  },
+  "fr": {
+    "parts.family.hex_bolt_din": "Vis à tête hexagonale",
+    "parts.family.hex_nut_din": "Écrou hexagonal"
+  },
+  "gl": {
+    "parts.family.hex_nut_din": "Porca hexagonal"
+  },
+  "he": {
+    "parts.family.hex_bolt_din": "בורג ראש משושה",
+    "parts.family.hex_nut_din": "אום משושה"
+  },
+  "hr": {
+    "parts.family.hex_nut_din": "Šesterokutna matica"
+  },
+  "hu": {
+    "parts.family.hex_nut_din": "Hatlapú anya"
+  },
+  "id": {
+    "parts.family.hex_nut_din": "Mur segi enam"
+  },
+  "it": {
+    "parts.family.hex_nut_din": "Dado esagonale",
+    "parts.family.hex_bolt_din": "Vite a testa esagonale"
+  },
+  "ja": {
+    "parts.family.hex_bolt_din": "六角ボルト",
+    "parts.family.hex_nut_din": "六角ナット"
+  },
+  "ka": {
+    "parts.family.hex_bolt_din": "ექვსწახნაგთავიანი ჭანჭიკი",
+    "parts.family.hex_nut_din": "ექვსწახნაგა ქანჩი"
+  },
+  "ko": {
+    "parts.family.hex_bolt_din": "육각 볼트",
+    "parts.family.hex_nut_din": "육각 너트"
+  },
+  "lv": {
+    "parts.family.hex_bolt_din": "Sešstūrgalvas bultskrūve",
+    "parts.family.hex_nut_din": "Sešstūra uzgrieznis"
+  },
+  "ms": {
+    "parts.family.hex_nut_din": "Nat heks"
+  },
+  "nb": {
+    "parts.family.hex_nut_din": "Sekskantmutter"
+  },
+  "nl": {
+    "parts.family.hex_nut_din": "Zeskantmoer"
+  },
+  "pl": {
+    "parts.family.hex_bolt_din": "Śruba z łbem sześciokątnym",
+    "parts.family.hex_nut_din": "Nakrętka sześciokątna"
+  },
+  "pt-BR": {
+    "parts.family.hex_bolt_din": "Parafuso de cabeça sextavada",
+    "parts.family.hex_nut_din": "Porca sextavada"
+  },
+  "ro": {
+    "parts.family.hex_nut_din": "Piuliță hexagonală"
+  },
+  "ru": {
+    "parts.family.hex_bolt_din": "Болт с шестигранной головкой",
+    "parts.family.hex_nut_din": "Шестигранная гайка"
+  },
+  "sk": {
+    "parts.family.hex_bolt_din": "Skrutka so šesťhrannou hlavou",
+    "parts.family.hex_nut_din": "Šesťhranná matica"
+  },
+  "sr": {
+    "parts.family.hex_bolt_din": "Завртањ са шестоугаоном главом",
+    "parts.family.hex_nut_din": "Шестоугаона навртка"
+  },
+  "sv": {
+    "parts.family.hex_nut_din": "Sexkantsmutter",
+    "parts.family.hex_bolt_din": "Sexkantsbult"
+  },
+  "tr": {
+    "parts.family.hex_bolt_din": "Altıgen başlı cıvata",
+    "parts.family.hex_nut_din": "Altıgen somun"
+  },
+  "uk": {
+    "parts.family.hex_bolt_din": "Болт із шестигранною головкою",
+    "parts.family.hex_nut_din": "Шестигранна гайка"
+  },
+  "vi": {
+    "parts.family.hex_bolt_din": "Bu lông đầu lục giác",
+    "parts.family.hex_nut_din": "Đai ốc lục giác"
+  },
+  "zh": {
+    "parts.family.hex_bolt_din": "六角头螺栓",
+    "parts.family.hex_nut_din": "六角螺母"
+  },
+  "zh-TW": {
+    "parts.family.hex_bolt_din": "六角頭螺栓",
+    "parts.family.hex_nut_din": "六角螺母"
+  }
+}

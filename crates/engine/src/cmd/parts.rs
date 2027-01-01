@@ -60,11 +60,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
         .params(
-            "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | pan_head_screw | hex_bolt | hex_nut | hex_nut_thin | coupling_nut | hex_nut_flange | washer | set_screw | dowel_pin | \
+            "family (hex_bolt_din | hex_nut_din | socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | pan_head_screw | hex_bolt | hex_nut | hex_nut_thin | coupling_nut | hex_nut_flange | washer | set_screw | dowel_pin | \
          parallel_pin_unhardened | bearing | \
          shoulder_screw | hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | set_screw_cone | set_screw_dog | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
          dowel_pin_gost | hex_cap_screw_inch | socket_head_cap_screw_inch | button_head_cap_screw_inch | countersunk_socket_screw_inch | \
-         set_screw_cup_inch | hex_nut_inch | machine_screw_nut_inch | washer_sae | washer_uss | lock_washer_inch | washer_narrow | washer_large | washer_extra_large, also iso_7092, din_433, narrow_washer, iso_7093, din_9021, fender_washer, iso_7094, din_6334, iso_4035, iso_4161, iso_2338 | \
+         set_screw_cup_inch | hex_nut_inch | machine_screw_nut_inch | washer_sae | washer_uss | lock_washer_inch | washer_narrow | washer_large | washer_extra_large, also iso_7092, din_433, narrow_washer, iso_7093, din_9021, fender_washer, iso_7094, din_933, din_934, din_6334, iso_4035, iso_4161, iso_2338 | \
          wood_screw | tee_nut); size? (\"M6\", \"M10x1\" with a fine pitch parts.library lists under fine_pitches (hex_bolt, hex_nut, socket_head_cap_screw), \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"#10-32 UNF\" for the number sizes, \"1/2\" for inch washers, \"4\" for a 4 mm wood screw; left out with at or picks: the size the first picked hole was made for — the screw the hole is tapped for, or the bolt a clearance hole's feature was made for while the hole is ISO 273's for it, whatever allowance widened it, else the largest that fits it, \"parts.hole_size\" asks the same); \
          length? (mm, inch parts too; screws, bolts, set screws, pins, wood screws; a tee nut's overall height, one of its size's; default a standard length near 2.5 d, a tee nut's lowest height); \
@@ -121,6 +121,8 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("pan_head_screw", "Pan head screw, cross recess", "ISO 7045"),
     ("hex_bolt", "Hex head bolt / screw", "ISO 4014 / ISO 4017"),
     ("hex_nut", "Hex nut", "ISO 4032"),
+    ("hex_bolt_din", "Hex head screw", "DIN 933"),
+    ("hex_nut_din", "Hex nut", "DIN 934"),
     ("hex_nut_thin", "Thin hex nut", "ISO 4035"),
     ("coupling_nut", "Coupling nut", "DIN 6334"),
     ("hex_nut_flange", "Hex flange nut", "ISO 4161"),
@@ -171,6 +173,8 @@ const FAMILY_ALIASES: &[(&str, &str)] = &[
     ("iso_7094", "washer_extra_large"),
     ("din_6334", "coupling_nut"),
     ("din_127", "spring_washer"),
+    ("din_933", "hex_bolt_din"),
+    ("din_934", "hex_nut_din"),
     ("iso_4035", "hex_nut_thin"),
     ("iso_4161", "hex_nut_flange"),
     ("flange_nut", "hex_nut_flange"),
@@ -367,6 +371,66 @@ const HEX_BOLT: [(&str, f64, f64); 29] = [
     ("M56", 85.0, 35.0),
     ("M60", 90.0, 38.0),
     ("M64", 95.0, 40.0),
+];
+
+/// DIN 933 hexagon head screws, threaded up to the head: (size, across flats s, head height k). It is
+/// ISO 4017 but for M10, M12, M14 and M22, whose heads are 17, 19, 22 and 32 across the flats.
+const DIN_HEX_BOLT: &[(&str, f64, f64)] = &[
+    ("M1.6", 3.2, 1.1),
+    ("M2", 4.0, 1.4),
+    ("M2.5", 5.0, 1.7),
+    ("M3", 5.5, 2.0),
+    ("M3.5", 6.0, 2.4),
+    ("M4", 7.0, 2.8),
+    ("M5", 8.0, 3.5),
+    ("M6", 10.0, 4.0),
+    ("M8", 13.0, 5.3),
+    ("M10", 17.0, 6.4),
+    ("M12", 19.0, 7.5),
+    ("M14", 22.0, 8.8),
+    ("M16", 24.0, 10.0),
+    ("M18", 27.0, 11.5),
+    ("M20", 30.0, 12.5),
+    ("M22", 32.0, 14.0),
+    ("M24", 36.0, 15.0),
+    ("M27", 41.0, 17.0),
+    ("M30", 46.0, 18.7),
+    ("M33", 50.0, 21.0),
+    ("M36", 55.0, 22.5),
+];
+
+/// DIN 934 hex nuts: (size, across flats s, height m). The widths differ from ISO 4032 at M10, M12,
+/// M14 and M22, as DIN 933's do, and the nuts are lower at most sizes.
+const DIN_HEX_NUT: &[(&str, f64, f64)] = &[
+    ("M1.6", 3.2, 1.3),
+    ("M2", 4.0, 1.6),
+    ("M2.5", 5.0, 2.0),
+    ("M3", 5.5, 2.4),
+    ("M3.5", 6.0, 2.8),
+    ("M4", 7.0, 3.2),
+    ("M5", 8.0, 4.0),
+    ("M6", 10.0, 5.0),
+    ("M8", 13.0, 6.5),
+    ("M10", 17.0, 8.0),
+    ("M12", 19.0, 10.0),
+    ("M14", 22.0, 11.0),
+    ("M16", 24.0, 13.0),
+    ("M18", 27.0, 15.0),
+    ("M20", 30.0, 16.0),
+    ("M22", 32.0, 18.0),
+    ("M24", 36.0, 19.0),
+    ("M27", 41.0, 22.0),
+    ("M30", 46.0, 24.0),
+    ("M33", 50.0, 26.0),
+    ("M36", 55.0, 29.0),
+    ("M39", 60.0, 31.0),
+    ("M42", 65.0, 34.0),
+    ("M45", 70.0, 36.0),
+    ("M48", 75.0, 38.0),
+    ("M52", 80.0, 42.0),
+    ("M56", 85.0, 45.0),
+    ("M60", 90.0, 48.0),
+    ("M64", 95.0, 51.0),
 ];
 
 /// ISO 4161, the hexagon nut with flange: (size, across flats s, height m, flange diameter dc, flange edge thickness c).
@@ -1706,7 +1770,7 @@ fn default_size(family: &str) -> Option<&'static str> {
         "machine_screw_nut_inch" => Some("#10-24 UNC"),
         "lock_washer_inch" => Some("1/4"),
         // These four opened on M2 before M1.6 was added, and still do.
-        "socket_head_cap_screw" | "hex_bolt" | "hex_nut" | "washer" => Some("M2"),
+        "socket_head_cap_screw" | "hex_bolt" | "hex_nut" | "washer" | "hex_bolt_din" | "hex_nut_din" => Some("M2"),
         _ => None,
     }
 }
@@ -1920,11 +1984,29 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
         "hex_bolt" => {
             let PartThread { nominal, d, pitch, .. } = part_thread(family, size).ok_or_else(|| need("metric"))?;
             let (_, s, k) = HEX_BOLT.iter().find(|r| r.0 == nominal).copied().ok_or_else(|| need("ISO 4014"))?;
-            Shape::Screw { d, pitch: Some(pitch), len: length.unwrap_or_else(|| default_screw_length(d)), head: Head::Hex { s, k }, socket: None, tip: thread_chamfer(pitch) }
+            Shape::Screw {
+                d,
+                pitch: Some(pitch),
+                len: length.unwrap_or_else(|| default_screw_length(d)),
+                head: Head::Hex { s, k },
+                socket: None,
+                tip: thread_chamfer(pitch),
+            }
         }
         "hex_nut" => {
             let PartThread { nominal, d, pitch, .. } = part_thread(family, size).ok_or_else(|| need("metric"))?;
             let (_, s, m) = HEX_NUT.iter().find(|r| r.0 == nominal).copied().ok_or_else(|| need("ISO 4032"))?;
+            Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
+        }
+        "hex_bolt_din" => {
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            let &(_, s, k) = DIN_HEX_BOLT.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).ok_or_else(|| need("DIN 933"))?;
+            let len = length.unwrap_or_else(|| default_screw_length(d));
+            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Hex { s, k }, socket: None, tip: thread_chamfer(pitch) }
+        }
+        "hex_nut_din" => {
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            let &(_, s, m) = DIN_HEX_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).ok_or_else(|| need("DIN 934"))?;
             Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
         }
         "hex_nut_flange" => {
@@ -2420,6 +2502,8 @@ fn threaded(family: &str) -> bool {
             | "countersunk_socket_screw"
             | "pan_head_screw"
             | "hex_bolt"
+            | "hex_bolt_din"
+            | "hex_nut_din"
             | "hex_nut"
             | "hex_nut_thin"
             | "coupling_nut"
@@ -2850,7 +2934,7 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
 /// A family's standard lengths (mm), for the families that have one.
 fn family_lengths(id: &str) -> Option<Vec<f64>> {
     match id {
-        "socket_head_cap_screw" | "button_head_cap_screw" | "countersunk_socket_screw" | "hex_bolt" => Some(SCREW_LENGTHS.to_vec()),
+        "socket_head_cap_screw" | "button_head_cap_screw" | "countersunk_socket_screw" | "hex_bolt" | "hex_bolt_din" => Some(SCREW_LENGTHS.to_vec()),
         "pan_head_screw" | "set_screw" | "dowel_pin" | "set_screw_cone" | "set_screw_dog" => Some(LENGTHS.to_vec()),
         "shoulder_screw" => Some(SHOULDER_LENGTHS.to_vec()),
         "hex_bolt_gost" => Some(GOST_BOLT_LENGTHS.to_vec()),
@@ -2888,6 +2972,8 @@ fn family_sizes(id: &str) -> Vec<Value> {
             .collect(),
         "hex_bolt" => HEX_BOLT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": r.2})).collect(),
         "hex_nut" => HEX_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
+        "hex_bolt_din" => DIN_HEX_BOLT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": r.2})).collect(),
+        "hex_nut_din" => DIN_HEX_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
         "hex_nut_flange" => FLANGE_NUT
             .iter()
             .map(|r| {
@@ -3100,6 +3186,8 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
         "countersunk_socket_screw" => "ISO 10642",
         "pan_head_screw" => "ISO 7045",
         "hex_bolt" => "ISO 4017",
+        "hex_bolt_din" => "DIN 933",
+        "hex_nut_din" => "DIN 934",
         "hex_nut" => "ISO 4032",
         "hex_nut_thin" => "ISO 4035",
         "coupling_nut" => "DIN 6334",
@@ -3172,8 +3260,8 @@ fn label(family: &str) -> &'static str {
         "button_head_cap_screw" | "button_head_cap_screw_inch" => "BHCS",
         "countersunk_socket_screw" | "countersunk_socket_screw_inch" => "CSK",
         "pan_head_screw" => "Pan Head",
-        "hex_bolt" | "hex_bolt_gost" => "Hex Bolt",
-        "hex_nut" | "hex_nut_gost" => "Hex Nut",
+        "hex_bolt" | "hex_bolt_din" | "hex_bolt_gost" => "Hex Bolt",
+        "hex_nut" | "hex_nut_din" | "hex_nut_gost" => "Hex Nut",
         "washer" | "washer_gost" => "Washer",
         "shoulder_screw" => "Shoulder Screw",
         "spring_washer" => "Spring Washer",

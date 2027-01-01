@@ -413,6 +413,7 @@ pub(crate) fn pick(lengths: &[f64], min: f64, max: Option<f64>, grip: f64) -> Pi
 fn nut_height(family: &str, size: &str) -> Option<f64> {
     let nuts: &[&str] = match family {
         "hex_bolt_gost" | "socket_head_cap_screw_gost" => &["hex_nut_gost"],
+        "hex_bolt_din" => &["hex_nut_din"],
         // The hex nuts start at 1/4; the number sizes take a machine screw nut.
         _ if is_inch(family) => &["hex_nut_inch", "machine_screw_nut_inch"],
         _ => &["hex_nut"],
