@@ -8025,6 +8025,82 @@ fn a_hole_classifies_the_faces_it_reads_not_every_face_of_the_design() {
     assert!((side - Vec3::new(-1.0, 0.0, 0.0)).len() < 1e-6, "into the side wall: {side:?}");
 }
 
+/// The direction as it was found before #46266: every face of the model measured, nearest first.
+fn hole_direction_by_every_face(st: &ModelState, p: Vec3, scope: &[String]) -> Option<Vec3> {
+    let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
+    let near = super::hole_faces_near(st, p, f64::INFINITY, size * 1e-4, scope);
+    let faces: Vec<_> = near.iter().map(|c| super::face_through(st, p, *c)).collect();
+    let first = faces.first()?;
+    if first.0 <= size * 1e-4 {
+        return Some(-first.1);
+    }
+    let reach = st.bodies.iter().map(crate::appearance::pick_tolerance).fold(super::CURVED_FACE_BAND, f64::max);
+    let through = faces.iter().find(|(d, _, off, curved)| off.is_some_and(|o| o <= size * 1e-4) && (!*curved || *d <= reach));
+    through.or(Some(first).filter(|f| f.0 <= reach)).map(|f| -f.1)
+}
+
+/// #46266: a hole a hair off a round wall finds its direction from the few faces that can give it.
+/// It measured every face of every body, so beside a converted mesh it took minutes.
+#[test]
+fn a_hole_a_hair_off_a_round_wall_measures_few_faces_and_drills_the_same_way() {
+    let mut doc = Document::new("hole off a round wall");
+    let mut add = |kind: FeatureKind| doc.add_feature(kind, None).unwrap();
+    let new = Operation::NewBody;
+    let at = |x: f64, y: f64, z: f64| point_expr(Vec3::new(x, y, z));
+    add(FeatureKind::Cylinder {
+        base: at(0.0, 0.0, 0.0),
+        axis: crate::dir_expr(Vec3::Z),
+        radius: "21".into(),
+        height: "55".into(),
+        operation: new,
+        references: Vec::new(),
+    });
+    for k in 0..12 {
+        add(FeatureKind::Box {
+            corner: at(100.0 + 50.0 * f64::from(k), 3.0, 20.0),
+            length: "40".into(),
+            width: "30".into(),
+            height: "10".into(),
+            operation: new,
+            centred: false,
+            turn: None,
+        });
+    }
+    add(FeatureKind::Sphere { center: at(-80.0, 0.0, 33.0), radius: "10".into(), operation: new });
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let st = model.state();
+    assert_eq!(st.bodies.len(), 14);
+    let (down, into_wall) = (Some(Vec3::new(0.0, 0.0, -1.0)), Some(Vec3::new(-1.0, 0.0, 0.0)));
+    // Each point with the way it drills and how many faces may be measured for it: 76 in all.
+    for (what, p, want, few) in [
+        ("a hair inside the wall", Vec3::new(20.98, 0.0, 27.0), into_wall, 2),
+        ("a hair outside it", Vec3::new(21.02, 0.0, 27.0), into_wall, 2),
+        ("off the wall, in the plane of the boxes' tops", Vec3::new(20.98, 0.0, 30.0), down, 13),
+        ("between two boxes, in that plane", Vec3::new(145.0, 5.0, 30.0), down, 13),
+        ("a hair inside the sphere", Vec3::new(-70.02, 0.0, 33.0), into_wall, 2),
+        ("a millimetre off the top", Vec3::new(3.0, 2.0, 56.0), down, 2),
+        ("on the wall", Vec3::new(21.0, 0.0, 27.0), into_wall, 2),
+        ("deep inside the cylinder", Vec3::new(1.0, 2.0, 27.0), None, 1),
+    ] {
+        for scope in [Vec::new(), vec![st.bodies[0].name.clone()], vec![st.bodies[1].name.clone()]] {
+            let mut dir = None;
+            let work = counted(|| dir = super::hole_direction_at(&st, p, &scope));
+            assert_eq!(dir, hole_direction_by_every_face(&st, p, &scope), "{what}, {scope:?}: as by every face");
+            assert_eq!(dir.is_some(), want.is_some(), "{what}, {scope:?}: {dir:?}");
+            assert!(dir.zip(want).is_none_or(|(dir, want)| (dir - want).len() < 1e-6), "{what}, {scope:?}: {dir:?}");
+            assert!(work.faces_measured <= few, "{what}, {scope:?}: {} faces measured", work.faces_measured);
+        }
+    }
+    // All round the rims and the wall, on and off them: still the way every face gives.
+    for r in [0.0, 12.0, 20.9, 20.98, 21.0, 21.01, 22.0, 26.0] {
+        for z in [-3.0, -0.02, 0.0, 20.0, 27.0, 54.99, 55.02, 57.0] {
+            let p = Vec3::new(r * 0.3_f64.det_cos(), r * 0.3_f64.det_sin(), z);
+            assert_eq!(super::hole_direction_at(&st, p, &[]), hole_direction_by_every_face(&st, p, &[]), "at {p:?}");
+        }
+    }
+}
+
 /// A cut whose target name is taken by another component's sheet, while a body of the cut's own
 /// component was asked for that name, is refused before the sheet is machined (#12141).
 #[test]
