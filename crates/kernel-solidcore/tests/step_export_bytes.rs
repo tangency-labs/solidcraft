@@ -244,7 +244,8 @@ const NO_READ_BACK: &[&str] = &[];
 /// A tolerance lowered to what its gaps need now has room for them to be measured again (#43395).
 /// Measured as the exports' text with and without it, only line #8, the uncertainty, differs:
 /// `rounded-cube-conic-corners.step` 4.263145094738702E-5 -> 4.263146549930225E-5 and
-/// `wavy_wall_breaks_close_together.step` 9.099312474820228E-4 -> 9.099312765858533E-4.
+/// `wavy_wall_breaks_close_together.step` 9.099312474820228E-4 -> 9.099312765858533E-4, and
+/// `issue_38224.step` 0.0726708984398965 -> 0.07267089846900034.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/ball-seam-in-two-arcs.step", "cd62af0b1f0f6132"),
@@ -331,7 +332,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/grooved_shaft_one_cylinder_face.step", "747677f61238e15d"),
     ("tests/step-regressions/grooved_shaft_without_outer_bound.step", "e8b52b3c314cf40f"),
     ("tests/step-regressions/hole_round_revolved.step", "700c86e3dec6272c"),
-    ("tests/step-regressions/issue_38224.step", "f64ff653c229f0d8"),
+    ("tests/step-regressions/issue_38224.step", "3e17c33282ab2962"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "a73ddd646251abb1"),
     ("tests/step-regressions/ring_arc_spline_10_digits.step", "90da08ba4d63da76"),
     ("tests/step-regressions/ring_spline_ends_apart.step", "5c4eccd4de4442fe"),
