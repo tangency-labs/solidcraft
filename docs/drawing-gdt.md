@@ -65,16 +65,19 @@ The family and edition travel with each record; conversion is never automatic.
   diameter zone. ISO's external projected-height dimension is not treated as an
   ASME in-frame height: this field is rejected under ISO. ISO projected zones
   await the dimension/attachment work.
-- Zero to three ordered, single-datum references. Form controls take no datums;
+- Zero to three ordered datum compartments, each one datum or a common datum. Form controls take no datums;
   orientation, runout, concentricity and symmetry require one to three. Position
   and profiles can be datum-free. Datum-free position is accepted and returns
   `DatumFreePositionNeedsPatternContext` for the later drawing checker, following
   the plan's instruction not to reject all datum-free position specifications.
 - Datum identifiers are one or two uppercase ASCII letters excluding I, O and Q.
   This is a conservative supported alphabet, not a claim that ISO excludes all
-  three letters. Ordered references cannot repeat an
-  identifier. Common/multiple-feature datums
-  such as A-B require a future structured grammar and are rejected here.
+  three letters. A frame cannot repeat an identifier.
+- A common datum (`A-B`) is two to four datum features that act together in one
+  compartment. The first is the reference itself, the others are its `common`
+  list in the order they are written; each has its own material modifier. It is
+  another request than A and then B, and lists, checks and STEP keep the two
+  apart. A frame without a common datum is saved as before.
 
 Every text/layout boundary revalidates the record, including deserialized input.
 Unknown serde fields and enum variants are errors. Encoded-input callers must
@@ -390,6 +393,6 @@ details above are not a complete verification against any of them.
 
 No sheet placement, leader, view/dimension attachment, datum target, composite or
 stacked frame, model evaluation, document persistence or UI/engine command is
-introduced. Tangent-plane/free-state modifiers, unequal profiles, common datums,
+introduced. Tangent-plane/free-state modifiers, unequal profiles,
 auxiliary plane indicators and ISO 5459:2024's advanced datum operators also await
 separate validated grammar. Unknown variants fail rather than being approximated.

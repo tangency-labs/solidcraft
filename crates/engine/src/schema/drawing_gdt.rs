@@ -7,7 +7,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcraft_geom::gdt::{Characteristic, MaterialModifier, Standard};
+use solidcraft_geom::gdt::{Characteristic, CommonDatum, DatumReference, MaterialModifier, Standard};
 
 use super::drawing_dimension::{ArrowResult, DimensionIdParam, EdgeParam, FaceParam};
 use super::drawing_view::ViewIdParam;
@@ -149,13 +149,39 @@ pub enum ControlsParam {
 }
 
 /// One datum compartment: its letters and an optional modifier on the datum.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumRefParam {
     pub letters: String,
     #[serde(default)]
     pub material: Option<MaterialParam>,
+    /// The other datums of a common datum: `{letters: "A", common: [{letters: "B"}]}` is A-B in one
+    /// compartment, at most four datums together.
+    #[serde(default)]
+    pub common: Vec<CommonDatumParam>,
+}
+
+/// A further datum of a common datum, with its own modifier.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CommonDatumParam {
+    pub letters: String,
+    #[serde(default)]
+    pub material: Option<MaterialParam>,
+}
+
+impl DatumRefParam {
+    /// It as a frame saves it.
+    pub(crate) fn reference(&self) -> DatumReference {
+        let material = |m: Option<MaterialParam>| m.and_then(|m| m.modifier());
+        DatumReference {
+            identifier: self.letters.clone(),
+            material: material(self.material),
+            common: self.common.iter().map(|d| CommonDatum { identifier: d.letters.clone(), material: material(d.material) }).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_gdt.datum_common": "One common datum of both, not one after the other"
+  },
+  "ar": {
+    "ui.drawing_gdt.datum_common": "مرجع مشترك واحد من الاثنين، وليس أحدهما بعد الآخر"
+  },
+  "de": {
+    "ui.drawing_gdt.datum_common": "Ein gemeinsamer Bezug aus beiden, nicht einer nach dem anderen"
+  },
+  "he": {
+    "ui.drawing_gdt.datum_common": "ייחוס משותף אחד של שניהם, לא אחד אחרי השני"
+  },
+  "ja": {
+    "ui.drawing_gdt.datum_common": "順に使う 2 つのデータムではなく、両方による 1 つの共通データム"
+  },
+  "ko": {
+    "ui.drawing_gdt.datum_common": "차례로 쓰는 두 데이텀이 아니라 둘로 이루어진 하나의 공통 데이텀"
+  },
+  "vi": {
+    "ui.drawing_gdt.datum_common": "Một chuẩn chung của cả hai, không phải chuẩn này sau chuẩn kia"
+  },
+  "zh": {
+    "ui.drawing_gdt.datum_common": "两者组成一个公共基准，而不是先后两个基准"
+  }
+}

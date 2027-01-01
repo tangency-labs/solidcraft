@@ -140,7 +140,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                     characteristic: frame.characteristic,
                     zone: frame.zone.shape,
                     on: &element(s, plane, &now, &frame.controls),
-                    datums: &named(known, frame.datums.iter().map(|d| d.identifier.as_str())),
+                    datums: &named(known, &frame.datums),
                     named: true,
                 };
                 let verdict = judge_recording(RULES, standard_of(s, plane.component), &asked, |rule, answer| {

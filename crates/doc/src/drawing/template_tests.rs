@@ -402,7 +402,7 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
     d.datum_features.add([Arc::new(DatumFeature { id: datum, view, controls: edge(), at: [0.0, -20.0], letters: "A".into() })]);
     let frame = d.allocate_id(&mut ids).unwrap();
     let zone = Zone { value_mm: 0.05, shape: ZoneShape::Width, material: None, projected_height_mm: None };
-    let datums = vec![DatumReference { identifier: "A".into(), material: None }];
+    let datums = vec![DatumReference { identifier: "A".into(), material: None, common: Vec::new() }];
     d.feature_frames.add([Arc::new(FeatureFrame {
         id: frame,
         view,

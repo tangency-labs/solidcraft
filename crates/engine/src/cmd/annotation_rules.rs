@@ -20,7 +20,7 @@ use cad_geom::vector::direction_between;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_doc::drawing::dimension::{EdgePick, EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
 use solidcraft_doc::{Document, Mat};
-use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
+use solidcraft_geom::gdt::{Characteristic, DatumReference, Standard, ZoneShape};
 use solidcraft_geom::{PlaneGeom, Vec2Geom};
 use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, Link, LinkKind, LinkSource, Sketch};
@@ -95,6 +95,8 @@ enum Place {
         /// What it measures on the model ([`measured`]), empty where that isn't told.
         measured: Vec<ReferencePart>,
     },
+    /// Several datum features together ([`Element::common`]).
+    Common,
 }
 
 /// A datum feature a frame names, or could name.
@@ -205,6 +207,23 @@ impl Element {
             _ => false,
         }
     }
+    /// What `members` give together as a common datum: one axis or one normal when each has it the
+    /// same way, else an unknown shape. It is none of its members, so a tolerance on one of them can
+    /// name it: a bearing seat's runout about the axis of both seats.
+    fn common(members: &[Element]) -> Element {
+        let mut directions = members.iter().map(Element::datum_direction);
+        let first = directions.next().flatten();
+        let shared = first.filter(|(way, flat)| {
+            directions.all(|d| d.is_some_and(|(w, f)| f == *flat && directions_parallel((*way).into(), w.into(), PARALLEL_ANGLE)))
+        });
+        let shape = match shared {
+            Some((normal, true)) => Shape::Model(ReferenceShape::FlatFace(normal)),
+            Some((axis, false)) => Shape::Diameter(Some(axis)),
+            None => Shape::Unknown,
+        };
+        Element { shape, place: members.iter().all(|m| m.place.is_some()).then_some(Place::Common) }
+    }
+
 
     /// The one direction it has: a flat element's normal (`true`), a straight or round one's axis
     /// (`false`).
@@ -470,9 +489,16 @@ pub(crate) fn datums_of(s: &Session, component: u64) -> Vec<Datum> {
     out
 }
 
-/// The datums `letters` names out of `known`, unknown where there is none.
-pub(crate) fn named<'a>(known: &[Datum], letters: impl Iterator<Item = &'a str>) -> Vec<Datum> {
-    letters.map(|l| known.iter().find(|d| d.letters == l).cloned().unwrap_or(Datum { letters: l.to_owned(), element: Element::UNKNOWN })).collect()
+/// The datums that the compartments `references` name out of `known`, unknown where there is none.
+/// A common datum (`A-B`) is one, with the direction its datum features share.
+pub(crate) fn named(known: &[Datum], references: &[DatumReference]) -> Vec<Datum> {
+    let one = |letters: &str| known.iter().find(|d| d.letters == letters).map_or(Element::UNKNOWN, |d| d.element.clone());
+    let compartment = |r: &DatumReference| {
+        let members: Vec<Element> = r.letters().map(one).collect();
+        let element = if r.common.is_empty() { one(&r.identifier) } else { Element::common(&members) };
+        Datum { letters: r.letters().collect::<Vec<_>>().join("-"), element }
+    };
+    references.iter().map(compartment).collect()
 }
 
 /// The datums of `known` that `on` could name: all but itself.

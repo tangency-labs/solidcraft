@@ -31,10 +31,10 @@ use super::annotation_rules::{self as rules, Asked, Datum, Element, RULES, Verdi
 use super::drawing_dimension::status_words;
 use crate::params::bad;
 use crate::schema::annotation::{
-    ChangeResult, CheckApplicability, CheckKind, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumLink, DatumMember, DatumParams,
-    DatumSystem, DatumSystemListParams, DatumSystemListResult, FlatnessInspection, FrameAddParams, FrameEditParams, FrameParams, ItemResult,
-    KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam, ModelPickKind, PlaneAddParams, PlaneEditParams, PlaneListParams,
-    PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult, UnresolvedFrame,
+    ChangeResult, CheckApplicability, CheckKind, ChoicesParams, ChoicesResult, CommonMember, DatumAddParams, DatumEditParams, DatumLink, DatumMember,
+    DatumParams, DatumSystem, DatumSystemListParams, DatumSystemListResult, FlatnessInspection, FrameAddParams, FrameEditParams, FrameParams,
+    ItemResult, KindParam, ListParams, ListResult, ModelChoiceResult, ModelControlsParam, ModelPickKind, PlaneAddParams, PlaneEditParams,
+    PlaneListParams, PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult, UnresolvedFrame,
 };
 use crate::schema::drawing_gdt::{DatumRefParam, MaterialParam, standard_word};
 use crate::schema::{TypedContract, output_schema_for};
@@ -91,7 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
         .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
-        .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; filters?: [{kind: gaussian, owner: feature|tolerance, parameters: [{mm: length}|{um: length}|{count: integer}]}] cut-off length first, for flatness on a face; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
+        .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?, common?: [{letters, material?}]}] letters of the component's datum features; filters?: [{kind: gaussian, owner: feature|tolerance, parameters: [{mm: length}|{um: length}|{count: integer}]}] cut-off length first, for flatness on a face; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Model Feature Control Frame", crate::checked!("annotation.frame.edit", frame_edit))
         .icon("edit").contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?, filters? ([] removes them)}; dry_run? → what changed. The frame after the change keeps the add rules. One undo step if changed."),
@@ -344,11 +344,14 @@ fn datums(s: &Session, component: u64, given: &[DatumRefParam], cmd: &str) -> Re
     given
         .iter()
         .map(|d| {
-            check_letters(&d.letters).map_err(|e| bad(cmd, e.to_string()))?;
-            if s.doc.annotations.datum_lettered(component, &d.letters).is_none() {
-                return Err(bad(cmd, format!("no datum feature of the component is lettered {}: add it first (annotation.datum.add)", d.letters)));
+            let datum = d.reference();
+            for letters in datum.letters() {
+                check_letters(letters).map_err(|e| bad(cmd, e.to_string()))?;
+                if s.doc.annotations.datum_lettered(component, letters).is_none() {
+                    return Err(bad(cmd, format!("no datum feature of the component is lettered {letters}: add it first (annotation.datum.add)")));
+                }
             }
-            Ok(DatumReference { identifier: d.letters.clone(), material: d.material.and_then(|m| m.modifier()) })
+            Ok(datum)
         })
         .collect()
 }
@@ -685,19 +688,25 @@ fn datum_system_list(s: &mut Session, p: &Value) -> Result<Value> {
             let datums: Vec<_> = frame
                 .datums
                 .iter()
-                .map(|d| DatumMember {
-                    letters: d.identifier.clone(),
-                    material: match d.material {
-                        None => MaterialParam::None,
-                        Some(MaterialModifier::Maximum) => MaterialParam::Maximum,
-                        Some(MaterialModifier::Least) => MaterialParam::Least,
-                    },
-                    link: links.get(&(component, d.identifier.as_str())).copied().unwrap_or(DatumLink::Missing),
+                .map(|d| {
+                    let mut members = d.members().map(|(letters, material)| CommonMember {
+                        letters: letters.to_owned(),
+                        material: match material {
+                            None => MaterialParam::None,
+                            Some(MaterialModifier::Maximum) => MaterialParam::Maximum,
+                            Some(MaterialModifier::Least) => MaterialParam::Least,
+                        },
+                        link: links.get(&(component, letters)).copied().unwrap_or(DatumLink::Missing),
+                    });
+                    let first =
+                        members.next().unwrap_or(CommonMember { letters: String::new(), material: MaterialParam::None, link: DatumLink::Missing });
+                    DatumMember { letters: first.letters, material: first.material, link: first.link, common: members.collect() }
                 })
                 .collect();
             // The sequence, including the modifier in each place, is the key. Neither
             // the tolerance value nor the plane a frame is drawn on changes its system.
-            if datums.iter().all(|d| matches!(d.link, DatumLink::Resolved { .. })) {
+            let found = |link: DatumLink| matches!(link, DatumLink::Resolved { .. });
+            if datums.iter().all(|d| found(d.link) && d.common.iter().all(|c| found(c.link))) {
                 uses.entry((component, datums)).or_default().push(frame.id);
             } else {
                 unresolved.push(UnresolvedFrame { component, frame: frame.id, datums });
@@ -844,7 +853,7 @@ fn picked(s: &Session, request: &ChoicesParams) -> Result<Option<Picked>> {
     let known = rules::datums_of(s, component);
     let asked = datums(s, component, &request.datums, CHOICES)?;
     let named = !asked.is_empty();
-    let datums = if named { rules::named(&known, asked.iter().map(|d| d.identifier.as_str())) } else { rules::nameable(&known, &on) };
+    let datums = if named { rules::named(&known, &asked) } else { rules::nameable(&known, &on) };
     Ok(Some(Picked { component, pick, on, datums, named }))
 }
 

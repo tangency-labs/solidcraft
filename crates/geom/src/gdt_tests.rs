@@ -12,7 +12,7 @@ fn position() -> Frame {
         feature: Feature::DerivedFeatureOfSize,
         zone: Zone { value_mm: 0.1, shape: ZoneShape::Diameter, material: Some(MaterialModifier::Maximum), projected_height_mm: None },
         tolerance_text: String::new(),
-        datums: ["A", "B", "C"].into_iter().map(|s| DatumReference { identifier: s.into(), material: None }).collect(),
+        datums: ["A", "B", "C"].into_iter().map(|s| DatumReference { identifier: s.into(), material: None, common: Vec::new() }).collect(),
     }
 }
 
@@ -112,19 +112,19 @@ fn datum_count_rules_follow_characteristics() {
         f.datums.clear();
         assert_eq!(f.validate().is_ok(), !characteristic.requires_datums());
         if characteristic.is_form() {
-            f.datums.push(DatumReference { identifier: "A".into(), material: None });
+            f.datums.push(DatumReference { identifier: "A".into(), material: None, common: Vec::new() });
             assert_bad(&f);
         }
     }
     let mut f = position();
-    f.datums.push(DatumReference { identifier: "D".into(), material: None });
+    f.datums.push(DatumReference { identifier: "D".into(), material: None, common: Vec::new() });
     assert_bad(&f);
-    f.datums = vec![DatumReference { identifier: "A".into(), material: None }; 100_000];
+    f.datums = vec![DatumReference { identifier: "A".into(), material: None, common: Vec::new() }; 100_000];
     assert_bad(&f);
 }
 
 #[test]
-fn repeated_datums_and_unsupported_common_datums_are_rejected() {
+fn repeated_datums_and_letters_that_are_not_one_datum_are_rejected() {
     let mut f = position();
     f.datums[2].identifier = "A".into();
     assert_bad(&f);
@@ -132,6 +132,52 @@ fn repeated_datums_and_unsupported_common_datums_are_rejected() {
         f.datums[2].identifier = s.into();
         assert_bad(&f);
     }
+}
+
+/// `A-B` in one compartment: each datum keeps its own modifier, and it is another request than A
+/// and then B.
+#[test]
+fn a_common_datum_is_one_compartment_and_differs_from_two_datums() {
+    let member = |s: &str, material| CommonDatum { identifier: s.into(), material };
+    let single = |s: &str| DatumReference { identifier: s.into(), material: None, common: Vec::new() };
+    let mut f = valid_characteristic(Characteristic::CircularRunout);
+    f.datums = vec![DatumReference { common: vec![member("B", None)], ..single("A") }, single("C")];
+    assert_eq!(f.validate(), Ok(()));
+    let compartments = f.compartments().unwrap();
+    assert_eq!(compartments[2..], ["A-B", "C"]);
+    assert_paper(f.layout(Style::default(), diagnostic_number).unwrap());
+    let mut two = f.clone();
+    two.datums = vec![single("A"), single("B"), single("C")];
+    assert_eq!(two.compartments().unwrap()[2..], ["A", "B", "C"]);
+    assert_ne!(f, two);
+
+    let mut f = position();
+    f.datums = vec![DatumReference { material: Some(MaterialModifier::Maximum), common: vec![member("B", None)], ..single("A") }];
+    assert_eq!(f.compartments().unwrap()[2], "AⓂ-B");
+    f.datums[0].common[0].material = Some(MaterialModifier::Least);
+    assert_eq!(f.compartments().unwrap()[2], "AⓂ-BⓁ");
+
+    // A letter once in the whole frame, letters a datum can have, and at most four together.
+    for bad in ["A", "I", "", "b", "A-C"] {
+        f.datums[0].common = vec![member(bad, None)];
+        assert_bad(&f);
+    }
+    f.datums = vec![DatumReference { common: vec![member("B", None)], ..single("A") }, single("B")];
+    assert_bad(&f);
+    f.datums = vec![DatumReference { common: ["B", "C", "D"].map(|s| member(s, None)).to_vec(), ..single("A") }];
+    assert_eq!(f.compartments().unwrap()[2], "A-B-C-D");
+    f.datums[0].common.push(member("E", None));
+    assert_bad(&f);
+}
+
+/// A frame without a common datum saves as it did; one with it reads back whole.
+#[test]
+fn a_common_datum_is_saved_only_when_there_is_one() {
+    let mut f = position();
+    assert!(!serde_json::to_string(&f).unwrap().contains("common"));
+    f.datums[0].common = vec![CommonDatum { identifier: "D".into(), material: Some(MaterialModifier::Least) }];
+    let saved = serde_json::to_string(&f).unwrap();
+    assert_eq!(serde_json::from_str::<Frame>(&saved).unwrap(), f);
 }
 
 #[test]

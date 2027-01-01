@@ -11,6 +11,7 @@ use solidcraft_doc::annotations::{ModelControls, PlaneSource};
 use solidcraft_doc::model_ref::Status;
 use solidcraft_doc::{Document, Mat, NamedSelection, PlaneRef, WorldNames, apply_point, map_plane, mat_inverse};
 use solidcraft_sketch::{LinkSource, Sketch};
+use solidcraft_geom::gdt::DatumReference;
 
 use super::{Scope, local_path};
 use crate::Session;
@@ -186,13 +187,12 @@ impl Along<'_> {
                         annotations.datum_lettered(plane.component, letters).is_none()
                             && self.s.doc.annotations.datum_lettered(was, letters).is_some()
                     };
-                    for datum in frame.datums.iter().filter(|datum| missing(&datum.identifier)) {
+                    for datum in frame.datums.iter().flat_map(DatumReference::letters).filter(|letters| missing(letters)) {
                         left.push(format!(
-                            "the {} frame on {} goes into {} without its datum {}, which stays in this design",
+                            "the {} frame on {} goes into {} without its datum {datum}, which stays in this design",
                             frame.characteristic.text(),
                             plane.name,
                             self.stem,
-                            datum.identifier
                         ));
                     }
                 }

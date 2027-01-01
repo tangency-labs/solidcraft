@@ -23,7 +23,7 @@ use solidcraft_engine::doc::drawing::dimension::{EdgePick, Reference, Status};
 use solidcraft_engine::doc::drawing::gdt::{Controls, axis_takes, choices};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::{self, SheetObject};
-use solidcraft_engine::geom::gdt::{self, Characteristic, DatumReference, Feature, MaterialModifier, Standard, Style, Zone, ZoneShape};
+use solidcraft_engine::geom::gdt::{self, Characteristic, CommonDatum, DatumReference, Feature, MaterialModifier, Standard, Style, Zone, ZoneShape};
 use solidcraft_engine::geom::paper::annotate::{ArrowShape, Leader, Terminator};
 use solidcraft_engine::geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_engine::geom::prelude::*;
@@ -95,9 +95,11 @@ pub struct Draft {
     diameter: bool,
     material: Option<MaterialModifier>,
     projected: String,
+    /// Each datum compartment's letters: `A`, or `A-B` for a common datum.
     datums: [String; 3],
-    /// Each datum compartment's own modifier, kept from the record (the panel doesn't offer one yet).
-    datum_materials: [Option<MaterialModifier>; 3],
+    /// The modifiers of each compartment's datums, in order, kept from the record (the panel doesn't
+    /// offer one yet).
+    datum_materials: [Vec<Option<MaterialModifier>>; 3],
     pub(crate) letters: String,
     /// The last refusal from the engine, shown in the panel until a field changes.
     pub(crate) refused: Option<String>,
@@ -125,7 +127,7 @@ impl Draft {
             material: None,
             projected: String::new(),
             datums: Default::default(),
-            datum_materials: [None; 3],
+            datum_materials: Default::default(),
             letters: String::new(),
             refused: None,
         }
@@ -165,10 +167,10 @@ impl Draft {
         self.material = zone.material;
         self.projected = zone.projected_height_mm.map(|h| h.to_string()).unwrap_or_default();
         self.datums = Default::default();
-        self.datum_materials = [None; 3];
+        self.datum_materials = Default::default();
         for (i, datum) in datums.iter().take(3).enumerate() {
-            self.datums[i] = datum.identifier.clone();
-            self.datum_materials[i] = datum.material;
+            self.datums[i] = datum.letters().collect::<Vec<_>>().join(COMMON);
+            self.datum_materials[i] = datum.members().map(|(_, material)| material).collect();
         }
     }
 
@@ -200,9 +202,9 @@ impl Draft {
         let datums = self
             .datums
             .iter()
-            .zip(self.datum_materials)
+            .zip(&self.datum_materials)
             .filter(|(letters, _)| !letters.is_empty())
-            .map(|(letters, material)| DatumReference { identifier: letters.clone(), material })
+            .map(|(letters, materials)| compartment(letters, materials))
             .collect();
         let shape = if self.diameter { ZoneShape::Diameter } else { ZoneShape::Width };
         let frame = gdt::Frame {
@@ -216,6 +218,17 @@ impl Draft {
         frame.validate().map_err(|e| reason(e.0))?;
         Ok(frame)
     }
+}
+
+/// Between the letters of a common datum, in a compartment's text.
+const COMMON: &str = "-";
+
+/// The datum compartment that `letters` (`A`, `A-B`) and the modifiers of its datums make.
+fn compartment(letters: &str, materials: &[Option<MaterialModifier>]) -> DatumReference {
+    let mut members =
+        letters.split(COMMON).enumerate().map(|(i, l)| CommonDatum { identifier: l.to_owned(), material: materials.get(i).copied().flatten() });
+    let first = members.next().unwrap_or(CommonDatum { identifier: String::new(), material: None });
+    DatumReference { identifier: first.identifier, material: first.material, common: members.collect() }
 }
 
 /// Why the rules refuse a choice, in the user's words: #7362's sentence for the common refusals,
@@ -878,15 +891,26 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
     }
     for (i, slot) in ["ui.drawing_gdt.primary", "ui.drawing_gdt.secondary", "ui.drawing_gdt.tertiary"].into_iter().enumerate() {
         // A letter already in another compartment is greyed: a datum is named once.
-        let taken: Vec<Option<String>> = letters
-            .iter()
-            .map(|l| draft.datums.iter().enumerate().any(|(j, d)| j != i && d == l).then(|| tr!("ui.drawing_gdt.datum_taken").to_owned()))
-            .collect();
+        let elsewhere = |l: &str| draft.datums.iter().enumerate().any(|(j, d)| j != i && d.split(COMMON).any(|d| d == l));
+        let taken: Vec<Option<String>> = letters.iter().map(|l| elsewhere(l).then(|| tr!("ui.drawing_gdt.datum_taken").to_owned())).collect();
+        // The datum chosen, together with each other one: a common datum.
+        let chosen = &draft.datums[i];
+        let members: Vec<&str> = chosen.split(COMMON).collect();
+        let open_to_more = !chosen.is_empty() && members.len() < gdt::MAX_COMMON;
+        let more = letters.iter().filter(|l| open_to_more && !members.contains(&l.as_str()) && !elsewhere(l));
+        let common: Vec<String> = more.map(|l| format!("{chosen}{COMMON}{l}")).collect();
         let mut rows = vec![ui_kit::SearchChoice { value: "", label: tr!("ui.drawing_gdt.datum_none"), ..Default::default() }];
         rows.extend(letters.iter().zip(&taken).map(|(l, why)| ui_kit::SearchChoice {
             value: l,
             label: l,
             disabled: datums_why.as_deref().or(why.as_deref()),
+            ..Default::default()
+        }));
+        rows.extend(common.iter().map(|l| ui_kit::SearchChoice {
+            value: l,
+            label: l,
+            tip: tr!("ui.drawing_gdt.datum_common"),
+            disabled: datums_why.as_deref(),
             ..Default::default()
         }));
         let current = if draft.datums[i].is_empty() { tr!("ui.drawing_gdt.datum_none") } else { draft.datums[i].as_str() };
@@ -1019,7 +1043,14 @@ fn standard_field(ui: &mut egui::Ui, standard: Standard, again: bool) -> Option<
 /// its type, zone and datums. An edit takes `projected_height_mm` 0 as none; an add leaves it out.
 pub(crate) fn frame_values(frame: &gdt::Frame) -> Value {
     let word_of = |m: Option<MaterialModifier>| m.map_or("none", |m| if m == MaterialModifier::Maximum { "maximum" } else { "least" });
-    let datums: Vec<Value> = frame.datums.iter().map(|d| json!({"letters": d.identifier, "material": word_of(d.material)})).collect();
+    let datum = |d: &DatumReference| {
+        let mut value = json!({"letters": d.identifier, "material": word_of(d.material)});
+        if !d.common.is_empty() {
+            value["common"] = d.common.iter().map(|c| json!({"letters": c.identifier, "material": word_of(c.material)})).collect();
+        }
+        value
+    };
+    let datums: Vec<Value> = frame.datums.iter().map(datum).collect();
     json!({
         "characteristic": word(frame.characteristic),
         "tolerance_mm": frame.zone.value_mm,
@@ -1136,6 +1167,31 @@ mod tests {
         draft.feature = Feature::DiameterOfSize;
         assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⌰ | 0.05 | A");
         assert!(draft.controls_surface());
+    }
+
+    /// A common datum opens as one compartment and saves as it was, with each datum's modifier. A then
+    /// B is something else (#36551).
+    #[test]
+    fn a_common_datum_is_one_choice_and_keeps_its_modifiers() {
+        crate::i18n::install();
+        let mut draft = Draft::new(Kind::Frame);
+        let maximum = Some(MaterialModifier::Maximum);
+        let common =
+            DatumReference { identifier: "A".into(), material: maximum, common: vec![CommonDatum { identifier: "B".into(), material: None }] };
+        let after = DatumReference { identifier: "C".into(), material: None, common: Vec::new() };
+        let zone = Zone { value_mm: 0.2, shape: ZoneShape::Diameter, material: None, projected_height_mm: None };
+        draft.feature = Feature::DerivedFeatureOfSize;
+        draft.set_frame(Characteristic::Position, &zone, &[common.clone(), after.clone()]);
+        assert_eq!(draft.datums, ["A-B", "C", ""]);
+        let frame = draft.frame(Standard::AsmeY14_5_2018).unwrap();
+        assert_eq!(frame.datums, [common, after]);
+        assert_eq!(
+            frame_values(&frame)["datums"],
+            json!([{"letters": "A", "material": "maximum", "common": [{"letters": "B", "material": "none"}]}, {"letters": "C", "material": "none"}])
+        );
+        draft.datums = ["A".into(), "B".into(), String::new()];
+        let two = draft.frame(Standard::AsmeY14_5_2018).unwrap();
+        assert!(two.datums.len() == 2 && two.datums.iter().all(|d| d.common.is_empty()), "{two:?}");
     }
 
     /// #41117: a type chosen before the first pick stays, on an edge and on a size dimension; one the

@@ -171,13 +171,47 @@ pub struct Zone {
     pub projected_height_mm: Option<f64>,
 }
 
-/// One single-datum compartment; its vector order in [`Frame`] is primary to tertiary.
-/// Common datums and their component-specific modifiers are outside this first subset.
+/// One datum compartment; its vector order in [`Frame`] is primary to tertiary. A single datum, or
+/// a common datum (`A-B`) that several datum features make together: two bearing seats give one
+/// axis. `A-B` in one compartment is one datum; `A` and `B` in two are two, one after the other.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatumReference {
     pub identifier: String,
     pub material: Option<MaterialModifier>,
+    /// The other datum features of a common datum, in the order they are written: none for a
+    /// single datum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub common: Vec<CommonDatum>,
+}
+
+/// A further datum feature of a common datum, with the modifier on it alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommonDatum {
+    pub identifier: String,
+    pub material: Option<MaterialModifier>,
+}
+
+/// The most datum features one common datum names: a layout limit, not a standards rule.
+pub const MAX_COMMON: usize = 4;
+
+impl DatumReference {
+    /// Every datum feature the compartment names, as written: one, or each of a common datum.
+    pub fn members(&self) -> impl Iterator<Item = (&str, Option<MaterialModifier>)> + '_ {
+        std::iter::once((self.identifier.as_str(), self.material)).chain(self.common.iter().map(|d| (d.identifier.as_str(), d.material)))
+    }
+
+    /// The letters of [`Self::members`].
+    pub fn letters(&self) -> impl Iterator<Item = &str> + '_ {
+        self.members().map(|(letters, _)| letters)
+    }
+
+    /// The compartment's text: `A`, `BⓂ` or `A-B`.
+    pub fn text(&self) -> String {
+        let one = |(letters, material): (&str, Option<MaterialModifier>)| format!("{letters}{}", material.map_or("", MaterialModifier::text));
+        self.members().map(one).collect::<Vec<_>>().join("-")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -259,9 +293,12 @@ impl Frame {
         )?;
         require(!self.characteristic.is_form() || self.datums.is_empty(), "form tolerances have no datum references")?;
         require(!self.characteristic.requires_datums() || !self.datums.is_empty(), "this characteristic requires a datum reference")?;
-        for (i, datum) in self.datums.iter().enumerate() {
-            identifier(&datum.identifier)?;
-            require(!self.datums.iter().take(i).any(|d| d.identifier == datum.identifier), "a datum cannot recur in an ordered datum system")?;
+        require(self.datums.iter().all(|d| d.members().count() <= MAX_COMMON), "a common datum names at most four datum features")?;
+        let mut named: Vec<&str> = Vec::new();
+        for letters in self.datums.iter().flat_map(DatumReference::letters) {
+            identifier(letters)?;
+            require(!named.contains(&letters), "a datum cannot recur in an ordered datum system")?;
+            named.push(letters);
         }
         let derived = self.feature.under(self.characteristic) == Feature::DerivedFeatureOfSize;
         require(!derived || !self.characteristic.is_runout(), RUNOUT_NEEDS_SURFACE)?;
@@ -318,13 +355,7 @@ impl Frame {
     pub fn compartments(&self) -> Result<Vec<String>> {
         self.validate()?;
         let mut cells = vec![self.characteristic.text().into(), self.zone.text(&self.tolerance_text)];
-        cells.extend(self.datums.iter().map(|d| {
-            let mut text = d.identifier.clone();
-            if let Some(material) = d.material {
-                text.push_str(material.text());
-            }
-            text
-        }));
+        cells.extend(self.datums.iter().map(DatumReference::text));
         Ok(cells)
     }
 
@@ -340,13 +371,7 @@ impl Frame {
     pub fn formatted_compartments(&self, format_number: impl Fn(f64) -> Result<(String, f64)>) -> Result<Vec<String>> {
         self.validate()?;
         let mut cells = vec![self.characteristic.text().into(), self.zone.formatted_text(&self.tolerance_text, &format_number)?];
-        cells.extend(self.datums.iter().map(|d| {
-            let mut text = d.identifier.clone();
-            if let Some(material) = d.material {
-                text.push_str(material.text());
-            }
-            text
-        }));
+        cells.extend(self.datums.iter().map(DatumReference::text));
         Ok(cells)
     }
 

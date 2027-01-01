@@ -691,7 +691,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     };
     let naming = own
         .as_ref()
-        .map_or(0, |old| app.session.doc.annotations.frames_of(component).filter(|f| f.datums.iter().any(|d| &d.identifier == old)).count());
+        .map_or(0, |old| app.session.doc.annotations.frames_of(component).filter(|f| f.datums.iter().any(|d| d.letters().any(|l| l == old))).count());
     let given = Given { standard, letters: &letters, own, naming, on_model: true, old_zones: false };
     k.fields.refused = None;
     if let Some(chosen) = host.gdt_fields(&mut k.fields, &given)
@@ -1656,7 +1656,11 @@ mod tests {
         assert!(end.dist(Vec3::new(20.0, 15.0, 0.0)) < 1e-6, "{end:?}");
 
         let zone = rules::Zone { value_mm: 0.1, shape: rules::ZoneShape::Width, material: None, projected_height_mm: None };
-        k.fields.set_frame(rules::Characteristic::Position, &zone, &[rules::DatumReference { identifier: "A".into(), material: None }]);
+        k.fields.set_frame(
+            rules::Characteristic::Position,
+            &zone,
+            &[rules::DatumReference { identifier: "A".into(), material: None, common: Vec::new() }],
+        );
         k.at = Some([45.0, 20.0]);
         let cmds = commands(&h.app, &k, &inputs).unwrap();
         assert_eq!(cmds.len(), 1, "it goes on the dimension's plane");

@@ -288,6 +288,18 @@ pub struct DatumMember {
     pub material: MaterialParam,
     #[serde(flatten)]
     pub link: DatumLink,
+    /// The other datums of a common datum, in the frame's order: none for a single one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub common: Vec<CommonMember>,
+}
+
+/// A further datum of a common datum.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+pub struct CommonMember {
+    pub letters: String,
+    pub material: MaterialParam,
+    #[serde(flatten)]
+    pub link: DatumLink,
 }
 
 /// Frames sharing exactly this ordered list of datum features and modifiers.

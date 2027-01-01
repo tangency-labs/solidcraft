@@ -8,6 +8,7 @@ use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::notes::Note;
 use solidcraft_doc::{Document, FaceMap, FeatureKind, ModelState, PlaneRef};
 use solidcraft_sketch::{Link, Sketch};
+use solidcraft_geom::gdt::DatumReference;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the copy of a component has in place of what the component has.
@@ -359,7 +360,7 @@ pub(super) fn drop_lost(scratch: &mut Session, from: usize, source: &Document, c
     for plane in annotations.planes.iter().skip(from) {
         let Some((original, _)) = components.iter().find(|(_, new)| **new == plane.component) else { continue };
         for frame in &plane.frames {
-            for datum in frame.datums.iter().map(|datum| datum.identifier.as_str()) {
+            for datum in frame.datums.iter().flat_map(DatumReference::letters) {
                 // One the original misses too is no news.
                 if annotations.datum_lettered(plane.component, datum).is_none() && source.annotations.datum_lettered(*original, datum).is_some() {
                     incomplete.insert(format!("{} names datum {datum}, which the copy does not have", frame_name(frame, &plane.name)));

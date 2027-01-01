@@ -22,7 +22,7 @@ What is written:
 | Datum on a ⌀ or R dimension | one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` named by the datum's letters, its `applies_to` the record itself, with a `GEOMETRIC_ITEM_SPECIFIC_USAGE` per cylinder, cone or sphere face the dimension's circle lies on, its `DATUM`, and the `SHAPE_ASPECT_RELATIONSHIP` between them; the dimension's value and tolerance hang on it as on a `DIMENSIONAL_SIZE` |
 | Frame | the characteristic's tolerance entity (`FLATNESS_TOLERANCE`, `POSITION_TOLERANCE` and so on) with its zone value as a `LENGTH_MEASURE_WITH_UNIT`, on a `SHAPE_ASPECT` of the controlled faces |
 | Frame on a model edge | the same tolerance entity, on a `SHAPE_ASPECT` of the edge's `EDGE_CURVE` |
-| Frame's datums | `DATUM_SYSTEM` of `DATUM_REFERENCE_COMPARTMENT`s, primary first, Ⓜ or Ⓛ as a simple datum reference modifier |
+| Frame's datums | `DATUM_SYSTEM` of `DATUM_REFERENCE_COMPARTMENT`s, primary first, Ⓜ or Ⓛ as a simple datum reference modifier; a common datum (A-B) is one compartment with a `COMMON_DATUM_LIST` of `DATUM_REFERENCE_ELEMENT`s |
 | Ⓜ or Ⓛ on the zone | `GEOMETRIC_TOLERANCE_WITH_MODIFIERS` |
 | ⌀ or S⌀ zone | `TOLERANCE_ZONE` with `TOLERANCE_ZONE_FORM` `cylindrical or circular` or `spherical` |
 | ⌀ or R dimension on a plane | `DIMENSIONAL_SIZE` named `diameter` or `radius` on a `SHAPE_ASPECT` of the cylinder, cone or sphere faces its circle lies on |
@@ -63,7 +63,7 @@ What comes in:
 |---|---|
 | `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the face or edge of the datum feature; the same letters again on that face or edge are the same datum |
 | `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's face |
-| A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
+| A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ; the datums of one compartment (`COMMON_DATUM_LIST`) come in as a common datum (A-B) |
 
 A feature's faces are the ones it names itself, one at a time (`GEOMETRIC_ITEM_SPECIFIC_USAGE`) or as a set (`ITEM_IDENTIFIED_REPRESENTATION_USAGE`), and those of its members (`SHAPE_ASPECT_RELATIONSHIP`) when it is a group (`COMPOSITE_SHAPE_ASPECT`, `COMPOSITE_GROUP_SHAPE_ASPECT`, `ALL_AROUND_SHAPE_ASPECT`) or a `DATUM_FEATURE`, through groups inside groups. A member or face named twice counts once. A datum or tolerance comes in when that is one face or edge. On several, such as the two halves of a bore or a pattern of holes, it is left out, and its line in `not_read` gives their number: on the first alone it would ask for less. A datum or tolerance all around its feature is left out the same way, also when only a member of its group is all around. A group with no members, one that is a member of itself, one with a member that names no face, and one of more than 4096 features or 16 levels are listed too.
 
@@ -73,6 +73,7 @@ A tolerance comes in as the file has it or not at all: without one of its condit
 - a value for each unit of length or area, a maximum value, an unequally divided zone;
 - a projected zone, a zone of changing width, with a direction or with boundaries of its own;
 - a zone form the frame has no sign for. `cylindrical or circular`, `within a cylinder` and `within a circle` read as ⌀, `spherical` and `within a sphere` as S⌀, and `between two …`, `unknown` or no name as the value alone;
+- a common datum of more than four datums, or a modifier on a common datum as a whole;
 - the angle a runout is measured at;
 - a frame of several rows (each row is listed) or another link to a second tolerance.
 

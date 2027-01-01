@@ -384,7 +384,7 @@ mod tests {
                 zone: PmiZone::Diameter,
                 material: None,
                 items: items(wall),
-                datums: labels.into_iter().map(|label| PmiDatumRef { label: label.into(), material: None }).collect(),
+                datums: labels.into_iter().map(|label| PmiDatumRef { label: label.into(), material: None, common: Vec::new() }).collect(),
             }],
         };
         for (plane, value) in [(planes[1], 20.0), (planes[2], 15.0)] {

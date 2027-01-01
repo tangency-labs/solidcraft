@@ -34,7 +34,7 @@ use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, a
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
 use solidcraft_geom::Vec3Geom;
-use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
+use solidcraft_geom::gdt::{Characteristic, DatumReference, MaterialModifier, ZoneShape};
 use solidcraft_kernel::{
     FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
     PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
@@ -66,6 +66,12 @@ fn material(m: Option<MaterialModifier>) -> Option<PmiMaterial> {
         MaterialModifier::Maximum => PmiMaterial::Maximum,
         MaterialModifier::Least => PmiMaterial::Least,
     })
+}
+
+/// A frame's datum compartment: one datum, or a common datum with each of its datums.
+fn datum_ref(r: &DatumReference) -> PmiDatumRef {
+    let common = r.common.iter().map(|d| (d.identifier.clone(), material(d.material))).collect();
+    PmiDatumRef { label: r.identifier.clone(), material: material(r.material), common }
 }
 
 /// The tolerance entity for `c`. ISO's ◎ on a derived axis (a frame on a size dimension) is
@@ -551,9 +557,9 @@ pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units:
                 if f.zone.projected_height_mm.is_some() {
                     return Err("a projected zone is not written yet".to_owned());
                 }
-                if let Some(missing) = f.datums.iter().find(|r| !letters.contains(&(plane.component, &r.identifier))) {
-                    let label = &missing.identifier;
-                    return Err(if letters.iter().any(|(_, l)| l == label) {
+                let mut named = f.datums.iter().flat_map(DatumReference::letters);
+                if let Some(label) = named.find(|l| !letters.contains(&(plane.component, *l))) {
+                    return Err(if letters.iter().any(|(_, l)| *l == label) {
                         format!("it names datum {label} of its own component, which is not written; the file's datum {label} is another component's")
                     } else {
                         format!("it names datum {label}, which is not written")
@@ -571,7 +577,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units:
                         ZoneShape::SphericalDiameter => PmiZone::SphericalDiameter,
                     },
                     material: material(f.zone.material),
-                    datums: f.datums.iter().map(|r| PmiDatumRef { label: r.identifier.clone(), material: material(r.material) }).collect(),
+                    datums: f.datums.iter().map(datum_ref).collect(),
                     items,
                 })
             })();

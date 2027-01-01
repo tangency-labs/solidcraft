@@ -545,11 +545,24 @@ pub fn write_pmi(
         } else {
             let mut compartments = Vec::new();
             for d in &t.datums {
-                let datum = datums
-                    .get(d.label.as_str())
-                    .ok_or_else(|| invalid(format!("tolerance `{}` names datum `{}`, which is not written", t.name, d.label)))?;
-                let modifiers = d.material.map_or("$".to_owned(), |m| format!("(SIMPLE_DATUM_REFERENCE_MODIFIER(.{}.))", m.word()));
-                compartments.push(out.add(&format!("DATUM_REFERENCE_COMPARTMENT('','',{},.F.,{},{modifiers})", r(pds), r(*datum))));
+                let mut members = Vec::new();
+                for (label, material) in d.members() {
+                    let datum =
+                        datums.get(label).ok_or_else(|| invalid(format!("tolerance `{}` names datum `{label}`, which is not written", t.name)))?;
+                    let modifiers = material.map_or("$".to_owned(), |m| format!("(SIMPLE_DATUM_REFERENCE_MODIFIER(.{}.))", m.word()));
+                    members.push((*datum, modifiers));
+                }
+                // A common datum's compartment has its datums as elements, each with its own modifier.
+                let (base, modifiers) = match members.as_slice() {
+                    [(datum, modifiers)] => (r(*datum), modifiers.clone()),
+                    several => {
+                        let element =
+                            |(datum, m): &(u64, String)| out.add(&format!("DATUM_REFERENCE_ELEMENT('','',{},.F.,{},{m})", r(pds), r(*datum)));
+                        let elements: Vec<u64> = several.iter().map(element).collect();
+                        (format!("COMMON_DATUM_LIST({})", refs(&elements)), "$".to_owned())
+                    }
+                };
+                compartments.push(out.add(&format!("DATUM_REFERENCE_COMPARTMENT('','',{},.F.,{base},{modifiers})", r(pds))));
             }
             Some(out.add(&format!("DATUM_SYSTEM('','',{},.F.,{})", r(pds), refs(&compartments))))
         };

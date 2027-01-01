@@ -37,7 +37,7 @@ use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standa
 use solidcraft_sketch::Sketch;
 
 use crate::drawing::dimension::{check_edge, check_face};
-use crate::drawing::gdt::{Attention, check_letters, next_letter};
+use crate::drawing::gdt::{Attention, check_datums, check_letters, next_letter};
 use crate::format::MAX_REAL;
 use crate::model_ref::{ModelEdge, ModelFace, Reference, Status};
 use crate::{DocError, Document, Model, PlaneRef, Result};
@@ -542,7 +542,7 @@ impl Annotations {
 
     /// The frames in component `component` that name datum `letters`.
     pub fn frames_naming(&self, component: u64, letters: &str) -> Vec<u64> {
-        self.frames_of(component).filter(|f| f.datums.iter().any(|d| d.identifier == letters)).map(|f| f.id).collect()
+        self.frames_of(component).filter(|f| f.datums.iter().any(|d| d.letters().any(|l| l == letters))).map(|f| f.id).collect()
     }
 
     /// What needs attention apart from lost references, in plane then id order: frames naming a
@@ -557,9 +557,9 @@ impl Annotations {
                 if let Err(why) = frame.frame(standard).validate() {
                     out.push(Attention::InvalidFrame { frame: frame.id, why: why.0.into() });
                 }
-                for datum in &frame.datums {
-                    if self.datum_lettered(plane.component, &datum.identifier).is_none() {
-                        out.push(Attention::MissingDatum { frame: frame.id, letters: datum.identifier.clone() });
+                for letters in frame.datums.iter().flat_map(DatumReference::letters) {
+                    if self.datum_lettered(plane.component, letters).is_none() {
+                        out.push(Attention::MissingDatum { frame: frame.id, letters: letters.to_owned() });
                     }
                 }
             }
@@ -619,9 +619,7 @@ impl Annotations {
                     )?;
                 }
                 require(frame.datums.len() <= 3, || "a frame names at most three datums".into())?;
-                for datum in &frame.datums {
-                    check_letters(&datum.identifier)?;
-                }
+                check_datums(&frame.datums)?;
                 require(frame.zone.value_mm.is_finite() && frame.zone.projected_height_mm.is_none_or(f64::is_finite), || {
                     "its tolerance is a finite number".into()
                 })?;

@@ -603,7 +603,7 @@ mod tests {
     /// Ø position Ⓜ of the top to A and B Ⓜ, and circular runout of the front to A.
     fn sample_pmi(body: &Body) -> StepPmi {
         let face = |axis, high| PmiItem::Face(PmiFace { body: 0, face: box_face(body, axis, high) });
-        let to = |label: &str, material| PmiDatumRef { label: label.into(), material };
+        let to = |label: &str, material| PmiDatumRef { label: label.into(), material, common: Vec::new() };
         let tolerance = |kind, name: &str, value_mm, zone, material, datums, faces| PmiTolerance {
             kind,
             name: name.into(),
@@ -1126,7 +1126,7 @@ mod tests {
                 value_mm: 0.05,
                 zone: PmiZone::Diameter,
                 material: None,
-                datums: vec![PmiDatumRef { label: "A".into(), material: None }],
+                datums: vec![PmiDatumRef { label: "A".into(), material: None, common: Vec::new() }],
                 items: vec![PmiItem::Face(PmiFace { body: 1, face: side })],
             });
         };
@@ -1367,7 +1367,7 @@ mod tests {
             ("unknown datum", &|p| p.tolerances[1].datums[0].label = "C".into()),
             ("face not written", &|p| p.datums[0].items[0] = PmiItem::Face(PmiFace { body: 0, face: 99 })),
             ("body not written", &|p| p.tolerances[0].items[0] = PmiItem::Face(PmiFace { body: 1, face: 0 })),
-            ("datum on a form tolerance", &|p| p.tolerances[0].datums.push(PmiDatumRef { label: "A".into(), material: None })),
+            ("datum on a form tolerance", &|p| p.tolerances[0].datums.push(PmiDatumRef { label: "A".into(), material: None, common: Vec::new() })),
             ("no datum where one is needed", &|p| p.tolerances[1].datums.clear()),
             ("zero zone", &|p| p.tolerances[0].value_mm = 0.0),
         ];

@@ -26,7 +26,7 @@ fn every_kind() -> (Vec<Body>, StepPmi) {
     let edge = r.edges.iter().position(|e| e.vertices.iter().all(|v| r.vertices[*v as usize].point[2].abs() < 1e-9)).unwrap();
     let other = r.edges.iter().position(|e| e.vertices.iter().all(|v| (r.vertices[*v as usize].point[2] - 10.0).abs() < 1e-9)).unwrap();
     let corner = r.vertices.iter().position(|v| (0..3).all(|i| v.point[i].abs() < 1e-9)).unwrap();
-    let to = |label: &str, material| PmiDatumRef { label: label.into(), material };
+    let to = |label: &str, material| PmiDatumRef { label: label.into(), material, common: Vec::new() };
     let tolerance =
         |kind, name: &str, value_mm, zone, material, datums, items| PmiTolerance { kind, name: name.into(), value_mm, zone, material, datums, items };
     let dimension = |measured, value, deviations, qualifier, fit, datum| PmiDimension { measured, value, deviations, qualifier, fit, datum };
@@ -156,6 +156,27 @@ fn the_pmi_the_writer_writes_reads_back_as_given() {
     assert_eq!(read, ids);
 }
 
+/// A common datum (`A-B`) is one compartment with a list of its datums, each with its modifier, and
+/// reads back as that; A and then B are two compartments.
+#[test]
+fn a_common_datum_reads_back_as_one_and_two_datums_as_two() {
+    let (bodies, mut pmi) = every_kind();
+    let like = pmi.tolerances.iter().find(|t| t.kind == PmiToleranceKind::CircularRunout).unwrap().clone();
+    let to = |label: &str, material, common| PmiDatumRef { label: label.into(), material, common };
+    let common = to("A", None, vec![("B".to_owned(), Some(PmiMaterial::Maximum))]);
+    pmi.tolerances = vec![
+        PmiTolerance { name: "one".into(), datums: vec![common, to("C", None, Vec::new())], ..like.clone() },
+        PmiTolerance { name: "two".into(), datums: vec![to("A", None, Vec::new()), to("B", Some(PmiMaterial::Maximum), Vec::new())], ..like },
+    ];
+    let text = export(&bodies, &pmi).text;
+    assert_eq!(text.matches("COMMON_DATUM_LIST(").count(), 1);
+    assert_eq!(text.matches("=DATUM_REFERENCE_ELEMENT(").count(), 2);
+    let (read, _, not_read) = read_ids(&p21::parse(&text).unwrap());
+    assert_eq!(not_read, Vec::<String>::new());
+    let datums = |p: &StepPmi| p.tolerances.iter().map(|t| (t.name.clone(), t.datums.clone())).collect::<Vec<_>>();
+    assert_eq!(datums(&read), datums(&pmi));
+}
+
 /// Files written up to 0.71.0 give a circular runout a sixth, unset value (`$`, also in the record
 /// of a complex one) and leave the `applies_to` of a size on a datum feature as `*`. They read the
 /// same as today's files, where the runout has its five inherited values and the size names itself.
@@ -197,7 +218,7 @@ fn runouts_and_datum_sizes_of_older_exports_read_as_todays_do() {
         runouts.iter().map(|t| (t.name.as_str(), t.value_mm, t.material)).collect::<Vec<_>>(),
         [("F4", 0.02, None), ("F7", 0.02, Some(PmiMaterial::Maximum))]
     );
-    assert!(runouts.iter().all(|t| t.datums == [PmiDatumRef { label: "C".into(), material: None }]), "{runouts:?}");
+    assert!(runouts.iter().all(|t| t.datums == [PmiDatumRef { label: "C".into(), material: None, common: Vec::new() }]), "{runouts:?}");
     assert_eq!(ids.dimensions.iter().filter_map(|d| d.datum.as_deref()).collect::<Vec<_>>(), ["C"]);
     assert_eq!(read(&older), ((ids, datum_ids, vec![]), on_bodies));
 }

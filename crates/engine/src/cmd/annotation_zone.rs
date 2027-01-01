@@ -135,7 +135,7 @@ impl Session {
 
 /// The datums `frame` names, by letters, primary first.
 pub(super) fn letters(frame: &ModelFrame) -> Vec<String> {
-    frame.datums.iter().map(|d| d.identifier.clone()).collect()
+    frame.datums.iter().map(|d| d.letters().collect::<Vec<_>>().join("-")).collect()
 }
 
 impl<'a> Place<'a> {
@@ -260,6 +260,9 @@ impl<'a> Place<'a> {
     fn flat_datum<'f>(&self, named: &'f DatumReference, own: &FlatFace) -> std::result::Result<FlatDatum<'f>, NoZone> {
         let letters = named.identifier.as_str();
         let unknown = |why: &str| NoZone::not_yet(format!("datum {letters} {why}: what it holds isn't worked out yet"));
+        if !named.common.is_empty() {
+            return Err(unknown("is part of a common datum"));
+        }
         let mut found = self.doc.annotations.datums_of(self.component).filter(|d| d.letters == letters);
         let feature = match (found.next(), found.next()) {
             (Some(feature), None) => feature,

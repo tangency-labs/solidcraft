@@ -48,7 +48,7 @@ fn datum(d: &mut Drawing, ids: &mut IdSource, view: u64, letters: &str) -> u64 {
 
 fn frame(d: &mut Drawing, ids: &mut IdSource, view: u64, characteristic: Characteristic, datums: &[&str]) -> u64 {
     let id = d.allocate_id(ids).unwrap();
-    let datums = datums.iter().map(|l| DatumReference { identifier: (*l).into(), material: None }).collect();
+    let datums = datums.iter().map(|l| DatumReference { identifier: (*l).into(), material: None, common: Vec::new() }).collect();
     d.feature_frames.add([Arc::new(FeatureFrame {
         id,
         view,
@@ -138,7 +138,7 @@ fn a_frame_on_a_holes_axis_saves_its_pick_and_takes_position_or_concentricity_on
     let diameter = Zone { value_mm: 0.1, shape: ZoneShape::Diameter, material: Some(MaterialModifier::Maximum), projected_height_mm: None };
     let mut add = |d: &mut Drawing, controls: Controls, characteristic: Characteristic, zone: Zone| {
         let id = d.allocate_id(&mut ids).unwrap();
-        let datums = vec![DatumReference { identifier: "A".into(), material: None }];
+        let datums = vec![DatumReference { identifier: "A".into(), material: None, common: Vec::new() }];
         d.feature_frames.add([Arc::new(FeatureFrame {
             id,
             view,
@@ -301,7 +301,7 @@ fn a_damaged_record_is_refused_when_read() {
     d.feature_frames.add([Arc::new(bad.clone())]);
     assert!(d.validate().is_err(), "a text the lettering doesn't have");
     bad.tolerance_text.clear();
-    bad.datums = ["A", "B", "C", "D"].iter().map(|l| DatumReference { identifier: (*l).into(), material: None }).collect();
+    bad.datums = ["A", "B", "C", "D"].iter().map(|l| DatumReference { identifier: (*l).into(), material: None, common: Vec::new() }).collect();
     d.feature_frames.clear();
     d.feature_frames.add([Arc::new(bad)]);
     assert!(d.validate().is_err(), "four datums");
@@ -371,7 +371,7 @@ fn model_plane() -> crate::annotations::AnnotationPlane {
             at: [10.0, 40.0],
             characteristic: Characteristic::Parallelism,
             zone: Zone { value_mm: 0.05, shape: ZoneShape::Width, material: None, projected_height_mm: None },
-            datums: vec![DatumReference { identifier: "A".into(), material: None }],
+            datums: vec![DatumReference { identifier: "A".into(), material: None, common: Vec::new() }],
             filters: Vec::new(),
             checks: Vec::new(),
         }],

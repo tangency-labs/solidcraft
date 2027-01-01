@@ -21,9 +21,9 @@ use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::naming::{edge_names, face_names, face_spot};
 use solidcraft_doc::{Document, ModelBody, PlaneRef};
 use solidcraft_geom::PlaneGeom;
-use solidcraft_geom::gdt::{Characteristic, DatumReference, MaterialModifier, Zone, ZoneShape};
+use solidcraft_geom::gdt::{Characteristic, CommonDatum, DatumReference, MaterialModifier, Zone, ZoneShape};
 use solidcraft_kernel::api::record::{Plane, Vec3};
-use solidcraft_kernel::{PmiItem, PmiMaterial, PmiMeasured, PmiToleranceKind, PmiZone, StepImport};
+use solidcraft_kernel::{PmiDatumRef, PmiItem, PmiMaterial, PmiMeasured, PmiToleranceKind, PmiZone, StepImport};
 
 use super::standard_of;
 use crate::schema::insert_step::PmiRead;
@@ -56,6 +56,12 @@ fn material(m: Option<PmiMaterial>) -> Option<MaterialModifier> {
         PmiMaterial::Maximum => MaterialModifier::Maximum,
         PmiMaterial::Least => MaterialModifier::Least,
     })
+}
+
+/// A tolerance's datum compartment as a frame names it.
+fn datum_reference(d: &PmiDatumRef) -> DatumReference {
+    let common = d.common.iter().map(|(label, m)| CommonDatum { identifier: label.clone(), material: material(*m) }).collect();
+    DatumReference { identifier: d.label.clone(), material: material(d.material), common }
 }
 
 /// `p`, a point of `b`'s geometry, in the design's frame, where `b`'s component stands now.
@@ -238,8 +244,7 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
     }
     for (t, named, on_body) in new_frames {
         let component = on_body.component;
-        let datums: Vec<DatumReference> =
-            t.datums.iter().map(|d| DatumReference { identifier: d.label.clone(), material: material(d.material) }).collect();
+        let datums: Vec<DatumReference> = t.datums.iter().map(datum_reference).collect();
         // By the file's datum, not its letters: its own component may have another datum so lettered.
         // A `DATUM` the file ties to nothing has only its letters to go by; one whose feature did not
         // come in is missing, whatever else has its letters.
@@ -250,15 +255,15 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
                 s.doc.annotations.datum_lettered(component, label).is_some()
             }
         };
-        if let Some((missing, id)) = t.datums.iter().zip(named).find(|(d, id)| !here(&d.label, **id)) {
+        let labels = t.datums.iter().flat_map(|d| d.members().map(|(label, _)| label));
+        if let Some((missing, id)) = labels.zip(named).find(|(label, id)| !here(label, **id)) {
             let why = match came_in.iter().find(|(datum, _)| datum == id) {
                 Some((_, other)) => format!(
-                    "its datum {} is on {} and it is on {}: a tolerance names datums of its own component",
-                    missing.label,
+                    "its datum {missing} is on {} and it is on {}: a tolerance names datums of its own component",
                     component_words(s, *other),
                     component_words(s, component)
                 ),
-                None => format!("its datum {} did not come in", missing.label),
+                None => format!("its datum {missing} did not come in"),
             };
             out.not_read.push(format!("tolerance `{}`: {why}", t.name));
             continue;

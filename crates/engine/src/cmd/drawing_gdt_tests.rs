@@ -430,7 +430,7 @@ fn an_older_position_frame_on_a_rim_moves_to_the_axis_only_when_picked_again() {
     put_frame(&mut s, &frame, |f| {
         f.characteristic = Characteristic::Position;
         f.zone.shape = ZoneShape::Diameter;
-        f.datums = vec![DatumReference { identifier: "A".into(), material: None }];
+        f.datums = vec![DatumReference { identifier: "A".into(), material: None, common: Vec::new() }];
     });
     let inspect = |s: &mut Session| run(s, FRAME_INSPECT, json!({"frame": frame}));
     let old = inspect(&mut s);
@@ -2923,6 +2923,79 @@ fn datum_systems_share_across_planes_but_keep_order_and_each_material_modifier()
     assert_eq!(datum_systems(&mut s, json!({})), expected);
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(datum_systems(&mut s, json!({})), lost);
+}
+
+/// A-B in one compartment is one common datum: the list keeps it apart from A and then B, a rename
+/// is found by the check on each of its datums, and STEP brings it back as one.
+#[test]
+fn a_common_datum_stays_one_compartment_in_lists_checks_and_step() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, plane, [0., 20., 15.]);
+    let b = datum_on(&mut s, plane, [80., 20., 15.]);
+    let top = json!({"face": [40, 20, 30]});
+    let two = tolerance_on(&mut s, plane, top.clone(), "surface_profile", 0.1, &["A", "B"]);
+    let add = |datums: Value| json!({"plane": plane, "controls": {"face": [40, 20, 30]}, "at": [50, 20], "characteristic": "surface_profile", "tolerance_mm": 0.1, "datums": datums});
+    let one = run(&mut s, "annotation.frame.add", add(json!([{"letters": "A", "common": [{"letters": "B"}]}])))["id"].as_u64().unwrap();
+    let list = datum_systems(&mut s, json!({}));
+    let member = |letters: &str, id: u64| json!({"letters": letters, "material": "none", "status": "resolved", "datum": id});
+    let mut joined = member("A", a);
+    joined["common"] = json!([member("B", b)]);
+    assert_eq!(list["systems"].as_array().unwrap().len(), 2, "{list}");
+    assert_eq!(list["systems"][0], json!({"component": 0, "datums": [member("A", a), member("B", b)], "frames": [two]}));
+    assert_eq!(list["systems"][1], json!({"component": 0, "datums": [joined], "frames": [one]}));
+
+    // Each letter once, and only ones the part has or can have.
+    for bad in [
+        json!([{"letters": "A", "common": [{"letters": "A"}]}]),
+        json!([{"letters": "A", "common": [{"letters": "b"}]}]),
+        json!([{"letters": "A", "common": [{"letters": "B"}]}, {"letters": "B"}]),
+    ] {
+        refused(&mut s, "annotation.frame.add", add(bad));
+    }
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-common-datum-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step").to_string_lossy().into_owned();
+    run(&mut s, "file.export_step", json!({"path": path, "pmi": true}));
+    let mut back = Session::default();
+    run(&mut back, "file.insert_step", json!({"path": path, "pmi": true}));
+    let read = datum_systems(&mut back, json!({}));
+    let letters: Vec<Value> = read["systems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| json!([x["datums"].as_array().unwrap().len(), x["datums"][0]["common"][0]["letters"]]))
+        .collect();
+    assert_eq!(letters, [json!([2, null]), json!([1, "B"])], "{read}");
+    std::fs::remove_dir_all(&dir).ok();
+
+    // B without its datum: the frame that names it in A-B is as open as the one that names it alone.
+    run(&mut s, "annotation.datum.edit", json!({"datum": b, "set": {"letters": "D"}}));
+    let lost = datum_systems(&mut s, json!({}));
+    assert_eq!((lost["systems"].as_array().unwrap().len(), lost["unresolved"].as_array().unwrap().len()), (0, 2), "{lost}");
+}
+
+/// A bearing seat may run true about the axis both seats give together, A-B: it is only one of the
+/// two. About its own axis alone, A, it controls nothing, and the check says so.
+#[test]
+fn a_bearing_seat_runs_true_about_the_common_axis_of_both_seats() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 80, "base": [0, 0, 0], "axis": "Z", "body_name": "Shaft"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 40, "base": [0, 0, 20], "axis": "Z", "operation": "join", "targets": ["Shaft"]}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let seat = json!({"face": [0, -10, 10]});
+    datum_on(&mut s, plane, [0., -10., 10.]);
+    datum_on(&mut s, plane, [0., -10., 70.]);
+    let runout = |datums: Value| json!({"plane": plane, "controls": seat, "at": [40, 20], "characteristic": "circular_runout", "tolerance_mm": 0.01, "datums": datums});
+    let wrong = |s: &mut Session, id: u64| {
+        let check = run(s, "annotation.check", json!({}));
+        check["findings"].as_array().unwrap().iter().any(|f| f["object"] == json!({"kind": "frame", "id": id}) && f["kind"] == "self_datum")
+    };
+    let both = run(&mut s, "annotation.frame.add", runout(json!([{"letters": "A", "common": [{"letters": "B"}]}])))["id"].as_u64().unwrap();
+    assert!(!wrong(&mut s, both));
+    let own = run(&mut s, "annotation.frame.add", runout(json!([{"letters": "A"}])))["id"].as_u64().unwrap();
+    assert!(wrong(&mut s, own) && !wrong(&mut s, both));
 }
 
 #[test]

@@ -800,6 +800,8 @@ const MODIFIER_LIMIT: usize = 64;
 
 /// The most datums a tolerance is read with: SolidCraft's frames name no more.
 const DATUM_LIMIT: usize = 3;
+/// The most datums a common datum is read with, as SolidCraft's frames name.
+const COMMON_LIMIT: usize = 4;
 
 /// The Ⓜ or Ⓛ among modifiers, and the others, which SolidCraft has no place for, in plain words.
 /// Files write them in a list, or one alone without it.
@@ -1126,23 +1128,47 @@ fn tolerance(ex: &Exchange, e: &Entity, about: Option<&About>, aspects: &Aspects
         }
         for compartment in compartments {
             let c = compartment.as_ref_id().and_then(|c| ex.get(c)).ok_or("a missing datum compartment")?;
-            let (datum, label) = c
-                .params()
-                .get(4)
-                .and_then(Param::as_ref_id)
-                .and_then(|d| Some((d, ex.get(d)?)))
-                .filter(|(_, d)| d.name() == "DATUM")
-                .and_then(|(id, d)| Some((id, d.params().get(4).and_then(Param::as_str)?)))
-                .ok_or("a datum compartment of a common datum or no datum (one datum each is read)")?;
-            if too_long(label) {
-                return Err(format!("it names datum {}: {TOO_LONG}", clip(label)));
+            // One datum, or the elements of a common datum, each with a modifier of its own.
+            let elements: Vec<&Entity> = match c.params().get(4) {
+                Some(Param::Typed(kind, list)) if kind == "COMMON_DATUM_LIST" => {
+                    let list = match list.as_slice() {
+                        [Param::List(list)] => list.as_slice(),
+                        _ => return Err("a common datum with no datums".into()),
+                    };
+                    if list.len() > COMMON_LIMIT {
+                        return Err(cannot_keep(&[format!("a common datum of more than {COMMON_LIMIT} datums")]));
+                    }
+                    if modifiers(c.params().get(5..).unwrap_or(&[])) != (None, Vec::new()) {
+                        return Err(cannot_keep(&["a modifier on a whole common datum".to_owned()]));
+                    }
+                    let element = |e: &Param| e.as_ref_id().and_then(|e| ex.get(e)).filter(|e| e.name() == "DATUM_REFERENCE_ELEMENT");
+                    list.iter().map(element).collect::<Option<_>>().ok_or("a common datum with a missing datum")?
+                }
+                _ => vec![c],
+            };
+            let mut members = Vec::new();
+            for element in elements {
+                let (datum, label) = element
+                    .params()
+                    .get(4)
+                    .and_then(Param::as_ref_id)
+                    .and_then(|d| Some((d, ex.get(d)?)))
+                    .filter(|(_, d)| d.name() == "DATUM")
+                    .and_then(|(id, d)| Some((id, d.params().get(4).and_then(Param::as_str)?)))
+                    .ok_or("a datum compartment that names no datum")?;
+                if too_long(label) {
+                    return Err(format!("it names datum {}: {TOO_LONG}", clip(label)));
+                }
+                let (material, lost) = modifiers(element.params().get(5..).unwrap_or(&[]));
+                if !lost.is_empty() {
+                    return Err(cannot_keep(&lost.iter().map(|m| format!("{m} on datum {label}")).collect::<Vec<_>>()));
+                }
+                members.push((label.to_owned(), material));
+                datum_ids.push(datum);
             }
-            let (material, lost) = modifiers(c.params().get(5..).unwrap_or(&[]));
-            if !lost.is_empty() {
-                return Err(cannot_keep(&lost.iter().map(|m| format!("{m} on datum {label}")).collect::<Vec<_>>()));
-            }
-            datums.push(PmiDatumRef { label: label.to_owned(), material });
-            datum_ids.push(datum);
+            let mut members = members.into_iter();
+            let (label, material) = members.next().ok_or("a common datum with no datums")?;
+            datums.push(PmiDatumRef { label, material, common: members.collect() });
         }
     }
     Ok((PmiTolerance { kind, name, value_mm, zone: zone.unwrap_or(PmiZone::Width), material, datums, items: toleranced }, datum_ids))

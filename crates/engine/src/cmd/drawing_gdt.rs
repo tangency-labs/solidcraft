@@ -173,11 +173,14 @@ fn datums(record: &Drawing, given: &[DatumRefParam], cmd: &str) -> Result<Vec<Da
     given
         .iter()
         .map(|d| {
-            check_letters(&d.letters).map_err(|e| bad(cmd, e.to_string()))?;
-            if record.datum_lettered(&d.letters).is_none() {
-                return Err(bad(cmd, format!("no datum feature on the drawing is lettered {}: add it first (drawing.gdt.datum.add)", d.letters)));
+            let datum = d.reference();
+            for letters in datum.letters() {
+                check_letters(letters).map_err(|e| bad(cmd, e.to_string()))?;
+                if record.datum_lettered(letters).is_none() {
+                    return Err(bad(cmd, format!("no datum feature on the drawing is lettered {letters}: add it first (drawing.gdt.datum.add)")));
+                }
             }
-            Ok(DatumReference { identifier: d.letters.clone(), material: d.material.and_then(|m| m.modifier()) })
+            Ok(datum)
         })
         .collect()
 }
