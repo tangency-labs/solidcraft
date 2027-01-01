@@ -2822,6 +2822,25 @@ pub(crate) fn preview() -> Option<(Vec<(Dragged, Vec2)>, Vec2, Vec2)> {
     DRAG.with(|g| g.borrow().as_ref().filter(|drag| drag.preview).map(|drag| (drag.items.clone(), drag.moved - drag.applied, drag.moved)))
 }
 
+/// Lets a sheet drag shown as a preview forget what was deleted while the button was held, with
+/// nothing left to move ending it: the move would be refused for one that is gone.
+pub(crate) fn forget_deleted(app: &SolveApp) {
+    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return };
+    DRAG.with(|g| {
+        let mut drag = g.borrow_mut();
+        let Some(live) = drag.as_mut().filter(|drag| drag.preview) else { return };
+        live.items.retain(|(item, _)| match item {
+            Dragged::Drawing(id) => drawing.has_object(*id),
+            Dragged::Label(view) => drawing.view(*view).is_some(),
+            Dragged::BalloonTip(id) => drawing.balloons.by_id(*id).is_some(),
+            _ => true,
+        });
+        if live.items.is_empty() {
+            *drag = None;
+        }
+    });
+}
+
 /// Stop a sheet drag shown as a preview where it began (Esc): what moved while the pointer rested
 /// goes back, by undoing the drag's one step.
 pub(crate) fn drag_cancel(app: &mut SolveApp) {

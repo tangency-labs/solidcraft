@@ -7223,6 +7223,41 @@ fn esc_during_a_placed_drag_moves_nothing() {
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "Esc put it back, no undo step");
 }
 
+/// What is deleted with the button held has nowhere to go: letting go says nothing, and of several
+/// dragged together the rest still move.
+#[test]
+fn a_note_deleted_while_it_is_dragged_is_left_out_of_the_move() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [50, 50], "content": "Gone"})).unwrap()["note"].clone();
+    let id = solidcraft_engine::doc::ids::decode(note.as_str().unwrap()).unwrap();
+    let by = egui::vec2(40.0, 25.0);
+
+    // The note alone.
+    let from = screen_of(&mut h, id);
+    drag_in_frames(&mut h, from, by, 20);
+    assert!(crate::dim_view::preview().is_some(), "the drag is going");
+    h.app.run("drawing.note.delete", json!({"note": note})).unwrap();
+    let (deleted, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    release(&mut h, from + by);
+    assert!(crate::dim_view::dragged().is_none(), "the drag ended");
+    assert!(h.app.status.is_none(), "{:?}", h.app.status);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (deleted, undo), "nothing but the delete");
+
+    // The note with the table, both selected.
+    h.app.run("edit.undo", json!({})).unwrap();
+    select_drawing_objects(&mut h, &[table, id]);
+    let from = screen_of(&mut h, table);
+    let before = screen_of(&mut h, table);
+    drag_in_frames(&mut h, from, by, 20);
+    h.app.run("drawing.note.delete", json!({"note": note})).unwrap();
+    release(&mut h, from + by);
+    assert!(h.app.status.is_none(), "{:?}", h.app.status);
+    assert!((screen_of(&mut h, table) - before - by).length() < 2.0, "the table moved all the way");
+}
+
 /// A drag that goes on after a command ran with the button held moves in a step after that
 /// command's: the command's own step stays, so one undo takes back the drag's later move alone.
 #[test]
