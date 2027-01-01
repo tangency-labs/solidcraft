@@ -269,6 +269,7 @@ pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 #[doc(hidden)]
 pub use features::sweep_orientation;
+pub(crate) use features::take_plastic_rule;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
@@ -538,6 +539,7 @@ mod sketch;
 pub(crate) use sketch::CORNER_MUST;
 pub(crate) use sketch::PLANE_REF_FORMS;
 pub use sketch::SNAP_PREFIXES;
+pub use sketch::TANGENT_TWO_LINES;
 pub(crate) use sketch::author_path_for_rebind;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
