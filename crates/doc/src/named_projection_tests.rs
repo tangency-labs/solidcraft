@@ -3040,6 +3040,48 @@ fn a_round_wall_projected_along_its_axis_stays_linked() {
     }
 }
 
+/// A link saved with the rim of a round end alone, as it was read before #46138, takes the arc over
+/// it too, and follows the radius.
+#[test]
+fn a_round_end_saved_as_its_rim_takes_its_arc() {
+    use serde_json::json;
+    let pin = |r: f64| json!({"type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": r.to_string(), "height": "30"});
+    let ball = |r: f64| json!({"type": "sphere", "center": [0, 0, 30], "radius": r.to_string(), "operation": "join"});
+    let mut doc = Document::default();
+    let of_radius = |r: f64| [pin(r), ball(r)].map(|f| serde_json::from_value::<crate::FeatureKind>(f).unwrap());
+    let features = of_radius(20.0).map(|f| doc.add_feature(f, None).unwrap());
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let source = LinkSource::Face { body: state.bodies[0].name.clone(), at: Vec3::new(12.0, 0.0, 46.0) };
+    let read = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XZ, LinkKind::Project, &source).unwrap();
+    let rim: Vec<LinkGeom> = read.geom.iter().filter(|g| matches!(g, LinkGeom::Line(..))).cloned().collect();
+    assert_eq!((rim.len(), read.geom.len()), (1, 2), "{:?}", read.geom);
+    let mut sketch = Sketch::default();
+    let link = sketch.add_link(LinkKind::Project, read.source.clone(), &rim).unwrap();
+    sketch.links[0].face_name = crate::naming::face_names(&state.bodies[0]).get(read.face_index.unwrap()).cloned();
+    let sketch = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Custom { plane: Plane::XZ }, sketch }, None).unwrap();
+    for r in [20.0, 25.0] {
+        for (id, kind) in features.into_iter().zip(of_radius(r)) {
+            doc.feature_mut(id).unwrap().kind = kind;
+        }
+        model.evaluate(&doc);
+        let result = model.result(sketch).unwrap();
+        assert!(result.error.is_none(), "{result:?}");
+        let state = model.state();
+        let shown = &state.sketch(sketch).unwrap().sketch;
+        assert!(!shown.link(&link).unwrap().lost, "radius {r}: {result:?}");
+        let arcs: Vec<_> =
+            shown.link_curves(&link).into_iter().filter_map(|c| shown.curve_link_geom(c)).filter(|g| !matches!(g, LinkGeom::Line(..))).collect();
+        let centre = Plane::XZ.to_local(Vec3::new(0.0, 0.0, 30.0));
+        assert!(
+            matches!(arcs.as_slice(), [LinkGeom::Arc { c, a, .. }] if c.dist(centre) < 1e-9 && (c.dist(*a) - r).abs() < 1e-9),
+            "radius {r}: {arcs:?}"
+        );
+        assert_eq!(solidcraft_sketch::find_profiles(shown).len(), 1, "radius {r}");
+    }
+}
+
 /// A rounded corner's wall seen along its axis is its quarter arc, not the whole circle round it,
 /// and follows the corner. A link saved with the whole circle takes the arc.
 #[test]

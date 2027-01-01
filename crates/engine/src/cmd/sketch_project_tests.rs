@@ -8893,6 +8893,133 @@ fn a_cylinders_side_face_projected_across_its_axis_is_its_outline() {
     assert!(timeline.as_array().unwrap().iter().all(|e| e.get("warning").is_none_or(Value::is_null)), "{timeline}");
 }
 
+/// The outline of a round end or a cone's tip seen across its axis runs from one end of the rim over
+/// the top to the other. The kernel may give it in two parts that meet on the face, and a rim can be
+/// two edges that fall on one line: the sketch got the rim alone, from some sides or all (#46138).
+/// Either half of a face that the kernel holds as two gives the whole.
+/// A piece that Split Face cut from a cone or a ball keeps its rim alone: the outline runs on over
+/// the other piece.
+#[test]
+fn a_round_end_and_a_cone_seen_from_any_side_are_their_outlines() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -50], [0, 0], [20, 0], [20, -30]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, -30], "start": [20, -30], "sweep": -90}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "body_name": "Turned"}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "radius": 20, "height": 30, "body_name": "Joined"}));
+    run(&mut s, "solid.sphere", json!({"center": [100, 0, 30], "radius": 20, "operation": "join", "targets": ["Joined"]}));
+    run(&mut s, "solid.sphere", json!({"center": [200, 0, 0], "radius": 20, "body_name": "Knob"}));
+    run(&mut s, "solid.box", json!({"corner": [170, -30, -30], "length": 60, "width": 60, "height": 18, "operation": "cut", "targets": ["Knob"]}));
+    run(&mut s, "solid.cone", json!({"base": [300, 0, 0], "radius": 15, "height": 20, "body_name": "Tip"}));
+    run(&mut s, "solid.torus", json!({"major": 15, "minor": 4, "center": [400, 0, 0], "body_name": "Ring"}));
+    run(&mut s, "solid.box", json!({"corner": [370, -30, -30], "length": 60, "width": 60, "height": 30, "operation": "cut", "targets": ["Ring"]}));
+    run(&mut s, "solid.cone", json!({"base": [600, 0, 0], "radius": 15, "height": 20, "body_name": "Cut"}));
+    run(&mut s, "solid.split_face", json!({"body": "Cut", "faces": [[607.5, 0, 10]], "plane": {"origin": [600, 0, 10], "normal": [0, 0, 1]}}));
+    run(&mut s, "solid.sphere", json!({"center": [700, 0, 0], "radius": 20, "body_name": "Halved"}));
+    run(&mut s, "solid.box", json!({"corner": [670, -30, -30], "length": 60, "width": 60, "height": 18, "operation": "cut", "targets": ["Halved"]}));
+    run(&mut s, "solid.split_face", json!({"body": "Halved", "faces": [[712, 0, 16]], "plane": {"origin": [700, 0, 0], "normal": [0, 0, 1]}}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Half"}));
+    run(&mut s, "sketch.line", json!({"points": [[500, -50], [500, 0], [520, 0], [520, -30]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [500, -30], "start": [520, -30], "sweep": -90}));
+    run(&mut s, "sketch.finish", json!({}));
+    let axis = json!({"origin": [500, 0, 0], "dir": [0, 0, 1]});
+    run(&mut s, "solid.revolve", json!({"sketch": "Half", "axis": axis, "angle": 180, "body_name": "Halves"}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Half", "axis": axis, "angle": -180, "operation": "join", "targets": ["Halves"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Gutter"}));
+    run(&mut s, "sketch.line", json!({"points": [[811, 0], [819, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [815, 0], "start": [819, 0], "sweep": 180}));
+    run(&mut s, "sketch.finish", json!({}));
+    let axis = json!({"origin": [800, 0, 0], "dir": [0, 0, 1]});
+    run(&mut s, "solid.revolve", json!({"sketch": "Gutter", "axis": axis, "angle": 180, "body_name": "Turns"}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Gutter", "axis": axis, "angle": -180, "operation": "join", "targets": ["Turns"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Round"}));
+    run(&mut s, "sketch.line", json!({"points": [[900, -30], [900, 0], [920, 0], [920, -26]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [916, -26], "start": [920, -26], "sweep": -90}));
+    run(&mut s, "sketch.line", json!({"points": [[916, -30], [900, -30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let axis = json!({"origin": [900, 0, 0], "dir": [0, 0, 1]});
+    run(&mut s, "solid.revolve", json!({"sketch": "Round", "axis": axis, "angle": 180, "body_name": "Rounded"}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Round", "axis": axis, "angle": -180, "operation": "join", "targets": ["Rounded"]}));
+    // A ball's outline over a flat at height h is twice the arc whose cosine is h / 20.
+    let over = |h: f64| 40.0 * (h / 20.0).det_acos();
+    let half_turn = over(0.0);
+    // The body, a point on its face, how many curves its outline has, their length, the top's height
+    // and how many profiles they close.
+    let cases = [
+        ("Turned", [12.0, 0.0, 46.0], 2, 40.0 + half_turn, 50.0, 1),
+        ("Joined", [112.0, 0.0, 46.0], 2, 40.0 + half_turn, 50.0, 1),
+        ("Knob", [212.0, 0.0, 16.0], 2, 32.0 + over(-12.0), 20.0, 1),
+        ("Tip", [306.0, 0.0, 12.0], 3, 80.0, 20.0, 1),
+        ("Ring", [415.0, 0.0, 4.0], 3, 38.0 + 8.0 * std::f64::consts::PI, 4.0, 2),
+        ("Halves", [508.0, 12.0, 43.856], 2, 40.0 + half_turn, 50.0, 1),
+        ("Halves", [508.0, -12.0, 43.856], 2, 40.0 + half_turn, 50.0, 1),
+        ("Rounded", [911.297, -15.063, 28.828], 4, 72.0 + 4.0 * std::f64::consts::PI, 30.0, 1),
+        // The inner rim's ends lie on the outer's line: no outline starts there, and the link holds.
+        ("Turns", [800.0, -15.0, -4.0], 1, 38.0, 0.0, 0),
+        ("Cut", [612.0, 0.0, 4.0], 1, 30.0, 0.0, 0),
+        ("Halved", [719.6, 0.0, -4.0], 1, 32.0, -12.0, 0),
+    ];
+    for (body, face, count, length, top, profiles) in cases {
+        for (plane, flip) in [("XZ", false), ("XZ", true), ("YZ", false), ("YZ", true)] {
+            // One of its two sides closes alone from there, and the other is not looked for.
+            if body == "Rounded" && plane == "YZ" {
+                continue;
+            }
+            let id = run(&mut s, "sketch.create", json!({"plane": plane, "flip": flip}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.project", json!({"refs": [{"body": body, "face": face}]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let st = s.model.state();
+            let seen = st.sketch(id).unwrap();
+            let sk = &seen.sketch;
+            let curves = sk.link_curves(&sk.links[0].id);
+            let runs: Vec<Vec<cad_values::Vec3>> =
+                curves.iter().map(|i| sk.segs(*i).iter().flat_map(|g| g.polyline(1e-6)).map(|p| seen.plane.to_world(p)).collect()).collect();
+            let long: f64 = runs.iter().flat_map(|r| r.windows(2)).map(|w| w[0].dist(w[1])).sum();
+            let high = runs.iter().flatten().map(|p| p.z).fold(f64::MIN, f64::max);
+            let (closed, lost) = (solidcraft_sketch::find_profiles(sk).len(), sk.links[0].lost);
+            let case = format!(
+                "{body} at {face:?} on {plane}, flipped {flip}: {} curves, {long} long, {high} high, {closed} profiles, lost {lost}",
+                curves.len()
+            );
+            assert!(curves.len() == count && (long - length).abs() < 1e-3 && (high - top).abs() < 1e-3, "{case}");
+            // The half ring's arcs end inside the line its two rims fall on: its link is lost, as before #46138.
+            assert!((!lost || body == "Ring") && closed == profiles, "{case}");
+        }
+    }
+}
+
+/// Two pieces of a ring, the front one with a groove across it. The back piece's silhouette runs over
+/// the groove from end to end, and is not taken for the front's own, which stops at the groove.
+#[test]
+fn a_groove_across_a_piece_of_a_ring_stays_open_in_its_outline() {
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"major": 15, "minor": 4, "center": [0, 0, 0], "body_name": "Ring"}));
+    for (corner, size, operation) in [
+        ([-1, -14, -1], [2, 28, 2], "join"),
+        ([8, -30, -10], [22, 60, 20], "cut"),
+        ([-30, -30, -10], [22, 60, 20], "cut"),
+        ([-3, -30, 2], [6, 28, 8], "cut"),
+    ] {
+        let [length, width, height] = size;
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": corner, "length": length, "width": width, "height": height, "operation": operation, "targets": ["Ring"]}),
+        );
+    }
+    for flip in [false, true] {
+        let id = run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": flip}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"body": "Ring", "face": [5.0, -18.3303, 0.0]}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let st = s.model.state();
+        let sk = &st.sketch(id).unwrap().sketch;
+        // The outline with the groove's three sides, and the square where the bar between the pieces meets it.
+        let (count, closed, lost) = (sk.link_curves(&sk.links[0].id).len(), solidcraft_sketch::find_profiles(sk).len(), sk.links[0].lost);
+        assert!(count == 12 && closed == 2 && !lost, "flipped {flip}: {count} curves, {closed} profiles, lost {lost}");
+    }
+}
+
 /// A 130° sector of a radius-40 cylinder, extruded `height` mm. The arc runs from −30° through
 /// 0° to 100°, so seen along Y the wall's outline reaches x = 40 in the middle of the arc, not
 /// at either cut. The nearer cut (x = 20√3) used to be kept as a line across that outline, and

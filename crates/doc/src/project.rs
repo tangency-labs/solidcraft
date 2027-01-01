@@ -1194,7 +1194,7 @@ fn resolve_uncached(
                             Vec::new()
                         } else {
                             let (g, names) = projected_edges_named(target, &mesh, plane, &edges)?;
-                            let (g, names) = closed_by_silhouettes(target, plane, f as usize, g, names);
+                            let (g, names) = closed_by_silhouettes(target, &mesh, plane, f as usize, g, names);
                             let before = g.len();
                             let g = if certified_planar_construction(target, f as usize) { merge_family_lines(g)? } else { g };
                             edge_names = names_kept(names, before, &g);
@@ -3618,7 +3618,7 @@ fn resolve_named_face(
             Vec::new()
         } else {
             let (geom, names) = projected_edges_named(target, &mesh, plane, &edges)?;
-            let (geom, names) = closed_by_silhouettes(target, plane, index as usize, geom, names);
+            let (geom, names) = closed_by_silhouettes(target, &mesh, plane, index as usize, geom, names);
             let before = geom.len();
             let geom = merge_split_circles(geom);
             let geom = if certified_planar_construction(target, index as usize) { merge_family_lines(geom)? } else { geom };
@@ -3860,7 +3860,7 @@ pub fn resolve_face_indices(
             let (pieces, names) = projected_edges_named(body, &mesh, plane, &edges)?;
             // Only a single face's pieces are named: a family's edges are its outline, not one face's.
             let pieces = if let [index] = indices {
-                let (pieces, names) = closed_by_silhouettes(body, plane, *index, pieces, names);
+                let (pieces, names) = closed_by_silhouettes(body, &mesh, plane, *index, pieces, names);
                 edge_names = names;
                 pieces
             } else {
@@ -6452,16 +6452,18 @@ fn names_after_drops(names: Vec<String>, before: usize, dropped: Option<&[usize]
 /// `geom`, the projected edges of curved face `face` of `body`, closed with the face's exact
 /// silhouettes where its edges leave the outline open: a cylinder's side seen across its axis
 /// projects its rims as two lines, and the silhouettes are the sides between them (#21295). Only
-/// a silhouette both of whose ends close open ends of `geom` is taken: the kernel traces one
-/// silhouette for all the faces on a surface, and one that lies on a neighbouring face meets
-/// this face's edges nowhere. `geom` as it is when it has no open end, the face is planar or
-/// meshed, or the kernel cannot trace its silhouette exactly. A line across the inside of the
-/// outline is dropped on every path ([`without_interior_lines`]). `names` is one per piece of
-/// `geom`, the edge each piece was projected from. A dropped line loses its name. A silhouette
+/// silhouettes that run from one open end of `geom` to another are taken. Where none does, and the
+/// edges are all seen as lines, [`joined_sides`] closes them: the kernel traces one silhouette for
+/// all the faces on a surface, so joined ones may lie on a neighbouring face and come last.
+/// `geom` as it is when nothing closes it, the face is planar or meshed, or the kernel cannot
+/// trace its silhouette exactly. A line across the inside of the outline is dropped on every path
+/// ([`without_interior_lines`]). `names` is one per piece of `geom`, the edge each piece was
+/// projected from. A dropped line loses its name. A silhouette
 /// is a new piece, and the pieces are then joined and drawn once, which can reorder them, so
 /// that path keeps no names: a name indexed by the pieces that went in would land on another.
 fn closed_by_silhouettes(
     body: &crate::ModelBody,
+    mesh: &Mesh,
     plane: &Plane,
     face: usize,
     geom: Vec<LinkGeom>,
@@ -6475,12 +6477,20 @@ fn closed_by_silhouettes(
         let (geom, dropped) = without_interior_lines(geom, tol);
         (geom, names_after_drops(names, before, dropped.as_deref()))
     };
+    if body.body.is_mesh() || body.body.planar_face(face).is_some() {
+        return outline(geom, names);
+    }
     let ends: Vec<Vec2> = geom.iter().filter_map(piece_ends).flatten().collect();
     let open: Vec<Vec2> = ends.iter().copied().filter(|p| ends.iter().filter(|q| q.dist(*p) <= tol).count() == 1).collect();
+    // The silhouettes of a face that Split Face cut run on over the other pieces, and `geom` lacks
+    // the line between them, so nothing says where they leave it.
+    let patch = mesh.surface_patch(face);
+    let cut = has_drawn_seam(mesh, &patch);
+    let edge_on = if cut { Vec::new() } else { edge_on_ends(&geom, tol) };
     // A face bounded by seams alone (a sphere, a whole revolved spline) projects no edge: its
     // outline is its silhouettes, every one of them (#27331).
     let whole = geom.is_empty();
-    if (open.is_empty() && !whole) || body.body.is_mesh() || body.body.planar_face(face).is_some() {
+    if open.is_empty() && edge_on.is_empty() && !whole {
         return outline(geom, names);
     }
     let Some(def) = body.body.outline_prepared_for(face) else { return outline(geom, names) };
@@ -6496,20 +6506,33 @@ fn closed_by_silhouettes(
     cache_test_hooks::note_wall_silhouettes(silhouettes.len());
     let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
+    let mut runs = Vec::new();
     for s in silhouettes {
-        if s.face != face {
+        // The kernel names it after the first face on the surface, maybe the other half of this one.
+        if s.face != face && (cut || !patch.contains(&s.face)) {
             continue;
         }
         let Some(pieces) = silhouette_pieces(&s, size, plane, body.body.planar_edges_tolerance()) else { continue };
         let pieces: Vec<LinkGeom> = pieces.into_iter().map(link_of_piece).collect();
-        if whole {
+        if whole && s.face == face {
             sides.extend(pieces);
             continue;
         }
         let (Some(first), Some(last)) = (pieces.first().and_then(piece_ends), pieces.last().and_then(piece_ends)) else { continue };
-        if closes(first[0]) && closes(last[1]) {
-            sides.extend(pieces);
+        if s.face == face && closes(first[0]) && closes(last[1]) {
+            sides.extend(pieces.iter().cloned());
         }
+        // One along an edge (a round's top circle, on its rim) closes nothing.
+        let on_edge = |p: Vec2| geom.iter().any(|g| solidcraft_kernel::projection::near(&outline_piece(g.clone()), p, tol));
+        if let [LinkGeom::Line(a, b)] = pieces.as_slice()
+            && [*a, (*a + *b) * 0.5, *b].into_iter().all(on_edge)
+        {
+            continue;
+        }
+        runs.push((pieces, [first[0], last[1]]));
+    }
+    if sides.is_empty() {
+        sides = joined_sides(runs, edge_on, reach);
     }
     if sides.is_empty() {
         return outline(geom, names);
@@ -6522,6 +6545,58 @@ fn closed_by_silhouettes(
         tol,
     );
     (geom, Vec::new())
+}
+
+/// Whether a seam that is drawn (a Split Face line, a measured crease) parts the faces of `patch`
+/// from another piece of their surface.
+fn has_drawn_seam(mesh: &Mesh, patch: &[usize]) -> bool {
+    mesh.seams
+        .iter()
+        .zip(&mesh.sharp_edges)
+        .zip(&mesh.edge_faces)
+        .any(|((seam, sharp), faces)| *seam && *sharp && faces.iter().any(|f| patch.contains(&(*f as usize))))
+}
+
+/// The ends of the base that `geom` is, when all of it is lines: where every line that passes ends,
+/// and lies on the others there. A rim seen edge-on can be two edges that fall on one line (#46138).
+fn edge_on_ends(geom: &[LinkGeom], tol: f64) -> Vec<Vec2> {
+    let lines: Option<Vec<[Vec2; 2]>> = geom.iter().map(|g| if matches!(g, LinkGeom::Line(..)) { piece_ends(g) } else { None }).collect();
+    let lines = lines.unwrap_or_default();
+    let on = |[a, b]: [Vec2; 2], p: Vec2| solidcraft_kernel::projection::near(&outline_piece(LinkGeom::Line(a, b)), p, tol);
+    let ends_with = |[p, to]: [Vec2; 2], line: [Vec2; 2]| {
+        let Some(at) = line.iter().position(|q| q.dist(p) <= tol) else { return !on(line, p) };
+        on(line, to) || on([p, to], line[1 - at])
+    };
+    let ends = lines.iter().flat_map(|[a, b]| [[*a, *b], [*b, *a]]);
+    ends.filter(|end| lines.iter().all(|line| ends_with(*end, *line))).map(|[p, _]| p).collect()
+}
+
+/// The silhouettes of `runs` (each its pieces and its two ends) that run from one of the `open`
+/// ends to another, each end reached once: first those that do alone, then several that meet end to
+/// end within `reach`. A ball's outline is cut where the kernel's circle starts, and a cone's two
+/// sides meet at its tip (#46138).
+fn joined_sides(mut runs: Vec<(Vec<LinkGeom>, [Vec2; 2])>, mut open: Vec<Vec2>, reach: f64) -> Vec<LinkGeom> {
+    let closes = |open: &[Vec2], p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
+    runs.sort_by_key(|(_, ends)| !ends.iter().all(|p| closes(&open, *p)));
+    let mut sides = Vec::new();
+    while let Some(i) = runs.iter().position(|(_, ends)| ends.iter().any(|p| closes(&open, *p))) {
+        let (mut side, [start, end]) = runs.remove(i);
+        let (from, mut free) = if closes(&open, start) { (start, end) } else { (end, start) };
+        while !closes(&open, free)
+            && let Some(i) = runs.iter().position(|(_, ends)| ends.iter().any(|p| p.dist(free) <= reach))
+        {
+            let (next, [start, end]) = runs.remove(i);
+            free = if start.dist(free) <= reach { end } else { start };
+            side.extend(next);
+        }
+        if closes(&open, free) {
+            open.retain(|q| q.dist(from) > reach && q.dist(free) > reach);
+            // Arcs of one circle that meet are then one arc.
+            let side = solidcraft_kernel::projection::round_conics(side.into_iter().map(outline_piece).collect());
+            sides.extend(side.into_iter().map(link_of_piece));
+        }
+    }
+    sides
 }
 
 /// The outline of a body seen along the sketch normal: mesh edges between triangles facing the
