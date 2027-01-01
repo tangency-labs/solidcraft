@@ -1302,6 +1302,85 @@ fn an_explicit_sketch_plane_is_read_in_the_frame_asked_for() {
     }
 }
 
+/// #45065: a plane given without an origin (or with a null one) passes through the world's origin,
+/// as one with `[0, 0, 0]` does, in a moved and in a turned active component.
+#[test]
+fn a_plane_without_an_origin_passes_through_the_worlds_in_a_placed_component() {
+    let stl = std::env::temp_dir().join(format!("solidcraft-45065-{}.stl", std::process::id()));
+    let mut mesh = Session::default();
+    run(&mut mesh, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0, 0, -10]}));
+    run(&mut mesh, "file.export", json!({"path": stl.to_str().unwrap()}));
+
+    let moved = json!({"occurrence": "Part:1", "translate": [0, 0, -4], "capture": true});
+    let turned = json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "30 deg", "capture": true});
+    for placement in [moved, turned] {
+        // The planes each command saves, in the component's frame, with `plane` as given.
+        let saved = |origin: Option<Value>| {
+            let with = |key: &str, direction: Value| {
+                let mut plane = json!({"x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+                if key == "normal" {
+                    plane = json!({ "normal": direction });
+                }
+                if let Some(origin) = &origin {
+                    plane["origin"] = origin.clone();
+                }
+                plane
+            };
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "activate": false, "grounded": false}));
+            run(&mut s, "occurrence.move", placement.clone());
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let plane = with("x_dir", Value::Null);
+
+            let sketch = run(&mut s, "sketch.create", json!({"plane": plane, "name": "Made"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            let made = s.model.state().sketch(sketch).unwrap().plane;
+
+            let other = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Moved"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.redefine", json!({"sketch": other, "plane": plane}));
+            let redefined = s.model.state().sketch(other).unwrap().plane;
+
+            run(&mut s, "canvas.insert", json!({"path": crate::tests::image_file(&png_1x1()), "plane": plane, "name": "Picture"}));
+            let (values, _) = s.doc.param_values();
+            let canvas = s.doc.canvases.iter().find(|c| c.name == "Picture").unwrap();
+            let canvas = s.doc.canvas_plane(&values, canvas, &s.model.state()).unwrap();
+
+            run(&mut s, "file.insert_mesh", json!({"path": stl.to_str().unwrap()}));
+            let body = s.model.state().bodies.last().unwrap().name.clone();
+            // Insert Mesh puts it in a component of its own, inside the placed one.
+            let scan = s.doc.components.last().unwrap().name.clone();
+            run(&mut s, "component.activate", json!({ "component": scan }));
+            let stack = run(&mut s, "mesh.section_stack", json!({"body": body, "plane": plane, "from": 1, "to": 3, "spacing": 2}));
+            let first = stack["sketches"][0].as_u64().unwrap();
+            let stacked = s.model.state().sketch(first).unwrap().plane;
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 5], "operation": "new", "body_name": "Block"}));
+            let normal = with("normal", json!([0, 0, 1]));
+            run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": normal}));
+            let mirrored = world_bbox(&s, &s.model.state().bodies.last().unwrap().name);
+
+            let own = run(&mut s, "sketch.create", json!({"plane": plane, "frame": "component", "name": "Own"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            let own = s.model.state().sketch(own).unwrap().plane;
+
+            (vec![("sketch.create", made), ("sketch.redefine", redefined), ("canvas.insert", canvas), ("mesh.section_stack", stacked)], mirrored, own)
+        };
+        let (planes, mirrored, _) = saved(Some(json!([0, 0, 0])));
+        for omitted in [None, Some(Value::Null)] {
+            let (without, image, own) = saved(omitted.clone());
+            for ((id, given), (_, expected)) in without.iter().zip(&planes) {
+                assert!(near(given.origin, expected.origin), "{id} {placement} {omitted:?}: {:?} vs {:?}", given.origin, expected.origin);
+            }
+            assert!(near(image.0, mirrored.0) && near(image.1, mirrored.1), "solid.mirror {placement}: {image:?} vs {mirrored:?}");
+            // In the component's own coordinates the default is the component's own origin.
+            assert!(near(own.origin, Vec3::ZERO), "{placement}: {:?}", own.origin);
+        }
+    }
+    let _ = std::fs::remove_file(stl);
+}
+
 /// #3383: a root body joined into a body of a component turned a quarter turn about X stays where
 /// it is in the world: the join overlaps the plate by 10 x 5 x 5 and is one solid. When the
 /// component moves on, the join follows where both bodies are placed.
