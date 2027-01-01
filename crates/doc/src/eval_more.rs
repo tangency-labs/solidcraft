@@ -2367,32 +2367,29 @@ fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
 /// said. The middle is read only where the body's edge of that index passes through the point the
 /// name found (the mesh's edges are the B-rep's, in its order), and only when it lies between the
 /// ends of the free edge there: at an end (the named edge spans both halves of a doubled sheet,
-/// and the middle is their seam) the picked point picks the half. Sketch lines that follow each
-/// other in line can be one edge of the body (see [`drawn_free_edge`]): a name that says one of
-/// them finds the free edge along that line, not the one the middle of them all is on (#43215).
+/// and the middle is their seam) the picked point picks the half.
 fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
-    let found = named_edge_at(st, sk, name, near).and_then(|(mid, at)| {
-        if let Some(mid) = mid
-            && let Ok(Some(edge)) = sk.free_edge_at(mid)
-            && !sk.free_edge_end_at(&edge, mid)
-        {
-            return Some(edge);
-        }
-        sk.free_edge_at(at).ok().flatten()
-    });
-    if found.as_ref().is_some_and(|edge| !sk.drawn_by_another(edge, name)) {
-        return found;
+    let (mid, at) = named_edge_at(st, sk, name, near)?;
+    if let Some(mid) = mid
+        && let Ok(Some(edge)) = sk.free_edge_at(mid)
+        && !sk.free_edge_end_at(&edge, mid)
+    {
+        return Some(edge);
     }
-    drawn_free_edge(st, sk, name).or(found)
+    sk.free_edge_at(at).ok().flatten()
 }
 
-/// The free edge of sheet `sk` along the sketch line that the model's edge name `name` says, where
-/// its body (as `st` has it) still has the face beside the edge. A feature that bends the sheet
-/// builds its body again, with one side for lines that follow each other in line: no name of theirs
-/// is on it then (see [`crate::SurfaceSheet::free_edge_named`]).
-fn drawn_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str) -> Option<crate::sheet_surface_features::FreeEdge> {
-    let faces = crate::naming::face_names(st.body(&sk.body)?);
-    name.split('|').any(|face| faces.iter().any(|n| n == face)).then(|| sk.free_edge_named(name)).flatten()
+/// The free edge of sheet `sk` along the piece of a side that the model's edge name `name` says, near `near`, for a
+/// feature with a side of several pieces (`runs_on`, #43215). A feature that bends the sheet builds its body again, with
+/// one edge for sketch lines that follow each other in line, and no name of theirs is on it then: the piece is read from
+/// the sheet (see [`crate::SurfaceSheet::free_edge_named`]), where the body still has the face beside it. Any other
+/// feature goes by [`named_free_edge`] alone, so that a design saved before builds as it did.
+fn piece_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
+    let named = named_free_edge(st, sk, name, near).filter(|edge| !sk.drawn_by_another(edge, name));
+    named.or_else(|| {
+        let faces = crate::naming::face_names(st.body(&sk.body)?);
+        name.split('|').any(|face| faces.iter().any(|n| n == face)).then(|| sk.free_edge_named(name)).flatten()
+    })
 }
 
 /// Refuses an edge flange's pick at `p`, by its saved `name` where it has one, that is on an edge
@@ -2713,9 +2710,8 @@ fn fits(doc: &Document, st: &ModelState, owner: u64, most: u8, off: impl Fn(&cra
 
 /// The sheets with an edge at the pick `p`: those the edge's saved `name` finds one on, wherever
 /// the sheet has moved it since (see [`surface_edge_pick`]), else those with an edge near enough,
-/// a bend's too, whose sheet then says why the feature refuses it, else those where the sketch line
-/// in the name draws one (see [`drawn_free_edge`]). A sheet of a component beside `owner`, or
-/// around it, is never picked (#25467).
+/// a bend's too, whose sheet then says why the feature refuses it. A sheet of a component beside
+/// `owner`, or around it, is never picked (#25467).
 fn edge_fits(doc: &Document, st: &ModelState, name: Option<&String>, p: Vec3, owner: u64) -> Vec<SheetFit> {
     let named = |n: &String| {
         fits(doc, st, owner, 1, |s| {
@@ -2728,9 +2724,6 @@ fn edge_fits(doc: &Document, st: &ModelState, name: Option<&String>, p: Vec3, ow
         return on;
     }
     let mut near = fits(doc, st, owner, 1, |s| s.edge_off(p));
-    if let Some(n) = name.filter(|_| near.is_empty()) {
-        return fits(doc, st, owner, 1, |s| Some(s.free_edge_middle(&drawn_free_edge(st, s, n)?).ok()?.dist(p)));
-    }
     for x in &mut near {
         x.inside = st.surface_sheets.get(x.at).is_some_and(|s| !s.sheet.cuts.is_empty() && matches!(s.free_edge_at(p), Ok(None)));
     }
@@ -2885,6 +2878,20 @@ fn sheet_of(doc: &Document, st: &ModelState, kind: &FeatureKind, names: &[String
 /// [`sheet_of`] for feature `f`.
 fn feature_sheet(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<usize>> {
     sheet_of(doc, st, &f.kind, &f.edge_names, f.component, f.sheet_by_order)
+}
+
+/// [`feature_sheet`] for edge flange or hem `f`. With a side of several pieces (`runs_on`, #43215) that moved away from
+/// the point picked, it is the sheet with an edge along the sketch line in the name (see [`piece_edge`]).
+fn side_sheet(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<usize>> {
+    use crate::sheet_side_pieces::{picks, runs_on};
+    let found = feature_sheet(doc, st, f)?;
+    let several = runs_on(&f.kind).is_some_and(|sides| sides.iter().any(|more| !more.is_empty()));
+    if found.is_some() || !several || matches!(f.kind.sheet_body(), Some(Some(_))) {
+        return Ok(found);
+    }
+    let (Some(name), Some(at)) = (f.edge_names.first(), picks(&f.kind).first().copied()) else { return Ok(None) };
+    let along = |s: &crate::SurfaceSheet| Some(s.free_edge_middle(&piece_edge(st, s, name, at)?).ok()?.dist(at));
+    one_sheet(st, Some(&f.kind), &fits(doc, st, f.component, 1, along))
 }
 
 /// The sheet a feature on the edge at `p` works on: the named `body`'s, else the one sheet the
@@ -3821,7 +3828,7 @@ impl Document {
         if !matches!(&f.kind, FeatureKind::SheetFlange { .. }) {
             return None;
         }
-        let at = feature_sheet(self, st, f).ok().flatten()?;
+        let at = side_sheet(self, st, f).ok().flatten()?;
         st.surface_sheets.get(at).map(|sheet| sheet.body.clone())
     }
 
@@ -4137,7 +4144,7 @@ pub(super) fn sheet_eval(
 }
 
 /// The face of the body of `sheet`, as `st` has it, that is the side the edge name `name` says, picked near `near`, with
-/// the side's name, where the body calls that face otherwise (see [`drawn_free_edge`]).
+/// the side's name, where the body calls that face otherwise (see [`piece_edge`]).
 fn side_called_otherwise(st: &ModelState, sheet: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<(usize, String)> {
     let (side, line) = crate::sheet_side_pieces::side_line(name)?;
     let side = format!("{side}{line}");
@@ -4145,7 +4152,7 @@ fn side_called_otherwise(st: &ModelState, sheet: &crate::SurfaceSheet, name: &st
     if sheet.parts.len() != body.body.face_count() || crate::naming::face_names(body).iter().any(|n| *n == side) {
         return None;
     }
-    let middle = sheet.free_edge_middle(&named_free_edge(st, sheet, name, near)?).ok()?;
+    let middle = sheet.free_edge_middle(&piece_edge(st, sheet, name, near)?).ok()?;
     let reach = crate::name_lookup::on_tolerance(body);
     let mut unnamed = sheet.parts.iter().enumerate().filter(|(_, part)| part.is_none()).map(|(face, _)| face);
     let face = unnamed.find(|face| matches!(body.body.point_lies_on_face(*face, middle, reach), Ok(Some(_))))?;
@@ -4156,28 +4163,28 @@ fn side_called_otherwise(st: &ModelState, sheet: &crate::SurfaceSheet, name: &st
 /// side: the pieces in one line with the edge picked are made part of it in the sheet of `st`, as if the sketch had
 /// one line there, and the body's face there has that line's name for what the feature makes on it, as it had with one
 /// line. A piece that is not in line any more is an edge of its own after the others, with the side's angle and
-/// height, where it still belongs to the side; one the sheet doesn't have is left out. `None` for any other feature.
+/// height, where it still belongs to the side; one the sheet doesn't have is left out. An edge that its name doesn't find
+/// (see [`piece_edge`]) is picked at its own middle instead, without a name. `None` for any other feature.
 fn on_whole_sides(doc: &Document, st: &mut ModelState, f: &Feature) -> Result<Option<Feature>> {
-    use crate::sheet_side_pieces::{add_edge, line_of, on_line, picks, runs_on};
+    use crate::sheet_side_pieces::{add_edge, line_of, move_pick, on_line, picks, runs_on};
     let Some(sides) = runs_on(&f.kind).filter(|sides| sides.iter().any(|more| !more.is_empty())) else { return Ok(None) };
-    let Some(i) = feature_sheet(doc, st, f)? else { return Ok(None) };
+    let Some(i) = side_sheet(doc, st, f)? else { return Ok(None) };
     let Some(mut sheet) = st.surface_sheets.get(i).cloned() else { return Ok(None) };
     let mut whole = f.clone();
     let points = picks(&f.kind);
     whole.edge_names.resize(points.len(), String::new());
     let mut called = Vec::new();
+    // Each edge of these sides, by its place among the feature's.
+    let mut built = Vec::new();
     for (k, (more, at)) in sides.iter().zip(points).enumerate() {
         let Some(name) = f.edge_names.get(k).filter(|_| !more.is_empty()) else { continue };
         let Some(line) = line_of(name) else { continue };
         let mut left: Vec<(&str, String)> = more.iter().filter_map(|piece| Some((piece.as_str(), on_line(name, piece)?))).collect();
-        // A piece whose line has no edge on the sheet any more is none of the side's, whatever edge is near.
-        let piece_of =
-            |sheet: &crate::SurfaceSheet, other: &str| named_free_edge(st, sheet, other, at).filter(|found| !sheet.drawn_by_another(found, other));
         // The pieces are listed in no order: each pass joins one that meets what is joined so far.
-        while let Some(edge) = named_free_edge(st, &sheet, name, at) {
+        while let Some(edge) = piece_edge(st, &sheet, name, at) {
             let mut joined = None;
             for (n, (piece, other)) in left.iter().enumerate() {
-                let Some(found) = piece_of(&sheet, other) else { continue };
+                let Some(found) = piece_edge(st, &sheet, other, at) else { continue };
                 if sheet.join_in_line((&edge, line), (&found, piece))? {
                     joined = Some(n);
                     break;
@@ -4192,9 +4199,11 @@ fn on_whole_sides(doc: &Document, st: &mut ModelState, f: &Feature) -> Result<Op
             called.extend(side_called_otherwise(st, &sheet, name, at));
         }
         // The others belong to the side through the edge picked or through one another: each pass takes one.
-        let mut side: Vec<_> = named_free_edge(st, &sheet, name, at).into_iter().collect();
+        let Some(edge) = piece_edge(st, &sheet, name, at) else { continue };
+        built.push((k, edge));
+        let mut side = vec![edge];
         while let Some((n, found, point)) = left.iter().enumerate().find_map(|(n, (_, other))| {
-            let found = piece_of(&sheet, other).filter(|found| side.iter().any(|edge| sheet.on_one_side(edge, found)))?;
+            let found = piece_edge(st, &sheet, other, at).filter(|found| side.iter().any(|edge| sheet.on_one_side(edge, found)))?;
             Some((n, found, sheet.free_edge_middle(&found).ok()?))
         }) {
             let (_, name) = left.remove(n);
@@ -4202,9 +4211,17 @@ fn on_whole_sides(doc: &Document, st: &mut ModelState, f: &Feature) -> Result<Op
             if side.iter().any(|edge| edge.is_same_edge(&found)) {
                 continue;
             }
+            built.push((whole.edge_names.len(), found));
             add_edge(&mut whole.kind, k, point);
             whole.edge_names.push(name);
             side.push(found);
+        }
+    }
+    for (k, edge) in built {
+        let (Some(name), Some(at)) = (whole.edge_names.get_mut(k), picks(&whole.kind).get(k).copied()) else { continue };
+        if named_free_edge(st, &sheet, name, at).filter(|found| found.is_same_edge(&edge)).is_none() {
+            move_pick(&mut whole.kind, k, sheet.free_edge_middle(&edge)?);
+            name.clear();
         }
     }
     if let FeatureKind::SheetFlange { runs_on, .. } | FeatureKind::SheetHem { runs_on, .. } = &mut whole.kind {
@@ -4225,11 +4242,10 @@ fn on_whole_sides(doc: &Document, st: &mut ModelState, f: &Feature) -> Result<Op
 
 /// Where the edge name `name` of edge flange or hem `f`, near the point `near`, finds its edge on the sheet in `st`, the
 /// model before it: the middle of the sheet's edge, and the name the body has for the edge there. That is another name
-/// than `name` where several lines draw the one edge of the body (see [`drawn_free_edge`]).
+/// than `name` where several lines draw the one edge of the body (see [`piece_edge`]).
 pub(crate) fn edge_on_body(doc: &Document, st: &ModelState, f: &Feature, name: &str, near: Vec3) -> Option<(Vec3, String)> {
-    let sheet = feature_sheet(doc, st, f).ok().flatten().and_then(|i| st.surface_sheets.get(i))?;
-    let edge = named_free_edge(st, sheet, name, near).filter(|edge| !sheet.drawn_by_another(edge, name))?;
-    let middle = sheet.free_edge_middle(&edge).ok()?;
+    let sheet = side_sheet(doc, st, f).ok().flatten().and_then(|i| st.surface_sheets.get(i))?;
+    let middle = sheet.free_edge_middle(&piece_edge(st, sheet, name, near)?).ok()?;
     let now = crate::naming::edge_names_at(st.body(&sheet.body)?, &[middle]).into_iter().next().filter(|n| !n.is_empty())?;
     Some((middle, now))
 }

@@ -637,6 +637,28 @@ fn a_broken_side_of_a_sheet_bent_before_moves_with_its_sketch() {
     }
 }
 
+/// A flange or hem saved before has no further pieces, and builds as it did then. On a sheet that was bent before, that
+/// is on the piece at the middle of the two, 35 mm long in 0.79.0, although its name says the one of 25 mm.
+#[test]
+fn a_flange_saved_before_builds_as_it_did() {
+    use solidcraft_doc::{Document, FeatureKind};
+    for (command, size) in [("sheet.flange", "height"), ("sheet.hem", "length")] {
+        let mut s = sheet();
+        run(&mut s, "sheet.flange", json!({"edges": [[0, 30, 0]], "height": 10, "name": "Earlier"}));
+        run(&mut s, command, json!({"edges": [[100, 20, 0]], (size): 20, "name": "Lip"}));
+        break_at(&mut s, "Outline", "r", [100, 25]);
+        assert_eq!(bends(&mut s), [60.0, 60.0], "{command}");
+        let lip = std::sync::Arc::make_mut(&mut s.doc).features.last_mut().unwrap();
+        match &mut lip.kind {
+            FeatureKind::SheetFlange { runs_on, .. } | FeatureKind::SheetHem { runs_on, .. } => runs_on.clear(),
+            other => panic!("{other:?}"),
+        }
+        let mut saved = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        all_built(&saved);
+        assert_eq!(bends(&mut saved), [35.0, 60.0], "{command}");
+    }
+}
+
 /// Two features side by side on a broken side, flanges, hems or one of each: a Break of the line of one leaves both as
 /// they were, and so does one of the other's then, whichever was made first.
 #[test]

@@ -69,6 +69,18 @@ pub(crate) fn add_edge(kind: &mut FeatureKind, like: usize, at: Vec3) {
     }
 }
 
+/// Pick the edge of edge flange or hem `kind` at the place `k` at the point `at` instead.
+pub(crate) fn move_pick(kind: &mut FeatureKind, k: usize, at: Vec3) {
+    let point = match kind {
+        FeatureKind::SheetFlange { edges, .. } => edges.get_mut(k).map(|edge| &mut edge.point),
+        FeatureKind::SheetHem { edges, .. } => edges.get_mut(k),
+        _ => None,
+    };
+    if let Some(point) = point {
+        *point = Position(at);
+    }
+}
+
 /// Each side of edge flange or hem `f` that runs on along further lines: the place of its edge, and the names of the
 /// edges of all its pieces with their lines, the edge picked first.
 fn whole_sides(f: &Feature) -> Vec<(usize, Vec<(String, String)>)> {
