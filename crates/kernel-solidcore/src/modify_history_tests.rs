@@ -2163,44 +2163,27 @@ mod smlib {
     }
 
     /// #18239's S0711 in small: a 30 long prism whose section is a 20 wide base rising in
-    /// straight flanks to a 2 wide crest at height 10, along `crest` from (1, `right`) to (-1, 10).
-    fn crested_prism(right: f64, crest: &[solidcore_record::profile::Seg2]) -> Body {
+    /// straight flanks to a 2 wide crest, an arc of radius 20, at height 10.
+    fn round_crested_prism() -> Body {
         use solidcore_record::profile::Seg2;
-        let mut segs =
-            vec![Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) }, Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(1.0, right) }];
-        segs.extend_from_slice(crest);
-        segs.push(Seg2::Line { a: Vec2::new(-1.0, 10.0), b: Vec2::new(-10.0, 0.0) });
+        let top = 399f64.sqrt();
+        let start = top.det_atan2(1.0);
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+            Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(1.0, 10.0) },
+            Seg2::Arc { center: Vec2::new(0.0, 10.0 - top), radius: 20.0, start, sweep: std::f64::consts::PI - 2.0 * start },
+            Seg2::Line { a: Vec2::new(-1.0, 10.0), b: Vec2::new(-10.0, 0.0) },
+        ];
         extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap()
     }
 
-    /// [`crested_prism`] with one arc of radius 20 for its crest.
-    fn round_crested_prism() -> Body {
-        let top = 399f64.sqrt();
-        let start = top.det_atan2(1.0);
-        crested_prism(
-            10.0,
-            &[solidcore_record::profile::Seg2::Arc {
-                center: Vec2::new(0.0, 10.0 - top),
-                radius: 20.0,
-                start,
-                sweep: std::f64::consts::PI - 2.0 * start,
-            }],
-        )
-    }
-
-    /// [`crested_prism`] with a crest in two halves: an arc of radius 20 that runs smoothly into a
-    /// flat at its top. A wall of 3 uses up both, which the kernel still refuses.
-    fn half_round_crested_prism() -> Body {
-        use solidcore_record::profile::Seg2;
-        let right = 399f64.sqrt();
-        let start = right.det_atan2(1.0);
-        crested_prism(
-            right - 10.0,
-            &[
-                Seg2::Arc { center: Vec2::new(0.0, -10.0), radius: 20.0, start, sweep: std::f64::consts::FRAC_PI_2 - start },
-                Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::new(-1.0, 10.0) },
-            ],
-        )
+    /// [`round_crested_prism`]'s base under a crest of three flats, 3 wide: a bevel either side, from
+    /// (±1.5, 9.7) up to (±0.7, 10), and a flat top between them. A wall of 3 uses up both bevels
+    /// and leaves some of the top, which the kernel still refuses.
+    fn bevelled_crest_prism() -> Body {
+        let at = [(-10.0, 0.0), (10.0, 0.0), (1.5, 9.7), (0.7, 10.0), (-0.7, 10.0), (-1.5, 9.7)].map(|(x, y)| Vec2::new(x, y));
+        let segs = (0..at.len()).map(|i| solidcore_record::profile::Seg2::Line { a: at[i], b: at[(i + 1) % at.len()] }).collect();
+        extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap()
     }
 
     /// A wall of 3 uses up the round crest along its whole length: the flanks moved in by 3 meet
@@ -2221,13 +2204,14 @@ mod smlib {
         assert!((volume - want).abs() < 1e-3, "{volume} against {want}");
     }
 
-    /// Shelled closed, the half round crest closes to nothing past about 2.25: at 3 an edge of
-    /// the offset vanishes (the kernel's `EdgeVanishes`), and the hint names that, never a face
-    /// curving too tightly (the crest's radius is 20) nor a body that is not a solid. A wall of
-    /// 1.5 keeps the crest and builds.
+    /// Shelled closed, each bevel of the crest shortens by tan(14.11°) + tan(10.28°) = 0.433 of
+    /// the wall, half the turns at its two ends, and with its length of 0.854 closes to nothing
+    /// past about 1.98: at 3 an edge of the offset vanishes (the kernel's `EdgeVanishes`), and the
+    /// hint names that, never a face that curves nor a body that is not a solid. A wall of 1.5
+    /// keeps the crest and builds.
     #[test]
     fn a_closed_shell_whose_crest_closes_says_an_edge_closes_to_nothing() {
-        let b = half_round_crested_prism();
+        let b = bevelled_crest_prism();
         let refusal = closed_shell_refusal(&b, 3.0);
         let vanishes = |r: &solidcore_ops::Error| {
             matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes { .. }, .. })
@@ -2252,7 +2236,7 @@ mod smlib {
     #[test]
     fn a_fast_shell_refusal_run_again_certified_tries_no_thinner_wall() {
         use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
-        let b = half_round_crested_prism();
+        let b = bevelled_crest_prism();
         let hinted = offset_backend::shell(&b, &[], 3.0).unwrap_err();
         let hinted_code = crate::failure::code_for(&hinted);
         let retry = CertifiedRetry::follows(true);
