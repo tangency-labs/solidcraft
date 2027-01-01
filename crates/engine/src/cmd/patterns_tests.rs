@@ -4776,46 +4776,45 @@ fn buried_sketch_point_hole_keeps_its_side() {
 #[test]
 fn mixed_face_and_buried_sketch_points_keep_mains_side_with_and_without_flip() {
     use cad_values::Vec3;
+    use solidcraft_kernel::PointClass;
     for flip in [true, false] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 200, "width": 200, "height": 34, "corner": [-100, -100, 0], "body_name": "Plate"}));
-        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "center": [30, 51.96, -2.5], "operation": "join", "targets": ["Plate"]}));
+        let boss = json!({"length": 40, "width": 40, "height": 5, "center": [30, 51.96, -2.5], "operation": "join", "targets": ["Plate"]});
+        run(&mut s, "solid.box", boss);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "HolePts"}));
         run(&mut s, "sketch.point", json!({"point": [60, 0], "id": "p1"}));
         run(&mut s, "sketch.point", json!({"point": [30, 51.96], "id": "p2"}));
         run(&mut s, "sketch.finish", json!({}));
 
         let sketch_id = s.doc.features.iter().find(|f| f.name == "HolePts").unwrap().id;
-        let dir = solidcraft_doc::eval::sketch_hole_direction(s.model.state(), sketch_id, &["p1".into(), "p2".into()], flip).unwrap();
+        let dir = solidcraft_doc::sketch_hole_direction(&s.model.state(), sketch_id, &["p1".into(), "p2".into()], flip).unwrap();
         assert_eq!(dir.z.signum(), if flip { 1.0 } else { -1.0 }, "flip={flip} dir={dir:?}");
 
-        let hole = run(
-            &mut s,
-            "solid.hole",
-            json!({"sketch": "HolePts", "points": ["p1", "p2"], "diameter": 6, "depth": 12, "flip": flip, "name": "H1"}),
-        );
+        let hole =
+            run(&mut s, "solid.hole", json!({"sketch": "HolePts", "points": ["p1", "p2"], "diameter": 6, "depth": 12, "flip": flip, "name": "H1"}));
         assert!(hole["warning"].as_str().is_some_and(|w| w.contains("inside the body")), "flip={flip} {hole}");
 
         let state = s.model.state();
         let body = &state.bodies[0].body;
         if flip {
             // Point on plate underside (60, 0): drilled from below, z = 0..12.
-            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 2.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "flip p1 entry");
-            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 10.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "flip p1 bore");
-            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 14.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "flip p1 stops at 12");
+            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 2.0)).unwrap(), PointClass::Outside, "flip p1 entry");
+            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 10.0)).unwrap(), PointClass::Outside, "flip p1 bore");
+            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 14.0)).unwrap(), PointClass::Inside, "flip p1 stops at 12");
             // Buried point above boss (30, 51.96): drilled from boss underside, z = -5..7.
-            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, -3.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "flip p2 boss entry");
-            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 5.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "flip p2 reaches z = 7");
-            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 9.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "flip p2 stops at 7");
-            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 30.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "flip p2 top untouched");
+            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, -3.0)).unwrap(), PointClass::Outside, "flip p2 boss entry");
+            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 5.0)).unwrap(), PointClass::Outside, "flip p2 reaches z = 7");
+            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 9.0)).unwrap(), PointClass::Inside, "flip p2 stops at 7");
+            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 30.0)).unwrap(), PointClass::Inside, "flip p2 top untouched");
         } else {
             // Unflipped drills along -Z: p1 faces air, p2 drills from plate top z = 34..22.
-            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 2.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "unflipped p1 bottom untouched");
-            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 30.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "unflipped p1 top untouched");
-            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 33.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "unflipped p2 top entry");
-            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 24.0)).unwrap(), solidcraft_kernel::PointClass::Outside, "unflipped p2 reaches z = 22");
-            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 20.0)).unwrap(), solidcraft_kernel::PointClass::Inside, "unflipped p2 stops at 22");
-            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, -2.5)).unwrap(), solidcraft_kernel::PointClass::Inside, "unflipped p2 boss untouched");
+            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 2.0)).unwrap(), PointClass::Inside, "unflipped p1 bottom untouched");
+            assert_eq!(body.classify_point(Vec3::new(60.0, 0.0, 30.0)).unwrap(), PointClass::Inside, "unflipped p1 top untouched");
+            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 33.0)).unwrap(), PointClass::Outside, "unflipped p2 top entry");
+            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 24.0)).unwrap(), PointClass::Outside, "unflipped p2 reaches z = 22");
+            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, 20.0)).unwrap(), PointClass::Inside, "unflipped p2 stops at 22");
+            assert_eq!(body.classify_point(Vec3::new(30.0, 51.96, -2.5)).unwrap(), PointClass::Inside, "unflipped p2 boss untouched");
         }
     }
 }
