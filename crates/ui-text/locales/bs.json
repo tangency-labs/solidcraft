@@ -1,6 +1,6 @@
 {
   "nav.creo.help": "Povlačenje srednjim dugmetom orbitira, Shift+srednje pomjera, Ctrl+srednje uz vertikalno povlačenje zumira (prema dolje za približavanje); točkić također zumira",
-  "nav.free_orbit.snap_help": "Miš i 3D miš rotiraju kroz oba pola i čuvaju nagib. Držite Shift tokom povlačenja za orbitiranje da privučete smjer pogleda i nagib.",
+  "nav.free_orbit.snap_help": "Miš rotira kroz oba pola i čuva nagib. 3D miš slijedi ovu postavku, osim ako na njegovoj stranici ne odaberete drugi stil orbitiranja. Držite Shift tokom povlačenja za orbitiranje da privučete smjer pogleda i nagib.",
   "nav.free_orbit_upright.help": "Povlačenje mišem lijevo-desno okreće model oko vertikalne ose svijeta; povlačenje gore-dolje ga naginje preko vrha bez ograničenja.",
   "nav.free_orbit_upright.label": "Okreći oko vertikalne ose",
   "nav.right_drag_orbits.label": "Povlačenje desnim dugmetom orbitira",

@@ -409,6 +409,18 @@ pub fn over_opening_notice(p: Vec3) -> String {
     format!("metal stands over the opening near [{:.3}, {:.3}, {:.3}]; direction Inside keeps the opening clear", p.x, p.y, p.z)
 }
 
+/// The refusal of a Shell with a wall that runs out thin at `thin`, or metal over the opening at
+/// `over`, or with neither known, in a design whose kernel has no shell that would keep it whole.
+pub(crate) fn not_whole_yet(thin: Option<Vec3>, over: Option<Vec3>) -> DocError {
+    let at = |p: Vec3| format!("[{:.3}, {:.3}, {:.3}]", p.x, p.y, p.z);
+    let why = match (thin, over) {
+        (Some(p), _) => format!("the wall beside the round at {} would run out thin toward the opening", at(p)),
+        (None, Some(p)) => format!("metal would stand over the opening near {}", at(p)),
+        (None, None) => "a wall beside the opening may not be whole".to_owned(),
+    };
+    DocError::Invalid(format!("{why}, and in this design SolidCraft can't build it whole yet; use direction Inside"))
+}
+
 /// The box round the faces `open` of `b` and where they are in `clear`, pushed out of the way: what
 /// the push goes through lies between. `None` if a face came or went, or has no box.
 fn passed(b: &Body, clear: &Body, open: &[usize]) -> Option<Aabb3> {

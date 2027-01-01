@@ -168,6 +168,8 @@ const SAME_AXES: f64 = 2e-6;
 const ONLY_PICTORIAL: &str = "only a pictorial view has an axonometry";
 /// Why a region or a border is refused on a view that isn't a detail.
 const ONLY_DETAIL: &str = "only a detail view has a region and a border";
+/// Why a sheet metal body is refused on a view that isn't a flat pattern's.
+const ONLY_FLAT: &str = "only a flat pattern view shows one sheet metal body's flat";
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snapshot", crate::checked!("drawing.view.snapshot", snapshot))
     .icon("export")
@@ -213,7 +215,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
         .output(output_schema_for::<EditResult>)
         .params(concat!(
             "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); ",
-            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?, thread_symbols?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction, as drawing.view.snapshot's; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); line_align?: horizontal|vertical (a full section's line turned about its middle to lie so on the sheet, its length and sense kept) or parent_centre (moved across itself through its parent's centre), resolved once into line (give one); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
+            "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?, thread_symbols?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction, as drawing.view.snapshot's; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); line_align?: horizontal|vertical (a full section's line turned about its middle to lie so on the sheet, its length and sense kept) or parent_centre (moved across itself through its parent's centre), resolved once into line (give one); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it); body?: the sheet metal body whose flat a flat pattern view shows, by name (refused while a dimension or a hardware callout on the view reads the flat it shows now)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
             "no model is evaluated, but to check a new source, hide or hide_bodies, a view of another configuration or with thread symbols evaluates a copy of the design; ",
             "the design is unchanged. ",
             "Use set.hatch_thin_faces (boolean, default false) to hatch thin faces of a section view. Offset sections keep solid fill.",
@@ -359,7 +361,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "or line_mm: the same line drawn across the parent on its sheet, its points in paper mm (give one); ",
             "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first; where that shares paper with another view on the sheet or leaves its drawing space, moved on along that side, away from the parent and still lined up with it, past the views in its way, 20 mm past each; with no clear place that way it stays at the first, for drawing.check to list); cut_only?: revolved|removed, to show only the hatched cut faces and nothing behind them, for a line of kind full: revolved turns them into the parent view at the line (no letter, no line drawn, no place: they stay at the line as the parent moves and the part changes), removed puts them at place and names them with the line's letter → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter?, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
             "its scale and display settings follow its parent. Full, half and offset sections are supported so far; ",
-            "aligned and shaded section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
+            "aligned section views, and shaded ones of the cut face alone, are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
             "drawing.view.edit's set.line moves the cut, checked for kind and shape as a new line is, but kept when it misses the part: the view then shows its placeholder (provenance cut_away, or not_cut for one of its cut faces alone) until the line crosses the part again. One undo step; ",
             "the design is unchanged.",
         )),
@@ -895,6 +897,9 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let mut request: EditParams = crate::schema::read(EDIT, p)?;
     let id = request.view.resolve(s, EDIT)?;
+    if let Some(body) = &request.set.body {
+        check_flat_body(s, id, body)?;
+    }
     if let Some(align) = request.set.align.take() {
         if request.set.rotation.is_some() {
             return Err(bad(EDIT, "give `align` or `rotation`, not both"));
@@ -903,7 +908,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let ViewKind::Flat { body, turn, .. } = &view.kind else {
             return Err(bad(EDIT, "alignment belongs to a flat pattern view"));
         };
-        let shown = super::sheet::flat_sheet(s, Some(body), EDIT)?;
+        let shown = super::sheet::flat_sheet(s, Some(request.set.body.as_ref().unwrap_or(body)), EDIT)?;
         request.set.rotation = Some(flat_alignment(&shown, align, *turn, view.rotation, EDIT)?);
     }
     if let Some(to) = request.set.line_align.take() {
@@ -993,6 +998,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         || set.shows.is_some()
         || set.reference_shown_percent.is_some()
         || set.axonometry.is_some()
+        || set.body.is_some()
         || found.boundary.is_some()
         || apart;
     let resolve = |d: &Drawing, ids: &[u64]| ids.iter().map(|id| d.resolve_view(*id).ok()).collect::<Vec<Option<ResolvedView>>>();
@@ -1068,6 +1074,28 @@ fn display_set(own: &ViewOverrides) -> usize {
 /// View `id` of `d`, for `cmd`.
 fn find<'a>(d: &'a Drawing, id: u64, cmd: &str) -> Result<&'a View> {
     d.view(id).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(id))))
+}
+
+/// Whether flat pattern view `id` can show the flat of `body` in place of the one it shows now: `body`
+/// has a flat, and nothing on the view reads a place of the other flat, which this one doesn't have.
+fn check_flat_body(s: &Session, id: u64, body: &str) -> Result<()> {
+    let d = s.drawing(EDIT)?;
+    let ViewKind::Flat { body: now, .. } = &find(d, id, EDIT)?.kind else { return Err(bad(EDIT, ONLY_FLAT)) };
+    super::sheet::flat_sheet(s, Some(body), EDIT)?;
+    let dimensions = d.dimensions.iter().filter(|dimension| dimension.view == id && dimension.kind.flat_body().is_some()).count();
+    let callouts = d.notes.iter().filter(|note| note.anchor.view() == Some(id) && note.hardware.is_some()).count();
+    if body != now && dimensions + callouts > 0 {
+        let what = match (dimensions, callouts) {
+            (_, 0) => "dimensions",
+            (0, _) => "hardware callouts",
+            _ => "dimensions and hardware callouts",
+        };
+        return Err(bad(
+            EDIT,
+            format!("the {what} on this view read the flat of `{now}`: delete them first, or add another flat pattern view for `{body}`"),
+        ));
+    }
+    Ok(())
 }
 
 /// What an edit's choices name in the design, found there before it changes anything: a base view's
@@ -1174,6 +1202,10 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     if let Some(direction) = found.view {
         let ViewKind::Base { view: looking, .. } = &mut view.kind else { return Err(bad(EDIT, own_direction)) };
         *looking = direction;
+    }
+    if let Some(chosen) = &set.body {
+        let ViewKind::Flat { body, .. } = &mut view.kind else { return Err(bad(EDIT, ONLY_FLAT)) };
+        body.clone_from(chosen);
     }
     if let Some(line) = &set.line {
         let what = before.kind.name();
@@ -1307,6 +1339,11 @@ fn changed_fields(a: &View, b: &View) -> Vec<String> {
     };
     let new_boundary = detail(a).map(|d| d.0) != detail(b).map(|d| d.0);
     let new_border = detail(a).map(|d| d.1) != detail(b).map(|d| d.1);
+    let body = |view: &View| match &view.kind {
+        ViewKind::Flat { body, .. } => Some(body.clone()),
+        _ => None,
+    };
+    let new_body = body(a) != body(b);
     let fields = [
         ("scale", x.scale != y.scale),
         ("visual_style", x.visual_style != y.visual_style),
@@ -1324,11 +1361,12 @@ fn changed_fields(a: &View, b: &View) -> Vec<String> {
         ("configuration", x.configuration != y.configuration),
         ("thread_symbols", x.thread_symbols != y.thread_symbols),
         ("reference_shown_percent", a.reference_shown_percent != b.reference_shown_percent),
-        ("view", a.kind != b.kind && !new_line && !new_axonometry && !new_boundary && !new_border),
+        ("view", a.kind != b.kind && !new_line && !new_axonometry && !new_boundary && !new_border && !new_body),
         ("line", new_line),
         ("axonometry", new_axonometry),
         ("boundary", new_boundary),
         ("border", new_border),
+        ("body", new_body),
         ("place", a.place != b.place),
         ("label", a.label != b.label),
         ("rotation", a.rotation != b.rotation),
@@ -3213,7 +3251,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     show_cut_only(&mut staged);
     staged.validate().map_err(|e| bad(SECTION, e.to_string()))?;
     let resolved = crate::drawing_view::drawn_view(s, &staged, id).map_err(|e| bad(SECTION, e.to_string()))?;
-    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved) {
+    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved).or_else(|| crate::drawing_view::not_drawable_apart(&resolved)) {
         return Err(bad(SECTION, why));
     }
 
