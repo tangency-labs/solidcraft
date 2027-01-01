@@ -67,7 +67,6 @@ pub mod face_anchor;
 pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
-pub use feature_refs::LeftOn;
 mod features;
 mod flush_join;
 pub use face_anchor::After;
@@ -186,6 +185,7 @@ pub mod render_surface;
 pub mod render_texture_resources;
 pub mod saved_radii;
 pub mod saved_sections;
+mod scan_points;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
 pub mod sheet;
@@ -217,6 +217,7 @@ pub mod sketch_pmi;
 mod sketch_point_users;
 pub use sheet_bend_hold::BendHold;
 pub use sheet_plain_threads::plain_threaded_holes;
+pub use sheet_surface::LIES_OVER_ITSELF;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
 pub use sheet_surface_convert::ConvertRule;
@@ -790,6 +791,26 @@ pub fn reselect_parts(text: &str) -> Option<(&str, &str)> {
 /// The description of what is gone in a [`DocError::Reselect`] message, where it has one.
 pub fn reselect_lost(text: &str) -> Option<&str> {
     read_reselect(text)?.2
+}
+
+const MAKER: &str = ": it uses a face or edge made by `";
+const MAKER_FAILED: &str = "`, which failed; fix `";
+const MAKER_FIRST: &str = "` first, the pick is kept";
+
+/// What a feature says whose pick is on a face of the feature `maker`, where that one failed itself:
+/// said in place of a [`DocError::Reselect`], as picking again can't help until `maker` builds.
+pub fn maker_failed_message(feature: &str, maker: &str) -> String {
+    format!("{feature}{MAKER}{maker}{MAKER_FAILED}{maker}{MAKER_FIRST}")
+}
+
+/// The feature and the failed one of a [`maker_failed_message`], read back from its text: `None` for
+/// any other message.
+pub fn maker_failed_parts(text: &str) -> Option<(&str, &str)> {
+    let (feature, rest) = text.split_once(MAKER)?;
+    // The maker's name stands there twice, and may hold any words.
+    let names = rest.strip_suffix(MAKER_FIRST)?;
+    let maker = names.get(..names.len().checked_sub(MAKER_FAILED.len())? / 2)?;
+    (names.strip_prefix(maker)?.strip_prefix(MAKER_FAILED)? == maker).then_some((feature, maker))
 }
 
 const LOST_ONE: &str = " is lost; delete the projection or project it again";

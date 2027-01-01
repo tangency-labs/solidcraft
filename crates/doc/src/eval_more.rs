@@ -4108,6 +4108,9 @@ fn mirror_y(r: &Region2) -> Region2 {
     Region2 { outer: m(&r.outer), holes: r.holes.iter().map(|h| m(h).reversed()).collect() }
 }
 
+/// Evaluates the sheet metal feature `f` (see [`sheet_eval_ending`]) and adds to its warning what the
+/// build found of a sheet's flat lying over itself, whichever feature doubles it. A sheet that lay
+/// so before the feature, as much or more, is not said again: the feature that did it says so.
 pub(super) fn sheet_eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -4115,7 +4118,20 @@ pub(super) fn sheet_eval(
     st: &mut ModelState,
     warning: &mut Option<String>,
 ) -> Result<()> {
-    sheet_eval_ending(doc, vals, f, None, st, warning)
+    // By the sheet's body and how much is doubled: a feature may reorder the sheets, and may lay
+    // the flat elsewhere, which moves the place the note names and doubles no more of it.
+    let before: Vec<(String, f64)> = st.surface_sheets.iter().filter_map(|s| Some((s.body.clone(), s.doubled?))).collect();
+    sheet_eval_ending(doc, vals, f, None, st, warning)?;
+    for sheet in &st.surface_sheets {
+        // To the three decimals the note gives.
+        let as_before = |area: f64| before.iter().any(|(body, had)| *body == sheet.body && area < had + 1e-3);
+        if sheet.doubled.is_some_and(|area| !as_before(area)) {
+            for note in sheet.notes.iter().filter(|n| n.starts_with(crate::LIES_OVER_ITSELF)) {
+                append_warning(warning, note.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`sheet_eval`], an edge flange's ends as `copied` gives them for each of its edges, in place of
@@ -4657,7 +4673,10 @@ fn sheet_eval_ending(
                 append_warning(warning, note);
             }
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
-                append_warning(warning, note);
+                // That one `sheet_eval` says, for every feature.
+                if !note.starts_with(crate::LIES_OVER_ITSELF) {
+                    append_warning(warning, note);
+                }
             }
             Ok(())
         }

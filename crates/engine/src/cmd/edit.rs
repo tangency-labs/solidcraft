@@ -4310,7 +4310,7 @@ pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
 
 /// The chord an edge pick reads a body's edges at: two thousandths of its size, at least 1 µm, as
 /// Fillet's edge picks read them.
-fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
+pub(super) fn edge_chord(b: &solidcraft_doc::ModelBody) -> f64 {
     (b.body.size() * 2e-3).max(1e-3)
 }
 

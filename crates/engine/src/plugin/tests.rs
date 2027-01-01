@@ -1407,8 +1407,17 @@ fn file_scopes_require_separate_read_and_write_approvals() {
     ] {
         assert!(input_only_command(command), "{command} reads its supplied file");
     }
-    for command in ["file.save_as", "file.copy", "file.move", "file.trash", "file.export_step", "doc.open", "doc.recovery_discard", "library.export"]
-    {
+    for command in [
+        "file.list",
+        "file.save_as",
+        "file.copy",
+        "file.move",
+        "file.trash",
+        "file.export_step",
+        "doc.open",
+        "doc.recovery_discard",
+        "library.export",
+    ] {
         assert!(!input_only_command(command), "{command} needs the stricter write-capable scope");
     }
 }
@@ -10040,6 +10049,71 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert_eq!((run["plugin"].clone(), run["action"].clone()), (json!("arcade"), json!("play")), "the app carries out the checked request");
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
+}
+
+/// Plugins (including workspace hooks) may not browse directories with `file.list` or ask any
+/// command to create missing parent folders via `create_folders: true`, regardless of grants.
+#[test]
+fn file_list_and_create_folders_are_refused_for_plugins() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let data = root_dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let existing = data.join("Part.sc");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length": 10, "width": 10, "height": 5})).unwrap();
+    source.execute("file.save_as", &json!({"path": existing})).unwrap();
+    assert!(existing.is_file());
+
+    let mut host = SolidCraftHost {
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+        session: Session::default(),
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into(), "doc".into()]),
+        file_folders: vec![data.clone()],
+        file_read_folders: vec![data.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+    };
+
+    host.begin_transaction().unwrap();
+    for list_id in ["file.list", "File.List"] {
+        let err = host.run_command(list_id, &json!({"path": data})).unwrap_err();
+        assert!(matches!(err, HostError::PermissionDenied { .. }), "{list_id}: {err:?}");
+    }
+
+    let missing_dir = data.join("nested").join("deep");
+    let missing_file = missing_dir.join("Out.sc");
+    for (cmd, params) in [
+        ("file.save", json!({"path": missing_file, "create_folders": true})),
+        ("file.save_as", json!({"path": missing_file, "create_folders": true})),
+        ("file.copy", json!({"path": existing, "destination": missing_file, "create_folders": true})),
+        ("file.move", json!({"path": existing, "destination": missing_file, "create_folders": true})),
+    ] {
+        let err = host.run_command(cmd, &params).unwrap_err();
+        assert!(matches!(err, HostError::PermissionDenied { .. }), "{cmd} with create_folders: true must be refused: {err:?}");
+        assert!(!data.join("nested").exists(), "{cmd} must not create any directory when refused");
+    }
+
+    // Even inside a workspace hook, both remain refused.
+    host.session.plugin_state.workspace_hook = true;
+    assert!(matches!(host.run_command("file.list", &json!({"path": data})), Err(HostError::PermissionDenied { .. })));
+    assert!(matches!(
+        host.run_command("file.save_as", &json!({"path": missing_file, "create_folders": true})),
+        Err(HostError::PermissionDenied { .. })
+    ));
+    host.session.plugin_state.workspace_hook = false;
+
+    // Without `create_folders: true`, normal granted saves inside the existing folder still work.
+    let sibling = data.join("Saved.sc");
+    host.run_command("file.save_as", &json!({"path": sibling})).unwrap();
+    assert!(sibling.is_file());
+    host.commit_transaction().unwrap();
 }
 
 /// A live screen follows its body through a rename: the screen is still set, on the renamed body,
