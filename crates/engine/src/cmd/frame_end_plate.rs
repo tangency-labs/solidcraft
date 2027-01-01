@@ -700,6 +700,9 @@ fn carry_plate_settings(s: &mut Session, (from, to): (u64, u64), plates: &BTreeM
     let doc = s.doc_mut();
     doc.rename_body_keys_batch(&renamed);
     doc.note_body_renames(renamed);
+    if let Some(look) = doc.appearances.features.get(&from).cloned() {
+        doc.appearances.features.insert(to, look);
+    }
     for painted in doc.appearances.faces.iter_mut().filter(|painted| moved(&painted.body)) {
         painted.name = painted.name.as_deref().map(face_name);
     }

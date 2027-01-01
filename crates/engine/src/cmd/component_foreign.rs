@@ -115,7 +115,21 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(look) = look {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
+        let mut faces: Vec<_> = copy.doc.appearances.faces.iter().filter(|face| face.body == *old).cloned().collect();
+        if let (false, Some(was)) = (faces.is_empty(), copy.world.body(seen)) {
+            let state = scratch.model.state();
+            let now = state.body(new).map(|body| (body, solidcraft_doc::naming::face_names(body)));
+            for face in &mut faces {
+                face.body.clone_from(new);
+                face.point = solidcraft_doc::apply_point(&into_target, solidcraft_doc::apply_point(&was.source_transform, face.point));
+                face.name = now.as_ref().and_then(|(body, names)| {
+                    names.get(solidcraft_doc::appearance::face_index_at(body, face.point)?).filter(|name| !name.is_empty()).cloned()
+                });
+            }
+            scratch.doc_mut().appearances.faces.append(&mut faces);
+        }
     }
+    scratch.doc.appearances.check_budget().map_err(|e| bad(cmd, e.to_string()))?;
     crate::cmd::component_clone::bring_materials(&mut scratch, &copy.doc, &assigned)?;
     // `copied_body_properties` kept the built-in ones the copied bodies are made of, and no other.
     crate::cmd::component_clone::bring_built_in_contacts(&mut scratch, &copy.doc, &copy.names);

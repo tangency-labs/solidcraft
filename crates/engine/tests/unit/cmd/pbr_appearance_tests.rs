@@ -1166,3 +1166,629 @@ fn looks_saved_by_0_72_0_are_saved_the_same() {
         })
     );
 }
+
+const GRAY: [u8; 3] = [0x80, 0x80, 0x80];
+const RED: [u8; 3] = [0xc0, 0x20, 0x20];
+const BLUE: [u8; 3] = [0x20, 0x40, 0xc0];
+const GREEN: [u8; 3] = [0x20, 0xa0, 0x40];
+
+/// On the machined plate: the pocket's wall that the slot cuts in two, its three other walls (the
+/// last one has a finish of its own) and its floor.
+const WALL_PIECES: [[f64; 3]; 2] = [[45.0, 12.0, 7.0], [45.0, 28.0, 7.0]];
+const WALLS: [[f64; 3]; 2] = [[15.0, 22.0, 7.0], [30.0, 10.0, 7.0]];
+const PAINTED_WALL: [f64; 3] = [30.0, 30.0, 7.0];
+const FLOOR: [f64; 3] = [25.0, 20.0, 4.0];
+/// A wall of the slot, the round, and the plate's top.
+const SLOT_WALL: [f64; 3] = [50.0, 17.0, 5.0];
+const ROUND: [f64; 3] = [17.0 - std::f64::consts::SQRT_2, 12.0 - std::f64::consts::SQRT_2, 7.0];
+const TOP: [f64; 3] = [5.0, 5.0, 10.0];
+
+fn did(s: &mut Session, id: &str, params: serde_json::Value) -> serde_json::Value {
+    s.execute(id, &params).unwrap_or_else(|e| panic!("{id} {params}: {e}"))
+}
+
+/// The design of #45714: a gray plate with a pocket, a slot that cuts one of the pocket's walls in
+/// two, and a round in one of its corners. One wall of the pocket is painted red.
+fn machined_plate() -> Session {
+    let mut s = Session::default();
+    did(&mut s, "solid.box", json!({"name": "Block", "body_name": "Plate", "length": 60, "width": 40, "height": 10}));
+    machine(&mut s);
+    s
+}
+
+fn machine(s: &mut Session) {
+    did(s, "appearance.assign", json!({"bodies": ["Plate"], "color": "#808080"}));
+    did(s, "solid.box", json!({"name": "Pocket", "operation": "cut", "corner": [15, 10, 4], "length": 30, "width": 20, "height": 6}));
+    did(s, "solid.box", json!({"name": "Slot", "operation": "cut", "corner": [44, 17, 2], "length": 16, "width": 6, "height": 8}));
+    did(s, "solid.fillet", json!({"name": "Round", "edges": [[15, 10, 7]], "radius": 2}));
+    did(s, "appearance.assign", json!({"faces": [PAINTED_WALL], "color": "#c02020"}));
+}
+
+/// The colour each point of `body` is shown in; none where no face is.
+fn colors_on<const N: usize>(s: &Session, body: &str, points: [[f64; 3]; N]) -> [Option<[u8; 3]>; N] {
+    let state = s.model.state();
+    let body = state.body(body).unwrap_or_else(|| panic!("no body {body}: {:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()));
+    let looks = s.doc.face_colors(body);
+    let whole = s.doc.model_body_look(body).map(|look| look.color);
+    points.map(|[x, y, z]| {
+        let face = solidcraft_doc::appearance::face_index_at(body, cad_values::Vec3::new(x, y, z))?;
+        looks.iter().find(|(index, _)| *index == face).map(|(_, look)| look.color).or(whole)
+    })
+}
+
+/// Checks the finished plate: the pocket's own faces in `pocket`, its painted wall in `painted` and
+/// every other face gray, with `shift` between the design's plate and this one.
+#[track_caller]
+fn pocket_shows(s: &Session, body: &str, shift: [f64; 3], pocket: [u8; 3], painted: [u8; 3]) {
+    let at = |p: [f64; 3]| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
+    assert_eq!(colors_on(s, body, WALL_PIECES.map(at)), [Some(pocket); 2], "both pieces of the wall the slot cuts");
+    assert_eq!(colors_on(s, body, WALLS.map(at)), [Some(pocket); 2], "its other walls");
+    assert_eq!(colors_on(s, body, [at(FLOOR)]), [Some(pocket)], "its floor");
+    assert_eq!(colors_on(s, body, [at(PAINTED_WALL)]), [Some(painted)], "the wall painted by hand");
+    assert_eq!(colors_on(s, body, [SLOT_WALL, ROUND, TOP].map(at)), [Some(GRAY); 3], "the slot, the round and the top");
+}
+
+fn blue_pocket() -> Session {
+    let mut s = machined_plate();
+    did(&mut s, "appearance.assign", json!({"features": ["Pocket"], "color": "#2040c0"}));
+    s
+}
+
+/// #45714: at the end of the history a finish is given to an earlier feature. It shows on every
+/// face that feature made, both pieces of the wall a later slot cut in two included, under the
+/// finish a face was given itself, and never on the faces of later features.
+#[test]
+fn a_feature_takes_a_finish_on_the_faces_it_made() {
+    let mut s = machined_plate();
+    pocket_shows(&s, "Plate", [0.0; 3], GRAY, RED);
+    let undo = s.undo.len();
+    let pocket = s.doc.features.iter().find(|f| f.name == "Pocket").unwrap().id;
+    let reply = did(&mut s, "appearance.assign", json!({"features": ["Pocket", pocket], "color": "#2040c0"}));
+    assert_eq!(s.undo.len(), undo + 1);
+    assert_eq!(reply["features"], json!([{"feature": pocket, "name": "Pocket", "bodies": ["Plate"], "faces": 6, "covered": 1, "unsure": 0}]));
+    assert_eq!(reply["notes"], serde_json::Value::Null);
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+
+    // A new finish of the pocket changes only the faces that show the pocket's.
+    did(&mut s, "appearance.assign", json!({"features": [pocket], "color": "#20a040"}));
+    pocket_shows(&s, "Plate", [0.0; 3], GREEN, RED);
+    did(&mut s, "edit.undo", json!({}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+    did(&mut s, "edit.undo", json!({}));
+    pocket_shows(&s, "Plate", [0.0; 3], GRAY, RED);
+    did(&mut s, "edit.redo", json!({}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+
+    // Clearing a finish shows the next: the face's, then the feature's, then the body's.
+    let face = did(&mut s, "appearance.assign", json!({"faces": [PAINTED_WALL], "color": null}));
+    assert_eq!(face["notes"], serde_json::Value::Null);
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, BLUE);
+    let faces = did(&mut s, "appearance.assign", json!({"faces": [FLOOR, TOP], "color": null}));
+    assert!(faces["notes"][0].as_str().unwrap().starts_with("1 face shows the appearance of the feature that made it"), "{faces}");
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, BLUE);
+    did(&mut s, "appearance.assign", json!({"features": ["Pocket"], "color": null}));
+    assert!(s.doc.appearances.features.is_empty());
+    pocket_shows(&s, "Plate", [0.0; 3], GRAY, GRAY);
+}
+
+/// What `features` can not name is refused before anything changes, and a feature without a face
+/// in the model is said.
+#[test]
+fn a_finish_for_an_unknown_feature_or_one_without_faces_is_refused_or_said() {
+    let mut s = machined_plate();
+    did(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    did(&mut s, "sketch.finish", json!({}));
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    for (features, why) in [
+        (json!(["Pocket", "Pokcet"]), "Pokcet"),
+        (json!(["Pocket", 9999]), "9999"),
+        (json!(["Outline"]), "Outline makes no faces"),
+        (json!([true]), "feature ids or names"),
+        (json!([-1]), "feature ids or names"),
+        (json!({"feature": "Pocket"}), "feature ids or names"),
+        (json!([]), "give `bodies`, `faces`, `features` or `components`"),
+        (serde_json::Value::Array(vec![json!("Pocket"); 10_001]), "at most 10000"),
+    ] {
+        let e = s.execute("appearance.assign", &json!({"features": features, "color": "#2040c0"})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        assert!(Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo);
+    }
+    did(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    let reply = did(&mut s, "appearance.assign", json!({"features": "Pocket", "color": "#2040c0"}));
+    assert_eq!(reply["features"][0]["faces"], json!(0));
+    assert_eq!(reply["notes"], json!(["Pocket is suppressed or rolled back: its appearance shows when it is back in effect"]));
+}
+
+/// The finish belongs to the feature, not to its place in the history or to the faces it had when
+/// the finish was given: it follows an edit, a move, a suppression and the file, and goes with the
+/// feature.
+#[test]
+fn a_features_finish_follows_the_feature_through_edits_and_the_file() {
+    let mut s = blue_pocket();
+    let again = Session::opened_validating(crate::doc::Document::from_json(&s.doc.to_json()).unwrap(), None, s.validation());
+    assert_eq!(again.doc.appearances, s.doc.appearances);
+    pocket_shows(&again, "Plate", [0.0; 3], BLUE, RED);
+
+    // Deeper: the slot's floor is above the pocket's now, so the pocket gets more of that wall.
+    did(&mut s, "timeline.edit", json!({"feature": "Pocket", "set": {"corner": [15, 10, 1], "height": 9}}));
+    assert_eq!(colors_on(&s, "Plate", [[25.0, 20.0, 1.0], [45.0, 20.0, 1.5], [45.0, 12.0, 7.0], [45.0, 28.0, 7.0]]), [Some(BLUE); 4]);
+    assert_eq!(colors_on(&s, "Plate", [PAINTED_WALL, SLOT_WALL, ROUND, TOP]), [Some(RED), Some(GRAY), Some(GRAY), Some(GRAY)]);
+    did(&mut s, "edit.undo", json!({}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+
+    // The slot before the pocket: its place in the history changes, not whose finish it is.
+    did(&mut s, "timeline.reorder", json!({"feature": "Slot", "position": 1}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+
+    did(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    assert_eq!(colors_on(&s, "Plate", [TOP, SLOT_WALL]), [Some(GRAY); 2]);
+    let listed = |s: &mut Session, active_only: bool| did(s, "appearance.list", json!({"active_only": active_only}))["features"].clone();
+    assert_eq!(listed(&mut s, false)[0]["name"], "Pocket");
+    assert_eq!(listed(&mut s, true), serde_json::Value::Null);
+    did(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": false}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+    assert_eq!(listed(&mut s, true)[0]["appearance"]["color"], "#2040c0");
+
+    did(&mut s, "timeline.delete", json!({"feature": "Round"}));
+    did(&mut s, "timeline.delete", json!({"feature": "Pocket"}));
+    assert!(s.doc.appearances.features.is_empty(), "no later feature takes the finish of a deleted one");
+    did(&mut s, "edit.undo", json!({}));
+    did(&mut s, "edit.undo", json!({}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+}
+
+/// `appearance.list`, `appearance.chain`, copy and paste, and replace know a feature's finish.
+#[test]
+fn a_features_finish_is_listed_read_pasted_and_replaced() {
+    let mut s = blue_pocket();
+    let id = s.doc.features.iter().find(|f| f.name == "Pocket").unwrap().id;
+    let listed = did(&mut s, "appearance.list", json!({}));
+    assert_eq!(listed["features"][0]["feature"], json!(id));
+    assert_eq!((&listed["features"][0]["faces"], &listed["features"][0]["covered"]), (&json!(6), &json!(1)));
+    let blue = listed["in_design"].as_array().unwrap().iter().find(|look| look["color"] == "#2040c0").unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(blue["features"], json!([id]));
+    // Asked for, a feature without a finish is listed with the faces it would show on.
+    let slot = did(&mut s, "appearance.list", json!({"features": ["Slot"]}))["features"].clone();
+    assert_eq!((slot.as_array().unwrap().len(), &slot[0]["appearance"]), (1, &serde_json::Value::Null));
+    assert!(slot[0]["faces"].as_u64().unwrap() >= 3, "{slot}");
+    assert!(s.execute("appearance.list", &json!({"features": ["Nothing"]})).is_err());
+
+    let steps = |chain: &serde_json::Value| -> Vec<(String, serde_json::Value)> {
+        let steps = chain["steps"].as_array().unwrap();
+        steps.iter().map(|step| (step["step"].as_str().unwrap().to_string(), step["look"]["color"].clone())).collect()
+    };
+    let gray = json!("#808080");
+    let below = |first: Vec<(&str, serde_json::Value)>| -> Vec<(String, serde_json::Value)> {
+        let mut all: Vec<_> = first.into_iter().map(|(step, color)| (step.to_string(), color)).collect();
+        all.extend([("body".into(), gray.clone()), ("component".into(), json!(null))]);
+        all
+    };
+    for (at, active, first) in [
+        (PAINTED_WALL, "face", vec![("face", json!("#c02020")), ("feature", json!("#2040c0"))]),
+        (WALL_PIECES[1], "feature", vec![("face", json!(null)), ("feature", json!("#2040c0"))]),
+        (SLOT_WALL, "body", vec![("face", json!(null))]),
+    ] {
+        let face = {
+            let state = s.model.state();
+            solidcraft_doc::appearance::face_index_at(state.body("Plate").unwrap(), cad_values::Vec3::new(at[0], at[1], at[2])).unwrap()
+        };
+        let chain = chain_read(&mut s, json!({"body": "Plate", "face": face}));
+        assert_eq!(chain["active"], active, "{chain}");
+        let mut read = steps(&chain);
+        assert_eq!(read.pop().unwrap().0, "material");
+        assert_eq!(read, below(first));
+    }
+
+    // The finish of the pocket on the slot, by copy and paste.
+    let wall = {
+        let state = s.model.state();
+        let [x, y, z] = WALL_PIECES[0];
+        solidcraft_doc::appearance::face_index_at(state.body("Plate").unwrap(), cad_values::Vec3::new(x, y, z)).unwrap()
+    };
+    did(&mut s, "appearance.copy", json!({"target": {"body": "Plate", "face": wall}}));
+    did(&mut s, "appearance.paste", json!({"features": ["Slot"]}));
+    assert_eq!(colors_on(&s, "Plate", [SLOT_WALL, ROUND]), [Some(BLUE), Some(GRAY)]);
+
+    // Replaced for the features named only, then everywhere.
+    let to = json!({"name": "Green", "color": "#20a040", "opacity": 1.0});
+    let from = |s: &mut Session| {
+        let list = did(s, "appearance.list", json!({}));
+        let look = &list["features"].as_array().unwrap().iter().find(|f| f["appearance"]["color"] == "#2040c0").unwrap()["appearance"];
+        json!({"name": look["name"], "color": look["color"], "opacity": look["opacity"]})
+    };
+    let blue = from(&mut s);
+    assert_eq!(did(&mut s, "appearance.replace", json!({"from": blue, "to": to, "scope": {"features": ["Slot"]}}))["count"], json!(1));
+    assert_eq!(colors_on(&s, "Plate", [SLOT_WALL, FLOOR]), [Some(GREEN), Some(BLUE)]);
+    assert_eq!(did(&mut s, "appearance.replace", json!({"from": blue, "to": to}))["count"], json!(1));
+    assert_eq!(colors_on(&s, "Plate", [SLOT_WALL, FLOOR]), [Some(GREEN); 2]);
+    for scope in [json!({"features": ["Nothing"]}), json!({"features": [true]}), json!({"features": [9999]})] {
+        assert!(s.execute("appearance.replace", &json!({"from": blue, "to": to, "scope": scope})).is_err());
+    }
+}
+
+/// Copies of the body show the finish of the feature that made the original face, a mirrored one
+/// too, unless the pattern has a finish of its own.
+#[test]
+fn pattern_and_mirror_copies_show_the_features_finish() {
+    let mut s = blue_pocket();
+    let before: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    did(&mut s, "solid.pattern.rectangular", json!({"name": "Row", "bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 100}));
+    let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|name| !before.contains(name)).unwrap();
+    pocket_shows(&s, &copy, [100.0, 0.0, 0.0], BLUE, RED);
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+    did(&mut s, "appearance.assign", json!({"features": ["Row"], "color": "#20a040"}));
+    let shifted = |p: [f64; 3]| [p[0] + 100.0, p[1], p[2]];
+    assert_eq!(colors_on(&s, &copy, [FLOOR, SLOT_WALL, TOP].map(shifted)), [Some(GREEN); 3], "the copies are the pattern's");
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+
+    let mut s = blue_pocket();
+    did(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": {"origin": [70, 0, 0], "normal": [1, 0, 0]}}));
+    let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|name| !before.contains(name)).unwrap();
+    let mirrored = |p: [f64; 3]| [140.0 - p[0], p[1], p[2]];
+    assert_eq!(colors_on(&s, &copy, WALL_PIECES.map(mirrored)), [Some(BLUE); 2]);
+    assert_eq!(colors_on(&s, &copy, [FLOOR, SLOT_WALL, TOP].map(mirrored)), [Some(BLUE), Some(GRAY), Some(GRAY)]);
+}
+
+/// Pasted features take the finish along, and an independent copy of a component does as well: each
+/// is the copy's own from then on.
+#[test]
+fn copied_features_and_components_take_the_finish_along() {
+    let mut s = blue_pocket();
+    did(&mut s, "timeline.copy", json!({"features": ["Block", "Pocket", "Slot", "Round"]}));
+    did(&mut s, "timeline.paste", json!({"translate": [100, 0, 0]}));
+    let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|name| name != "Plate").unwrap();
+    assert_eq!(s.doc.appearances.features.len(), 2);
+    let shifted = |p: [f64; 3]| [p[0] + 100.0, p[1], p[2]];
+    assert_eq!(colors_on(&s, &copy, WALL_PIECES.map(shifted)), [Some(BLUE); 2]);
+    assert_eq!(colors_on(&s, &copy, [FLOOR, SLOT_WALL, TOP].map(shifted)), [Some(BLUE), Some(GRAY), Some(GRAY)]);
+
+    let mut s = Session::default();
+    let part = did(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+    did(&mut s, "solid.box", json!({"name": "Block", "body_name": "Plate", "length": 60, "width": 40, "height": 10}));
+    machine(&mut s);
+    did(&mut s, "appearance.assign", json!({"features": ["Pocket"], "color": "#2040c0"}));
+    did(&mut s, "component.activate", json!({"component": 0}));
+    let new = did(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 80, 0]}))["component"].as_u64().unwrap();
+    let copy = s.model.state().bodies.iter().find(|b| b.component == new).unwrap().name.clone();
+    pocket_shows(&s, &copy, [0.0; 3], BLUE, RED);
+    did(&mut s, "appearance.assign", json!({"features": ["Pocket"], "color": "#20a040"}));
+    pocket_shows(&s, "Plate", [0.0; 3], GREEN, RED);
+    pocket_shows(&s, &copy, [0.0; 3], BLUE, RED);
+}
+
+/// A body pasted into another design, and a component from one.
+#[test]
+fn another_design_gets_the_finish_with_the_body_or_the_component() {
+    let source = blue_pocket();
+    let mut s = Session::default();
+    s.foreign_copy = crate::ForeignCopy::of(&source, vec!["Plate".into()], Vec::new()).ok().map(Arc::new);
+    did(&mut s, "component.paste_from_design", json!({}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+    assert!(s.doc.appearances.features.is_empty(), "the body has no history here");
+
+    let mut source = Session::default();
+    did(&mut source, "component.create", json!({"name": "Part"}));
+    did(&mut source, "solid.box", json!({"name": "Block", "body_name": "Plate", "length": 60, "width": 40, "height": 10}));
+    machine(&mut source);
+    did(&mut source, "appearance.assign", json!({"features": ["Pocket"], "color": "#2040c0"}));
+    let at = source.doc.occurrences[0].id;
+    let mut s = Session::default();
+    s.foreign_copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![at]]).ok().map(Arc::new);
+    did(&mut s, "component.paste_from_design", json!({}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+    assert_eq!(s.doc.appearances.features.len(), 1, "with its history the feature has it");
+}
+
+/// Without the features, by Remove History, in a package without history and in a linked design, the
+/// faces keep what they showed as finishes of their own.
+#[test]
+fn a_body_without_its_history_keeps_the_finish_on_its_faces() {
+    let mut s = blue_pocket();
+    did(&mut s, "body.remove_history", json!({"body": "Plate"}));
+    assert!(s.doc.features.iter().all(|f| f.name != "Pocket") && s.doc.appearances.features.is_empty());
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-feature-finish-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = blue_pocket();
+    let package = dir.join("flat.sc");
+    let out = did(&mut s, "file.package", json!({"path": package, "keep_history": false}));
+    assert!(!out["left_out"].to_string().contains("appearance"), "{out}");
+    let mut flat = Session::default();
+    did(&mut flat, "doc.open", json!({"path": package}));
+    pocket_shows(&flat, "Plate", [0.0; 3], BLUE, RED);
+    let out = did(&mut s, "file.package", json!({"path": dir.join("mesh.sc"), "keep_history": false, "as_mesh": ["Plate"]}));
+    assert!(out["left_out"].to_string().contains("Plate: the appearances features gave 5 faces"), "{out}");
+
+    let part = dir.join("part.sc");
+    did(&mut s, "file.save", json!({"path": part}));
+    let mut assembly = Session::default();
+    let component = did(&mut assembly, "component.insert_design", json!({"path": part}))["component"].as_u64().unwrap();
+    pocket_shows(&assembly, "Plate", [0.0; 3], BLUE, RED);
+    // The linked design's own finish follows Update Links.
+    did(&mut s, "appearance.assign", json!({"features": ["Pocket"], "color": "#20a040"}));
+    did(&mut s, "file.save", json!({}));
+    did(&mut assembly, "component.update_links", json!({}));
+    pocket_shows(&assembly, "Plate", [0.0; 3], GREEN, RED);
+    // The link's own step is a feature too: its finish is under those of the linked faces, and
+    // stays on the faces when the link is broken.
+    let link = assembly.doc.links[&component].feature;
+    did(&mut assembly, "appearance.assign", json!({"features": [link], "color": "#2040c0"}));
+    assert_eq!(colors_on(&assembly, "Plate", [FLOOR, PAINTED_WALL, SLOT_WALL, TOP]), [Some(GREEN), Some(RED), Some(BLUE), Some(BLUE)]);
+    did(&mut assembly, "component.break_link", json!({"component": component}));
+    assert_eq!(colors_on(&assembly, "Plate", [FLOOR, PAINTED_WALL, SLOT_WALL, TOP]), [Some(GREEN), Some(RED), Some(BLUE), Some(BLUE)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A component taken out into its own design file keeps the finish on its features there, and on
+/// the faces of the link here.
+#[test]
+fn a_component_extracted_into_its_own_design_keeps_the_features_finish() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-feature-finish-extract-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::default();
+    did(&mut s, "component.create", json!({"name": "Part"}));
+    did(&mut s, "solid.box", json!({"name": "Block", "body_name": "Plate", "length": 60, "width": 40, "height": 10}));
+    machine(&mut s);
+    did(&mut s, "appearance.assign", json!({"features": ["Pocket"], "color": "#2040c0"}));
+    did(&mut s, "component.activate", json!({"component": 0}));
+    did(&mut s, "component.extract", json!({"component": "Part", "path": dir.join("part.sc")}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+    assert!(s.doc.appearances.features.is_empty());
+    let mut part = Session::default();
+    did(&mut part, "doc.open", json!({"path": dir.join("part.sc")}));
+    pocket_shows(&part, "Plate", [0.0; 3], BLUE, RED);
+    assert_eq!(part.doc.appearances.features.len(), 1);
+    did(&mut part, "timeline.edit", json!({"feature": "Pocket", "set": {"corner": [15, 10, 1], "height": 9}}));
+    assert_eq!(colors_on(&part, "Plate", [[25.0, 20.0, 1.0]]), [Some(BLUE)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Transfer Appearance carries what a face was given, not the finish of the feature that made it:
+/// the finish given to the feature is over a carried one, and a new round keeps its own.
+#[test]
+fn a_features_finish_is_over_a_carried_one_and_is_not_carried_on() {
+    let mut s = machined_plate();
+    // The round in the red wall's corner takes the red with it.
+    did(&mut s, "solid.fillet", json!({"name": "Red Round", "edges": [[15, 30, 7]], "radius": 2, "transfer_appearance": true}));
+    let on_round = [17.0 - std::f64::consts::SQRT_2, 28.0 + std::f64::consts::SQRT_2, 7.0];
+    assert_eq!(colors_on(&s, "Plate", [on_round]), [Some(RED)]);
+    did(&mut s, "appearance.assign", json!({"features": ["Red Round"], "color": "#20a040"}));
+    assert_eq!(colors_on(&s, "Plate", [on_round, PAINTED_WALL]), [Some(GREEN), Some(RED)]);
+    did(&mut s, "appearance.assign", json!({"features": ["Red Round"], "color": null}));
+    assert_eq!(colors_on(&s, "Plate", [on_round]), [Some(RED)], "clearing shows the carried one again");
+
+    let mut s = blue_pocket();
+    did(&mut s, "solid.fillet", json!({"name": "Later", "edges": [[30, 10, 4]], "radius": 1, "transfer_appearance": true}));
+    let later = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    assert_eq!(colors_on(&s, "Plate", [[30.0, 10.0 + later, 4.0 + later]]), [Some(GRAY)], "the round is not the pocket's");
+}
+
+/// What shows a finish on a face shows the feature's the same way: a snapshot, the file picture, the
+/// Render scene and every export that knows face colours match a plate whose faces were each given it.
+/// An identification colour on the same faces is in none of them.
+#[test]
+fn exports_and_pictures_show_the_features_finish_like_one_given_to_each_face() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-feature-finish-exports-{}", std::process::id()));
+    let mut by_feature = blue_pocket();
+    let pocket = by_feature.doc.features.iter().find(|f| f.name == "Pocket").unwrap().id;
+    let finishes = by_feature.doc.appearances.clone();
+    did(&mut by_feature, "appearance.identification_color", json!({"feature": pocket, "color": [250, 120, 10]}));
+    assert_eq!(by_feature.doc.appearances, finishes, "the mark gives no finish");
+    pocket_shows(&by_feature, "Plate", [0.0; 3], BLUE, RED);
+    let mut by_face = machined_plate();
+    // In the order of the body's faces and the painted one last, as a feature's faces are saved.
+    let state = by_face.model.state();
+    let index =
+        |[x, y, z]: &[f64; 3]| solidcraft_doc::appearance::face_index_at(state.body("Plate").unwrap(), cad_values::Vec3::new(*x, *y, *z)).unwrap();
+    let mut faces: Vec<[f64; 3]> = WALL_PIECES.into_iter().chain(WALLS).chain([FLOOR]).collect();
+    faces.sort_by_key(index);
+    did(&mut by_face, "appearance.assign", json!({"faces": [PAINTED_WALL], "color": null}));
+    did(&mut by_face, "appearance.assign", json!({"faces": faces, "color": "#2040c0"}));
+    did(&mut by_face, "appearance.assign", json!({"faces": [PAINTED_WALL], "color": "#c02020"}));
+    pocket_shows(&by_face, "Plate", [0.0; 3], BLUE, RED);
+    let mut plain = machined_plate();
+
+    let picture = |s: &Session| crate::thumbnail::png(s).expect("a picture of the plate");
+    assert!(picture(&by_feature) == picture(&by_face), "the file picture");
+    assert!(picture(&by_feature) != picture(&plain), "the file picture shows it");
+    let snapshot = |s: &Session| {
+        let mut faces = crate::view::scene(s, &crate::view::home_camera(s).unwrap()).unwrap().meshes.remove(0).face_colors;
+        faces.sort_unstable_by_key(|(face, ..)| *face);
+        format!("{faces:?}")
+    };
+    let marked = snapshot(&by_feature);
+    assert!(marked.contains("Rgb(250, 120, 10)") && !marked.contains("Rgb(32, 64, 192)"), "Component Colors is on: {marked}");
+    did(&mut by_feature, "inspect.colored_components", json!({"enabled": false}));
+    assert_eq!(snapshot(&by_feature), snapshot(&by_face), "a snapshot");
+    assert_ne!(snapshot(&by_feature), snapshot(&plain), "a snapshot shows it");
+    let looks = |s: &Session| {
+        let mut faces = product_scene::extract(s).unwrap().meshes.remove(0).faces.iter().map(|f| (f.face, f.color)).collect::<Vec<_>>();
+        faces.sort_unstable();
+        faces
+    };
+    assert_eq!(looks(&by_feature), looks(&by_face), "the Render scene");
+    assert_eq!(looks(&by_feature).len(), 6, "five faces and the painted one");
+
+    for format in ["step", "igs", "3mf", "glb", "usda", "osd"] {
+        let written = |s: &mut Session, folder: &str| {
+            let dir = dir.join(folder).join(format);
+            std::fs::create_dir_all(&dir).unwrap();
+            did(s, "file.export", json!({"path": dir.join(format!("plate.{format}"))}));
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .map(|f| (f.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(f).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let (feature, face, plain) = (written(&mut by_feature, "feature"), written(&mut by_face, "face"), written(&mut plain, "plain"));
+        assert!(!feature.is_empty(), "{format}");
+        assert!(feature == face, "{format}: the faces of the feature are written as if each were given the finish");
+        assert!(feature != plain, "{format}: the finish is written");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A script holds no finishes, a feature's either: the export says so.
+#[test]
+fn a_script_export_says_that_a_features_finish_is_left_out() {
+    let mut s = Session::default();
+    did(&mut s, "solid.box", json!({"name": "Block", "length": 60, "width": 40, "height": 10}));
+    let script = |s: &mut Session| did(s, "timeline.export_script", json!({})).to_string();
+    assert!(!script(&mut s).contains("appearances (colours"));
+    did(&mut s, "appearance.assign", json!({"features": ["Block"], "color": "#2040c0"}));
+    assert!(script(&mut s).contains("appearances (colours of bodies, features and faces)"));
+}
+
+/// A feature cut and pasted keeps the finish it was copied with, as it keeps its values: the
+/// copied feature is gone by then, or has another finish.
+#[test]
+fn a_feature_cut_and_pasted_keeps_its_finish() {
+    let mut s = blue_pocket();
+    did(&mut s, "timeline.copy", json!({"features": ["Block", "Pocket", "Slot", "Round"]}));
+    did(&mut s, "appearance.assign", json!({"features": ["Pocket"], "color": "#20a040"}));
+    for feature in ["Round", "Slot", "Pocket", "Block"] {
+        did(&mut s, "timeline.delete", json!({"feature": feature}));
+    }
+    assert!(s.model.state().bodies.is_empty() && s.doc.appearances.features.is_empty());
+    did(&mut s, "timeline.paste", json!({}));
+    let body = s.model.state().bodies[0].name.clone();
+    assert_eq!(colors_on(&s, &body, [FLOOR, WALL_PIECES[0], WALL_PIECES[1]]), [Some(BLUE); 3]);
+    assert_eq!(s.doc.appearances.features.len(), 1);
+}
+
+/// A finish given to a face by hand covers one carried to it and does not take it away, wherever
+/// on the face it is given: clearing it shows the carried one again.
+#[test]
+fn a_finish_given_by_hand_leaves_the_carried_one_under_it() {
+    let mut s = machined_plate();
+    did(&mut s, "solid.fillet", json!({"name": "Red Round", "edges": [[15, 30, 7]], "radius": 2, "transfer_appearance": true}));
+    let carried = s.doc.appearances.faces.iter().find(|look| look.name_only).unwrap().point;
+    let round = [17.0 - std::f64::consts::SQRT_2, 28.0 + std::f64::consts::SQRT_2, 6.0];
+    for at in [round, [carried.x, carried.y, carried.z]] {
+        assert_eq!(colors_on(&s, "Plate", [round]), [Some(RED)], "{at:?}");
+        // The same colour by hand is one by hand as well: the feature's own does not cover it.
+        for (hex, shown) in [("#c02020", RED), ("#20a040", GREEN)] {
+            did(&mut s, "appearance.assign", json!({"faces": [at], "color": hex}));
+            did(&mut s, "appearance.assign", json!({"features": ["Red Round"], "color": "#2040c0"}));
+            assert_eq!(colors_on(&s, "Plate", [round]), [Some(shown)], "{at:?}");
+            did(&mut s, "appearance.assign", json!({"faces": [at], "color": null}));
+            assert_eq!(colors_on(&s, "Plate", [round]), [Some(BLUE)], "{at:?}");
+            did(&mut s, "appearance.assign", json!({"features": ["Red Round"], "color": null}));
+            assert_eq!(colors_on(&s, "Plate", [round]), [Some(RED)], "{at:?}: the carried one is still there");
+        }
+    }
+}
+
+/// A body that left its component and came back is copied as it is, without its history: its faces
+/// keep the finish of the features that made them, though those are copied too.
+#[test]
+fn a_copied_component_keeps_the_finish_on_a_body_that_came_back() {
+    let mut s = Session::default();
+    let part = did(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+    did(&mut s, "solid.box", json!({"name": "Block", "body_name": "Plate", "length": 60, "width": 40, "height": 10}));
+    machine(&mut s);
+    did(&mut s, "appearance.assign", json!({"features": ["Pocket"], "color": "#2040c0"}));
+    did(&mut s, "component.activate", json!({"component": 0}));
+    let other = did(&mut s, "component.create", json!({"name": "Other", "grounded": false}))["component"].as_u64().unwrap();
+    did(&mut s, "component.activate", json!({"component": 0}));
+    did(&mut s, "component.move_bodies", json!({"component": other, "bodies": ["Plate"]}));
+    did(&mut s, "component.move_bodies", json!({"component": part, "bodies": ["Plate"]}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+    let reply = did(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 80, 0]}));
+    assert_eq!(reply["frozen_bodies"], json!(["Plate"]), "{reply}");
+    let new = reply["component"].as_u64().unwrap();
+    let copy = s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == new).unwrap().name.clone();
+    pocket_shows(&s, &copy, [0.0; 3], BLUE, RED);
+}
+
+/// Break Link brings the linked design's features in, and their finishes are the features' again:
+/// one changed on the feature shows, and an edit of the feature takes it along.
+#[test]
+fn a_broken_link_gives_the_finishes_back_to_the_features() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-feature-finish-break-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("part.sc");
+    let mut s = blue_pocket();
+    did(&mut s, "file.save", json!({"path": part}));
+    let mut assembly = Session::default();
+    let component = did(&mut assembly, "component.insert_design", json!({"path": part}))["component"].as_u64().unwrap();
+    let reply = did(&mut assembly, "component.break_link", json!({"component": component}));
+    assert_eq!(reply["history"], json!(true), "{reply}");
+    pocket_shows(&assembly, "Plate", [0.0; 3], BLUE, RED);
+    did(&mut assembly, "appearance.assign", json!({"features": ["Pocket"], "color": "#20a040"}));
+    pocket_shows(&assembly, "Plate", [0.0; 3], GREEN, RED);
+    did(&mut assembly, "appearance.assign", json!({"features": ["Pocket"], "color": null}));
+    pocket_shows(&assembly, "Plate", [0.0; 3], GRAY, RED);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two pockets that touch make one floor and one wall on each long side: made by both, these show
+/// the finish only when both have the same one, and are told of for each of them otherwise.
+#[test]
+fn a_face_two_features_made_shows_a_finish_both_have() {
+    let mut s = Session::default();
+    did(&mut s, "solid.box", json!({"name": "Block", "body_name": "Plate", "length": 60, "width": 40, "height": 10}));
+    did(&mut s, "appearance.assign", json!({"bodies": ["Plate"], "color": "#808080"}));
+    for (name, x) in [("Left", 10), ("Right", 30)] {
+        did(&mut s, "solid.box", json!({"name": name, "operation": "cut", "corner": [x, 10, 4], "length": 20, "width": 20, "height": 6}));
+    }
+    let floor = [25.0, 20.0, 4.0];
+    assert_eq!(s.model.state().body("Plate").unwrap().body.face_count(), 11, "one floor and one wall on each long side");
+    let told = |reply: &serde_json::Value| -> Vec<(serde_json::Value, serde_json::Value)> {
+        reply["features"].as_array().unwrap().iter().map(|on| (on["faces"].clone(), on["unsure"].clone())).collect()
+    };
+    let one = did(&mut s, "appearance.assign", json!({"features": ["Left"], "color": "#2040c0"}));
+    assert_eq!(colors_on(&s, "Plate", [floor]), [Some(GRAY)]);
+    let (left, unsure) = told(&one)[0].clone();
+    assert_eq!(unsure, json!(3));
+    let both = did(&mut s, "appearance.assign", json!({"features": ["Right"], "color": "#20a040"}));
+    assert_eq!(colors_on(&s, "Plate", [floor]), [Some(GRAY)]);
+    assert_eq!(told(&both)[0].1, json!(3));
+    let listed = did(&mut s, "appearance.list", json!({}));
+    assert_eq!(told(&listed).into_iter().map(|(_, unsure)| unsure).collect::<Vec<_>>(), [json!(3), json!(3)], "{listed}");
+    let same = did(&mut s, "appearance.assign", json!({"features": ["Left", "Right"], "color": "#2040c0"}));
+    assert_eq!(colors_on(&s, "Plate", [floor]), [Some(BLUE)]);
+    let faces = json!(left.as_u64().unwrap() + 3);
+    assert_eq!(told(&same), [(faces.clone(), json!(0)), (faces, json!(0))]);
+    assert_eq!(same["notes"], serde_json::Value::Null, "{same}");
+}
+
+/// A body pasted into another design without its history keeps what its faces were given by hand
+/// and what was carried to them, where its component stands too.
+#[test]
+fn a_body_pasted_into_another_design_keeps_every_faces_finish() {
+    let paste = |source: &Session, seen: &str| {
+        let mut s = Session::default();
+        s.foreign_copy = crate::ForeignCopy::of(source, vec![seen.into()], Vec::new()).ok().map(Arc::new);
+        did(&mut s, "component.paste_from_design", json!({}));
+        s
+    };
+    let on_round = [17.0 - std::f64::consts::SQRT_2, 28.0 + std::f64::consts::SQRT_2, 7.0];
+    for finish in [serde_json::Value::Null, json!("#2040c0")] {
+        let mut source = machined_plate();
+        did(&mut source, "solid.fillet", json!({"name": "Red Round", "edges": [[15, 30, 7]], "radius": 2, "transfer_appearance": true}));
+        did(&mut source, "appearance.assign", json!({"features": ["Pocket"], "color": finish}));
+        let shown = colors_on(&source, "Plate", [FLOOR, PAINTED_WALL, on_round, SLOT_WALL, TOP]);
+        assert_eq!(shown[1..], [Some(RED), Some(RED), Some(GRAY), Some(GRAY)]);
+        assert_eq!(colors_on(&paste(&source, "Plate"), "Plate", [FLOOR, PAINTED_WALL, on_round, SLOT_WALL, TOP]), shown, "{finish}");
+    }
+}
+
+/// A body in a component that stands elsewhere, which it was moved to: its finish is on the same
+/// faces in the other design, where it is pasted as it is seen.
+#[test]
+fn a_body_moved_between_components_takes_its_finish_to_another_design() {
+    let mut source = blue_pocket();
+    let other = did(&mut source, "component.create", json!({"name": "Other", "grounded": false}));
+    did(&mut source, "component.activate", json!({"component": 0}));
+    did(&mut source, "occurrence.move", json!({"occurrence": other["occurrence"], "translate": [30, 20, 0], "angle": 90, "axis": [0, 0, 1]}));
+    did(&mut source, "component.move_bodies", json!({"component": other["component"], "bodies": ["Plate"]}));
+    assert!(!solidcraft_doc::is_identity(&source.model.state().body("Plate").unwrap().source_transform), "its faces are not where they were made");
+    let mut s = Session::default();
+    s.foreign_copy = crate::ForeignCopy::of(&source, vec!["Plate".into()], Vec::new()).ok().map(Arc::new);
+    did(&mut s, "component.paste_from_design", json!({}));
+    pocket_shows(&s, "Plate", [0.0; 3], BLUE, RED);
+}

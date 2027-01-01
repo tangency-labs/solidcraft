@@ -141,6 +141,7 @@ impl Catalog {
             .len()
             .saturating_add(doc.appearances.components.len())
             .saturating_add(doc.appearances.faces.len())
+            .saturating_add(doc.appearances.features.len())
             .saturating_add(doc.user_materials.len().saturating_mul(2));
         if references > MAX_SOURCE_REFERENCES {
             return Err(invalid("library export exceeds 100000 source references"));
@@ -165,7 +166,9 @@ impl Catalog {
             }
             Ok(())
         };
-        for look in doc.appearances.bodies.values().chain(doc.appearances.components.values()).chain(doc.appearances.faces.iter().map(|f| &f.look)) {
+        let given = &doc.appearances;
+        let on_parts = given.bodies.values().chain(given.components.values()).chain(given.features.values());
+        for look in on_parts.chain(given.faces.iter().map(|f| &f.look)) {
             insert(Definition::Appearance(LibraryLook::from_look(look)?))?;
         }
         for material in &doc.user_materials {

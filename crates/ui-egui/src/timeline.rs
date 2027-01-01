@@ -340,7 +340,8 @@ pub(crate) fn finish_naming() {
 /// the window does not wait for a body's history to be walked (seconds on a large assembly).
 /// Meanwhile the timeline lights the feature that made the body, and the face's own creator at the
 /// first frame after. In the Features selection mode the face under the pointer lights all the
-/// faces of its feature, on any body, so there every visible body is named.
+/// faces of its feature, on any body, so there every visible body is named. While the
+/// Appearance dialog applies to features it tells of every face they made, so there every body is.
 ///
 /// `true` while names are being worked out: the window keeps drawing until they are, so the light
 /// moves without waiting for the pointer to.
@@ -366,7 +367,10 @@ pub(crate) fn name_followed(app: &SolveApp) -> bool {
     if whole_feature {
         cold.extend(world.bodies.iter().filter(|b| names_missing(app, b) && app.body_visible(&b.name)).map(|b| b.name.clone()));
     }
-    !cold.is_empty() && name_in_background(world, cold)
+    if !cold.is_empty() {
+        return name_in_background(world, cold);
+    }
+    crate::appearance_targets::unnamed(app).is_some_and(|(model, bodies)| name_in_background(model, bodies))
 }
 
 /// Works out the face names of `bodies` in `world`, in that order, on a thread of its own;
@@ -999,6 +1003,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let suppress = if feature.suppressed { tr!("timeline.unsuppress_features") } else { tr!("timeline.suppress_features") };
     let targets = menu_targets(app, id);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
+    v.extend(crate::context_menu::feature_appearance_item(app, id));
     v.extend(crate::context_menu::feature_color_item(app, feature, &rule));
     // The folders, for the selected features, or for this one when it isn't selected.
     v.extend(crate::timeline_folders::menu_items(app, &targets, &[]));

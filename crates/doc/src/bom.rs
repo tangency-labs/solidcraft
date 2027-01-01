@@ -525,9 +525,10 @@ fn same_copy_as_seed<'a>(
     if !same_mass(scale(copy), scale(seed)) {
         return false;
     }
-    if !doc.appearances.faces.is_empty() {
+    let by_feature = !doc.appearances.features.is_empty();
+    if !doc.appearances.faces.is_empty() || by_feature {
         let by_body = face_overrides.get_or_init(|| doc.face_overrides_by_body());
-        if by_body.contains_key(copy.definition_name()) || by_body.contains_key(seed.definition_name()) {
+        if by_feature || by_body.contains_key(copy.definition_name()) || by_body.contains_key(seed.definition_name()) {
             let copy_looks: Vec<crate::appearance::Look> = doc.authored_face_colors(copy).into_iter().map(|(_, look)| look).collect();
             let mut seed_looks: Vec<crate::appearance::Look> = doc.authored_face_colors(seed).into_iter().map(|(_, look)| look).collect();
             if copy_looks.len() != seed_looks.len() {

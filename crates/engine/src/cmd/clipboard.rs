@@ -1139,6 +1139,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.link_faces = f.link_faces.clone();
             // And by the numbers an update of a linked file kept for them (#39268).
             nf.link_face_numbers = f.link_face_numbers.clone();
+            nf.transfer_appearance = f.transfer_appearance;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // And its reading of units (#33773).
@@ -1247,6 +1248,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A pasted Endplate Connector is a type of its own: a mark another has goes to the next free one.
     solidcraft_doc::end_plate::fresh_marks(s.doc_mut(), &made.iter().map(|m| m.id).collect::<Vec<_>>());
+    // A pasted feature has the look of the one it is a copy of, as that one had it when it was
+    // copied: it may be gone by now (a cut and paste).
+    if let Some(copied) = s.clipboard_doc.clone().filter(|doc| !doc.appearances.features.is_empty()) {
+        for (from, pasted) in &sketches {
+            if let Some(look) = copied.appearances.features.get(from) {
+                s.doc_mut().appearances.features.insert(*pasted, look.clone());
+            }
+        }
+    }
     for pasted in &made {
         let frame =
             s.doc.feature(pasted.id).and_then(|f| super::features::cross_component_profile_frame_for(s, f.component, &f.kind, &s.model.state()));
@@ -1266,6 +1276,16 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     for (from, pasted) in &looks {
         super::features::pasted_bodies_keep_looks(s, from, pasted);
+    }
+    // A pasted pattern has no pre-edit copy snapshot. Paint its initial outputs
+    // now, while a failed transfer can still roll back the paste.
+    for pasted in &made {
+        let id = pasted.id;
+        if s.doc.feature(id).is_some_and(|f| f.transfer_appearance && !f.suppressed && matches!(f.kind, FeatureKind::Pattern { .. }))
+            && s.model.result(id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale)
+        {
+            super::transfer_appearance(s, id, None)?;
+        }
     }
     let errors: Vec<PasteError> = made
         .iter()

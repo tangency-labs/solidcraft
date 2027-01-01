@@ -14,7 +14,7 @@ use solidcraft_doc::emissive::{Emissive, MAX_STRENGTH};
 use solidcraft_doc::pbr_appearance::PbrParameters;
 
 use super::check::whole;
-use super::types::{Point3, StringList};
+use super::types::{FeatureRefList, Point3, StringList};
 use crate::params;
 
 /// Assign an identification colour to exactly one target in the modelling view.
@@ -56,10 +56,19 @@ pub struct IdentificationColorResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Give bodies, faces or components a look, or clear theirs: a library appearance or a starter
-/// recipe by `appearance`, or a `color`. With neither (or `color: null`) the targets' own looks
-/// are cleared, so a face follows its body, a body its component and a component its material.
-/// One undo step; no dialogs.
+/// The `features` target of the appearance commands.
+fn feature_targets(_: &mut SchemaGenerator) -> Schema {
+    let item = json!({"description": "A feature by id (a whole number) or by name.", "type": ["integer", "string"], "minimum": 0});
+    json_schema!({
+        "description": "Features that create or change a body, by id or name. The look shows on the faces the feature made, wherever later features cut, copy or move them; not on the faces of later features. A look given to such a face itself covers it.",
+        "anyOf": [item, {"type": "array", "items": item, "maxItems": 10000}, {"type": "null"}]
+    })
+}
+
+/// Give bodies, faces, features or components a look, or clear theirs: a library appearance or a
+/// starter recipe by `appearance`, or a `color`. With neither (or `color: null`) the targets' own
+/// looks are cleared, so a face follows the feature that made it, that its body, a body its
+/// component and a component its material. One undo step; no dialogs.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearanceAssignParams {
@@ -76,6 +85,10 @@ pub struct AppearanceAssignParams {
     /// Components, by name or id, or a placement's name (`K:2`).
     #[serde(default)]
     pub components: Option<StringList>,
+    /// Features, by id or name, for the faces they made.
+    #[serde(default)]
+    #[schemars(schema_with = "feature_targets")]
+    pub features: Option<FeatureRefList>,
     /// A library appearance entry's id (`library.entry.list`), in place of the look keys: its
     /// look, copied into the design with a receipt (`library.entry.status`).
     #[serde(default)]
@@ -351,13 +364,36 @@ pub struct AppearanceAssignResult {
     pub faces: Vec<FaceSpot>,
     /// The components, by id.
     pub components: Vec<u64>,
+    /// The features, when the call gave some, with the faces each has in the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<FeatureFacesReply>,
     pub appearance: Option<LookReply>,
+    /// What the call could not do as asked, such as a feature that has no face in the model now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// The library entry the look was copied from, when `entry` gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// The faces a feature made that are in the model, for the look given to it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FeatureFacesReply {
+    /// The feature's id.
+    pub feature: u64,
+    pub name: String,
+    /// The bodies with a face it made, by name.
+    pub bodies: Vec<String>,
+    /// How many faces it made; 0 while it is suppressed or rolled back.
+    pub faces: usize,
+    /// How many of them show a look given to the face itself instead.
+    pub covered: usize,
+    /// How many more faces may be its own, but not for certain (one merged from faces of several
+    /// features). They keep the look they have.
+    pub unsure: usize,
 }
 
 /// `appearance.library` takes no parameters.
@@ -419,7 +455,7 @@ pub struct StarterAppearance {
     pub future_texture_recipe: Value,
 }
 
-/// `appearance.list` takes two optional parameters: `body` and `active_only`.
+/// `appearance.list` takes three optional parameters: `body`, `features` and `active_only`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AppearanceListParams {
@@ -427,8 +463,13 @@ pub struct AppearanceListParams {
     /// `body`, its resolved look and its faces' looks.
     #[serde(default)]
     pub body: Option<String>,
-    /// When `true`, include only overrides whose body or component exists in the active model
-    /// (excluding removed, suppressed, rolled-back or orphaned targets). Default: `false`.
+    /// Features: the reply's `features` lists these, with a look or without one, in place of every
+    /// feature with a look.
+    #[serde(default)]
+    #[schemars(schema_with = "feature_targets")]
+    pub features: Option<FeatureRefList>,
+    /// When `true`, include only overrides whose body, component or feature exists in the active
+    /// model (excluding removed, suppressed, rolled-back or orphaned targets). Default: `false`.
     #[serde(default)]
     pub active_only: Option<bool>,
 }
@@ -444,6 +485,9 @@ pub struct AppearanceListResult {
     pub faces: Vec<FaceLookReply>,
     /// The components with a look of their own.
     pub components: Vec<ComponentLookReply>,
+    /// The features with a look of their own, or the ones `features` asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<FeatureLookReply>,
     /// Body names with saved overrides that are not in the active model (removed, suppressed,
     /// rolled back or orphaned); `appearance.chain` cannot target them while inactive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -456,14 +500,14 @@ pub struct AppearanceListResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A look the design shows: the bodies, faces and components it is given to, and the bodies and
-/// faces that show it without being given it (a physical material's look, an imported colour).
+/// A look the design shows: the bodies, faces, features and components it is given to, and the
+/// bodies and faces that show it without being given it (a physical material's look, an imported colour).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LookInDesign {
     #[serde(flatten)]
     pub look: LookReply,
     /// Where the look comes from, each source once, in this order: `assigned` (given in this
-    /// design: `bodies`, `faces`, `components`), `material`, `imported`.
+    /// design: `bodies`, `faces`, `components`, `features`), `material`, `imported`.
     pub sources: Vec<LookSourceReply>,
     /// Bodies the look is given to.
     pub bodies: Vec<String>,
@@ -471,6 +515,9 @@ pub struct LookInDesign {
     pub faces: Vec<FaceSpot>,
     /// Components the look is given to, by id.
     pub components: Vec<u64>,
+    /// Features the look is given to, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<u64>,
     /// Bodies with no look of their own, nor their component's, that show their physical
     /// material's look.
     pub material_bodies: Vec<String>,
@@ -484,7 +531,7 @@ pub struct LookInDesign {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LookSourceReply {
-    /// Given to bodies, faces or components in this design.
+    /// Given to bodies, faces, features or components in this design.
     Assigned,
     /// A body's physical material.
     Material,
@@ -517,6 +564,14 @@ pub struct ComponentLookReply {
     pub appearance: LookReply,
 }
 
+/// A feature's own look, `null` when it has none, and the faces it shows on.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FeatureLookReply {
+    #[serde(flatten)]
+    pub on: FeatureFacesReply,
+    pub appearance: Option<LookReply>,
+}
+
 /// A body's resolved look and its faces' looks.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BodyLooks {
@@ -525,7 +580,7 @@ pub struct BodyLooks {
     pub appearance: Option<LookReply>,
     /// The colour it is drawn in, `[r, g, b]` from 0 to 1, or `null` for the default.
     pub color: Option<[f32; 3]>,
-    /// Its faces with a look (their own or imported), by face index.
+    /// Its faces with a look (their own, their feature's or imported), by face index.
     pub faces: Vec<FaceIndexLook>,
 }
 
@@ -686,11 +741,14 @@ pub struct AppearanceChainParams {
     pub target: ChainTarget,
 }
 
-/// One level of a target's look chain and what is assigned there. The four levels are always
-/// reported, in precedence order, so a caller can see which assignment wins and which are empty.
+/// One level of a target's look chain and what is assigned there. `face`, `body`, `component` and
+/// `material` are always reported, so a caller can see which assignment wins and which are empty;
+/// `feature` and `transferred` only for a face that has a look there.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ChainStep {
-    /// The level: `face`, `body`, `component` or `material`.
+    /// The level: `face` (given to the face), `feature` (given to the feature that made the face),
+    /// `transferred` (carried to the face by a feature with Transfer Appearance), `body`,
+    /// `component` or `material`.
     pub step: String,
     /// The look assigned at this level, `null` when nothing is. A component's `material` step is
     /// the common default look of the bodies it owns directly, `null` when they differ or there are
@@ -698,12 +756,12 @@ pub struct ChainStep {
     pub look: Option<LookReply>,
 }
 
-/// What a chain request answers: the four levels in precedence order and the one that decides what
+/// What a chain request answers: the levels in precedence order and the one that decides what
 /// the target shows. Nothing is written to the design. Imported paint is a display fallback outside
-/// these four steps, so a target with no look anywhere answers with four empty steps.
+/// these steps, so a target with no look anywhere answers with four empty steps.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AppearanceChainResult {
-    /// The four levels, in precedence order: face, body, component, material.
+    /// The levels, in precedence order: face, feature, transferred, body, component, material.
     pub steps: Vec<ChainStep>,
     /// Which step decides the target's look, `null` when none of them does.
     pub active: Option<String>,
@@ -836,8 +894,8 @@ impl JsonSchema for ReplaceLook {
 const MAX_SCOPE_TARGETS: usize = 10_000;
 
 /// `appearance.replace`'s optional `scope`: which saved overrides to search, `{bodies: [names],
-/// components: [names or ids]}` with at least one of the two lists and at most 10000 targets
-/// between them. A placed copy's name (`KB (K:2)`, `K:2`) means the body or component it shows, as
+/// components: [names or ids], features: [ids or names]}` with at least one of the lists and at
+/// most 10000 targets between them. A placed copy's name (`KB (K:2)`, `K:2`) means the body or component it shows, as
 /// `appearance.assign` takes it (#9740). A body includes its face overrides; a component names only
 /// its own override. Read as `cmd::appearance_chain::scope` reads it, with its messages; left out,
 /// every override in the design is searched.
@@ -847,6 +905,8 @@ pub struct ReplaceScope {
     pub bodies: Vec<String>,
     /// The components to search, by name or id, kept as they were given.
     pub components: Vec<Value>,
+    /// The features to search, by id or name, kept as they were given.
+    pub features: Vec<Value>,
 }
 
 impl<'de> Deserialize<'de> for ReplaceScope {
@@ -854,8 +914,8 @@ impl<'de> Deserialize<'de> for ReplaceScope {
         let value = Value::deserialize(d)?;
         let object = value
             .as_object()
-            .filter(|o| !o.is_empty() && o.keys().all(|key| matches!(key.as_str(), "bodies" | "components")))
-            .ok_or_else(|| D::Error::custom(whole("scope must contain bodies and/or components lists")))?;
+            .filter(|o| !o.is_empty() && o.keys().all(|key| matches!(key.as_str(), "bodies" | "components" | "features")))
+            .ok_or_else(|| D::Error::custom(whole("scope must contain bodies, components and/or features lists")))?;
         // Counted as the handler counts: each key's list in turn, so a value that isn't one is
         // what it says, and a list that goes past the limit is refused before the next key is read.
         let list = |key: &str| -> Result<Option<&Vec<Value>>, D::Error> {
@@ -873,6 +933,7 @@ impl<'de> Deserialize<'de> for ReplaceScope {
         }
         let bodies = list("bodies")?;
         let components = list("components")?;
+        let features = list("features")?;
         let mut scope = ReplaceScope::default();
         for body in bodies.into_iter().flatten() {
             let name = chain_name(body).ok_or_else(|| D::Error::custom(whole("target name must have 1..4096 bytes")))?.to_string();
@@ -892,6 +953,12 @@ impl<'de> Deserialize<'de> for ReplaceScope {
                 _ => return Err(D::Error::custom(whole("unknown component in scope"))),
             }
         }
+        for feature in features.into_iter().flatten() {
+            if feature.as_u64().is_none() && chain_name(feature).is_none() {
+                return Err(D::Error::custom(whole("unknown feature in scope")));
+            }
+            scope.features.push(feature.clone());
+        }
         Ok(scope)
     }
 }
@@ -903,9 +970,10 @@ impl JsonSchema for ReplaceScope {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let name = json!({"type": "string", "minLength": 1, "maxLength": 4096});
         json_schema!({
-            "description": "The saved overrides to search: {bodies: [names]} and/or {components: [names or ids]}, at most 10000 targets in all.",
+            "description": "The saved overrides to search: {bodies: [names]}, {components: [names or ids]} and/or {features: [ids or names]}, at most 10000 targets in all.",
             "type": "object",
             "properties": {
+                "features": {"type": "array", "items": {"anyOf": [name, {"type": "integer", "minimum": 0}]}, "maxItems": MAX_SCOPE_TARGETS},
                 "bodies": {"type": "array", "items": name, "maxItems": MAX_SCOPE_TARGETS},
                 "components": {"type": "array", "items": {"anyOf": [name, {"type": "integer", "minimum": 0}]}, "maxItems": MAX_SCOPE_TARGETS}
             },
@@ -926,7 +994,7 @@ pub struct AppearanceReplaceParams {
     pub from: ReplaceLook,
     /// The look to write in its place, in the same two forms.
     pub to: ReplaceLook,
-    /// Which saved overrides to search: `{bodies}` and/or `{components}`. Left out, every override
+    /// Which saved overrides to search: `{bodies}`, `{components}` and/or `{features}`. Left out, every override
     /// in the design, including hidden and suppressed ones.
     #[serde(default, deserialize_with = "scope")]
     #[schemars(schema_with = "scope_schema")]
@@ -948,7 +1016,7 @@ fn scope_schema(generator: &mut SchemaGenerator) -> Schema {
 /// history unchanged.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AppearanceReplaceResult {
-    /// The overrides that were rewritten: bodies, faces and components that matched `from`.
+    /// The overrides that were rewritten: bodies, faces, features and components that matched `from`.
     pub count: usize,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -975,4 +1043,8 @@ pub struct AppearancePasteParams {
     /// Components, by name or id, or a placement's name (`K:2`).
     #[serde(default)]
     pub components: Option<StringList>,
+    /// Features, by id or name, for the faces they made.
+    #[serde(default)]
+    #[schemars(schema_with = "feature_targets")]
+    pub features: Option<FeatureRefList>,
 }

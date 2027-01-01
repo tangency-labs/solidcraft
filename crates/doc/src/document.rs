@@ -8327,6 +8327,10 @@ pub struct Feature {
     /// (#20633).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub geometry_face_names: bool,
+    /// Preserve source face identities on Stitch and paint newly added rectangular pattern
+    /// instances. Older features keep their original names and copy behaviour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transfer_appearance: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -12284,6 +12288,7 @@ impl Document {
             plate_face_history: false,
             network_face_history: false,
             geometry_face_names: false,
+            transfer_appearance: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,
             pattern_names_in_order: false,
@@ -12507,6 +12512,7 @@ impl Document {
         // A deleted plane's size goes with it: a plane added later under its id is not drawn at it.
         self.plane_extents.retain(|id, _| !gone.contains(id));
         self.identification.features.retain(|id, _| !gone.contains(id));
+        self.appearances.features.retain(|id, _| !gone.contains(id));
         // Configuration columns of deleted features go with them.
         let keep: Vec<bool> = self
             .configs

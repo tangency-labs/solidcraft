@@ -558,6 +558,9 @@ impl JsonSchema for PerforationCutParam {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FlangeParams {
+    /// Copy unambiguous source face appearances to new flange and bend faces on the corresponding sheet side. Defaults to true on creation.
+    #[serde(default)]
+    pub transfer_appearance: Option<bool>,
     /// Which flange: base, edge or contour, in any case. Default: edge when `edges` is given,
     /// else contour when `curves` is given, else base.
     #[serde(default)]

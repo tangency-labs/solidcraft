@@ -673,6 +673,7 @@ fn a_face_with_its_own_look_gets_its_own_material() {
         look: red.clone(),
         name: None,
         strict_name: false,
+        name_only: false,
         certificate: None,
     });
     let (st, world) = (model.state(), solidcraft_doc::world_state(&doc, &model.state()).unwrap());
@@ -707,6 +708,7 @@ fn a_mesh_import_says_that_a_face_of_another_colour_is_not_kept() {
             look: Look::custom(face, opacity),
             name: None,
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         let (bytes, _) = usd_of(&doc, &model, "painted.usda");

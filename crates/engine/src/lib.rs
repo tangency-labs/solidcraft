@@ -962,8 +962,8 @@ impl CopiedModel {
 
 /// What the copied bodies `names` of `session` are made of and look like, in a design holding
 /// nothing else: each one's material (a material the design defines with its definition), the mass it
-/// is given (`body.mass`) and its look, its own or else its component's. A pasted body is made of,
-/// weighs and looks like that.
+/// is given (`body.mass`) and its look, its own or else its component's, with those of its faces. A
+/// pasted body is made of, weighs and looks like that.
 fn copied_body_properties(session: &Session, names: &[String]) -> Document {
     let mut doc = Document::new(&session.doc.name);
     let state = session.model.state();
@@ -989,8 +989,35 @@ fn copied_body_properties(session: &Session, names: &[String]) -> Document {
         if let Some(look) = look {
             doc.appearances.bodies.insert(name.clone(), look.clone());
         }
+        if let Some(body) = state.body(name) {
+            doc.appearances.faces.extend(copied_face_looks(&session.doc, body));
+        }
     }
     doc
+}
+
+/// The looks the faces of `body` show instead of the body's, given by hand, carried to them or of
+/// the features that made them, as looks of the faces.
+fn copied_face_looks(doc: &Document, body: &solidcraft_doc::ModelBody) -> Vec<solidcraft_doc::appearance::FaceLook> {
+    let shown = doc.authored_face_colors(body);
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    let spots = solidcraft_doc::naming::face_spots(body);
+    // A look's point is where its face was made, which a body moved to another component is not.
+    let made_at = solidcraft_doc::mat_inverse(&body.source_transform).unwrap_or(solidcraft_doc::IDENTITY);
+    let look = |(face, look): (usize, _)| {
+        Some(solidcraft_doc::appearance::FaceLook {
+            body: body.name.clone(),
+            point: solidcraft_doc::apply_point(&made_at, spots.get(face).copied().flatten()?.point),
+            look,
+            name: None,
+            strict_name: false,
+            name_only: false,
+            certificate: None,
+        })
+    };
+    shown.into_iter().filter_map(look).collect()
 }
 
 /// Bodies, component placements or timeline features copied in one design, for pasting into another:
@@ -7072,9 +7099,9 @@ impl Session {
     fn inherit_new_copy_appearances(
         &mut self,
         previous_copies: &std::collections::HashMap<u64, (Option<std::collections::HashMap<String, String>>, Vec<String>)>,
-    ) -> bool {
+    ) -> Result<()> {
         if self.model.is_stale() || previous_copies.is_empty() {
-            return false;
+            return Ok(());
         }
         let limit = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
         let candidates: Vec<(u64, Vec<String>)> = self
@@ -7086,7 +7113,7 @@ impl Session {
             .filter_map(|f| Some((f.id, cmd::copy_sources_of(self, Some(f.id), &f.kind)?)))
             .collect();
         if candidates.is_empty() {
-            return false;
+            return Ok(());
         }
         let before_ptr = Arc::as_ptr(&self.doc) as usize;
         let keep = self.model.pinned_prefix(&self.doc, &[]);
@@ -7102,6 +7129,9 @@ impl Session {
             let Some((prev_map, prev_names)) = previous_copies.get(&id) else {
                 continue;
             };
+            let transfer =
+                self.doc.feature(id).is_some_and(|f| f.transfer_appearance && matches!(f.kind, solidcraft_doc::FeatureKind::Pattern { .. }));
+            let mut new_copies = std::collections::HashMap::new();
             for (copy, source) in pairs.into_iter().filter(|(_, source)| !source.is_empty()) {
                 let existed = match prev_map {
                     Some(map) => map.get(&copy).is_some_and(|old| old == &source || old.is_empty()),
@@ -7109,6 +7139,9 @@ impl Session {
                 };
                 if existed {
                     continue;
+                }
+                if transfer {
+                    new_copies.insert(copy.clone(), source.clone());
                 }
                 let config_governs_appearance = self.doc.configs.active.is_some()
                     && self.doc.configs.columns.iter().any(|col| matches!(col, solidcraft_doc::config::Column::Appearance(name) if name == &copy));
@@ -7156,6 +7189,13 @@ impl Session {
                     changed = true;
                 }
             }
+            // Only newly emitted instances inherit. A repaint or a deliberate clear on
+            // an existing instance survives dimension and count edits.
+            if !new_copies.is_empty() {
+                let before = self.doc.appearances.faces.len();
+                cmd::transfer_appearance(self, id, Some(&new_copies))?;
+                changed |= before != self.doc.appearances.faces.len();
+            }
         }
         if changed {
             self.model.refingerprint_shared(&self.doc, keep);
@@ -7180,7 +7220,7 @@ impl Session {
                 self.refreshed_doc = Some((Arc::as_ptr(&self.doc) as usize, state_weak, validation, heal));
             }
         }
-        changed
+        Ok(())
     }
 
     /// Variant of [`Session::settle_value_edit`] that returns the joint solver report from the refresh.
@@ -7490,7 +7530,7 @@ impl Session {
         if let Some(before) = before {
             self.keep_legacy_extrude_profiles(&before);
         }
-        self.inherit_new_copy_appearances(&previous_copies);
+        self.inherit_new_copy_appearances(&previous_copies)?;
         // The document now stores solved sketch points and copy looks the model already has:
         // the refresh is still current, so the command's end need not evaluate them again.
         self.keep_refreshed_doc(refreshed_before);
@@ -8089,6 +8129,30 @@ impl Session {
         {
             self.put_back_unmarked(before.doc.clone(), &marked);
         }
+        // Finish copy-producing edits before publishing history. A rejected face
+        // assignment must roll back geometry, paint and the redo stack together.
+        let finish_copies = !previous_copies.is_empty()
+            && matches!(&r, Ok((_, None)))
+            && self.replacements == replacements
+            && !self.deferred_dirty
+            && !leaves_evaluation
+            && !Arc::ptr_eq(&self.doc, &before.doc)
+            && !self.render_only_change(&before);
+        let r = if finish_copies {
+            self.refresh_from(&before.doc, false);
+            self.settle_pattern_names();
+            // The copies take their paint by the names a body split for the first time gets.
+            if let Some(was) = &unsplit {
+                cmd::piece_names::evaluate_first_splits(self, was);
+            }
+            if before_state.as_ref().is_some_and(|prev| !Arc::ptr_eq(prev, &self.model.state())) {
+                self.inherit_new_copy_appearances(&previous_copies).and(r)
+            } else {
+                r
+            }
+        } else {
+            r
+        };
         // A parameter error that did not name the command names it here: the engine knows which
         // command ran, and the reader of the parameters may not (#6651).
         let r = match r {
@@ -8235,6 +8299,7 @@ impl Session {
                             self.refresh_live(edit);
                             self.live_links = Some((sketch, self.doc.clone(), self.revision));
                         }
+                        None if finish_copies => {}
                         None if render_only => self.refresh_render(&previous_doc),
                         None if display_only => self.refresh_display(),
                         // A save evaluates nothing once its file is written: what it changed (the
@@ -8258,7 +8323,7 @@ impl Session {
                     // Undo and redo put back the names with the design.
                     if matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") || self.replacements != replacements {
                         self.renote_patterns();
-                    } else if !render_only && !display_only && !is_save {
+                    } else if !finish_copies && !render_only && !display_only && !is_save {
                         self.settle_pattern_names();
                     }
                     // Now that `self.model` holds its new states, drop any kept step evaluation
@@ -8292,7 +8357,6 @@ impl Session {
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
                             && let Some(prev) = before_state.clone().filter(|prev| !Arc::ptr_eq(prev, &self.model.state()))
                         {
-                            self.inherit_new_copy_appearances(&previous_copies);
                             let unmarked = self.doc.clone();
                             let (was, prev) = opened
                                 .filter(|(sketch, ..)| self.active_sketch != Some(*sketch))

@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::appearance::FaceLook;
+use solidcraft_doc::appearance::{FaceLook, Look};
 use solidcraft_doc::{BodyName, Document, FeatureKind, Model, ModelBody};
 
 use super::CommandSpec;
@@ -226,6 +226,14 @@ fn comes_back(body: &ModelBody, read: &solidcraft_kernel::Body) -> bool {
 
 /// The faces of the body that show a face appearance of the design (by index), each with a point on it.
 type LookPieces = Vec<(usize, Vec3)>;
+
+/// The looks on the faces of the body as it is frozen.
+struct Looks {
+    /// Those given or carried to faces.
+    pieces: Vec<LookPieces>,
+    /// Those of the features that made the faces, which the base feature takes the place of.
+    from_features: Vec<(usize, Vec3, Look)>,
+}
 
 /// One way of removing the history: the document, its model and what changed.
 struct Trial {
@@ -483,7 +491,7 @@ fn remove_history(s: &mut Session, p: &Value) -> Result<Value> {
     // geometry.
     let at_last = s.model.result(last).and_then(|r| r.state.body(&name).cloned()).ok_or_else(|| bad(CMD, format!("{name} is not built")))?;
     let frozen = freeze(s, &at_last)?;
-    let looks: Vec<LookPieces> = s.doc.face_look_pieces(&at_last);
+    let looks = Looks { pieces: s.doc.face_look_pieces(&at_last), from_features: s.doc.feature_looks_on_faces(&at_last, |_| true) };
     // The other bodies as they are, each measured only if a trial gives back a different body
     // for it ([`trial`]): measuring every body of a large design was most of the command's time.
     let others: BTreeMap<String, (&ModelBody, u64)> =
@@ -565,7 +573,7 @@ fn trial(
     take_sketches: bool,
     in_place_import: Option<u64>,
     frozen: &Frozen,
-    looks: &[LookPieces],
+    looks: &Looks,
     others: &BTreeMap<String, (&ModelBody, u64)>,
     want: (Shape, u64),
 ) -> Result<Trial> {
@@ -717,7 +725,7 @@ fn trial(
             face.name = Some(new);
         }
     }
-    looks_on_base(&mut doc, base, frozen, looks)?;
+    looks_on_base(&mut doc, (base, name), frozen, looks)?;
     let mut removed = Vec::new();
     for id in gone.iter().copied().collect::<Vec<_>>() {
         if doc.feature(id).is_some() {
@@ -774,12 +782,26 @@ fn trial(
 /// the order of the design's face appearances): one appearance for each piece of a face that was
 /// cut after it was painted. The pieces take the place of the appearance they come from, so a later
 /// one still wins over an earlier one. One that no face shows, or whose faces the base feature does
-/// not tell apart, stays as the renaming left it.
-fn looks_on_base(doc: &mut Document, base: u64, frozen: &Frozen, looks: &[LookPieces]) -> Result<()> {
+/// not tell apart, stays as the renaming left it. A look a face had from the feature that made it
+/// becomes the face's own: the base feature makes every face of the body now, so it has none.
+fn looks_on_base(doc: &mut Document, (base, body): (u64, &str), frozen: &Frozen, looks: &Looks) -> Result<()> {
+    doc.appearances.features.remove(&base);
     let held = doc.appearances.faces.len();
-    let mut faces = Vec::with_capacity(held);
+    let own = looks.from_features.iter().filter_map(|(index, point, look)| {
+        let index = frozen.faces.get(*index).copied().flatten()?;
+        Some(FaceLook {
+            body: body.to_string(),
+            point: *point,
+            look: look.clone(),
+            name: Some(format!("F{base}:face:{index}")),
+            strict_name: false,
+            name_only: false,
+            certificate: None,
+        })
+    });
+    let mut faces: Vec<FaceLook> = own.collect();
     for (k, face) in std::mem::take(&mut doc.appearances.faces).into_iter().enumerate() {
-        let pieces = looks.get(k).map_or(&[][..], Vec::as_slice);
+        let pieces = looks.pieces.get(k).map_or(&[][..], Vec::as_slice);
         let on_base = |&(index, point): &(usize, Vec3)| {
             let index = frozen.faces.get(index).copied().flatten()?;
             Some(FaceLook { point, name: Some(format!("F{base}:face:{index}")), ..face.clone() })

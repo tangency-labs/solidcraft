@@ -79,8 +79,8 @@ fn look(cmd: &str, value: &Value) -> Result<Look> {
 fn scope(s: &Session, cmd: &str, value: &Value) -> Result<AppearanceScope> {
     let object = value
         .as_object()
-        .filter(|o| !o.is_empty() && o.keys().all(|k| matches!(k.as_str(), "bodies" | "components")))
-        .ok_or_else(|| bad(cmd, "scope must contain bodies and/or components lists"))?;
+        .filter(|o| !o.is_empty() && o.keys().all(|k| matches!(k.as_str(), "bodies" | "components" | "features")))
+        .ok_or_else(|| bad(cmd, "scope must contain bodies, components and/or features lists"))?;
     let list =
         |key: &str| -> Result<&Vec<Value>> { object.get(key).and_then(Value::as_array).ok_or_else(|| bad(cmd, "scope targets must be lists")) };
     let mut count = 0usize;
@@ -140,6 +140,25 @@ fn scope(s: &Session, cmd: &str, value: &Value) -> Result<AppearanceScope> {
             .filter(|id| *id != 0)
             .ok_or_else(|| bad(cmd, "unknown component in scope"))?;
             scope.components.insert(id);
+        }
+    }
+    if object.contains_key("features") {
+        // One index for all of them, as for the components.
+        let ids: BTreeSet<_> = s.doc.features.iter().map(|f| f.id).collect();
+        let mut names = BTreeMap::new();
+        for feature in &s.doc.features {
+            names.entry(feature.name.as_str()).and_modify(|id| *id = None).or_insert(Some(feature.id));
+        }
+        for target in list("features")? {
+            let id = match target {
+                Value::String(_) => match names.get(name(cmd, target)?) {
+                    Some(Some(id)) => *id,
+                    _ => crate::cmd::edit::feature_id(s, Some(target), cmd)?,
+                },
+                Value::Number(_) => target.as_u64().filter(|id| ids.contains(id)).ok_or_else(|| bad(cmd, "unknown feature in scope"))?,
+                _ => return Err(bad(cmd, "unknown feature in scope")),
+            };
+            scope.features.insert(id);
         }
     }
     Ok(scope)

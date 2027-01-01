@@ -118,6 +118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); ",
             "touching?: separate|one_body (for new extrude, revolve, or sweep bodies, one_body unites all profiles under body_name; separate keeps one body per profile. For joins: separate, the default, makes each piece that touches another only along an edge or at a point a body of its own and keeps pieces that touch nothing in one body; one_body keeps every piece in one body); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material, the first named body_name; default false); ",
             "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body and, To Object, the body `to` lies on; explicit targets or participants override)",
+            feature_common_doc!(transfer_appearance),
             feature_common_doc!(all_bodies_touched),
             "; with all_bodies_touched, a Cut or Intersect from a profile on the face of a body in a component inside the active one still changes only the bodies of that component",
             "; thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch) or profiles (the wall follows their outline, outer and holes, only the pieces of the curves that bound them; not with curves), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside), whole_curves?: bool (default true: the wall's offsets of one spline or ellipse on one side are one face; false: a face per fitted piece, as thin extrudes saved before it keep), close_ends?: none|start|end|both (default none: the space inside a closed wall is open at both ends; start, end or both close it there with a plate as thick as the wall: start is the end at the sketch, with two sides the second side's end, with symmetric the low end, and end is the other one; not with a taper, To Next, symmetric_offset or an end on a slanted or curved face); ",
@@ -137,6 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "convention?: sketch_normal|legacy_axis_start (default sketch_normal; legacy retains older angular starts); ",
             "to?: [x,y,z] (To Object: turn until that face, vertex or point), or a plane or construction point the revolve follows when it moves: {plane: XY|name} or a plane's name (a plane through the axis: turns to the first half of it met; a plane that does not hold the axis: the solid ends in it, each point of the profile turning until it meets it), {construct_point: name}, or {face:[x,y,z]} (a planar face, whose plane the solid ends in, as a plane that does not hold the axis); ",
             "sketch?, profiles? | face: [x,y,z] (a planar body face as the profile) and face_body?: name (whose face, where faces of several bodies meet) and fixed?: true (the face's plane as a fixed plane, as solid.extrude's), operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?",
+            feature_common_doc!(transfer_appearance),
             feature_common_doc!(all_bodies_touched),
             "; with all_bodies_touched, a Cut or Intersect from a profile on the face of a body in a component inside the active one still changes only the bodies of that component",
         )),
@@ -160,6 +162,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
             "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails, a direction or faces sweep as before either way); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?",
+            feature_common_doc!(transfer_appearance),
             feature_common_doc!(all_bodies_touched),
         )),
     CommandSpec::new("solid.loft", "Loft", crate::checked!("solid.loft", loft)).begins_edit()
@@ -177,6 +180,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "keep_circle_starts?: bool (default false: a section that is one full circle, after a full circle on a parallel section, starts at the angle the circle before starts at, so where a circle was drawn from does not twist the walls; true keeps each circle's start where it was drawn from, so a ruled loft between circles drawn a quarter turn apart is a hyperboloid); ",
             "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors, an end angle, or a strength at the other end while that is at g0); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
+            feature_common_doc!(transfer_appearance),
             feature_common_doc!(all_bodies_touched),
         )),
     CommandSpec::new("solid.box", "Box", crate::checked!("solid.box", prim_box)).begins_edit()
@@ -268,6 +272,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "turn?: mitre|swept (where two rounds turn round a sharp, straight, convex side edge square to both on a plane, such as the rounds along a boss's base at its upright edges: mitre, the default, runs them on to meet in a mitre; swept ends them at the side edge and fills the corner with their section revolved about it, a torus; swept takes type: constant, corner: rolling, no setbacks and fit: exact or reduce, and is refused with the reason where the rounds are unequal or the side edge is concave, curved or tangent); ",
             "fit?: exact|reduce|taper (exact, the default: a radius too large for the geometry around the edges is refused, naming the largest that fits; keep_edge is kept for older scripts: the same as exact; reduce: where it doesn't fit it is reduced to the largest that does, one radius for edges sharing a face; the smallest used is returned as `radius_applied`, each edge's as `radii_applied: [{edge: [x,y,z], radius}]`, and noted in the feature's warning; taper: along each straight edge between planar faces where it doesn't fit, the radius follows the room there as a smooth spline, down to 0 where a face closes to a point, noted in the feature's warning); ",
             after_doc!(),
+            feature_common_doc!(transfer_appearance),
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.chamfer", "Chamfer", crate::checked!("solid.chamfer", chamfer)).begins_edit()
@@ -284,6 +289,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "flip?: bool (which face is first: by default the one facing up most); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
             after_doc!(),
+            feature_common_doc!(transfer_appearance),
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.combine", "Combine", crate::checked!("solid.combine", combine)).begins_edit()
@@ -302,6 +308,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "offset_faces?: [[x,y,z] points on tool faces] (with offset: only these faces move, the faces round them extended or trimmed to meet them; the other faces, and tools with none of them, cut as they are; default: every face of every tool); ",
             "offset_radius?: expr (with offset_edges: round: the radius of the rounds, default the offset's size; one too large for the faces round an edge is refused as a fillet's is, naming the largest that fits); ",
             "new_component?: bool (the result goes into a new component; component_name?)",
+            feature_common_doc!(transfer_appearance),
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.finger_joint", "Finger Joint", crate::checked!("solid.finger_joint", finger_joint)).begins_edit()
@@ -345,7 +352,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "reversed?, reversed2?: bool (Flip); ",
             "join?: bool (join the bodies copied from and their copies where they touch or overlap; copies that touch nothing stay bodies of their own; default false); ",
             "skip?: [instance numbers] omits whole placements; skip_members?: [[instance, feature name or ID, zero-based member]] omits individual openings (features and bodies only; 1 is the original and always stays, 2 is the first copy; numbers advance along direction 2 before direction 1). Saved placement steps and stable member identities can be sent back unchanged",
-            feature_common_doc!(),
+            feature_common_doc!(transfer_appearance), feature_common_doc!(),
         )),
     CommandSpec::new("solid.pattern.circular", "Circular Pattern", crate::checked!("solid.pattern.circular", pattern_circ)).begins_edit()
         .at("SOLID", "CREATE")
@@ -470,7 +477,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("offset_face")
         .contract(&OFFSET_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces]; distance: expr (positive: outward; on a surface body, the way the face's normal points); body?", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces]; distance: expr (positive: outward; on a surface body, the way the face's normal points); body?", feature_common_doc!(transfer_appearance), feature_common_doc!())),
     CommandSpec::new("solid.transform_face", "Transform Face", crate::checked!("solid.transform_face", transform_face)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("move")
@@ -522,6 +529,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "direction?: inside|outside|both; ",
             "tangent_chain?: bool (also open faces joined smoothly to the picked ones); ",
             "body? (needed with no faces when there are several bodies)",
+            feature_common_doc!(transfer_appearance),
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.draft", "Draft", crate::checked!("solid.draft", draft)).begins_edit()
@@ -597,6 +605,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "face: [x,y,z] and distance: expr (positive adds material, negative cuts), or edges: [[x,y,z]…] and distance (a fillet); ",
             "body?: the body the face or edges are on (for edges, as for solid.fillet); ",
             "face_body?: the body a flat face is on, used when body is omitted",
+            feature_common_doc!(transfer_appearance),
         )),
     CommandSpec::new("solid.move", "Move/Copy", crate::checked!("solid.move", move_bodies)).begins_edit()
         .at("SOLID", "MODIFY").icon("move").key("M")
@@ -615,7 +624,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "carry?: [construction names or ids] (also moved with the bodies, e.g. a Center Pole at fixed points); ",
             "leave?: [construction names or ids] (built on the bodies but left where they are); ",
             "occurrences?: [occurrence paths, root first] (only with copy: copies each component independently and transforms the copies in world space; reply lists them in occurrences)",
-            feature_common_doc!(),
+            feature_common_doc!(transfer_appearance), feature_common_doc!(),
         )),
 ];
 
@@ -1775,6 +1784,35 @@ pub(super) fn checked_body_names(names: &mut [String]) -> std::result::Result<()
 
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
+    let separate_pattern = matches!(&kind, FeatureKind::Pattern {
+        pattern: solidcraft_doc::PatternKind::Rectangular { .. }, bodies, join: false, ..
+    } if !bodies.is_empty());
+    let transfer = (separate_pattern
+        || matches!(
+            &kind,
+            FeatureKind::Extrude { .. }
+                | FeatureKind::Revolve { .. }
+                | FeatureKind::Fillet { .. }
+                | FeatureKind::Chamfer { .. }
+                | FeatureKind::Shell { .. }
+                | FeatureKind::Combine { .. }
+                | FeatureKind::Sweep { .. }
+                | FeatureKind::Loft { .. }
+                | FeatureKind::Thicken { .. }
+                | FeatureKind::SurfaceOffset { .. }
+                | FeatureKind::OffsetFace { .. }
+                | FeatureKind::Stitch { form_seam: None, .. }
+                | FeatureKind::Unstitch { .. }
+                | FeatureKind::SurfaceFillet { .. }
+                | FeatureKind::SurfaceChamfer { .. }
+                | FeatureKind::SheetFlange { .. }
+                | FeatureKind::Move { copy: true, .. }
+        ))
+        && match p.get("transfer_appearance") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(value)) => *value,
+            _ => return Err(EngineError::Other("`transfer_appearance` must be a boolean".into())),
+        };
     let name = str_(p, "name");
     // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
     // one with a control character leaves a design that does not save once an Emboss keeps it.
@@ -2027,6 +2065,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.continuous_pipe_seat = continuous_pipe_seat;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
+        f.transfer_appearance = transfer && (separate_pattern || matches!(f.kind, FeatureKind::Stitch { .. }));
         f.network_face_history = network_face_history;
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
         f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
@@ -2161,14 +2200,95 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             s.model.refingerprint_shared(&s.doc, keep);
         }
     }
-    let mut reply = feature_reply(s, id, &before, false)?;
+    let mut reply = feature_reply(s, id, &before, false, transfer)?;
     // A script that goes on with the name it gave would find no body.
     if !renumbered.is_empty() {
         let warnings = reply["warning"].as_str().map(str::to_string).into_iter().chain(renumbered);
         reply["warning"] = Value::from(warnings.collect::<Vec<_>>().join("; "));
     }
+    if transfer && s.redefining.is_none() {
+        if matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Stitch { .. }))
+            && !s.doc.appearances.faces.is_empty()
+            && let Some(state) = s.model.result(id).map(|r| r.state.clone())
+        {
+            s.doc_mut().forget_returned_face_paint(&state, id);
+        }
+        transfer_appearance(s, id, None)?;
+    }
     show_joined(s, id, &before, &shown);
     Ok(reply)
+}
+
+/// Record the transferred looks as part of this one command. Rebuilding an old
+/// feature must never add paint, or bring back a face the user cleared later.
+pub(crate) fn transfer_appearance(s: &mut Session, id: u64, new_copies: Option<&std::collections::HashMap<String, String>>) -> Result<()> {
+    let Some(result) = s.model.result(id) else { return Ok(()) };
+    // A first evaluation can already be cached (including a pasted pattern).
+    // Use the same exact instance names as count edits when live lineage is absent.
+    let initial: Option<std::collections::HashMap<_, _>> = if new_copies.is_none()
+        && let Some(f) = s.doc.feature(id)
+        && f.transfer_appearance
+        && matches!(f.kind, FeatureKind::Pattern { .. })
+    {
+        copy_sources_of(s, Some(id), &f.kind).and_then(|sources| copy_pairs_for(s, id, &sources)).map(|pairs| pairs.into_iter().collect())
+    } else {
+        None
+    };
+    let by_hand = solidcraft_doc::appearance::HandLooks::of(&s.doc, &s.model.state_before(id));
+    let mut faces = Vec::new();
+    for body in &result.state.bodies {
+        let colors = if let Some(copies) = new_copies {
+            let Some(seed) = copies.get(&body.name).and_then(|name| result.state.body(name)) else { continue };
+            s.doc.pattern_face_colors(seed, body, id)
+        } else {
+            let colors = s.doc.transferred_face_colors(body, id, &result.state);
+            if colors.is_empty()
+                && let Some(seed) = initial.as_ref().and_then(|pairs| pairs.get(&body.name)).and_then(|name| result.state.body(name))
+            {
+                s.doc.pattern_face_colors(seed, body, id)
+            } else {
+                colors
+            }
+        };
+        if colors.is_empty() {
+            continue;
+        }
+        let names = solidcraft_doc::naming::face_names(body);
+        let Some(inverse) = solidcraft_doc::mat_inverse(&body.source_transform) else { continue };
+        for (index, look) in colors {
+            let Some(name) = names.get(index).filter(|_| solidcraft_doc::naming::face_name_exact(body, index)) else { continue };
+            if s.doc.appearances.faces.len().saturating_add(faces.len()) >= 100_000 {
+                return Err(EngineError::Other("too many face appearances".into()));
+            }
+            // An edge or a corner can also pick a neighbour when the user clears a face.
+            let Some(point) = solidcraft_kernel::guard("transfer face appearance", || {
+                let near = body.body.face_centroid(index)?.map_or(Vec3::ZERO, |(_, centre)| centre);
+                body.body.face_point_clear_of_edges(index, near, 4.0 * (body.body.size() * 1e-3).max(1e-3))
+            })?
+            else {
+                continue;
+            };
+            faces.push(solidcraft_doc::appearance::FaceLook {
+                body: body.definition_name().to_owned(),
+                point: solidcraft_doc::apply_point(&inverse, point),
+                name_only: !by_hand.gave(name, &look),
+                look,
+                name: Some(name.clone()),
+                strict_name: false,
+                certificate: None,
+            });
+        }
+    }
+    if !faces.is_empty() {
+        let appearances = &mut s.doc_mut().appearances;
+        let previous = appearances.faces.len();
+        appearances.faces.extend(faces);
+        if let Err(e) = appearances.check_budget() {
+            appearances.faces.truncate(previous);
+            return Err(e.into());
+        }
+    }
+    Ok(())
 }
 
 /// The names of the bodies of `st` that are shown, for [`show_joined`]; empty when no body is
@@ -2216,8 +2336,9 @@ fn show_joined(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, sh
 
 /// The reply of a command that made or changed (`existing`) the feature `id`, evaluated now: the feature's
 /// error if it fails, else the bodies it made and the ones it changed or removed since `before`. An existing
-/// feature's bodies count as made only when they are new, and as changed when their geometry is.
-pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, existing: bool) -> Result<Value> {
+/// feature's bodies count as made only when they are new, and as changed when their geometry is. A Combine
+/// takes over the painted faces of its tools unless `transfer` is off (its Transfer appearance).
+pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, existing: bool, transfer: bool) -> Result<Value> {
     let r = s.model.result(id).cloned();
     // A session that keeps failed features (#34504) keeps a new one that fails, and says why.
     let mut failure = None;
@@ -2257,7 +2378,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let pieces: Vec<(String, String)> =
         st.bodies.iter().filter(|b| !old.contains(b.name.as_str())).filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from))).collect();
     carry_looks(s, &pieces);
-    let taken_in = taken_in_by_join(s, id, before, &changes.removed);
+    let taken_in = taken_in_by_join(s, id, before, &changes.removed, transfer);
     carry_painted_faces(s, before, &pieces, &taken_in)?;
     let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -2607,10 +2728,12 @@ pub(super) fn give_looks(doc: &mut solidcraft_doc::Document, pieces: &[(String, 
 }
 
 /// The bodies whose material feature `id`, a join, took into another: those `removed` by it, and a
-/// Combine's tools, which it may keep. Empty for any other feature.
-fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, removed: &[String]) -> Vec<String> {
+/// Combine's tools, which it may keep. Empty for any other feature, and for a Combine told not to `transfer`
+/// appearances.
+fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, removed: &[String], transfer: bool) -> Vec<String> {
     let Some(f) = s.doc.feature(id) else { return Vec::new() };
     let tools = match &f.kind {
+        FeatureKind::Combine { .. } if !transfer => return Vec::new(),
         FeatureKind::Combine { operation: solidcraft_doc::Operation::Join, tools, tool_features, .. } => {
             let mut all = solidcraft_doc::plain(tools);
             all.extend(tool_features.iter().flat_map(|f| before.feature_body_names(f.0)).map(str::to_string));
@@ -2631,6 +2754,7 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
         return Ok(());
     }
     let painted_bodies: std::collections::HashSet<String> = s.doc.appearances.faces.iter().map(|f| f.body.clone()).collect();
+    let by_hand = solidcraft_doc::appearance::HandLooks::of(&s.doc, before);
     let state = s.model.state();
     // A piece of a face that Split Face cut is named by its own name; any other face by its name
     // without the qualifier that tells apart the parts a later step cut it into.
@@ -2650,7 +2774,7 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
         // A name stands for a colour only where every face that has it shows that colour: two caps
         // of one extrude share a name, and painting one says nothing of the other.
         let source_names = solidcraft_doc::naming::face_names(source);
-        let shown: std::collections::HashMap<usize, _> = s.doc.authored_face_colors(source).into_iter().collect();
+        let shown: std::collections::HashMap<usize, _> = s.doc.own_face_colors(source).into_iter().collect();
         let mut by_name = std::collections::HashMap::new();
         let mut by_key = std::collections::HashMap::new();
         let mut parts = Vec::new();
@@ -2724,7 +2848,7 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
             }
         });
         for target in targets {
-            let mut painted: std::collections::HashSet<usize> = s.doc.authored_face_colors(target).into_iter().map(|(index, _)| index).collect();
+            let mut painted: std::collections::HashSet<usize> = s.doc.own_face_colors(target).into_iter().map(|(index, _)| index).collect();
             let target_names = solidcraft_doc::naming::face_names(target);
             for (f, held) in picked.iter().filter(|_| target.name != source.name) {
                 let Some(index) = on(target, f.point) else { continue };
@@ -2749,6 +2873,7 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
                     look: look.clone(),
                     name: Some(name.clone()),
                     strict_name: false,
+                    name_only: !by_hand.gave(name, look),
                     certificate: None,
                 });
             }
@@ -5054,6 +5179,9 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     let distance = req_expr(cmd, p, "distance")?;
     if p.get("edges").is_some() {
         let mut q = json!({"edges": p.get("edges"), "radius": distance});
+        if let Some(value) = p.get("transfer_appearance") {
+            q["transfer_appearance"] = value.clone();
+        }
         if let Some(body) = p.get("body").filter(|b| b.is_string()) {
             q["body"] = body.clone();
         }
@@ -5151,6 +5279,9 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
         if super::face::face_is_planar(s, fp, target_body) == Some(false) {
             let r = super::find_command("solid.offset_face").ok_or_else(|| bad(cmd, "solid.offset_face"))?;
             let mut q = json!({"faces": [face], "distance": distance});
+            if let Some(value) = p.get("transfer_appearance") {
+                q["transfer_appearance"] = value.clone();
+            }
             // The face's body, when given, goes along: found by point alone, a face inside another
             // part's box (a screw bore in a housing) can be looked for on that part instead.
             if let Some(body) = target_body {
@@ -5170,6 +5301,9 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (dist, dir, op) = if d > 0.0 { (distance, "positive", "join") } else { (flipped, "negative", "cut") };
     let mut q = json!({"face": face, "distance": dist, "direction": dir, "operation": op});
+    if let Some(value) = p.get("transfer_appearance") {
+        q["transfer_appearance"] = value.clone();
+    }
     if let Some(body) = target_body {
         q["face_body"] = json!(body);
         q["targets"] = json!([body]);
@@ -8595,10 +8729,11 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
     for (source, copy) in sources.iter().zip(copies) {
         let Some(source) = state.body(source) else { continue };
         pairs.push((copy.definition_name().to_string(), source.definition_name().to_string()));
-        let looks = s.doc.authored_face_colors(source);
+        let looks = s.doc.own_face_colors(source);
         if looks.is_empty() {
             continue;
         }
+        let by_hand: std::collections::HashSet<usize> = s.doc.hand_face_colors(source).into_iter().map(|(index, _)| index).collect();
         let source_names = solidcraft_doc::naming::face_names(source);
         let painted_at: std::collections::BTreeMap<usize, Vec3> = s.doc.face_look_pieces(source).into_iter().flatten().collect();
         let copy_names = solidcraft_doc::naming::face_names(copy);
@@ -8608,7 +8743,7 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
                 indices.entry(name.as_str()).and_modify(|found| *found = None).or_insert(Some(index));
             }
         }
-        let assigned: std::collections::BTreeSet<_> = s.doc.authored_face_colors(copy).into_iter().map(|(index, _)| index).collect();
+        let assigned: std::collections::BTreeSet<_> = s.doc.own_face_colors(copy).into_iter().map(|(index, _)| index).collect();
         for (source_index, look) in looks {
             if !solidcraft_doc::naming::face_name_exact(source, source_index) {
                 continue;
@@ -8635,6 +8770,7 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
                 look,
                 name: Some(name),
                 strict_name: false,
+                name_only: !by_hand.contains(&source_index),
                 certificate: None,
             });
         }

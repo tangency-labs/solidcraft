@@ -2454,6 +2454,11 @@ impl Dialog {
                 })
                 .flatten();
             let sel = as_construction.as_ref().unwrap_or(sel);
+            // A sketch has no faces to show an appearance on, as a click on it says ([`Dialog::pick`]):
+            // assigning to it with the others would be refused for them all.
+            if matches!(d.kind, Kind::Appearance(_)) && matches!(sel, Sel::Feature { id } if !crate::appearance_targets::makes_faces(&s.doc, *id)) {
+                continue;
+            }
             if matches!(d.kind, Kind::Section { .. }) {
                 if d.inputs.first().is_some_and(|i| fits(i.accept, sel)) && sels(&d, 0).len() < 3 {
                     section::pick(s, &mut d, sel.clone());
@@ -3372,6 +3377,7 @@ impl Dialog {
         self.active == 0
             && (matches!(self.kind, Kind::Align { components: true, .. })
                 || matches!(&self.kind, Kind::ScanAlign(f) if f.target_cloud.is_none())
+                || matches!(&self.kind, Kind::Appearance(k) if k.component.is_none() && k.apply_to == crate::appearance_targets::ApplyTo::Components)
                 || self.pattern_uses_components())
     }
 
@@ -3672,6 +3678,10 @@ impl Dialog {
         // Features are also picked on the canvas: a face stands for the feature that made it.
         if inp.accept == selection::FEATURES {
             return match h {
+                // Appearance: the feature whose look the face takes, never a guess.
+                Hit::Face { body, index, .. } if matches!(self.kind, Kind::Appearance(_)) => {
+                    crate::appearance_targets::feature_on(s, body, *index).map(|id| Sel::Feature { id })
+                }
                 Hit::Face { body, index, point } => feature_of_face(s, body, *index, *point).map(|id| Sel::Feature { id }),
                 _ => None,
             };
@@ -4128,6 +4138,14 @@ impl Dialog {
                 self.error = Some(format!("`{pick_name}` must come before `{edit_name}` in the timeline"));
                 return;
             }
+        }
+        // A look shows on the faces of a feature that makes or changes a body: say so for the others.
+        if let Sel::Feature { id } = sel
+            && matches!(self.kind, Kind::Appearance(_))
+            && !crate::appearance_targets::makes_faces(&s.doc, id)
+        {
+            self.pick_refused = Some("appearance.feature_without_faces");
+            return;
         }
         if matches!(self.kind, Kind::SketchModify(_)) && crate::sketch_modify_ui::from_other_sketch(s, &sel) {
             return;
@@ -11242,8 +11260,14 @@ pub(crate) struct ModeDrafts {
 impl ModeDrafts {
     /// Switch the active pick role in place while preserving both modes' complete selection state.
     pub(crate) fn replace_pick(&mut self, input: &mut SelInput, label: &'static str, accept: selection::Accept) {
-        if input.label != label {
-            let next = self.picks.remove(label).unwrap_or_else(|| SelInput::new(label, accept, input.multi));
+        self.replace_input(input, SelInput::new(label, accept, input.multi));
+    }
+
+    /// As [`ModeDrafts::replace_pick`], but a role shown with no draft is `fresh` (its tip), not a
+    /// plain one.
+    pub(crate) fn replace_input(&mut self, input: &mut SelInput, fresh: SelInput) {
+        if input.label != fresh.label {
+            let next = self.picks.remove(fresh.label).unwrap_or(fresh);
             let previous = std::mem::replace(input, next);
             self.picks.insert(previous.label, previous);
         }
@@ -15491,7 +15515,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Gusset(k) => return crate::dialogs_gusset::commands(app, k, &d.inputs, &d.extra),
         Kind::FramePlate(k) => return crate::dialogs_frame_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::CapturePosition(k) => return crate::dialogs_capture::commands(app, k),
-        Kind::Appearance(k) => return Ok(crate::dialogs_appearance::commands(k, &d.inputs)),
+        Kind::Appearance(k) => return Ok(crate::dialogs_appearance::commands(&app.session.doc, k, &d.inputs)),
         Kind::Motion(k) => return crate::dialogs_motion::commands(app, k, &d.inputs),
         Kind::Part(k) => return crate::dialogs_parts::commands(app, k, &d.inputs),
         Kind::PartSize(k) => return crate::dialogs_part_size::commands(app, k),

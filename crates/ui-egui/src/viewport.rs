@@ -3191,7 +3191,10 @@ struct AppearanceCache {
 #[derive(Default)]
 struct FaceAppearanceHashes {
     by_body: std::collections::HashMap<String, u64>,
+    /// The features' identification colours.
     features: Option<u64>,
+    /// The features' looks.
+    feature_looks: Option<u64>,
 }
 
 fn face_appearance_hashes(doc: &solidcraft_engine::doc::Document) -> FaceAppearanceHashes {
@@ -3207,6 +3210,11 @@ fn face_appearance_hashes(doc: &solidcraft_engine::doc::Document) -> FaceAppeara
         let mut h = std::collections::hash_map::DefaultHasher::new();
         doc.identification.features.hash(&mut h);
         out.features = Some(h.finish());
+    }
+    if !doc.appearances.features.is_empty() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&doc.appearances.features).ok().hash(&mut h);
+        out.feature_looks = Some(h.finish());
     }
     out
 }
@@ -3282,6 +3290,7 @@ fn look_key(doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::
     material.hash(&mut h);
     hash_look(material.and_then(|m| doc.material_look(m)).as_ref(), &mut h);
     faces.by_body.get(name).copied().unwrap_or(0).hash(&mut h);
+    faces.feature_looks.hash(&mut h);
     colored.hash(&mut h);
     if colored.components {
         let tint = doc.identification_tint(b);
@@ -3293,6 +3302,24 @@ fn look_key(doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::
             name.hash(&mut h);
             features.hash(&mut h);
         }
+    }
+    h.finish()
+}
+
+/// What the looks of features add to [`look_key`] for the copies of one body: a pattern's own look
+/// is on its copies alone, and which faces show one is known only once `resolved` is. 0 for a
+/// design whose features have none.
+fn feature_looks_key(doc: &solidcraft_engine::doc::Document, resolved: &ResolvedAppearance) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    if doc.appearances.features.is_empty() {
+        return 0;
+    }
+    let mut faces: Vec<_> = resolved.face_looks.iter().collect();
+    faces.sort_unstable_by_key(|(face, _)| **face);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (face, look) in faces {
+        face.hash(&mut h);
+        hash_look(Some(look), &mut h);
     }
     h.finish()
 }
@@ -5455,12 +5482,23 @@ fn body_scene(
                     }
                 };
                 let identity = at_display_key(identity, display);
+                let resolved = match appearance.bodies.get(&b.name) {
+                    Some((key, resolved)) if *key == identity => resolved.clone(),
+                    _ => {
+                        let resolved = std::sync::Arc::new(resolve_appearance(app, scene_doc, b));
+                        appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
+                        resolved
+                    }
+                };
                 let copy = b
                     .placed_definition()
                     // A copy drawn finer than the others (zoomed in on) is drawn from its own plan, in
                     // its face slots: shared, they would name no motion, and a joint drag would leave it.
                     .filter(|_| repeated_copy(app, b) && refined(app, b).is_none())
-                    .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
+                    .map(|definition| {
+                        let look = look_key(scene_doc, b, &appearance.faces, colored) ^ feature_looks_key(scene_doc, &resolved);
+                        (definition, at_display_key(look, display))
+                    });
                 let slots = match copy {
                     Some((definition, look)) => {
                         let key =
@@ -5473,14 +5511,6 @@ fn body_scene(
                 // its own for them; no other body takes one.
                 let triangle_edge =
                     if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(b.definition_name()) { arena.triangle_edge(&b.name) } else { None };
-                let resolved = match appearance.bodies.get(&b.name) {
-                    Some((key, resolved)) if *key == identity => resolved.clone(),
-                    _ => {
-                        let resolved = std::sync::Arc::new(resolve_appearance(app, scene_doc, b));
-                        appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
-                        resolved
-                    }
-                };
                 (faded, slots, copy, triangle_edge, resolved)
             })
             .collect();
@@ -7639,6 +7669,10 @@ pub(crate) fn round_pick_feedback(app: &SolveApp) -> (Vec<(Vec3, Vec3)>, Vec<Vec
     let (mut lines, mut centres): (Vec<(Vec3, Vec3, Vec3, Vec3)>, Vec<Vec3>) = (Vec::new(), Vec::new());
     let Some(d) = app.dialog.as_ref() else { return (Vec::new(), centres) };
     let Some(inp) = d.active_input() else { return (Vec::new(), centres) };
+    // A feature has neither, and finding the one that made the face works out its names.
+    if inp.accept == crate::selection::FEATURES {
+        return (Vec::new(), centres);
+    }
     let s = &app.session;
     let hovered = app.viewport.hover.as_ref().and_then(|h| d.candidate(s, h));
     let chained = crate::dialogs_move::chained(app);
@@ -10086,21 +10120,24 @@ fn named_feature_parts(
         let Some(names) = face_names(b) else { continue };
         let target_indices: std::collections::HashSet<usize> =
             names.iter().enumerate().filter(|(_, n)| solidcraft_engine::doc::persistent_name::made_by(n) == Some(id)).map(|(i, _)| i).collect();
-        let mut found_face = false;
-        if !target_indices.is_empty() {
-            let face_points = first_triangle_point(&b.mesh(), &target_indices);
-            for index in 0..names.len() {
-                if let Some(&point) = face_points.get(&index) {
-                    out.push(Sel::Face { body: b.name.clone(), index, point });
-                    found_face = true;
-                }
-            }
-        }
+        let faces = face_items(b, &target_indices);
+        let found_face = !faces.is_empty();
+        out.extend(faces);
         if !found_face && b.feature == id {
             out.push(Sel::Body { name: b.name.clone() });
         }
     }
     out
+}
+
+/// The faces `indices` of `b` as items to light, in face order: those its mesh shows.
+pub(crate) fn face_items(b: &solidcraft_engine::doc::ModelBody, indices: &std::collections::HashSet<usize>) -> Vec<Sel> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let mut points: Vec<_> = first_triangle_point(&b.mesh(), indices).into_iter().collect();
+    points.sort_unstable_by_key(|(index, _)| *index);
+    points.into_iter().map(|(index, point)| Sel::Face { body: b.name.clone(), index, point }).collect()
 }
 
 /// The first triangle midpoint for each face index in `targets` of `m`, in a single pass.
@@ -10463,6 +10500,12 @@ pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
 pub(crate) fn displayed_selection_in(app: &SolveApp, item: &Sel, grouping: &mut solidcraft_engine::pick_pieces::Grouping) -> Vec<Sel> {
     if app.preview.active && !app.preview.rolled_back && app.preview.interaction.is_some() && matches!(item, Sel::Face { .. } | Sel::Edge { .. }) {
         return vec![item.clone()];
+    }
+    // The Appearance dialog lights exactly the faces that take a feature's look.
+    if let Sel::Feature { id } = item
+        && let Some(faces) = crate::appearance_targets::faces_lit(app, *id)
+    {
+        return faces;
     }
     match item {
         Sel::Feature { id } => match crate::timeline::viewport_sel_of_feature(&app.session.doc, *id) {
@@ -11277,6 +11320,9 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
         let snap = d.face_snap(&app.session, hits, crate::hole_place::drops_off_face(app));
         let snaps = crate::dialogs_assembly::takes_snaps(d);
         let take = |h: &Hit| {
+            if asked == For::Hover && crate::appearance_targets::waits_for_names(app, h) {
+                return None;
+            }
             d.candidate_on(&app.session, h, snap.as_ref())
                 .map(|s| (h.clone(), crate::dialogs_assembly::woken_pick(app, snaps, crate::dialogs_move::component_pick(app, h, s))))
         };
@@ -12203,6 +12249,9 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
 /// highlight is made again as [`crate::timeline::name_followed`] has them worked out, under a
 /// pointer that does not move.
 pub(crate) fn followed_names_known(app: &SolveApp) -> usize {
+    if let Some(known) = crate::appearance_targets::names_known(app) {
+        return known;
+    }
     let Some(Hit::Face { body, .. }) = &app.viewport.hover else { return 0 };
     let known = |b: &solidcraft_engine::doc::ModelBody| crate::timeline::followed_names(b).is_some();
     if crate::selection_mode::lights_features(app) {
@@ -13827,7 +13876,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             if feature_body_pick {
                 st.feature_body_names(id).into_iter().filter(|name| app.body_visible(name)).map(|name| Sel::Body { name: name.to_string() }).collect()
             } else {
-                feature_geometry(app, id)
+                crate::appearance_targets::faces_lit(app, id).unwrap_or_else(|| feature_geometry(app, id))
             }
         })
         .unwrap_or_default();
@@ -13838,6 +13887,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         hovered.extend(displayed_selection(app, &Sel::Occurrence { path: path.to_vec() }));
     }
     hovered.extend(crate::selection_mode::hovered(app, hover));
+    hovered.extend(crate::appearance_targets::hovered(app, hover));
     hovered.extend(component_hover.into_iter().flatten());
     let body_hover = hovered_body(app);
     hovered.extend(body_hover.iter().map(|name| Sel::Body { name: name.clone() }));
@@ -14856,7 +14906,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A centreline of the Frame Member being made lights up for Remove Tube (#15705).
         (Some((hit, None)), false)
     } else {
-        let (pick, behind) = candidate_with_profile_behind(app, &hits, For::Hover);
+        // What is under the pointer is what a click takes, but the click waits for the feature.
+        let asked = if resp.clicked() && crate::appearance_targets::takes_features(app) { For::Click } else { For::Hover };
+        let (pick, behind) = candidate_with_profile_behind(app, &hits, asked);
         (pick.map(|(h, s)| (h, Some(s))), behind)
     };
     let cand = stable_alignment_hover(app, &proj, hover.filter(|_| inside && !navigating), cand);

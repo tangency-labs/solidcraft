@@ -38,8 +38,8 @@ pub(super) struct Targets {
     components: Vec<u64>,
 }
 impl Targets {
-    fn params(&self, look: &Look) -> Option<Value> {
-        let mut params = dialogs_appearance::apply_params(&self.items, look.color, look.opacity, Some(&look.name), look.pbr)
+    fn params(&self, doc: &Document, look: &Look) -> Option<Value> {
+        let mut params = dialogs_appearance::apply_params(doc, &self.items, look.color, look.opacity, Some(&look.name), look.pbr)
             .or_else(|| (!self.components.is_empty()).then(|| look_params(look)))?;
         if !self.components.is_empty() {
             // Assignment's existing target form accepts component names or string IDs.
@@ -138,22 +138,57 @@ fn decode_look(value: &Value) -> Option<Look> {
         emissive: value.get("emissive").and_then(dialogs_appearance::parse_emissive),
     })
 }
-pub(super) fn chains(app: &mut SolveApp, targets: &Targets) -> Result<Vec<[Option<Look>; 4]>, String> {
+/// For each target the steps of its appearance that have a look, highest first, as
+/// `appearance.chain` names them.
+fn steps(app: &mut SolveApp, targets: &Targets) -> Result<Vec<Vec<(String, Look)>>, String> {
     targets
         .queries()
         .into_iter()
         .map(|target| {
             let reply = app.session.execute("appearance.chain", &json!({"target":target})).map_err(|e| e.to_string())?;
-            let mut chain = [None, None, None, None];
-            if let Some(steps) = reply.get("steps").and_then(Value::as_array) {
-                for (slot, step) in chain.iter_mut().zip(steps) {
-                    *slot = step.get("look").and_then(decode_look);
-                }
-            }
-            Ok(chain)
+            let steps = reply.get("steps").and_then(Value::as_array).into_iter().flatten();
+            Ok(steps.filter_map(|step| Some((step.get("step")?.as_str()?.to_owned(), step.get("look").and_then(decode_look)?))).collect())
         })
         .collect()
 }
+
+pub(super) fn chains(app: &mut SolveApp, targets: &Targets) -> Result<Vec<[Option<Look>; 4]>, String> {
+    let chains = steps(app, targets)?
+        .into_iter()
+        .map(|steps| {
+            let mut chain = [None, None, None, None];
+            // By name: a face can also have a look from the feature that made it, or one carried to
+            // it, between its own and its body's.
+            for (step, look) in steps {
+                let at = match step.as_str() {
+                    "face" | "feature" | "transferred" => LookStep::Face,
+                    "body" => LookStep::Body,
+                    "component" => LookStep::Component,
+                    "material" => LookStep::Material,
+                    _ => continue,
+                };
+                if let Some(slot) = chain.get_mut(step_index(at)) {
+                    slot.get_or_insert(look);
+                }
+            }
+            chain
+        })
+        .collect();
+    Ok(chains)
+}
+
+/// What each target has of its own at `step`, for Reset to give back: not the look of the feature
+/// that made a face, nor one carried to it, which stay under what is given to the face here.
+fn own_looks(app: &mut SolveApp, targets: &Targets, step: LookStep) -> Result<Vec<Option<Look>>, String> {
+    let name = match step {
+        LookStep::Face => "face",
+        LookStep::Body => "body",
+        LookStep::Component => "component",
+        LookStep::Material => "material",
+    };
+    Ok(steps(app, targets)?.into_iter().map(|steps| steps.into_iter().find(|(step, _)| step == name).map(|(_, look)| look)).collect())
+}
+
 fn look_params(look: &Look) -> Value {
     let mut params = json!({"name":look.name,"color":look.color,"opacity":look.opacity,"pbr":look.pbr});
     dialogs_appearance::add_emissive(&mut params, look.emissive);
@@ -165,19 +200,24 @@ pub(super) fn users(app: &SolveApp, look: &Look) -> usize {
 }
 fn assigned_looks(app: &SolveApp) -> impl Iterator<Item = &Look> {
     let appearances = &app.session.doc.appearances;
-    appearances.bodies.values().chain(appearances.components.values()).chain(appearances.faces.iter().map(|f| &f.look))
+    let on_parts = appearances.bodies.values().chain(appearances.components.values()).chain(appearances.features.values());
+    on_parts.chain(appearances.faces.iter().map(|f| &f.look))
 }
 pub(super) fn assign(app: &mut SolveApp, targets: &Targets, from: &Look, to: &Look, all_users: bool) -> Result<(), String> {
     if all_users {
         app.run("appearance.replace", json!({"from":look_params(from),"to":look_params(to)}))?;
-    } else if let Some(params) = targets.params(to) {
+    } else if let Some(params) = targets.params(&app.session.doc, to) {
         app.run("appearance.assign", params)?;
     }
     Ok(())
 }
 pub(super) fn clear(app: &mut SolveApp, targets: &Targets, look: &Look) -> Result<(), String> {
-    if let Some(params) = targets.params(look) {
-        app.run("appearance.assign", dialogs_appearance::without_look(params))?;
+    if let Some(params) = targets.params(&app.session.doc, look) {
+        let reply = app.run("appearance.assign", dialogs_appearance::without_look(params))?;
+        // A look that is not the face's own stays, and the command says whose it is.
+        if let Some(note) = reply.pointer("/notes/0").and_then(Value::as_str) {
+            app.set_status(note, false);
+        }
     }
     Ok(())
 }
@@ -244,12 +284,17 @@ pub(super) fn reset(app: &mut SolveApp) {
     let step = view.inspected.unwrap_or(mode_step(view.mode));
     let selected = targets(app, step);
     if let Some(saved) = view.saved.clone() {
+        let now = match own_looks(app, &selected, step) {
+            Ok(now) => now,
+            Err(error) => return app.set_status(error, true),
+        };
         let single_targets = selected
             .items
             .into_iter()
             .map(|item| Targets { items: vec![item], components: vec![] })
             .chain(selected.components.into_iter().map(|id| Targets { items: vec![], components: vec![id] }));
-        for (target, look) in single_targets.zip(saved) {
+        // One that has what it had is left alone: clearing it would take the next look off.
+        for ((target, look), _) in single_targets.zip(saved).zip(now).filter(|((_, saved), now)| saved != now) {
             let result =
                 if let Some(look) = look { assign(app, &target, &look, &look, false) } else { clear(app, &target, &Look::custom([0; 3], 1.0)) };
             if let Err(error) = result {
@@ -438,8 +483,7 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, selected: &Targe
         .collect();
     let Some(from) = looks.first() else { return Ok(()) };
     if view.saved.is_none() {
-        view.saved =
-            Some(chains.iter().map(|chain| chain.get(step_index(view.inspected.unwrap_or(mode_step(view.mode)))).cloned().flatten()).collect());
+        view.saved = Some(own_looks(app, selected, view.inspected.unwrap_or(mode_step(view.mode)))?);
     }
     let is_mixed = mixed(&looks, Clone::clone);
     let distinct: std::collections::BTreeSet<_> = looks.iter().map(|look| look_params(look).to_string()).collect();

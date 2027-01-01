@@ -2255,6 +2255,16 @@ fn appearance_inspector_targets_and_chain_follow_body_face_and_component() {
         assert_eq!(inspected_look(&inherited, Some(ui_kit::LookStep::Body)).unwrap().name, "Steel");
     }
     assert_eq!(h.app.session.doc.to_json(), before);
+    // A look of the feature that made the face shows under the face's own, as the face's.
+    h.app.run("appearance.assign", json!({"features":["Box1"],"color":"#2040c0","name":"Blue pocket"})).unwrap();
+    let target = targets(&h.app, ui_kit::LookStep::Face);
+    let names = |h: &mut Harness| {
+        let chain = chains(&mut h.app, &target).unwrap().remove(0);
+        chain.map(|look| look.unwrap().name)
+    };
+    assert_eq!(names(&mut h), ["Copper", "ABS - Red", "ABS - Blue", "Steel"]);
+    h.app.run("appearance.assign", json!({"body":"Subject","faces":[[10,7,10]],"color":null})).unwrap();
+    assert_eq!(names(&mut h), ["Blue pocket", "ABS - Red", "ABS - Blue", "Steel"]);
 }
 
 #[test]
@@ -3062,6 +3072,40 @@ fn appearance_editor_reset_restores_each_picked_saved_look() {
     h.frames(3);
     selection_appearance::reset(&mut h.app);
     assert_eq!(h.app.session.doc.appearances.bodies["Subject"], saved);
+}
+
+/// #45714: Reset gives a face back what it had of its own. One that showed the look of the feature
+/// that made it has none of its own again, so it still follows the feature; with nothing changed
+/// Reset changes nothing.
+#[test]
+fn appearance_editor_reset_leaves_a_feature_its_faces() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = fixture();
+    h.app.run("appearance.assign", json!({"features":["Box1"],"color":"#2040c0","name":"Blue box"})).unwrap();
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let point = Vec3::new(10.0, 7.0, 10.0);
+    let index = solidcraft_engine::doc::appearance::one_face_at(world.body("Subject").unwrap(), point).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Subject".into(), index, point }];
+    {
+        let selection = super::super::object_selection(&h.app);
+        super::super::selection_editor(&mut h.app, &selection);
+    }
+    h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
+    h.frames(3);
+    let target = selection_appearance::targets(&h.app, ui_kit::LookStep::Face);
+    let (before, undo) = (h.app.session.doc.appearances.clone(), h.app.session.undo.len());
+    selection_appearance::reset(&mut h.app);
+    assert_eq!(h.app.session.doc.appearances, before);
+    assert_eq!(h.app.session.undo.len(), undo, "nothing was changed yet");
+    h.frames(3);
+    let shown = before.features.values().next().unwrap().clone();
+    let changed = solidcraft_engine::doc::appearance::Look::custom([10, 20, 30], 1.0);
+    selection_appearance::assign(&mut h.app, &target, &shown, &changed, false).unwrap();
+    assert_eq!(h.app.session.doc.appearances.faces.len(), 1);
+    h.frames(3);
+    selection_appearance::reset(&mut h.app);
+    assert_eq!(h.app.session.doc.appearances, before, "the face has no look of its own, as before");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! The Appearance dialog: library swatches (named looks), the looks in this design, a colour
-//! picker with opacity, and the objects to apply to (bodies, or faces). A swatch dragged onto a
+//! picker with opacity, and the objects to apply to (bodies, faces, features or components:
+//! [`crate::appearance_targets`]). A swatch dragged onto a
 //! body or face in the viewport, or onto a body's row in the Browser, applies at once; Apply
 //! (and OK) gives the picked objects the current look.
 
@@ -13,8 +14,9 @@ use solidcraft_engine::{Sel, StepId};
 use std::sync::{Arc, Weak};
 
 use crate::SolveApp;
+use crate::appearance_targets::{self, ApplyTo};
 use crate::dialogs::Kind;
-use crate::selection::{BODIES, FACES, SelInput};
+use crate::selection::SelInput;
 use crate::viewport::Hit;
 
 /// A named look: colour and opacity.
@@ -232,8 +234,10 @@ pub struct Ap {
     pub preset_id: Option<String>,
     pub only_available: bool,
     pub local: crate::dialogs_library::LocalLibrary,
-    /// Apply to faces instead of bodies.
-    pub faces: bool,
+    /// What the look goes to.
+    pub apply_to: ApplyTo,
+    /// The faces that show the look of the features picked.
+    pub(crate) lit: appearance_targets::Lit,
     pub color: [u8; 3],
     pub opacity: f64,
     pub pbr: Option<PbrParameters>,
@@ -247,7 +251,7 @@ pub struct Ap {
     pub category: usize,
     /// Library names can be searched without changing the selected look.
     pub search: String,
-    /// A Browser component target, inherited by its bodies unless they have overrides.
+    /// A component from the Browser that is placed nowhere, so there is nothing of it to pick.
     pub component: Option<String>,
     pub remove_override: bool,
     /// The last successful immediate Apply/drop, so OK does not duplicate its undo step.
@@ -275,8 +279,8 @@ struct DesignList {
 /// The dialog for the Appearance command.
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     (id == "appearance.assign").then(|| {
-        let faces = app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. }))
-            && !app.session.selection.iter().any(|s| matches!(s, Sel::Body { .. }));
+        let doc = &app.session.doc;
+        let apply_to = ApplyTo::of_selection(&app.session);
         let state = crate::open_meshing::session_world(&app.session);
         let body_look = |body: &solidcraft_engine::doc::ModelBody| {
             app.session.doc.model_body_look(body).or_else(|| {
@@ -292,6 +296,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             Sel::Face { body, index, .. } => state
                 .body(body)
                 .and_then(|b| app.session.doc.face_colors(b).into_iter().find(|(i, _)| i == index).map(|(_, look)| look).or_else(|| body_look(b))),
+            Sel::Feature { id } if apply_to == ApplyTo::Features => doc.appearances.features.get(id).cloned(),
             _ => None,
         });
         (
@@ -299,7 +304,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 preset_id: None,
                 only_available: false,
                 local: Default::default(),
-                faces,
+                apply_to,
+                lit: Default::default(),
                 color: existing.as_ref().map_or([196, 199, 204], |l| l.color),
                 opacity: existing.as_ref().map_or(1.0, |l| l.opacity),
                 pbr: existing.as_ref().and_then(|l| l.pbr),
@@ -317,22 +323,63 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 note: None,
                 used: None,
             }),
-            vec![SelInput::new(if faces { "Faces" } else { "Bodies" }, if faces { FACES } else { BODIES }, true)],
+            vec![apply_to.input()],
         )
     })
 }
 
-/// The command giving `targets` (bodies or faces) a look.
-pub(crate) fn apply_params(targets: &[Sel], color: [u8; 3], opacity: f64, look: Option<&str>, pbr: Option<PbrParameters>) -> Option<Value> {
+/// Turns the dialog that just opened to component `id`, as its own menu opens it: to its placement
+/// at `path`, or by its name when it is placed nowhere.
+pub(crate) fn open_on_component(app: &mut SolveApp, id: u64, path: Option<Vec<u64>>) {
+    let doc = &app.session.doc;
+    let Some(name) = doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()) else { return };
+    let Some(d) = app.dialog.as_mut() else { return };
+    let Kind::Appearance(k) = &mut d.kind else { return };
+    if let Some(look) = doc.appearances.components.get(&id) {
+        k.color = look.color;
+        k.opacity = look.opacity;
+        k.pbr = look.pbr;
+        k.emissive = look.emissive;
+        k.look = Some(look.name.clone());
+    }
+    match path.zip(d.inputs.first_mut()) {
+        Some((path, input)) => {
+            k.apply_to = ApplyTo::Components;
+            *input = k.apply_to.input();
+            input.items = vec![Sel::Occurrence { path }];
+        }
+        None => k.component = Some(name),
+    }
+}
+
+/// The command giving `targets` (bodies, faces, features or placed components) a look.
+pub(crate) fn apply_params(
+    doc: &Document,
+    targets: &[Sel],
+    color: [u8; 3],
+    opacity: f64,
+    look: Option<&str>,
+    pbr: Option<PbrParameters>,
+) -> Option<Value> {
     let bodies: Vec<String> = targets.iter().filter_map(|x| if let Sel::Body { name } = x { Some(name.clone()) } else { None }).collect();
     let faces: Vec<Value> = targets
         .iter()
         .filter_map(|x| if let Sel::Face { body, point, .. } = x { Some(json!({"body": body, "point": [point.x, point.y, point.z]})) } else { None })
         .collect();
-    if bodies.is_empty() && faces.is_empty() {
+    let features: Vec<u64> = targets.iter().filter_map(|x| if let Sel::Feature { id } = x { Some(*id) } else { None }).collect();
+    // Two placements of a component are one target.
+    let components: std::collections::BTreeSet<u64> =
+        targets.iter().filter_map(|x| if let Sel::Occurrence { path } = x { appearance_targets::component_at(doc, path) } else { None }).collect();
+    if bodies.is_empty() && faces.is_empty() && features.is_empty() && components.is_empty() {
         return None;
     }
     let mut p = json!({"color": hex(color), "pbr": pbr});
+    if !features.is_empty() {
+        p["features"] = json!(features);
+    }
+    if !components.is_empty() {
+        p["components"] = json!(components.iter().map(|id| appearance_targets::component_target(doc, *id)).collect::<Vec<_>>());
+    }
     if !bodies.is_empty() {
         p["bodies"] = json!(bodies);
     }
@@ -354,7 +401,7 @@ pub(crate) fn apply_params(targets: &[Sel], color: [u8; 3], opacity: f64, look: 
 }
 
 /// The commands OK runs: the current look on the picked objects (nothing when none are picked).
-pub fn commands(k: &Ap, inputs: &[SelInput]) -> Vec<(String, Value)> {
+pub fn commands(doc: &Document, k: &Ap, inputs: &[SelInput]) -> Vec<(String, Value)> {
     // Explicit library material imports only copy definitions. Closing their mode
     // must not also assign an unrelated appearance draft to the selected bodies.
     // Remove override already ran immediately, so it also has no second undo step.
@@ -362,18 +409,18 @@ pub fn commands(k: &Ap, inputs: &[SelInput]) -> Vec<(String, Value)> {
         return Vec::new();
     }
     let items = inputs.first().map(|i| i.items.as_slice()).unwrap_or(&[]);
-    let p = selected_params(k, items);
+    let p = selected_params(doc, k, items);
     if p.as_ref().is_some_and(|p| k.applied.as_ref() == Some(p)) {
         return Vec::new();
     }
     p.map(|p| vec![("appearance.assign".to_string(), p)]).unwrap_or_default()
 }
 
-pub(super) fn selected_params(k: &Ap, items: &[Sel]) -> Option<Value> {
+pub(super) fn selected_params(doc: &Document, k: &Ap, items: &[Sel]) -> Option<Value> {
     let mut p = if let Some(component) = &k.component {
         Some(json!({"components": [component], "color": hex(k.color), "opacity": k.opacity, "name": k.look}))
     } else {
-        apply_params(items, k.color, k.opacity, k.look.as_deref(), k.pbr)
+        apply_params(doc, items, k.color, k.opacity, k.look.as_deref(), k.pbr)
     }?;
     // All entry points apply the complete owned response, including explicit clearing.
     p["pbr"] = json!(k.pbr);
@@ -388,8 +435,8 @@ pub(super) fn selected_params(k: &Ap, items: &[Sel]) -> Option<Value> {
 }
 
 /// Removing an override restores the inherited component or material appearance.
-fn clear_params(k: &Ap, items: &[Sel]) -> Option<Value> {
-    Some(without_look(selected_params(k, items)?))
+fn clear_params(doc: &Document, k: &Ap, items: &[Sel]) -> Option<Value> {
+    Some(without_look(selected_params(doc, k, items)?))
 }
 
 /// Shared clear form for dialogs and the selection Inspector.
@@ -405,11 +452,19 @@ pub(crate) fn without_look(mut p: Value) -> Value {
     p
 }
 
-/// What a swatch dropped now would land on: the face or body under the cursor in the viewport,
-/// or the bodies of the Browser row under it.
-fn drop_target(app: &SolveApp, faces: bool) -> Vec<Sel> {
+/// What a swatch dropped now would land on: what the dialog applies to under the cursor in the
+/// viewport (the face, its feature, or its body), or the bodies of the Browser row under it.
+fn drop_target(app: &SolveApp, apply_to: ApplyTo) -> Vec<Sel> {
     match &app.viewport.hover {
-        Some(Hit::Face { body, index, point }) if faces => vec![Sel::Face { body: body.clone(), index: *index, point: *point }],
+        Some(Hit::Face { body, index, point }) if apply_to == ApplyTo::Faces => {
+            vec![Sel::Face { body: body.clone(), index: *index, point: *point }]
+        }
+        Some(Hit::Face { body, index, .. }) if apply_to == ApplyTo::Features => {
+            appearance_targets::feature_on(&app.session, body, *index).map(|id| Sel::Feature { id }).into_iter().collect()
+        }
+        Some(Hit::Face { body, .. }) if apply_to == ApplyTo::Components => {
+            crate::dialogs::occurrence_path_of_body(&app.session, body).map(|path| Sel::Occurrence { path }).into_iter().collect()
+        }
         Some(Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => vec![Sel::Body { name: body.clone() }],
         _ => app.viewport.hover_bodies.iter().map(|n| Sel::Body { name: n.clone() }).collect(),
     }
@@ -494,7 +549,7 @@ fn design_looks(app: &mut SolveApp, k: &mut Ap) -> Vec<(Look, usize, Vec<String>
 }
 
 /// The lists of an `appearance.list` `in_design` entry that name the items showing its look.
-pub(crate) const IN_DESIGN_USERS: [&str; 6] = ["bodies", "faces", "components", "material_bodies", "imported_bodies", "imported_faces"];
+pub(crate) const IN_DESIGN_USERS: [&str; 7] = ["bodies", "faces", "features", "components", "material_bodies", "imported_bodies", "imported_faces"];
 
 /// "Material, imported": where an In This Design look comes from, in the user's language.
 pub(crate) fn sources_text(app: &SolveApp, sources: &[String]) -> String {
@@ -559,7 +614,7 @@ fn look_state(k: &Ap) -> LookState {
 /// Shows the look on the picked objects now (as Fusion does): the earlier preview is taken back
 /// first, so the whole dialog is one undo step.
 fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
-    let Some(p) = selected_params(k, picked) else { return };
+    let Some(p) = selected_params(&app.session.doc, k, picked) else { return };
     if k.live.is_some() {
         take_back(app, k);
         k.applied = None;
@@ -598,6 +653,14 @@ pub fn cancelled(app: &mut SolveApp, k: &mut Ap) {
     }
 }
 
+/// What Remove override did: whether an appearance was taken off, and what the command says of
+/// those it left, such as one that is a feature's.
+fn removed_note(app: &SolveApp, restored: bool, reply: &Value) -> String {
+    let said = reply.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let note = restored.then_some("Inherited appearance restored").into_iter().chain(said).collect::<Vec<_>>().join(". ");
+    if note.is_empty() { tr!(app, "appearance.no_override").to_owned() } else { note }
+}
+
 /// Previews the look on the picked objects if the user changed it since `before`.
 fn live_if_changed(app: &mut SolveApp, k: &mut Ap, inputs: &[SelInput], before: &LookState) {
     if look_state(k) != *before && !k.remove_override && !k.local.materials {
@@ -608,8 +671,8 @@ fn live_if_changed(app: &mut SolveApp, k: &mut Ap, inputs: &[SelInput], before: 
     }
 }
 
-/// Apply To: bodies or faces, or the component the Browser handed over. It sits above the Objects
-/// input, which follows it (#29019).
+/// Apply To: bodies, faces, features or components, or the component the Browser handed over that
+/// is placed nowhere. It sits above the Objects input, which follows it (#29019).
 pub(crate) fn apply_to_row(host: &mut impl ToolBody, k: &mut Ap, inputs: &mut [SelInput], drafts: &mut crate::dialogs::ModeDrafts) {
     if let Some(component) = &k.component {
         let mut switch = false;
@@ -621,13 +684,12 @@ pub(crate) fn apply_to_row(host: &mut impl ToolBody, k: &mut Ap, inputs: &mut [S
             k.component = None;
         }
     } else {
-        let mut mode = usize::from(k.faces);
-        host.show([Field::choice("ap_mode", "Apply To", &mut mode, &["Bodies", "Faces"])]);
-        if (mode == 1) != k.faces {
-            k.faces = mode == 1;
+        let mut mode = ApplyTo::ALL.iter().position(|kind| *kind == k.apply_to).unwrap_or_default();
+        host.show([Field::choice("ap_mode", "Apply To", &mut mode, &ApplyTo::ALL.map(ApplyTo::label))]);
+        if let Some(chosen) = ApplyTo::ALL.get(mode).filter(|chosen| **chosen != k.apply_to) {
+            k.apply_to = *chosen;
             if let Some(input) = inputs.first_mut() {
-                let (label, accept) = if k.faces { ("Faces", FACES) } else { ("Bodies", BODIES) };
-                drafts.replace_pick(input, label, accept);
+                drafts.replace_input(input, chosen.input());
             }
         }
     }
@@ -636,6 +698,10 @@ pub(crate) fn apply_to_row(host: &mut impl ToolBody, k: &mut Ap, inputs: &mut [S
 /// The dialog's rows (after the Objects input); applies drops and Apply at once, and previews a
 /// changed look on the picked objects.
 pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[SelInput]) -> bool {
+    let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    // Before the look is given: which faces will show it.
+    let notes = appearance_targets::notes(app, k, &picked);
+    host.show(notes.iter().map(|(key, note)| Field::hint(key, note)));
     let before = look_state(k);
     let previous = (k.color, k.opacity);
     let caption = k.look.clone().unwrap_or_else(|| hex(k.color));
@@ -701,7 +767,6 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
             k.remove_override = false;
         }
     }
-    let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     {
         let has_target = !picked.is_empty() || k.component.is_some();
         let (mut apply, mut remove) = (false, false);
@@ -710,7 +775,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
             Field::action("remove_override", "Remove override", has_target, &mut remove)
                 .with_help(solidcraft_ui_text::tr_label("Restore the inherited component or physical material appearance")),
         ]);
-        if apply && let Some(p) = selected_params(k, &picked) {
+        if apply && let Some(p) = selected_params(&app.session.doc, k, &picked) {
             k.remove_override = false;
             if k.applied.as_ref() == Some(&p) {
                 k.live = None;
@@ -726,13 +791,15 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
                 });
             }
         }
-        if remove && let Some(p) = clear_params(k, &picked) {
+        if remove && let Some(p) = clear_params(&app.session.doc, k, &picked) {
+            let newest = app.session.undo.last().map(|step| step.id);
             k.note = Some(match app.run("appearance.assign", p) {
-                Ok(_) => {
+                Ok(reply) => {
                     k.remove_override = true;
                     k.applied = None;
                     k.live = None;
-                    "Inherited appearance restored".into()
+                    let restored = app.session.undo.last().map(|step| step.id) != newest;
+                    removed_note(app, restored, &reply)
                 }
                 Err(e) => e,
             });
@@ -809,8 +876,8 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
             k.note = Some(error);
             return false;
         }
-        let targets = drop_target(app, k.faces);
-        if let Some(mut p) = apply_params(&targets, look.color, look.opacity, k.look.as_deref(), look.pbr) {
+        let targets = drop_target(app, k.apply_to);
+        if let Some(mut p) = apply_params(&app.session.doc, &targets, look.color, look.opacity, k.look.as_deref(), look.pbr) {
             if let Some(pbr) = look.pbr {
                 p["pbr"] = json!(pbr);
             }
@@ -825,7 +892,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
                 Ok(_) => {
                     k.applied = Some(p);
                     k.live = None;
-                    format!("{} on {}", look.name, target_names(&targets))
+                    format!("{} on {}", look.name, target_names(&app.session.doc, &targets))
                 }
                 Err(e) => e,
             });
@@ -838,12 +905,17 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
     false
 }
 
-fn target_names(targets: &[Sel]) -> String {
+fn target_names(doc: &Document, targets: &[Sel]) -> String {
     targets
         .iter()
         .map(|x| match x {
             Sel::Body { name } => name.clone(),
             Sel::Face { body, .. } => format!("a face of {body}"),
+            Sel::Feature { id } => doc.feature(*id).map(|f| f.name.clone()).unwrap_or_default(),
+            Sel::Occurrence { path } => appearance_targets::component_at(doc, path)
+                .and_then(|id| doc.components.iter().find(|c| c.id == id))
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
             _ => String::new(),
         })
         .collect::<Vec<_>>()
@@ -863,6 +935,23 @@ mod tests {
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]})).unwrap();
         SolveApp::new(s, Services::default())
+    }
+
+    // Bodies and faces are named by the picks alone, so these tests need no document for them.
+    fn commands(k: &Ap, inputs: &[SelInput]) -> Vec<(String, Value)> {
+        super::commands(&Document::default(), k, inputs)
+    }
+    fn selected_params(k: &Ap, items: &[Sel]) -> Option<Value> {
+        super::selected_params(&Document::default(), k, items)
+    }
+    fn clear_params(k: &Ap, items: &[Sel]) -> Option<Value> {
+        super::clear_params(&Document::default(), k, items)
+    }
+    fn apply_params(targets: &[Sel], color: [u8; 3], opacity: f64, look: Option<&str>, pbr: Option<PbrParameters>) -> Option<Value> {
+        super::apply_params(&Document::default(), targets, color, opacity, look, pbr)
+    }
+    fn drop_target(app: &SolveApp, faces: bool) -> Vec<Sel> {
+        super::drop_target(app, if faces { ApplyTo::Faces } else { ApplyTo::Bodies })
     }
 
     #[test]
@@ -978,7 +1067,7 @@ mod tests {
         let mut d = a.dialog.clone().unwrap();
         assert_eq!(d.inputs[0].items, selected);
         let Kind::Appearance(k) = &mut d.kind else { panic!("appearance dialog") };
-        assert!(k.faces);
+        assert_eq!(k.apply_to, ApplyTo::Faces);
         k.color = [10, 20, 30];
         k.opacity = 0.25;
         for (id, p) in commands(k, &d.inputs) {
@@ -1666,5 +1755,390 @@ mod tests {
             a.run("edit.undo", json!({})).unwrap();
             assert_eq!(a.session.doc, original);
         }
+    }
+
+    /// The design of #45714: a gray plate with a pocket, a slot that cuts one wall of the pocket in
+    /// two and a round in one of its corners. One wall of the pocket is painted red.
+    fn machined_plate() -> (crate::scenario::Harness, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        for (command, params) in [
+            ("solid.box", json!({"name": "Block", "body_name": "Plate", "length": 60, "width": 40, "height": 10})),
+            ("appearance.assign", json!({"bodies": ["Plate"], "color": "#808080"})),
+            ("solid.box", json!({"name": "Pocket", "operation": "cut", "corner": [15, 10, 4], "length": 30, "width": 20, "height": 6})),
+            ("solid.box", json!({"name": "Slot", "operation": "cut", "corner": [44, 17, 2], "length": 16, "width": 6, "height": 8})),
+            ("solid.fillet", json!({"name": "Round", "edges": [[15, 10, 7]], "radius": 2})),
+            ("appearance.assign", json!({"faces": [[30, 30, 7]], "color": "#c02020"})),
+            ("select.clear", json!({})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let pocket = feature(&h.app, "Pocket");
+        (h, pocket)
+    }
+
+    fn feature(app: &SolveApp, name: &str) -> u64 {
+        app.session.doc.features.iter().find(|f| f.name == name).unwrap().id
+    }
+
+    /// The face of the plate at a point, as a click on it in the view meets it.
+    fn hit(app: &SolveApp, at: Vec3) -> Hit {
+        let world = crate::open_meshing::session_world(&app.session);
+        let index = solidcraft_engine::doc::appearance::one_face_at(world.body("Plate").unwrap(), at).unwrap();
+        Hit::Face { body: "Plate".into(), index, point: at }
+    }
+
+    /// The faces a feature lights in the view, by index.
+    fn lit(app: &SolveApp, id: u64) -> Vec<usize> {
+        let shown = crate::viewport::displayed_selection(app, &Sel::Feature { id });
+        shown.iter().map(|sel| if let Sel::Face { index, .. } = sel { *index } else { panic!("{sel:?} is lit") }).collect()
+    }
+
+    /// #45714: Appearance in the menu of an earlier feature opens the editor on it, lights just the
+    /// faces that will take the look before there is one, and gives it in one undo step.
+    #[test]
+    fn a_features_menu_opens_the_editor_with_the_faces_it_will_colour_lit() {
+        use crate::context_menu::{Target, items, run_item};
+        let (mut h, pocket) = machined_plate();
+        let floor = hit(&h.app, Vec3::new(25.0, 20.0, 4.0));
+        let painted = hit(&h.app, Vec3::new(30.0, 30.0, 7.0));
+        let index = |hit: &Hit| if let Hit::Face { index, .. } = hit { *index } else { panic!("a face: {hit:?}") };
+        for target in [Target::Feature { id: pocket }, Target::Timeline { feature: pocket }] {
+            let row = items(&h.app, &target).into_iter().find(|i| i.id == "ui.appearance").expect("the feature's menu offers Appearance");
+            assert_eq!(row.params, Some(json!({"features": [pocket]})));
+            run_item(&mut h.app, &row, egui::pos2(0.0, 0.0));
+            h.frames(3);
+            let dialog = h.app.dialog.as_ref().unwrap();
+            assert_eq!((dialog.inputs[0].label, dialog.inputs[0].items.as_slice()), ("Features", &[Sel::Feature { id: pocket }][..]));
+            assert!(h.widget("Faces that will show the appearance: 5").is_some(), "both pieces of the cut wall, two more walls and the floor");
+            assert!(h.widget("Faces that keep an appearance of their own: 1").is_some());
+            let shown = lit(&h.app, pocket);
+            assert_eq!(shown.len(), 5);
+            assert!(shown.contains(&index(&floor)) && !shown.contains(&index(&painted)), "{shown:?}");
+            let worked_out = appearance_targets::WORKED_OUT.with(std::cell::Cell::get);
+            h.frames(10);
+            assert_eq!(appearance_targets::WORKED_OUT.with(std::cell::Cell::get), worked_out, "the faces are not looked up at every frame");
+            h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+            assert!(h.app.session.doc.appearances.features.is_empty(), "nothing is given before OK");
+        }
+
+        // Rounds and slots made later are other features': the face under the pointer lights its own.
+        h.app.session.selection = vec![Sel::Feature { id: pocket }];
+        h.app.start("appearance.assign");
+        let slot = feature(&h.app, "Slot");
+        h.app.viewport.hover = Some(hit(&h.app, Vec3::new(50.0, 17.0, 5.0)));
+        assert_eq!(appearance_targets::hovered(&h.app, h.app.viewport.hover.as_ref()).len(), lit(&h.app, slot).len());
+        h.app.viewport.hover = None;
+
+        let undo = h.app.session.undo.len();
+        let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+        k.color = [32, 64, 192];
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert_eq!(h.app.session.doc.appearances.features[&pocket].color, [32, 64, 192]);
+        assert_eq!(h.app.session.doc.appearances.faces.len(), 1, "the painted face keeps its own");
+        assert_eq!(in_design(&mut h.app).iter().find(|(look, ..)| look.color == [32, 64, 192]).unwrap().1, 1, "In This Design counts it");
+
+        // Opened again it starts from the look the feature has.
+        h.app.session.selection = vec![Sel::Feature { id: pocket }];
+        h.app.start("appearance.assign");
+        let Kind::Appearance(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("appearance editor") };
+        assert_eq!((k.apply_to, k.color), (ApplyTo::Features, [32, 64, 192]));
+    }
+
+    /// A face picks the feature whose look it takes, a sketch or a merged face picks nothing, and
+    /// each Apply To choice keeps its own picks.
+    #[test]
+    fn apply_to_features_takes_history_steps_and_faces_with_a_certain_maker() {
+        let (mut h, pocket) = machined_plate();
+        let slot = feature(&h.app, "Slot");
+        h.app.run("sketch.create", json!({"plane": "xy"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [-20, 0], "radius": 3})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.start("appearance.assign");
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:Apply To"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:Apply To:Features"}})).unwrap();
+        let wall = hit(&h.app, Vec3::new(50.0, 17.0, 5.0));
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.candidate(&h.app.session, &wall), Some(Sel::Feature { id: slot }));
+        assert!(crate::timeline::pick_feature_into_dialog(&mut h.app, pocket, Default::default()));
+        assert!(crate::timeline::pick_feature_into_dialog(&mut h.app, sketch, Default::default()));
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].items, [Sel::Feature { id: pocket }], "a sketch makes no faces");
+        assert_eq!(d.pick_refused, Some("appearance.feature_without_faces"));
+        h.step(&json!({"click":{"handle":"dialog:Apply To"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:Apply To:Faces"}})).unwrap();
+        assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+        h.step(&json!({"click":{"handle":"dialog:Apply To"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:Apply To:Features"}})).unwrap();
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Feature { id: pocket }]);
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+
+        // Two boxes joined flush share their tops: which of them made it is not certain.
+        h.app.run("solid.box", json!({"name": "Left", "body_name": "Bar", "corner": [0, 60, 0], "length": 20, "width": 10, "height": 10})).unwrap();
+        h.app
+            .run("solid.box", json!({"name": "Right", "operation": "join", "corner": [20, 60, 0], "length": 20, "width": 10, "height": 10}))
+            .unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let bar = world.body("Bar").unwrap();
+        let at = |x: f64| solidcraft_engine::doc::appearance::one_face_at(bar, Vec3::new(x, 65.0, 10.0)).unwrap();
+        assert_eq!(at(5.0), at(35.0), "one top");
+        assert_eq!(appearance_targets::feature_on(&h.app.session, "Bar", at(5.0)), None);
+        let (left, right) = (feature(&h.app, "Left"), feature(&h.app, "Right"));
+        h.app.session.selection = vec![Sel::Feature { id: left }];
+        h.app.start("appearance.assign");
+        h.frames(3);
+        assert!(!lit(&h.app, left).contains(&at(5.0)) && !lit(&h.app, right).contains(&at(5.0)));
+        assert!(h.widget("Faces left out because another feature may have made them too: 4").is_some(), "top, bottom and both long sides");
+    }
+
+    /// A box with a hole whose faces nobody named yet: a Move in place keeps its naming history.
+    fn unnamed_plate() -> (crate::scenario::Harness, u64) {
+        let mut h = crate::scenario::Harness::new();
+        for (command, params) in [
+            ("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})),
+            ("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm", "name": "Bore"})),
+            ("solid.move", json!({"bodies": ["Plate"], "translate": [1, 0, 0]})),
+            ("select.clear", json!({})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        crate::timeline::finish_naming();
+        let bore = feature(&h.app, "Bore");
+        (h, bore)
+    }
+
+    fn named(app: &SolveApp) -> bool {
+        let world = crate::open_meshing::session_world(&app.session);
+        solidcraft_engine::doc::naming::face_names_ready(world.body("Plate").unwrap()).is_some()
+    }
+
+    /// What the dialog says about its picks.
+    fn says(app: &SolveApp) -> Vec<String> {
+        let dialog = app.dialog.as_ref().unwrap();
+        let Kind::Appearance(k) = &dialog.kind else { panic!("appearance editor") };
+        appearance_targets::notes(app, k, &dialog.inputs[0].items).into_iter().map(|(_, note)| note).collect()
+    }
+
+    /// #45714: which faces show a feature's look needs the names of every body's faces, and working
+    /// those out can take seconds. The window does not wait for it: nothing is lit and the dialog
+    /// says it is looking until a thread has them, and what was found for another model is not shown.
+    #[test]
+    fn a_features_faces_are_looked_for_behind_the_window() {
+        const WAITS: &str = "Looking for the faces that will show the appearance…";
+        // The bore's wall, found on another plate, so nobody asks this one for its names.
+        let (twin, made) = unnamed_plate();
+        let world = crate::open_meshing::session_world(&twin.app.session);
+        let plate = world.body("Plate").unwrap();
+        let index = (0..plate.body.face_count())
+            .find(|face| solidcraft_engine::doc::feature_faces::feature_of_face(plate, *face) == Some(made))
+            .expect("the bore's wall");
+        let wall = Hit::Face { body: "Plate".into(), index, point: Vec3::new(35.0, 20.0, 5.0) };
+
+        // Picked in the History.
+        let (mut h, bore) = unnamed_plate();
+        h.app.session.selection = vec![Sel::Feature { id: bore }];
+        h.app.start("appearance.assign");
+        assert!(!named(&h.app), "nobody named the plate's faces");
+        assert!(lit(&h.app, bore).is_empty());
+        assert_eq!(says(&h.app), [WAITS]);
+        let _ = crate::viewport::build_highlight(&h.app);
+        let known = crate::viewport::followed_names_known(&h.app);
+        assert!(!named(&h.app), "the window worked the names out");
+        assert!(crate::timeline::name_followed(&h.app), "a thread works them out, and the window keeps drawing");
+        crate::timeline::finish_naming();
+        assert!(named(&h.app));
+        assert_ne!(crate::viewport::followed_names_known(&h.app), known, "the light is made again");
+        assert_eq!(lit(&h.app, bore), [index]);
+        assert_eq!(says(&h.app), ["Faces that will show the appearance: 1"]);
+        assert!(!crate::timeline::name_followed(&h.app), "nothing is left to work out");
+
+        // A step added meanwhile makes another model: what was found in the former is not shown.
+        for (command, params) in [
+            ("solid.hole", json!({"position": [10, 20, 10], "diameter": 4, "depth": "10 mm", "name": "Small"})),
+            ("solid.move", json!({"bodies": ["Plate"], "translate": [1, 0, 0]})),
+        ] {
+            h.app.session.execute(command, &params).unwrap();
+        }
+        assert!(!named(&h.app));
+        assert!(lit(&h.app, bore).is_empty(), "lit as in the former model");
+        assert_eq!(says(&h.app), [WAITS]);
+        crate::timeline::finish_naming();
+        assert!(crate::timeline::name_followed(&h.app));
+        crate::timeline::finish_naming();
+        assert_eq!(lit(&h.app, bore).len(), 1);
+        // So are other picks: each is told of its own faces.
+        let small = feature(&h.app, "Small");
+        let before = lit(&h.app, bore);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Feature { id: small }];
+        assert_eq!(says(&h.app), ["Faces that will show the appearance: 1"]);
+        assert_ne!(lit(&h.app, small), before);
+
+        // Under the pointer, in the view and in the History.
+        for in_view in [true, false] {
+            let (mut h, bore) = unnamed_plate();
+            h.app.start("appearance.assign");
+            let dialog = h.app.dialog.as_mut().unwrap();
+            let Kind::Appearance(k) = &mut dialog.kind else { panic!("appearance editor") };
+            k.apply_to = ApplyTo::Features;
+            dialog.inputs[0] = ApplyTo::Features.input();
+            if in_view {
+                h.app.viewport.hover = Some(wall.clone());
+            } else {
+                h.app.viewport.hover_feature = Some(bore);
+            }
+            let under = |app: &SolveApp| {
+                if in_view { appearance_targets::hovered(app, app.viewport.hover.as_ref()).len() } else { lit(app, bore).len() }
+            };
+            assert_eq!(under(&h.app), 0);
+            let _ = crate::viewport::round_pick_feedback(&h.app);
+            let _ = crate::viewport::build_highlight(&h.app);
+            assert!(!named(&h.app), "pointing at it worked the names out");
+            assert!(crate::timeline::name_followed(&h.app));
+            crate::timeline::finish_naming();
+            assert!(named(&h.app));
+            assert_eq!(under(&h.app), 1);
+        }
+
+        // A click does not wait: it takes the feature of the face it meets.
+        let (mut h, bore) = unnamed_plate();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        h.frames(2);
+        h.app.start("appearance.assign");
+        let dialog = h.app.dialog.as_mut().unwrap();
+        let Kind::Appearance(k) = &mut dialog.kind else { panic!("appearance editor") };
+        k.apply_to = ApplyTo::Features;
+        dialog.inputs[0] = ApplyTo::Features.input();
+        assert!(!named(&h.app));
+        assert_eq!(crate::viewport::candidate(&h.app, &[wall]).map(|(_, sel)| sel), Some(Sel::Feature { id: bore }));
+        let block = h.app.session.doc.features[0].id;
+        let on_top = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()).to_screen(Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        h.call("ui.click", json!({"x": on_top.x, "y": on_top.y}));
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Feature { id: block }]);
+    }
+
+    /// A sketch has no faces. Selected with features when the dialog opens it is left out, as a click
+    /// on it is, and the features get the look; with nothing else selected the dialog opens on bodies.
+    #[test]
+    fn a_selected_sketch_is_not_taken_with_the_features() {
+        let (mut h, pocket) = machined_plate();
+        h.app.run("sketch.create", json!({"plane": "xy"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [-20, 0], "radius": 3})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.features.last().unwrap().id;
+        h.app.session.selection = vec![Sel::Feature { id: sketch }, Sel::Feature { id: pocket }];
+        h.app.start("appearance.assign");
+        h.frames(3);
+        let input = &h.app.dialog.as_ref().unwrap().inputs[0];
+        assert_eq!((input.label, input.items.as_slice()), ("Features", &[Sel::Feature { id: pocket }][..]));
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+        assert_eq!(h.app.session.doc.appearances.features.keys().collect::<Vec<_>>(), [&pocket]);
+
+        h.app.session.selection = vec![Sel::Feature { id: sketch }];
+        h.app.start("appearance.assign");
+        let input = &h.app.dialog.as_ref().unwrap().inputs[0];
+        assert_eq!((input.label, input.items.len()), ("Bodies", 0));
+    }
+
+    /// Remove override says what it did: the message that an inherited appearance is back shows only
+    /// when one was taken off, and for a face that shows a feature's look it says so.
+    #[test]
+    fn remove_override_tells_when_nothing_was_removed() {
+        let (mut h, pocket) = machined_plate();
+        h.app.run("appearance.assign", json!({"features": [pocket], "color": "#2040c0"})).unwrap();
+        let face = |at: Vec3, app: &SolveApp| {
+            let Hit::Face { body, index, point } = hit(app, at) else { panic!("a face") };
+            Sel::Face { body, index, point }
+        };
+        let painted = face(Vec3::new(30.0, 30.0, 7.0), &h.app);
+        let floor = face(Vec3::new(25.0, 20.0, 4.0), &h.app);
+        let remove = |h: &mut crate::scenario::Harness, sel: Sel| {
+            h.app.session.selection = vec![sel];
+            h.app.start("appearance.assign");
+            h.frames(3);
+            let undo = h.app.session.undo.len();
+            h.step(&json!({"click":{"handle":"dialog:button::Remove override"}})).unwrap();
+            h.frames(2);
+            let Kind::Appearance(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("appearance editor") };
+            let note = k.note.clone().unwrap();
+            let steps = h.app.session.undo.len() - undo;
+            h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+            (note, steps)
+        };
+        assert_eq!(remove(&mut h, painted.clone()), ("Inherited appearance restored".to_owned(), 1));
+        // The wall shows the pocket's look now, as the floor did before.
+        for shown in [painted, floor] {
+            let (note, steps) = remove(&mut h, shown);
+            assert!(steps == 0 && note.contains("the feature that made it") && !note.contains("restored"), "{note}");
+        }
+        assert_eq!(remove(&mut h, Sel::Body { name: "Plate".into() }).1, 1);
+        let (note, steps) = remove(&mut h, Sel::Body { name: "Plate".into() });
+        assert!(steps == 0 && !note.contains("restored") && !note.is_empty(), "{note}");
+    }
+
+    /// A selected component opens the dialog on bodies, as before there was a choice of components.
+    #[test]
+    fn a_selected_component_opens_the_editor_on_bodies() {
+        let (mut h, _) = machined_plate();
+        h.app.run("component.from_bodies", json!({"bodies": ["Plate"]})).unwrap();
+        let path = h.app.session.doc.first_path(h.app.session.doc.components[0].id);
+        h.app.session.selection = vec![Sel::Occurrence { path }];
+        h.app.start("appearance.assign");
+        let dialog = h.app.dialog.as_ref().unwrap();
+        let Kind::Appearance(k) = &dialog.kind else { panic!("appearance editor") };
+        assert_eq!((k.apply_to, dialog.inputs[0].label), (ApplyTo::Bodies, "Bodies"));
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:Apply To"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:Apply To:Components"}})).unwrap();
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].label, "Components");
+    }
+
+    /// Components are picked like bodies: a click on a part takes its placement, whose component
+    /// gets the look, and the component's menu opens the editor on it.
+    #[test]
+    fn apply_to_components_takes_the_placement_clicked() {
+        let (mut h, _) = machined_plate();
+        h.app.run("component.from_bodies", json!({"bodies": ["Plate"]})).unwrap();
+        let component = h.app.session.doc.components[0].id;
+        let path = h.app.session.doc.first_path(component);
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.start("appearance.assign");
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:Apply To"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:Apply To:Components"}})).unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let body = world.bodies[0].name.clone();
+        let top = Hit::Face { body, index: 0, point: Vec3::new(5.0, 5.0, 10.0) };
+        let mut d = h.app.dialog.take().unwrap();
+        let picked = d.candidate(&h.app.session, &top).unwrap();
+        assert_eq!(picked, Sel::Occurrence { path: path.clone() });
+        d.pick(&h.app.session, picked);
+        h.app.dialog = Some(d);
+        h.frames(3);
+        assert!(h.widget("Every placement of the component will show the appearance.").is_some());
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands[0].1["components"], json!([h.app.session.doc.components[0].name]));
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id: component });
+        let row = menu.iter().chain(menu.iter().flat_map(|i| &i.children)).find(|i| i.id == "ui.appearance").unwrap().clone();
+        crate::context_menu::run_item(&mut h.app, &row, egui::pos2(0.0, 0.0));
+        let dialog = h.app.dialog.as_ref().unwrap();
+        assert_eq!((dialog.inputs[0].label, dialog.inputs[0].items.as_slice()), ("Components", &[Sel::Occurrence { path }][..]));
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+
+        // A name two components have would mean neither: then it is the id.
+        h.app.run("component.create", json!({"name": "Twin"})).unwrap();
+        let mut doc = (*h.app.session.doc).clone();
+        assert_eq!(appearance_targets::component_target(&doc, component), doc.components[0].name);
+        doc.components[0].name = "Twin".into();
+        assert_eq!(appearance_targets::component_target(&doc, component), component.to_string());
     }
 }

@@ -26,7 +26,7 @@ fn resolved(s: &mut Session, p: &Value) -> Result<Look> {
         return super::appearance_look("appearance.pick_up", &super::held_look_params(value))?
             .ok_or_else(|| bad("appearance.pick_up", "target has no look"));
     }
-    // Imported paint is outside the four-step chain, but remains the display fallback.
+    // Imported paint is outside the chain, but remains the display fallback.
     let state = s.model.state();
     let body = p
         .pointer("/target/body")
