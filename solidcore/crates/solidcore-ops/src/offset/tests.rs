@@ -2688,7 +2688,7 @@ fn a_hole_past_a_side_beside_a_bore_at_the_rim_keeps_both_walls_or_is_refused() 
         let o = order(&b);
         let open = face(&b, &o, |x| x.min().z > height - 1e-8 && x.min().y < 0.0);
         match shell(&b, &o, &[open], -wall) {
-            Ok(_) => {
+            Ok(()) => {
                 let (got, want) = (volume(&b), before - hollow);
                 assert!(rel(got, want) < 1e-6, "{c}: {got} {want}");
                 assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{c}");
@@ -2729,7 +2729,7 @@ fn a_hole_past_a_side_beside_a_channel_at_the_rim_keeps_both_walls_or_is_refused
         let o = order(&b);
         let open = face(&b, &o, |x| x.min().z > height - 1e-8 && x.min().y < 0.0);
         match shell(&b, &o, &[open], -wall) {
-            Ok(_) => {
+            Ok(()) => {
                 let (got, want) = (volume(&b), before - hollow);
                 assert!(rel(got, want) < 1e-6, "{c}: {got} {want}");
                 assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{c}");
