@@ -6750,7 +6750,9 @@ mod tests {
             offsets: [-1.0, -1.0],
             tangency: ANG_TOL_RAD,
             not_circular: false,
+            chamfer: false,
             seam_split: false,
+            rides: false,
         };
         let cancelled = crate::kernel::CancelToken::new();
         cancelled.cancel();
