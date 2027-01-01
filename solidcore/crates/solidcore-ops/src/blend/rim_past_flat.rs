@@ -320,24 +320,26 @@ fn cut(part: Body, i: usize, rim: &PastFlat) -> Result<Option<Body>> {
         ));
     };
     let taken = within.volume(1e-8)?;
-    let (on_cone, over, other) = read_body("chamfer_past_the_flat", &within, |_, b| {
-        let (mut on_cone, mut over, mut other) = (false, false, false);
+    // whether the ring is bounded by the cone and the marked faces alone; `None` where the part
+    // is up to the section's top there, or more than the ring: it stands over the flat
+    let alone = read_body("chamfer_past_the_flat", &within, |_, b| {
+        let (mut on_cone, mut other) = (false, false);
         for &f in b.face_list() {
             if cone.is_cone_face(b, f)? {
                 on_cone = true;
             } else if cone.is_over_the_flat(b, f)? {
-                over = true;
+                return Ok(None);
             } else if !bounds(b, f, i) {
                 other = true;
             }
         }
-        Ok((on_cone, over, other))
+        Ok(Some(on_cone && !other))
     })?;
-    // more than the ring, or up to the section's top: the part stands over the flat there
-    if over || (taken > 0.0 && !cone.takes_only_the_ring(taken)) {
+    let fits = cone.takes_only_the_ring(taken);
+    let Some(alone) = alone.filter(|_| fits || taken <= 0.0) else {
         return Ok(None);
-    }
-    if !on_cone || other || !cone.takes_only_the_ring(taken) {
+    };
+    if !(alone && fits) {
         return Err(too_large());
     }
     let pieces = solids_and_shells(&part)?;
