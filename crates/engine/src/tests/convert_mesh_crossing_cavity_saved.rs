@@ -171,7 +171,7 @@ fn blocks_on_parts_0_72_0_left_apart_for_a_shared_edge_stay_on_their_faces() {
 /// the 640 mm3 the two share are within what the fitted solid may differ by, so 0.71.0 united them there too.)
 #[test]
 fn a_mesh_of_two_parts_taken_apart_by_unstitch_keeps_its_pieces() {
-    let (mut s, said) = opened("convert-mesh-unstitched-post-0.71.0.sc");
+    let (s, said) = opened("convert-mesh-unstitched-post-0.71.0.sc");
     assert_eq!(said, "", "it opens as saved");
     let saved_again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     for (what, mut s) in [("opened", s), ("saved again", saved_again)] {
