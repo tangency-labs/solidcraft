@@ -7,26 +7,16 @@ use serde_json::{Value, json};
 use solidcraft_doc::{
     render_resources::HdrId,
     render_settings::{RenderJob, RenderSetup},
-    render_surface::{BuiltinSurfaceSource, RenderBodyTarget, SavedSurface, SurfaceBindings, SurfaceSource},
+    render_surface::{BuiltinSurfaceSource, FrameSpace, RenderBodyTarget, SavedSurface, SurfaceBindings, SurfaceFrame, SurfaceSource},
 };
-use solidcraft_kernel::api::record::Vec3;
 use solidcraft_render::{ProductScene, job::textures::PlanarFrame};
 use std::{collections::BTreeMap, sync::Arc};
 
-fn vec(a: [f64; 3]) -> Vec3 {
-    Vec3::new(a[0], a[1], a[2])
-}
-fn array(v: Vec3) -> [f64; 3] {
-    [v.x, v.y, v.z]
-}
-pub(super) fn transform(frame: PlanarFrame, m: &solidcraft_doc::Mat, command: &str) -> Result<PlanarFrame> {
-    let result = PlanarFrame {
-        origin: array(solidcraft_doc::apply_point(m, vec(frame.origin))),
-        u: array(solidcraft_doc::apply_vector(m, vec(frame.u))),
-        v: array(solidcraft_doc::apply_vector(m, vec(frame.v))),
-    };
-    result.validate().map_err(|e| bad(command, e.to_string()))?;
-    Ok(result)
+/// `frame`, in the design's millimetres, as a body that `placement` puts in the design saves it. On
+/// a mirrored placement the saved frame is the mirrored one, and reads back as it was given.
+pub(super) fn on_part(frame: PlanarFrame, placement: &solidcraft_doc::Mat, command: &str) -> Result<SurfaceFrame> {
+    let inverse = solidcraft_doc::mat_inverse(placement).ok_or_else(|| bad(command, "surface mapping transform is singular"))?;
+    SurfaceFrame::from(frame).carried(&inverse).map_err(|e| bad(command, e.to_string()))
 }
 
 fn source(id: &str, command: &str) -> Result<BuiltinSurfaceSource> {
@@ -101,7 +91,7 @@ pub(super) fn resolve(s: &Session, scene: &ProductScene, bindings: &SurfaceBindi
         if body.definition_name() != binding.target.definition {
             return Err(bad(command, "surface definition/world mapping disagrees"));
         }
-        let frame = transform(binding.local_frame, &body.source_transform, command)?;
+        let frame = binding.local_frame.in_design(&body.source_transform).map_err(|e| bad(command, e.to_string()))?.planar();
         let mut wire = json!({"body_index":ordinal,"body_name":name,"frame":frame,"normal_strength":binding.normal_strength,
             "base_color_mode":"replace"});
         match &binding.source {
@@ -139,16 +129,23 @@ pub(super) fn resolve(s: &Session, scene: &ProductScene, bindings: &SurfaceBindi
 pub(super) const BIND_CONTRACT: TypedContract<SurfaceBindParams> = TypedContract::new();
 pub(super) const UNBIND_CONTRACT: TypedContract<SurfaceUnbindParams> = TypedContract::new();
 
-/// Save `setup` under `name` in one undo step (none when nothing changed) and reply with it.
-fn publish(s: &mut Session, name: String, setup: RenderSetup, command: &str) -> Result<Value> {
+/// Save `setup` under `name` in one undo step (none when nothing changed), and give it as the
+/// render settings commands do.
+pub(super) fn save(s: &mut Session, name: &str, setup: &RenderSetup, command: &str) -> Result<Value> {
     let mut settings = (*s.doc.render).clone();
-    settings.setups.insert(name.clone(), setup.clone());
+    settings.setups.insert(name.into(), setup.clone());
     settings.validate().map_err(|e| bad(command, e.to_string()))?;
     // Serialized before the document changes, so a setup that can't be written leaves it as it was.
-    let setup = serde_json::to_value(&setup).map_err(|e| bad(command, e.to_string()))?;
+    let setup = serde_json::to_value(setup).map_err(|e| bad(command, e.to_string()))?;
     if settings != *s.doc.render {
         s.doc_mut().render = Arc::new(settings);
     }
+    Ok(setup)
+}
+
+/// [`save`], and the reply of the binding commands.
+fn publish(s: &mut Session, name: String, setup: RenderSetup, command: &str) -> Result<Value> {
+    let setup = save(s, &name, &setup, command)?;
     let reply = SurfaceBindingSaved {
         name,
         setup,
@@ -189,12 +186,16 @@ pub(super) fn bind(s: &mut Session, params: &Value) -> Result<Value> {
     }
     let world = s.world_state()?;
     let body = world.body(name).ok_or_else(|| bad(command, "surface target disappeared"))?;
-    let inverse = solidcraft_doc::mat_inverse(&body.source_transform).ok_or_else(|| bad(command, "surface mapping transform is singular"))?;
     let frame: PlanarFrame = serde_json::from_value(prepared["texture"]["frame"].clone()).map_err(|e| bad(command, e.to_string()))?;
     setup
         .surfaces
         .set(
-            SavedSurface { target, source: source(id, command)?.into(), local_frame: transform(frame, &inverse, command)?, normal_strength: 1.0 },
+            SavedSurface {
+                target,
+                source: source(id, command)?.into(),
+                local_frame: on_part(frame, &body.source_transform, command)?,
+                normal_strength: 1.0,
+            },
             input.replace,
         )
         .map_err(|e| bad(command, e.to_string()))?;
@@ -254,15 +255,25 @@ pub(in crate::cmd) fn export_plans(s: &Session, name: &str, command: &str, warni
             warnings.push(format!("render setup `{name}`: a surface's body is gone or changed: left out"));
             continue;
         };
+        // The file has the image on the body itself, so one that stays in the design is written
+        // where it lies on the body now.
+        let frame = match binding.local_frame.space {
+            FrameSpace::Part => Some(binding.local_frame),
+            FrameSpace::Design => s.world_state()?.body(world).and_then(|body| binding.local_frame.in_part(&body.source_transform).ok()),
+        };
+        let Some(frame) = frame else {
+            warnings.push(format!("render setup `{name}`: a surface's body is gone or changed: left out"));
+            continue;
+        };
         let mut plan = solidcraft_io::SurfacePlan {
             setup: name.to_string(),
             definition: binding.target.definition.clone(),
             component: binding.target.component,
             path: binding.target.occurrence_path.clone(),
             world: world.clone(),
-            origin: binding.local_frame.origin,
-            u: binding.local_frame.u,
-            v: binding.local_frame.v,
+            origin: frame.origin,
+            u: frame.u,
+            v: frame.v,
             flip_v: true,
             normal_strength: binding.normal_strength,
             base_color: None,

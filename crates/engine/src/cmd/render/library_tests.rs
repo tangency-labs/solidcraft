@@ -357,6 +357,174 @@ fn wood_grain_rotation_preserves_non_square_repeats_in_each_plane() {
     assert_eq!((s.undo.len(), s.redo.len()), history);
 }
 
+/// A cover 120 x 90 x 4 with a 12 mm hole at (90, 50), placed twice, each copy with its own image in
+/// the shot `Cover` and the first one also in the shot `Other`. Its first copy is turned a quarter turn
+/// about Z, so a point (x, y, z) of the part is at (-y, x, z) in the design.
+#[cfg(not(target_arch = "wasm32"))]
+fn turned_cover() -> (Session, [solidcraft_doc::render_surface::RenderBodyTarget; 2], u64) {
+    let (_, path, _, mut input) = custom_surface_fixture();
+    let mut s = Session::default();
+    let component = s.execute("component.create", &json!({"name":"Cover part","grounded":false})).unwrap();
+    s.execute("solid.box", &json!({"length":120,"width":90,"height":4,"body_name":"Cover"})).unwrap();
+    s.execute("solid.cylinder", &json!({"center":[90,50,-1],"diameter":12,"height":10,"operation":"cut"})).unwrap();
+    s.execute("component.activate", &json!({"component":0})).unwrap();
+    s.execute("occurrence.copy", &json!({"component":component["component"],"translate":[300,0,0]})).unwrap();
+    s.execute("occurrence.move", &json!({"occurrence":component["occurrence"],"axis":[0,0,1],"angle":std::f64::consts::FRAC_PI_2})).unwrap();
+    s.execute("render.scene", &json!({})).unwrap();
+    let names: Vec<String> = crate::product_scene::extract(&s).unwrap().meshes.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 2);
+    for shot in ["Cover", "Other"] {
+        for (index, name) in names.iter().enumerate() {
+            input["name"] = json!(shot);
+            input["body_index"] = json!(index);
+            input["body_name"] = json!(name);
+            s.execute("render.surface.import", &input).unwrap();
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+    let first = names.iter().find(|name| s.world_state().unwrap().body(name).unwrap().source_transform[0][1].abs() > 0.5).unwrap();
+    let target = crate::render_body_target(&s, first).unwrap();
+    let second = crate::render_body_target(&s, names.iter().find(|name| *name != first).unwrap()).unwrap();
+    assert_eq!(crate::render_target_body(&s, &target).as_ref(), Some(first));
+    (s, [target, second], component["occurrence"].as_u64().unwrap())
+}
+
+/// The frames the shot `Cover` is drawn with, in the design.
+#[cfg(not(target_arch = "wasm32"))]
+fn drawn_frames(s: &Session) -> Vec<solidcraft_render::job::textures::PlanarFrame> {
+    let scene = crate::product_scene::extract(s).unwrap();
+    let lowered = super::super::surface_bindings::resolve(s, &scene, &s.doc.render.setups["Cover"].surfaces, "test").unwrap();
+    let captured = super::super::textures::capture_with_resources(&scene, &lowered, Some(&s.doc.render.texture_resources), "test").unwrap();
+    captured.unwrap().bindings().iter().map(|binding| binding.frame).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn near(a: [f64; 3], b: [f64; 3]) {
+    assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9), "{a:?} is not {b:?}");
+}
+
+/// The check of #45633, by hand. In the part, the diagonal of 120 x 90 runs along (0.8, 0.6), so a
+/// repeat of 10 x 20 has U = (8, 6) and V = (-12, 16), from the hole's centre (90, 50) on the top
+/// face. The picks are made on the turned copy, in the design.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pattern_is_placed_by_a_hole_and_a_diagonal_and_follows_its_part() {
+    let (mut s, [target, second], occurrence) = turned_cover();
+    let surface = |s: &Session, shot: &str, target: &solidcraft_doc::render_surface::RenderBodyTarget| {
+        s.doc.render.setups[shot].surfaces.iter().find(|b| &b.target == target).unwrap().clone()
+    };
+    let untouched = [surface(&s, "Cover", &second), surface(&s, "Other", &target), surface(&s, "Other", &second)];
+    let (model, physical) = (s.doc.features.clone(), s.doc.materials.clone());
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let mut ask = json!({"name":"Cover","target":target,"plane":{"face":[-30,20,4]},"origin":{"edge":[-50,96,4]},
+        "direction":{"from":[0,0,4],"to":[-90,120,4]},"repeat_mm":[10,20],"preview":true});
+    let preview = s.execute("render.surface.place", &ask).unwrap();
+    assert!(preview["preview"] == true && preview.get("setup").is_none());
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), undo), "a preview changes nothing");
+    ask["preview"] = json!(false);
+    let reply = s.execute("render.surface.place", &ask).unwrap();
+    assert_eq!(reply["frame"], preview["frame"]);
+    assert_eq!(s.undo.len(), undo + 1);
+
+    let placed = surface(&s, "Cover", &target).local_frame;
+    near(placed.origin, [90.0, 50.0, 4.0]);
+    near(placed.u, [8.0, 6.0, 0.0]);
+    near(placed.v, [-12.0, 16.0, 0.0]);
+    assert!(!placed.mirrored);
+    assert_eq!([surface(&s, "Cover", &second), surface(&s, "Other", &target), surface(&s, "Other", &second)], untouched);
+    assert_eq!((s.doc.features.clone(), s.doc.materials.clone()), (model, physical));
+
+    // Turned on by another quarter and reopened, (x, y) of the part is at (-x, -y).
+    s.execute("occurrence.move", &json!({"occurrence":occurrence,"axis":[0,0,1],"angle":std::f64::consts::FRAC_PI_2})).unwrap();
+    let mut reopened = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
+    reopened.execute("render.scene", &json!({})).unwrap();
+    assert_eq!(surface(&reopened, "Cover", &target).local_frame, placed);
+    let frames = drawn_frames(&reopened);
+    let seen = frames.iter().find(|f| f.origin[0] < 0.0).unwrap();
+    near(seen.origin, [-90.0, -50.0, 4.0]);
+    near(seen.u, [-8.0, -6.0, 0.0]);
+    near(seen.v, [12.0, -16.0, 0.0]);
+
+    // Back in one step to what was there.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// What is left out stays, a mirrored pattern runs the other way round its U, and one kept in the
+/// design does not move with its part. The wall of the hole gives its axis, in the mapping plane.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pattern_is_turned_mirrored_and_kept_in_the_design_without_touching_the_rest() {
+    let (mut s, [target, _], occurrence) = turned_cover();
+    let frame = |s: &Session| s.doc.render.setups["Cover"].surfaces.iter().find(|b| b.target == target).unwrap().local_frame;
+    let ask = |extra: Value| {
+        let mut p = json!({"name":"Cover","target":target});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let start = frame(&s);
+    let undo = s.undo.len();
+    s.execute("render.surface.place", &ask(json!({}))).unwrap();
+    assert_eq!((frame(&s), s.undo.len()), (start, undo), "nothing asked for changes nothing");
+
+    // The import laid it at the design's origin with U = (20, 0) and V = (0, 40).
+    let wall = s.execute("render.surface.place", &ask(json!({"origin":{"face":[-50,96,2]}}))).unwrap();
+    assert_eq!(wall["frame"]["repeat_mm"], json!([20.0, 40.0]));
+    near(frame(&s).origin, [90.0, 50.0, 2.0]);
+    near(frame(&s).u, start.u);
+    let turned = s.execute("render.surface.place", &ask(json!({"turn_rad":std::f64::consts::FRAC_PI_2,"mirrored":true}))).unwrap();
+    let side = |key: &str| serde_json::from_value::<[f64; 3]>(turned["frame"][key].clone()).unwrap();
+    near(side("u"), [0.0, 20.0, 0.0]);
+    near(side("v"), [40.0, 0.0, 0.0]);
+    near(side("normal"), [0.0, 0.0, 1.0]);
+    assert!(frame(&s).mirrored);
+
+    s.execute("render.surface.place", &ask(json!({"space":"design"}))).unwrap();
+    let kept = frame(&s);
+    near(kept.u, [0.0, 20.0, 0.0]);
+    let seen = |s: &Session| drawn_frames(s).contains(&kept.planar());
+    assert!(seen(&s));
+    s.execute("occurrence.move", &json!({"occurrence":occurrence,"axis":[0,0,1],"angle":0.5})).unwrap();
+    assert!(seen(&s), "the part moves through a pattern kept in the design");
+    s.execute("render.surface.place", &ask(json!({"space":"part"}))).unwrap();
+    let back = s.execute("render.surface.place", &ask(json!({"preview":true}))).unwrap();
+    near(serde_json::from_value(back["frame"]["u"].clone()).unwrap(), [0.0, 20.0, 0.0]);
+}
+
+/// A pick that gives no place or no direction is refused by what is wrong with it, and nothing is saved.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pick_that_cannot_place_a_pattern_is_refused_with_its_reason() {
+    let (mut s, [target, _], _) = turned_cover();
+    let (before, undo) = (s.doc.to_json(), s.undo.len());
+    for (extra, why) in [
+        (json!({"direction":{"edge":[0,0,2]}}), "square to the mapping plane"),
+        (json!({"direction":"Z"}), "square to the mapping plane"),
+        (json!({"direction":{"edge":[-50,96,4]}}), "direction"),
+        (json!({"direction":{"from":[1,2,3],"to":[1,2,3]}}), "the same"),
+        (json!({"origin":{"edge":[0,60,4]}}), "straight"),
+        (json!({"origin":{"vertex":[-30,20,4]}}), "no vertex"),
+        (json!({"plane":{"face":[-50,96,2]}}), "flat face"),
+        (json!({"origin":{"face":[-50,96,2]},"plane":"yz"}), "runs along the mapping plane"),
+        (json!({"repeat_mm":[0,20]}), "0.001"),
+        (json!({"repeat_mm":[0.5,20]}), "more than 128 times"),
+    ] {
+        let mut ask = json!({"name":"Cover","target":target});
+        ask.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let error = s.execute("render.surface.place", &ask).unwrap_err().to_string();
+        assert!(error.contains(why), "{extra}: {error}");
+    }
+    let mut stranger = target.clone();
+    stranger.feature += 1000;
+    for (name, target, why) in [("Cover", &stranger, "no surface maps"), ("Missing", &target, "no render setup")] {
+        let error = s.execute("render.surface.place", &json!({"name":name,"target":target})).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo));
+}
+
 #[cfg(feature = "bundled-render-library")]
 #[test]
 fn saved_wood_grain_angle_reopens_and_rotates_with_only_its_occurrence() {

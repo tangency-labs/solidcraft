@@ -1,7 +1,10 @@
 //! Portable opaque surface intent with built-in or design-owned encoded sources.
 //! Targets use definition/feature/occurrence identity, never a captured mesh ordinal.
-//! Frames are definition-local millimetres; no paths or device objects are saved.
+//! Frames are definition-local millimetres, unless one is set to stay in the design ([`FrameSpace`]);
+//! no paths or device objects are saved.
 use crate::{DocError, Result, render_resources::HdrId};
+use cad_geom::texture_frame::TextureFrame;
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_render::job::textures::PlanarFrame;
 use std::{collections::BTreeSet, fmt};
@@ -68,12 +71,91 @@ impl BuiltinSurfaceSource {
     }
 }
 
+/// What a saved frame's coordinates are measured in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameSpace {
+    /// The body's definition: the pattern follows the part when it is moved or turned.
+    #[default]
+    Part,
+    /// The design: the pattern stays where it is and the part moves through it.
+    Design,
+}
+impl FrameSpace {
+    fn is_part(&self) -> bool {
+        *self == Self::Part
+    }
+}
+
+/// Where one repeat of a surface's pattern lies, the one place it is saved: `u` and `v` run from
+/// `origin` along one whole repeat each (mm), so they hold the directions and the repeat sizes.
+/// Older designs have only these three, and read as not mirrored and following the part.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceFrame {
+    pub origin: [f64; 3],
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+    /// Seen from the side the pattern was laid on, `v` is a quarter turn clockwise from `u`. This
+    /// tells that side apart from the other one, which `u` and `v` alone cannot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
+    #[serde(default, skip_serializing_if = "FrameSpace::is_part")]
+    pub space: FrameSpace,
+}
+impl From<PlanarFrame> for SurfaceFrame {
+    fn from(f: PlanarFrame) -> Self {
+        Self { origin: f.origin, u: f.u, v: f.v, mirrored: false, space: FrameSpace::Part }
+    }
+}
+impl SurfaceFrame {
+    pub fn new(frame: TextureFrame, space: FrameSpace) -> Self {
+        let [origin, u, v] = [frame.origin, frame.u, frame.v].map(|p| [p.x, p.y, p.z]);
+        Self { origin, u, v, mirrored: frame.mirrored, space }
+    }
+    /// The frame as the renderer takes it, in the same coordinates.
+    pub fn planar(self) -> PlanarFrame {
+        PlanarFrame { origin: self.origin, u: self.u, v: self.v }
+    }
+    pub fn texture(self) -> TextureFrame {
+        let [origin, u, v] = [self.origin, self.u, self.v].map(|[x, y, z]| Vec3::new(x, y, z));
+        TextureFrame { origin, u, v, mirrored: self.mirrored }
+    }
+    /// The frame carried by `m`. A mirroring `m` swaps which way round the pattern lies.
+    pub fn carried(self, m: &crate::Mat) -> Result<Self> {
+        let f = self.texture();
+        let moved = TextureFrame {
+            origin: crate::apply_point(m, f.origin),
+            u: crate::apply_vector(m, f.u),
+            v: crate::apply_vector(m, f.v),
+            mirrored: f.mirrored != (solidcraft_kernel::affine::linear_determinant(m) < 0.0),
+        };
+        let result = Self::new(moved, self.space);
+        result.planar().validate().map_err(|e| invalid(e.to_string()))?;
+        Ok(result)
+    }
+    /// The frame in the design, for a body that `placement` puts there.
+    pub fn in_design(self, placement: &crate::Mat) -> Result<Self> {
+        match self.space {
+            FrameSpace::Part => self.carried(placement),
+            FrameSpace::Design => Ok(self),
+        }
+    }
+    /// The frame on the body's definition, for a body that `placement` puts in the design.
+    pub fn in_part(self, placement: &crate::Mat) -> Result<Self> {
+        match self.space {
+            FrameSpace::Part => Ok(self),
+            FrameSpace::Design => self.carried(&crate::mat_inverse(placement).ok_or_else(|| invalid("surface mapping transform is singular"))?),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedSurface {
     pub target: RenderBodyTarget,
     pub source: SurfaceSource,
-    pub local_frame: PlanarFrame,
+    pub local_frame: SurfaceFrame,
     pub normal_strength: f64,
 }
 
@@ -144,7 +226,7 @@ impl SavedSurface {
     pub fn validate(&self) -> Result<()> {
         self.target.validate()?;
         self.source.validate()?;
-        self.local_frame.validate().map_err(|e| invalid(e.to_string()))?;
+        self.local_frame.planar().validate().map_err(|e| invalid(e.to_string()))?;
         if !self.normal_strength.is_finite() || !(0.0..=1.0).contains(&self.normal_strength) {
             return Err(invalid("saved surface normal strength must be finite in 0..1"));
         }
@@ -256,7 +338,7 @@ mod tests {
                 metallic_sha256: HdrId::of(b"metal"),
             }
             .into(),
-            local_frame: PlanarFrame { origin: [1., 2., 3.], u: [100., 0., 0.], v: [0., 100., 0.] },
+            local_frame: PlanarFrame { origin: [1., 2., 3.], u: [100., 0., 0.], v: [0., 100., 0.] }.into(),
             normal_strength: 0.75,
         }
     }
@@ -297,6 +379,36 @@ mod tests {
         assert_eq!(bindings, restored);
         bindings.set(changed, true).unwrap();
         assert_ne!(bindings, restored);
+    }
+    /// A design saved before frames could be mirrored or stay in the design is written back byte for
+    /// byte, and one that says so keeps both.
+    #[test]
+    fn an_older_frame_reads_and_writes_as_it_was_and_the_new_keys_survive() {
+        let old = r#"{"origin":[1.0,2.0,3.0],"u":[100.0,0.0,0.0],"v":[0.0,100.0,0.0]}"#;
+        let frame: SurfaceFrame = serde_json::from_str(old).unwrap();
+        assert!(!frame.mirrored && frame.space == FrameSpace::Part);
+        assert_eq!(serde_json::to_string(&frame).unwrap(), old);
+        let new = SurfaceFrame { mirrored: true, space: FrameSpace::Design, ..frame };
+        let wire = serde_json::to_value(new).unwrap();
+        assert_eq!((&wire["mirrored"], &wire["space"]), (&json!(true), &json!("design")));
+        assert_eq!(serde_json::from_value::<SurfaceFrame>(wire).unwrap(), new);
+    }
+
+    /// A quarter turn about Z with a shift, and the mirror in the YZ plane, by hand.
+    #[test]
+    fn a_frame_follows_its_part_and_a_fixed_one_stays() {
+        let turned: crate::Mat = [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [5., 0., 0., 1.]];
+        let frame: SurfaceFrame = PlanarFrame { origin: [1., 2., 3.], u: [10., 0., 0.], v: [0., 20., 0.] }.into();
+        let world = frame.in_design(&turned).unwrap();
+        assert_eq!((world.origin, world.u, world.v), ([3., 1., 3.], [0., 10., 0.], [-20., 0., 0.]));
+        assert!(!world.mirrored);
+        let mirror: crate::Mat = [[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
+        let seen = frame.in_design(&mirror).unwrap();
+        assert!(seen.mirrored);
+        assert_eq!(seen.texture().normal(), frame.texture().normal());
+        let fixed = SurfaceFrame { space: FrameSpace::Design, ..frame };
+        assert_eq!(fixed.in_design(&turned).unwrap(), fixed);
+        assert_eq!(fixed.in_part(&turned).unwrap().origin, [2., 4., 3.]);
     }
     #[test]
     fn malformed_and_duplicate_surface_intent_is_rejected() {

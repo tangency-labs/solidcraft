@@ -36,6 +36,7 @@ mod look;
 pub(crate) mod primitive;
 mod rest;
 mod snap_fit;
+mod surface_place;
 
 use crate::ui_kit::BackingTooltipExt as _;
 use cad_values::Vec3;
@@ -245,6 +246,7 @@ static TOOLS: &[&Spec] = &[
     &primitive::SPEC,
     &rest::SPEC,
     &snap_fit::SPEC,
+    &surface_place::SPEC,
 ];
 
 thread_local! {

@@ -3,7 +3,7 @@ use solidcraft_derive::json;
 
 use super::{
     OpticsBindParams, OpticsBindingSaved, OpticsUnbindParams, OpticsUnbound, SurfaceBindParams, SurfaceBindingRemoved, SurfaceBindingSaved,
-    SurfaceUnbindParams,
+    SurfacePlaceParams, SurfaceUnbindParams,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
@@ -38,6 +38,10 @@ fn lens_target(s: &Session) -> Value {
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SurfaceBindParams>(), &["name", "replace", "set", "surface"]);
     assert_keys(input_schema_for::<SurfaceUnbindParams>(), &["name", "set", "target"]);
+    assert_keys(
+        input_schema_for::<SurfacePlaceParams>(),
+        &["direction", "mirrored", "name", "origin", "plane", "preview", "repeat_mm", "space", "target", "turn_rad"],
+    );
     assert_keys(input_schema_for::<OpticsBindParams>(), &["body_index", "body_name", "expected_revision", "name", "optics", "replace", "set"]);
     assert_keys(input_schema_for::<OpticsUnbindParams>(), &["expected_revision", "name", "target"]);
 }

@@ -344,7 +344,18 @@ fn request(app: &mut SolveApp) -> Result<Value, String> {
             reflections.samples = 1;
         }
     }
+    // A surface being placed shows where it would go; what is saved stays until OK.
+    let placed = app.dialog.as_ref().and_then(crate::dialogs_surface_place::form).and_then(|form| form.solved()).map(|(_, surface)| surface.clone());
+    let old_surfaces = placed.map(|surface| {
+        let old = app.render_workspace.view.draft.surfaces.clone();
+        // (one that the shot cannot hold is left out: the window says why)
+        let _ = app.render_workspace.view.draft.surfaces.set(surface, true);
+        old
+    });
     let result = super::image_request(app);
+    if let Some(old) = old_surfaces {
+        app.render_workspace.view.draft.surfaces = old;
+    }
     app.render_workspace.view.draft.width = old_size[0];
     app.render_workspace.view.draft.height = old_size[1];
     app.render_workspace.view.raytrace.progressive = old_sampling;
@@ -467,7 +478,7 @@ fn tick_at(app: &mut SolveApp, ctx: &Context, now: f64) {
         || app.file_picker.is_some()
         || app.saving.is_some()
         || app.tool.is_some()
-        || app.dialog.is_some();
+        || (app.dialog.is_some() && !crate::dialogs_surface_place::open(app));
     if suspended {
         state.cancel_work();
         state.attempted = false;

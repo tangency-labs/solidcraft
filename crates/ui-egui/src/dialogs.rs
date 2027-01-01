@@ -70,6 +70,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.boundary_fill", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.align", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "scan.align", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "render.surface.place", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.remove", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     // Pattern parameters are dialog-only - no viewport modifier chords.
     ToolModifiers { tool: "solid.pattern.path", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -632,6 +633,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// 3-2-1 scan datum alignment for a point cloud or mesh occurrence(s).
             ScanAlign(Box<crate::dialogs_scan_align::ScanAlignForm>),
+            /// Where a saved surface's pattern lies on its part, in the Render workspace (#45633).
+            SurfacePlace(Box<crate::dialogs_surface_place::SurfacePlaceForm>),
             /// Remove bodies from here on in the timeline.
             Remove,
             /// Pattern bodies along a path of sketch curves. Orientation and Flip are kept in
@@ -2061,6 +2064,7 @@ impl Dialog {
                 d
             }
             "scan.align" => crate::dialogs_scan_align::start(s),
+            crate::dialogs_surface_place::COMMAND => return crate::dialogs_surface_place::start(app, None).ok(),
             "solid.remove" => Dialog::new(Kind::Remove, vec![SelInput::new("Bodies", selection::BODY_OR_FEATURE, true)]),
             "solid.pattern.path" => Dialog::new(
                 Kind::PathPattern {
@@ -2605,7 +2609,7 @@ impl Dialog {
             // Align Scan is left out: one line or point is none of its datums, and would stay beside
             // the plane or axis picked next. Loft's sections never take a sketch's own origin.
             let not_taken = match (&d.kind, selected) {
-                (Kind::ScanAlign(_), _) => true,
+                (Kind::ScanAlign(_) | Kind::SurfacePlace(_), _) => true,
                 (Kind::Loft { .. }, Sel::ExternalSketchPoint { id, .. }) => id == "origin",
                 _ => false,
             };
@@ -3024,6 +3028,7 @@ impl Dialog {
                 | Kind::DeleteFaces { .. }
                 | Kind::Align { .. }
                 | Kind::ScanAlign(_)
+                | Kind::SurfacePlace(_)
                 | Kind::Remove
                 | Kind::PathPattern { .. }
                 | Kind::Pipe { .. }
@@ -3579,6 +3584,9 @@ impl Dialog {
             }
             let r = section::reference(s, &item)?;
             return (placement.target == 0 || matches!(r, section::Reference::Point(_))).then_some(item);
+        }
+        if crate::dialogs_surface_place::skips(s, self, h) {
+            return None;
         }
         // A centreline of the Frame Member being made is picked for Remove Tube, never into an
         // input (`dialogs_frame::click_tube`).
@@ -6104,6 +6112,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::DeleteFaces { .. } => "DELETE FACE",
         Kind::Align { .. } => "ALIGN",
         Kind::ScanAlign(_) => "scan_align.title",
+        Kind::SurfacePlace(_) => "render.surface_place.title",
         Kind::BoundaryFill { .. } => "BOUNDARY FILL",
         Kind::Remove => "REMOVE",
         Kind::ChatContext => "PICK CONTEXT",
@@ -13293,6 +13302,10 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
         // Uncover the original part while its From direction (or a new target under the moved part) is being picked.
         return Ok(Vec::new());
     }
+    if matches!(d.kind, Kind::SurfacePlace(_)) {
+        // The live picture, the outline and the handles show it (`dialogs_surface_place`): no body changes.
+        return Ok(Vec::new());
+    }
     if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some()) {
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
@@ -14610,6 +14623,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::Align { .. } => crate::dialogs_align::command(app, d)?,
         Kind::ScanAlign(form) => crate::dialogs_scan_align::command(app, d, form)?,
+        Kind::SurfacePlace(form) => crate::dialogs_surface_place::command(app, d, form)?,
         Kind::Remove => {
             need(0, "bodies")?;
             let mut p = json!({});

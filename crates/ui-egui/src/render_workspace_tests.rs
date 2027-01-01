@@ -1,6 +1,7 @@
 use super::*;
 use crate::scenario::Harness;
 use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use egui::Color32;
 use solidcraft_engine::Session;
 
@@ -17406,4 +17407,139 @@ fn render_workspace_decal_gpu_images_include_face_decals_only() {
     assert_eq!(crate::ref_images::decal_gpu_images(&h.app).len(), 1);
     h.app.run("browser.visibility", json!({"items": ["Box"], "visible": false})).unwrap();
     assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+}
+
+/// A cover 120 x 90 x 4 with a 20 mm hole at (80, 50) and an image of 30 x 60 mm on it in the shot
+/// `Cover`, seen from the top in the Render workspace.
+fn cover_with_an_image() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 120, "width": 90, "height": 4, "corner": [0, 0, 0], "body_name": "Cover"})).unwrap();
+    h.app.run("solid.cylinder", json!({"center": [80, 50, -1], "diameter": 20, "height": 10, "operation": "cut"})).unwrap();
+    let path = h.dir.join("stripes.png");
+    image::RgbaImage::from_fn(4, 4, |x, y| image::Rgba([if x == 0 { 40 } else { 220 }, if y == 0 { 40 } else { 200 }, 60, 255])).save(&path).unwrap();
+    h.app.run("render.scene", json!({})).unwrap();
+    h.app
+        .run(
+            "render.surface.import",
+            json!({"name": "Cover", "set": {"width": 64, "height": 64, "job": {"method": "gpu_path", "options": {}}},
+                "body_index": 0, "body_name": "Cover", "frame": {"origin": [0, 0, 4], "u": [30, 0, 0], "v": [0, 60, 0]},
+                "maps": {"base_color_srgb": {"path": path}},
+                "provenance": {"author": "Test", "source": "synthetic", "license": "CC0-1.0"}}),
+        )
+        .unwrap();
+    enter(&mut h.app, true).unwrap();
+    h.app.render_workspace.view.name = "Cover".into();
+    setups::load(&mut h.app);
+    h.app.render_workspace.view.live_paused = true;
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    h
+}
+
+/// #45633: the surface's own frame as saved: its origin, U and V.
+fn saved_frame(h: &Harness) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let frame = h.app.session.doc.render.setups["Cover"].surfaces.iter().next().unwrap().local_frame;
+    (frame.origin, frame.u, frame.v)
+}
+
+fn placing(h: &Harness) -> (Vec3, Vec3, Vec3) {
+    let (origin, u, v, _) = crate::dialogs_surface_place::shown(h.app.dialog.as_ref().unwrap()).expect("the placement is worked out");
+    (origin, u, v)
+}
+
+#[test]
+fn a_surface_is_placed_by_picks_and_handles_and_saved_in_one_undo_step() {
+    let mut h = cover_with_an_image();
+    let start = saved_frame(&h);
+    let (revision, undo) = (h.app.session.revision, h.app.session.undo.len());
+    h.app.start("render.surface.place");
+    h.settle();
+    assert!(crate::dialogs_surface_place::open(&h.app), "{:?}", h.app.status);
+    assert_eq!(placing(&h), (Vec3::new(0.0, 0.0, 4.0), Vec3::new(30.0, 0.0, 0.0), Vec3::new(0.0, 60.0, 0.0)));
+
+    // The hole's edge takes the origin to its centre, and two corners turn U onto the diagonal of
+    // 120 x 90, which runs along (0.8, 0.6).
+    h.step(&json!({"click": {"world": [80, 60, 4]}})).unwrap();
+    h.settle();
+    assert!(placing(&h).0.dist(Vec3::new(80.0, 50.0, 4.0)) < 1e-9, "the hole's centre: {:?}", placing(&h).0);
+    h.app.dialog.as_mut().unwrap().active = 1;
+    for corner in [[0, 0, 4], [120, 90, 4]] {
+        h.step(&json!({"click": {"world": corner}})).unwrap();
+        h.settle();
+    }
+    let (_, u, v) = placing(&h);
+    assert!(u.dist(Vec3::new(24.0, 18.0, 0.0)) < 1e-9 && v.dist(Vec3::new(-36.0, 48.0, 0.0)) < 1e-9, "{u:?} {v:?}");
+
+    // Pulling U's arrow back by a third writes its field, and V keeps its own.
+    let tip = h.at(&json!({"handle": "size:repeat_u"})).unwrap();
+    let (from, to) = (h.at(&json!({"world": [104, 68, 4]})).unwrap(), h.at(&json!({"world": [96, 62, 4]})).unwrap());
+    h.step(&json!({"drag": [tip, [tip[0] + to[0] - from[0], tip[1] + to[1] - from[1]]], "steps": 12})).unwrap();
+    h.settle();
+    let (_, u, v) = placing(&h);
+    assert!((u.len() - 20.0).abs() < 1.01 && (v.len() - 60.0).abs() < 1e-9, "{u:?} {v:?}");
+
+    // The ring turns it in round steps, counted from the picked direction.
+    let (marker, grip) = (h.at(&json!({"handle": "surface_place:position"})).unwrap(), h.at(&json!({"handle": "surface_place:rotate"})).unwrap());
+    let (dx, dy) = (grip[0] - marker[0], grip[1] - marker[1]);
+    h.step(&json!({"drag": [grip, [marker[0] + dy, marker[1] - dx]], "steps": 16})).unwrap();
+    h.settle();
+    let turned = crate::dialogs_surface_place::turned(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!((turned - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{turned}");
+    let (_, u, _) = placing(&h);
+    assert!(u.normalized().unwrap().dist(Vec3::new(-0.6, 0.8, 0.0)) < 1e-9, "{u:?}");
+
+    // Nothing was saved until now, and OK saves it all at once.
+    assert_eq!((saved_frame(&h), h.app.session.revision, h.app.session.undo.len()), (start, revision, undo));
+    let shown = placing(&h);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let (origin, u, v) = saved_frame(&h);
+    for (had, now) in [(shown.0, origin), (shown.1, u), (shown.2, v)] {
+        assert!(had.dist(Vec3::new(now[0], now[1], now[2])) < 1e-9, "{had:?} {now:?}");
+    }
+    assert_eq!(h.app.render_workspace.view.draft.surfaces, h.app.session.doc.render.setups["Cover"].surfaces, "the open shot shows it");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(saved_frame(&h), start);
+}
+
+#[test]
+fn cancelling_a_surface_placement_leaves_everything_and_a_useless_pick_says_why() {
+    let mut h = cover_with_an_image();
+    let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    h.app.start("render.surface.place");
+    h.settle();
+    let error = |h: &Harness| {
+        let form = crate::dialogs_surface_place::form(h.app.dialog.as_ref().unwrap()).unwrap();
+        form.refusal().map(str::to_string)
+    };
+    assert_eq!(error(&h), None);
+    // An edge that runs down through the cover has no direction in the plane of its top.
+    let upright = solidcraft_engine::Sel::Edge { body: "Cover".into(), index: 0, point: Vec3::new(0.0, 0.0, 2.0) };
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![upright];
+    h.settle();
+    assert!(error(&h).unwrap().contains("square to the mapping plane"), "{:?}", error(&h));
+    h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+    // The marker is dragged onto the cover, and its place follows the pointer.
+    let marker = h.at(&json!({"handle": "surface_place:position"})).unwrap();
+    let to = h.at(&json!({"world": [30, 40, 4]})).unwrap();
+    h.step(&json!({"drag": [marker, to], "steps": 12})).unwrap();
+    h.settle();
+    assert!(placing(&h).0.dist(Vec3::new(30.0, 40.0, 4.0)) < 1.0, "{:?}", placing(&h).0);
+    // With the proportions kept, one repeat takes the other along: 30 x 60 is 10 x 20.
+    crate::dialogs_surface_place::type_repeat(h.app.dialog.as_mut().unwrap(), "10 mm");
+    h.settle();
+    let (_, u, v) = placing(&h);
+    assert!((u.len() - 10.0).abs() < 1e-9 && (v.len() - 20.0).abs() < 1e-9, "{u:?} {v:?}");
+    h.frame_with(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (before, undo));
 }

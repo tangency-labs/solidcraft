@@ -8303,7 +8303,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
             .collect();
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    crate::render_workspace::active(app).hash(&mut h);
+    (crate::render_workspace::active(app), crate::dialogs_surface_place::open(app)).hash(&mut h);
     pos.x.to_bits().hash(&mut h);
     pos.y.to_bits().hash(&mut h);
     for v in [app.cam.yaw, app.cam.pitch, app.cam.roll, app.cam.distance, app.cam.target.x, app.cam.target.y, app.cam.target.z] {
@@ -9333,7 +9333,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if bestf.is_none() {
         bestf = bestd;
     }
-    if crate::render_workspace::active(app) {
+    // Render picks faces alone; a surface being placed also takes the model's edges and corners.
+    if crate::render_workspace::active(app) && !crate::dialogs_surface_place::open(app) {
         return Some(if all { faces.sorted().into_iter().map(|(_, hit)| hit).collect() } else { bestf.into_iter().map(|(_, hit)| hit).collect() });
     }
     // The cut cap, where a plane crosses a body, found independently of the faces: a face within

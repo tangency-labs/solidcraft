@@ -95,8 +95,7 @@ pub(super) fn import(s: &mut Session, params: &Value) -> Result<Value> {
     }
     let world = s.world_state()?;
     let computed = world.bodies.iter().find(|body| body.name == input.body_name).ok_or_else(|| bad(command, "surface world body disappeared"))?;
-    let inverse = solidcraft_doc::mat_inverse(&computed.source_transform).ok_or_else(|| bad(command, "surface placement is not invertible"))?;
-    let local_frame = super::surface_bindings::transform(frame, &inverse, command)?;
+    let local_frame = super::surface_bindings::on_part(frame, &computed.source_transform, command)?;
     let provenance = TextureProvenance { author: input.provenance.author, source: input.provenance.source, license: input.provenance.license };
     let mut settings = (*s.doc.render).clone();
     let source = EmbeddedSurfaceSource {

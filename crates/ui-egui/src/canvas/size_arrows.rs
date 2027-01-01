@@ -10,7 +10,8 @@
 //! be pulled. An arrow whose tip would lie on another one starts further out on its own line, so
 //! each can be taken where many stand close together ([`stands`]).
 //!
-//! The Hole window's sizes are pulled with the same arrows ([`hole`]).
+//! The Hole window's sizes are pulled with the same arrows ([`hole`]), and so are the two repeats of
+//! a surface being placed (#45633).
 
 use cad_values::Vec3;
 use egui::{Id, Pos2};
@@ -76,6 +77,8 @@ const HANDLES: &[(&str, &str)] = &[
     ("cb_diameter", "size:cb_diameter"),
     ("cb_depth", "size:cb_depth"),
     ("cs_diameter", "size:cs_diameter"),
+    (crate::dialogs_surface_place::REPEAT_U, "size:repeat_u"),
+    (crate::dialogs_surface_place::REPEAT_V, "size:repeat_v"),
 ];
 
 fn handle_name(key: &str) -> &'static str {
@@ -94,7 +97,7 @@ fn arrow_id(key: &str) -> Id {
 /// A click on an arrow is the view's (`view` is its response), which picks what lies under it: only
 /// a pull is the arrow's. egui gives no click to what is under a widget that takes drags.
 pub(crate) fn pass_click(app: &SolveApp, view: &mut egui::Response) {
-    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. } | Kind::Hole { .. })) {
+    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. } | Kind::Hole { .. } | Kind::SurfacePlace(_))) {
         return;
     }
     let Some(id) = view.ctx.drag_stopped_id() else { return };

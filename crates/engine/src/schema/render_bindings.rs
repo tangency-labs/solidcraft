@@ -194,6 +194,128 @@ pub struct SurfaceUnbindParams {
     pub set: Value,
 }
 
+/// What a pattern keeps its place in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceSpace {
+    /// The part: the pattern follows it when it is moved or turned.
+    Part,
+    /// The design: the pattern stays where it is, and the part moves through it.
+    Design,
+}
+
+/// A point of the model or a picked place, as [x, y, z] in the design's mm.
+fn point_json() -> Value {
+    serde_json::json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3})
+}
+fn pick_json(key: &str, what: &str) -> Value {
+    let mut point = point_json();
+    point["description"] = Value::String(what.into());
+    serde_json::json!({"type": "object", "properties": {key: point}, "required": [key], "additionalProperties": false})
+}
+fn place_origin_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "Where the pattern starts. Default: where it starts now.",
+        "anyOf": [
+            point_json(),
+            pick_json("vertex", "A point at a corner of the model."),
+            pick_json("edge", "A point on a round edge: its centre is taken."),
+            pick_json("face", "A point on a flat face, taken itself, or on the wall of a round hole, whose axis is taken."),
+            {"type": "null"}
+        ]
+    })
+}
+fn place_plane_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The plane the pattern is laid in: a plane of the design, or that of a flat face. Default: the one it lies in now.",
+        "anyOf": [
+            {"description": "`xy`, `yz` or `zx`, or a construction plane by its name or id.", "type": "string"},
+            pick_json("face", "A point on a flat face, looked at from outside the body."),
+            {"type": "null"}
+        ]
+    })
+}
+fn place_direction_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "What the pattern's U runs along, laid into the plane. One that is square to the plane is refused. Default: the way U runs now.",
+        "anyOf": [
+            {"description": "X, Y or Z, with - before it for the other way, or a construction axis by its name or id.", "type": "string"},
+            pick_json("edge", "A point on a straight edge."),
+            pick_json("vector", "A direction."),
+            {"type": "object", "properties": {"from": point_json(), "to": point_json()}, "required": ["from", "to"], "additionalProperties": false},
+            {"type": "null"}
+        ]
+    })
+}
+
+/// Place the pattern of a body's saved surface maps by the model: its origin on a point or a hole,
+/// a side along an edge, turned, mirrored, and its repeat in mm. In one undo step; what is left
+/// out stays as it is. Only this body in this setup changes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SurfacePlaceParams {
+    /// The saved render setup.
+    pub name: String,
+    #[schemars(schema_with = "target_schema")]
+    pub target: RenderBodyTarget,
+    #[serde(default)]
+    #[schemars(schema_with = "place_origin_schema")]
+    pub origin: Option<Value>,
+    #[serde(default)]
+    #[schemars(schema_with = "place_plane_schema")]
+    pub plane: Option<Value>,
+    #[serde(default)]
+    #[schemars(schema_with = "place_direction_schema")]
+    pub direction: Option<Value>,
+    /// How far U is turned from `direction`, or from the way it runs now, in radians,
+    /// anticlockwise seen from the side the pattern is laid on.
+    #[serde(default)]
+    pub turn_rad: f64,
+    /// The size of one repeat along U and along V, in mm: 0.001 to 1000000 each. Default: as now.
+    #[serde(default)]
+    pub repeat_mm: Option<[f64; 2]>,
+    /// Whether the pattern is mirrored: V runs clockwise from U. Default: as now.
+    #[serde(default)]
+    pub mirrored: Option<bool>,
+    /// What the pattern keeps its place in. Default: as now.
+    #[serde(default)]
+    pub space: Option<PlaceSpace>,
+    /// Give the frame without changing the design.
+    #[serde(default)]
+    pub preview: bool,
+}
+
+/// One repeat of a pattern, in the design's mm.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct PlacedFrame {
+    pub origin: [f64; 3],
+    /// From the origin along one whole repeat.
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+    /// The side the pattern is laid on, of length 1.
+    pub normal: [f64; 3],
+    /// The lengths of `u` and `v`.
+    pub repeat_mm: [f64; 2],
+    pub mirrored: bool,
+    pub space: PlaceSpace,
+}
+
+/// What `render.surface.place` returns.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct SurfacePlaced {
+    /// The render setup.
+    pub name: String,
+    /// Whether nothing was changed.
+    pub preview: bool,
+    /// The setup as saved; none for a preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Value>,
+    pub frame: PlacedFrame,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Bind a body of a render setup to optical numbers (glass, tinted media, subsurface
 /// scattering), for the CPU or GPU renderer, in one undo step. The design's geometry and engineering
 /// materials don't change. The setup may render on the CPU or GPU.

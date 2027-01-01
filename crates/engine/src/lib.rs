@@ -132,6 +132,7 @@ pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;
 pub use cmd::normalize_command_id;
 pub use cmd::parameter_completions;
+pub use cmd::render::surface_place::{body_target as render_body_target, preview_place as preview_surface_place, target_body as render_target_body};
 pub use cmd::resolve_design_links;
 pub use cmd::save_all_failure;
 pub use cmd::save_all_skip_reason;

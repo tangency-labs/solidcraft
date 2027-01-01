@@ -30,6 +30,33 @@ The temporary ordinal/name pair is checked once, its semantic identity is captur
 
 The existing Render library adds Save maps to this setup and saved-binding inspection/removal. The older temporary-map action stays separate. No alternate UI shell, new artwork or runtime Python dependency is introduced.
 
+## Placing a saved surface on its part
+
+**Place on Part** (`render.surface.place`), beside a saved surface in the Render workspace, moves
+the pattern of one body in one shot. Its origin goes to a corner, the center of a round edge or hole,
+or a point on a face; its U is laid along a straight edge, an axis or two corners, and turned from
+there; its two repeats are lengths. The live picture, the outline of one repeat and the handles show
+it before OK, Cancel leaves everything as it was, and OK is one undo step. The maps, their hashes,
+the other bodies and the other shots don't change.
+
+The picks are read from the exact model. One that gives no place or direction (a straight edge as the
+origin, a line square to the mapping plane, twice the same point) is refused and says why.
+
+`local_frame` of the surface is the one place where the result is saved: `origin`, and `u` and `v`
+along one whole repeat each, in mm. Two more keys are saved only when set: `mirrored`, when `v` runs
+clockwise from `u` seen from the side the pattern was laid on, and `space: "design"`, for a pattern
+that stays in the design while its part moves. Without them it is not mirrored and follows its part,
+as in every older design. Export writes one kept in the design where it lies on the part then.
+
+```json
+{
+  "name": "Product shot",
+  "target": {"definition": "Cover", "feature": 12, "component": 0, "occurrence_path": []},
+  "plane": {"face": [30, 20, 4]}, "origin": {"edge": [96, 50, 4]},
+  "direction": {"from": [0, 0, 4], "to": [120, 90, 4]}, "repeat_mm": [10, 20]
+}
+```
+
 ## Imported wood and other opaque surface images
 
 The Surfaces panel can import a local color image, choose its physical U/V repeat
