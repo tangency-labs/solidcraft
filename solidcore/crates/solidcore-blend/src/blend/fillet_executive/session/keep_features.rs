@@ -573,6 +573,32 @@ struct Feature {
     opens: Option<(Point3, Vec3, Vec3)>,
     /// The mouth of a hole in a boss's top, which goes on up through a round over the boss.
     mouth: bool,
+    /// Not the fork's: for one mouth of a hole that opens in two or more of the faces the rounds
+    /// roll on, which hole (its place among those found): its mouths share their creases
+    /// ([`share_creases`]).
+    passage: Option<usize>,
+}
+
+/// Gives each mouth of a hole that opens in two or more of the faces the rounds roll on the creases
+/// of its other mouths too.
+///
+/// A round that covers every mouth and crosses the hole behind them meets walls of each: in a
+/// slot across a sharp edge, its ceiling, which only the upper mouth touches, and its end, which
+/// only the lower one does. The round's piece over the hole is bounded by both, so by the creases
+/// of no mouth alone, and it stayed and filled the hole (solidcraft#45982).
+///
+/// Pinned by `a_slot_behind_a_blend_over_both_its_mouths_stays_open`.
+fn share_creases(features: &mut [Feature], passages: usize) {
+    for passage in 0..passages {
+        let all: Vec<Curve> = features
+            .iter()
+            .filter(|f| f.passage == Some(passage))
+            .flat_map(|f| f.creases.iter().cloned())
+            .collect();
+        for feature in features.iter_mut().filter(|f| f.passage == Some(passage)) {
+            feature.creases.clone_from(&all);
+        }
+    }
 }
 
 impl Feature {
@@ -2026,6 +2052,12 @@ impl FilletSession<'_> {
             }
         }
         let mut features: Vec<Feature> = Vec::new();
+        // not the fork's: the holes that open in two or more of the faces the rounds roll on, each
+        // by its faces. Looked for only where two of those faces have a footprint in them
+        let mut passages: Vec<BTreeSet<FaceId>> = Vec::new();
+        let in_two_faces = sites
+            .first()
+            .is_some_and(|first| sites.iter().any(|s| s.support != first.support));
         let mut next_site = 0;
         while let Some(site) = sites.get(next_site).cloned() {
             next_site += 1;
@@ -2062,6 +2094,23 @@ impl FilletSession<'_> {
             let boss = concave != 0;
             let continued = boss != fills;
             let mut opens = None;
+            let mut passage = None;
+            if !boss && !fills && in_two_faces {
+                if let Some(&first) = walls.first() {
+                    passage = passages.iter().position(|p| p.contains(&first));
+                    if passage.is_none() {
+                        if let Some(faces) = crate::blend::band_islands::passage(
+                            k,
+                            self.objects.target,
+                            first,
+                            &rolled_on,
+                        )? {
+                            passage = Some(passages.len());
+                            passages.push(faces);
+                        }
+                    }
+                }
+            }
             if fills {
                 if smooth_rim(k, self.objects.target, &rim)? {
                     continue;
@@ -2150,6 +2199,7 @@ impl FilletSession<'_> {
                     upright_by_angle: false,
                     opens,
                     mouth: false,
+                    passage,
                 });
                 continue;
             }
@@ -2180,6 +2230,7 @@ impl FilletSession<'_> {
                     upright_by_angle: false,
                     opens: None,
                     mouth: false,
+                    passage: None,
                 });
                 continue;
             }
@@ -2259,6 +2310,7 @@ impl FilletSession<'_> {
                 upright_by_angle: most <= ang_tol,
                 opens: fills.then_some(stands_on.unwrap_or((at, up, onward))),
                 mouth: stands_on.is_some(),
+                passage: None,
             });
         }
         if !openings.is_empty() {
@@ -2524,10 +2576,11 @@ impl FilletSession<'_> {
                 delete(k, sheet, wall)?;
             }
         }
-        let kept: Vec<Feature> = features
+        let mut kept: Vec<Feature> = features
             .into_iter()
             .filter(|feature| !feature.creases.is_empty())
             .collect();
+        share_creases(&mut kept, passages.len());
         if kept.is_empty() {
             return Ok(false);
         }
