@@ -1,0 +1,1 @@
+offset: a shell is built again where a smooth edge, such as a dome's split, runs along the wall of a hole that breaks out (after #46038)
