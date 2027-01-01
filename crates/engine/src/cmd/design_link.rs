@@ -146,9 +146,27 @@ pub(super) fn same_link_target(design: Option<&str>, a: &Path, b: &Path) -> bool
     matches!((real(a), real(b)), (Some(p), Some(q)) if p == q)
 }
 
+/// Whether the disk may be asked about `file` under the folder limit of the caller, if there is one:
+/// not where that leads to a network share the limit doesn't include.
+pub(super) fn may_be_asked(file: &Path) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        !solidcraft_io::vfs::leaves_the_scope_by_a_share(&file.to_string_lossy())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = file;
+        true
+    }
+}
+
 /// The place `file` really is, every link in its path followed (`None`: it cannot be resolved, as
-/// for a missing file, or on the web, which has no such links).
+/// for a missing file, or on the web, which has no such links; nor is it asked where [`may_be_asked`]
+/// says no).
 pub(super) fn real_file(file: &Path) -> Option<PathBuf> {
+    if !may_be_asked(file) {
+        return None;
+    }
     let real = std::fs::canonicalize(file).ok()?;
     // Windows answers in the verbatim form, which never compares equal to the design's folder or
     // a typed path (#25574). Paths on other systems never start with its prefix.
