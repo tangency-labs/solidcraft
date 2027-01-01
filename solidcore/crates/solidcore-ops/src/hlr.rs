@@ -472,32 +472,59 @@ pub fn silhouettes_on(
     opts: &Options,
     workers: &dyn Workers,
 ) -> Result<Vec<Silhouette>, HlrError> {
-    Ok(
-        k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), opts, workers)?
-            .into_iter()
-            .map(|s| Silhouette {
-                face: s.face,
-                geometry: s.geometry.iter().map(record_seg2).collect(),
-                accuracy: accuracy(s.accuracy),
-                points: s.points,
-                exact: s.spline.map(|sp| {
-                    let polynomial = sp.homogeneous.iter().all(|h| h[3] == 1.);
-                    let curve = if polynomial {
-                        Curve::Spline {
-                            knots: sp.knots,
-                            points: sp.homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect(),
-                        }
-                    } else {
-                        Curve::RationalSpline {
-                            knots: sp.knots,
-                            homogeneous: sp.homogeneous,
-                        }
-                    };
-                    (curve, sp.range, sp.ends.map(Vec3::from))
-                }),
-            })
-            .collect(),
+    k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), opts, workers).map(recorded)
+}
+
+/// [`silhouettes_on`] for face `face` alone, with the faces on its surface
+/// ([`k::face_silhouettes_on`]).
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn face_silhouettes_on(
+    def: &Prepared,
+    face: usize,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
+) -> Result<Vec<Silhouette>, HlrError> {
+    k::face_silhouettes_on(
+        def,
+        face,
+        &kernel_placement(p),
+        &kernel_view(view),
+        opts,
+        workers,
     )
+    .map(recorded)
+}
+
+/// The kernel's silhouettes in the record's curves and segments.
+fn recorded(silhouettes: Vec<k::Silhouette>) -> Vec<Silhouette> {
+    silhouettes
+        .into_iter()
+        .map(|s| Silhouette {
+            face: s.face,
+            geometry: s.geometry.iter().map(record_seg2).collect(),
+            accuracy: accuracy(s.accuracy),
+            points: s.points,
+            exact: s.spline.map(|sp| {
+                let polynomial = sp.homogeneous.iter().all(|h| h[3] == 1.);
+                let curve = if polynomial {
+                    Curve::Spline {
+                        knots: sp.knots,
+                        points: sp.homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect(),
+                    }
+                } else {
+                    Curve::RationalSpline {
+                        knots: sp.knots,
+                        homogeneous: sp.homogeneous,
+                    }
+                };
+                (curve, sp.range, sp.ends.map(Vec3::from))
+            }),
+        })
+        .collect()
 }
 
 #[cfg(test)]

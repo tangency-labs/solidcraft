@@ -1,1 +1,0 @@
-sketch: a rounded corner's wall projected along its axis is its arc, not a full circle (#43421)

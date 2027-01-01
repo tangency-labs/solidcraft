@@ -32,6 +32,8 @@ solidcraft-profile = { workspace = true }
 solidcore-cadir = { workspace = true, optional = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# A FreeCAD object's label, read from its element of Document.xml.
+quick-xml = { workspace = true }
 # cadmpeg (Apache-2.0, pure Rust; native and browser builds): the concrete codecs decode and encode
 # the files, and the model is read into records through solidcore-cadir.
 # Pinned: its IR and codec APIs change between minor versions. Only the open formats and Creo are
