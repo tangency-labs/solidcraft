@@ -13,12 +13,17 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 use cad_geom::det::DetMath;
+use cad_geom::profile_rounds::{ShortLine, line_short_of_its_rounds};
 use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 
 use cad_values::Seg2;
 use cad_values::Vec2;
 use solidcraft_math::prelude::*;
+
+/// How much shorter than its bends need a contour's line may be: a size rounded to a few decimals
+/// may fall short by up to a micrometre, as an edge flange beside another bend may (#28156).
+const LINE_ROOM_TOL: f64 = 1e-3;
 
 /// Why a contour profile has no surfaces at the depth asked: an application words it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +71,25 @@ pub fn offset_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smo
 /// A [`ContourRefusal`] naming why the shifted profile does not hold together.
 pub fn offset_closed_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth: f64) -> Result<Vec<Seg2>, ContourRefusal> {
     offset_profile(segs, depth, thickness, flip, smooth, true)
+}
+
+/// The first line of a contour flange's drawn profile `segs` that is too short for the bends at its
+/// ends, which would run through each other; `None` where every line has room. The profile lies
+/// `depth` into the sheet, `thickness` thick, its material on the right of the travel or on the left
+/// when `flip`, as [`offset_contour`] takes it, and every corner between two lines that turns by
+/// more than `smooth` radians is a bend of inside radius `radius`.
+///
+/// A bend takes `rho·tan(turn / 2)` off each drawn line beside it, `rho` its radius at the profile's
+/// depth: `radius + depth` where the profile turns away from the material, which then lies outside
+/// the bend's inner face, and `radius + thickness - depth` where it turns toward it. A line at the
+/// profile's free end has one bend. A tangent arc takes nothing off the line beside it, and a sharp
+/// corner at an arc has no bend to count: a contour flange refuses it.
+#[must_use]
+pub fn contour_line_too_short(segs: &[Seg2], depth: f64, thickness: f64, radius: f64, flip: bool, smooth: f64) -> Option<ShortLine> {
+    let (away, toward) = (radius + depth, radius + thickness - depth);
+    // The material on the right of the travel, a left turn is away from it.
+    let radii = if flip { [toward, away] } else { [away, toward] };
+    line_short_of_its_rounds(segs, radii, smooth, LINE_ROOM_TOL)
 }
 
 /// [`offset_contour`] for an open profile, [`offset_closed_contour`] for a `closed` one.
@@ -310,6 +334,47 @@ mod tests {
         let thin = [Seg2::Arc { center: Vec2::ZERO, radius: 1.5, start: 0.0, sweep: -PI / 2.0 }];
         assert_eq!(offset_contour(&thin, 0.4, 2.0, false, SMOOTH), Err(ContourRefusal::RadiusTooSmall));
         assert_eq!(offset_contour(&[], 1.0, 2.0, false, SMOOTH), Err(ContourRefusal::ZeroLength));
+    }
+
+    /// Lines (0, 20) (0, 0) (m, 0) (m, ∓20) under T 1.5, R 2.5, right angles, so a bend takes its
+    /// radius at the profile's depth off each line. Material on the right: the first corner turns
+    /// left, away from it (2.5 + depth), and the second right in the Z (4 - depth), left in the U.
+    /// The other way round in the flipped ones.
+    #[test]
+    fn a_contour_line_needs_the_length_its_bends_take_at_the_profiles_depth() {
+        let short = |m: f64, end: f64, depth: f64, flip: bool| {
+            let p = [Vec2::new(0.0, 20.0), Vec2::ZERO, Vec2::new(m, 0.0), Vec2::new(m, end)];
+            let segs: Vec<Seg2> = p.windows(2).map(|p| Seg2::Line { a: p[0], b: p[1] }).collect();
+            contour_line_too_short(&segs, depth, 1.5, 2.5, flip, SMOOTH)
+        };
+        for (end, depth, flip, need) in [
+            (-20.0, 0.0, false, 6.5),
+            (-20.0, 0.75, false, 6.5),
+            (-20.0, 1.5, true, 6.5),
+            (20.0, 0.0, false, 5.0),
+            (20.0, 0.75, false, 6.5),
+            (20.0, 1.5, false, 8.0),
+            (20.0, 0.0, true, 8.0),
+            (20.0, 1.5, true, 5.0),
+        ] {
+            assert_eq!(short(need, end, depth, flip), None, "{end} {depth} {flip}");
+            let found = short(need - 0.1, end, depth, flip).unwrap();
+            assert!(found.at == 1 && (found.length - (need - 0.1)).abs() < 1e-12 && (found.needed - need).abs() < 1e-12, "{found:?}");
+        }
+    }
+
+    /// A quarter turn of radius 8 runs on into a line 0.5 long: no bend, nothing taken. A bend at
+    /// the line's other end, turning right toward the material, takes 2.5 + 1.5 = 4 of it.
+    #[test]
+    fn a_tangent_arc_takes_nothing_off_the_contour_line_beside_it() {
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 8.0), radius: 8.0, start: -PI / 2.0, sweep: PI / 2.0 };
+        let on = |m: f64| Seg2::Line { a: Vec2::new(8.0, 8.0), b: Vec2::new(8.0, 8.0 + m) };
+        let last = |m: f64| Seg2::Line { a: Vec2::new(8.0, 8.0 + m), b: Vec2::new(28.0, 8.0 + m) };
+        let short = |segs: &[Seg2]| contour_line_too_short(segs, 0.0, 1.5, 2.5, false, SMOOTH);
+        assert_eq!(short(&[arc, on(0.5)]), None);
+        assert_eq!(short(&[arc, on(4.0), last(4.0)]), None);
+        let found = short(&[arc, on(3.5), last(3.5)]).unwrap();
+        assert!(found.at == 1 && (found.needed - 4.0).abs() < 1e-12, "{found:?}");
     }
 
     /// With the sheet inside a drawn R2 arc, its other face reaches the axis at thickness 2

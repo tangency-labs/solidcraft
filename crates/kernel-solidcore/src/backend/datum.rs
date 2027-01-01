@@ -106,6 +106,13 @@ impl Datums for Solidcore {
         plane_of("plane_through_points", od::plane_through_points(arr(a), arr(b), arr(c)))
     }
 
+    fn plane_nearest_points(&self, points: &[Vec3]) -> Result<(Plane, f64, f64), DatumRefused> {
+        const WHAT: &str = "plane_nearest_points";
+        let pts: Vec<[f64; 3]> = points.iter().map(|p| arr(*p)).collect();
+        let (plane, rms, largest) = od::plane_nearest_points(&pts).map_err(|e| err(WHAT, e))?;
+        Ok((of_plane(WHAT, plane)?, rms, largest))
+    }
+
     fn plane_through_line_and_point(&self, l: Line, p: Vec3) -> Result<Plane, DatumRefused> {
         plane_of("plane_through_line_and_point", od::plane_through_line_and_point(&line(l), arr(p)))
     }
@@ -146,6 +153,19 @@ impl Datums for Solidcore {
 
     fn facing_point(&self, s: FaceSurface, at: Vec3, towards: Vec3, angle: f64) -> Result<Vec3, DatumRefused> {
         od::facing_point(&analytic(s), arr(at), arr(towards), angle).map(vec3).map_err(|e| err("facing_point", e))
+    }
+
+    fn shared_tangent(
+        &self,
+        a: FaceSurface,
+        at_a: Vec3,
+        b: FaceSurface,
+        at_b: Vec3,
+        sides: Option<[bool; 2]>,
+    ) -> Result<([Vec3; 2], [bool; 2]), DatumRefused> {
+        od::shared_tangent(&analytic(a), arr(at_a), &analytic(b), arr(at_b), sides)
+            .map(|(at, taken)| (at.map(vec3), taken))
+            .map_err(|e| err("shared_tangent", e))
     }
 
     fn surface_axis(&self, s: FaceSurface) -> Result<Line, DatumRefused> {

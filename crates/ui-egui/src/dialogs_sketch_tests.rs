@@ -153,7 +153,7 @@ form_case!(
     ]
 );
 form_case!(circular_pattern, "sketch.pattern.circular", ["Quantity", "Total angle", "Alignment"]);
-form_case!(fillet, "sketch.fillet", ["Radius"]);
+form_case!(fillet, "sketch.fillet", ["Radius", "Continuity"]);
 form_case!(chamfer_equal, "sketch.chamfer.equal_distance", ["Chamfer Type", "Distance"]);
 form_case!(chamfer_two, "sketch.chamfer.two_distance", ["Chamfer Type", "Distance 1", "Distance 2"]);
 form_case!(chamfer_angle, "sketch.chamfer.distance_angle", ["Chamfer Type", "Distance 1", "Angle"]);
@@ -1830,4 +1830,28 @@ fn include_3d_picks_and_includes_other_sketch_points_in_3d() {
         hits_after.iter().any(|hit| matches!(hit, crate::viewport::Hit::SketchPoint3d { sketch, id, .. } if *sketch == dst && *id == want_3d)),
         "included 3D point wire must be pickable under default preferences: {hits_after:?}"
     );
+}
+
+/// The notes about a copied curve's unit and an old curve's angles are that curve's: a new
+/// Equation Curve window that recalls the last values shows neither.
+#[test]
+fn a_new_equation_window_does_not_recall_the_edited_curves_notes() {
+    let mut h = fixture();
+    h.app.preferences.remember_dialog_values = true;
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    let Some(Kind::SketchModify(Mod::Equation { units, radians_trig, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+        panic!("no equation window")
+    };
+    *units = "in".into();
+    *radians_trig = true;
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    let Some(Kind::SketchModify(Mod::Equation { units, radians_trig, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+        panic!("no equation window")
+    };
+    assert_eq!((units.as_str(), *radians_trig), ("", false));
 }
