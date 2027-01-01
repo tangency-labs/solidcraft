@@ -6242,7 +6242,7 @@ fn a_chamfer_keeping_a_pad_s_foot_leaves_no_gap_behind_what_meets_its_side() {
         ([0., 3., 10.5], [6., 8., 1.5]),
     ];
     let (keep, past) = (EdgeOverflow::KeepEdges, EdgeOverflow::RollPast);
-    for (what, b, pick, overflows) in [
+    for (what, b, pick, overflows) in vec![
         (
             "a block on the plate at a pad",
             plate_with(plate, &[pad, ([16., 6., 5.], [6., 5., 7.])]),
