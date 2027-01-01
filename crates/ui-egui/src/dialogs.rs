@@ -16752,6 +16752,41 @@ fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::d
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
 }
 
+/// The face picks `faces` of feature `f`, on the body the feature takes: the one saved with it, or
+/// the piece split off that body since which holds the points. Found there by their saved names,
+/// else at their points. Another body can have a face of that name (a tool kept after it cut a
+/// pocket) or, in its own frame, at that point, and OK then moved the feature there (#44854): with
+/// the saved body gone there are no picks. A face that moved off its point gets one clear of its
+/// edges, as OK finds the face again by the point alone.
+fn saved_face_sels(s: &Session, f: &solidcraft_engine::doc::Feature, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
+    use solidcraft_engine::doc::naming;
+
+    let st = s.model.state();
+    let Some(saved) = f.kind.face_body() else {
+        // No body saved: wherever the face is found.
+        let one = |(i, p): (usize, &solidcraft_engine::doc::FacePick)| {
+            let named = f.face_names.get(i).and_then(|name| named_refill(s, None, name, p.0, false));
+            named.or_else(|| face_sel(s, p.0))
+        };
+        return faces.iter().enumerate().filter_map(one).collect();
+    };
+    let points: Vec<Vec3> = faces.iter().map(|p| p.0).collect();
+    let holds =
+        |b: &solidcraft_engine::doc::ModelBody| b.body.points_within_faces(&points, b.body.tolerance()).is_ok_and(|on| on.iter().all(|on| *on));
+    let named = st.body(saved);
+    let piece = || st.bodies.iter().find(|b| b.split_from.as_deref() == Some(saved) && holds(b));
+    let Some(source) = named.filter(|b| holds(b)).or_else(piece).or(named) else { return Vec::new() };
+    let frames = s.doc.body_frames_with_source(&st);
+    let shown = frames.iter().find(|(_, definition, ..)| definition == source.definition_name());
+    let shown = shown.map_or(source.name.as_str(), |(world, ..)| world.as_str());
+    let one = |(i, p): (usize, &solidcraft_engine::doc::FacePick)| {
+        let named = f.face_names.get(i).filter(|name| !name.is_empty());
+        let named = named.and_then(|name| naming::face_pick_on_body(&st, &source.name, name, p.0));
+        named.and_then(|(index, point)| world_sel(s, &st, source, index, point, false)).or_else(|| face_sel_on(s, Some(shown), p.0))
+    };
+    faces.iter().enumerate().filter_map(one).collect()
+}
+
 /// [`face_sel`] for a face a feature saved on `body`: when another body answers at the point (one
 /// touching it there, or lying on it), the face on `body` instead.
 pub(crate) fn saved_face_sel(s: &Session, body: Option<&str>, p: Vec3) -> Option<Sel> {
@@ -19801,7 +19836,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut d = start("face.delete")?;
             d.kind = Kind::DeleteFaces { heal: *heal };
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = faces.iter().filter_map(|p| face_sel(s, p.0)).collect();
+                inp.items = saved_face_sels(s, &f, faces);
             }
             if let Some(b) = body {
                 d.extra.insert("body".into(), json!(b));
