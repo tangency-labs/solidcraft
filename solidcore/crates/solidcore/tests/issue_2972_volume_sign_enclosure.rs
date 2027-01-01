@@ -504,7 +504,8 @@ fn solids_touching_along_an_edge_pair_their_sides() {
 #[test]
 fn a_g2_round_decides_around_its_volume() {
     // the default kernel and every fix: on both the round is a procedural blend (its
-    // definition) whose net is certified within a bound above 0, and it is read on its net
+    // definition) whose net is certified within a bound above 0; the sign reads it on its
+    // net, the enclosure on its definition (#13644)
     let v = 24000.0 - 40.0 * 9.0 * (1.0 - PI / 4.0);
     for (name, mut k) in [
         ("default", Kernel::default()),

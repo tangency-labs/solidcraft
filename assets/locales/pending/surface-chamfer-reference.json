@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.surface_chamfer_reference": "Reference surface",
+    "ui.surface_chamfer_reference_up": "Most upward"
+  },
+  "ar": {
+    "ui.surface_chamfer_reference": "السطح المرجعي",
+    "ui.surface_chamfer_reference_up": "الأكثر اتجاهًا إلى الأعلى"
+  },
+  "de": {
+    "ui.surface_chamfer_reference": "Referenzfläche",
+    "ui.surface_chamfer_reference_up": "Am weitesten nach oben"
+  },
+  "he": {
+    "ui.surface_chamfer_reference": "משטח ייחוס",
+    "ui.surface_chamfer_reference_up": "הפונה ביותר כלפי מעלה"
+  },
+  "ja": {
+    "ui.surface_chamfer_reference": "基準サーフェス",
+    "ui.surface_chamfer_reference_up": "最も上向き"
+  },
+  "ko": {
+    "ui.surface_chamfer_reference": "기준 곡면",
+    "ui.surface_chamfer_reference_up": "가장 위쪽을 향하는 면"
+  },
+  "vi": {
+    "ui.surface_chamfer_reference": "Bề mặt tham chiếu",
+    "ui.surface_chamfer_reference_up": "Hướng lên nhiều nhất"
+  },
+  "zh": {
+    "ui.surface_chamfer_reference": "参考曲面",
+    "ui.surface_chamfer_reference_up": "最朝上"
+  }
+}

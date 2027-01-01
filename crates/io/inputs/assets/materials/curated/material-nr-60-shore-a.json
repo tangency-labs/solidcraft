@@ -1,0 +1,82 @@
+{
+  "id": "material-nr-60-shore-a",
+  "look": "appearance-rubber-black",
+  "card": {
+    "schema_version": 2,
+    "designation": "NR 60 Shore A",
+    "family": "polymer",
+    "description": "Angst+Pfister compound NR 60.01-02 (natural rubber).\nRubber's stiffness depends on the strain; it is not one number. The card holds no stiffness.\nAngst+Pfister's sheet says the values were measured on standard test specimens, are not guaranteed, and are not for specifications.",
+    "designations": [
+      "NR 60.01-02"
+    ],
+    "sources": [
+      {
+        "id": "NEW-21",
+        "title": "Angst+Pfister, Technical Data Sheet \"NR 60.01-02\", 25.11.2025, Status: Released",
+        "kind": "public_reference",
+        "license": "Facts cited from Angst+Pfister's public page; the page is not copied or redistributed.",
+        "reference": "https://apsoparts.com/media/downloads/asset//std.lang.all/1-/02/NR_60_01-02.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1120
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Density nominal\" 1.12 ±0.05; no method printed"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_a",
+          "value": 60
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Hardness nominal\" 60.00 ±5; ASTM D 2240",
+          "method": "ASTM D 2240"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 20000000
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ISO 37; \"do not represent guaranteed property values\"",
+          "method": "ISO 37"
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 5
+        },
+        "source_id": "NEW-21",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; ISO 37; not guaranteed property values",
+          "method": "ISO 37"
+        }
+      }
+    ]
+  }
+}

@@ -815,8 +815,13 @@ fn a_chain_reached_from_its_b_side_keeps_each_values_dynamics() {
 #[test]
 fn hand_edited_dynamics_are_ignored_with_a_warning() {
     let mut s = hinge();
-    let bad =
-        solidcraft_doc::joints::JointDynamics { effort: Some(f64::NAN), velocity: Some(-1.0), damping: Some(f64::INFINITY), friction: Some(-2.0) };
+    let bad = solidcraft_doc::joints::JointDynamics {
+        effort: Some(f64::NAN),
+        velocity: Some(-1.0),
+        damping: Some(f64::INFINITY),
+        friction: Some(-2.0),
+        ..Default::default()
+    };
     if let Some(j) = s.doc_mut().assembly.joints.first_mut() {
         j.dynamics = vec![Some(bad); 5];
     }
@@ -846,7 +851,18 @@ pub(super) fn fan(kinds: &[&str]) -> Session {
 pub(super) fn link(s: &mut Session, a: &str, b: &str, ratio: f64, offset: f64) {
     let id = |s: &Session, n: &str| s.doc.assembly.joints.iter().find(|j| j.name == n).map_or(0, |j| j.id);
     let (a, b) = (id(s, a), id(s, b));
-    s.doc_mut().assembly.links.push(joints::MotionLink { a, ia: 0, b, ib: 0, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false });
+    s.doc_mut().assembly.links.push(joints::MotionLink {
+        a,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio,
+        offset,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+        offset_expr: None,
+    });
 }
 
 fn mimic_package(s: &Session) -> UrdfPackage {
@@ -976,6 +992,7 @@ fn a_driver_that_closes_a_loop_leaves_the_follower_free_and_warns() {
         coupling: None,
         lift: Vec::new(),
         carried_cam: false,
+        offset_expr: None,
     });
     let p = mimic_package(&s);
     assert!(!p.xml.contains("<mimic"), "{}", p.xml);
@@ -1232,9 +1249,9 @@ fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (cad_values::Vec3
     let mut out = [[0.0; 3]; 3];
     for (x, row) in out.iter_mut().enumerate() {
         for (y, cell) in row.iter_mut().enumerate() {
-            for a in 0..3 {
-                for b in 0..3 {
-                    *cell += r(x, a) * i.inertia[a][b] * r(y, b);
+            for (a, inertia) in i.inertia.iter().enumerate() {
+                for (b, about) in inertia.iter().enumerate() {
+                    *cell += r(x, a) * about * r(y, b);
                 }
             }
         }
@@ -1262,6 +1279,181 @@ fn each_placement_gets_the_override_in_its_own_frame() {
     let p = package(&s);
     assert_world_inertial(&p, &s, "B_1", [21.0, 0.0, 0.0], [1.0, 2.0, 3.0]);
     assert_world_inertial(&p, &s, "B_2", [0.0, 21.0, 0.0], [2.0, 1.0, 3.0]);
+}
+
+/// A leg 40 x 20 x 10 mm from the origin that collides as a sphere, given 3 kg with its centre at
+/// (5, 6, 7) and all six entries of its inertia.
+fn leg() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Leg", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Leg"}));
+    run(&mut s, "body.collision", json!({"body": "Leg", "shape": "sphere"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let given = json!({"component": "Leg", "mass": 3, "com": [5, 6, 7], "inertia": [0.02, 0.03, 0.04, 0.001, 0.002, 0.003]});
+    run(&mut s, "component.physical_override", given);
+    s
+}
+
+/// The mass override of the component `name`: mass, centre, inertia.
+fn override_of(s: &Session, name: &str) -> Option<(f64, [f64; 3], [f64; 6])> {
+    let o = s.doc.components.iter().find(|c| c.name == name).and_then(|c| c.physical_override)?;
+    Some((o.mass, o.com.unwrap(), o.inertia.unwrap()))
+}
+
+fn assert_override(s: &Session, name: &str, mass: f64, com: [f64; 3], inertia: [f64; 6]) {
+    let (m, c, i) = override_of(s, name).unwrap_or_else(|| panic!("{name} has no override"));
+    let near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+    assert!(m == mass && near(&c, &com) && near(&i, &inertia), "{name}: {m} {c:?} {i:?}, expected {mass} {com:?} {inertia:?}");
+}
+
+/// An opposite-hand part weighs what its source was given (#44912). In its own frame its centre and
+/// inertia are mirrored in the middle of the block, x = 20; in the world they are the mirror image
+/// of the source's. Its bodies collide as the source's do. Mirrored again it is the source, and
+/// Undo, Redo and a saved design keep it.
+#[test]
+fn an_opposite_hand_part_keeps_its_mass_override_mirrored() {
+    let mut s = leg();
+    let mirror = |s: &mut Session, part: &str| {
+        let plane = json!({"origin": [-50, 0, 0], "normal": [1, 0, 0]});
+        run(s, "component.mirror", json!({"components": [format!("{part}:1")], "plane": plane, "as": "opposite_hand"}));
+    };
+    mirror(&mut s, "Leg");
+    let mirrored = [0.02, 0.03, 0.04, -0.001, -0.002, 0.003];
+    assert_override(&s, "Leg (mirror)", 3.0, [35.0, 6.0, 7.0], mirrored);
+    assert_override(&s, "Leg", 3.0, [5.0, 6.0, 7.0], [0.02, 0.03, 0.04, 0.001, 0.002, 0.003]);
+    let p = package(&s);
+    // The centre 5 mm from the origin is 55 mm from the plane, and so is its image.
+    let (com, inertia) = world_inertial(&p, &s, "Leg__mirror_");
+    assert!((com - cad_values::Vec3::new(-105.0, 6.0, 7.0)).len() < 1e-9, "{com:?}");
+    assert_tensor(inertia, [[0.02, -0.001, -0.002], [-0.001, 0.03, 0.003], [-0.002, 0.003, 0.04]]);
+    let [CollisionGeom::Sphere { radius, .. }] = collisions_of(&p, "Leg__mirror_") else { panic!("{}", p.xml) };
+    assert!((radius - 20.0).abs() < 1e-9, "{radius}");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(override_of(&s, "Leg (mirror)"), None);
+    run(&mut s, "edit.redo", json!({}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&s, &reopened] {
+        assert_override(s, "Leg (mirror)", 3.0, [35.0, 6.0, 7.0], mirrored);
+        assert_eq!(collisions_of(&package(s), "Leg__mirror_").len(), 1);
+    }
+    mirror(&mut s, "Leg (mirror)");
+    assert_override(&s, "Leg (mirror) (mirror)", 3.0, [5.0, 6.0, 7.0], [0.02, 0.03, 0.04, 0.001, 0.002, 0.003]);
+}
+
+fn assert_tensor(is: [[f64; 3]; 3], expected: [[f64; 3]; 3]) {
+    assert!(is.iter().flatten().zip(expected.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{is:?}, expected {expected:?}");
+}
+
+/// The leg turned a quarter about z, (x, y, z) to (-y, x, z): its centre is at (-6, 5, 7), xx and yy
+/// change places, xy is -0.001, xz -0.003 and yz 0.002. The slanted plane x + y = 0 takes (x, y, z)
+/// to (-y, -x, z): the centre goes to (-5, 6, 7), xx and yy change back, xy stays and xz and yz
+/// change places with their sign. The new part is mirrored in y = 10 of its own frame.
+#[test]
+fn a_turned_part_mirrored_across_a_slanted_plane_has_the_mirrored_mass() {
+    let mut s = leg();
+    let id = s.doc.occurrences[0].id;
+    run(&mut s, "occurrence.move", json!({"occurrence": id, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+    let plane = json!({"origin": [0, 0, 0], "normal": [1, 1, 0]});
+    run(&mut s, "component.mirror", json!({"components": ["Leg:1"], "plane": plane, "as": "opposite_hand", "symmetry": "Y"}));
+    assert_override(&s, "Leg (mirror)", 3.0, [5.0, 14.0, 7.0], [0.02, 0.03, 0.04, -0.001, 0.002, -0.003]);
+    let p = package(&s);
+    let (com, inertia) = world_inertial(&p, &s, "Leg");
+    assert!((com - cad_values::Vec3::new(-6.0, 5.0, 7.0)).len() < 1e-9, "{com:?}");
+    assert_tensor(inertia, [[0.03, -0.001, -0.003], [-0.001, 0.02, 0.002], [-0.003, 0.002, 0.04]]);
+    let (com, inertia) = world_inertial(&p, &s, "Leg__mirror_");
+    assert!((com - cad_values::Vec3::new(-5.0, 6.0, 7.0)).len() < 1e-9, "{com:?}");
+    assert_tensor(inertia, [[0.02, -0.001, -0.002], [-0.001, 0.03, 0.003], [-0.002, 0.003, 0.04]]);
+}
+
+/// A later mass override or collision shape of the source reaches its opposite-hand part and the
+/// mirror image of that, as a later material or colour does, also when it is the first one or is
+/// taken off. A part given its own keeps it, and so does one mirrored without following.
+#[test]
+fn an_opposite_hand_part_follows_a_later_override_until_it_has_its_own() {
+    use solidcraft_doc::CollisionShape as Shape;
+    let mut s = leg();
+    run(&mut s, "component.physical_override", json!({"component": "Leg"}));
+    let mirror = |s: &mut Session, part: &str, follow: bool| {
+        let plane = json!({"origin": [-50, 0, 0], "normal": [1, 0, 0]});
+        let p = json!({"components": [format!("{part}:1")], "plane": plane, "as": "opposite_hand", "follow": follow});
+        run(s, "component.mirror", p);
+    };
+    mirror(&mut s, "Leg", true);
+    mirror(&mut s, "Leg (mirror)", true);
+    mirror(&mut s, "Leg", false);
+    let shapes = |s: &Session| -> Vec<Shape> { s.model.state().bodies.iter().map(|b| s.doc.collision_shape(&b.name)).collect() };
+    let turned = [0.02, 0.03, 0.04, 0.001, 0.002, 0.003];
+    let mirrored = [0.02, 0.03, 0.04, -0.001, -0.002, 0.003];
+    let give = |s: &mut Session, part: &str, mass: f64, x: f64, inertia: [f64; 6]| {
+        run(s, "component.physical_override", json!({"component": part, "mass": mass, "com": [x, 6, 7], "inertia": inertia}));
+    };
+    give(&mut s, "Leg", 2.0, 5.0, turned);
+    assert_override(&s, "Leg (mirror)", 2.0, [35.0, 6.0, 7.0], mirrored);
+    assert_override(&s, "Leg (mirror) (mirror)", 2.0, [5.0, 6.0, 7.0], turned);
+    assert_eq!(override_of(&s, "Leg (mirror 2)"), None, "it does not follow");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(override_of(&s, "Leg (mirror)"), None);
+    run(&mut s, "edit.redo", json!({}));
+    assert_override(&s, "Leg (mirror)", 2.0, [35.0, 6.0, 7.0], mirrored);
+    // Its own values stay, and its own mirror image follows it.
+    give(&mut s, "Leg (mirror)", 1.0, 30.0, mirrored);
+    assert_override(&s, "Leg (mirror) (mirror)", 1.0, [10.0, 6.0, 7.0], turned);
+    give(&mut s, "Leg", 4.0, 5.0, turned);
+    assert_override(&s, "Leg (mirror)", 1.0, [30.0, 6.0, 7.0], mirrored);
+    run(&mut s, "component.physical_override", json!({"component": "Leg (mirror)"}));
+    assert_eq!(override_of(&s, "Leg (mirror) (mirror)"), None);
+
+    assert_eq!(shapes(&s), [Shape::Sphere; 4]);
+    run(&mut s, "body.collision", json!({"body": "Leg", "shape": "box"}));
+    assert_eq!(shapes(&s), [Shape::Box; 4]);
+    run(&mut s, "body.collision", json!({"component": "Leg (mirror 2)", "shape": "cylinder"}));
+    run(&mut s, "body.collision", json!({"body": "Leg", "shape": "sphere"}));
+    assert_eq!(shapes(&s), [Shape::Sphere, Shape::Sphere, Shape::Sphere, Shape::Cylinder]);
+}
+
+/// A centre of mass 1e9 mm out is the furthest a design holds, and its mirror image in x = 20 is 40
+/// mm further. The part is mirrored all the same, without the override, and the reply says so, as
+/// it does when the source is given such a centre later. A nearer one reaches the part again.
+#[test]
+fn an_override_too_far_out_to_mirror_is_named_in_the_reply() {
+    let mut s = leg();
+    let give = |s: &mut Session, x: f64| run(s, "component.physical_override", json!({"component": "Leg", "mass": 3, "com": [x, 6, 7]}));
+    let says =
+        "Leg (mirror) has no mass override: mirrored, its centre of mass would be more than 1000000000 mm from its origin, the most a design holds";
+    let of = |s: &Session, name: &str| s.doc.components.iter().find(|c| c.name == name).unwrap().physical_override;
+    assert!(give(&mut s, -1e9).get("warnings").is_none());
+    let plane = json!({"origin": [-50, 0, 0], "normal": [1, 0, 0]});
+    let made = run(&mut s, "component.mirror", json!({"components": ["Leg:1"], "plane": plane, "as": "opposite_hand"}));
+    assert_eq!(made["warnings"], json!([says]), "{made}");
+    assert_eq!(of(&s, "Leg (mirror)"), None);
+    let nearer = give(&mut s, 5.0);
+    assert!(nearer.get("warnings").is_none(), "{nearer}");
+    assert_eq!(of(&s, "Leg (mirror)").unwrap().com, Some([35.0, 6.0, 7.0]));
+    assert_eq!(give(&mut s, -1e9)["warnings"], json!([says]));
+    assert_eq!(of(&s, "Leg (mirror)"), None);
+    assert_eq!(of(&s, "Leg").unwrap().com, Some([-1e9, 6.0, 7.0]));
+    // Taken off, there is nothing to say.
+    let cleared = run(&mut s, "component.physical_override", json!({"component": "Leg"}));
+    assert!(cleared.get("warnings").is_none(), "{cleared}");
+}
+
+/// A body mirrored inside its part collides as its source does, as one a pattern makes (#44912).
+#[test]
+fn a_mirrored_body_keeps_its_collision_shape_as_a_patterned_one_does() {
+    for (id, more) in [
+        ("solid.mirror", json!({"bodies": ["P"], "plane": {"origin": [0, 60, 0], "normal": [0, 1, 0]}})),
+        ("solid.pattern.rectangular", json!({"bodies": ["P"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Pair"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "P"}));
+        run(&mut s, "body.collision", json!({"body": "P", "shape": "sphere"}));
+        run(&mut s, id, more);
+        let p = package(&s);
+        let found = collisions_of(&p, "Pair");
+        assert!(matches!(found, [CollisionGeom::Sphere { .. }, CollisionGeom::Sphere { .. }]), "{id}: {}", p.xml);
+    }
 }
 
 #[test]
@@ -1334,9 +1526,20 @@ fn physical_override_refuses_hostile_values() {
         json!({"component": "B", "mass": 1.0, "inertia": [0, 1, 1, 0, 0, 0]}),
         json!({"component": "B", "com": [1, 2, 3]}),
         json!({"component": "Nobody", "mass": 1.0}),
+        // A number a design file cannot hold (more than 1e9 either way) saved, and the design
+        // then did not open again: "damaged design: the number 10000000000 is out of range".
+        json!({"component": "B", "mass": 1.0, "com": [1e10, 5, 5]}),
+        json!({"component": "B", "mass": 1.0, "com": [0, -1e300, 0]}),
+        json!({"component": "B", "mass": 1.0, "inertia": [1e10, 1, 1, 0, 0, 0]}),
+        json!({"component": "B", "mass": 1.0, "inertia": [1, 1, 1, 0, -1e10, 0]}),
     ] {
+        let saved = s.doc.to_json();
         assert!(s.execute("component.physical_override", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), saved, "{p}: a refused call changed the design");
     }
+    // The file's own limit is a number it holds.
+    run(&mut s, "component.physical_override", json!({"component": "B", "mass": 1.0, "com": [1e9, -1e9, 0], "inertia": [1e9, 1, 1, 0, -1e9, 0]}));
+    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "a design with the override at the limit opens again");
 }
 
 #[test]
@@ -1388,6 +1591,21 @@ fn auto_removes_the_entry() {
     run(&mut s, "body.collision", json!({"body": "Block", "shape": "sphere"}));
     run(&mut s, "body.collision", json!({"body": "Block", "shape": "auto"}));
     assert!(s.doc.collision_shapes.is_empty());
+}
+
+/// A link whose only body is left out of the mass (`body.mass`: a cable drawn along its route)
+/// still draws it and collides with it, but carries the export's token mass, as a link with no
+/// closed body does, and no warning; the other link weighs what it did.
+#[test]
+fn a_link_holding_only_a_body_left_out_of_the_mass_gets_the_token_mass() {
+    let mut s = two_cubes();
+    let a = inertial_of(&package(&s), "A").mass;
+    run(&mut s, "body.mass", json!({"component": "B", "include": false}));
+    let p = package(&s);
+    assert_eq!(inertial_of(&p, "B").mass, 1e-6, "{}", p.xml);
+    assert_eq!(inertial_of(&p, "A").mass, a);
+    assert!(matches!(collisions_of(&p, "B"), [CollisionGeom::Mesh { file, .. }] if file == "t-B.stl"), "{}", p.xml);
+    assert!(!p.warnings.iter().any(|w| w.contains("mass")), "{:?}", p.warnings);
 }
 
 #[test]

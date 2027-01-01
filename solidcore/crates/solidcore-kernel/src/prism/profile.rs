@@ -42,7 +42,7 @@ use crate::nurbs::crv_common::DEFAULT_ANGLE_TOL;
 
 mod crossing;
 
-pub use crossing::{loop_crosses, near_miss};
+pub use crossing::{loop_crosses, loops_meet, near_miss};
 pub use crossing::{on_arc, on_seg};
 
 const OP_CURVE: &str = "prism::profile::curve_on_frame";
@@ -332,6 +332,21 @@ impl Region2 {
             lo = lo.min(-seg_max_along(seg, -d, eps)?);
         }
         (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
+
+    /// How far it reaches behind the point `p` against the unit direction `d`: `d · p` less its
+    /// least coordinate along `d` ([`Region2::extent_along`], within `eps`). Positive where some
+    /// of its outer loop lies behind `p`, negative where all of it lies ahead.
+    ///
+    /// `None` where [`Region2::extent_along`] is, or for a `p` that is not finite.
+    #[must_use]
+    pub fn reach_behind(&self, p: Point2, d: Vec2, eps: f64) -> Option<f64> {
+        if !finite2(p) {
+            return None;
+        }
+        let (lo, _) = self.extent_along(d, eps)?;
+        let behind = p.dot(d) - lo;
+        behind.is_finite().then_some(behind)
     }
 }
 

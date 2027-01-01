@@ -323,6 +323,7 @@ if row.fold { /* fold or unfold */ }
             }
         });
         state(ui, "Rows (hover them)", |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             let t = Tokens::get();
             let add = [ui_kit::TreeAction { icon: "plus", hover_only: false, label: "Add", reason: None, target: "gallery:tree:add" }];
             let row = ui_kit::tree_row(
@@ -335,13 +336,14 @@ if row.fold { /* fold or unfold */ }
                 d.said(if d.checked { "unfolded Objects" } else { "folded Objects" });
             }
             if d.checked {
-                ui_kit::tree_row(
+                let boss = ui_kit::tree_row(
                     ui,
                     ui.scope_id().with("boss"),
                     &ui_kit::Row {
                         depth: 1,
                         label: "Boss",
                         icon: "body",
+                        fold: Some(d.third),
                         swatch: Some(t.accent),
                         eye: Some(true),
                         secondary: "Anodized blue",
@@ -349,6 +351,17 @@ if row.fold { /* fold or unfold */ }
                         ..Default::default()
                     },
                 );
+                if boss.clicked || boss.fold {
+                    d.third = !d.third;
+                    d.said(if d.third { "unfolded Boss" } else { "folded Boss" });
+                }
+                if d.third {
+                    ui_kit::tree_row(
+                        ui,
+                        ui.scope_id().with("boss_sketch"),
+                        &ui_kit::Row { depth: 2, label: "Profile", icon: "sketch", eye: Some(true), ..Default::default() },
+                    );
+                }
                 ui_kit::tree_row(
                     ui,
                     ui.scope_id().with("rib"),

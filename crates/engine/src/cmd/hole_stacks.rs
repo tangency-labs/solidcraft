@@ -94,7 +94,7 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
     // Standard parts already placed (a washer's or nut's hole) are not part of the assembly's
     // stacks unless asked for by name.
     let mut names: Vec<String> = Vec::new();
-    let mut solids: Vec<&solidcraft_kernel::Body> = Vec::new();
+    let mut solids: Vec<&solidcraft_doc::ModelBody> = Vec::new();
     // A mesh body has no exact faces to read holes from: it is listed as not checked, not left out
     // without a word.
     let mut unchecked: Vec<Unchecked> = Vec::new();
@@ -103,14 +103,16 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
         if take && b.body.is_mesh() {
             unchecked.push(Unchecked { body: b.name.clone(), reason: "mesh body: not checked".into() });
         } else if take {
-            solids.push(&b.body);
+            solids.push(b);
             names.push(b.name.clone());
         }
     }
     if solids.len() > MAX_BODIES {
         return Err(bad(cmd, format!("at most {MAX_BODIES} bodies (pass `bodies`)")));
     }
-    let out = solidcraft_feature_holes::hole_stacks_route::hole_stacks(
+    let out = super::holes::stacks_of(
+        &s.doc,
+        &st,
         &solids,
         &solidcraft_feature_holes::hole_stacks_data::Options {
             touching: o.touching,

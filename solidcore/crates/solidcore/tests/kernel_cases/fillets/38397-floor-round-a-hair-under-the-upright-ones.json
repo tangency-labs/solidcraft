@@ -1,0 +1,372 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b13": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b8": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 329.166,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        822.7270000000001,
+        -643.1289999999999,
+        -541.6279999999999
+       ],
+       "start": [
+        465.24100000000004,
+        -643.1289999999999,
+        -541.6279999999999
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        822.7270000000001,
+        -282.4819999999999,
+        -541.6279999999999
+       ],
+       "start": [
+        822.7270000000001,
+        -643.1289999999999,
+        -541.6279999999999
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        465.24100000000004,
+        -282.4819999999999,
+        -541.6279999999999
+       ],
+       "start": [
+        822.7270000000001,
+        -282.4819999999999,
+        -541.6279999999999
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        465.24100000000004,
+        -643.1289999999999,
+        -541.6279999999999
+       ],
+       "start": [
+        465.24100000000004,
+        -282.4819999999999,
+        -541.6279999999999
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 265.313,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        753.874,
+        -574.276,
+        -472.775
+       ],
+       "start": [
+        534.094,
+        -574.276,
+        -472.775
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        753.874,
+        -351.3349999999999,
+        -472.775
+       ],
+       "start": [
+        753.874,
+        -574.276,
+        -472.775
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        534.094,
+        -351.3349999999999,
+        -472.775
+       ],
+       "start": [
+        753.874,
+        -351.3349999999999,
+        -472.775
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        534.094,
+        -574.276,
+        -472.775
+       ],
+       "start": [
+        534.094,
+        -351.3349999999999,
+        -472.775
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b2",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b5"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b8"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b9"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b9"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b12"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 20
+      },
+      {
+       "at": [],
+       "index": 22
+      },
+      {
+       "at": [],
+       "index": 18
+      },
+      {
+       "at": [],
+       "index": 16
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     43.997196,
+     43.997196,
+     43.997196,
+     43.997196
+    ],
+    "turn": "mitre_first"
+   }
+  },
+  {
+   "inputs": [
+    "b13"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b15"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b15"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b18"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 24
+      },
+      {
+       "at": [],
+       "index": 32
+      },
+      {
+       "at": [],
+       "index": 33
+      },
+      {
+       "at": [],
+       "index": 27
+      },
+      {
+       "at": [],
+       "index": 21
+      },
+      {
+       "at": [],
+       "index": 35
+      },
+      {
+       "at": [],
+       "index": 34
+      },
+      {
+       "at": [],
+       "index": 30
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     43.996996,
+     43.996996,
+     43.996996,
+     43.996996,
+     43.996996,
+     43.996996,
+     43.996996,
+     43.996996
+    ],
+    "turn": "mitre_first"
+   }
+  }
+ ],
+ "case": "38397-floor-round-a-hair-under-the-upright-ones",
+ "expected": {
+  "body_count": 1,
+  "method": "The pocket takes w l - (4 - pi) R^2 over its height h, less what its floor round r leaves: (1 - pi/4) r^2 along the floor's outline moved in by its section's centroid (Pappus): (2 (w + l) - 2 (4 - pi) R) (1 - pi/4) r^2 - pi (5/3 - pi/2) r^3.",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#38397"
+  ],
+  "tolerance": {
+   "rel": 1e-09
+  },
+  "volume_mm3": 30426677.23658893,
+  "what": "a turned block 357.486 x 360.647 x 329.166 with a pocket 219.78 x 222.941 x 260.313 whose upright edges are rounded 43.997196 and its floor 43.996996: each corner's torus ends in a circle of radius 0.0002"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 52,
+   "faces": 23,
+   "vertices": 32
+  }
+ },
+ "result": [
+  {
+   "body": "A",
+   "made": "b18"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 925296.6692977324,
+   "body_count": 1,
+   "edges": 52,
+   "faces": 23,
+   "vertices": 32,
+   "volume_mm3": 30426677.236588914
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#38397"
+ ],
+ "traced_ops": [
+  "extrude",
+  "extrude",
+  "boolean_tagged",
+  "tagged",
+  "blend_dropping",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [],
+ "what": "a turned block 357.486 x 360.647 x 329.166 with a pocket 219.78 x 222.941 x 260.313 whose upright edges are rounded 43.997196 and its floor 43.996996: each corner's torus ends in a circle of radius 0.0002",
+ "why_not": [],
+ "records": "38397-floor-round-a-hair-under-the-upright-ones.bodies.json.gz"
+}

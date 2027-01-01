@@ -39,7 +39,8 @@
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
 //! certified face holds within its bound of the definition (that bound is not added here),
 //! except a round between NURBS faces, its section circular with a constant or linear
-//! radius, or G^n with constant radius and fixed thumbweight ([`section_enclosable`]), whose map
+//! radius, or G^n with constant radius and a fixed or the equal area thumbweight
+//! ([`section_enclosable`]), whose map
 //! takes its net onto its leader's knots ([`on_the_leader`]), whose feet stay on its supports'
 //! domains ([`feet_on_supports`]) and whose trims lie on its net's domain along s
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its
@@ -66,8 +67,11 @@
 //! root a series `sqrt(f0) sum binom(1/2, k) h^k`, `h = (f - f0) / f0` (exact in degree for
 //! a series with no constant term), where `f0` is proved positive over the cell, else the
 //! cell's range. A face's cells sum to its area times the winding of its loops as walked
-//! (+1 or -1 throughout), so each face's sum enters by its magnitude; the gaps between faces
-//! do not enter an area.
+//! (+1 or -1 throughout), so each face's sum enters by its magnitude. The area of a face on a
+//! plane is that inside its edges: how far the area inside its trims, which the cells sum, can
+//! be from it is bounded ([`flat_edges`]) and enters as a fixed term, as a volume's caps do. On
+//! any other surface, and where an edge's curve has no NURBS data, the area is that inside the
+//! trims, and the gaps to the edges do not enter ([`EnclosureCounts::over_trims`]).
 //!
 //! References: [1] G. F. Corliss, L. B. Rall, Adaptive, self-validating numerical
 //! quadrature, *SIAM J. Sci. Stat. Comput.* 8(5) (1987); [2] K. Makino, M. Berz, Taylor
@@ -116,6 +120,8 @@ use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::topology::face::p2 as face2;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
+
+mod flat_edges;
 
 const OP: &str = "mass::enclosure";
 
@@ -209,7 +215,8 @@ const IZ: Ivl = Ivl::new(0.0, 0.0);
 /// What an enclosure cost, machine independent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EnclosureCounts {
-    /// Cells evaluated, strips included.
+    /// Cells evaluated, strips included (the strips beside a flat face's edges, which an area
+    /// carries as a fixed term, are not counted).
     pub cells: usize,
     /// Cells enclosed by their Taylor model.
     pub taylor: usize,
@@ -220,6 +227,9 @@ pub struct EnclosureCounts {
     /// Rounds read on their nets, as every face is on main, because their definitions were
     /// not enclosed where a point or a trim must be proved ([`DEFINITION_REFUSALS`]).
     pub on_net: usize,
+    /// Faces of an area enclosed inside their trims, not up to their edges: those whose net is
+    /// not a plane's, and flat ones with an edge that cannot be read ([`Quantity::Area`]).
+    pub over_trims: usize,
 }
 
 /// Why refinement ended.
@@ -408,7 +418,9 @@ pub enum Quantity {
         /// The power of `Z`.
         z: u8,
     },
-    /// The total area of the body's faces.
+    /// The total area of the body's faces: of one whose net is a plane's (bilinear) the area
+    /// inside its edges, of any other, or with an edge whose curve has no NURBS data, the area
+    /// inside its trims ([`EnclosureCounts::over_trims`] counts these).
     Area,
 }
 
@@ -455,6 +467,13 @@ pub fn enclose_quantity(
 /// of faces has one; a face listed twice counts twice). A sheet's face, void on both sides,
 /// is measured from its upward use; its area, like any face's, is positive whichever of its
 /// uses is upward.
+///
+/// The area of a face on a plane is that inside its edges. Its trims run beside them within the
+/// edges' tolerances, so the enclosure is never narrower than twice the bound on the area
+/// between the two ([`VolumeEnclosure::least`]): a width below it is not reached
+/// ([`EnclosureStop::Floor`]). A face on any other surface, one on a net that is not
+/// bilinear and one with an edge whose curve has no NURBS data are measured inside their trims,
+/// and counted ([`EnclosureCounts::over_trims`]).
 ///
 /// # Errors
 ///
@@ -743,6 +762,24 @@ pub fn faces_volume_sign(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<V
     crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
     k.work_counters.add_volume_sign_decision();
     sign_of(k, b, Some(faces), usize::MAX, None)
+}
+
+/// [`faces_volume_sign`] evaluating at most `cells` cells, as [`volume_sign_within_cells`] does
+/// for a whole body.
+///
+/// # Errors
+///
+/// Those of [`faces_volume_sign`]; [`SolidError::Unsupported`] once the faces' starting cells
+/// pass `cells`.
+pub fn faces_volume_sign_within_cells(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    cells: usize,
+) -> Result<VolumeSign> {
+    crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
+    k.work_counters.add_volume_sign_decision();
+    sign_of(k, b, Some(faces), cells, None)
 }
 
 /// [`volume_sign`] evaluating at most `cells` cells, its starting cells and its refinement
@@ -3958,7 +3995,14 @@ impl<'a> Work<'a> {
             w.add_loops(face, lps, &mut sides, &mut open_length, &mut zcap)?;
         }
         if w.weight.is_area() {
-            // an area is the faces' alone: no strips or caps close a surface
+            // an area is the faces' alone: no strips or caps close a surface, but a flat
+            // face's edges are where it ends, and its trims run beside them
+            for face in &w.faces {
+                match flat_edges::area_gap(k, b, face.id, &face.cn)? {
+                    Some(gap) => w.fixed = w.fixed + Ivl::new(-gap, gap),
+                    None => w.counts.over_trims += 1,
+                }
+            }
             w.budget = w.refinement_budget();
             return Ok(w);
         }

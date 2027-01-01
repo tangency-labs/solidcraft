@@ -1,0 +1,51 @@
+{
+  "en": {
+    "ui.weld.edit": "Edit Weld",
+    "ui.weld.pick.edge": "{body} · edge {index}",
+    "ui.weld.pick.face": "{body} · face {index}",
+    "ui.weld.pick_in_view": "Click the faces, edges or vertices in the view; they show here in the order clicked",
+    "ui.welds": "Welds"
+  },
+  "ar": {
+    "ui.weld.edit": "تحرير اللحام",
+    "ui.weld.pick.edge": "{body} · الحافة {index}",
+    "ui.weld.pick.face": "{body} · الوجه {index}",
+    "ui.weld.pick_in_view": "انقر الأوجه أو الحواف أو الرؤوس في العرض؛ تظهر هنا بترتيب النقر",
+    "ui.welds": "اللحامات"
+  },
+  "he": {
+    "ui.weld.edit": "עריכת ריתוך",
+    "ui.weld.pick.edge": "{body} · קצה {index}",
+    "ui.weld.pick.face": "{body} · פאה {index}",
+    "ui.weld.pick_in_view": "לחצו על הפאות, הקצוות או הקודקודים בתצוגה; הם מופיעים כאן בסדר הלחיצה",
+    "ui.welds": "ריתוכים"
+  },
+  "ja": {
+    "ui.weld.edit": "溶接を編集",
+    "ui.weld.pick.edge": "{body} · エッジ {index}",
+    "ui.weld.pick.face": "{body} · 面 {index}",
+    "ui.weld.pick_in_view": "ビューで面、エッジ、頂点をクリックします。クリックした順にここに表示されます",
+    "ui.welds": "溶接"
+  },
+  "vi": {
+    "ui.weld.edit": "Sửa mối hàn",
+    "ui.weld.pick.edge": "{body} · cạnh {index}",
+    "ui.weld.pick.face": "{body} · mặt {index}",
+    "ui.weld.pick_in_view": "Bấm vào các mặt, cạnh hoặc đỉnh trong khung nhìn; chúng hiện ở đây theo thứ tự đã bấm",
+    "ui.welds": "Mối hàn"
+  },
+  "zh": {
+    "ui.weld.edit": "编辑焊缝",
+    "ui.weld.pick.edge": "{body} · 边 {index}",
+    "ui.weld.pick.face": "{body} · 面 {index}",
+    "ui.weld.pick_in_view": "在视图中单击面、边或顶点；它们按单击顺序显示在这里",
+    "ui.welds": "焊缝"
+  },
+  "de": {
+    "ui.weld.edit": "Schweißnaht bearbeiten",
+    "ui.welds": "Schweißnähte",
+    "ui.weld.pick.edge": "{body} · Kante {index}",
+    "ui.weld.pick.face": "{body} · Fläche {index}",
+    "ui.weld.pick_in_view": "Klicken Sie in der Ansicht auf Flächen, Kanten oder Eckpunkte; sie erscheinen hier in der Reihenfolge des Anklickens."
+  }
+}

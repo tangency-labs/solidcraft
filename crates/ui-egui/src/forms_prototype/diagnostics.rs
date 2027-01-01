@@ -200,8 +200,9 @@ pub(super) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
         };
         let (tx, done) = std::sync::mpsc::channel();
         let wake = ctx.clone();
+        let runs_on = app.session.doc.runs_on.clone();
         match std::thread::Builder::new().name("form-check-source".into()).spawn(move || {
-            let _ = tx.send(Arc::new(context.with_source(definition)));
+            let _ = tx.send(runs_on.run(|| Arc::new(context.with_source(definition))));
             wake.request_repaint();
         }) {
             Ok(_) => {
@@ -247,8 +248,8 @@ fn compute_value(
     level: solidcraft_engine::schema::ParamCheck,
 ) -> solidcraft_engine::Result<serde_json::Value> {
     solidcraft_engine::schema::run_read_query_checked(level, params, "form.prototype.validate", || {
-        let args: solidcraft_engine::schema::forms_prototype::Validate =
-            serde_json::from_value(params.clone()).map_err(|error| solidcraft_engine::EngineError::Other(error.to_string()))?;
+        // The refusal the command gives, in the same words (the command and the parameter named).
+        let args: solidcraft_engine::schema::forms_prototype::Validate = solidcraft_engine::schema::check::read("form.prototype.validate", params)?;
         Ok(json!(input.check(&args)?))
     })
 }
@@ -258,11 +259,11 @@ fn compute(input: Arc<Input>, params: &serde_json::Value, level: solidcraft_engi
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn start(app: &mut SolveApp, ctx: &egui::Context) {
+pub(super) fn start(app: &mut SolveApp, ctx: &egui::Context) {
     let _ = start_with_gate(app, ctx, worker_gate(), || {});
 }
 #[cfg(target_arch = "wasm32")]
-fn start(app: &mut SolveApp, ctx: &egui::Context) {
+pub(super) fn start(app: &mut SolveApp, ctx: &egui::Context) {
     use solidcraft_engine::forms_prototype::validation::BrowserCheck;
     let Some(key) = key(app) else { return };
     let Some(host) = &app.browser_form_check else { return };
@@ -314,12 +315,13 @@ fn start_with_gate(
     }
     let wake = ctx.clone();
     let (tx, done) = std::sync::mpsc::channel();
-    match std::thread::Builder::new().name("form-cad-check".into()).spawn(move || {
+    let runs_on = app.session.doc.runs_on.clone();
+    match solidcraft_engine::kernel::kernel_thread("form-cad-check").spawn(move || {
         // The worker owns the permit even if closing/replacing the editor drops
         // its receiver. Unwinding or a failed send releases it through Drop.
         let _permit = permit;
         before_compute();
-        let outcome = solidcraft_engine::io::vfs::scoped(scope, || compute(input, &params, level));
+        let outcome = solidcraft_engine::io::vfs::scoped(scope, || runs_on.run(|| compute(input, &params, level)));
         let _ = tx.send(outcome);
         wake.request_repaint();
     }) {
@@ -460,14 +462,11 @@ fn show_check_button(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(egui::RichText::new(app.tr_by_id(summary(report))).color(color)).wrap());
     }
 }
-pub(super) fn show_legacy_details(app: &mut SolveApp, ui: &mut egui::Ui) {
-    show_check_button(app, ui);
-    let title = tr!(app, "forms.diagnostics.details").to_owned();
-    crate::ui_kit::editor_section(ui, "forms_cad_diagnostics", &title, false, |ui| show_details(app, ui));
-}
 pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
     show_check_button(app, ui);
     show_details(app, ui);
+    ui.separator();
+    cage_check::show(app, ui);
 }
 fn show_details(app: &SolveApp, ui: &mut egui::Ui) {
     ui.add(egui::Label::new(tr!(app, "forms.diagnostics.sample_limit")).wrap());

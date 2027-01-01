@@ -1,0 +1,143 @@
+{
+  "id": "material-5052-h32",
+  "look": "appearance-aluminum-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "5052-H32",
+    "family": "metal",
+    "description": "Aluminium-magnesium alloy 5052 in temper H32 (strain hardened and stabilised, quarter hard).\nAll values are the typical values of a 1966 US military handbook; its 5052 composition limits match today's alloy. The handbook prints US units: each value is converted exactly and its state quotes the printed number. Thermal conductivity is left off because the handbook's calorie unit is not defined on the page. The elongation is the 1/16-in. sheet specimen's; the 1/2-in. round specimen's 18 % is left off, as the card holds one typical elongation.",
+    "designations": [
+      "AA 5052",
+      "A95052"
+    ],
+    "sources": [
+      {
+        "id": "MIL-694A",
+        "title": "US Department of Defense, \"MIL-HDBK-694A(MR), Military Standardization Handbook: Aluminum and Aluminum Alloys\", 15 December 1966",
+        "kind": "public_reference",
+        "license": "US federal government work, not under US copyright (17 U.S.C. 105); facts cited.",
+        "reference": "https://everyspec.com/MIL-HDBK/MIL-HDBK-0600-0699/download.php?spec=MIL_HDBK_694A.2073.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2684.9507568897034
+        },
+        "source_id": "MIL-694A",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table VI, \"Typical Physical Properties\", row 5052; printed 0.097 lb per cu in., converted exactly; no temperature printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 70326524390.31728
+        },
+        "source_id": "MIL-694A",
+        "conditions": {
+          "temperature_k": 297.038889,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table XI, typical tensile moduli at 75° F, wrought, row 5052; printed 10.2 x 10⁶ psi, converted exactly"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            2.3759999999999996e-05,
+            2.3759999999999996e-05,
+            2.3759999999999996e-05
+          ],
+          "axes": "material123"
+        },
+        "source_id": "MIL-694A",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table VI, row 5052; printed 13.2 x 10⁻⁶ in./in. per °F, converted exactly; mean over 68-212 °F (note 5)"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 227526990.6745559
+        },
+        "source_id": "MIL-694A",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table XIII, \"Typical Mechanical Properties of Wrought Alloys\", row 5052-H32, \"Ult. TS\"; printed 33 ksi, converted exactly"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 193053204.2087141
+        },
+        "source_id": "MIL-694A",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table XIII, row 5052-H32, \"Ten. YS\"; printed 28 ksi, converted exactly"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.12
+        },
+        "source_id": "MIL-694A",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table XIII, row 5052-H32; 1/16-in. thick specimen; printed 12 %"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 60
+        },
+        "source_id": "MIL-694A",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table XIII, row 5052-H32, \"Hardness BHN\"; load and ball not printed"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "shear_strength",
+          "pa": 137895145.8633672
+        },
+        "source_id": "MIL-694A",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table XIII, row 5052-H32, \"Shear Str\"; printed 20 ksi, converted exactly"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

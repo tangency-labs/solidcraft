@@ -1,1 +1,0 @@
-boolean: a plane leaning a hair off a cylinder's axis, within the zone tolerance of a face's wall along its generator, touches the wall along it instead of cutting a hairpin ellipse, so a hole along a pocket wall drawn 1e-6 off parallel cuts where it was refused (#31988)

@@ -60,7 +60,7 @@ pub(super) fn reparent_items(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "give `occurrences`, `features` or `bodies` to move"));
     }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving"));
+        return Err(bad(cmd, "finish timeline rollback before moving: move the timeline marker to the end first (timeline.roll_to_end)"));
     }
     let mut feature_ids = BTreeSet::new();
     for k in features {

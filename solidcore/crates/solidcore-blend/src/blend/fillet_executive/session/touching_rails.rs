@@ -36,6 +36,29 @@ use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::topology::{EdgeId, FaceId};
 
+/// The pieces a rail running from `ends[0]` to `ends[1]` (each a parameter and its point) is
+/// split into at the touches `at` (parameters in order, with their points): a touch within
+/// `one_point` of the last split, of the rail's start or of its end is not split at, so no
+/// piece is shorter than the stitch keeps (#35676), and one touch found twice splits once.
+fn pieces_between(ends: [(f64, Point3); 2], at: &[(f64, Point3)], one_point: f64) -> Vec<Extent1d> {
+    let [(mut from, mut last), (end, end_point)] = ends;
+    let mut pieces = Vec::new();
+    for &(t, p) in at {
+        if p.distance(last) <= one_point
+            || p.distance(end_point) <= one_point
+            || t.partial_cmp(&from) != Some(core::cmp::Ordering::Greater)
+            || t.partial_cmp(&end) != Some(core::cmp::Ordering::Less)
+        {
+            continue;
+        }
+        pieces.push(Extent1d::from_min_max(from, t));
+        from = t;
+        last = p;
+    }
+    pieces.push(Extent1d::from_min_max(from, end));
+    pieces
+}
+
 /// The parameter of `p`'s foot on `curve`, `p` within `tol` of it (an end of another rail that
 /// meets this one).
 ///
@@ -220,23 +243,17 @@ impl SessionObjects<'_> {
                 continue;
             };
             at.sort_by(f64::total_cmp);
+            // the rail's whole curve, as `split_rail_along` reads its pieces
             let ivl = r.curve.natural_interval();
-            let mut pieces = Vec::new();
-            let mut from = ivl.min();
-            let mut last = r.curve.evaluate_point(k, from)?;
+            let ends = [
+                (ivl.min(), r.curve.evaluate_point(k, ivl.min())?),
+                (ivl.max(), r.curve.evaluate_point(k, ivl.max())?),
+            ];
+            let mut touches = Vec::new();
             for t in at {
-                let p = r.curve.evaluate_point(k, t)?;
-                // one touch found twice (from two pairs) splits once
-                if p.distance(last) <= one_point
-                    || t.partial_cmp(&from) != Some(core::cmp::Ordering::Greater)
-                {
-                    continue;
-                }
-                pieces.push(Extent1d::from_min_max(from, t));
-                from = t;
-                last = p;
+                touches.push((t, r.curve.evaluate_point(k, t)?));
             }
-            pieces.push(Extent1d::from_min_max(from, ivl.max()));
+            let pieces = pieces_between(ends, &touches, one_point);
             if pieces.len() < 2 {
                 continue;
             }
@@ -261,5 +278,50 @@ impl SessionObjects<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pieces_between;
+    use crate::math::Point3;
+
+    /// A rail along x from 0 to 10, its parameter its x.
+    fn at(x: f64) -> (f64, Point3) {
+        (x, Point3::new(x, 0.0, 0.0))
+    }
+
+    fn spans(pieces: &[crate::geom::extent1d::Extent1d]) -> Vec<(f64, f64)> {
+        pieces.iter().map(|p| (p.min(), p.max())).collect()
+    }
+
+    /// A touch nearer the rail's end than the stitch keeps is not split at, so no sliver is
+    /// left at the end (#35676); one near its start, or near the last split, neither.
+    #[test]
+    fn no_piece_is_shorter_than_the_stitch_keeps() {
+        let ends = [at(0.0), at(10.0)];
+        let one_point = 0.2;
+        assert_eq!(
+            spans(&pieces_between(ends, &[at(4.0), at(9.9)], one_point)),
+            vec![(0.0, 4.0), (4.0, 10.0)]
+        );
+        assert_eq!(
+            spans(&pieces_between(
+                ends,
+                &[at(0.1), at(4.0), at(4.15), at(7.0)],
+                one_point
+            )),
+            vec![(0.0, 4.0), (4.0, 7.0), (7.0, 10.0)]
+        );
+        // a touch past the stitch's reach of the end still splits
+        assert_eq!(
+            spans(&pieces_between(ends, &[at(9.7)], one_point)),
+            vec![(0.0, 9.7), (9.7, 10.0)]
+        );
+        // only touches at the ends: one piece, nothing to split
+        assert_eq!(
+            spans(&pieces_between(ends, &[at(9.95)], one_point)),
+            vec![(0.0, 10.0)]
+        );
     }
 }

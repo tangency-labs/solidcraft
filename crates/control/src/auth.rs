@@ -96,8 +96,9 @@ impl App {
         Some(self.control_dir()?.join(format!("{port}.token")))
     }
 
-    /// The discovery file: the port of the most recently started app, so a client with no port
-    /// finds it. It holds only the port; the token stays in its own file.
+    /// The discovery file: the port of the most recently started app, kept for programs that read
+    /// it; [`App::find_app`] reads each app's own files first. It holds only the port; the token
+    /// stays in its own file.
     pub fn current_port_path(&self) -> Option<PathBuf> {
         Some(self.control_dir()?.join("current.port"))
     }
@@ -124,6 +125,33 @@ impl App {
     /// The port the discovery file names, if there is one.
     pub fn read_current_port(&self) -> Option<u16> {
         parse_port(&std::fs::read_to_string(self.current_port_path()?).ok().filter(|t| t.len() <= 64)?)
+    }
+
+    /// The port a client with no port connects to. Of the control channels whose process file
+    /// carries [`CHANNEL_MARK`], whose process still runs and whose port listens, it takes the one
+    /// whose token file is newest: the app started last. With none (an app from before the mark),
+    /// it takes the port the discovery file names, if that port listens.
+    pub fn find_app(&self) -> Option<u16> {
+        self.find_app_with(listens)
+    }
+
+    fn find_app_with(&self, listens: impl Fn(u16) -> bool) -> Option<u16> {
+        let entries = self.control_dir().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten().flatten();
+        let mut channels: Vec<_> = entries
+            .filter_map(|entry| {
+                let path = entry.path();
+                let port = path.extension().filter(|e| *e == "token").and(path.file_stem()?.to_str()).and_then(parse_port)?;
+                let (pid, start, marked) = read_pid_fields(&pid_path(&path))?;
+                let modified = entry.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
+                marked.then_some((modified, port, pid, start))
+            })
+            .collect();
+        channels.sort_unstable_by(|a, b| b.cmp(a));
+        channels
+            .into_iter()
+            .find(|&(_, port, pid, start)| !writer_exited(pid, start) && listens(port))
+            .map(|(_, port, _, _)| port)
+            .or_else(|| self.read_current_port().filter(|&port| listens(port)))
     }
 
     /// Remove the discovery file (and its process file) at exit, unless a later app has taken it
@@ -160,13 +188,15 @@ impl App {
     /// and the file `0600` on Unix; on Windows the file's inherited permissions are replaced by one
     /// entry for the user (`icacls`) before the token goes in; when that fails, the still empty file
     /// is removed and no token is written. A file left by an earlier launch is replaced. The process
-    /// file beside it ([`pid_path`]) records this process, best effort.
-    pub fn write_token_file(&self, path: &Path, token: &str) -> Result<()> {
+    /// file beside it ([`pid_path`]) records this process, best effort. `channel`: the file is
+    /// the app's control channel's, which [`App::find_app`] finds, so the process file carries
+    /// [`CHANNEL_MARK`]; the app's other endpoints (the agent chat's) leave it out.
+    pub fn write_token_file(&self, path: &Path, token: &str, channel: bool) -> Result<()> {
         #[cfg(windows)]
         let restrict = |p: &Path| restrict_to_user(p, self.custom_control_dir().is_some());
         #[cfg(not(windows))]
         let restrict = |_: &Path| Ok(());
-        write_token_file_with(path, token, restrict)
+        write_token_file_with(path, token, channel, restrict)
     }
 }
 
@@ -251,13 +281,31 @@ pub fn pid_path(path: &Path) -> PathBuf {
     path.with_extension("pid")
 }
 
+/// The last field of `<port>.pid` when the token file is the app's control channel's, not
+/// another endpoint's ([`App::write_token_file`]).
+pub const CHANNEL_MARK: &str = "control";
+
 /// `<pid> [<start time>]`; anything else (or no file) is no information.
 fn read_pid_file(path: &Path) -> Option<(u32, Option<u64>)> {
+    read_pid_fields(path).map(|(pid, start, _)| (pid, start))
+}
+
+/// `<pid> [<start time>] [control]`: the process, its start time and whether it carries
+/// [`CHANNEL_MARK`].
+fn read_pid_fields(path: &Path) -> Option<(u32, Option<u64>, bool)> {
     let mut text = String::new();
     std::fs::File::open(path).ok()?.take(256).read_to_string(&mut text).ok()?;
     let mut fields = text.split_whitespace();
     let pid = fields.next()?.parse::<u32>().ok().filter(|&pid| pid > 0)?;
-    Some((pid, fields.next().and_then(|s| s.parse().ok())))
+    let rest: Vec<&str> = fields.collect();
+    Some((pid, rest.first().and_then(|s| s.parse().ok()), rest.contains(&CHANNEL_MARK)))
+}
+
+/// Whether something accepts a connection on loopback `port`; a file left by an app that crashed
+/// names a closed port.
+fn listens(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).is_ok()
 }
 
 /// Whether the process that wrote a token file is known to be gone: not running, or its id now
@@ -331,7 +379,7 @@ pub fn tokens_match(a: &str, b: &str) -> bool {
 }
 
 /// [`App::write_token_file`], with `restrict` limiting the new file to the user (Windows).
-fn write_token_file_with(path: &Path, token: &str, restrict: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+fn write_token_file_with(path: &Path, token: &str, channel: bool, restrict: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let dir = path.parent().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "no folder"))?;
     std::fs::create_dir_all(dir)?;
     let _ = std::fs::remove_file(path);
@@ -356,7 +404,9 @@ fn write_token_file_with(path: &Path, token: &str, restrict: impl FnOnce(&Path) 
     f.write_all(b"\n")?;
     f.sync_all()?;
     let pid = std::process::id();
-    let line = process_start(pid).map_or_else(|| format!("{pid}\n"), |start| format!("{pid} {start}\n"));
+    let start = process_start(pid).map(|start| format!(" {start}")).unwrap_or_default();
+    let mark = if channel { format!(" {CHANNEL_MARK}") } else { String::new() };
+    let line = format!("{pid}{start}{mark}\n");
     // Replaced as the token file is, never written through a link planted in its place, which
     // would have this launch overwrite the file the link points to.
     let pid_file = pid_path(path);
@@ -604,14 +654,14 @@ mod tests {
     fn a_token_file_that_could_not_be_restricted_is_removed() {
         let dir = std::env::temp_dir().join(format!("solidcraft-control-restrict-{}", std::process::id()));
         let path = dir.join("7879.token");
-        let e = write_token_file_with(&path, "secret-token", |p| {
+        let e = write_token_file_with(&path, "secret-token", true, |p| {
             assert_eq!(std::fs::read(p).unwrap(), b"", "restricted before the token goes in");
             restriction_result(IcaclsEnd::TimedOut, true, p)
         })
         .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::TimedOut);
         assert!(!path.exists() && !pid_path(&path).exists());
-        write_token_file_with(&path, "secret-token", |p| restriction_result(IcaclsEnd::TimedOut, false, p)).unwrap();
+        write_token_file_with(&path, "secret-token", true, |p| restriction_result(IcaclsEnd::TimedOut, false, p)).unwrap();
         assert_eq!(read_token(&path).as_deref(), Some("secret-token"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -736,7 +786,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("control")).unwrap();
         std::fs::write(&path, "stale").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        TEST.write_token_file(&path, "0123456789abcdef0123456789abcdef").unwrap();
+        TEST.write_token_file(&path, "0123456789abcdef0123456789abcdef", true).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
@@ -759,8 +809,8 @@ mod tests {
         let (first, second) = ("a".repeat(64), "b".repeat(64));
         // The first window, then the second on the same port, each writing both files.
         for token in [&first, &second] {
-            TEST.write_token_file(&file, token).unwrap();
-            TEST.write_token_file(&current, "27878").unwrap();
+            TEST.write_token_file(&file, token, true).unwrap();
+            TEST.write_token_file(&current, "27878", false).unwrap();
         }
         // The first closes: the second's files stay.
         remove_token_file(&file, &first);
@@ -776,10 +826,70 @@ mod tests {
         assert!(!file.exists() && !pid_path(&file).exists() && !current.exists() && !pid_path(&current).exists());
         // With no token file left (removed by hand, or never written), the discovery file of the
         // port still goes; a missing file is no error.
-        TEST.write_token_file(&current, "27878").unwrap();
+        TEST.write_token_file(&current, "27878", false).unwrap();
         remove_token_file(&file, &second);
         remove_discovery(&current, &file, 27878, &second);
         assert!(!current.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #33948: a client finds the app from each app's own files. The app started last wins; when it
+    /// quits, the other is still found. A file whose process exited, a port that doesn't listen and
+    /// the agent chat's endpoint (no mark) are never taken; the discovery file only serves an app
+    /// from before the mark.
+    #[test]
+    fn a_client_finds_the_running_channel_started_last() {
+        thread_local! {
+            static DIR: std::cell::RefCell<Option<OsString>> = const { std::cell::RefCell::new(None) };
+        }
+        let app = App { env: |k| DIR.with(|d| if k == "CONTROL_DIR" { d.borrow().clone() } else { None }), ..TEST };
+        let dir = std::env::temp_dir().join(format!("solidcraft-control-find-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        DIR.with(|d| *d.borrow_mut() = Some(dir.clone().into_os_string()));
+        let write = |port: u16, channel: bool, secs: u64| {
+            let path = dir.join(format!("{port}.token"));
+            write_token_file_with(&path, &format!("token-{port}"), channel, |_| Ok(())).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+            path
+        };
+        let all = |_: u16| true;
+        // Two apps, then the chat endpoint of the second, started last of all.
+        write(27878, true, 1000);
+        let second = write(27879, true, 2000);
+        let current = dir.join("current.port");
+        write_port_file_with(&current, 27879, |_| Ok(())).unwrap();
+        write(50000, false, 3000);
+        assert_eq!(read_pid_fields(&pid_path(&second)).map(|(pid, _, marked)| (pid, marked)), Some((std::process::id(), true)));
+        assert_eq!(app.find_app_with(all), Some(27879));
+        assert_eq!(app.find_app_with(|port| port != 27879), Some(27878), "a port that doesn't listen");
+        // The second quits and takes the discovery file with it; the first is still found.
+        remove_token_file(&second, "token-27879");
+        remove_discovery(&current, &second, 27879, "token-27879");
+        assert!(!current.exists());
+        assert_eq!(app.find_app_with(all), Some(27878));
+        // A newer file whose process has exited is skipped, where the exit can be found out.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "auth::tests::tokens_compare_whole"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        let stale = write(27880, true, 4000);
+        std::fs::write(pid_path(&stale), format!("{pid} {CHANNEL_MARK}\n")).unwrap();
+        if process_running(pid) == Some(false) {
+            assert_eq!(app.find_app_with(all), Some(27878));
+        }
+        // The main channel off: the chat endpoint is never found; an older app's discovery file is.
+        for port in [27878, 27880] {
+            remove_token_file(&dir.join(format!("{port}.token")), &format!("token-{port}"));
+        }
+        assert_eq!(app.find_app_with(all), None);
+        write_port_file_with(&current, 27881, |_| Ok(())).unwrap();
+        assert_eq!(app.find_app_with(all), Some(27881));
+        assert_eq!(app.find_app_with(|port| port != 27881), None);
+        DIR.with(|d| *d.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -845,7 +955,7 @@ mod tests {
         // Token files still go through restricted permissions (icacls on Windows, 0600 on Unix).
         let token = "0123456789abcdef0123456789abcdef";
         let token_path = scoped.token_path(27880).unwrap();
-        scoped.write_token_file(&token_path, token).unwrap();
+        scoped.write_token_file(&token_path, token, true).unwrap();
         #[cfg(windows)]
         assert_eq!(RESTRICT_CALLS.with(|c| c.get()), 1, "write_token_file must still invoke restrict_to_user");
         #[cfg(unix)]
@@ -952,7 +1062,7 @@ mod tests {
             std::os::unix::fs::symlink(target, &link).unwrap();
         }
 
-        write_token_file_with(&path, "secret-token", |_| Ok(())).unwrap();
+        write_token_file_with(&path, "secret-token", true, |_| Ok(())).unwrap();
         for (target, file) in [(&token_target, path.clone()), (&pid_target, pid_path(&path))] {
             assert_eq!(std::fs::read_to_string(target).unwrap(), "untouched", "{}", file.display());
             assert!(!std::fs::symlink_metadata(&file).unwrap().file_type().is_symlink(), "{}", file.display());

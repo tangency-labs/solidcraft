@@ -15,10 +15,44 @@ const FORMULA_STARTS: [char; 11] = ['=', '+', '-', '@', '\t', '\r', '\n', '＝',
 /// `;` splits there and the new cell could start a formula), a quote, a tab or a line break.
 const NEEDS_QUOTES: [char; 6] = [',', ';', '"', '\t', '\r', '\n'];
 
-/// A text field, quoted only when it needs quotes.
+/// The separator a CSV file uses, read from its header line: `;` when the header has a `;` and no
+/// `,` outside quotes, else `,`. Spreadsheets set to German, French, Spanish and many other
+/// languages write `;` because their decimal mark is a comma, so a value such as `2,5 mm` is
+/// one field there. A header names columns and never holds a comma, so this is safe to read from.
+pub fn separator(header: &str) -> char {
+    let (mut quoted, mut semicolon, mut comma) = (false, false, false);
+    for c in header.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => semicolon = true,
+            ',' if !quoted => comma = true,
+            _ => {}
+        }
+    }
+    if semicolon && !comma { ';' } else { ',' }
+}
+
+/// `text` with the line ends of "CSV (Macintosh)", a carriage return alone, read as line feeds.
+/// A carriage return before a line feed, or inside quotes, stays as it is.
+pub fn line_feeds(text: &str) -> Cow<'_, str> {
+    if !text.contains('\r') {
+        return Cow::Borrowed(text);
+    }
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    let mut out = String::with_capacity(text.len());
+    while let Some(c) = chars.next() {
+        quoted ^= c == '"';
+        out.push(if c == '\r' && !quoted && chars.peek() != Some(&'\n') { '\n' } else { c });
+    }
+    Cow::Owned(out)
+}
+
+/// A text field, quoted only when it needs quotes. Spaces at its ends need them too: a reader may
+/// take them off a field without quotes, as the parameter import does.
 pub fn field(text: &str) -> String {
     let text = guard(text);
-    if text.contains(NEEDS_QUOTES) { quote(&text) } else { text.into_owned() }
+    if text.contains(NEEDS_QUOTES) || text.trim() != text { quote(&text) } else { text.into_owned() }
 }
 
 /// A text field, always in quotes.

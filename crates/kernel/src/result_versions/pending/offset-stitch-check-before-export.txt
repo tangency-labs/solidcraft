@@ -1,1 +1,0 @@
-offset: Surface Offset's face-by-face stitch checks the sewn body as the stitch made it, before its export rewrites it, so a sheet kinked a hair that main refused since #28985 offsets again (#32959)

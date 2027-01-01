@@ -1,0 +1,32 @@
+{
+  "eu": {
+    "cmd.sketch.helix": "Helize",
+    "help.sketch.helix": "Helize bat marrazten du aurpegi zilindriko edo koniko batean kiribilduta, aurpegiari lotutako 3D kurba gisa. Eman bira kopurua, urratsa edo biak; hasi eta amaitu angelu batean edo puntu batean, eta aukeratu zein norabidetan kiribiltzen den. Erabili ekorketa baten bide gisa malgukietarako, hariztadurarako eta kiribilketarako.",
+    "ui.edit_helix": "Editatu helizea",
+    "ui.helix_clockwise": "Erlojuaren norabidean",
+    "ui.helix_condition_angle": "Angelua",
+    "ui.helix_condition_point": "Puntua",
+    "ui.helix_counterclockwise": "Erlojuaren aurkako norabidean",
+    "ui.helix_direction": "Norabidea",
+    "ui.helix_done": "Helizea: {turns} bira, {pitch} mm-ko urratsa",
+    "ui.helix_end": "Amaiera",
+    "ui.helix_end_angle": "Amaierako angelua",
+    "ui.helix_end_point": "Amaierako puntua",
+    "ui.helix_face": "Aurpegia",
+    "ui.helix_face_tip": "Helizea kiribiltzeko aurpegi zilindriko edo konikoa.",
+    "ui.helix_input": "Sarrera mota",
+    "ui.helix_input_pitch": "Urratsa",
+    "ui.helix_input_turns": "Biraketak",
+    "ui.helix_input_turns_and_pitch": "Biraketak eta urratsa",
+    "ui.helix_pick_face": "Aukeratu aurpegi zilindriko edo konikoa",
+    "ui.helix_pick_point": "Aukeratu aurpegiko puntua",
+    "ui.helix_pitch": "Urratsa",
+    "ui.helix_point_tip": "Aurpegiko puntu bat, hasiera edo amaiera puntu bat denean erabiltzen dena.",
+    "ui.helix_revolutions": "Birak",
+    "ui.helix_start": "Hasiera",
+    "ui.helix_start_angle": "Hasierako angelua",
+    "ui.helix_start_point": "Hasierako puntua",
+    "ui.sketch_link_source.helix": "Helizea hemen: {body}",
+    "ui.sketch_link_source.helix_named": "Helizea"
+  }
+}

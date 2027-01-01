@@ -14,8 +14,8 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_plane};
 use solidcore::query::api_queries::{edge_closest_point, surface_closest_point};
 use solidcore::sweep::section_blend::{
-    open_section_turns, point_frames, section_frames, section_frames_outward, section_positions,
-    FrameOptions,
+    chain_frames_outward, open_section_turns, pair_closed_sections, point_frames, section_frames,
+    section_frames_outward, section_positions, ClosedSection, FrameOptions, Stop,
 };
 use solidcore::topology::{Brep, EdgeId};
 use solidcore::{Kernel, SolidError};
@@ -46,6 +46,23 @@ fn near(a: Vec3, b: Vec3, tol: f64) -> bool {
 }
 
 fn positive_u_sheet(k: &mut Kernel, net: solidcore::nurbs::srf_basic::Surface) -> (Brep, EdgeId) {
+    sheet_from(k, net, -1.0)
+}
+
+/// `net` over u from 0 to 1 and v from 0 to 1, and its edge along u = 0.
+fn positive_quarter_sheet(
+    k: &mut Kernel,
+    net: solidcore::nurbs::srf_basic::Surface,
+) -> (Brep, EdgeId) {
+    sheet_from(k, net, 0.0)
+}
+
+/// `net` over u from 0 to 1 and v from `start` to 1, and its edge along u = 0.
+fn sheet_from(
+    k: &mut Kernel,
+    net: solidcore::nurbs::srf_basic::Surface,
+    start: f64,
+) -> (Brep, EdgeId) {
     use solidcore::geom::extent2d::Extent2d;
     use solidcore::geom::tol::USE_DEFAULT;
     use solidcore::nurbs::b_spline_surface::BSplineSurface;
@@ -54,9 +71,9 @@ fn positive_u_sheet(k: &mut Kernel, net: solidcore::nurbs::srf_basic::Surface) -
 
     let surface = Surface::from(BSplineSurface::from_nurb(net, false));
     let mut sheet = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
-    let trim = Extent2d::from_points(Point2::new(0.0, -1.0), Point2::new(1.0, 1.0));
+    let trim = Extent2d::from_points(Point2::new(0.0, start), Point2::new(1.0, 1.0));
     face_on(k, &mut sheet, surface, &trim).unwrap();
-    let edge = pick(k, &sheet, [0.0, 0.0, 0.0]);
+    let edge = pick(k, &sheet, [0.0, 0.5 * (start + 1.0), 0.0]);
     (sheet, edge)
 }
 
@@ -134,6 +151,160 @@ fn a_support_frame_refuses_a_leave_direction_that_crosses_back_at_a_fold() {
         matches!(result, Err(SolidError::InvalidInput { reason, .. })
         if reason.contains("outgoing span"))
     );
+}
+
+/// On z = |x| a direction that runs along the crease on the one side but for rounding, and down the
+/// other side, leaves into that other one.
+#[test]
+fn a_direction_along_a_crease_on_one_side_only_leaves_into_the_other() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    let rows = [-1.0_f64, 0.0, 1.0]
+        .map(|x| {
+            [-1.0, 1.0]
+                .map(|y| CPoint::new(x, y, x.abs(), NOW))
+                .to_vec()
+        })
+        .to_vec();
+    let net = Net::new(
+        rows,
+        1,
+        1,
+        vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let mut k = Kernel::default();
+    let (sheet, edge) = positive_u_sheet(&mut k, net);
+    let leave = Vec3::new(-1.0, 1.0, 1.0 - 1e-13);
+    let want = Vec3::new(-1.0, 1.0, 1.0).unitize().unwrap();
+    for f in section_frames(&k, &sheet, &[edge], leave, &opts(3)).unwrap() {
+        assert!(near(f.leave, want, 1e-9), "{:?}", f.leave);
+    }
+}
+
+/// Where knot lines of both parameters meet, the two spans of the one are compared on the same side
+/// of the other. Four flat quarters meet at the origin with the slopes 1 and 3 in x and 0 and 1 in
+/// y. The direction (3, -1, -3) runs along the x knot line in the quarter of (+, +) and in that of
+/// (-, -), but for rounding towards the other sign of x. Only the quarter (+, -) between them holds
+/// it: there its part in the plane x + y = z is (1, -2, -1).
+#[test]
+fn a_direction_at_a_corner_of_knot_lines_leaves_into_the_quarter_that_holds_it() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    let up = |x: f64| if x > 0.0 { 1.0 + 1e-13 } else { 3e-13 - 3.0 };
+    let along = |y: f64| y.min(0.0);
+    let rows = [-1.0_f64, 0.0, 1.0]
+        .map(|x| {
+            let slope = if x == 0.0 { 0.0 } else { up(x) };
+            [-1.0_f64, 0.0, 1.0]
+                .map(|y| CPoint::new(x, y, slope + along(y), NOW))
+                .to_vec()
+        })
+        .to_vec();
+    let knots = vec![-1.0, -1.0, 0.0, 1.0, 1.0];
+    let net = Net::new(rows, 1, 1, knots.clone(), knots).unwrap();
+    let mut k = Kernel::default();
+    let (sheet, edge) = positive_quarter_sheet(&mut k, net);
+    let leave = Vec3::new(3.0, -1.0, -3.0);
+    let frames = section_frames(&k, &sheet, &[edge], leave, &opts(3)).unwrap();
+    let corner = frames.iter().find(|f| f.p.length() < 1e-12).unwrap();
+    let want = Vec3::new(1.0, -2.0, -1.0).unitize().unwrap();
+    assert!(near(corner.leave, want, 1e-9), "{:?}", corner.leave);
+}
+
+/// A wall over an arc of more than 90° has a knot in its middle, where the middle one of an odd
+/// number of stations stands. Left down and towards the axis, in the arc's plane of symmetry, the
+/// frame there leaves straight down the wall: its part round the wall is rounding, which must not
+/// decide the side of the knot. Every station leaves by the direction's part in the wall's plane
+/// there and bends by the wall's normal curvature, `-sin^2(a) / R`, `sin(a)` that part's share
+/// round the wall. That holds far from the origin too, where the rounding is larger (7.6 km, a
+/// million times the smallest radius), and where the foot lies on a knot line of the wall's height.
+#[test]
+fn a_wall_is_left_smoothly_at_the_knot_in_its_middle() {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::tol::USE_DEFAULT;
+    use solidcore::nurbs::b_spline_surface::BSplineSurface;
+    use solidcore::nurbs::math::CPoint;
+    use solidcore::nurbs::srf_basic::Surface as Net;
+    use solidcore::surface::surface::Surface;
+    use solidcore::topology::brep::{p3::new_brep, sheet::face_on};
+
+    let near_origin = (Vec3::ZERO, 1e-9);
+    // Off the origin the place of the station on the wall is rounded as well.
+    let far = [Vec3::new(3e4, -7e4, 0.0), Vec3::new(3e6, -7e6, 0.0)].map(|at| (at, 3e-9));
+    // The rows of the wall, their knots, and the knot its face starts at, where the foot is.
+    let plain = (vec![0.0, 20.0], vec![0.0, 0.0, 1.0, 1.0], 0.0);
+    let crossed = (vec![-20.0, 0.0, 20.0], vec![0.0, 0.0, 0.5, 1.0, 1.0], 0.5);
+    let places = [near_origin, far[0], far[1]];
+    let cases = [plain, crossed]
+        .into_iter()
+        .flat_map(|wall| places.map(|place| (wall.clone(), place)))
+        .flat_map(|(wall, place)| [5.0, 12.0, 25.0, 40.0].map(|r| (r, wall.clone(), place)));
+    for (radius, (heights, height_knots, start), (centre, within)) in cases {
+        for degrees in (95..=175).step_by(5) {
+            let sweep = f64::from(degrees).to_radians();
+            // Two rational quadratic arcs of half the sweep each.
+            let w = det::cos(sweep / 4.0);
+            let rows = (0..5)
+                .map(|i| {
+                    let (sin, cos) = det::sin_cos(sweep * f64::from(i) / 4.0);
+                    let (reach, w) = if i % 2 == 1 {
+                        (radius / w, w)
+                    } else {
+                        (radius, 1.0)
+                    };
+                    heights
+                        .iter()
+                        .map(|&z| {
+                            CPoint::weighted(centre + Vec3::new(reach * cos, reach * sin, z), w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let net = Net::new(
+                rows,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+                height_knots.clone(),
+            )
+            .unwrap();
+            let mut k = Kernel::default();
+            let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+            let mut sheet = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+            let trim = Extent2d::from_points(Point2::new(0.0, start), Point2::new(1.0, 1.0));
+            face_on(&mut k, &mut sheet, surface, &trim).unwrap();
+            let (sin, cos) = det::sin_cos(sweep / 2.0);
+            let foot = pick(
+                &k,
+                &sheet,
+                [centre.x + radius * cos, centre.y + radius * sin, 0.0],
+            );
+            for inward in [0.1, 0.35, 0.6, 1.0, 1.7] {
+                let leave = Vec3::new(-inward * cos, -inward * sin, -1.0);
+                let frames =
+                    section_frames(&k, &sheet, &[foot], leave, &opts(33)).unwrap_or_else(|e| {
+                        panic!("R{radius} about {centre:?}, {degrees}°, inward {inward}: {e}")
+                    });
+                let to = leave.unitize().unwrap();
+                for f in &frames {
+                    let out = Vec3::new(f.p.x - centre.x, f.p.y - centre.y, 0.0)
+                        .unitize()
+                        .unwrap();
+                    let round = Vec3::new(-out.y, out.x, 0.0);
+                    let want = (to - out * to.dot(out)).unitize().unwrap();
+                    let bend = -det::powi(want.dot(round), 2) / radius;
+                    assert!(
+                        near(f.leave, want, within) && (f.bend.dot(out) - bend).abs() < within,
+                        "R{radius} about {centre:?}, {degrees}°, inward {inward}: {f:?}, not {want:?}, {bend}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// A cylinder's top rim (radius 5 at z = 10), left along the axis, down the wall: the wall's
@@ -415,6 +586,101 @@ fn a_cylinder_rim_left_outward_up_its_wall_is_straight() {
         assert!(near(f.leave, Vec3::Z, 1e-9), "{:?}", f.leave);
         assert!(f.bend.length() <= 1e-9, "{:?}", f.bend);
         assert!(f.bend_change.length() <= 1e-9, "{:?}", f.bend_change);
+    }
+}
+
+/// The closed chain `chain` of `b` at `stations` stations from its own start.
+fn stops_round(k: &Kernel, b: &Brep, chain: &[EdgeId], stations: usize) -> Vec<Stop> {
+    let section = ClosedSection::of_edges(k, b, chain).unwrap();
+    let place = pair_closed_sections(std::slice::from_ref(&section), 0)
+        .unwrap()
+        .places[0];
+    section.stops(k, place, stations).unwrap()
+}
+
+/// A cylinder's top rim of radius 5 with a circle of radius 6 in its plane, its middle 9 aside.
+/// On average the step to the partner runs out of the top face, by 1, and never up the wall, so
+/// the top is left all round. The stations whose own partner lies inwards follow.
+#[test]
+fn a_round_rim_is_left_over_one_face_all_round() {
+    let mut k = Kernel::default();
+    let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+    let rim = [pick(&k, &b, [0.0, 5.0, 10.0])];
+    let stops = stops_round(&k, &b, &rim, 41);
+    let radial = |p: Point3| Vec3::new(p.x / 5.0, p.y / 5.0, 0.0);
+    let paired: Vec<Point3> = stops
+        .iter()
+        .map(|s| s.p + radial(s.p) + Vec3::new(9.0, 0.0, 0.0))
+        .collect();
+    let frames = chain_frames_outward(&k, &mut b, &rim, &stops, &paired, true).unwrap();
+    assert_eq!(frames.len(), 41);
+    assert_eq!(frames.first(), frames.last());
+    for f in &frames {
+        assert!(near(f.leave, radial(f.p), 1e-6), "{:?}: {:?}", f.p, f.leave);
+    }
+}
+
+/// A rim whose curve stops 5e-4 short of the vertex it set off from is closed: it comes back to
+/// that vertex.
+#[test]
+fn a_rim_that_comes_back_to_its_vertex_is_closed_whatever_its_curve_s_gap() {
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::topology::edge;
+
+    let mut k = Kernel::default();
+    let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+    let rim = pick(&k, &b, [0.0, 5.0, 10.0]);
+    let whole = edge::interval(&b, rim).unwrap();
+    let short = Extent1d::from_min_max(whole.min(), whole.max() - 1e-4);
+    edge::set_interval(&mut b, rim, &short).unwrap();
+    let section = ClosedSection::of_edges(&k, &b, &[rim]).unwrap();
+    let pairing = pair_closed_sections(std::slice::from_ref(&section), 0).unwrap();
+    assert!(!pairing.corners);
+}
+
+/// A box's top rim, 60 round, at 61 stations: one a unit, so four are its corners. Towards points
+/// outside in its plane the top face is left, square to each edge, and at a corner along the
+/// middle of the two edges' directions. Towards points above the four walls are, straight up,
+/// corners too: one side of the rim, though it is four faces.
+#[test]
+fn a_box_rim_is_left_over_one_side_with_the_middle_direction_at_its_corners() {
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::ZERO, 20.0, 10.0, 5.0).unwrap();
+    let rim = [
+        [10.0, 0.0, 5.0],
+        [20.0, 5.0, 5.0],
+        [10.0, 10.0, 5.0],
+        [0.0, 5.0, 5.0],
+    ]
+    .map(|p| pick(&k, &b, p));
+    let stops = stops_round(&k, &b, &rim, 61);
+    // out of the rectangle 20 by 10, along both axes at a corner
+    let out = |p: Point3| {
+        let along = |c: f64, size: f64| {
+            if c < 1e-6 {
+                -1.0
+            } else if c > size - 1e-6 {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        Vec3::new(along(p.x, 20.0), along(p.y, 10.0), 0.0)
+            .unitize()
+            .unwrap()
+    };
+    let corners = stops[..60]
+        .iter()
+        .filter(|s| out(s.p).x.abs() > 0.1 && out(s.p).y.abs() > 0.1)
+        .count();
+    assert_eq!(corners, 4);
+    for up in [false, true] {
+        let way = |p: Point3| if up { Vec3::Z } else { out(p) };
+        let paired: Vec<Point3> = stops.iter().map(|s| s.p + way(s.p) * 3.0).collect();
+        let frames = chain_frames_outward(&k, &mut b, &rim, &stops, &paired, true).unwrap();
+        for f in &frames {
+            assert!(near(f.leave, way(f.p), 1e-6), "{:?}: {:?}", f.p, f.leave);
+        }
     }
 }
 
@@ -700,5 +966,334 @@ fn closed_or_malformed_sections_are_not_turned() {
     assert_eq!(
         open_section_turns(&k, &[open, barely_open]).unwrap(),
         vec![false, false]
+    );
+}
+
+#[test]
+fn outward_frames_read_material_span_at_interior_knot_on_trimmed_face() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    // C1 join at u = 0 between a flat trimmed-away span u in [-1, 0] (z = 0)
+    // and the material span u in [0, 1] (z = x^2 + x^3).
+    let rows = [
+        (-1.0, 0.0),
+        (-2.0 / 3.0, 0.0),
+        (-1.0 / 3.0, 0.0),
+        (0.0, 0.0),
+        (1.0 / 3.0, 0.0),
+        (2.0 / 3.0, 1.0 / 3.0),
+        (1.0, 2.0),
+    ]
+    .into_iter()
+    .map(|(x, z)| [-1.0, 1.0].map(|y| CPoint::new(x, y, z, NOW)).to_vec())
+    .collect();
+    let net = Net::new(
+        rows,
+        3,
+        1,
+        vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let mut k = Kernel::default();
+    let (mut sheet, edge) = positive_u_sheet(&mut k, net);
+    let frames =
+        section_frames_outward(&k, &mut sheet, &[edge], Vec3::new(-1.0, 0.0, 0.0), 3).unwrap();
+    assert_eq!(frames.len(), 3);
+    for f in &frames {
+        assert!(
+            near(f.leave, Vec3::new(-1.0, 0.0, 0.0), 1e-12),
+            "{:?}",
+            f.leave
+        );
+        assert!((f.bend.z - 2.0).abs() < 1e-9, "{:?}", f.bend);
+        assert!(
+            (f.bend_change.z - (-6.0)).abs() < 1e-9,
+            "{:?}",
+            f.bend_change
+        );
+    }
+
+    // C0 fold z = |x| trimmed to u in [0, 1].
+    let fold_rows = [-1.0_f64, 0.0, 1.0]
+        .into_iter()
+        .map(|x| {
+            [-1.0, 1.0]
+                .map(|y| CPoint::new(x, y, x.abs(), NOW))
+                .to_vec()
+        })
+        .collect();
+    let fold_net = Net::new(
+        fold_rows,
+        1,
+        1,
+        vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let (mut fold_sheet, fold_edge) = positive_u_sheet(&mut k, fold_net);
+    let fold_frames = section_frames_outward(
+        &k,
+        &mut fold_sheet,
+        &[fold_edge],
+        Vec3::new(-1.0, 0.0, 0.0),
+        3,
+    )
+    .unwrap();
+    let expected_leave = Vec3::new(-1.0, 0.0, -1.0).unitize().unwrap();
+    assert_eq!(fold_frames.len(), 3);
+    for f in &fold_frames {
+        assert!(near(f.leave, expected_leave, 1e-12), "{:?}", f.leave);
+        assert!(f.bend.length() < 1e-9, "{:?}", f.bend);
+        assert!(f.bend_change.length() < 1e-9, "{:?}", f.bend_change);
+    }
+
+    // Sheared corner: S(u, v) = (u + v, v, f(v)) with f(v) = 0 for v < 0 and
+    // f(v) = v^2 + v^3 for v >= 0, trimmed to [0, 1]^2. At the lower endpoint
+    // (0, 0) of edge u = 0, outward leave = (-1, 1, 0) / sqrt(2) gives du < 0
+    // and dv > 0; endpoint selection must follow the edge's inward tangent
+    // (+v) so it reads the retained v >= 0 span instead of the discarded v < 0 span.
+    let v_pts = [
+        (-1.0, 0.0),
+        (-2.0 / 3.0, 0.0),
+        (-1.0 / 3.0, 0.0),
+        (0.0, 0.0),
+        (1.0 / 3.0, 0.0),
+        (2.0 / 3.0, 1.0 / 3.0),
+        (1.0, 2.0),
+    ];
+    let sheared_rows = [0.0, 1.0]
+        .into_iter()
+        .map(|u| {
+            v_pts
+                .into_iter()
+                .map(|(v, z)| CPoint::new(u + v, v, z, NOW))
+                .collect()
+        })
+        .collect();
+    let sheared_net = Net::new(
+        sheared_rows,
+        1,
+        3,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let (mut sheared_sheet, sheared_edge) = {
+        use solidcore::geom::extent2d::Extent2d;
+        use solidcore::geom::tol::USE_DEFAULT;
+        use solidcore::nurbs::b_spline_surface::BSplineSurface;
+        use solidcore::surface::surface::Surface;
+        use solidcore::topology::brep::{p3::new_brep, sheet::face_on};
+
+        let surface = Surface::from(BSplineSurface::from_nurb(sheared_net, false));
+        let mut sheet = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let trim = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
+        face_on(&mut k, &mut sheet, surface, &trim).unwrap();
+        let edge = pick(&k, &sheet, [0.5, 0.5, 0.375]);
+        (sheet, edge)
+    };
+    let sheared_frames = section_frames_outward(
+        &k,
+        &mut sheared_sheet,
+        &[sheared_edge],
+        Vec3::new(-1.0, 1.0, 0.0),
+        3,
+    )
+    .unwrap();
+    assert_eq!(sheared_frames.len(), 3);
+    let corner = sheared_frames
+        .iter()
+        .find(|f| f.p.distance(Point3::ZERO) < 1e-9)
+        .expect("sheared corner endpoint frame");
+    assert!(
+        near(
+            corner.leave,
+            Vec3::new(-1.0, 1.0, 0.0).unitize().unwrap(),
+            1e-12
+        ),
+        "{:?}",
+        corner.leave
+    );
+    assert!((corner.bend.z - 1.0).abs() < 1e-9, "{:?}", corner.bend);
+    assert!(
+        (corner.bend_change.z - 3.0 / 2.0_f64.sqrt()).abs() < 1e-9,
+        "{:?}",
+        corner.bend_change
+    );
+}
+
+/// A chain that no one face bounds, read part by part: on a box
+/// of 20 by 10 by 5, its top front edge (20), the vertical edge at its end (5) and the bottom
+/// edge of the side beside that (10). The first two bound the front, the third does not, so the
+/// chain breaks at 25 of its 35 mm. Each part's frames leave in its own face's plane, and the
+/// two parts share the station they meet at.
+#[test]
+fn a_chain_over_several_faces_is_read_between_its_breaks() {
+    use solidcore::sweep::section_blend::{
+        face_breaks, section_frames_in_parts, section_positions_in_parts,
+    };
+    let mut k = Kernel::default();
+    let b = create_box(&mut k, Point3::ZERO, 20.0, 10.0, 5.0).unwrap();
+    let chain = [[10.0, 0.0, 5.0], [20.0, 0.0, 2.5], [20.0, 5.0, 0.0]].map(|p| pick(&k, &b, p));
+    assert!(face_breaks(&k, &b, &chain[..2]).unwrap().is_empty());
+    let breaks = face_breaks(&k, &b, &chain).unwrap();
+    assert_eq!(breaks.len(), 1);
+    assert!((breaks[0] - 25.0 / 35.0).abs() < 1e-12, "{breaks:?}");
+    let leave = Vec3::new(1.0, 2.0, -3.0);
+    assert!(section_frames(&k, &b, &chain, leave, &opts(5)).is_err());
+
+    let parts = [[0.0, breaks[0]], [breaks[0], 1.0]];
+    let frames = section_frames_in_parts(&k, &b, &chain, leave, &opts(6), &parts).unwrap();
+    let [front, rest] = &frames[..] else {
+        panic!("two parts: {frames:?}")
+    };
+    // the front is the plane y = 0; its stations stand 5 mm apart, the last on the vertical edge's end
+    let in_front = Vec3::new(1.0, 0.0, -3.0).unitize().unwrap();
+    for (i, f) in front.iter().enumerate() {
+        let s = 5.0 * i as f64;
+        let at = if s <= 20.0 {
+            Point3::new(s, 0.0, 5.0)
+        } else {
+            Point3::new(20.0, 0.0, 25.0 - s)
+        };
+        assert!(
+            near(f.p, at, 1e-9) && near(f.leave, in_front, 1e-12),
+            "{f:?}"
+        );
+    }
+    // the third edge bounds the side x = 20 and the bottom z = 0: the side's plane keeps
+    // sqrt(13) of `leave`, the bottom's sqrt(5)
+    let in_side = Vec3::new(0.0, 2.0, -3.0).unitize().unwrap();
+    for (i, f) in rest.iter().enumerate() {
+        assert!(
+            near(f.p, Point3::new(20.0, 2.0 * i as f64, 0.0), 1e-9)
+                && near(f.leave, in_side, 1e-12),
+            "{f:?}"
+        );
+    }
+    assert_eq!(front[5].p, rest[0].p);
+    let held = section_positions_in_parts(&k, &b, &chain, leave, 6, &parts).unwrap();
+    assert!(held
+        .iter()
+        .flatten()
+        .zip(frames.iter().flatten())
+        .all(|(h, f)| h.p == f.p));
+
+    // The vertical edge alone also bounds the side, which keeps all of this direction, and the
+    // front 1 / sqrt(10) of it: a part on that edge still runs in the front, as its whole run does.
+    let sideways = Vec3::new(0.0, 3.0, -1.0);
+    let parts = [[0.0, 22.0 / 35.0], [22.0 / 35.0, breaks[0]]];
+    let one_run = section_frames_in_parts(&k, &b, &chain, sideways, &opts(5), &parts).unwrap();
+    let down = Vec3::new(0.0, 0.0, -1.0);
+    assert!(
+        one_run.iter().flatten().all(|f| near(f.leave, down, 1e-12)),
+        "{one_run:?}"
+    );
+
+    for part in [
+        [0.5, 0.5],
+        [0.7, 0.2],
+        [-0.1, 0.5],
+        [0.5, 1.1],
+        [f64::NAN, 1.0],
+    ] {
+        assert!(
+            section_frames_in_parts(&k, &b, &chain, leave, &opts(5), &[part]).is_err(),
+            "{part:?}"
+        );
+    }
+}
+
+/// Two strips of a blend take one frame where they meet, and strips that leave there in
+/// different directions are refused: by 0.001 rad, over the 0.01 degree given, at an end held
+/// past G0, and not at one held by position.
+#[test]
+fn strips_share_the_frame_they_meet_at() {
+    use solidcore::sweep::section_blend::{share_corners, EndOrder, SectionFrame};
+    let frame = |x: f64, z: f64, tilt: f64| SectionFrame {
+        p: Point3::new(x, 0.0, z),
+        leave: Vec3::new(0.0, det::sin(tilt), -det::cos(tilt)),
+        bend: Vec3::ZERO,
+        bend_change: Vec3::ZERO,
+    };
+    let strip = |x: f64, tilt: f64| {
+        vec![
+            vec![frame(x, 0.0, tilt), frame(x + 1.0, 0.0, tilt)],
+            vec![frame(x, -5.0, 0.0), frame(x + 1.0, -5.0, 0.0)],
+        ]
+    };
+    let angle = 0.01;
+    let g1 = [EndOrder::G1, EndOrder::G0];
+    let mut close = [strip(0.0, 0.0), strip(1.0, 1e-9)];
+    share_corners(&mut close, g1, angle).unwrap();
+    assert_eq!(close[1][0][0], close[0][0][1]);
+    assert_ne!(close[1][0][1].leave, close[0][0][1].leave);
+    assert!(share_corners(&mut [strip(0.0, 0.0), strip(1.0, 1e-3)], g1, angle).is_err());
+    assert!(share_corners(
+        &mut [strip(0.0, 0.0), strip(1.0, 1e-3)],
+        [EndOrder::G0; 2],
+        angle
+    )
+    .is_ok());
+    assert!(share_corners(&mut [strip(0.0, 0.0), strip(1.5, 0.0)], g1, angle).is_err());
+    // corners 0.0005 mm apart are two places, however far the next section is
+    assert!(share_corners(&mut [strip(0.0, 0.0), strip(1.0005, 0.0)], g1, angle).is_err());
+    // the angle is judged whatever the length of the directions
+    let mut short = [strip(0.0, 0.0), strip(1.0, 0.1)];
+    for f in short.iter_mut().flatten().flatten() {
+        f.leave *= 0.01;
+    }
+    assert!(share_corners(&mut short, g1, angle).is_err());
+}
+
+/// Each section of a blend is cut at the ends' breaks, in its own direction. A wall broken at a
+/// third against one of three equal faces picked from its other end: two thirds from there is a
+/// third from here, up to rounding, so there are two cuts and not three. With as many breaks at
+/// both ends the section midway takes the mean of each pair.
+#[test]
+fn strips_are_cut_where_either_end_changes_face() {
+    use solidcore::sweep::section_blend::strip_parts;
+    let close = |got: &[[f64; 2]], want: &[[f64; 2]]| {
+        got.len() == want.len()
+            && got
+                .iter()
+                .flatten()
+                .zip(want.iter().flatten())
+                .all(|(g, w)| (g - w).abs() < 1e-12)
+    };
+    let third = 1.0 / 3.0;
+    let parts = strip_parts(
+        [&[10.0 / 30.0], &[10.0 / 30.0, 20.0 / 30.0]],
+        &[false, true],
+    );
+    assert!(
+        close(
+            &parts[0],
+            &[[0.0, third], [third, 2.0 * third], [2.0 * third, 1.0]]
+        ),
+        "{parts:?}"
+    );
+    assert!(
+        close(
+            &parts[1],
+            &[[2.0 * third, 1.0], [third, 2.0 * third], [0.0, third]]
+        ),
+        "{parts:?}"
+    );
+    let parts = strip_parts([&[0.2], &[0.6]], &[false; 3]);
+    assert!(close(&parts[1], &[[0.0, 0.4], [0.4, 1.0]]), "{parts:?}");
+    let parts = strip_parts([&[0.5], &[]], &[false; 2]);
+    assert!(
+        parts.iter().all(|p| close(p, &[[0.0, 0.5], [0.5, 1.0]])),
+        "{parts:?}"
+    );
+    // a face of half a millionth of the first chain, beside a break of the other end within a
+    // millionth of both its ends: every part still runs forward
+    let parts = strip_parts([&[0.5, 0.500_000_5], &[0.500_000_9]], &[false; 2]);
+    assert!(
+        parts.iter().flatten().all(|[from, to]| from < to),
+        "{parts:?}"
     );
 }

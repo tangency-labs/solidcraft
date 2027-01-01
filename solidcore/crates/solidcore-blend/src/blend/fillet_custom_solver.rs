@@ -1509,6 +1509,7 @@ impl EiffelTowerCrossSectionFsg {
             ]),
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         };
         BSplineSurface::create_skinned_surface(k, &cross_sections, opts)
     }

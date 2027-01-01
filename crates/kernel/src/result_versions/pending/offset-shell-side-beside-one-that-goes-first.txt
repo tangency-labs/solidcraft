@@ -1,0 +1,1 @@
+offset: a shell keeps a short side that is left because the side beside it goes first, so it no longer cuts a corner off the hollow of some blocks with turned slots, and refuses some it cannot show to be whole (#38534)

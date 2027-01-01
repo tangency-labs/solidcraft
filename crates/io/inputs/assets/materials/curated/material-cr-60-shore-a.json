@@ -1,0 +1,99 @@
+{
+  "id": "material-cr-60-shore-a",
+  "look": "appearance-rubber-black",
+  "card": {
+    "schema_version": 2,
+    "designation": "CR 60 Shore A",
+    "family": "polymer",
+    "description": "Angst+Pfister compound CR 60.309-01, a chloroprene elastomer (neoprene).\nRubber's stiffness depends on the strain; it is not one number. The card holds no stiffness.\nAngst+Pfister's sheet says the values were measured on standard test specimens, are not guaranteed, and are not for specifications.",
+    "designations": [
+      "CR 60.309-01",
+      "Chloroprene elastomer"
+    ],
+    "sources": [
+      {
+        "id": "NEW-20",
+        "title": "Angst+Pfister, Technical Data Sheet \"CR 60.309-01\", 10.12.2025, Status: Released",
+        "kind": "public_reference",
+        "license": "Facts cited from Angst+Pfister's public page; the page is not copied or redistributed.",
+        "reference": "https://www.apsoparts.com/media/downloads/asset//std.lang.all/9-/01/CR_60_309-01.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1300
+        },
+        "source_id": "NEW-20",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Density nominal\" 1.30 ±0.02; DIN 53479",
+          "method": "DIN 53479"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_a",
+          "value": 60
+        },
+        "source_id": "NEW-20",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Hardness nominal\" 60.00 ±5; DIN 53505",
+          "method": "DIN 53505"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_a",
+          "value": 61
+        },
+        "source_id": "NEW-20",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; the measured \"Hardness\" row; DIN 53505",
+          "method": "DIN 53505"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 10000000
+        },
+        "source_id": "NEW-20",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; DIN 53504; \"do not represent guaranteed property values\"",
+          "method": "DIN 53504"
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 2.5
+        },
+        "source_id": "NEW-20",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; DIN 53504; not guaranteed property values",
+          "method": "DIN 53504"
+        }
+      }
+    ]
+  }
+}

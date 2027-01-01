@@ -4,7 +4,7 @@
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
 use cad_geom::det::DetMath;
-use std::f64::consts::{FRAC_PI_3, FRAC_PI_4};
+use std::f64::consts::{FRAC_PI_3, FRAC_PI_4, PI};
 
 use crate::weld_symbol::*;
 use cad_values::{Seg2, Vec2};
@@ -172,4 +172,26 @@ fn hostile_input_is_refused() {
             assert!(weld_contour_mark(face, tangent, outward, G, contour).is_err(), "{face:?} {tangent:?} {outward:?}");
         }
     }
+}
+
+#[test]
+fn toes_blended_mark_is_two_cups_facing_the_weld_and_a_stem_out() {
+    for (face, tangent, outward) in faces() {
+        let [left, right, stem] = toes_blended_mark(face, tangent, outward, G).unwrap();
+        let off = |p: Point2| (p - face).dot(outward);
+        let Seg2::Line { a: foot, b: top } = stem else { panic!("expected a line, got {stem:?}") };
+        let mut ends = Vec::new();
+        for cup in [left, right] {
+            let Seg2::Arc { center, radius, start, sweep } = cup else { panic!("expected an arc, got {cup:?}") };
+            assert!((radius - 0.25 * G).abs() < 1e-12 && (sweep.abs() - PI).abs() < 1e-12);
+            // lowest point towards the face, 0.2 g off it
+            assert!((off(point_at(center, radius, start + sweep / 2.0)) - 0.2 * G).abs() < 1e-9);
+            ends.push((point_at(center, radius, start), point_at(center, radius, start + sweep)));
+        }
+        // the cups meet where the stem starts, the left one behind the tangent
+        assert!((ends[0].1 - foot).len2() < 1e-18 && (ends[1].0 - foot).len2() < 1e-18);
+        assert!((ends[0].0 - foot).dot(tangent) < 0.0);
+        assert!((off(top) - 1.15 * G).abs() < 1e-9);
+    }
+    assert!(toes_blended_mark(Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(1.0, 0.0), G).is_err());
 }

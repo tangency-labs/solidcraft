@@ -8,7 +8,7 @@
 //! name, unit or expression is valid, stays the document's to check, with its messages.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -397,7 +397,10 @@ pub struct ParamChangeKeys {
     pub value: Option<Value>,
     /// The unit: a unit expressions know (`mm`, `in`, `deg`, `kg`, `mm³`, `m²`…; each is listed in
     /// docs/book/src/guide/parameters.md), `""` (no unit) or `text`. Default: the parameter's own,
-    /// or for a new one its value's kind's unit, a length in the design's units.
+    /// or for a new one its value's kind's unit, a length in the design's units. A sketch
+    /// dimension keeps the one given, as a user parameter does. A feature's size has no unit of its
+    /// own: a plain number is read in the one given, and another expression that would change with
+    /// it is refused.
     #[serde(default, deserialize_with = "unit_text")]
     pub unit: Option<String>,
     /// A note to show with the parameter.
@@ -520,7 +523,7 @@ impl<'de> Deserialize<'de> for ParamChangeParams {
                 keys.remove("value");
             }
         }
-        serde_path_to_error::deserialize(&value).map(ParamChangeParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamChangeParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -567,6 +570,32 @@ impl FailedFeature {
     }
 }
 
+/// A feature whose warning a change changed: its name and its warning now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WarnedFeature {
+    /// The feature's name.
+    pub feature: String,
+    /// Its warning after the change; `null` when the change ended the warning it had.
+    pub warning: Option<String>,
+}
+
+impl WarnedFeature {
+    /// Each feature's warning by id, kept before a change to compare with after it.
+    pub fn before(results: &[solidcraft_doc::FeatureResult]) -> HashMap<u64, Option<String>> {
+        results.iter().map(|r| (r.id, r.warning.clone())).collect()
+    }
+
+    /// The features of `results` whose warning is not the one they had `before`, in timeline
+    /// order. A feature that fails is left out: `errors` names it.
+    pub fn changed(before: &HashMap<u64, Option<String>>, results: &[solidcraft_doc::FeatureResult]) -> Vec<WarnedFeature> {
+        results
+            .iter()
+            .filter(|r| before.get(&r.id).map_or(r.warning.is_some(), |w| *w != r.warning) && FailedFeature::message(r).is_none())
+            .map(|r| WarnedFeature { feature: r.name.clone(), warning: r.warning.clone() })
+            .collect()
+    }
+}
+
 /// A feature a configuration rule switched on or off.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SwitchedFeature {
@@ -597,6 +626,15 @@ pub struct ParamChanged {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// One line for each assembly joint (mate) that held before the change and no longer does:
+    /// its name, the occurrences it joins and how far off it is, in the design's length unit.
+    /// The change itself is kept. Left out when every joint still holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mate_warnings: Vec<String>,
+    /// The sketch constraints and dimensions that were on copies a sketch pattern no longer makes
+    /// after the change: they went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<super::sketch_modify::LostWithCopy>,
 }
 
 /// The shapes of a `parameters.change` reply.
@@ -619,6 +657,9 @@ pub enum ParamChangedBody {
         restored: usize,
         /// The features that failed to rebuild.
         errors: Vec<FailedFeature>,
+        /// The features whose warning the change gave, changed or ended, when there are any.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<WarnedFeature>,
         /// The features the configuration rules switched, when they did.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         switched: Vec<SwitchedFeature>,
@@ -658,6 +699,9 @@ pub struct ParamChangedOne {
     pub restored: usize,
     /// The features that failed to rebuild.
     pub errors: Vec<FailedFeature>,
+    /// The features whose warning the change gave, changed or ended, when there are any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<WarnedFeature>,
 }
 
 /// List the parameters: the user's, the sketch dimensions' and the feature inputs', favourites
@@ -701,7 +745,7 @@ impl<'de> Deserialize<'de> for ParamListParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.get("favorites") == Some(&Value::Bool(true))) {
             keys.remove("filter");
         }
-        serde_path_to_error::deserialize(&value).map(ParamListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -918,9 +962,13 @@ pub enum ParameterUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A saved plane's distance from its support.
+    Section { section: u64, name: String, plane: u64 },
     /// A part number built from an expression (its `part_number_expression`): a component's, or
     /// the design's own (component 0).
     PartNumber { component: u64, name: String },
+    /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
+    Weld { weld: u64, name: String, field: String },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -935,8 +983,10 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
             ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
+            ParamUser::Section { section, name, plane } => ParameterUser::Section { section, name, plane },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
+            ParamUser::Weld { weld, name, field } => ParameterUser::Weld { weld, name, field },
         }
     }
 }
@@ -1080,7 +1130,7 @@ impl<'de> Deserialize<'de> for ParamImportParams {
                 _ => {}
             }
         }
-        serde_path_to_error::deserialize(&value).map(ParamImportParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamImportParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1103,6 +1153,11 @@ pub struct ParamImportResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// One line for each assembly joint (mate) that held before the import and no longer does:
+    /// its name, the occurrences it joins and how far off it is, in the design's length unit.
+    /// The import itself is kept. Left out when every joint still holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mate_warnings: Vec<String>,
 }
 
 /// What `expr.evaluate` takes, as the handler reads it: see [`ExprEvaluateParams`].
@@ -1182,7 +1237,7 @@ impl<'de> Deserialize<'de> for ExprEvaluateParams {
         {
             keys.remove("kind");
         }
-        serde_path_to_error::deserialize(&value).map(ExprEvaluateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ExprEvaluateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

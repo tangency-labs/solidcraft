@@ -18,6 +18,7 @@ fn cube_mesh(s: f64) -> Mesh {
         display_only_edges: false,
         seams: vec![],
         smooth_edges: vec![],
+        tangent_edges: vec![],
         sharp_edges: vec![],
         edge_faces: vec![],
     }
@@ -94,6 +95,7 @@ fn display_edge_masks_keep_identity_and_break_only_certified_sharp_patches() {
     let stored = serde_json::to_value(&mesh).unwrap();
     assert_eq!(mesh.surface_patch(0), vec![0, 1, 2]);
     mesh.smooth_edges = vec![true, false];
+    mesh.tangent_edges = vec![false, true];
     assert_eq!(mesh.surface_patch(0), vec![0, 1, 2]);
     assert!(!mesh.shaded_edge_visible(0));
     mesh.smooth_edges[0] = false;
@@ -111,6 +113,7 @@ fn display_edge_masks_keep_identity_and_break_only_certified_sharp_patches() {
     assert_eq!(serde_json::to_value(&mesh).unwrap(), stored);
     let reopened: Mesh = serde_json::from_value(stored).unwrap();
     assert!(reopened.smooth_edges.is_empty() && reopened.sharp_edges.is_empty());
+    assert!(reopened.tangent_edges.is_empty());
     assert!(Mesh::default().shaded_edge_visible(0));
 }
 
@@ -828,8 +831,10 @@ fn surface_patch_matches_reference_across_seams_sharp_multiface_and_disconnected
     assert_eq!(m.surface_patch(15), vec![14, 15]);
     assert_eq!(m.surface_patch(99), vec![99]);
 
+    let patches = m.surface_patches();
     for f in (0..=16).chain([99]) {
         assert_eq!(m.surface_patch(f), reference_surface_patch(&m, f), "full seams face {f}");
+        assert_eq!(patches.patch(f), reference_surface_patch(&m, f), "links read once, face {f}");
     }
 
     // Shorter `seams` than `edge_faces` and longer `seams` than `edge_faces`.
@@ -846,6 +851,23 @@ fn surface_patch_matches_reference_across_seams_sharp_multiface_and_disconnected
     m.seams.clear();
     for f in [0, 4, 12, 99] {
         assert_eq!(m.surface_patch(f), reference_surface_patch(&m, f), "empty seams face {f}");
+    }
+}
+
+/// #7961: each piece of a thread's crest is told from a piece of a circle's rim by its own
+/// points. Selecting the crest asks it of every piece, and each answer walked the whole chain,
+/// which reads the whole mesh first.
+#[test]
+fn a_helix_piece_is_told_from_a_rim_without_its_chain() {
+    let m = helix(300);
+    let before = crate::mesh::CHAIN_CANDIDATES.with(std::cell::Cell::get);
+    for e in 0..300 {
+        assert_eq!(m.circular_rim(e), vec![e], "piece {e}");
+    }
+    let looked = crate::mesh::CHAIN_CANDIDATES.with(std::cell::Cell::get) - before;
+    assert_eq!(looked, 0, "no chain was walked");
+    for e in [0, 150, 299] {
+        assert_eq!(m.circular_rim(e), reference_circular_rim(&m, e), "parity of piece {e}");
     }
 }
 

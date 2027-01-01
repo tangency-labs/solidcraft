@@ -135,6 +135,7 @@ fn legacy_v9_imported_emboss_anchor_and_ordinary_face_paint_replay_without_renam
         shell_piece_order: true,
         kernel_piece_order: true,
         least_face_piece_order: true,
+        guessed_side_names: false,
         touching: solidcraft_doc::Touching::OneBody,
         ..anchored
     };

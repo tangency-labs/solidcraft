@@ -32,7 +32,10 @@ attachment is a checkbox with what it holds, shown before it goes:
 When SolidCraft detects an unclean exit while computing on a copy of the design, the ticket names
 the command. Its exact parameters are kept in the local replay when one is available.
 
-The ticket carries a `consent` record listing exactly which boxes were ticked.
+The ticket carries a `consent` record listing exactly which boxes were ticked, with the time and
+SolidCraft's version. With every box unticked, that record, the app's own id (`solidcraft`) and what
+the person typed, picked and added in the form are all that is sent. The report has no field for the
+computer's name.
 
 ## Sending
 

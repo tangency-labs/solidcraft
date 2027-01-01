@@ -291,9 +291,9 @@ ui_kit::segmented(ui, &mut selected, &options, ui_kit::Segments {
                     ui,
                     &mut d.selected,
                     &[
-                        ui_kit::IconSegment { key: "shaded", icon: "style_shaded", tip: "Shaded".into() },
-                        ui_kit::IconSegment { key: "translucent", icon: "style_translucent", tip: "Translucent".into() },
-                        ui_kit::IconSegment { key: "wireframe", icon: "style_wireframe", tip: "Wireframe".into() },
+                        ui_kit::IconSegment { key: "shaded", icon: "style_shaded", tip: "Shaded".into(), enabled: true },
+                        ui_kit::IconSegment { key: "translucent", icon: "style_translucent", tip: "Translucent".into(), enabled: true },
+                        ui_kit::IconSegment { key: "wireframe", icon: "style_wireframe", tip: "Wireframe".into(), enabled: true },
                     ],
                     &[],
                 );

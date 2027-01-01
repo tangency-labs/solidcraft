@@ -2,20 +2,21 @@
 //! library places, and making and changing library folders. The app keeps the places: like
 //! `settings.profile.*`, the place commands check a change and echo it, and the app applies it
 //! (`library_places` in the UI crate). A write changes files and leaves the libraries it read
-//! again in the session, which the app keeps.
+//! again in the session, which the app keeps. A design's copies of entries are `library_copy`'s.
 use super::CommandSpec;
 use crate::schema::libraries::{
-    LibraryApplied, LibraryApplyParams, LibraryCreateParams, LibraryEntriesListed, LibraryEntryAddParams, LibraryEntryCopyParams,
-    LibraryEntryEditParams, LibraryEntryListParams, LibraryEntryRemoveParams, LibraryExportParams, LibraryExported, LibraryInspectParams,
-    LibraryInspected, LibraryPlaceChange, LibraryPlacesAddParams, LibraryPlacesListParams, LibraryPlacesListed, LibraryPlacesRefreshParams,
-    LibraryPlacesRefreshed, LibraryPlacesRemoveParams, LibraryPlacesSetParams, LibraryTargets, LibraryWritten, ListedEntry, ListedLibrary,
-    ListedPlace,
+    LibraryApplied, LibraryApplyParams, LibraryCopiesStatus, LibraryCopiesUpdated, LibraryCreateParams, LibraryEntriesListed, LibraryEntryAddParams,
+    LibraryEntryCopyParams, LibraryEntryEditParams, LibraryEntryFavoriteParams, LibraryEntryFavorited, LibraryEntryListParams,
+    LibraryEntryPicksParams, LibraryEntryRemoveParams, LibraryEntryStatusParams, LibraryEntryUpdateParams, LibraryExportParams, LibraryExported,
+    LibraryInspectParams, LibraryInspected, LibraryPick, LibraryPicksListed, LibraryPlaceChange, LibraryPlacesAddParams, LibraryPlacesListParams,
+    LibraryPlacesListed, LibraryPlacesRefreshParams, LibraryPlacesRefreshed, LibraryPlacesRemoveParams, LibraryPlacesSetParams, LibraryTargets,
+    LibraryWritten, ListedEntry, ListedLibrary, ListedPlace,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session, params::bad};
 use serde_json::{Value, json};
 use solidcraft_io::catalog::{Catalog, Definition};
-use solidcraft_io::library::{self, Libraries, Library, Place, PlaceEdit, PlaceRow, RowState, Scanned, Status};
+use solidcraft_io::library::{self, Libraries, Library, Located, Place, PlaceEdit, PlaceRow, RowState, Scanned, Status};
 use solidcraft_io::vfs::{self, Remote};
 
 const INSPECT_CONTRACT: TypedContract<LibraryInspectParams> = TypedContract::new();
@@ -32,6 +33,10 @@ const ENTRY_ADD_CONTRACT: TypedContract<LibraryEntryAddParams> = TypedContract::
 const ENTRY_EDIT_CONTRACT: TypedContract<LibraryEntryEditParams> = TypedContract::new();
 const ENTRY_REMOVE_CONTRACT: TypedContract<LibraryEntryRemoveParams> = TypedContract::new();
 const ENTRY_COPY_CONTRACT: TypedContract<LibraryEntryCopyParams> = TypedContract::new();
+const ENTRY_STATUS_CONTRACT: TypedContract<LibraryEntryStatusParams> = TypedContract::new();
+const ENTRY_UPDATE_CONTRACT: TypedContract<LibraryEntryUpdateParams> = TypedContract::new();
+const ENTRY_FAVORITE_CONTRACT: TypedContract<LibraryEntryFavoriteParams> = TypedContract::new();
+const ENTRY_PICKS_CONTRACT: TypedContract<LibraryEntryPicksParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.inspect", "Inspect Local Library", crate::checked!("library.inspect", inspect)).icon("inspect").noundo().doc_only()
@@ -90,6 +95,22 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ENTRY_COPY_CONTRACT)
         .output(output_schema_for::<LibraryWritten>)
         .params("entry: id (any library, the built-in one too), to: a library id; a new entry there under a new id, with the same values and provenance"),
+    CommandSpec::new("library.entry.status", "Check Library Copies", crate::checked!("library.entry.status", super::library_copy::status)).icon("inspect").noundo().doc_only()
+        .contract(&ENTRY_STATUS_CONTRACT)
+        .output(output_schema_for::<LibraryCopiesStatus>)
+        .params("materials?: [design material names], looks? (default: true without materials) → copies: [{kind, name, targets?, entry, revision, state, changed_here_too?, current_revision?, why?}], each design material and look copied from a library (material.assign / appearance.assign with entry); state up_to_date | changed_here | out_of_date | entry_missing | library_unavailable | library_not_listed | receipt_damaged; reads no files"),
+    CommandSpec::new("library.entry.update", "Update from Library", crate::checked!("library.entry.update", super::library_copy::update)).icon("update").enabled(super::not_in_sketch)
+        .contract(&ENTRY_UPDATE_CONTRACT)
+        .output(output_schema_for::<LibraryCopiesUpdated>)
+        .params("materials?: [design material names], looks?: [entry ids], all?: bool, discard_changes? false: each copy takes its entry's current values and receipt in one undo step; names, bodies and uses stay; a copy changed in this design needs discard_changes; one whose entry can't be used is refused with why"),
+    CommandSpec::new("library.entry.favorite", "Star Library Entry", crate::checked!("library.entry.favorite", entry_favorite)).icon("star").noundo().doc_only()
+        .contract(&ENTRY_FAVORITE_CONTRACT)
+        .output(output_schema_for::<LibraryEntryFavorited>)
+        .params("entry: id, favorite: bool → entry, kind, favorite, look? (an appearance's, as appearance.favorite gives it); only a usable entry is starred; any material's star can go, an appearance's while its entry can be read; at most 256 material stars and 256 Render library favorites; the app keeps them (a material's in library_favorites, an appearance's in render_library_favorites); no document change"),
+    CommandSpec::new("library.entry.picks", "List Starred and Recent Library Entries", crate::checked!("library.entry.picks", entry_picks)).icon("list").noundo().doc_only()
+        .contract(&ENTRY_PICKS_CONTRACT)
+        .output(output_schema_for::<LibraryPicksListed>)
+        .params("→ favorites: [{entry, kind, name, state, why}] (starred material entries), recent: [...] (entries copied into a design, newest first); state usable | entry_missing | library_unavailable | library_not_listed; none is left out; reads no files"),
 ];
 
 impl LibraryTargets {
@@ -118,7 +139,7 @@ fn path(cmd: &str, value: &str) -> Result<()> {
     }
     solidcraft_io::vfs::check(value).map_err(|e| bad(cmd, e.to_string()))
 }
-fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
+pub(super) fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 fn nested(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
@@ -192,40 +213,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             if request.targets.bodies.iter().any(|body| s.model.state().body(body).is_none()) {
                 return Err(bad(cmd, "physical material targets must name existing bodies"));
             }
-            let wanted = request.name.as_deref().unwrap_or(&material.name).trim();
-            if wanted.is_empty() || wanted.len() > 128 || wanted.chars().any(char::is_control) {
-                return Err(bad(cmd, "invalid physical material name"));
-            }
-            let existing = s.doc.user_materials.iter().find(|m| m.name.eq_ignore_ascii_case(wanted)).cloned();
-            let name = existing.as_ref().map_or(wanted, |m| m.name.as_str()).to_string();
-            let copy = material.to_material(name.clone());
-            let reused = if let Some(existing) = existing {
-                if existing != copy {
-                    return Err(bad(cmd, "physical material name conflicts; choose a new name explicitly"));
-                }
-                true
-            } else {
-                let mut params = json!({"name":name,"density_g_cm3":material.density_g_cm3});
-                if let Some(look) = &material.appearance {
-                    params["color"] = json!(look.color);
-                    params["opacity"] = json!(look.opacity);
-                    params["pbr"] = json!(look.pbr);
-                }
-                if let Some(card) = &material.physical_card {
-                    params["physical_card"] = json!(card);
-                }
-                nested(s, "material.create", &params)?;
-                // The existing colour API labels a custom look after its material.
-                // Preserve the library's exact look label inside this same transaction.
-                let imported = s
-                    .doc_mut()
-                    .user_materials
-                    .iter_mut()
-                    .find(|m| m.name == name)
-                    .ok_or_else(|| bad(cmd, "imported physical material is missing"))?;
-                imported.appearance = copy.appearance.clone();
-                false
-            };
+            // A file is not one of the session's libraries: its copy keeps no receipt.
+            let (name, reused) = super::library_copy::copy_material(s, cmd, material, request.name.as_deref(), None)?;
             if !request.targets.bodies.is_empty() {
                 nested(s, "material.assign", &json!({"bodies":request.targets.bodies,"material":name}))?;
             }
@@ -235,7 +224,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, LibraryApplied { entry: entry.id.clone(), revision: entry.revision.clone(), copied: true, result, param_warnings: Vec::new() })
 }
 
-fn parse<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
+pub(super) fn parse<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
     serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))
 }
 
@@ -402,7 +391,7 @@ fn entry_list(s: &mut Session, p: &Value) -> Result<Value> {
         .set()
         .libraries()
         .find(|(l, _)| l.id() == Some(request.library.as_str()))
-        .ok_or_else(|| bad(cmd, format!("no library {} is listed", request.library)))?;
+        .ok_or_else(|| bad(cmd, format!("no library {:?} is listed", request.library)))?;
     let entries = library
         .entries()
         .iter()
@@ -415,11 +404,62 @@ fn entry_list(s: &mut Session, p: &Value) -> Result<Value> {
                 name: entry.map(|e| e.definition.name().to_string()),
                 file: listed.file(),
                 why: listed.entry().err().map(ToString::to_string),
+                favorite: entry.is_some_and(|e| matches!(e.definition, Definition::Material(_)) && s.library_picks.favorites.contains(&e.id)),
             }
         })
         .collect();
     let available = *status == Status::Available;
     reply(cmd, LibraryEntriesListed { library: request.library, available, why: unavailable(status), entries, param_warnings: Vec::new() })
+}
+
+/// Checks a star and echoes it; the app keeps it. An appearance's star is the Render library's, by
+/// its look, so the reply carries the look as `appearance.favorite` gives it.
+fn entry_favorite(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.entry.favorite";
+    let request: LibraryEntryFavoriteParams = parse(cmd, p)?;
+    super::library_copy::entry_id(cmd, &request.entry)?;
+    let entry = match s.libraries.locate(&request.entry) {
+        Located::Usable(entry) => Some(entry),
+        _ if !request.favorite => None,
+        other => {
+            let why = super::library_copy::located(&other).1.unwrap_or_default();
+            return Err(bad(cmd, format!("library entry {} can't be starred: {why}", request.entry)));
+        }
+    };
+    let look = match entry.map(|e| &e.definition) {
+        Some(Definition::Appearance(look)) => Some(super::inspect::look_json(&look.to_look())),
+        _ => None,
+    };
+    let starred = &s.library_picks.favorites;
+    if request.favorite && look.is_none() && !starred.contains(&request.entry) && starred.len() >= library::MAX_FAVORITES {
+        return Err(bad(cmd, format!("at most {} library entries are starred; take a star away first", library::MAX_FAVORITES)));
+    }
+    let kind = entry.map(|e| library::Kind::of(&e.definition).name().to_string());
+    reply(cmd, LibraryEntryFavorited { entry: request.entry, kind, favorite: request.favorite, look, param_warnings: Vec::new() })
+}
+
+/// The user's picks as the session holds them, each with whether it can be used now.
+fn entry_picks(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "library.entry.picks";
+    let _: LibraryEntryPicksParams = parse(cmd, p)?;
+    let pick = |id: &String| {
+        let found = s.libraries.locate(id);
+        let (state, why) = super::library_copy::located(&found);
+        let entry = match found {
+            Located::Usable(entry) => Some(entry),
+            _ => None,
+        };
+        LibraryPick {
+            entry: id.clone(),
+            kind: entry.map(|e| library::Kind::of(&e.definition).name().to_string()),
+            name: entry.map(|e| e.definition.name().to_string()),
+            state: state.into(),
+            why,
+        }
+    };
+    let favorites = s.library_picks.favorites.iter().map(pick).collect();
+    let recent = s.library_picks.recent.iter().map(pick).collect();
+    reply(cmd, LibraryPicksListed { favorites, recent, param_warnings: Vec::new() })
 }
 
 fn entry_add(s: &mut Session, p: &Value) -> Result<Value> {

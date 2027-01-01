@@ -2,12 +2,15 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
+    NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType,
+    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSResponder, NSTextInputClient,
     NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
@@ -24,6 +27,7 @@ use super::event::{
 };
 use super::window::WinitWindow;
 use super::DEVICE_ID;
+use crate::platform::macos::EditAction;
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{
     DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
@@ -546,6 +550,63 @@ declare_class!(
             }
         }
 
+        // SolidCraft: the Edit menu's standard actions. A menu bar's Undo, Redo, Cut, Copy, Paste
+        // and Select All send these to the key window's first responder: a native text field
+        // (a save panel's name) takes them itself, and the window's view answers them here. The
+        // key press that chose an item goes on as `keyDown:`, so the application sees the key it
+        // always did; an item chosen with the mouse is left for the application to take
+        // (`take_chosen_edit_actions`), as an action, with no made-up key press.
+        #[method(undo:)]
+        fn undo(&self, _sender: Option<&AnyObject>) {
+            self.edit_action(EditAction::Undo);
+        }
+
+        #[method(redo:)]
+        fn redo(&self, _sender: Option<&AnyObject>) {
+            self.edit_action(EditAction::Redo);
+        }
+
+        #[method(cut:)]
+        fn cut(&self, _sender: Option<&AnyObject>) {
+            self.edit_action(EditAction::Cut);
+        }
+
+        #[method(copy:)]
+        fn copy(&self, _sender: Option<&AnyObject>) {
+            self.edit_action(EditAction::Copy);
+        }
+
+        #[method(paste:)]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            self.edit_action(EditAction::Paste);
+        }
+
+        #[method(selectAll:)]
+        fn select_all(&self, _sender: Option<&AnyObject>) {
+            self.edit_action(EditAction::SelectAll);
+        }
+
+        // SolidCraft: each Edit action is on as the application last said (`set_edit_actions`),
+        // so the menu greys what would do nothing. A key press that chose an item always gets
+        // through to `keyDown:`, as with no such item: the application decides what it does.
+        #[method(validateMenuItem:)]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let mtm = MainThreadMarker::from(self);
+            let on = |flag: u8| EDIT_ACTIONS.load(Ordering::Relaxed) & flag != 0;
+            command_key_down(&NSApplication::sharedApplication(mtm))
+                || match unsafe { item.action() } {
+                    Some(action) if action == sel!(undo:) => on(UNDO),
+                    Some(action) if action == sel!(redo:) => on(REDO),
+                    Some(action) if action == sel!(cut:) => on(CUT),
+                    Some(action) if action == sel!(copy:) => on(COPY),
+                    Some(action) if action == sel!(paste:) => {
+                        on(PASTE) || (on(PASTE_TEXT) && pasteboard_has_text())
+                    }
+                    Some(action) if action == sel!(selectAll:) => on(SELECT_ALL),
+                    _ => true,
+                }
+        }
+
         // Allows us to receive Cmd-. (the shortcut for closing a dialog)
         // https://bugs.eclipse.org/bugs/show_bug.cgi?id=300620#c6
         #[method(cancelOperation:)]
@@ -796,7 +857,89 @@ declare_class!(
     }
 );
 
+/// SolidCraft: which Edit actions are on while a winit window is key (`platform::macos::EditActions`),
+/// one bit each. All are on until the application says.
+static EDIT_ACTIONS: AtomicU8 = AtomicU8::new(u8::MAX);
+const UNDO: u8 = 1;
+const REDO: u8 = 1 << 1;
+const CUT: u8 = 1 << 2;
+const COPY: u8 = 1 << 3;
+const PASTE: u8 = 1 << 4;
+const PASTE_TEXT: u8 = 1 << 5;
+const SELECT_ALL: u8 = 1 << 6;
+
+/// SolidCraft: Edit items chosen with the mouse, until the application takes them.
+static CHOSEN_EDIT_ACTIONS: Mutex<Vec<EditAction>> = Mutex::new(Vec::new());
+
+/// SolidCraft: see `platform::macos::take_chosen_edit_actions`.
+pub(crate) fn take_chosen_edit_actions() -> Vec<EditAction> {
+    CHOSEN_EDIT_ACTIONS.lock().map(|mut chosen| std::mem::take(&mut *chosen)).unwrap_or_default()
+}
+
+/// SolidCraft: see `platform::macos::set_edit_actions`.
+pub(crate) fn set_edit_actions(actions: crate::platform::macos::EditActions) {
+    let bit = |on: bool, flag: u8| if on { flag } else { 0 };
+    let bits = bit(actions.undo, UNDO)
+        | bit(actions.redo, REDO)
+        | bit(actions.cut, CUT)
+        | bit(actions.copy, COPY)
+        | bit(actions.paste, PASTE)
+        | bit(actions.paste_text, PASTE_TEXT)
+        | bit(actions.select_all, SELECT_ALL);
+    EDIT_ACTIONS.store(bits, Ordering::Relaxed);
+}
+
+/// SolidCraft: see `platform::macos::validate_edit_menus`.
+pub(crate) fn validate_edit_menus() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(bar) = (unsafe { app.mainMenu() }) else { return };
+    for item in unsafe { bar.itemArray() }.iter() {
+        let Some(menu) = (unsafe { item.submenu() }) else { continue };
+        let edits = unsafe { menu.itemArray() }
+            .iter()
+            .any(|i| unsafe { i.action() }.is_some_and(|a| a == sel!(copy:) || a == sel!(paste:)));
+        if edits {
+            unsafe { menu.setAutoenablesItems(true) };
+        }
+    }
+}
+
+/// SolidCraft: is the event being handled Cmd and a key: a key press that chose a menu item?
+fn command_key_down(app: &NSApplication) -> bool {
+    let command = NSEventModifierFlags::NSEventModifierFlagCommand;
+    app.currentEvent().is_some_and(|e| unsafe {
+        e.r#type() == NSEventType::KeyDown && e.modifierFlags().contains(command)
+    })
+}
+
+/// SolidCraft: does the general pasteboard hold text, for a text field's Paste?
+fn pasteboard_has_text() -> bool {
+    unsafe {
+        let types = NSArray::from_vec(vec![NSPasteboardTypeString.copy()]);
+        NSPasteboard::generalPasteboard().availableTypeFromArray(&types).is_some()
+    }
+}
+
 impl WinitView {
+    /// SolidCraft: an Edit menu action. Its key press goes on as `keyDown:`; chosen with the
+    /// mouse, it waits for the application (`take_chosen_edit_actions`), and the window redraws so
+    /// the application looks.
+    fn edit_action(&self, chosen: EditAction) {
+        let mtm = MainThreadMarker::from(self);
+        let app = NSApplication::sharedApplication(mtm);
+        if command_key_down(&app) {
+            if let Some(event) = app.currentEvent() {
+                let _: () = unsafe { msg_send![self, keyDown: &*event] };
+            }
+            return;
+        }
+        if let Ok(mut actions) = CHOSEN_EDIT_ACTIONS.lock() {
+            actions.push(chosen);
+        }
+        self.ivars().app_delegate.queue_redraw(self.window().id());
+    }
+
     pub(super) fn new(
         app_delegate: &ApplicationDelegate,
         window: &WinitWindow,

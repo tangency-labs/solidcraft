@@ -38,27 +38,31 @@ pub(crate) fn refine(s: &Face, d: usize, lines: &[f64], across: (f64, f64), rule
     split(lines, &Limits::new(s, d, across, rules, h), max_lines)
 }
 
-/// Depth-first bisection of the intervals between `starts` until `limits` hold for each; from
-/// two ends, at most one line more than `max_lines`. Each interval starts at the line the one
-/// before it ended at, whose points on the surface it takes.
+/// Breadth-first bisection of the intervals between `starts` until `limits` hold for each; from
+/// two ends, at most one line more than `max_lines`. Neighbouring intervals share the [`Line`]
+/// where they meet so every line's surface points are evaluated once, and reaching `max_lines`
+/// refines every part of the range evenly rather than starving the tail.
 fn split(starts: &[f64], limits: &Limits, max_lines: usize) -> Vec<f64> {
-    let Some((&first, ends)) = starts.split_first() else { return Vec::new() };
-    let mut out = vec![first];
-    let mut a = Line::at(first);
-    // `later`: the intervals between `starts` after this one.
-    for (later, &end) in (0..ends.len()).rev().zip(ends) {
-        let mut stack = vec![(Line::at(end), 0u32)];
-        while let Some((b, depth)) = stack.pop() {
-            if depth >= 20 || out.len() + stack.len() + later >= max_lines.max(2) || limits.hold(&a, &b) {
-                out.push(b.x);
-                a = b;
-            } else {
-                let m = 0.5 * (a.x + b.x);
-                stack.push((b, depth + 1));
-                stack.push((Line::at(m), depth + 1));
-            }
-        }
+    if starts.len() < 2 {
+        return starts.to_vec();
     }
+    let limit = max_lines.max(2).saturating_add(1);
+    let mut lines: Vec<Line> = starts.iter().map(|&x| Line::at(x)).collect();
+    let mut queue: std::collections::VecDeque<(usize, usize, u32)> =
+        (0..lines.len().saturating_sub(1)).map(|i| (i, i + 1, 0u32)).collect();
+    while let Some((ia, ib, depth)) = queue.pop_front() {
+        let Some((a, b)) = lines.get(ia).zip(lines.get(ib)) else { continue };
+        if depth >= 20 || lines.len() >= limit || limits.hold(a, b) {
+            continue;
+        }
+        let m = 0.5 * (a.x + b.x);
+        let im = lines.len();
+        lines.push(Line::at(m));
+        queue.push_back((ia, im, depth + 1));
+        queue.push_back((im, ib, depth + 1));
+    }
+    let mut out: Vec<f64> = lines.into_iter().map(|l| l.x).collect();
+    out.sort_by(f64::total_cmp);
     out
 }
 
@@ -72,6 +76,7 @@ pub(crate) fn fine_between(s: &EvalSurface, rules: &Rules, h: f64, a: [f64; 2], 
     }
     let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
     let sag = at(mid).map_or(0.0, |(m, _, _)| m.dist((pa + pb) * 0.5));
+    let rules = &rules.along(pa, pb);
     if sag > rules.tol {
         return false;
     }
@@ -126,6 +131,19 @@ impl<'a> Limits<'a> {
         Limits { s, d, rules, h, ys }
     }
 
+    /// The rules for what lies between the lines `from` and `to`. A line runs the whole way across
+    /// the face: in a plan finer in a box, one is put in for the box only where the box takes in most
+    /// of its length. Elsewhere it would divide the rest of the face for nothing, and
+    /// [`super::sag::refine`] divides the triangles that reach into the box.
+    fn rules_between(&self, from: &Line, to: &Line) -> Rules {
+        if self.rules.focus.is_none() {
+            return *self.rules;
+        }
+        let point = |line: &Line, k: usize, y: f64| (*line.at.get(k)?.get_or_init(|| self.derivs(line.x, y))).map(|d| d.0);
+        let in_box = |(k, &y): (usize, &f64)| point(from, k, y).zip(point(to, k, y)).is_some_and(|(a, b)| self.rules.along(a, b).focus.is_some());
+        if 2 * self.ys.iter().enumerate().filter(|at| in_box(*at)).count() > ACROSS { *self.rules } else { self.rules.outside() }
+    }
+
     /// The surface's point and derivatives at `x` along the division's direction and `y` across.
     fn derivs(&self, x: f64, y: f64) -> Option<(Vec3, Vec3, Vec3)> {
         let (u, v) = if self.d == 0 { (x, y) } else { (y, x) };
@@ -137,13 +155,16 @@ impl<'a> Limits<'a> {
     /// edge segment does, see [`QUARTER_TURN`]): a turn read from the points, since a spline's
     /// parameter is no angle.
     fn hold(&self, from: &Line, to: &Line) -> bool {
-        let (a, b, tol) = (from.x, to.x, self.rules.tol);
+        let (a, b) = (from.x, to.x);
+        let rules = self.rules_between(from, to);
         self.ys.iter().zip(from.at.iter().zip(&to.at)).all(|(&y, (at_a, at_b))| {
             let on = |known: &OnceCell<_>, x: f64| *known.get_or_init(|| self.derivs(x, y).map(crate::vec::k3));
             let (Some((pa, sua, sva)), Some((pb, sub, svb))) = (on(at_a, a), on(at_b, b)) else { return true };
             if pa.dist(pb) > self.h * (1.0 + 1e-9) {
                 return false;
             }
+            let rules = rules.along(pa, pb);
+            let tol = rules.tol;
             // At the middle, then the quarters; the first point off the chord settles it.
             let at = |x: f64| self.derivs(x, y).map(crate::vec::k3).map(|(p, _, _)| p);
             let pm = at(a + (b - a) * 0.5);
@@ -164,7 +185,7 @@ impl<'a> Limits<'a> {
             {
                 return false;
             }
-            let Some(t) = self.rules.turn else { return true };
+            let Some(t) = rules.turn else { return true };
             // At a pole the normal is undefined: take it from just inside the segment.
             let normal = |x: f64| self.derivs(x, y).map(crate::vec::k3).and_then(|(_, su, sv)| su.cross(sv).normalized());
             let na = sua.cross(sva).normalized().or_else(|| normal(a + 1e-4 * (b - a)));
@@ -197,14 +218,14 @@ mod tests {
     fn divides_the_turn_but_not_the_straight_direction() {
         let s = cylinder();
         let turn =
-            divide(&s, 1, (0.0, std::f64::consts::TAU), (0.0, 1.0), &Rules { tol: 0.01, max_len: f64::INFINITY, turn: None }, f64::INFINITY, 10_000);
+            divide(&s, 1, (0.0, std::f64::consts::TAU), (0.0, 1.0), &Rules { tol: 0.01, max_len: f64::INFINITY, turn: None, focus: None }, f64::INFINITY, 10_000);
         let along =
-            divide(&s, 0, (0.0, 1.0), (0.0, std::f64::consts::TAU), &Rules { tol: 0.01, max_len: f64::INFINITY, turn: None }, f64::INFINITY, 10_000);
+            divide(&s, 0, (0.0, 1.0), (0.0, std::f64::consts::TAU), &Rules { tol: 0.01, max_len: f64::INFINITY, turn: None, focus: None }, f64::INFINITY, 10_000);
         assert_eq!(along, vec![0.0, 1.0]);
         // Chord sag r(1 − cos(θ/2)) ≤ 0.01 with r = 3 needs θ ≤ 0.163: at least 39 segments.
         assert!(turn.len() >= 40 && turn.len() < 80, "{}", turn.len());
         // With a longest side the straight direction is divided too: 4 mm in sides ≤ 0.5.
-        let along = divide(&s, 0, (0.0, 1.0), (0.0, std::f64::consts::TAU), &Rules { tol: 0.01, max_len: f64::INFINITY, turn: None }, 0.5, 10_000);
+        let along = divide(&s, 0, (0.0, 1.0), (0.0, std::f64::consts::TAU), &Rules { tol: 0.01, max_len: f64::INFINITY, turn: None, focus: None }, 0.5, 10_000);
         assert_eq!(along.len(), 9);
     }
 
@@ -223,7 +244,7 @@ mod tests {
             vec![[1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 40.0, 1.0], [w, w, 0.0, w], [w, w, 40.0 * w, w], [0.0, 1.0, 0.0, 1.0], [0.0, 1.0, 40.0, 1.0]],
         );
         let s = Face::new(s, 0.0);
-        let coarse = Rules { tol: 3.0, max_len: f64::INFINITY, turn: None };
+        let coarse = Rules { tol: 3.0, max_len: f64::INFINITY, turn: None, focus: None };
         assert_eq!(divide(&s, 1, (-6.7e-13, q), (0.0, 40.0), &coarse, f64::INFINITY, 10_000), vec![-6.7e-13, q]);
         let whole = divide(&cylinder(), 1, (0.0, std::f64::consts::TAU), (0.0, 1.0), &Rules { tol: 100.0, ..coarse }, f64::INFINITY, 10_000);
         assert_eq!(whole.len(), 5, "{whole:?}");
@@ -235,7 +256,7 @@ mod tests {
     #[test]
     fn divides_with_the_ends_exactly() {
         let (a0, a1) = (-1.010485317689877, 1.083909784703316);
-        let lines = divide(&cylinder(), 1, (a0, a1), (0.0, 1.0), &Rules { tol: 0.01, max_len: f64::INFINITY, turn: None }, f64::INFINITY, 10_000);
+        let lines = divide(&cylinder(), 1, (a0, a1), (0.0, 1.0), &Rules { tol: 0.01, max_len: f64::INFINITY, turn: None, focus: None }, f64::INFINITY, 10_000);
         assert_eq!(lines.first().copied(), Some(a0));
         assert_eq!(lines.last().copied(), Some(a1));
     }
@@ -245,7 +266,7 @@ mod tests {
     /// that fails is settled by the first point off its chord.
     #[test]
     fn a_lines_points_are_evaluated_once() {
-        let rules = Rules { tol: 0.01, max_len: f64::INFINITY, turn: None };
+        let rules = Rules { tol: 0.01, max_len: f64::INFINITY, turn: None, focus: None };
         let (turn, axis) = ((0.0, std::f64::consts::TAU), (0.0, 1.0));
         let s = cylinder();
         let lines = divide(&s, 1, turn, axis, &rules, f64::INFINITY, 10_000);
@@ -259,5 +280,25 @@ mod tests {
         let s = cylinder();
         assert_eq!(refine(&s, 1, &lines, axis, &rules, f64::INFINITY, 10_000), lines);
         assert_eq!(s.evaluated(), kept, "{} lines", lines.len());
+    }
+
+    /// #35050: when a division reaches `max_lines`, breadth-first bisection distributes its lines
+    /// across the whole parameter range instead of spending all of them on the start.
+    #[test]
+    fn capped_division_distributes_lines_across_the_whole_range() {
+        let s = cylinder();
+        let span = 40.3 * std::f64::consts::TAU;
+        let rules = Rules { tol: 1e-4, max_len: f64::INFINITY, turn: None, focus: None };
+        let lines = divide(&s, 1, (0.0, span), (0.0, 1.0), &rules, f64::INFINITY, 128);
+        assert_eq!(lines.len(), 129);
+        assert!(lines.windows(2).all(|w| w[0] < w[1]));
+        let mut quarters = [0usize; 4];
+        for &x in &lines {
+            let q = (((x / span) * 4.0) as usize).min(3);
+            quarters[q] += 1;
+        }
+        for (i, &count) in quarters.iter().enumerate() {
+            assert!(count >= 24, "quarter {i} starved: {quarters:?}");
+        }
     }
 }

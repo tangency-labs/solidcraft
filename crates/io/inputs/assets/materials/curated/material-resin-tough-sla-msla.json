@@ -1,0 +1,136 @@
+{
+  "id": "material-resin-tough-sla-msla",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "Resin, tough (SLA/MSLA)",
+    "family": "polymer",
+    "description": "Formlabs Tough 2000 Resin V1, code FLTO2001. No basis word on either page. Footnote 1: part geometry, print orientation, print settings and temperature change the properties. Footnote 3: the test parts were printed on a Form 2 at 100 μm with the Tough 2000 settings and post-cured for 120 minutes at 80 °C in a Form Cure.",
+    "designations": [
+      "Tough 2000 Resin V1",
+      "FLTO2001"
+    ],
+    "sources": [
+      {
+        "id": "NEW-11",
+        "title": "Formlabs, Inc., Tough 2000 Resin TDS, prepared 10.07.2020, Rev. 01",
+        "kind": "public_reference",
+        "license": "Facts cited from Formlabs, Inc.'s public page; the page is not copied or redistributed.",
+        "reference": "https://formlabs-media.formlabs.com/datasheets/2001340-TDS-ENUS-0P.pdf"
+      },
+      {
+        "id": "NEW-10",
+        "title": "Formlabs, \"Density of selected Formlabs SLA resins\" support page",
+        "kind": "public_reference",
+        "license": "Facts cited from Formlabs, Inc.'s public page; the page is not copied or redistributed.",
+        "reference": "https://formlabs.com/uk/support/Density-of-selected-Formlabs-SLA-resins/"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1200
+        },
+        "source_id": "NEW-10",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"POST-CURED\" column; conditions and method not stated"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 46000000
+        },
+        "source_id": "NEW-11",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; post-cured 120 minutes at 80 °C; ASTM D638-14",
+          "method": "ASTM D638-14"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 2200000000
+        },
+        "source_id": "NEW-11",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; post-cured 120 minutes at 80 °C; ASTM D638-14",
+          "method": "ASTM D638-14"
+        }
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.48
+        },
+        "source_id": "NEW-11",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; post-cured 120 minutes at 80 °C; ASTM D638-14",
+          "method": "ASTM D638-14"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000091,
+            0.000091,
+            0.000091
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-11",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Thermal Expansion (0-150°C)\"; ASTM E 831-13; post-cured 120 minutes at 80 °C",
+          "method": "ASTM E 831-13"
+        }
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 326.15,
+          "load_pa": 1800000
+        },
+        "source_id": "NEW-11",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 1.8 MPa; ASTM D 648-16; post-cured 120 minutes at 80 °C",
+          "method": "ASTM D 648-16"
+        }
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 336.15,
+          "load_pa": 450000
+        },
+        "source_id": "NEW-11",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 0.45 MPa; ASTM D 648-16; post-cured 120 minutes at 80 °C",
+          "method": "ASTM D 648-16"
+        }
+      }
+    ]
+  }
+}

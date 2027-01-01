@@ -1568,6 +1568,39 @@ fn a_strip_shift_bound_covers_the_speed_over_the_strip() {
     assert!(strip_shift_bound(&s, 0, [1.0 - o, 1.0], [0.0, 1.0], f64::NAN).is_err());
 }
 
+/// A move within a strip on one knot span is bounded by the surface's speed over that span: on
+/// a net straight in u of legs `h` over [0, 0.5] and `4 h` over [0.5, 1] (speeds 2 h and 8 h), a
+/// move of `o` just before 0.5 is bounded by about `2 h o` by the span's own pieces, where
+/// [`strip_shift_bound`] takes the speed of every column (`8 h o`); with weights it holds too (a
+/// rational quarter cylinder of radius 3, about 4.24 at its end). An empty strip, a strip off the
+/// range across and a move that is not finite are refused.
+#[test]
+fn a_piece_shift_bound_follows_the_span_the_strip_lies_on() {
+    let (o, h) = (1e-3, 0.25);
+    let row = |x: f64| vec![([x, 0.0, 0.0], 1.0), ([x, 0.0, 1.0], 1.0)];
+    let s = spline([1, 1], &[row(0.0), row(h), row(5.0 * h)]);
+    let b = piece_shift_bound(&s, 0, [0.5 - o, 0.5], [0.0, 1.0], o).unwrap();
+    assert!(b >= 2.0 * h * o && b < 2.0 * h * o * (1.0 + 1e-9), "{b}");
+    let b = piece_shift_bound(&s, 0, [0.5, 0.5 + o], [0.0, 1.0], o).unwrap();
+    assert!(b >= 8.0 * h * o && b < 8.0 * h * o * (1.0 + 1e-9), "{b}");
+    let all = strip_shift_bound(&s, 0, [0.5 - o, 0.5], [0.0, 1.0], o).unwrap();
+    assert!(all >= 8.0 * h * o, "{all}");
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let s = spline(
+        [2, 1],
+        &[
+            vec![([3.0, 0.0, 0.0], 1.0), ([3.0, 0.0, 2.0], 1.0)],
+            vec![([3.0, 3.0, 0.0], w), ([3.0, 3.0, 2.0], w)],
+            vec![([0.0, 3.0, 0.0], 1.0), ([0.0, 3.0, 2.0], 1.0)],
+        ],
+    );
+    let b = piece_shift_bound(&s, 0, [1.0 - o, 1.0], [0.0, 1.0], o).unwrap();
+    assert!(b >= o * 2.0 * w * 3.0 && b < o * 20.0, "{b}");
+    assert!(piece_shift_bound(&s, 0, [1.0, 1.0], [0.0, 1.0], o).is_err());
+    assert!(piece_shift_bound(&s, 0, [1.0 - o, 1.0], [0.0, 1.5], o).is_err());
+    assert!(piece_shift_bound(&s, 0, [1.0 - o, 1.0], [0.0, 1.0], f64::NAN).is_err());
+}
+
 /// A dense periodic wavy loft-like B-spline (361 x 12 control points, closed in u) certifies as
 /// non-collapsed in O(1), still refuses off-range parameters, and handles sub-range queries;
 /// a dense pinched B-spline with one collapsed boundary row still reports its pole there.
@@ -1692,4 +1725,72 @@ fn a_rational_net_past_both_ranges_stays_refused_by_the_certified_pole_query() {
         eval.pole_if_certified([1.0 + 1e-3, 1.0 + 1e-3], 1.0),
         Err(EvalError::OffRange(_))
     ));
+}
+
+/// A derivative read from the points of its parameter's span alone is the whole spline's to the
+/// last bit, value and rounding, and is refused where that is: inside spans, on simple and
+/// repeated knots, at both ends, just past them and out of range.
+#[test]
+fn a_derivative_from_its_own_span_is_the_whole_splines() {
+    let mut state = 1_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1_u64 << 53) as f64
+    };
+    let mut compared = 0;
+    for p in 1..=5_usize {
+        for inner in 0..12_usize {
+            // clamped knots, every third inner one repeated up to the degree
+            let mut knots = vec![-0.7; p + 1];
+            let mut at = -0.7;
+            let mut asked = vec![-0.7, -0.7 - 1e-10, -0.8];
+            for i in 0..inner {
+                at += 0.05 + next();
+                let times = if i % 3 == 2 { 1 + i % p } else { 1 };
+                knots.extend(vec![at; times]);
+                asked.extend([at, at - 0.01, at + 0.01]);
+            }
+            let end = at + 0.3;
+            knots.extend(vec![end; p + 1]);
+            asked.extend([end, end + 1e-10, end + 0.1, end - 0.1]);
+            let n = knots.len() - p - 1;
+            let pts: Vec<Hom> = (0..n)
+                .map(|_| {
+                    let w = 0.5 + next();
+                    Hom::exact([w * 100.0 * next(), -w * next(), w * 1e-3 * next(), w])
+                })
+                .collect();
+            for &t in &asked {
+                for i in 0..=MAX_PARTIAL_ORDER {
+                    let near = derivative_at(p, &knots, &pts, i, t);
+                    let whole = derivative_of(p, &knots, &pts, i, t);
+                    match (near, whole) {
+                        (Ok(a), Ok(b)) => {
+                            let bits =
+                                |q: Hom| (q.h.map(f64::to_bits), q.ex.to_bits(), q.ew.to_bits());
+                            assert_eq!(
+                                bits(a),
+                                bits(b),
+                                "degree {p}, {n} points, order {i} at {t}"
+                            );
+                            compared += 1;
+                        }
+                        (Err(_), Err(_)) => {}
+                        (a, b) => panic!(
+                            "degree {p}, order {i} at {t}: {:?}, {:?}",
+                            a.is_ok(),
+                            b.is_ok()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 5000, "{compared} compared");
+    // of a long spline only the points of one span are read
+    let knots: Vec<f64> = (0..204).map(f64::from).collect();
+    let (first, count, own, at) = support(3, &knots, 200, 100.5);
+    assert_eq!((first, count, own.len(), at), (97, 4, 8, 100.5));
 }

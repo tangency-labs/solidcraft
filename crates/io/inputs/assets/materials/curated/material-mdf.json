@@ -1,0 +1,39 @@
+{
+  "id": "material-mdf",
+  "look": null,
+  "card": {
+    "schema_version": 2,
+    "designation": "MDF",
+    "family": "wood",
+    "description": "Medium-density fibreboard, standard grade for use in dry conditions: Pfleiderer's StyleBoard MDF plus. The sheet's mean density changes a little with thickness; the card keeps one density, and the values that change with thickness belong to the MDF stock items.\nThe density is printed as a mean value, kept as typical.",
+    "designations": [
+      "StyleBoard MDF plus"
+    ],
+    "sources": [
+      {
+        "id": "PF-SBMDF",
+        "title": "Pfleiderer Deutschland GmbH, \"Technical data, StyleBoard MDF plus\", December 2026",
+        "kind": "public_reference",
+        "license": "Facts cited from Pfleiderer's public page; the page is not copied or redistributed.",
+        "reference": "https://www.pfleiderer.com/file_pim/Dokumente/technical-data-styleboard-mdf-plus-im0016459.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 710
+        },
+        "source_id": "PF-SBMDF",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "row \"Mean density\", EN 323, printed 710 kg/m³",
+          "method": "EN 323"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

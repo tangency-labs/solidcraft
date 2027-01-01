@@ -11,6 +11,16 @@ use std::sync::Arc;
 pub trait Watch: Send + Sync {
     /// Stop at the next check.
     fn cancelled(&self) -> bool;
+    /// Runs `hook` once when the work is asked to stop, at once if it already was: for a kernel
+    /// that stops by a flag of its own and never asks [`cancelled`](Watch::cancelled) while it
+    /// works. The watch holds the hook weakly, so it ends with the call that set it. A watch that
+    /// keeps the default never runs it, and such a kernel's work then ends with its call.
+    fn on_cancel(&self, _hook: &Arc<dyn Fn() + Send + Sync>) {}
+    /// Begin an irreversible write, or return false if cancellation was already requested.
+    /// A watch shared with the caller must arbitrate this transition against cancellation.
+    fn begin_commit(&self) -> bool {
+        !self.cancelled()
+    }
     /// `done` of `total` units of the current step (`stage`, such as "reading" or "converting").
     fn progress(&self, stage: &'static str, done: usize, total: usize);
 }

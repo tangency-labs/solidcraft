@@ -29,7 +29,6 @@
 //! | [`nurbs::NurbsFailure`], [`nurbs::BSplineFailure`] | NLib error flag + `NL_ERROR.eno` (`N_ErrSet`): the `NL_*_ERR` numbers, in solidcore's terms |
 //! | [`defeature::DefeatureFailure`] | none: why a defeature keeps a feature (#3218) |
 //! | [`sweep::SweepFailure`]     | none: why a sweep or loft refuses, and the sweep routines' failures |
-//! | [`teeth::TeethFailure`], [`teeth::Why`], [`teeth::PlanRefusal`], [`teeth::ProfileWhy`], [`teeth::SplineQuantity`], [`teeth::RequiredUnit`] | none: why numbers give no teeth, and the shaft-spline planner's refusals with the number each is about |
 //! | [`threads::ThreadFailure`]  | none: why numbers give no screw thread (`crate::threads`) |
 //! | [`curve::CurveFailure`]     | none: why a curve query refuses, and the curve routines' failures |
 //! | [`datum::DatumFailure`]     | none: why a datum construction (a plane, line or point) refuses |
@@ -103,7 +102,6 @@ pub mod defeature;
 pub mod develop;
 pub mod dome;
 pub mod fill;
-pub mod frame_member;
 pub mod geom;
 pub mod heal;
 pub mod intersect;
@@ -120,7 +118,6 @@ mod site_scan;
 mod stage_sites;
 pub mod surface;
 pub mod sweep;
-pub mod teeth;
 pub mod threads;
 pub mod topology;
 
@@ -427,8 +424,8 @@ pub enum SolidError {
     /// A blend refused on one of its edges or corners, with what an application words it
     /// with ([`crate::error::blend::BlendRefusal`]): an edge with no blend, a round
     /// too small to change the part, a blend that cannot end where its edge runs on
-    /// tangentially, a setback too short or too long, a chamfer's angle past the other
-    /// face. `code` is the status the refusal stood for before it was typed (`SM_ERR_INVALID_INPUT` for an edge with no blend,
+    /// tangentially, a setback too short or too long, a corner no setback is certified to
+    /// build, a chamfer's angle past the other face. `code` is the status the refusal stood for before it was typed (`SM_ERR_INVALID_INPUT` for an edge with no blend,
     /// `SM_ERR` for the others), so [`SolidError::sm_status`] is unchanged.
     #[error("{operation}: upstream status {code}: refused ({refusal:?})")]
     BlendRefused {
@@ -868,12 +865,9 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// A failure of `operation` for `reason`, with the reason's entity and status, an empty
-    /// site, no fit and no cause, built here ([`Failure::origin`]).
-    #[must_use]
-    #[track_caller]
-    pub fn new(operation: &'static str, reason: impl Into<Reason>) -> Self {
-        let reason = reason.into();
+    #[cold]
+    #[inline(never)]
+    fn new_from_reason(operation: &'static str, reason: Reason, origin: Origin) -> Self {
         Self {
             operation,
             entity: reason.entity(),
@@ -884,12 +878,33 @@ impl Failure {
             none_builds: None,
             cause: None,
             retry: None,
-            origin: Origin(core::panic::Location::caller()),
+            origin,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn error_from_reason(operation: &'static str, reason: Reason, origin: Origin) -> SolidError {
+        SolidError::Failed(Box::new(Self::new_from_reason(operation, reason, origin)))
+    }
+
+    /// A failure of `operation` for `reason`, with the reason's entity and status, an empty
+    /// site, no fit and no cause, built here ([`Failure::origin`]).
+    #[cold]
+    #[must_use]
+    #[track_caller]
+    pub fn new(operation: &'static str, reason: impl Into<Reason>) -> Self {
+        Self::new_from_reason(
+            operation,
+            reason.into(),
+            Origin(core::panic::Location::caller()),
+        )
     }
 
     /// The same failure about `entity`, untyped (a site not yet moved onto
     /// [`Failure::site`]; see [`SolidError::entity`]).
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn at(mut self, entity: EntityRef) -> Self {
         self.entity = Some(entity);
@@ -898,6 +913,8 @@ impl Failure {
 
     /// The same failure with the empty slots of its site filled from `site`: a slot
     /// already set is kept, and nothing else changes.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn or_at(mut self, site: Site) -> Self {
         self.site = self.site.or(site);
@@ -905,6 +922,8 @@ impl Failure {
     }
 
     /// The same failure with `fit`, the size that builds ([`Failure::set_fit`]).
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn with_fit(mut self, fit: Fit) -> Self {
         self.set_fit(fit);
@@ -915,6 +934,8 @@ impl Failure {
     /// Where it names none (0, as a check that finds no size builds bounds the sizes, or a
     /// size not finite), the failure has no fit and says that no size of `fit`'s measure
     /// builds ([`Failure::none_builds`]).
+    #[cold]
+    #[inline(never)]
     pub fn set_fit(&mut self, fit: Fit) {
         if fit.names_a_size() {
             self.fit = Some(fit);
@@ -927,6 +948,8 @@ impl Failure {
 
     /// The same failure, with `status` as the one the pinned C++ reports for it (a
     /// comparison detail, for a failure whose phrase is not a typed reason).
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn with_status(mut self, status: i32) -> Self {
         self.status = status;
@@ -972,6 +995,8 @@ impl Failure {
     }
 
     /// The same failure, keeping `cause`, the error of the stage it comes from.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn caused_by(mut self, cause: SolidError) -> Self {
         self.cause = Some(cause);
@@ -980,6 +1005,8 @@ impl Failure {
 
     /// The [`SolidError::Failed`] of this failure. (Not a `From` impl: a second
     /// `From` for [`SolidError`] would make `?` in closures ambiguous.)
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn into_error(self) -> SolidError {
         SolidError::Failed(Box::new(self))
@@ -987,6 +1014,8 @@ impl Failure {
 }
 
 impl core::fmt::Display for Failure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}: {}", self.operation, self.reason)?;
         // a reason that names no entity of its own is followed by the failure's
@@ -1083,8 +1112,6 @@ pub enum Reason {
     Blend(blend::BlendFailure),
     /// A channel fill cannot be built as asked (`prism::fill`; not upstream, #18500).
     Fill(fill::FillFailure),
-    /// A tooth outline, fit or shaft-spline plan refused (`solidcraft_feature_shaft_spline`).
-    Teeth(teeth::TeethFailure),
     /// A screw thread, its size, class or tap drill refused (`crate::threads`).
     Threads(threads::ThreadFailure),
     /// A blend certificate's feet box runs past a support's net in a direction the
@@ -1136,7 +1163,6 @@ impl Reason {
             | Self::Query(_)
             | Self::Topology(_)
             | Self::Surface(_)
-            | Self::Teeth(_)
             | Self::Threads(_)
             | Self::FootPastDomainEnd { .. }
             | Self::EdgeOffItsFaces { .. } => None,
@@ -1171,7 +1197,6 @@ impl Reason {
             Self::Surface(s) => s.comparison_status(),
             Self::Blend(b) => b.comparison_status(),
             Self::Fill(w) => w.comparison_status(),
-            Self::Teeth(t) => t.comparison_status(),
             Self::Threads(t) => t.comparison_status(),
         }
     }
@@ -1204,7 +1229,6 @@ impl Reason {
             Self::Surface(s) => s.kind(),
             Self::Blend(b) => b.class(),
             Self::Fill(w) => w.kind(),
-            Self::Teeth(t) => t.kind(),
             Self::Threads(t) => t.kind(),
         }
     }
@@ -1240,7 +1264,6 @@ impl core::fmt::Display for Reason {
             Self::Surface(s) => s.fmt(f),
             Self::Blend(b) => b.fmt(f),
             Self::Fill(w) => w.fmt(f),
-            Self::Teeth(t) => t.fmt(f),
             Self::Threads(t) => t.fmt(f),
             Self::FootPastDomainEnd {
                 support,
@@ -1364,12 +1387,6 @@ impl From<blend::BlendFailure> for Reason {
     }
 }
 
-impl From<teeth::TeethFailure> for Reason {
-    fn from(t: teeth::TeethFailure) -> Self {
-        Self::Teeth(t)
-    }
-}
-
 impl From<threads::ThreadFailure> for Reason {
     fn from(t: threads::ThreadFailure) -> Self {
         Self::Threads(t)
@@ -1405,14 +1422,20 @@ impl SolidError {
     /// [`SolidError::Failed`] of `operation` for `reason`: the reason's entity and status, an
     /// empty site, no fit and no cause, built at the caller ([`Failure::origin`]). Shorthand
     /// for [`Failure::new`] followed by [`Failure::into_error`].
+    #[cold]
     #[must_use]
     #[track_caller]
     pub fn new(operation: &'static str, reason: impl Into<Reason>) -> Self {
-        Failure::new(operation, reason).into_error()
+        Failure::error_from_reason(
+            operation,
+            reason.into(),
+            Origin(core::panic::Location::caller()),
+        )
     }
 
     /// [`SolidError::Upstream`] with code [`SM_ERR`] and no entity (upstream
     /// `return SE(SM_ERR)`).
+    #[cold]
     #[must_use]
     pub const fn sm_err(operation: &'static str) -> Self {
         Self::Upstream {
@@ -1424,6 +1447,7 @@ impl SolidError {
 
     /// [`SolidError::Upstream`] with code [`SM_ERR_NULL_POINTER`] and no entity
     /// (upstream `NER(ptr)` on a `NULL` pointer).
+    #[cold]
     #[must_use]
     pub const fn null_pointer(operation: &'static str) -> Self {
         Self::Upstream {
@@ -1452,6 +1476,7 @@ impl SolidError {
 
     /// [`SolidError::InvalidInput`]: input upstream would not survive (out-of-range
     /// reads, null dereferences, malformed data).
+    #[cold]
     #[must_use]
     pub const fn invalid_input(operation: &'static str, reason: &'static str) -> Self {
         Self::InvalidInput { operation, reason }
@@ -1459,6 +1484,7 @@ impl SolidError {
 
     /// [`SolidError::PortInvariant`]: a port-side invariant or adapter failure with no
     /// upstream status.
+    #[cold]
     #[must_use]
     pub const fn port_invariant(operation: &'static str, reason: &'static str) -> Self {
         Self::PortInvariant { operation, reason }
@@ -1580,7 +1606,6 @@ impl SolidError {
                 | Reason::Datum(_)
                 | Reason::Develop(_)
                 | Reason::Fill(_)
-                | Reason::Teeth(_)
                 | Reason::Threads(_)
                 | Reason::FootPastDomainEnd { .. }
                 | Reason::EdgeOffItsFaces { .. } => false,
@@ -1695,6 +1720,7 @@ impl SolidError {
 
     /// [`SolidError::Unported`]: a call into `upstream` (a C++ symbol) of `unit`,
     /// which is not ported yet. Every site carries `// UNPORTED(<unit>): <symbol>`.
+    #[cold]
     #[must_use]
     pub const fn unported(upstream: &'static str, unit: &'static str) -> Self {
         Self::Unported { upstream, unit }
@@ -1733,16 +1759,14 @@ impl SolidError {
                 ErrorKind::Unsupported
             }
             Self::FaceTrimsUnavailable { .. } => ErrorKind::FaceTrimsUnavailable,
-            // an error that carries only a status, and a blend refusal, whose status varies
-            // with the site for one refusal (#21871)
-            Self::Upstream { code, .. } | Self::BlendRefused { code, .. } => kind_of_status(*code),
+            Self::Upstream { code, .. } => kind_of_status(*code),
+            Self::BlendRefused { refusal, .. } => refusal.kind(),
             Self::PortInvariant { .. } => ErrorKind::PortInvariant,
             Self::PreparationRequired { .. } => ErrorKind::PreparationRequired,
             Self::Cancelled { .. } => ErrorKind::Cancelled,
             Self::OutOfFuel { .. } => ErrorKind::OutOfFuel,
             Self::FilletRefused { .. } => ErrorKind::FilletTooLarge,
-            // built only by `round_room::refused`, with `SM_ERR`
-            Self::RoundRefused { .. } => ErrorKind::Failed,
+            Self::RoundRefused { refusal, .. } => refusal.kind(),
             Self::Failed(f) => f.kind(),
             Self::Unported { .. } => ErrorKind::Unported,
         }
@@ -1866,6 +1890,8 @@ impl SolidError {
     /// ([`Failure::retry`]), for a [`SolidError::Failed`] whose message the retry's does not
     /// repeat. What failed, its class and its status stay this error's own; other errors,
     /// and a retry with the same message, are returned as they are.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn with_retry(self, what: &'static str, retry: Self) -> Self {
         match self {
@@ -1881,6 +1907,8 @@ impl SolidError {
     /// [`SolidError::Failed`]; other errors carry no site and are returned as they are). A
     /// slot already set is kept and nothing else changes, so a caller fills what it knows on
     /// the way up without changing what failed or any outcome.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn or_at(self, site: Site) -> Self {
         match self {
@@ -1934,10 +1962,30 @@ impl SolidError {
 
     /// [`SolidError::Failed`] for a stage whose failure upstream reports as a generic
     /// `SER(SM_ERR)`: status [`SM_ERR`], keeping `cause`, the stage's error (#2511).
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
     pub fn failed_after(operation: &'static str, what: &'static str, cause: SolidError) -> Self {
         Failure::new(operation, Reason::Failed(what))
             .caused_by(cause)
             .into_error()
+    }
+
+    /// A callee refused an argument this routine built: the kernel's fault here. Any other
+    /// error passes through unchanged (RFC 0024 §8.2).
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn own_argument(self, operation: &'static str, why: &'static str) -> Self {
+        if matches!(self.kind(), ErrorKind::InvalidInput) {
+            Failure::new(
+                operation,
+                Reason::Topology(topology::TopologyFailure::Defect { why }),
+            )
+            .caused_by(self)
+            .into_error()
+        } else {
+            self
+        }
     }
 
     /// [`SolidError::Failed`] for a stage that failed, as the phrase says, with status
@@ -2129,6 +2177,24 @@ mod tests {
                 *kind,
                 "{cause:?}: the kind of the status its sites record"
             );
+            for status in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
+                let e = Failure::new("op", cause.clone())
+                    .with_status(status)
+                    .into_error();
+                assert_eq!(e.kind(), *kind, "{cause:?} recorded with {status}");
+                assert_eq!(e.sm_status(), Some(status), "{cause:?}");
+            }
+        }
+    }
+
+    /// Each `(cause, kind)`: the typed cause's class is `kind` whatever status it is recorded
+    /// with (#25047 audit corrections). Its sites still record the status that upstream used,
+    /// so `kind_of_status` of that status need not match `kind`.
+    pub(in crate::error) fn assert_reviewed_class<R>(cases: &[(R, ErrorKind)])
+    where
+        R: Into<Reason> + Clone + core::fmt::Debug,
+    {
+        for (cause, kind) in cases {
             for status in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
                 let e = Failure::new("op", cause.clone())
                     .with_status(status)
@@ -2425,6 +2491,19 @@ mod tests {
         assert!(!SolidError::sm_err("op").is_port_failure());
     }
 
+    #[test]
+    fn own_argument_turns_invalid_input_into_a_defect() {
+        let bad = SolidError::invalid_input("callee", "value out of range");
+        let owned = bad.clone().own_argument("caller", "built the argument");
+        assert_eq!(owned.kind(), ErrorKind::StageFailed);
+        assert!(owned.is_defect());
+        assert_eq!(owned.cause(), Some(&bad));
+        assert_eq!(
+            SolidError::sm_err("other").own_argument("caller", "x"),
+            SolidError::sm_err("other")
+        );
+    }
+
     /// An error's class is the one `is_port_failure`, `is_defect` and `is_refusal` give it, read
     /// down its cause chain: an unclassed failure over a classed one takes its class, a defect
     /// over a refusal is a refusal and a refusal over a defect a defect (the deepest classed
@@ -2555,7 +2634,10 @@ mod tests {
             (
                 Failure::new(
                     "boolean::merge::p4::manifold_boolean",
-                    BooleanFailure::SolidLeaks { face },
+                    BooleanFailure::SolidLeaks {
+                        face,
+                        by_rule: false,
+                    },
                 )
                 .into_error(),
                 "boolean::merge::p4::manifold_boolean: the union deleted face 7 and the solid \
@@ -2617,7 +2699,14 @@ mod tests {
             }
             assert!(!error.is_port_failure());
         }
-        let leak = Failure::new("op", BooleanFailure::SolidLeaks { face }).into_error();
+        let leak = Failure::new(
+            "op",
+            BooleanFailure::SolidLeaks {
+                face,
+                by_rule: true,
+            },
+        )
+        .into_error();
         assert_eq!(leak.entity(), Some(EntityRef::Face(face)));
     }
 
@@ -2704,8 +2793,8 @@ mod tests {
             ),
             (
                 SolidError::nurbs("op", nurbs::NurbsFailure::Knots),
-                ErrorKind::Failed,
-                6,
+                ErrorKind::InvalidInput,
+                1,
             ),
             (
                 SolidError::nurbs("op", nurbs::NurbsFailure::NotConverged),
@@ -2779,43 +2868,43 @@ mod tests {
             (
                 N::CurveDefinition,
                 "the curve's control point, knot and degree counts do not agree",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 1,
             ),
             (
                 N::SurfaceDefinition,
                 "the surface's control net, knot and degree counts do not agree",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 2,
             ),
             (
                 N::Degree,
                 "the degree is not allowed here",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 3,
             ),
             (
                 N::DegreeTooHigh { given: 21, max: 16 },
                 "degree 21 is above the largest degree, 16",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 3,
             ),
             (
                 N::Knots,
                 "the knot vector is not valid here",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 4,
             ),
             (
                 N::KnotsDecrease { index: 4 },
                 "the knot vector decreases at knot 4",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 4,
             ),
             (
                 N::Weight,
                 "a weight is not valid here",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 5,
             ),
             (
@@ -2826,7 +2915,7 @@ mod tests {
                     max: 8.0,
                 },
                 "the weight of control point 1 is -2, outside [0.5, 8]",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 5,
             ),
             (
@@ -2845,23 +2934,28 @@ mod tests {
                 ErrorKind::OutsideDomain,
                 6,
             ),
-            (N::Index, "an index is out of range", ErrorKind::Failed, 7),
+            (
+                N::Index,
+                "an index is out of range",
+                ErrorKind::InvalidInput,
+                7,
+            ),
             (
                 N::IndexOutOfRange { index: 9, len: 4 },
                 "index 9 is out of range for 4 items",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 7,
             ),
             (
                 N::ZeroDerivative,
                 "a derivative is zero where a direction is needed",
-                ErrorKind::Failed,
+                ErrorKind::Degenerate,
                 8,
             ),
             (
                 N::Storage,
                 "a buffer supplied by the caller is too small",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 9,
             ),
             (
@@ -2885,7 +2979,7 @@ mod tests {
             (
                 N::Input,
                 "the input data is not valid",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 14,
             ),
             (
@@ -2897,7 +2991,7 @@ mod tests {
             (
                 N::Singular,
                 "the system of equations is singular",
-                ErrorKind::Failed,
+                ErrorKind::Degenerate,
                 16,
             ),
             (
@@ -2909,13 +3003,13 @@ mod tests {
             (
                 N::NoDerivativeRows,
                 "the output has no row for the point itself",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 20,
             ),
             (
                 N::DerivativeOrder { given: 7, max: 4 },
                 "derivative order 7 is above the largest order, 4",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 20,
             ),
         ];
@@ -2989,7 +3083,7 @@ mod tests {
                     max: 17,
                 },
                 "degree 1 is outside [2, 17]",
-                ErrorKind::Failed,
+                ErrorKind::InvalidInput,
                 SM_ERR,
             ),
             (
@@ -3022,7 +3116,7 @@ mod tests {
                 entity: None,
             };
             assert_eq!(error.kind(), kind, "{error}");
-            assert_eq!(error.kind(), before.kind(), "{error}");
+            assert_eq!(error.kind(), failure.kind(), "{error}");
             assert_eq!(error.sm_status(), before.sm_status(), "{error}");
             assert_eq!(error.upstream_status(), Some(status), "{error}");
             assert_eq!(error.is_port_failure(), before.is_port_failure());
@@ -3364,15 +3458,6 @@ mod tests {
             failed(datum::DatumFailure::ParallelPlanes.into()),
             failed(develop::DevelopFailure::NotExactClass.into()),
             failed(fill::FillFailure::NoTouchingLine.into()),
-            failed(
-                teeth::TeethFailure::OutOfRange {
-                    what: "module",
-                    value: -1.0,
-                    above: 0.0,
-                    up_to: 100.0,
-                }
-                .into(),
-            ),
             failed(threads::ThreadFailure::NotFinite { what: "diameter" }.into()),
             failed(Reason::FootPastDomainEnd {
                 support: 0,
@@ -3477,20 +3562,20 @@ mod tests {
         }
     }
 
-    /// A round's refusal is of class `Failed` whatever status it carries (it is built with
-    /// `SM_ERR` only), and the status is kept; a blend refusal still takes its status's
-    /// class, which varies with the site for one refusal (#21871).
+    /// A round or blend refusal keeps its class whatever status it carries.
     #[test]
     fn a_round_refusal_has_its_class_whatever_its_status() {
         use crate::blend::round_room::RoundRefusal;
+        use crate::error::blend::BlendRefusal;
 
         let refusal = RoundRefusal::LawRadiusUnusable {
             at: 2.0,
             radius: f64::INFINITY,
         };
+        assert_eq!(refusal.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             crate::blend::round_room::refused("op", refusal.clone()).kind(),
-            ErrorKind::Failed
+            ErrorKind::InvalidInput
         );
         for code in [SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER] {
             let e = SolidError::RoundRefused {
@@ -3498,8 +3583,23 @@ mod tests {
                 code,
                 refusal: refusal.clone(),
             };
-            assert_eq!(e.kind(), ErrorKind::Failed, "{code}");
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{code}");
             assert_eq!(e.sm_status(), Some(code));
+        }
+
+        let blend = BlendRefusal::SetbackTooShort {
+            vertex: VertexId::from_index(1),
+            least: 0.5,
+            why: blend::SetbackTooShortWhy::ConvexFill,
+        };
+        assert_eq!(blend.kind(), ErrorKind::SetbackTooShort);
+        for code in [SM_ERR, SM_ERR_INVALID_INPUT] {
+            let e = SolidError::BlendRefused {
+                operation: "blend::op",
+                code,
+                refusal: blend,
+            };
+            assert_eq!(e.kind(), ErrorKind::SetbackTooShort, "{code}");
         }
     }
 

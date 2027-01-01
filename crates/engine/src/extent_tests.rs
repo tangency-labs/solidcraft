@@ -95,6 +95,28 @@ fn extrude_to_a_cylinder_follows_it() {
     assert!((b["volume_mm3"].as_f64().unwrap_or(0.0) - want).abs() < want * 2e-3, "{} vs {want}", b["volume_mm3"]);
 }
 
+/// A post extruded up to a spline sheet that is lower than the post (#15508, #32917; Werner1303's
+/// test from #28034, credited): the sheet, one cubic Bézier with poles (−10, 10) (10, 25) (30, 0)
+/// (50, 20) extruded over z 5…15, is continued past its top edge, straight up as the extrusion
+/// runs, and the post (x 15…25, z 10…20, from y = −10) ends on it. Its x is linear in t
+/// (x = −10 + 60 t), so the volume is exact: 10 ∫ (y + 10) dx over x 15…25 = 166625/72 mm³.
+#[test]
+fn extrude_to_a_spline_sheet_shorter_than_the_profile_follows_it_continued() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[-10, 10], [10, 25], [30, 0], [50, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "start_offset": 5, "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 10], "p1": [25, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [20, 13.125, 10], "body_name": "Post"}));
+    let b = body(&mut s, "Post");
+    let want = 166625.0 / 72.0;
+    assert!(b["closed"].as_bool().unwrap_or(false), "{b}");
+    assert!((b["volume_mm3"].as_f64().unwrap_or(0.0) - want).abs() < want * 1e-9, "{} vs {want}", b["volume_mm3"]);
+}
+
 /// A round post extruded up to a sphere (r 15 at z 40): it stops on the sphere's underside.
 #[test]
 fn extrude_to_a_sphere_follows_it() {
@@ -463,8 +485,8 @@ fn revolve_to_a_plane_does_not_depend_on_where_its_origin_sits_in_it() {
     }
 }
 
-/// A plane a few tens of micrometres from the profile builds its sliver; nearer than the kernel
-/// resolves, the refusal says the plane is too close, not "out of reach".
+/// A plane a few tens of micrometres from the profile builds its sliver. Finer feature
+/// resolution can also build nearer slivers; any refusal there must say "too close".
 #[test]
 fn revolve_to_a_plane_a_few_micrometres_away_builds_or_says_too_close() {
     for offset in [1e-5_f64, 2e-5, 5e-5, 1e-3] {
@@ -472,7 +494,7 @@ fn revolve_to_a_plane_a_few_micrometres_away_builds_or_says_too_close() {
         run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": offset, "name": "P"}));
         revolve_stop_profile(&mut s);
         let reply = s.execute("solid.revolve", &revolve_stop_params(json!("P")));
-        if offset >= 5e-5 {
+        if reply.is_ok() || offset >= 5e-5 {
             reply.expect("a reachable plane builds");
             let volume = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
             let want = revolve_to_offset_plane_volume(offset, 5.0, 8.0);
@@ -774,6 +796,49 @@ fn hostile_revolve_stops_are_refused() {
         assert!(matches!(&error, EngineError::BadParams { cmd, msg } if cmd == "solid.revolve" && msg.starts_with(text)), "{to}: {error:?}");
         assert_eq!(s.doc.to_json(), loaded, "{to} changed the design: {error}");
         assert_eq!(loaded, before, "{to}: reloaded design drifted");
+    }
+}
+
+/// A surface revolve's angle that is no number or expression is refused naming it, as Revolve's is,
+/// not read as left out, which built a full turn. A curved face picked for a revolve (or a sweep)
+/// says it cannot be revolved (or swept), not that it cannot be extruded.
+#[test]
+fn a_surface_revolve_refuses_an_angle_it_cannot_read_and_a_curved_face_names_the_command() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 10]], "ids": ["c1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let features = s.doc.features.len();
+    for (key, value, want) in [
+        ("angle", json!(true), "`angle` must be a number or an expression"),
+        ("angle", json!([1]), "`angle` must be a number or an expression"),
+        ("angle", json!(1e12), "`angle` must be a number between -1e9 and 1e9"),
+        ("angle2", json!(true), "`angle2` must be a number or an expression"),
+    ] {
+        let mut p = json!({"sketch": "P", "curves": ["c1"], "axis": "y"});
+        p[key] = value.clone();
+        let e = s.execute("surface.revolve", &p).unwrap_err().to_string();
+        assert!(e.contains(want), "{key} {value}: {e}");
+    }
+    assert_eq!(s.doc.features.len(), features, "a refused surface revolve left a feature");
+    // An angle left out or null is a full turn, as before: 2 pi 30 10 of wall.
+    run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["c1"], "axis": "y", "angle": null, "angle2": null}));
+    let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap_or(0.0);
+    assert!((area - 2.0 * PI * 30.0 * 10.0).abs() < 1e-6, "{area}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 20, "body_name": "Cyl"}));
+    for (command, extra, want) in [
+        ("solid.revolve", json!({"axis": {"origin": [30, 0, 0], "dir": [0, 1, 0]}}), "only planar faces can be revolved"),
+        ("solid.sweep", json!({"path": ["p"]}), "only planar faces can be swept"),
+        ("solid.extrude", json!({"distance": 5}), "only planar faces can be extruded"),
+    ] {
+        let mut p = json!({"face": [10, 0, 10]});
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains(want), "{command}: {e}");
     }
 }
 
@@ -1106,6 +1171,141 @@ fn a_to_offset_back_across_the_start_from_a_curved_face_ends_at_its_level() {
     let added = b["volume_mm3"].as_f64().unwrap() - before;
     let expected = PI * (8.0 * 8.0 - 3.2 * 3.2) * 2.0;
     assert!((added - expected).abs() / expected < 1e-3, "added {added}, expected {expected}");
+}
+
+/// The volume a round post of radius `r` adds between a plane `gap` below a lying shaft's axis and
+/// the shaft's side of radius `big`: `gap` less the shaft's half height √(big² − y²), over the
+/// post's section. With y = r sin t that is π r² gap − ∫ 2 r² cos² t √(big² − r² sin² t) dt over
+/// t from −π/2 to π/2, a smooth periodic integrand the midpoint rule takes to rounding.
+fn post_under_a_shaft(big: f64, r: f64, gap: f64) -> f64 {
+    let n = 200;
+    let step = PI / f64::from(n);
+    let under: f64 = (0..n)
+        .map(|i| {
+            let (sin, cos) = (-PI / 2.0 + (f64::from(i) + 0.5) * step).det_sin_cos();
+            2.0 * r * r * cos * cos * (big * big - r * r * sin * sin).sqrt() * step
+        })
+        .sum();
+    PI * r * r * gap - under
+}
+
+/// #45707: the automatic operation of an extrude To Object from the open onto the outside of a
+/// round face is Join, wherever that face is picked. A Ø100 shaft lies along x, and a Ø20 profile
+/// stands on a plane 80 mm below its axis. Picked above the axis, halfway to the pick's height lay
+/// inside the shaft, and the extrude cut a hole through it. The shaft's side as two faces, split
+/// along the plane of its axis as imported shafts often are, joins from either half too.
+#[test]
+fn auto_to_the_outside_of_a_round_face_joins_wherever_it_is_picked() {
+    let shaft = PI * 50.0 * 50.0 * 200.0;
+    let want = shaft + post_under_a_shaft(50.0, 10.0, 80.0);
+    for split in [false, true] {
+        for to in [[100, 0, -50], [100, 40, -30], [100, 40, 30], [150, -30, 40], [100, 0, 50]] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "radius": 50, "height": 200, "body_name": "Shaft"}));
+            if split {
+                run(&mut s, "solid.split_face", json!({"faces": [[100, 0, 50]], "plane": "XY"}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -80], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Post"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}));
+            run(&mut s, "sketch.finish", json!({}));
+            let params = json!({"sketch": "Post", "to": to, "operation": "auto"});
+            assert_eq!(crate::auto_operation(&s, &params).unwrap(), Some("join"), "split {split}, to {to:?}");
+            run(&mut s, "solid.extrude", params);
+            let got = body(&mut s, "Shaft")["volume_mm3"].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-6 * want, "split {split}, to {to:?}: volume {got}, want {want}");
+        }
+    }
+}
+
+/// #45707, on a slanted face: a pick low on a wedge's slope z = x, for a Ø4 profile 15 mm above the
+/// slope at x = 35, joins the post that fills the gap: 4 π × 15 mm³, as the slope's mean height over
+/// the round profile is that at its centre. An edge of the slope stands for its own level, 5 mm up
+/// and inside the wedge: the extrude goes into the wedge to get there, and cuts.
+#[test]
+fn auto_to_a_slanted_face_goes_by_where_the_profile_meets_it() {
+    let wedge = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": -20, "body_name": "Wedge"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 50], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Post"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [35, 10], "radius": 2}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let mut s = wedge();
+    let params = json!({"sketch": "Post", "to": [5, 10, 5], "operation": "auto"});
+    assert_eq!(crate::auto_operation(&s, &params).unwrap(), Some("join"));
+    run(&mut s, "solid.extrude", params);
+    let (got, want) = (body(&mut s, "Wedge")["volume_mm3"].as_f64().unwrap(), 16_000.0 + 60.0 * PI);
+    assert!((got - want).abs() < 1e-6 * want, "volume {got}, want {want}");
+    assert_eq!(crate::auto_operation(&wedge(), &json!({"sketch": "Post", "to": [5, 0, 5]})).unwrap(), Some("cut"), "an edge's level");
+}
+
+/// #45707 changes only faces reached from the open. An extrude To Object that goes into the body to
+/// get to its face still cuts: from inside a shaft to its far side, and from under a 20 mm high
+/// block with a Ø8 bore across it to either side of the bore, beside the bore to the block's flat
+/// top, and through the 0.04 mm floor of a second bore to that bore's far side. So does one whose
+/// halfway point, 85 mm up at z = -55, is in a plate it goes through on its way to a shaft.
+#[test]
+fn auto_to_a_face_reached_through_the_material_still_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "radius": 50, "height": 200, "body_name": "Shaft"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -45], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Inside"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(crate::auto_operation(&s, &json!({"sketch": "Inside", "to": [100, 40, 30]})).unwrap(), Some("cut"));
+    run(&mut s, "solid.box", json!({"corner": [50, -50, -60], "length": 100, "width": 100, "height": 8, "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -140], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Below"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let drilled = json!({"sketch": "Below", "to": [100, 40, 30], "participants": ["Plate"]});
+    assert_eq!(crate::auto_operation(&s, &drilled).unwrap(), Some("cut"), "a plate on the way");
+    // The same from right under the plate, where halfway to the pick is in the shaft and both bodies take
+    // part. Then with the plate made one with the shaft, by a web beside the profile.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -80], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Near"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let near = json!({"sketch": "Near", "to": [100, -40, 30]});
+    assert_eq!(crate::auto_operation(&s, &near).unwrap(), Some("cut"), "a plate right before the shaft");
+    run(&mut s, "solid.box", json!({"corner": [50, 45, -58], "length": 100, "width": 5, "height": 58, "operation": "new", "body_name": "Web"}));
+    run(&mut s, "solid.combine", json!({"target": "Shaft", "tools": ["Plate", "Web"], "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1, "one body");
+    assert_eq!(crate::auto_operation(&s, &near).unwrap(), Some("cut"), "a flange of the shaft's own");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Bore"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 10], "radius": 4}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-12, 2.04], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "profiles": "all", "distance": -40, "operation": "cut"}));
+    for (z, x, to) in [(-3, 0, [0.0, 0.0, 6.0]), (-3, 0, [0.0, 0.0, 14.0]), (-3, 12, [12.0, 0.0, 20.0]), (-4, -12, [-12.0, 0.0, 4.04])] {
+        let mut t = s.scratch();
+        run(&mut t, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Under"}));
+        run(&mut t, "sketch.circle.center", json!({"center": [x, 0], "radius": 1}));
+        run(&mut t, "sketch.finish", json!({}));
+        assert_eq!(crate::auto_operation(&t, &json!({"sketch": "Under", "to": to})).unwrap(), Some("cut"), "to {to:?}");
+    }
+}
+
+/// #45707 in a part moved from where it was modelled: the pick is given where the part is shown.
+#[test]
+fn auto_to_a_round_face_of_a_moved_part_joins() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [1, 0, 0], "radius": 50, "height": 200, "body_name": "Shaft"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -80], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Post"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [10, 0, 300]}));
+    run(&mut s, "component.activate", json!({"component": part["component"]}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Post", "to": [110, 40, 330], "operation": "auto"}));
+    let got = body(&mut s, "Shaft")["volume_mm3"].as_f64().unwrap();
+    let want = PI * 50.0 * 50.0 * 200.0 + post_under_a_shaft(50.0, 10.0, 80.0);
+    assert!((got - want).abs() < 1e-6 * want, "volume {got}, want {want}");
 }
 
 /// #16713: a Cut To Object from a face of the body (the profile starts inside its material) up to
@@ -2944,13 +3144,87 @@ fn revolve_to_a_plane_refuses_each_option_it_would_ignore() {
     assert_eq!(s.doc.to_json(), before);
 }
 
-/// A plane deleted from under its revolve is reported as deleted, not as an id.
+/// A plane deleted from under its revolve is reported as deleted, by the name it had, not as an id.
 #[test]
 fn a_deleted_revolve_plane_is_reported_by_what_it_was_not_by_id() {
     let (mut s, _) = revolve_with_stop();
     let deleted = run(&mut s, "timeline.delete", json!({"feature": "Stop"}));
     let error = deleted["failing"][0]["error"].as_str().unwrap_or_default().to_string();
-    assert_eq!(error, "revolve to plane: the plane it turns to was deleted; pick another plane", "{deleted}");
+    assert_eq!(error, "the construction plane `Stop` was deleted; pick another plane", "{deleted}");
+}
+
+/// The 20 x 10 rectangle `Base` on XY, extruded To the construction point `End` at z = 25: a
+/// block of 20 x 10 x 25 = 5000 mm³.
+fn post_to_end() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"type": "point", "p": [50, 50, 25]}, "name": "End"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "to": {"construct_point": "End"}, "body_name": "Post", "name": "Post1"}));
+    let volume = body(&mut s, "Post")["volume_mm3"].as_f64().unwrap_or_default();
+    assert!((volume - 5000.0).abs() < 5000.0 * EXACT, "{volume}");
+    s
+}
+
+/// #44700: the construction point an extrude ends on, deleted, is named in the extrude's error,
+/// which asks for another point. Before, the error gave the point's id and asked for the point to
+/// come earlier in the timeline, which can't be done once it is gone. The same point moved after
+/// the extrude is still refused as one that must come first.
+#[test]
+fn a_deleted_to_point_is_named_and_one_moved_later_must_come_first() {
+    let mut s = post_to_end();
+    let deleted = run(&mut s, "timeline.delete", json!({"feature": "End"}));
+    assert_eq!(deleted["failing"], json!([{"feature": "Post1", "error": "the construction point `End` was deleted; pick another point"}]));
+    let mut s = post_to_end();
+    let moved = run(&mut s, "timeline.reorder", json!({"feature": "End", "position": 2, "allow_errors": true}));
+    assert_eq!(moved["broken"], json!([{"feature": "Post1", "error": "`End` must come before the feature that uses it in the timeline"}]));
+}
+
+/// #44700: each To / From Object reference that was deleted is named as deleted, as the To point
+/// above is: a plane an extrude starts from, a point a hole or a revolve ends at, and the sketch
+/// of a point an extrude ends at. Each feature that uses it is called `User`.
+#[test]
+fn each_deleted_to_or_from_object_is_named_as_deleted() {
+    fn base(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    fn from_plane(s: &mut Session) {
+        base(s);
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Start"}));
+        run(s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "from": {"plane": "Start"}, "name": "User"}));
+    }
+    fn hole_to_point(s: &mut Session) {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+        run(s, "construct.point.vertex", json!({"point": {"type": "point", "p": [5, 5, 8]}, "name": "Floor"}));
+        run(s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 4, "to": {"construct_point": "Floor"}, "name": "User"}));
+    }
+    fn revolve_to_point(s: &mut Session) {
+        run(s, "construct.point.vertex", json!({"point": {"type": "point", "p": [0, 8, 2]}, "name": "Stop"}));
+        revolve_stop_profile(s);
+        run(s, "solid.revolve", json!({"sketch": "R", "axis": "Z", "operation": "new", "to": {"construct_point": "Stop"}, "name": "User"}));
+    }
+    fn to_sketch_point(s: &mut Session) {
+        base(s);
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Side"}));
+        run(s, "sketch.point", json!({"point": [50, 25]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Base", "to": {"sketch": "Side", "point": "p1"}, "name": "User"}));
+    }
+    let cases: [(fn(&mut Session), &str, &str); 4] = [
+        (from_plane, "Start", "the construction plane `Start` was deleted; pick another plane"),
+        (hole_to_point, "Floor", "the construction point `Floor` was deleted; pick another point"),
+        (revolve_to_point, "Stop", "the construction point `Stop` was deleted; pick another point"),
+        (to_sketch_point, "Side", "the sketch `Side` was deleted; pick another point"),
+    ];
+    for (make, gone, want) in cases {
+        let mut s = Session::default();
+        make(&mut s);
+        let deleted = run(&mut s, "timeline.delete", json!({"feature": gone}));
+        assert_eq!(deleted["failing"], json!([{"feature": "User", "error": want}]), "{gone}");
+    }
 }
 
 /// #23612: a cut up to a face it splits, patterned about the axis, with the To pick inside the
@@ -3775,5 +4049,134 @@ fn a_pattern_copies_a_new_one_body_feature_as_one_body_each() {
         };
         check(&s);
         check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    }
+}
+
+/// #34092: a barrel turned from an arc of radius 50 through (20, 0), its centre 30 past the axis,
+/// whose side is now read as the lemon of a torus (ring radius -30, tube radius 50), and a block
+/// beyond it, 40 to 50 along X. A Ø6 post extruded along X From Object on the barrel's widest
+/// point, (20, 0, 0), To Next starts at the level the side meets the profile's middle, x = 20, as
+/// it did when the side had no analytic surface, and runs on to the block: 20 long, π·3²·20 =
+/// 565.487 mm³, what main builds. It is not refused as a From Object on a curved face.
+#[test]
+fn extrude_to_next_from_a_turned_barrels_side_starts_at_its_level() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    run(&mut s, "solid.box", json!({"corner": [40, -10, -10], "length": 10, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Pin"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Pin", "from": [20, 0, 0], "to_next": true, "operation": "new", "body_name": "Post"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let post = body(&mut s, "Post");
+    let volume = post["volume_mm3"].as_f64().unwrap();
+    let want = PI * 9.0 * 20.0;
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume}, want {want}: {post}");
+    let (lo, hi) = (post["bbox"]["min"][0].as_f64().unwrap(), post["bbox"]["max"][0].as_f64().unwrap());
+    assert!((lo - 20.0).abs() < 1e-3 && (hi - 40.0).abs() < 1e-3, "{lo}..{hi}: {post}");
+    // A distance extrude From Object there starts at the same level, as on main, with no warning
+    // that a curved face's start was kept at its level: the side was not analytic then.
+    run(&mut s, "solid.extrude", json!({"sketch": "Pin", "from": [20, 0, 0], "distance": 5, "operation": "new", "body_name": "Stub"}));
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(!warning.contains("From Object starts"), "{warning}");
+    let stub = body(&mut s, "Stub");
+    let (volume, want) = (stub["volume_mm3"].as_f64().unwrap(), PI * 9.0 * 5.0);
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume}, want {want}: {stub}");
+    let (lo, hi) = (stub["bbox"]["min"][0].as_f64().unwrap(), stub["bbox"]["max"][0].as_f64().unwrap());
+    assert!((lo - 20.0).abs() < 1e-3 && (hi - 25.0).abs() < 1e-3, "{lo}..{hi}: {stub}");
+}
+
+/// A sheet `Sheet`'s bounds along Z.
+fn sheet_levels(s: &mut Session) -> (f64, f64) {
+    let b = body(s, "Sheet");
+    (b["bbox"]["min"][2].as_f64().unwrap(), b["bbox"]["max"][2].as_f64().unwrap())
+}
+
+/// Surface Extrude From Object (#36979) starts the walls where a solid extrude would. A line on
+/// XY, 4 mm up: from a construction plane at z = 12 it stands from 12 to 16 and follows the plane
+/// to 20; flipped from that plane at 12, 8 to 12; from the top of a box 8 mm high, 8 to 12, and with a
+/// 3 mm start offset, 8 + 3 = 11 to 15.
+#[test]
+fn surface_extrude_starts_from_a_plane_or_a_flat_face() {
+    let cases = [
+        (json!({"from": {"plane": "Deck"}}), 12.0),
+        (json!({"from": {"plane": "Deck"}, "direction": "negative"}), 8.0),
+        (json!({"from": [25, 5, 8]}), 8.0),
+        (json!({"from": [25, 5, 8], "start_offset": 3}), 11.0),
+    ];
+    for (given, low) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 8, "body_name": "Step"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 12, "name": "Deck"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "S", "curves": ["l1"], "distance": 4, "body_name": "Sheet"});
+        for (key, value) in given.as_object().unwrap() {
+            p[key.as_str()] = value.clone();
+        }
+        run(&mut s, "surface.extrude", p);
+        let (min, max) = sheet_levels(&mut s);
+        assert!((min - low).abs() < 1e-6 && (max - low - 4.0).abs() < 1e-6, "{given}: {min} to {max}");
+    }
+}
+
+/// A sheet follows the construction plane it starts from, and one made without From Object is
+/// saved without the field and opens as it was: a line 4 mm up with a 7 mm start offset stands
+/// from 7 to 11. A start on a curved face is refused.
+#[test]
+fn surface_extrude_from_follows_its_plane_and_old_designs_open_unchanged() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "12 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Deck"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 4, "start_offset": 7, "body_name": "Sheet"}));
+    let saved = s.doc.to_json();
+    assert!(!saved.contains("\"from\""));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let (min, max) = sheet_levels(&mut s);
+    assert!((min - 7.0).abs() < 1e-6 && (max - 11.0).abs() < 1e-6, "{min} to {max}");
+
+    let wall = json!({"sketch": "S", "curves": ["l1"], "distance": 4, "from": {"plane": "Deck"}, "body_name": "Above"});
+    run(&mut s, "surface.extrude", wall);
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "20 mm"}));
+    let above = body(&mut s, "Above");
+    assert!((above["bbox"]["min"][2].as_f64().unwrap() - 20.0).abs() < 1e-6, "{above}");
+
+    run(&mut s, "solid.sphere", json!({"center": [5, 0, 40], "radius": 15, "body_name": "Ball"}));
+    let refused = s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 4, "from": [5, 0, 25]}));
+    let message = refused.map(|_| ()).map_err(|e: EngineError| e.to_string()).unwrap_err();
+    assert!(message.contains("curved face"), "{message}");
+}
+
+/// Surface Extrude From Object on a face of another component, moved and turned (#36979): the
+/// start follows that face. A box 8 high at x 20 to 30, y 0 to 10, turned 90 degrees about Z and
+/// moved up 5, stands at x -10 to 0, y 20 to 30, its top at 5 + 8 = 13. A wall 4 high starts
+/// there, and at 5 + 14 = 19 once the box is 14 high.
+#[test]
+fn surface_extrude_from_follows_the_face_of_a_moved_part() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "8 mm"}));
+    run(&mut s, "component.create", json!({"name": "Step"}));
+    let step = s.doc.occurrence_of(s.doc.find_component("Step").unwrap()).unwrap().id;
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": "H", "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let moved = json!({"occurrence": step, "translate": [0, 0, 5], "axis": [0, 0, 1], "angle": "90 deg", "move_grounded": true});
+    run(&mut s, "occurrence.move", moved);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 4, "from": [-5, 25, 13], "body_name": "Sheet"}));
+    for (height, low) in [("8 mm", 13.0), ("14 mm", 19.0)] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": height}));
+        let (min, max) = sheet_levels(&mut s);
+        assert!((min - low).abs() < 1e-6 && (max - low - 4.0).abs() < 1e-6, "H {height}: {min} to {max}");
     }
 }

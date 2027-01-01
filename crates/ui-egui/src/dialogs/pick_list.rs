@@ -41,7 +41,17 @@ impl Listing {
         {
             return list.clone();
         }
-        let rows = if frame { Rows::Path(path_entries(&input.items)) } else { Rows::Ordinary(indices(input, world.as_deref())) };
+        let rows = if frame {
+            Rows::Path(path_entries(&input.items))
+        } else {
+            let mut rows = indices(input, world.as_deref());
+            // The bodies a pattern leaves out for now come first, where they are seen (#37850).
+            if slot == 0 && !d.left_out_bodies.is_empty() {
+                let there = |index: &usize| !matches!(input.items.get(*index), Some(Sel::Body { name }) if d.left_out_bodies.contains_key(name));
+                rows.sort_by_key(there);
+            }
+            Rows::Ordinary(rows)
+        };
         let list = Arc::new(Self { slot, ordered: input.ordered_points, places: input.places, inputs: input.items.clone(), world: world_id, rows });
         if let Ok(mut cache) = d.pick_listing.try_borrow_mut() {
             *cache = Some(list.clone());

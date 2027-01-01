@@ -93,6 +93,7 @@ fn select(app: &mut SolveApp, sketch: u64, group: &str) {
     if app.session.active_sketch == Some(sketch) {
         select_members(app, group);
     } else {
+        crate::browser::let_go_of_picks(app);
         let _ = app.run("select.set", json!({ "items": [Sel::Feature { id: sketch }] }));
     }
 }
@@ -101,6 +102,7 @@ fn select(app: &mut SolveApp, sketch: u64, group: &str) {
 /// glyph). Delete then deletes them, and with them the group and its axis.
 pub(crate) fn select_members(app: &mut SolveApp, group: &str) {
     if let Some(members) = members(app, group) {
+        crate::browser::let_go_of_picks(app);
         let _ = app.run("select.set", json!({"items":members}));
     }
 }
@@ -123,7 +125,11 @@ pub(crate) fn select_range(app: &mut SolveApp, sketch: u64, how: Option<&How>, r
     }
     let items: Vec<Sel> =
         rows.iter().filter(|(key, _)| ids.contains(&crate::browser::node_id(key))).flat_map(|(_, items)| items.iter().cloned()).collect();
-    let _ = app.run("select.set", json!({"items": items, "add": matches!(how, Some(How::RangeAdd(_)))}));
+    let add = matches!(how, Some(How::RangeAdd(_)));
+    if !add {
+        crate::browser::let_go_of_picks(app);
+    }
+    let _ = app.run("select.set", json!({"items": items, "add": add}));
     true
 }
 

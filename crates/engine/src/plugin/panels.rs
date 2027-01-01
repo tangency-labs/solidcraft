@@ -113,6 +113,9 @@ fn caller<'a>(session: Option<&'a mut Session>, panel: &str) -> craft_plugin::Re
 }
 pub(super) fn set_data(session: Option<&mut Session>, panel: &str, updates: &[ui::Datum]) -> craft_plugin::Result<()> {
     let session = session.ok_or_else(|| HostError::InvalidInput { field: "ui".into(), reason: "no active transaction".into() })?;
+    if session.plugin_state.on_show_panel.as_deref().is_some_and(|own| own != panel) {
+        return Err(HostError::PermissionDenied { permission: "on_show may update only its own panel".into() });
+    }
     let mut candidate = session.scratch();
     let package = caller(Some(&mut candidate), panel)?;
     let layout = &package

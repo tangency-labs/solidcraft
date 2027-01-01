@@ -16,7 +16,7 @@ pub struct Sample {
 }
 
 /// The style names a host passes to [`text_emphasis`].
-const SAMPLE_EMPHASIS: EmphasisLabels<'static> = EmphasisLabels { bold: "Bold", italic: "Italic", no_bold: "This font has no bold face" };
+const SAMPLE_EMPHASIS: EmphasisLabels<'static> = EmphasisLabels { bold: "Bold", italic: "Italic" };
 
 /// The paging arrows' names a host passes to [`theme_browser`].
 const SAMPLE_ARROWS: PageLabels<'static> = PageLabels { previous: "Previous themes", next: "Next themes" };
@@ -1713,6 +1713,10 @@ pub const ELEMENTS: &[Element] = &[
     element!("text", "dialog:report:gallery", Some("dialog:report:gallery"), |ui, _| {
         text(ui, "Validation report with retained units: 10 mm", Text::Report("gallery", false));
     }),
+    element!("line_picker", "dialog:list:gallery", Some("dialog:list:gallery"), |ui, _| {
+        // Its fill reaches into the margin a card has around its lines.
+        egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| line_picker(ui, "gallery", "R  2.00 mm", true));
+    }),
     element!("shell_search_field", |ui, s| {
         shell_search_field(ui, ui.scope_id().with("shell_search"), &mut s.value, "Search");
     }),
@@ -1922,7 +1926,7 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("text_emphasis", "dialog:row:Gallery", Some("dialog:Bold"), |ui, s| {
         row(ui, "Gallery", |ui| {
-            text_emphasis(ui, &mut s.checked, &mut false, true, &SAMPLE_EMPHASIS);
+            text_emphasis(ui, &mut s.checked, &mut false, &SAMPLE_EMPHASIS);
         });
     }),
     element!("value_pair_named", "dialog:row:Position", Some("dialog:Distance X"), |ui, s| {
@@ -2047,7 +2051,7 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("segmented_icons", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
-            segmented_icons(ui, &mut s.selected, &[IconSegment { key: "normal", icon: "normal", tip: "Normal".into() }], &[]);
+            segmented_icons(ui, &mut s.selected, &[IconSegment { key: "normal", icon: "normal", tip: "Normal".into(), enabled: true }], &[]);
         });
     }),
     element!("checkbox", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
@@ -2197,6 +2201,10 @@ pub const ELEMENTS: &[Element] = &[
     element!("icon_button_at", |ui, _| {
         let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
         icon_button_at(ui, rect, "close", "Close");
+    }),
+    element!("icon_toggle_at", |ui, _| {
+        let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
+        icon_toggle_at(ui, rect, "eye", "Show the Browser", true);
     }),
     element!("mirrored_icon_button_at", |ui, _| {
         let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
@@ -2464,6 +2472,20 @@ fn picked_item_remove_and_paired_values_have_independent_targets() {
     assert_eq!(y, "25");
 }
 
+/// A word before the second value only ("X 20 to 40") does not make its editor narrower.
+#[test]
+fn a_pair_with_one_caption_has_editors_of_one_width() {
+    let ctx = super::test_support::context();
+    let (mut from, mut to) = ("20 mm".to_owned(), "40 mm".to_owned());
+    super::test_support::frame(&ctx, vec![], |ui| {
+        value_pair(ui, "X", [&mut from, &mut to], ["", "to"], Some(["X from", "X to"]));
+    });
+    let row = solidcraft_ui_registry::rect_of("dialog:row:X").unwrap();
+    let editors = ["X from", "X to"].map(|name| solidcraft_ui_registry::rect_of(&format!("dialog:widget:{name}")).unwrap());
+    assert!((editors[0].width() - editors[1].width()).abs() < 1.5, "{editors:?}");
+    assert!(editors[1].left() > editors[0].right() + Tokens::get().space_8 && row.contains_rect(editors[1]), "{editors:?} in {row:?}");
+}
+
 #[test]
 fn gallery_rows_share_a_label_column_after_measurement_in_both_themes() {
     let previous = solidcraft_theme::is_dark();
@@ -2526,7 +2548,7 @@ fn emphasis_and_compact_modes_keep_independent_actions_in_both_themes() {
         let mut italic = false;
         let mut selected = 0;
         let mut draw = |ui: &mut Ui| {
-            row(ui, "Style", |ui| text_emphasis(ui, &mut bold, &mut italic, true, &SAMPLE_EMPHASIS));
+            row(ui, "Style", |ui| text_emphasis(ui, &mut bold, &mut italic, &SAMPLE_EMPHASIS));
             row(ui, "Alignment", |ui| {
                 segmented(
                     ui,

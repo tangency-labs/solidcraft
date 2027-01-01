@@ -4,7 +4,7 @@
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::{Mesh, UnitVec3};
@@ -40,6 +40,60 @@ fn bent_sheet(length: f64) -> Body {
     };
     assert!(outline.signed_area() > 0.0);
     extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0.0, length).unwrap().pop().unwrap()
+}
+
+#[test]
+fn bounded_outlines_stop_during_sampling_and_never_cache_a_partial_body() {
+    use super::EDGE_POINTS_EVALUATED as samples;
+    let mut body = bent_sheet(50.0);
+    body.ray_kept = Default::default();
+    let edges = body.edge_count();
+    samples.with(|n| n.set(0));
+    // The edge count fits, but even a straight edge needs two points.
+    assert!(body.bounded_edge_faces_and_points(edges, || false).is_none());
+    assert!(samples.with(|n| n.get()) < 2 * edges);
+    assert!(body.ray_kept.edges.get().is_none());
+
+    samples.with(|n| n.set(0));
+    assert!(body.bounded_edge_faces_and_points(100_000, || samples.with(|n| n.get() >= 3)).is_none());
+    assert!((3..=4).contains(&samples.with(|n| n.get())));
+    assert!(body.ray_kept.edges.get().is_none());
+
+    let all = body.bounded_edge_faces_and_points(100_000, || false).unwrap();
+    let count = all.iter().map(|(_, p)| p.len()).sum::<usize>();
+    assert_eq!(all.len(), edges);
+    assert!(count > 2 * edges);
+    let mut reference = body.clone();
+    reference.ray_kept = Default::default();
+    assert_eq!(*all, reference.edge_faces_and_points());
+    assert!(body.bounded_edge_faces_and_points(count - 1, || false).is_none());
+    assert!(body.bounded_edge_faces_and_points(count, || true).is_none());
+    assert!(std::sync::Arc::ptr_eq(&all, &body.bounded_edge_faces_and_points(count, || false).unwrap()));
+}
+
+/// One edge asked for alone has the points the mesh draws it by, each round of the bend as an arc
+/// from vertex to vertex; a straight edge is its two ends. An edge past the body's is refused.
+#[test]
+fn an_edge_alone_is_drawn_as_the_mesh_draws_it() {
+    let b = bent_sheet(50.0);
+    let t = crate::MeshTolerance { chord: display_tol(&b), angle: Some(DISPLAY_ANGLE) };
+    let mesh = b.mesh(&t).unwrap();
+    assert_eq!(mesh.edges.len(), 24);
+    let mut arcs = 0;
+    for (i, drawn) in mesh.edges.iter().enumerate() {
+        let alone = b.edge_polyline(i, &t).unwrap();
+        assert_eq!((alone.first(), alone.last()), (drawn.first(), drawn.last()), "edge {i}");
+        if matches!(b.edge_curve_kind(i), crate::EdgeCurveKind::Circle { .. }) {
+            arcs += 1;
+            // A quarter turn at most 20 degrees a chord, halved until it is: eight chords.
+            assert_eq!(alone.len(), 9, "edge {i}");
+            assert_eq!(&alone, drawn, "edge {i}");
+        } else {
+            assert_eq!(alone.len(), 2, "edge {i}");
+        }
+    }
+    assert_eq!(arcs, 4, "both rounds of the bend at both ends");
+    assert!(b.edge_polyline(mesh.edges.len(), &t).is_err());
 }
 
 /// A 3000 x 1000 x 2 plate with round holes of `radius` at `centres`.
@@ -310,6 +364,33 @@ fn a_face_crowded_with_holes_gets_a_coarser_angle_and_bounded_work() {
     assert!(rim(&round, centres[0], 2.0, 2.0).0 >= 18);
 }
 
+/// A face crowded by its own outline, not by holes, keeps the facet angle along that outline
+/// (#33085). The top of a 3 m plate is 500 half circles of radius 3, one loop of 4500 segments at
+/// the full angle, past [`solidcore_tess::MAX_ANGLE_BOUNDARY`]. Coarser chords along a face's
+/// outline cut across a narrow face, whose triangles then stand on edge (the thread strips of an
+/// 800 mm ball screw), so only a loop small next to its face, a hole, is relaxed: here every half
+/// circle keeps its 9 segments of 20 degrees. On the old code the outline was relaxed with the
+/// holes, to 5 segments a half circle.
+#[test]
+fn a_face_crowded_by_its_own_outline_keeps_the_angle_along_it() {
+    let (bumps, r) = (500usize, 3.0);
+    let mut segs = vec![
+        Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(3000.0, 0.0) },
+        Seg2::Line { a: Vec2::new(3000.0, 0.0), b: Vec2::new(3000.0, 1000.0) },
+    ];
+    segs.extend((0..bumps).map(|i| Seg2::Arc { center: Vec2::new(3000.0 - r - 2.0 * r * i as f64, 1000.0), radius: r, start: 0.0, sweep: PI }));
+    segs.push(Seg2::Line { a: Vec2::new(0.0, 1000.0), b: Vec2::new(0.0, 0.0) });
+    let b = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 2.0).unwrap().pop().unwrap();
+    let round = b.mesh(&crate::MeshTolerance { chord: display_tol(&b), angle: Some(DISPLAY_ANGLE) }).unwrap();
+    let boundary = |m: &Mesh, z: f64| m.edges.iter().filter(|e| e.iter().all(|p| (p.z - z).abs() < 1e-6)).map(|e| e.len() - 1).sum::<usize>();
+    for z in [0.0, 2.0] {
+        let n = boundary(&round, z);
+        assert!(n > solidcore_tess::MAX_ANGLE_BOUNDARY, "the outline is past the budget: {n} segments at z = {z}");
+        assert!(n >= 9 * bumps + 3, "every half circle keeps 9 segments of 20 degrees: {n} at z = {z}");
+    }
+    assert_eq!(open_sides(&round, 1e-6), 0);
+}
+
 #[test]
 fn round_faces_of_every_kind_are_divided_by_the_angle() {
     // A sphere, a torus and a cone a few millimetres across, drawn at the 3 mm tolerance of a
@@ -445,4 +526,40 @@ fn an_edge_hull_is_the_piece_of_curve_it_spans() {
     let path = Curve::Polyline { points: vec![[-1000., 0., 0.], [0., 0., 0.], [1., 0., 0.], [2., 0., 0.], [1000., 0., 0.]] };
     let b = hull(&path, [1.2, 2.5]);
     assert!(holds(&path, [1.2, 2.5], &b) && b.min.x == 0.0 && b.max.x == 2.0, "{b:?}");
+}
+
+/// #41438: a block with a rounded upright corner and a notch through it, whose rounded rim runs
+/// onto the corner, 8, 12 and 40 m wide. The upright round and the one beside it share an arc
+/// they pass at different rates, and from 12 m the arc's line on one of them was more than
+/// 20 mm off its edge, so a fine mesh left that face out. Every face is meshed and no side is
+/// open at the fine and the finest export's chord, and the mesh's volume is the part's own
+/// within the chord times the area.
+#[test]
+fn a_rim_round_onto_a_rounded_corner_meshes_finely_on_large_parts() {
+    // the wall of the notch, the corner's radius and where the rounded corner is there
+    let (wall, corner, small) = (26.0, 15.0, 1.0);
+    let front = |x: f64| corner - (corner * corner - (x - 25.0) * (x - 25.0)).sqrt();
+    // the middle of the notch's inner corner round, along x and from the notch's floor
+    let (mid, off) = (wall - small * (1.0 - FRAC_PI_4.det_cos()), small * (1.0 - FRAC_PI_4.det_cos()));
+    for scale in [200.0, 300.0, 1000.0] {
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z) * scale;
+        let block = crate::box_solid(Vec3::ZERO, at(40.0, 40.0, 120.0)).unwrap();
+        let block = crate::fillet(&block, &[at(40.0, 0.0, 60.0)], corner * scale).unwrap();
+        let notch = crate::box_solid(at(-10.0, -10.0, 30.0), at(wall, 50.0, 90.0)).unwrap();
+        let part = crate::boolean(&block, &notch, crate::BoolOp::Cut).unwrap().unwrap();
+        let part = crate::fillet(&part, &[at(wall, 20.0, 30.0), at(wall, 20.0, 90.0)], small * scale).unwrap();
+        let rim =
+            [at(12.0, 0.0, 30.0), at(mid, front(mid), 30.0 + off), at(wall, front(wall), 60.0), at(mid, front(mid), 90.0 - off), at(12.0, 0.0, 90.0)];
+        let part = crate::fillet(&part, &rim, 3.0 * scale).unwrap();
+        for share in [5e-5, 1e-5] {
+            let chord = part.size() * share;
+            let mesh = part.mesh(&crate::MeshTolerance::chord(chord)).unwrap();
+            let meshed: std::collections::BTreeSet<u32> = mesh.tri_face.iter().copied().collect();
+            assert_eq!(meshed.len(), part.face_count(), "at {scale}, {share}");
+            assert_eq!(open_sides(&mesh, 1e-6 * scale), 0, "at {scale}, {share}");
+            let (volume, measure) = (part.volume_at(0.0).unwrap(), mesh.measure());
+            let within = chord * measure.area;
+            assert!((measure.volume - volume).abs() <= within, "{} for {volume} at {scale}, {share}", measure.volume);
+        }
+    }
 }

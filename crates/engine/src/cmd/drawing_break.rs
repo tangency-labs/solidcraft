@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_view_break")
         .contract(&SAVE_CONTRACT)
         .output(output_schema_for::<ViewBreakResult>)
-        .params("view, angle_rad, shortening_axis?: [x,y], breaks: [{start,end,gap_mm}] → {view,count,shortening_mm}. Replace the view's parallel breaks in one undo step. Coordinates along the cut normal are in model mm. Gaps are in paper mm. Pass an empty list to clear the breaks."),
+        .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority), angle_rad, shortening_axis?: [x,y], breaks: [{start,end,gap_mm}] → {view,count,shortening_mm}. Replace the view's parallel breaks in one undo step. Coordinates along the cut normal are in model mm. Gaps are in paper mm. Pass an empty list to clear the breaks."),
 ];
 
 fn save(s: &mut Session, value: &Value) -> Result<Value> {
@@ -48,7 +48,7 @@ fn save(s: &mut Session, value: &Value) -> Result<Value> {
 
 fn set_breaks(s: &mut Session, value: &Value) -> Result<Value> {
     let request: ViewBreakParams = crate::schema::read(SAVE, value)?;
-    let id = request.view.0;
+    let id = request.view.resolve(s, SAVE)?;
     let definition = ViewBreaks {
         line_angle: request.angle_rad,
         shortening_axis: request.shortening_axis,

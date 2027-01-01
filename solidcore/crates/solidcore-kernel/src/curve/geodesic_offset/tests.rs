@@ -7,7 +7,7 @@
 use super::*;
 use crate::math::det;
 use crate::math::Vec3;
-use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::primitive::api_primitives::{create_cylinder, create_plane, create_sphere};
 use crate::topology::Brep;
 
@@ -132,6 +132,58 @@ fn a_circle_round_a_cylinder_offsets_to_the_circles_above_and_below() {
     );
 }
 
+/// A line running on into an arc in one spline, on a plane: the line's offset is as long as the
+/// line and the arc's shorter than the arc, so the offset's own speed jumps where they meet. It
+/// is fitted apart either side of there, to one direction (#41333).
+#[test]
+fn a_line_running_on_into_an_arc_offsets_to_the_parallel_line_and_arc() {
+    let mut k = Kernel::default();
+    let b = create_plane(&mut k, Point3::ZERO, 40.0, 40.0).unwrap();
+    let (s, dom) = face_of(&b, |_, _| true);
+    // along y = 10 to (15, 10), then the quarter about (15, 20) to (25, 20)
+    let source = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &[
+                Vec3::new(5.0, 10.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+                Vec3::new(15.0, 10.0, 0.0),
+                Vec3::new(25.0, 10.0, 0.0),
+                Vec3::new(25.0, 20.0, 0.0),
+            ],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 2, 3],
+            knots: &[0.0, 0.7, 2.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0, 1.0, 1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]),
+            trim: None,
+        })
+        .unwrap(),
+    );
+    let ivl = source.natural_interval();
+    let tol = 1e-6;
+    for (side, radius) in [(Side::Left, 7.0), (Side::Right, 13.0)] {
+        let o = geodesic_offset(&k, &s, &dom, &source, &ivl, 3.0, side, tol).unwrap();
+        assert!(o.worst <= tol, "{side:?}: {}", o.worst);
+        assert!(geodesic_offset_between(&k, &s, &dom, &source, &o, 3.0, side, tol).unwrap() <= tol);
+        for p in along(&k, &o.curve) {
+            let off = if p.x < 15.0 {
+                p.y - (20.0 - radius)
+            } else {
+                det::hypot(p.x - 15.0, p.y - 20.0) - radius
+            };
+            assert!(off.abs() <= tol, "{side:?}: {off} at {p:?}");
+        }
+        // one direction where they meet
+        let at = |from_left| {
+            let d = o.curve.evaluate(&k, 0.7, 1, from_left, false).unwrap();
+            d[1].unitize().unwrap()
+        };
+        assert!(at(true).distance(at(false)) <= 1e-9);
+    }
+}
+
 /// On a sphere of radius 10 the equator offset 3 along the surface is the latitude 0.3 rad
 /// north or south: the geodesics are meridians, so the offset bends with the sphere.
 #[test]
@@ -191,6 +243,8 @@ fn an_offset_past_the_curves_radius_folds_and_is_refused() {
         .expect("one side runs inward");
     let e = geodesic_offset(&k, &s, &dom, &circle, &ivl, 6.0, inward, 1e-5).unwrap_err();
     assert!(e.to_string().contains("folds over itself"), "{e}");
+    // told by its kind, for an extension that names it too long
+    assert!(matches!(e, GeodesicError::Overrun(Overrun::Folds)), "{e:?}");
 }
 
 /// On a cylinder of radius 1 the helix `(cos θ, sin θ, θ/2 − 1)`, θ in [π + 0.2, 3π/2 + 0.2],
@@ -317,7 +371,10 @@ fn a_knot_lookup_past_2_to_the_20_turns_is_refused_and_ends() {
     for x1 in [-1e17, 1e17, -9_007_199_254_740_992.0, f64::MAX] {
         let r = knot_on_way(0.0, x1, 1.0, &[0.0], 1.0);
         assert!(
-            matches!(r, Err(SolidError::InvalidInput { .. })),
+            matches!(
+                r,
+                Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
+            ),
             "{x1}: {r:?}"
         );
     }
@@ -391,11 +448,12 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
     assert!(
         matches!(
             (&left, &right),
-            (Err(SolidError::InvalidInput { .. }), Ok(_))
-                | (Ok(_), Err(SolidError::InvalidInput { .. }))
+            (Err(GeodesicError::Overrun(Overrun::Leaves)), Ok(_))
+                | (Ok(_), Err(GeodesicError::Overrun(Overrun::Leaves)))
         ),
         "{left:?} {right:?}"
     );
+    // the side that leaves is told by its kind (above); a refused input is no overrun (below)
     let line = through(5, |t| Vec3::new(2.0 + 16.0 * t, 5.0, 0.0));
     for (d, tol) in [
         (0.0, 1e-6),
@@ -415,14 +473,72 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
                 Side::Left,
                 tol
             ),
-            Err(SolidError::InvalidInput { .. })
+            Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
         ));
     }
     let point = Extent1d::from_value(0.5);
     assert!(matches!(
         geodesic_offset(&k, &s, &dom, &line, &point, 1.0, Side::Left, 1e-6),
-        Err(SolidError::InvalidInput { .. })
+        Err(GeodesicError::Kernel(SolidError::InvalidInput { .. }))
     ));
+    let refused = geodesic_offset(
+        &k,
+        &s,
+        &dom,
+        &line,
+        &line.natural_interval(),
+        -1.0,
+        Side::Left,
+        1e-6,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            GeodesicError::Kernel(SolidError::InvalidInput { .. })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// Each overrun is its own variant, and as a kernel error reads as it always did: the
+/// `InvalidInput` of this module's operation with its reason, word for word; any other refusal
+/// passes through unchanged.
+#[test]
+fn each_overrun_maps_to_its_variant_and_keeps_its_words() {
+    let words = [
+        (
+            Overrun::Folds,
+            "curve::geodesic_offset: invalid input: the offset folds over itself: the distance is past the curve's radius of curvature on the surface",
+        ),
+        (
+            Overrun::Leaves,
+            "curve::geodesic_offset: invalid input: the offset leaves the surface: a geodesic runs out of its parameter box",
+        ),
+    ];
+    for (o, said) in words {
+        assert_eq!(GeodesicError::Overrun(o).to_string(), said);
+        match GeodesicError::Overrun(o).into_solid_error() {
+            SolidError::InvalidInput { operation, reason } => {
+                assert_eq!((operation, reason), (OP, o.reason()));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(leaves().to_string(), words[1].1);
+    // another refusal is no overrun, whatever its words
+    let other = GeodesicError::Kernel(SolidError::invalid_input("another", LEAVES));
+    assert!(matches!(
+        &other,
+        GeodesicError::Kernel(SolidError::InvalidInput {
+            operation: "another",
+            ..
+        })
+    ));
+    assert_eq!(
+        other.into_solid_error().to_string(),
+        format!("another: invalid input: {LEAVES}")
+    );
 }
 
 /// The wall of the cylinder of radius 5 about z (10 high) and its parameter box.
@@ -616,11 +732,17 @@ fn the_march_polls_cancellation_and_fuel() {
     let polls = count.polls().unwrap();
     assert!(polls >= 48, "{polls}");
     k.set_cancel_token(CancelToken::with_fuel(polls / 2));
-    assert!(matches!(shoot(&k), Err(SolidError::OutOfFuel { .. })));
+    assert!(matches!(
+        shoot(&k),
+        Err(GeodesicError::Kernel(SolidError::OutOfFuel { .. }))
+    ));
     let stop = CancelToken::new();
     stop.cancel();
     k.set_cancel_token(stop);
-    assert!(matches!(shoot(&k), Err(SolidError::Cancelled { .. })));
+    assert!(matches!(
+        shoot(&k),
+        Err(GeodesicError::Kernel(SolidError::Cancelled { .. }))
+    ));
 }
 
 /// The same sliver asked 10^12 long: its first steps are 6.25e10 long, so the length left after
@@ -734,7 +856,7 @@ fn a_geodesic_drifting_off_a_side_within_the_settling_is_held_on_it() {
     }
     let out = geodesic_from(&k, &s, &dom, from, Vec3::new(1.0, -1.0, 0.0), 1.0, 0.2);
     assert!(
-        matches!(&out, Err(e @ SolidError::InvalidInput { .. }) if format!("{e:?}").contains("at its start")),
+        matches!(&out, Err(GeodesicError::Kernel(e @ SolidError::InvalidInput { .. })) if format!("{e:?}").contains("at its start")),
         "{out:?}"
     );
 }
@@ -753,7 +875,7 @@ fn the_quarter_points_read_a_bulge_the_middles_miss() {
     let ivl = line.natural_interval();
     let at = |t: f64| (t - ivl.min()) / (ivl.max() - ivl.min());
     let truth = |t: f64| -> Result<Point3> {
-        let p = line.evaluate_point(&k, t)?;
+        let p = line.evaluate_point(&k, t).map_err(GeodesicError::Kernel)?;
         Ok(p + Vec3::new(
             0.0,
             0.01 * det::sin(4.0 * std::f64::consts::PI * at(t)),
@@ -771,4 +893,179 @@ fn the_quarter_points_read_a_bulge_the_middles_miss() {
     }
     let gap = gap_at_quarters(&k, &line, &params, truth).unwrap();
     assert!((gap - 0.01).abs() <= 1e-12, "{gap}");
+}
+
+/// On the cylinder of radius 5 the arc of radius 2 about (5, 0, 5) from straight down to round
+/// the cylinder (+y) is the quarter of the unrolled circle: at the angle `t` turned, 2 sin t
+/// round the wall and 2 cos t down, so `(5 cos(2 sin t / 5), 5 sin(2 sin t / 5), 5 - 2 cos t)`.
+#[test]
+fn an_arc_about_a_point_on_a_cylinder_is_the_unrolled_circle() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let g = geodesic_arc(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0, 0.0, 5.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        2.0,
+        1e-7,
+    )
+    .unwrap();
+    assert!(g.worst <= 1e-7, "{}", g.worst);
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let ivl = g.curve.natural_interval();
+    assert!(
+        ivl.min().abs() <= 1e-12 && (ivl.max() - half_pi).abs() <= 1e-12,
+        "{ivl:?}"
+    );
+    for i in 0..=64 {
+        let t = half_pi * f64::from(i) / 64.0;
+        let p = g.curve.evaluate_point(&k, t).unwrap();
+        let round = 2.0 * det::sin(t) / 5.0;
+        let want = Vec3::new(
+            5.0 * det::cos(round),
+            5.0 * det::sin(round),
+            5.0 - 2.0 * det::cos(t),
+        );
+        assert!(p.distance(want) <= 1e-6, "{t}: {p:?} vs {want:?}");
+    }
+}
+
+/// The wall is radius 50, 90 degrees round and 38 high. Its notch's front coordinates are
+/// (-30, 0), (-26, 2), (-27, 0). At the apex, dx travels dx/cos(a) round the cylinder,
+/// a = asin(26/50). The radius-13 corner arc's last end is below z = 0, although much of the
+/// arc is on the face. In developed coordinates every point is exactly 13 from the apex.
+/// The mirrored notch and a radius-4 arc halfway up the wall exercise both directions and
+/// a neighbouring arc whose entire support already fitted on the original wall.
+#[test]
+fn a_cylinders_corner_arc_is_fitted_on_its_support_before_the_face_cuts_it() {
+    use crate::surface::cone::Cone;
+
+    let k = Kernel::default();
+    let mut cylinder = Cone::new_cylinder_bounded(
+        Point3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        50.0,
+        45.0,
+        135.0,
+        38.0,
+        false,
+        false,
+        false,
+    );
+    cylinder.make_nurb(&k).unwrap();
+    let surface = Surface::from(cylinder);
+    let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+    let a = det::asin(26.0 / 50.0);
+    let (ca, sa) = (det::cos(a), det::sin(a));
+    for mirror in [-1.0, 1.0] {
+        let around = Vec3::new(mirror * ca, sa, 0.0);
+        let radial = Vec3::new(-mirror * sa, ca, 0.0);
+        let from = (-around * 2.0 + Vec3::Z * (4.0 / ca))
+            .unitize()
+            .unwrap_or_else(|e| panic!("mirror {mirror}, incoming normal: {e}"));
+        let to = (around * 2.0 - Vec3::Z * (1.0 / ca))
+            .unitize()
+            .unwrap_or_else(|e| panic!("mirror {mirror}, outgoing normal: {e}"));
+        let turn = det::acos(from.dot(to));
+        let toward = (to - from * from.dot(to))
+            .unitize()
+            .unwrap_or_else(|e| panic!("mirror {mirror}, turn direction: {e}"));
+        for (height, radius, leaves) in [(2.0, 13.0, true), (19.0, 4.0, false)] {
+            let case = format!("mirror {mirror}, height {height}, radius {radius}");
+            let center = radial * 50.0 + Vec3::Z * height;
+            let arc = geodesic_arc(&k, &surface, &domain, center, from, to, radius, 1e-7)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(arc.worst <= 1e-7, "{case}: {}", arc.worst);
+            for station in 0..=64 {
+                let t = turn * f64::from(station) / 64.0;
+                let direction = from * det::cos(t) + toward * det::sin(t);
+                let angle = radius * direction.dot(around) / 50.0;
+                let want = radial * (50.0 * det::cos(angle))
+                    + around * (50.0 * det::sin(angle))
+                    + Vec3::Z * (height + radius * direction.z);
+                let got = arc
+                    .curve
+                    .evaluate_point(&k, t)
+                    .unwrap_or_else(|e| panic!("{case}, station {station}: {e}"));
+                assert!(
+                    got.distance(want) <= 1e-6,
+                    "{case}, station {station}: {got:?} vs {want:?}"
+                );
+            }
+            if leaves {
+                let end = arc
+                    .curve
+                    .evaluate_point(&k, turn)
+                    .unwrap_or_else(|e| panic!("{case}, last station: {e}"));
+                assert!(end.z < 0.0, "mirror {mirror}: {end:?}");
+            }
+        }
+    }
+}
+
+/// On the sphere of radius 10 the arc of radius 3 about (10, 0, 0) lies on the small circle 0.3
+/// rad round that point (geodesics are great circles): every point 10 from the centre and
+/// `10 cos 0.3` along the x axis. From north (+z) to +y the short way is the quarter.
+#[test]
+fn an_arc_about_a_point_on_a_sphere_is_the_small_circle() {
+    let mut k = Kernel::default();
+    let b = create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+    let (s, dom) = face_of(&b, |_, _| true);
+    let g = geodesic_arc(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        3.0,
+        1e-7,
+    )
+    .unwrap();
+    let x = 10.0 * det::cos(0.3_f64);
+    for p in along(&k, &g.curve) {
+        assert!((p.x - x).abs() <= 1e-6, "{p:?}: x {x}");
+        assert!((p.length() - 10.0).abs() <= 1e-6, "{p:?}");
+        assert!(
+            p.y >= -1e-9 && p.z >= -1e-9,
+            "the quarter between +z and +y: {p:?}"
+        );
+    }
+    let ends = [
+        g.curve.natural_interval().min(),
+        g.curve.natural_interval().max(),
+    ]
+    .map(|t| g.curve.evaluate_point(&k, t).unwrap());
+    let (r, h) = (10.0 * det::sin(0.3_f64), x);
+    assert!(
+        ends[0].distance(Vec3::new(h, 0.0, r)) <= 1e-6,
+        "{:?}",
+        ends[0]
+    );
+    assert!(
+        ends[1].distance(Vec3::new(h, r, 0.0)) <= 1e-6,
+        "{:?}",
+        ends[1]
+    );
+}
+
+/// Directions the same or opposite have no short way round; a radius or tolerance that is not
+/// positive is refused.
+#[test]
+fn an_arc_with_no_short_way_round_or_bad_inputs_is_refused() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let c = Vec3::new(5.0, 0.0, 5.0);
+    let (down, up) = (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0));
+    let round = Vec3::new(0.0, 1.0, 0.0);
+    assert!(geodesic_arc(&k, &s, &dom, c, down, down, 2.0, 1e-7).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, up, 2.0, 1e-7).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 0.0, 1e-7).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 2.0, f64::NAN).is_err());
+    // the normal: no part along the surface
+    assert!(geodesic_arc(&k, &s, &dom, c, Vec3::new(1.0, 0.0, 0.0), round, 2.0, 1e-7).is_err());
 }

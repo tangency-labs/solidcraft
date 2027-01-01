@@ -40,6 +40,11 @@ impl EditStart {
     }
 }
 
+/// A dry run (`dry_run: true`) works on a copy of the session, so it finishes no open edit.
+pub(crate) fn not_a_dry_run(params: &Value) -> bool {
+    params.get("dry_run").and_then(Value::as_bool) != Some(true)
+}
+
 /// A move that records no history (`capture: false`) is a pending placement, not a new edit.
 pub(crate) fn captures_history(params: &Value) -> bool {
     params.get("capture").and_then(Value::as_bool) != Some(false)
@@ -47,28 +52,19 @@ pub(crate) fn captures_history(params: &Value) -> bool {
 
 /// Mixed annotation/joint setters preserve calls that only rename, hide or show their receiver.
 pub(crate) fn changes_editor_fields(params: &Value) -> bool {
-    let fields = params.get("set").unwrap_or(params);
-    let Some(fields) = fields.as_object() else { return true };
+    let set = params.get("set");
+    let Some(fields) = set.unwrap_or(params).as_object() else { return true };
     if fields.is_empty() {
         return true;
     }
     fields.keys().any(|key| {
+        // joint.edit names its receiver at the top level. A note's set.joint edits the callout.
+        if key == "joint" {
+            return set.is_some();
+        }
         !matches!(
             key.as_str(),
-            "id" | "note"
-                | "joint"
-                | "table"
-                | "view"
-                | "fill"
-                | "tag"
-                | "drawing"
-                | "sheet"
-                | "name"
-                | "hidden"
-                | "visible"
-                | "hide"
-                | "show"
-                | "shown"
+            "id" | "note" | "table" | "view" | "fill" | "tag" | "drawing" | "sheet" | "name" | "hidden" | "visible" | "hide" | "show" | "shown"
         )
     })
 }
@@ -116,6 +112,7 @@ impl Session {
         if !matches!(command, "sketch.finish" | "sketch.cancel") || (self.active_sketch.is_none() && self.active_sheet_sketch.is_none()) {
             return run(self);
         }
+        let finished = (command == "sketch.finish").then_some(self.active_sketch).flatten();
         let previous = (self.open_drawing, self.model_focus);
         let selection = (!self.edit_receiver_is_focused()).then(|| self.selection.clone());
         if let Some(entry) = &self.active_sheet_sketch {
@@ -128,6 +125,11 @@ impl Session {
         (self.open_drawing, self.model_focus) = previous;
         if let Some(selection) = selection {
             self.selection = selection;
+            if let Some(sketch) = finished
+                && self.active_sketch.is_none()
+            {
+                crate::cmd::qualify_selected_sketch_points(self, sketch);
+            }
         }
         result
     }
@@ -162,6 +164,7 @@ impl Session {
                             | crate::Sel::SketchPoint { .. }
                             | crate::Sel::SketchMidpoint { .. }
                             | crate::Sel::SketchConstraint { .. }
+                            | crate::Sel::SketchPattern { .. }
                     ) || matches!(item, crate::Sel::Profile { sketch, .. } if Some(*sketch) == self.active_sketch)
                 })
             {
@@ -290,11 +293,17 @@ impl Session {
     }
 
     fn finish_open_edits(&mut self) -> Result<Option<SketchFinishEvent>> {
+        let finished = self.active_sketch;
         let selection = ((self.active_sketch.is_some() || self.active_sheet_sketch.is_some()) && !self.edit_receiver_is_focused())
             .then(|| self.selection.clone());
         let result = self.finish_edit_receivers();
         if let Some(selection) = selection {
             self.selection = selection;
+            if let Some(sketch) = finished
+                && self.active_sketch.is_none()
+            {
+                crate::cmd::qualify_selected_sketch_points(self, sketch);
+            }
         }
         result
     }

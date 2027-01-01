@@ -14,7 +14,13 @@ mod trim;
 pub use trim::FreeformOffsetOutput;
 
 pub const OFFSET_TOLERANCE: f64 = 0.002;
+/// The most exact pieces of the one source of a linked offset. A trimmed offset of more
+/// ([`trim`]) is fitted as several splines.
 const MAX_PIECES: usize = 256;
+/// The most exact pieces of all the sources of a trimmed offset together. It bounds the samples,
+/// the crossing search and the proof; the certificates have [`MAX_OFFSET_WORK`] whatever the
+/// count.
+const MAX_CHAIN_PIECES: usize = 2048;
 const MAX_ASSOCIATIONS: usize = 128;
 /// The most curves one trimmed chain offset is made of, and the most sources it has.
 const MAX_CHAIN_SOURCES: usize = 512;
@@ -34,15 +40,15 @@ fn bad(message: &str) -> SketchError {
 }
 
 /// The refusal of an offset of `curves` curves with `pieces` exact pieces in all, more than
-/// [`MAX_PIECES`]: how many there are, the limit, and how to get under it.
-fn too_many_pieces(pieces: usize, curves: usize) -> SketchError {
+/// `limit`: how many there are, the limit, and how to get under it.
+fn too_many_pieces(pieces: usize, curves: usize, limit: usize) -> SketchError {
     const REFIT: &str = "Fit Spline Within Tolerance, `sketch.spline.fit_tolerance`";
     if curves > 1 {
         bad(&format!(
-            "offset: the chain has {pieces} pieces in all, and at most {MAX_PIECES} can be offset together. If Chain is on, turn it off to offset only the selected curves. If it is already off, pick fewer curves. You can also refit the splines with fewer points ({REFIT})"
+            "offset: the chain has {pieces} pieces in all, and at most {limit} can be offset together. If Chain is on, turn it off to offset only the selected curves. If it is already off, pick fewer curves. You can also refit the splines with fewer points ({REFIT})"
         ))
     } else {
-        bad(&format!("offset: the curve has {pieces} pieces, at most {MAX_PIECES} can be offset; refit it with fewer points first ({REFIT})"))
+        bad(&format!("offset: the curve has {pieces} pieces, at most {limit} can be offset; refit it with fewer points first ({REFIT})"))
     }
 }
 
@@ -633,6 +639,11 @@ impl Sketch {
         if self.freeform_chain_offsets.len() >= MAX_ASSOCIATIONS {
             return Err(bad("too many associative trimmed chain offsets"));
         }
+        // The same bound a saved sketch is checked against, so no offset is made that cannot open.
+        let curves = sources.len().max(outputs.len());
+        if curves > MAX_CHAIN_SOURCES {
+            return Err(bad(&format!("offset: {curves} curves in one chain, at most {MAX_CHAIN_SOURCES} can be offset together; pick fewer curves")));
+        }
         let sources = sources
             .iter()
             .map(|(index, forward)| {
@@ -655,7 +666,7 @@ impl Sketch {
         let source_id = self.curves.get(source).ok_or_else(|| bad("missing offset source"))?.id.clone();
         let source_pieces = self.exact_segs(source).ok_or_else(|| bad("offset source changed shape"))?.len();
         if source_pieces > MAX_PIECES {
-            return Err(too_many_pieces(source_pieces, 1));
+            return Err(too_many_pieces(source_pieces, 1, MAX_PIECES));
         }
         let mut result = None;
         let mut failure = None;
@@ -699,6 +710,20 @@ impl Sketch {
         Ok(output)
     }
 
+    /// Whether `source_id`, or the root source it is offset from through `freeform_offsets`, is
+    /// a linked reference curve whose span count can change when the model updates (#41430).
+    fn linked_freeform_root(&self, source_id: &str) -> bool {
+        let mut current = source_id;
+        for _ in 0..=MAX_ASSOCIATIONS {
+            if let Some(parent) = self.freeform_offsets.iter().find(|o| o.output == current) {
+                current = parent.source.as_str();
+            } else {
+                return self.curve_index(current).and_then(|i| self.curves.get(i)).is_some_and(|c| c.link.is_some());
+            }
+        }
+        false
+    }
+
     pub(crate) fn refresh_freeform_offsets(&mut self) -> Result<()> {
         self.validate_freeform_offsets()?;
         let mut candidate = self.clone();
@@ -716,16 +741,24 @@ impl Sketch {
             let output = candidate.curve_index(&record.output).ok_or_else(|| bad("offset output vanished"))?;
             let source_pieces = candidate.exact_segs(source).ok_or_else(|| bad("offset source changed shape"))?.len();
             let mut divisions = record.divisions;
+            let mut rebuilt_linked = false;
             if source_pieces != record.pieces {
                 let lineage = candidate.freeform_offsets.iter().any(|parent| parent.output == record.source);
-                if !lineage || source_pieces < record.pieces || source_pieces % record.pieces != 0 {
+                let divisible = lineage && source_pieces >= record.pieces && source_pieces % record.pieces == 0;
+                if divisible && (source_pieces / record.pieces).is_power_of_two() {
+                    let ratio = source_pieces / record.pieces;
+                    divisions = (record.divisions / ratio).max(1);
+                } else if candidate.linked_freeform_root(&record.source) {
+                    if source_pieces == 0 || source_pieces > MAX_PIECES {
+                        return Err(too_many_pieces(source_pieces, 1, MAX_PIECES));
+                    }
+                    divisions = 1;
+                    rebuilt_linked = true;
+                } else if divisible {
+                    return Err(bad("offset source refinement has incompatible point roles"));
+                } else {
                     return Err(bad("offset source topology changed outside its refinement lineage"));
                 }
-                let ratio = source_pieces / record.pieces;
-                if !ratio.is_power_of_two() {
-                    return Err(bad("offset source refinement has incompatible point roles"));
-                }
-                divisions = (record.divisions / ratio).max(1);
             }
             let (points, pieces, closed) = loop {
                 match geometry(
@@ -759,24 +792,46 @@ impl Sketch {
                 }
                 _ => return Err(bad("offset output was edited; break its association first")),
             };
-            // Refinement never reuses or removes an old node ID. Existing dyadic
-            // roles remain at the same normalized source parameters; new nodes
-            // append to the point table, so dimensions keep their point indices.
-            let old_spans = record.pieces * record.divisions;
-            let new_spans = pieces * divisions;
-            if new_spans < old_spans || new_spans % old_spans != 0 || !(new_spans / old_spans).is_power_of_two() {
-                return Err(bad("offset refinement would change existing normalized point roles"));
-            }
-            let factor = new_spans / old_spans;
-            let mut indices = Vec::with_capacity(points.len());
-            for (role, pos) in points.iter().enumerate() {
-                let index = if role % factor == 0 {
-                    *old_indices.get(role / factor).ok_or_else(|| bad("offset node role vanished"))?
-                } else {
-                    candidate.add_point(*pos, None)?
-                };
-                indices.push(index);
-            }
+            let mut orphans = Vec::new();
+            let indices = if rebuilt_linked {
+                let held_by_constraint = candidate.constraints.iter().any(|k| k.kind.indices().0.iter().any(|p| old_indices.contains(p)));
+                let held_by_group = candidate.groups.iter().any(|g| {
+                    g.open.as_ref().is_some_and(|o| old_indices.iter().any(|p| candidate.points.get(*p).is_some_and(|pt| o.points.contains(&pt.id))))
+                });
+                if held_by_constraint || held_by_group {
+                    return Err(bad("offset source topology changed outside its refinement lineage"));
+                }
+                let mut indices = Vec::with_capacity(points.len());
+                for (role, pos) in points.iter().enumerate() {
+                    let index = match old_indices.get(role).copied() {
+                        Some(existing) => existing,
+                        None => candidate.add_point(*pos, None)?,
+                    };
+                    indices.push(index);
+                }
+                orphans.extend(old_indices.get(points.len()..).unwrap_or_default().iter().copied());
+                indices
+            } else {
+                // Refinement never reuses or removes an old node ID. Existing dyadic
+                // roles remain at the same normalized source parameters; new nodes
+                // append to the point table, so dimensions keep their point indices.
+                let old_spans = record.pieces * record.divisions;
+                let new_spans = pieces * divisions;
+                if new_spans < old_spans || new_spans % old_spans != 0 || !(new_spans / old_spans).is_power_of_two() {
+                    return Err(bad("offset refinement would change existing normalized point roles"));
+                }
+                let factor = new_spans / old_spans;
+                let mut indices = Vec::with_capacity(points.len());
+                for (role, pos) in points.iter().enumerate() {
+                    let index = if role % factor == 0 {
+                        *old_indices.get(role / factor).ok_or_else(|| bad("offset node role vanished"))?
+                    } else {
+                        candidate.add_point(*pos, None)?
+                    };
+                    indices.push(index);
+                }
+                indices
+            };
             for (i, pos) in indices.iter().zip(points) {
                 let p = candidate.points.get_mut(*i).ok_or_else(|| bad("offset output point vanished"))?;
                 p.pos = pos;
@@ -786,6 +841,9 @@ impl Sketch {
                 CurveKind::Spline { pts: indices, control: false, degree: 3, periodic: record.certificate == 2, nurbs: None, handles: Vec::new() };
             candidate.freeform_offsets[record_index].divisions = divisions;
             candidate.freeform_offsets[record_index].pieces = pieces;
+            if !orphans.is_empty() {
+                candidate.remove_points(&orphans);
+            }
         }
         *self = candidate;
         Ok(())
@@ -1174,6 +1232,44 @@ mod tests {
         let mut reopened: Sketch = serde_json::from_str(&saved).unwrap();
         reopened.refresh_offsets().unwrap();
         assert_eq!(reopened, sk);
+    }
+
+    /// #39654: an offset that gains points hides no fold elsewhere in the sketch. A line runs smoothly
+    /// into an arc, and its start is put past the joint, so that it doubles back over the arc,
+    /// while the source of the offset grows until the offset needs more points.
+    #[test]
+    fn an_offset_that_gains_points_does_not_hide_a_joint_doubled_back() {
+        let mut sk = Sketch::new();
+        let mut at = |x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let [start, joint, centre, far] = [at(100.0, 0.0), at(130.0, 0.0), at(130.0, 10.0), at(140.0, 10.0)];
+        let [a, apex, b] = [at(10.0, 0.0), at(10.0, 5.0), at(0.0, 5.0)];
+        let line = sk.add_curve(CurveKind::Line { a: start, b: joint }, None).unwrap();
+        let arc = sk.add_curve(CurveKind::Arc { c: centre, a: joint, b: far }, None).unwrap();
+        let tangent = sk.add_constraint(crate::ConstraintKind::Tangent { a: line, b: arc }, None).unwrap();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let source = sk.add_curve(CurveKind::Conic { a, b, apex, rho: w / (1.0 + w) }, None).unwrap();
+        sk.add_freeform_offset(source, true, -1.0).unwrap();
+        let before = sk.clone();
+        for major in [12.0, 16.0, 20.0, 24.0] {
+            sk.points[a].pos.x = major;
+            sk.points[apex].pos.x = major;
+            sk.refresh_offsets().unwrap();
+            if sk.points.len() > before.points.len() {
+                break;
+            }
+        }
+        assert!(sk.points.len() > before.points.len(), "the offset gained points");
+        assert!(crate::joints_doubled_back(&before, &sk).is_empty(), "the joint is smooth still");
+        sk.points[start].pos.x = 160.0;
+        assert_eq!(crate::joints_doubled_back(&before, &sk), std::slice::from_ref(&tangent));
+        // A joint is told by its ids, not by its places in the tables.
+        let mut moved = sk.clone();
+        moved.constraints.insert(0, moved.constraints[0].clone());
+        moved.constraints[0].id = "other".into();
+        assert_eq!(crate::joints_doubled_back(&before, &moved), [tangent]);
+        // One of another curve is not the joint there was.
+        sk.curves[line].id = "another".into();
+        assert!(crate::joints_doubled_back(&before, &sk).is_empty());
     }
 
     #[test]

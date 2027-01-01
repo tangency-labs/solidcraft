@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.surface.tspline.attach": "Attach T-spline Side",
+    "cmd.surface.tspline.continue": "Choose T-spline Continued Face",
+    "cmd.surface.tspline.detach": "Detach T-spline Side"
+  },
+  "ja": {
+    "cmd.surface.tspline.attach": "Tスプラインの辺を接続",
+    "cmd.surface.tspline.continue": "Tスプラインが続く面を選択",
+    "cmd.surface.tspline.detach": "Tスプラインの辺の接続を解除"
+  },
+  "zh": {
+    "cmd.surface.tspline.attach": "连接 T 样条边界",
+    "cmd.surface.tspline.continue": "选择 T 样条延续的面",
+    "cmd.surface.tspline.detach": "断开 T 样条边界"
+  },
+  "de": {
+    "cmd.surface.tspline.attach": "T-Spline-Seite anbinden",
+    "cmd.surface.tspline.continue": "Fortgesetzte Fläche der T-Spline wählen",
+    "cmd.surface.tspline.detach": "T-Spline-Seite lösen"
+  },
+  "ko": {
+    "cmd.surface.tspline.attach": "T-스플라인 변 연결",
+    "cmd.surface.tspline.continue": "T-스플라인이 이어지는 면 선택",
+    "cmd.surface.tspline.detach": "T-스플라인 변 연결 해제"
+  },
+  "ar": {
+    "cmd.surface.tspline.attach": "ربط جانب T-spline",
+    "cmd.surface.tspline.continue": "اختيار الوجه الذي يتابعه T-spline",
+    "cmd.surface.tspline.detach": "فصل جانب T-spline"
+  },
+  "he": {
+    "cmd.surface.tspline.attach": "חיבור צד T-spline",
+    "cmd.surface.tspline.continue": "בחירת הפאה שה-T-spline ממשיך",
+    "cmd.surface.tspline.detach": "ניתוק צד T-spline"
+  },
+  "vi": {
+    "cmd.surface.tspline.attach": "Gắn biên T-spline",
+    "cmd.surface.tspline.continue": "Chọn bề mặt mà T-spline tiếp nối",
+    "cmd.surface.tspline.detach": "Tháo biên T-spline"
+  }
+}

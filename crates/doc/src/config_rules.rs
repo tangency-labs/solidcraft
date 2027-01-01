@@ -238,9 +238,9 @@ fn condition(doc: &Document, values: &BTreeMap<String, expr::Value>, value: &Rul
             Ok(match operator {
                 RuleOperator::Eq => close(a, b),
                 RuleOperator::Ne => !close(a, b),
-                RuleOperator::Lt => a < b,
+                RuleOperator::Lt => a < b && !close(a, b),
                 RuleOperator::Le => a <= b || close(a, b),
-                RuleOperator::Gt => a > b,
+                RuleOperator::Gt => a > b && !close(a, b),
                 RuleOperator::Ge => a >= b || close(a, b),
             })
         }
@@ -619,6 +619,25 @@ mod tests {
     fn rule(id: &str, condition: RuleCondition, effect: RuleEffect) -> ConfigRule {
         ConfigRule { id: id.into(), name: id.into(), enabled: true, length_unit: None, enforce_on_edit: false, condition, effect }
     }
+    /// #39409: 3 in comes out as 76.19999999999999 mm, so at 76.2 mm the two are equal.
+    #[test]
+    fn the_six_comparisons_agree_at_the_limit_in_mixed_units() {
+        let mut doc = design();
+        doc.set_param("width", "76.2 mm", None, None).unwrap();
+        let values = doc.param_values().0;
+        for (operator, holds) in [
+            (RuleOperator::Eq, true),
+            (RuleOperator::Ne, false),
+            (RuleOperator::Lt, false),
+            (RuleOperator::Le, true),
+            (RuleOperator::Gt, false),
+            (RuleOperator::Ge, true),
+        ] {
+            let c = RuleCondition::Parameter { parameter: "width".into(), operator, expression: "3 in".into() };
+            assert_eq!(condition(&doc, &values, &c, None).unwrap(), holds, "{operator:?}");
+        }
+    }
+
     #[test]
     fn suppression_without_column_depends_only_on_new_row() {
         let mut doc = design();

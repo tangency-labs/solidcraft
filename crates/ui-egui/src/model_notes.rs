@@ -7,6 +7,8 @@
 use egui::{Pos2, Rect, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::notes::NoteColor;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -27,7 +29,7 @@ const POINT: selection::Accept = selection::FACES | selection::EDGES | selection
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     /// The note whose text is edited; `None` while a new one is written.
-    pub note: Option<u64>,
+    pub note: Option<ObjectId>,
     /// The exact point the note is anchored at. A picked edge records its middle as the pick;
     /// the note goes where the edge was clicked, so the point clicked is kept here.
     pub anchor: Option<[f64; 3]>,
@@ -35,6 +37,20 @@ pub struct Draft {
     pub picked: Option<Sel>,
     /// The text as typed.
     pub text: String,
+    /// Part of the requirements (#36559): an instruction for whoever makes the part. Off for a
+    /// new note, which is personal.
+    pub requirement: bool,
+    /// The colour its callout is filled with, when it has one.
+    pub color: Option<NoteColor>,
+    /// The colour the edited note had when the edit began: only a choice made since is sent.
+    pub color_before: Option<NoteColor>,
+}
+
+/// The fill and the text colour of a note with a colour, in its callout and in the box its text is
+/// typed in; `None` for a note without one, which keeps the theme's own.
+pub(crate) fn look(color: Option<NoteColor>, t: &Tokens) -> Option<(egui::Color32, egui::Color32)> {
+    let [r, g, b] = color?.hue();
+    Some(solidcraft_theme::tinted(t.panel, egui::Color32::from_rgb(r, g, b)))
 }
 
 /// The notes in the view between frames: the callout selected (in the design open when it was
@@ -42,12 +58,12 @@ pub struct Draft {
 /// tile (for clicks and the right-click menu).
 #[derive(Default)]
 pub(crate) struct State {
-    pub(crate) selected: Option<u64>,
+    pub(crate) selected: Option<ObjectId>,
     /// The session the selected note belongs to: another design's note of the same id is not it.
     owner: u64,
-    pub(crate) hovered: Option<u64>,
+    pub(crate) hovered: Option<ObjectId>,
     /// (tile, note, callout box), screen space.
-    drawn: Vec<(Rect, u64, Rect)>,
+    drawn: Vec<(Rect, ObjectId, Rect)>,
 }
 
 /// The Add Note tool: one pick for the point, then the text at the callout.
@@ -68,17 +84,17 @@ pub(crate) fn start_at(app: &mut SolveApp, at: [f64; 3]) {
     }
 }
 
-/// Edit a note's text in place, in the box at its callout (a double-click on it, or Edit Note).
-pub(crate) fn edit(app: &mut SolveApp, note: u64) {
+/// Edit a note's text and colour in place, in the box at its callout (a double-click on it, or Edit Note).
+pub(crate) fn edit(app: &mut SolveApp, note: ObjectId) {
     let Some(n) = app.session.doc.notes.iter().find(|n| n.id == note) else { return };
-    let (anchor, text) = ([n.anchor.x, n.anchor.y, n.anchor.z], n.text.clone());
+    let (anchor, text, color, requirement) = ([n.anchor.x, n.anchor.y, n.anchor.z], n.text.clone(), n.color, n.requirement);
     select(app, Some(note));
     app.start(ADD);
     if let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Note(_))) {
-        // The point stays where it is: only the text is edited.
+        // The point stays where it is: only the text, the colour and the requirement switch are edited.
         d.inputs.clear();
         d.active = 0;
-        d.kind = Kind::Note(Draft { note: Some(note), anchor: Some(anchor), picked: None, text });
+        d.kind = Kind::Note(Draft { note: Some(note), anchor: Some(anchor), picked: None, text, color, color_before: color, requirement });
     }
 }
 
@@ -133,21 +149,47 @@ pub(crate) fn picked(d: &mut crate::dialogs::Dialog, hit: &Hit) {
     }
 }
 
-/// The tool's panel: what to do next.
-pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &Draft, inputs: &[SelInput]) -> bool {
+/// The tool's panel: what to do next, the note's colour, and whether it is part of the requirements.
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Draft, inputs: &[SelInput]) -> bool {
     let hint = if k.note.is_none() && anchor(app, k, inputs).is_none() { tr!(app, "ui.note_pick_hint") } else { tr!(app, "ui.note_type_hint") };
-    host.show([Field::hint("note_hint", hint)]);
+    let label = |c: NoteColor| match c {
+        NoteColor::Red => tr!(app, "ui.note_color_red"),
+        NoteColor::Orange => tr!(app, "ui.note_color_orange"),
+        NoteColor::Yellow => tr!(app, "ui.note_color_yellow"),
+        NoteColor::Green => tr!(app, "ui.note_color_green"),
+        NoteColor::Blue => tr!(app, "ui.note_color_blue"),
+        NoteColor::Purple => tr!(app, "ui.note_color_purple"),
+    };
+    let labels: Vec<&str> = std::iter::once(tr!(app, "ui.note_color_default")).chain(NoteColor::ALL.map(label)).collect();
+    // The first choice is no colour; the others follow in `NoteColor::ALL`'s order.
+    let mut chosen = k.color.and_then(|c| NoteColor::ALL.iter().position(|x| *x == c)).map_or(0, |i| i + 1);
+    host.show([
+        Field::hint("note_hint", hint),
+        Field::choice("note_color", tr!(app, "ui.note_color"), &mut chosen, &labels).with_help(tr!(app, "ui.note_color_tip")),
+        Field::toggle("note_requirement", tr!(app, "ui.note_requirement"), &mut k.requirement)
+            .with_help(tr!(app, "ui.note_requirement_tip"))
+            .target("dialog:note_requirement"),
+    ]);
+    k.color = chosen.checked_sub(1).and_then(|i| NoteColor::ALL.get(i)).copied();
     false
 }
 
-/// The command OK runs: `note.add` at the anchor, or `note.update` with the new text.
+/// The command OK runs: `note.add` at the anchor, or `note.update` with the new text and, when
+/// they were changed, the colour and the requirement flag.
 pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let text = k.text.trim();
     if let Some(note) = k.note {
         if text.is_empty() {
             return Err(tr!(app, "ui.note_type_first").into());
         }
-        return Ok(vec![("note.update".into(), json!({"note": note, "text": text}))]);
+        let mut params = json!({"note": note, "text": text});
+        if k.color != k.color_before {
+            params["color"] = json!(k.color.map_or("default", NoteColor::name));
+        }
+        if app.session.doc.notes.iter().any(|n| n.id == note && n.requirement != k.requirement) {
+            params["requirement"] = json!(k.requirement);
+        }
+        return Ok(vec![("note.update".into(), params)]);
     }
     let Some(at) = anchor(app, k, inputs) else { return Err(tr!(app, "ui.note_pick_first").into()) };
     if text.is_empty() {
@@ -158,11 +200,17 @@ pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(S
     if let Some(plane) = app.session.annotation_plane_active() {
         params["plane"] = json!(plane);
     }
+    if k.requirement {
+        params["requirement"] = json!(true);
+    }
+    if let Some(color) = k.color {
+        params["color"] = json!(color.name());
+    }
     Ok(vec![(ADD.into(), params)])
 }
 
 /// The note whose callout is drawn at `p` (screen), the top one where callouts overlap.
-pub(crate) fn callout_at(app: &SolveApp, p: Pos2) -> Option<u64> {
+pub(crate) fn callout_at(app: &SolveApp, p: Pos2) -> Option<ObjectId> {
     app.viewport.notes.drawn.iter().rev().find(|(tile, _, rect)| tile.contains(p) && rect.contains(p)).map(|(_, id, _)| *id)
 }
 
@@ -206,7 +254,7 @@ pub(crate) fn delete_selected(app: &mut SolveApp) -> bool {
 }
 
 /// Hide a note: it is kept with the design and no longer drawn.
-pub(crate) fn hide(app: &mut SolveApp, note: u64) {
+pub(crate) fn hide(app: &mut SolveApp, note: ObjectId) {
     if app.viewport.notes.selected == Some(note) {
         app.viewport.notes.selected = None;
     }
@@ -216,13 +264,13 @@ pub(crate) fn hide(app: &mut SolveApp, note: u64) {
 }
 
 /// Delete a note (its right-click menu).
-pub(crate) fn delete(app: &mut SolveApp, note: u64) {
+pub(crate) fn delete(app: &mut SolveApp, note: ObjectId) {
     select(app, Some(note));
     delete_selected(app);
 }
 
 /// The note edited in the open Add Note tool, whose own callout gives way to the text box.
-pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
+pub(crate) fn editing(app: &SolveApp) -> Option<ObjectId> {
     match app.dialog.as_ref().map(|d| &d.kind) {
         Some(Kind::Note(k)) => k.note,
         _ => None,
@@ -230,7 +278,7 @@ pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
 }
 
 /// Select the note `note` (or none): a note is picked on its own, as a body or a face is.
-pub(crate) fn select(app: &mut SolveApp, note: Option<u64>) {
+pub(crate) fn select(app: &mut SolveApp, note: Option<ObjectId>) {
     if note.is_some() && !app.session.selection.is_empty() {
         let _ = app.run("select.clear", json!({}));
     }
@@ -261,7 +309,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     }
     app.viewport.notes.hovered = pointer.filter(|_| app.tool.is_none() && app.dialog.is_none()).and_then(|p| callout_at(app, p));
     // Something else selected, the note gone or hidden (undo, a script), or Esc: it is let go.
-    let shown = |id: u64| app.session.doc.notes.iter().any(|n| n.id == id && !n.hidden);
+    let shown = |id: ObjectId| app.session.doc.notes.iter().any(|n| n.id == id && !n.hidden);
     if app.viewport.notes.selected.is_some_and(|id| !shown(id))
         || app.viewport.notes.owner != app.session.uid
         || !app.session.selection.is_empty()
@@ -295,6 +343,7 @@ fn editor(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: 
     let Some(at) = anchor(app, k, &d.inputs).and_then(|at| proj.on_screen_at(at)) else { return };
     let mut text = k.text.clone();
     let t = Tokens::get();
+    let look = look(k.color, &t);
     let ctx = ui.ctx().clone();
     let area = egui::Id::unique("sc_note_editor");
     let field = egui::Id::unique("sc_note_text");
@@ -309,10 +358,10 @@ fn editor(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: 
     // A long note scrolls inside the box rather than running off the view.
     let max_height = app.viewport.rect.map_or(240.0, |r| r.height() * 0.4);
     Container::new(&ctx, Surface::Canvas).area(area).fixed_pos(pos).order(egui::Order::Background).show(&ctx, |ui| {
-        let frame = Container::popup_frame(ui.style()).fill(t.dialog_body).inner_margin(t.space_4);
+        let frame = Container::popup_frame(ui.style()).fill(look.map_or(t.dialog_body, |(fill, _)| fill)).inner_margin(t.space_4);
         Container::show_backing(ui, frame, |ui| {
             let (response, pressed) =
-                crate::ui_kit::note_field(ui, field, &mut text, "ui.note_text_hint", crate::viewport::NOTE_WRAP_WIDTH, max_height);
+                crate::ui_kit::note_field(ui, field, &mut text, "ui.note_text_hint", look, crate::viewport::NOTE_WRAP_WIDTH, max_height);
             if !response.has_focus() && ui.memory(|m| m.focused().is_none()) {
                 response.request_focus();
             }
@@ -337,7 +386,7 @@ mod tests {
         let h = crate::scenario::Harness::new();
         let app = &h.app;
         let inputs = start(app, ADD).map(|(_, inputs)| inputs).unwrap_or_default();
-        let draft = |text: &str, anchor: Option<[f64; 3]>| Draft { note: None, anchor, picked: None, text: text.into() };
+        let draft = |text: &str, anchor: Option<[f64; 3]>| Draft { note: None, anchor, text: text.into(), ..Draft::default() };
         assert!(commands(app, &draft("Check this", None), &inputs).is_err(), "no point picked yet");
         assert!(commands(app, &draft("  \n", Some([1.0, 2.0, 3.0])), &inputs).is_err(), "no text typed yet");
         let ok = commands(app, &draft("Check this\n", Some([1.0, 2.0, 3.0])), &inputs).unwrap_or_default();
@@ -350,14 +399,21 @@ mod tests {
             }
             sel
         };
-        let clicked = Draft { note: None, anchor: Some([1.0, 0.0, 10.0]), picked: Some(face(1.0)), text: "Here".into() };
+        let clicked = Draft { note: None, anchor: Some([1.0, 0.0, 10.0]), picked: Some(face(1.0)), text: "Here".into(), ..Draft::default() };
         let mut inputs = inputs;
         assert!(commands(app, &clicked, &inputs).is_err(), "a cleared Point leaves no anchor");
         inputs[0].items = vec![face(5.0)];
         assert_eq!(commands(app, &clicked, &inputs).unwrap_or_default()[0].1["anchor"], json!([5.0, 0.0, 10.0]), "a new pick, its own point");
         inputs[0].items = vec![face(1.0)];
         assert_eq!(commands(app, &clicked, &inputs).unwrap_or_default()[0].1["anchor"], json!([1.0, 0.0, 10.0]));
-        let edit = Draft { note: Some(7), anchor: Some([0.0; 3]), picked: None, text: "New text".into() };
+        let edit = Draft { note: Some(ObjectId::numbered(7)), anchor: Some([0.0; 3]), text: "New text".into(), ..Draft::default() };
         assert_eq!(commands(app, &edit, &[]).unwrap_or_default(), vec![("note.update".to_string(), json!({"note": 7, "text": "New text"}))]);
+        // Only a colour chosen in this edit is sent, so a change made elsewhere meanwhile stays.
+        let (red, green) = (Some(NoteColor::Red), Some(NoteColor::Green));
+        for (before, now, sent) in [(red, red, None), (red, green, Some("green")), (red, None, Some("default")), (None, green, Some("green"))] {
+            let edit = Draft { color: now, color_before: before, ..edit.clone() };
+            let params = commands(app, &edit, &[]).unwrap_or_default()[0].1.clone();
+            assert_eq!(params.get("color").and_then(Value::as_str), sent, "{before:?} to {now:?}");
+        }
     }
 }

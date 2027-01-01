@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.details_use_selection": "Use selection",
+    "ui.details_use_selection_none": "Select one face, edge, sketch line, axis or plane that gives a direction, then use the selection."
+  },
+  "ar": {
+    "ui.details_use_selection": "استخدام التحديد",
+    "ui.details_use_selection_none": "حدّد وجهًا أو حافة أو خط رسم أو محورًا أو مستوى واحدًا يعطي اتجاهًا، ثم استخدم التحديد."
+  },
+  "de": {
+    "ui.details_use_selection": "Auswahl verwenden",
+    "ui.details_use_selection_none": "Wählen Sie eine Fläche, Kante, Skizzenlinie, Achse oder Ebene aus, die eine Richtung vorgibt, und verwenden Sie dann die Auswahl."
+  },
+  "he": {
+    "ui.details_use_selection": "שימוש בבחירה",
+    "ui.details_use_selection_none": "בחרו פאה, קצה, קו סקיצה, ציר או מישור אחד שנותן כיוון, ואז השתמשו בבחירה."
+  },
+  "ja": {
+    "ui.details_use_selection": "選択を使用",
+    "ui.details_use_selection_none": "方向を示す面、エッジ、スケッチ線分、軸、平面のいずれかを 1 つ選択してから、選択を使用してください。"
+  },
+  "ko": {
+    "ui.details_use_selection": "선택 항목 사용",
+    "ui.details_use_selection_none": "방향을 나타내는 면, 모서리, 스케치 선, 축 또는 평면을 하나 선택한 다음 선택 항목을 사용하세요."
+  },
+  "vi": {
+    "ui.details_use_selection": "Dùng lựa chọn",
+    "ui.details_use_selection_none": "Chọn một mặt, cạnh, đường phác thảo, trục hoặc mặt phẳng cho biết hướng, rồi dùng lựa chọn."
+  },
+  "zh": {
+    "ui.details_use_selection": "使用所选对象",
+    "ui.details_use_selection_none": "请选择一个能确定方向的面、边、草图直线、轴或平面，然后使用所选对象。"
+  }
+}

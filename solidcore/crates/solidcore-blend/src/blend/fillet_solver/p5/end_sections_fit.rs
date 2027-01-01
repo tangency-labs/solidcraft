@@ -24,9 +24,9 @@
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId, FilletGeomType};
-use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
+use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfCurves, SrfSrfOptions};
 use crate::blend::fillet_solver::p1::{
-    test_manifold_tangent_rollover, FilletSolver, FilletSolverOps,
+    test_manifold_tangent_rollover, FilletSolver, FilletSolverOps, FilletSurfaceGenerator,
 };
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
@@ -54,6 +54,43 @@ use crate::topology::{edge, edgeuse::p1 as eu, vertex, Brep, EdgeId, FaceId, Ver
 use super::rails_fit::{edge_bounds_material, is_concave_edge};
 use crate::blend::band_room::plane_normal;
 use crate::blend::fillet_cliff_overflow::continued_surface;
+
+/// The end section from one crossing to the other: the intersection of the fillet's surface with
+/// the end face's (`surfaces`).
+///
+/// Not upstream: a rim chamfer's cone all but touches an older chamfer of its own size along a
+/// line, and on a body held at a coarse tolerance the crossings lie too far from that line for a
+/// curve of the intersection to pass through them (`side_face_intersection`). The section is then
+/// the line between them on one surface, taken only where it is proved to lie on the other within
+/// `tol` ([`FilletBrep::line_between_points`]). Only a chamfer's (`chamfer`): straight from rail to
+/// rail is its cross-section, never a round's. A round without a curve here is one too large for
+/// the faces beside it, and is refused as that.
+fn end_section(
+    k: &Kernel,
+    [from, to]: [Point3; 2],
+    [fillet, end]: [&Surface; 2],
+    tol: f64,
+    ang_tol: f64,
+    chamfer: bool,
+) -> Result<SrfSrfCurves> {
+    let options = SrfSrfOptions::default();
+    let (from_pnt, to_pnt) = (Some(from), Some(to));
+    match srf_srf_intersection(
+        k, from_pnt, to_pnt, None, None, fillet, end, tol, ang_tol, options,
+    ) {
+        Err(err)
+            if chamfer
+                && matches!(
+                    err.blend_failure(),
+                    Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+                ) =>
+        {
+            let line = FilletBrep::line_between_points(k, [from, to], [fillet, end], tol);
+            FilletBrep::line_or(line, err)
+        }
+        traced => traced,
+    }
+}
 
 /// `smos_Min(a, b)`: `a < b ? a : b`.
 fn smos_min(a: f64, b: f64) -> f64 {
@@ -617,6 +654,97 @@ fn fold_factors_beyond(
     ]))
 }
 
+/// Whether a rail, classified against its face (`intervals`), runs past the far end of its side
+/// (each end along the side's `run`) and off the face there into the air: a run off the face
+/// that leaves it across the face's boundary at such an end (that vertex, or an edge from it)
+/// and whose middle lies outside the body's material. A run off the face elsewhere (the rail
+/// continued past the part's far side) is none of this end's. Nor is a round's (`round`) past a
+/// far end where the end face `g` runs on smoothly ([`runs_on_smoothly_at`]): the wall beyond ends
+/// the round there, whether or not the rail meets `g`'s own surface (#38050). A chamfer's is: the
+/// corner's End does not close a chamfer across that smooth edge (its result is an open body), and
+/// the overflow, trimmed at the creases, does.
+fn rail_leaves_face_into_air_past(
+    k: &Kernel,
+    target: &mut Brep,
+    curve: &Curve,
+    intervals: &[CurveInterval<FilletClassObject>],
+    run: &[(EdgeId, VertexId)],
+    g: FaceId,
+    round: bool,
+    tangency_tol: f64,
+) -> Result<bool> {
+    for ivl in intervals {
+        if ivl.mid.point_class() != PointClassType::Unknown {
+            continue;
+        }
+        let mut far_ends: Vec<VertexId> = Vec::new();
+        for pc in [&ivl.start, &ivl.end] {
+            let ends = match pc.object().map(FilletClassObject::target_entity) {
+                Some(Ok(EntityRef::Edge(e))) => {
+                    let (a, b) = edge::start_end_vertices(target, e)?;
+                    [a, b]
+                }
+                Some(Ok(EntityRef::Edgeuse(use_))) => match eu::edge(target, use_)? {
+                    Some(e) => {
+                        let (a, b) = edge::start_end_vertices(target, e)?;
+                        [a, b]
+                    }
+                    None => [None, None],
+                },
+                Some(Ok(EntityRef::Vertex(v))) => [Some(v), None],
+                _ => [None, None],
+            };
+            far_ends.extend(
+                ends.into_iter()
+                    .flatten()
+                    .filter(|v| run.iter().any(|(_, far)| far == v)),
+            );
+        }
+        if far_ends.is_empty() {
+            continue;
+        }
+        let at = curve.evaluate_point(k, 0.5 * (ivl.interval.min() + ivl.interval.max()))?;
+        if crate::blend::fillet_overflow::in_material(k, target, at)?.0 {
+            continue;
+        }
+        for far in far_ends {
+            if !(round && runs_on_smoothly_at(k, target, run, far, g, tangency_tol)?) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether end face `g` runs on smoothly at vertex `at`, the far end of the side's `run`: every
+/// other edge of `g` there joins it to one face tangent to it, as the half cylinder at a slot's
+/// end runs on into the slot's flat wall. Such a continuation belongs to the corner's global
+/// merge, as in [`boundary_requires_cut`].
+fn runs_on_smoothly_at(
+    k: &Kernel,
+    target: &mut Brep,
+    run: &[(EdgeId, VertexId)],
+    at: VertexId,
+    g: FaceId,
+    tangency_tol: f64,
+) -> Result<bool> {
+    let mut smooth = false;
+    for e in vertex::edges(target, at, None)? {
+        if run.iter().any(|(r, _)| *r == e) {
+            continue;
+        }
+        let faces = edge::faces(target, e, None)?;
+        if !faces.contains(&g) {
+            continue;
+        }
+        if faces.len() != 2 || !test_manifold_tangent_rollover(k, target, e, tangency_tol)?.0 {
+            return Ok(false);
+        }
+        smooth = true;
+    }
+    Ok(smooth)
+}
+
 /// Not the fork's (SolidCraft #27668): a rail of a convex blend that runs off its face past
 /// the far end of the face's side at an Nx1 end of mixed convexity
 /// ([`FilletSolver::mixed_end_runs_with_ops`]).
@@ -898,6 +1026,7 @@ impl FilletSolver {
         let approx_tol = solver.solver().this_approx_tol_3d();
         let ang_tol = solver.solver().this_ang_tol_rad();
         let tangency_tol = solver.solver().tangency_tolerance;
+        let chamfer = matches!(solver.solver().fsg, Some(FilletSurfaceGenerator::Linear));
         for id in solver.solver().fillet_geoms() {
             if !fit {
                 break;
@@ -1064,6 +1193,30 @@ impl FilletSolver {
                                     rail_at_end_surface(k, target, g, &curve, v_point, approx_tol)?
                                 }
                             };
+                            // Not the fork's: a convex blend's rail that leaves its face into the
+                            // air before it meets the end face's surface at all (a chamfer
+                            // between two chamfered notches, its rail on the notch's wall
+                            // running out through the part's rim past the narrow tooth there)
+                            // has no end section for the End to cap: it overflows its face as a
+                            // run off it between the edge's ends does, and is built as a cliff
+                            // overflow, trimmed at its creases. Where the end face runs on
+                            // smoothly past the side's end, a round's End is capped by the face
+                            // beyond too, and nothing overflows (#38050).
+                            if crossing.is_none()
+                                && !concave
+                                && rail_leaves_face_into_air_past(
+                                    k,
+                                    target,
+                                    &curve,
+                                    &intervals,
+                                    &run,
+                                    g,
+                                    solver.solver().chamfer.is_none(),
+                                    tangency_tol,
+                                )?
+                            {
+                                fit = false;
+                            }
                             // the ball over the rail's face: its surface and the solver's
                             // offset of it (#15767)
                             let ball_slot = ball_over_face(target, solver.solver(), face)?;
@@ -1151,18 +1304,8 @@ impl FilletSolver {
                 let end_surface = end_surface.clone();
                 // the end section, and whether the end face holds it
                 let [from, to] = cross;
-                let curves = srf_srf_intersection(
-                    k,
-                    Some(from),
-                    Some(to),
-                    None,
-                    None,
-                    &fillet_surface,
-                    &end_surface,
-                    approx_tol,
-                    ang_tol,
-                    SrfSrfOptions::default(),
-                )?;
+                let surfaces = [&fillet_surface, &end_surface];
+                let curves = end_section(k, [from, to], surfaces, approx_tol, ang_tol, chamfer)?;
                 let section = curves.curve_3d.ok_or_else(|| {
                     SolidError::blend_null_defect(
                         OP,

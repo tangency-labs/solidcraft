@@ -7,7 +7,9 @@
 //! [`basis::TensorBasis::apply`] and [`basis::TensorBasis::normal`] say how).
 
 pub mod basis;
+pub mod level;
 pub mod linkage;
+pub mod ring;
 
 /// Why a fill operation is refused: the words the kernel's error gave, under the same
 /// operation name.
@@ -152,7 +154,14 @@ pub fn compatible_corner(a: [f64; 4], b: [f64; 4]) -> bool {
     let [ax, ay, az, aw] = a;
     let [bx, by, bz, bw] = b;
     distance([ax / aw, ay / aw, az / aw], [bx / bw, by / bw, bz / bw]) <= CORNER_JOIN_MM
-        && (aw - bw).abs() <= CORNER_WEIGHT_ULPS * aw.max(bw)
+        && weights_agree(aw, bw)
+}
+
+/// Whether two homogeneous corners' weights are one weight to rounding (within 256 ulps of the
+/// larger), as [`coons`] asks of its rows where they meet.
+#[must_use]
+pub fn weights_agree(a: f64, b: f64) -> bool {
+    (a - b).abs() <= CORNER_WEIGHT_ULPS * a.max(b)
 }
 
 /// Blend bottom, top, left, right rows running with their normalized parameters.

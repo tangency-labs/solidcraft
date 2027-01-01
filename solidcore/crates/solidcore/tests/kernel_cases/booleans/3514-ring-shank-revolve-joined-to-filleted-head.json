@@ -1,0 +1,69 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b8499": {
+      "keeping_splines": false,
+      "trusted": true,
+      "unchecked": [
+        0,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        14,
+        15,
+        21,
+        22,
+        23
+      ]
+    },
+    "b8592": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b8499",
+        "b8592"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b8600"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "case": "3514-ring-shank-revolve-joined-to-filleted-head",
+  "expected": {
+    "body_count": 1,
+    "method": "The union adds to the head the part of the shank outside it, so the increase over b8499 is positive and at most V(b8592). V(b8592) by Pappus: the integral of rho dA over the shank's planar start cap (Green's theorem, integral of rho^2/2 dx around the cap's loop of B-spline pcurves, evaluated by de Boor at 200001 points per edge, independent of the kernel) is 72.900064 mm^3 per radian; the rim circle (edge 6) runs from vertex 6 to vertex 5 through 184 degrees; so V = 3.2114058 * 72.900064 = 234.11169 mm^3. The pcurves lie within the shank's 2e-5 mm tolerance of its faces: a band 2e-5 wide along the 9.754 mm profile at radius <= 13.0 mm through 3.2114 rad bounds that error by 0.0082 mm^3, so the cap is 234.12 mm^3. The head lies in z >= 0, its bottom face the plane z = 0, so the shank's 180 degrees below z = 0, pi * 72.900064 = 229.0222 mm^3, is outside it, and the increase is at least 229.0222 - 0.0082 = 229.014 mm^3.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcore#3514"
+    ],
+    "volume_increase_over": "b8499",
+    "volume_increase_upper_mm3": 234.12,
+    "volume_increase_lower_mm3": 229.014,
+    "what": "A ring's revolved shank (b8592, a profile of six spline edges about the x axis, swept 184 degrees from 2 degrees above -y round through -z) joined to the ring's filleted head (b8499, 24 faces, its 12 blend faces built with \"Certify geometry\" off, so read unchecked as SolidCraft reads them). The head's bore edge ends 6.5e-5 mm outside the shank's rim at (-1.4, -11, 0), and the shank's outer rim circle runs through the head's vertex at (-1.96176, -11.38923, 0), its crossing with the head found 3e-4 mm along the circle from that vertex. The join was refused ('the vertex related to the other edge use's vertex is not an end of the edge') until #3514. From T-7799."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "3514-ring-shank-revolve-joined-to-filleted-head.bodies.json.gz",
+  "result": [
+    {
+      "made": "b8600"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcore#3514"
+  ],
+  "ungraded": [],
+  "what": "A ring's revolved shank (b8592, a profile of six spline edges about the x axis, swept 184 degrees from 2 degrees above -y round through -z) joined to the ring's filleted head (b8499, 24 faces, its 12 blend faces built with \"Certify geometry\" off, so read unchecked as SolidCraft reads them). The head's bore edge ends 6.5e-5 mm outside the shank's rim at (-1.4, -11, 0), and the shank's outer rim circle runs through the head's vertex at (-1.96176, -11.38923, 0), its crossing with the head found 3e-4 mm along the circle from that vertex. The join was refused ('the vertex related to the other edge use's vertex is not an end of the edge') until #3514. From T-7799.",
+  "why_not": []
+}

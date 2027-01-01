@@ -16,7 +16,7 @@ use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 
 use super::CommandSpec;
-use super::drawing_note::answer;
+use super::drawing_note::{answer, picked_design};
 use super::drawing_view::check_drawn;
 use crate::params::bad;
 use crate::schema::drawing_hardware_callout::AddParams;
@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(ADD, "Add Hardware Call
     .contract(&ADD_CONTRACT)
     .output(output_schema_for::<NoteResult>)
     .params(
-        "view: a view of the part, or its flat pattern view; feature: the feature whose hole carries press-in hardware (the Hole feature, or the \
+        "view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority) of a view of the part, or its flat pattern view; feature: the feature whose hole carries press-in hardware (the Hole feature, or the \
          pattern or mirror that copied it: sheet.flat_pattern lists each hardware hole's feature); copy?: which of its holes, from 0 (default 0); \
          at: [x, y] on paper in mm from the view's centre; corner?: {centre: {body, index}, path?} the centre of the hole's circular edge \
          as drawing.dimension.add picks a centre (on a view of the model the leader ends there, found from the hardware record when omitted; \
@@ -54,9 +54,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let hole = HardwareRef { feature: request.feature.0, copy: request.copy };
     hole.validate().map_err(|e| bad(ADD, e.to_string()))?;
     let record = s.drawing(ADD)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, ADD)?;
     let resolved = record.resolve_view(view).map_err(|_| bad(ADD, format!("the drawing has no view {}", solidcraft_doc::ids::encode(view))))?;
-    let state = s.model.state();
+    // The hole and its edge are read on the design the view draws.
+    let rebuilt = picked_design(s, &record, view, ADD)?;
+    let on = rebuilt.as_ref().unwrap_or(s);
+    let state = on.model.state();
     let read = hardware_callout::read(&state.surface_sheets, &hole).map_err(|why| bad(ADD, why))?;
     let anchor = match (&resolved.flat, request.corner) {
         (Some(of), None) if of.body == read.body => Anchor::View(view),
@@ -69,13 +72,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let points = hardware_callout::edge_points(&state.surface_sheets, &hole).map_err(|why| bad(ADD, why))?;
             let found = points.iter().find_map(|p| {
                 let pick = CornerPick::Centre(EdgePick::Point(*p));
-                let point = s.doc.corner_reference(&s.model, &pick, &[]).ok()?;
+                let point = on.doc.corner_reference(&on.model, &pick, &[]).ok()?;
                 Some(Anchor::Corner { view, point })
             });
             found.ok_or_else(|| bad(ADD, "the hole's circular edge was not found on the model: give `corner`, its centre"))?
         }
         (None, Some(corner)) => {
-            let point = s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(ADD, why.to_string()))?;
+            let point = on.doc.corner_reference(&on.model, &corner.pick, &corner.path).map_err(|why| bad(ADD, why.to_string()))?;
             if !point.is_centre() {
                 return Err(bad(ADD, "`corner` is the centre of the hole's circular edge, not a corner"));
             }
@@ -84,7 +87,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The text it has now, kept for when the hole is lost.
     let style = crate::drawing_hardware_callout::style(s, &record);
-    let text = hardware_callout::text(&read, &style).map_err(|e| bad(ADD, e.to_string()))?.join("\n");
+    let text = hardware_callout::text(&read, crate::drawing_hardware_callout::kind_name(&record, read.kind), &style)
+        .map_err(|e| bad(ADD, e.to_string()))?
+        .join("\n");
     let mut note = Note {
         id: 0,
         anchor,
@@ -93,8 +98,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         cap_mm: None,
         wrap_mm: None,
         align: Some(HAlign::Left),
+        rotation: 0.0,
         branches: Vec::new(),
         hardware: Some(hole),
+        joint: None,
         format: false,
     };
     if let Some(view) = note.anchor.view() {

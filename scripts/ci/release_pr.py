@@ -16,6 +16,11 @@ HEAD's tree must equal that result path for path. With --branch, the branch must
 `release-<version>` for the version HEAD's Cargo.toml names. Any other difference, a failed step or
 an error prints `release=`.
 
+A fold-only release PR is the same with the version unchanged (steps 1 and 2 change nothing): the
+version is already on main and a late format or result change is folded into it (0.69.0's welds
+fold, #35762). It must fold something, and with --branch its branch is `release-<version>-<what>`
+(release-0.69.0-welds-fold). It takes the same fast path as a version PR.
+
 CI (Select checks) uses it two ways, and both leave the full suite to the merge batch, which tests
 the release PR alone before it lands:
   - a pull request from the release account on its release-<version> branch runs only the
@@ -148,11 +153,16 @@ def check(base, head, branch=None):
     new = workspace_version(blob(head, "Cargo.toml") or b"")
     if not VERSION.fullmatch(new):
         raise NotRelease(f"version {new!r} is not X.Y.Z or X.Y.Z-rc.N")
-    if new == old:
-        raise NotRelease(f"the version stays {old}")
-    if branch is not None and branch != f"release-{new}":
-        raise NotRelease(f"branch {branch!r} is not release-{new}")
+    # A fold-only release PR (the version already bumped on main, a late format or result change
+    # folded into it): the same steps with the version unchanged, on a release-<version>-<what> branch.
+    fold_only = new == old
+    if branch is not None:
+        want = rf"release-{re.escape(new)}-[a-z0-9][a-z0-9.-]*" if fold_only else re.escape(f"release-{new}")
+        if not re.fullmatch(want, branch):
+            raise NotRelease(f"branch {branch!r} is not release-{new}" + ("-<what> (a fold-only PR)" if fold_only else ""))
     before, after = replay(mb, old, new)
+    if fold_only and before == after:
+        raise NotRelease(f"the version stays {old} and there is nothing pending to fold")
     # Files the fold moved out of a pending/ folder: (name, the v<N> folder it went to).
     moved = []
     for p in sorted(set(before) - set(after)):
@@ -182,7 +192,8 @@ def check(base, head, branch=None):
         raise NotRelease(f"{p} is {state} beyond the release steps")
     if notes:
         print(f"moved files' new folders named in: {', '.join(notes)}", file=sys.stderr)
-    print(f"{old} -> {new}; {len(moved)} pending format change(s) folded; tree matches the release steps", file=sys.stderr)
+    step = f"{new} (fold only)" if fold_only else f"{old} -> {new}"
+    print(f"{step}; {len(moved)} pending format change(s) folded; tree matches the release steps", file=sys.stderr)
     return new
 
 

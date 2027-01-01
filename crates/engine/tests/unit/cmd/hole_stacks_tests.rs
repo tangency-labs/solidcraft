@@ -363,3 +363,23 @@ fn a_mesh_body_is_listed_as_not_checked() {
     let solid = run(&mut s, "inspect.hole_stacks", json!({"bodies": ["Solid"]}));
     assert_eq!(solid["unchecked"], json!([]), "{solid}");
 }
+
+/// A modelled thread's groove leaves the tapped hole's faces only strips of its wall; the hole is
+/// still one bore of its whole depth, under the plate it lines up with.
+#[test]
+fn a_plate_over_a_modelled_tapped_hole_is_one_stack() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 10, 20], "diameter": 6.8, "depth": 12, "thread": "M8", "modeled": true}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 5, "corner": [0, 0, 20], "operation": "new", "body_name": "Cover"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 10, 25], "diameter": 9, "participants": ["Cover"]}));
+
+    let r = run(&mut s, "inspect.hole_stacks", json!({}));
+    assert_eq!(r["lone"], json!([]), "{r}");
+    let st = &r["stacks"][0];
+    assert!(close(st["grip_mm"].as_f64().unwrap_or(0.0), 17.0), "{r}");
+    let layers = st["layers"].as_array().cloned().unwrap_or_default();
+    assert_eq!(layers.len(), 2, "{r}");
+    assert_eq!((&layers[0]["body"], &layers[1]["body"]), (&json!("Cover"), &json!("Block")), "{r}");
+    assert!(close(layers[1]["t"][0].as_f64().unwrap_or(0.0), 5.0) && close(layers[1]["t"][1].as_f64().unwrap_or(0.0), 17.0), "{r}");
+}

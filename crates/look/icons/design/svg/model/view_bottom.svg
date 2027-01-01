@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Bottom View</title>
+  <path d="M32 36.25L51.75 47.65L32 59.05L12.25 47.65Z" fill="#328bd3"/>
+  <path d="M32 36.25L51.75 47.65L32 59.05L12.25 47.65Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12.25 16.3L32 27.7L32 50.5L12.25 39.1Z" fill="#b8c3cf"/>
+  <path d="M51.75 16.3L32 27.7L32 50.5L51.75 39.1Z" fill="#8e9faf"/>
+  <path d="M32 4.9L51.75 16.3L32 27.7L12.25 16.3Z" fill="#e2e8ef"/>
+  <path d="M32 4.9L51.75 16.3L51.75 39.1L32 50.5L12.25 39.1L12.25 16.3Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12.25 16.3L32 27.7L51.75 16.3" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 27.7L32 50.5" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

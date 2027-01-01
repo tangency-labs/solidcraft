@@ -166,6 +166,12 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Milliseconds since 1970: when a stop signal came, comparable between the app and its watchdog.
+#[cfg(unix)]
+fn now_millis() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Whether this launch should be watched: not with `SOLIDCRAFT_WATCHDOG=0`, nor for a launch
 /// that only prints something or is a helper, nor with the control channel unless `1` asks.
 pub fn wanted(args: &[OsString], mode: Option<&str>, control_env: bool) -> bool {
@@ -206,12 +212,41 @@ impl Token {
     fn remove(&self) {
         let _ = std::fs::remove_file(&self.0);
         let _ = std::fs::remove_file(leaving_marker(&self.0));
+        let _ = std::fs::remove_file(stops_marker(&self.0));
     }
 }
 
 fn leaving_marker(token: &Path) -> PathBuf {
     token.with_extension("leaving")
 }
+
+/// The marker [`stop_received`] writes, beside the token (or beside its [`leaving_marker`]).
+fn stops_marker(token: &Path) -> PathBuf {
+    token.with_extension("stops")
+}
+
+/// When the child at `marker` ([`leaving_marker`]) said it last got a stop signal
+/// ([`now_millis`]), if it has.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn last_stop_of(marker: &Path) -> Option<u64> {
+    std::fs::read_to_string(stops_marker(marker)).ok().and_then(|s| s.trim().parse().ok())
+}
+
+/// Whether the stop the watchdog got at `received` ([`now_millis`]) reached the app too, the app
+/// having last got one at `app`: at most [`SAME_STOP_WITHIN`] before it, or any time after it
+/// (then a stop from the watchdog would be a second one, and stop the app at once). One signal to
+/// the whole group (Ctrl+C, a shutdown) reaches both at the same moment; each side notes the time
+/// when its signal thread wakes, so either may be a little ahead. An earlier stop that reached
+/// only the app is no reason to keep a later one from it (#34232).
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+fn same_stop(app: Option<u64>, received: u64) -> bool {
+    let within = u64::try_from(SAME_STOP_WITHIN.as_millis()).unwrap_or(u64::MAX);
+    app.is_some_and(|at| at.saturating_add(within) >= received)
+}
+
+/// How far apart the app's and the watchdog's notes of one stop signal can be ([`same_stop`]).
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+const SAME_STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// This start's token, once claimed: the marker [`leaving`] writes.
 static CLAIMED: OnceLock<PathBuf> = OnceLock::new();
@@ -248,6 +283,17 @@ pub fn leaving() {
     #[cfg(target_os = "macos")]
     if let Some(marker) = HELPER_LEAVING.get() {
         let _ = std::fs::write(marker, b"leaving");
+    }
+}
+
+/// The system has just asked this run to stop (`system_quit`): its time goes beside the token. The
+/// watchdog, if it got the same stop (Ctrl+C in a terminal, a shutdown), then does not pass it on a
+/// second time while the app is still closing: a second signal would stop it at once, as an
+/// unclean exit (#34232). A stop that reached only the watchdog, later, still goes on.
+#[cfg(unix)]
+pub fn stop_received() {
+    if let Some(token) = CLAIMED.get() {
+        let _ = std::fs::write(stops_marker(token), now_millis().to_string());
     }
 }
 
@@ -312,6 +358,9 @@ pub struct Stop {
     stops: std::sync::atomic::AtomicU32,
     #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
     passed: std::sync::Mutex<(u32, u32)>,
+    /// When the last stop signal came ([`now_millis`]), to tell whether the app got it too.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    received_at: std::sync::atomic::AtomicU64,
 }
 
 /// How long the app has to show that a stop signal reached it too (a shutdown, Ctrl+C in a
@@ -328,16 +377,19 @@ impl Stop {
     }
 
     /// Linux: pass the last stop signal on to the running child, on a thread of its own, unless
-    /// the child starts closing by itself within [`PASS_ON_AFTER`] (the signal reached it too,
-    /// and a second one would stop it at once, `system_quit`).
+    /// within [`PASS_ON_AFTER`] the child starts closing or says it got this stop itself, at about
+    /// the time the watchdog did ([`stop_received`], [`same_stop`]): the signal reached it too, and
+    /// a second one would stop it at once, `system_quit`. Closing can take longer than that
+    /// (#34232).
     #[cfg(all(unix, not(target_os = "macos")))]
     fn pass_on(self: &std::sync::Arc<Self>) {
         let stop = self.clone();
         let request = self.stops.load(std::sync::atomic::Ordering::SeqCst);
+        let received = self.received_at.load(std::sync::atomic::Ordering::SeqCst);
         let spawned = std::thread::Builder::new().name("watchdog stop".into()).spawn(move || {
             std::thread::sleep(PASS_ON_AFTER);
             let Some((pid, marker)) = stop.child.lock().ok().and_then(|c| c.clone()) else { return };
-            if marker.is_file() || !stop.first_pass(pid, request) {
+            if marker.is_file() || same_stop(last_stop_of(&marker), received) || !stop.first_pass(pid, request) {
                 return;
             }
             let sig = match stop.signal.load(std::sync::atomic::Ordering::SeqCst) {
@@ -358,6 +410,16 @@ impl Stop {
 
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     fn pass_on(self: &std::sync::Arc<Self>) {}
+
+    /// Linux: the watchdog got the stop signal `signal`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn received(self: &std::sync::Arc<Self>, signal: i32) {
+        self.signal.store(signal, std::sync::atomic::Ordering::SeqCst);
+        self.received_at.store(now_millis(), std::sync::atomic::Ordering::SeqCst);
+        self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.requested.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.pass_on();
+    }
 
     /// Whether stop number `request` is the first to go on to `pid` (and now has).
     #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
@@ -407,10 +469,7 @@ fn pass_on_stop_signals(stop: &std::sync::Arc<Stop>) {
     let stop = stop.clone();
     let spawned = std::thread::Builder::new().name("watchdog signals".into()).spawn(move || {
         for signal in signals.forever() {
-            stop.signal.store(signal, std::sync::atomic::Ordering::SeqCst);
-            stop.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            stop.requested.store(true, std::sync::atomic::Ordering::SeqCst);
-            stop.pass_on();
+            stop.received(signal);
         }
     });
     if let Err(e) = spawned {
@@ -756,6 +815,42 @@ mod tests {
                 log(format!("reopen {names:?} recovered {recovered:?} behind {behind:?}"));
                 std::process::exit(0);
             }
+            // An app that takes longer to close after a stop signal than the watchdog waits
+            // before passing the signal on (saving recovery copies on a slow disk, a busy window).
+            #[cfg(all(unix, not(target_os = "macos")))]
+            ("slow_quit", _) => {
+                use solidcraft_engine::crash;
+                let _ = crash::install(dir.join("crashes"), crash::Build::default());
+                crash::phase(crash::RUNNING);
+                let (woke, wait) = std::sync::mpsc::channel();
+                crate::system_quit::install(move || {
+                    let _ = woke.send(());
+                })
+                .unwrap();
+                log("ready".into());
+                wait.recv_timeout(std::time::Duration::from_secs(30)).expect("the stop reaches the app");
+                std::thread::sleep(PASS_ON_AFTER * 3);
+                leaving();
+                crash::end_session();
+                log("closed".into());
+                std::process::exit(0);
+            }
+            // An app whose window thread is stuck: a stop signal starts its close, which never
+            // finishes; only a second one ends it.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            ("stuck_quit", _) => {
+                let (woke, wait) = std::sync::mpsc::channel();
+                crate::system_quit::install(move || {
+                    let _ = woke.send(());
+                })
+                .unwrap();
+                log("ready".into());
+                wait.recv_timeout(std::time::Duration::from_secs(30)).expect("the stop reaches the app");
+                log("stuck".into());
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                log("still running".into());
+                std::process::exit(0);
+            }
             _ => panic!("unknown mode {mode}"),
         }
     }
@@ -791,6 +886,95 @@ mod tests {
         // The saved file with unsaved changes comes back as its copy (two boxes), not as saved;
         // the file with nothing unsaved is opened as it is.
         assert_eq!(log[2], r#"reopen ["other.sc"] recovered [2] behind Some(0)"#, "{log:?}");
+    }
+
+    /// Ctrl+C in a terminal reaches the app and the watchdog. The app closes as a forced quit
+    /// does, and that can take longer than the watchdog waits: the watchdog must not pass the
+    /// same stop on as a second signal, which would kill the closing app and be reported as an
+    /// unclean exit (#34232).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_ctrl_c_that_reaches_app_and_watchdog_lets_a_slow_close_finish() {
+        let quit = stop();
+        let watcher = {
+            let quit = quit.clone();
+            std::thread::spawn(move || watch("slow-quit", "slow_quit", &quit))
+        };
+        let dir = std::env::temp_dir().join(format!("solidcraft-watchdog-slow-quit-{}", std::process::id()));
+        let ready = || std::fs::read_to_string(dir.join("out.txt")).is_ok_and(|l| l.contains("ready"));
+        for _ in 0..600 {
+            if ready() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ready(), "the fake app started");
+        let pid = quit.child.lock().unwrap().as_ref().unwrap().0;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+        quit.received(signal_hook::consts::SIGINT);
+        let (code, log, starts) = watcher.join().unwrap();
+        assert_eq!((code, starts), (Some(0), 1), "{log:?}");
+        assert_eq!(log.last().map(String::as_str), Some("closed"), "{log:?}");
+        // The next launch has no unclean exit to report.
+        let env = [(TEST_ENV, OsString::from("read_report")), (TEST_DIR, dir.clone().into_os_string())];
+        let code = run(&std::env::current_exe().unwrap(), &args(), &env, Some(&dir.join("crashes")), &stop(), |_| {});
+        assert_eq!(code, Some(0));
+        let log = std::fs::read_to_string(dir.join("out.txt")).unwrap();
+        assert_eq!(log.lines().last(), Some("start restore=None"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop that reached only the app (a SIGTERM to its process), and later another that
+    /// reaches only the watchdog while the app is stuck closing: that one is a stop of its own and
+    /// goes on, ending the app, as before #34232 (review of #34260).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_later_stop_to_the_watchdog_alone_reaches_a_stuck_app() {
+        let quit = stop();
+        let watcher = {
+            let quit = quit.clone();
+            std::thread::spawn(move || watch("stuck-quit", "stuck_quit", &quit))
+        };
+        let dir = std::env::temp_dir().join(format!("solidcraft-watchdog-stuck-quit-{}", std::process::id()));
+        let logged = |what: &str| std::fs::read_to_string(dir.join("out.txt")).is_ok_and(|l| l.lines().any(|l| l == what));
+        let wait_for = |what: &str| {
+            for _ in 0..600 {
+                if logged(what) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            false
+        };
+        assert!(wait_for("ready"), "the fake app started");
+        let pid = quit.child.lock().unwrap().as_ref().unwrap().0;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        assert!(wait_for("stuck"), "the stop reached the app");
+        // Well apart from the app's stop: this one is another.
+        std::thread::sleep(SAME_STOP_WITHIN + std::time::Duration::from_millis(500));
+        quit.received(signal_hook::consts::SIGTERM);
+        let (code, log, starts) = watcher.join().unwrap();
+        assert_eq!(starts, 1, "{log:?}");
+        assert!(!log.iter().any(|l| l == "still running"), "the stop went on to the stuck app: {log:?}");
+        assert!(matches!(code, Some(c) if c != 0), "{code:?} {log:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The watchdog's stop is the app's own when the app noted one about when it did, a little
+    /// before or any time after; not when the app's last one was well before.
+    #[test]
+    fn a_stop_is_the_apps_own_only_near_the_watchdogs() {
+        let within = u64::try_from(SAME_STOP_WITHIN.as_millis()).unwrap();
+        let received = 1_000_000;
+        assert!(!same_stop(None, received), "the app got no stop");
+        assert!(same_stop(Some(received), received), "one group signal");
+        assert!(same_stop(Some(received - within), received), "the app's thread woke first");
+        assert!(same_stop(Some(received + 300), received), "the watchdog's thread woke first");
+        assert!(!same_stop(Some(received - within - 1), received), "an earlier stop to the app alone");
+        assert!(!same_stop(Some(0), received));
+        assert!(same_stop(Some(u64::MAX), received));
     }
 
     #[test]

@@ -159,6 +159,45 @@ fn a_curved_end_a_hair_past_the_axis_revolves_as_on_it() {
     }
 }
 
+/// A profile on both sides of the axis is refused with how far it reaches past it and where
+/// (#36199): the side it reaches less far on is the part past the axis, as moving the profile that
+/// far clears the axis. A curve's reach is its own, not that of points along it; the point named is
+/// one near its farthest.
+#[test]
+fn a_profile_past_the_axis_is_refused_with_how_far_and_where() {
+    // A rectangle 20 high from x = `left` to `right`, about the y axis.
+    let rect = |left: f64, right: f64| {
+        region(vec![
+            line((left, 0.0), (right, 0.0)),
+            line((right, 0.0), (right, 20.0)),
+            line((right, 20.0), (left, 20.0)),
+            line((left, 20.0), (left, 0.0)),
+        ])
+    };
+    // A circle of radius 5 about (`x`, 5), drawn from the angle `start`.
+    let circle = |x: f64, start: f64| region(vec![Seg2::Arc { center: Vec2::new(x, 5.0), radius: 5.0, start, sweep: TAU }]);
+    for (name, r, says) in [
+        ("3 mm past", rect(-3.0, 10.0), "it reaches 3 mm past it, near (-3, 0)"),
+        ("a hair past", rect(-0.0002, 10.0), "it reaches 0.0002 mm past it, near (-0.0002, 0)"),
+        ("mostly on the other side", rect(-10.0, 3.0), "it reaches 3 mm past it, near (3, 0)"),
+        // The leftmost point is at x = 2 - 5; the point named is within 0.001 mm of that.
+        ("circle", circle(2.0, 0.3), "it reaches 3 mm past it, near (-2.999"),
+        // Too little to show in six decimals is not said to be 0.
+        ("circle 3e-7 past", circle(5.0 - 3e-7, PI), "it reaches under 0.000001 mm past it, near (0, 5)"),
+    ] {
+        // Whichever way the axis runs.
+        for axis in [Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0)] {
+            let refused = revolve(&Plane::XZ, std::slice::from_ref(&r), Vec2::ZERO, axis, TAU).map(|v| v.len()).map_err(|e| e.to_string());
+            let wanted = format!("invalid input: the profile crosses the revolve axis: {says}");
+            assert!(refused.as_ref().is_err_and(|e| e.starts_with(&wanted)), "{name}, {axis:?}: {refused:?}");
+        }
+    }
+    // Within the snap reach the edge goes onto the axis, and the rectangle turns into a cylinder.
+    let body = revolve(&Plane::XZ, &[rect(-0.00005, 10.0)], Vec2::ZERO, Vec2::new(0.0, 1.0), TAU).unwrap().pop().unwrap();
+    let (got, want) = (measure(&body).unwrap().volume, PI * 100.0 * 20.0);
+    assert!((got - want).abs() < 1e-6 * want, "{got} instead of {want}");
+}
+
 /// A profile that stops short of the axis on purpose keeps its gap (#3598 moves only ends past
 /// the axis): a flat strip `gap` above the x axis between two quarter-circle conics, with square
 /// shoulders above, revolves into a ring whose bore has that radius, one face per segment.
@@ -215,5 +254,22 @@ fn a_spline_moved_onto_the_axis_still_turns_as_one_face() {
             let ends = if turn == TAU { 0 } else { 2 };
             assert_eq!(body.face_count(), 2 + ends, "{past} turned {turn}");
         }
+    }
+}
+
+/// A side a hair off square to the axis, 1e-9 over its height of 0.01: the kernel makes a circle
+/// whose axes are off square by more than a record may hold, and the body is still read back.
+/// The volumes are Pappus's (the outline's area times its centroid's path).
+#[test]
+fn a_circle_made_a_little_off_square_is_read_back() {
+    for (dx, want) in [(0.0, 61.308_285_354_560), (1e-9, 61.308_285_361_644), (-1e-9, 61.308_285_347_476), (1e-7, 61.308_286_062_989)] {
+        let pts = [(0.0, 0.0), (6.0, 0.0), (6.0, 1.0), (6.0 + dx, 1.01), (5.0, 2.5), (0.0, 1.0)];
+        let outline = Loop2::polygon(&pts.map(|(x, y)| Vec2::new(x, y)));
+        let body = revolve(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], Vec2::ZERO, Vec2::new(1.0, 0.0), TAU);
+        let body = body.unwrap_or_else(|e| panic!("dx {dx:e}: {e}")).pop().unwrap();
+        assert!(body.ops_body().is_some(), "dx {dx:e}: the kernel refuses the body's record");
+        assert!(body.history().is_some(), "dx {dx:e}: no face history");
+        let v = measure(&body).unwrap().volume;
+        assert!((v - want).abs() < 1e-9 * want, "dx {dx:e}: volume {v}, want {want}");
     }
 }

@@ -68,8 +68,8 @@ solidcore-threads = { version = "1.0.1", path = "../solidcore-threads" }
 solidcore-local = { version = "1.0.1", path = "../solidcore-local" }
 
 [dev-dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

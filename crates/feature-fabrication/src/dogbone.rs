@@ -53,9 +53,12 @@ const STRAIGHT: f64 = 1.0e-9;
 /// above it is a nanometre per metre or more, which a design means.
 const EQUAL_LENGTHS: f64 = 1.0e-9;
 
-/// Angular slack (radians) on the largest corner angle relieved, so a corner computed at 90°
-/// plus rounding is still a 90° corner.
-const ANGLE_SLACK: f64 = 1.0e-6;
+/// How far (radians) a corner may be more open than the largest angle relieved and still count as
+/// at that angle: 0.01°. Below it the difference is a drawing artefact, not a shape (a wall drawn
+/// to a rounded point, 24.495 for √600, leans 0.0028° off square), so a square pocket from such a
+/// sketch, an import or a conversion is relieved with the default 90°. It holds for every largest
+/// angle, a typed one too. Parting Draft takes the same 0.01° for a face that leans a hair back.
+const ANGLE_SLACK: f64 = 0.01 * std::f64::consts::PI / 180.0;
 
 /// Which wall a T-bone's bite is cut into.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,7 +97,7 @@ pub struct Options {
     /// Where the circle goes.
     pub style: Style,
     /// The largest corner (void wedge) angle relieved, radians in (0, π]: a corner more open than
-    /// this (plus a microradian of slack for rounding) is skipped. π/2 relieves square and
+    /// this by more than 0.01° is skipped. π/2 relieves square and
     /// sharper corners.
     pub max_angle: f64,
 }
@@ -126,8 +129,12 @@ impl Options {
 pub enum Skip {
     /// The corner is convex (an outside corner): a round bit cuts it sharp.
     Convex,
-    /// The corner is more open than the largest angle relieved.
-    TooOpen,
+    /// The corner is more open than the largest angle relieved: `angle` is the corner's (void
+    /// wedge's) angle in radians.
+    TooOpen {
+        /// The corner's angle (radians), in (0, π).
+        angle: f64,
+    },
     /// A minimal relief whose gap is so large that the circle reaches neither wall.
     Unreached,
     /// A face at a blind end leans over the corner so far that no relief fits above it: the
@@ -186,7 +193,7 @@ fn wedge_relief(a: Vec3, b: Vec3, axis: Vec3, la: f64, lb: f64, options: &Option
         }
     };
     if angle > o.max_angle + ANGLE_SLACK {
-        return Ok(Err(Skip::TooOpen));
+        return Ok(Err(Skip::TooOpen { angle }));
     }
     let r = o.radius;
     // a + b has length 2 cos(θ/2) > 0: the walls of a concave corner are not in line.

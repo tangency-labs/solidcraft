@@ -7,7 +7,7 @@
     "ui.drawing_section.step_end": "Click where it ends. Shift keeps it horizontal or vertical.",
     "ui.drawing_section.step_half_end": "Click where it ends. The line turns away from the way the section looks.",
     "ui.drawing_section.step_side": "Click on the side of the line where the section goes.",
-    "ui.drawing_section.step_start": "Click on or beside a view where the cutting line starts.",
+    "ui.drawing_section.step_start": "Click on or beside a view to start a cut, or Shift-click an existing straight line to use both ends.",
     "ui.drawing_section.step_turn": "Click where the cutting line turns. Shift keeps it horizontal or vertical.",
     "ui.drawing_section.title": "Section View"
   },
@@ -19,7 +19,7 @@
     "ui.drawing_section.step_end": "انقر حيث ينتهي. يُبقيه Shift أفقيًا أو رأسيًا.",
     "ui.drawing_section.step_half_end": "انقر حيث ينتهي. ينعطف الخط بعيدًا عن اتجاه نظر المقطع.",
     "ui.drawing_section.step_side": "انقر على جانب الخط الذي يوضع فيه المقطع.",
-    "ui.drawing_section.step_start": "انقر على مسقط أو بجانبه حيث يبدأ خط القطع.",
+    "ui.drawing_section.step_start": "انقر على مسقط أو بجانبه لبدء القطع، أو انقر مع الضغط على Shift على خط مستقيم موجود لاستخدام طرفيه.",
     "ui.drawing_section.step_turn": "انقر حيث ينعطف خط القطع. يُبقيه Shift أفقيًا أو رأسيًا.",
     "ui.drawing_section.title": "مسقط مقطعي"
   },
@@ -31,7 +31,7 @@
     "ui.drawing_section.step_end": "Klicken Sie, wo sie endet. Umschalt hält sie waagerecht oder senkrecht.",
     "ui.drawing_section.step_half_end": "Klicken Sie, wo sie endet. Die Linie knickt von der Blickrichtung des Schnitts weg ab.",
     "ui.drawing_section.step_side": "Klicken Sie auf die Seite der Linie, auf die der Schnitt kommt.",
-    "ui.drawing_section.step_start": "Klicken Sie auf oder neben eine Ansicht, wo die Schnittlinie beginnt.",
+    "ui.drawing_section.step_start": "Klicken Sie auf oder neben eine Ansicht, um den Schnitt zu beginnen. Umschalt-Klick auf eine Gerade übernimmt beide Endpunkte.",
     "ui.drawing_section.step_turn": "Klicken Sie, wo die Schnittlinie abknickt. Shift hält sie waagerecht oder senkrecht.",
     "ui.drawing_section.title": "Schnittansicht"
   },
@@ -43,7 +43,7 @@
     "ui.drawing_section.step_end": "לחצו במקום שבו הוא מסתיים. Shift שומר אותו אופקי או אנכי.",
     "ui.drawing_section.step_half_end": "לחצו היכן שהוא מסתיים. הקו פונה הרחק מכיוון המבט של החתך.",
     "ui.drawing_section.step_side": "לחצו בצד הקו שבו ימוקם החתך.",
-    "ui.drawing_section.step_start": "לחצו על מבט או לצידו במקום שבו קו החיתוך מתחיל.",
+    "ui.drawing_section.step_start": "לחצו על מבט או לידו כדי להתחיל חתך. לחיצה על קו ישר קיים תוך החזקת Shift תבחר את שני קצותיו.",
     "ui.drawing_section.step_turn": "לחצו היכן שקו החיתוך פונה. Shift שומר אותו אופקי או אנכי.",
     "ui.drawing_section.title": "מבט חתך"
   },
@@ -55,7 +55,7 @@
     "ui.drawing_section.step_end": "終点をクリックします。Shift で水平または垂直に保ちます。",
     "ui.drawing_section.step_half_end": "終わる位置をクリックします。線は断面の向きと反対側に曲がります。",
     "ui.drawing_section.step_side": "断面図を置く側の線の横をクリックします。",
-    "ui.drawing_section.step_start": "切断線の始点をビューの上かそばでクリックします。",
+    "ui.drawing_section.step_start": "ビュー上かその近くをクリックして切断線を描き始めます。既存の直線の両端を使うには、Shift キーを押しながら直線をクリックします。",
     "ui.drawing_section.step_turn": "切断線が曲がる位置をクリックします。Shift で水平または垂直に保ちます。",
     "ui.drawing_section.title": "断面図"
   },
@@ -67,7 +67,7 @@
     "ui.drawing_section.step_end": "끝나는 곳을 클릭하세요. Shift를 누르면 수평 또는 수직으로 유지됩니다.",
     "ui.drawing_section.step_half_end": "끝나는 곳을 클릭하세요. 선은 단면이 보는 방향의 반대쪽으로 꺾입니다.",
     "ui.drawing_section.step_side": "단면도가 놓일 선의 쪽을 클릭하세요.",
-    "ui.drawing_section.step_start": "절단선이 시작되는 뷰 위나 옆을 클릭하세요.",
+    "ui.drawing_section.step_start": "뷰 위나 옆을 클릭하여 절단선을 시작하세요. 기존 직선의 양 끝점을 사용하려면 Shift 키를 누른 채 직선을 클릭하세요.",
     "ui.drawing_section.step_turn": "절단선이 꺾이는 곳을 클릭하세요. Shift를 누르면 수평 또는 수직을 유지합니다.",
     "ui.drawing_section.title": "단면도"
   },
@@ -79,7 +79,7 @@
     "ui.drawing_section.step_end": "Nhấp nơi nó kết thúc. Shift giữ nó nằm ngang hoặc thẳng đứng.",
     "ui.drawing_section.step_half_end": "Nhấp vào nơi nó kết thúc. Đường rẽ ra xa hướng nhìn của mặt cắt.",
     "ui.drawing_section.step_side": "Nhấp vào phía của đường nơi đặt hình cắt.",
-    "ui.drawing_section.step_start": "Nhấp trên hoặc cạnh một hình chiếu, nơi đường cắt bắt đầu.",
+    "ui.drawing_section.step_start": "Nhấp vào hoặc bên cạnh hình chiếu để bắt đầu đường cắt. Giữ Shift và nhấp vào một đoạn thẳng có sẵn để dùng cả hai đầu mút.",
     "ui.drawing_section.step_turn": "Nhấp vào nơi đường cắt rẽ. Shift giữ nó nằm ngang hoặc thẳng đứng.",
     "ui.drawing_section.title": "Hình cắt"
   },
@@ -91,8 +91,20 @@
     "ui.drawing_section.step_end": "单击终点。按住 Shift 保持水平或竖直。",
     "ui.drawing_section.step_half_end": "单击结束的位置。剖切线向剖视方向的反侧转折。",
     "ui.drawing_section.step_side": "在线的一侧单击，剖视图放在该侧。",
-    "ui.drawing_section.step_start": "在视图上或其旁边单击剖切线的起点。",
+    "ui.drawing_section.step_start": "单击视图内或旁边的位置开始绘制剖切线。按住 Shift 键并单击已有直线即可使用其两个端点。",
     "ui.drawing_section.step_turn": "单击剖切线转折的位置。按住 Shift 保持水平或竖直。",
     "ui.drawing_section.title": "剖视图"
+  },
+  "uk": {
+    "ui.drawing_section.full": "Повний",
+    "ui.drawing_section.half": "Половинний",
+    "ui.drawing_section.kind": "Тип",
+    "ui.drawing_section.pick_view": "Почніть лінію розрізу на виді або поруч із ним",
+    "ui.drawing_section.step_end": "Клацніть, де вона закінчується. Shift утримує її горизонтально або вертикально.",
+    "ui.drawing_section.step_half_end": "Клацніть, де вона закінчується. Лінія повертає в бік, протилежний напрямку вигляду перерізу.",
+    "ui.drawing_section.step_side": "Клацніть з того боку лінії, де буде розміщено вид перерізу.",
+    "ui.drawing_section.step_start": "Клацніть на виді або поруч із ним там, де починається лінія розрізу.",
+    "ui.drawing_section.step_turn": "Клацніть, де лінія розрізу повертає. Shift утримує її горизонтально або вертикально.",
+    "ui.drawing_section.title": "Вид у розрізі"
   }
 }

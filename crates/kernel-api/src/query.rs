@@ -7,7 +7,8 @@
 use cad_values::Vec3;
 use solidcore_record::brep::{Brep, Surface};
 
-use crate::Backend;
+use crate::body_values::PointClass;
+use crate::{Backend, KernelError};
 
 /// One stretch of an edge on a body's outline ([`Queries::query_outline_stretches`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +75,61 @@ pub trait TrimmedFace {
     fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>>;
 }
 
+/// A point of a face with the area of the face it stands for (the router's
+/// `Body::area_samples`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AreaSample {
+    /// The face, by its index in the body's faces.
+    pub face: usize,
+    /// The point, on the face's own surface inside its trims, in model coordinates (mm).
+    pub point: [f64; 3],
+    /// The area of the face it stands for (mm²), by the midpoint rule: a face's areas add up to
+    /// an estimate of its area, some percent off on a narrow face, not to its exact area. 0 for a
+    /// point of the face's trims, read so that the edges and vertices are too.
+    pub area: f64,
+}
+
+/// Points on every face of a body, each with the area it stands for (the router's
+/// `Body::area_samples`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AreaSamples {
+    /// The spacing the points were placed at (mm): the one asked for, or coarser, to keep to
+    /// about as many points with an area as asked for at most (the points of the trims come on
+    /// top).
+    pub spacing: f64,
+    /// The points, a part's face by face.
+    pub points: Vec<AreaSample>,
+    /// The faces that gave no point: the kernel could not open, cut or evaluate them.
+    pub unsampled: Vec<usize>,
+    /// Where the next part starts ([`AreaPart::from`]); `None` after the last one.
+    pub next: Option<AreaPlace>,
+}
+
+/// A place among the points of the router's `Body::area_samples`: a strip of a face, both by the
+/// kernel's own count, to hand back as it came ([`AreaPart::from`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AreaPlace {
+    /// The face.
+    pub face: usize,
+    /// The strip of the face.
+    pub strip: u32,
+}
+
+/// The part of a body's points the router's `Body::area_samples` gives in one call, so that a
+/// caller need not hold millions of them at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AreaPart {
+    /// Where it starts: at the start, or at the last part's [`AreaSamples::next`].
+    pub from: AreaPlace,
+    /// It ends soon after this many points (at least one).
+    pub about: usize,
+}
+
+impl AreaPart {
+    /// All the points in one part.
+    pub const ALL: AreaPart = AreaPart { from: AreaPlace { face: 0, strip: 0 }, about: usize::MAX };
+}
+
 /// Where a ray meets a face of a body (the router's `Body::face_hits_by_ray`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceHit {
@@ -83,6 +139,27 @@ pub struct FaceHit {
     pub point: [f64; 3],
     /// The distance from the ray's origin to the point, along the ray.
     pub distance: f64,
+    /// Whether the ray goes into the material there (`true`) or out of it: told only for a clear
+    /// crossing inside the face. `None` where the kernel doesn't tell it.
+    pub enters: Option<bool>,
+}
+
+/// One body asked many questions in a row, where each may depend on the last answer: where rays
+/// meet its faces and where points lie (the router's `Body::queries`). Each answer is the one the
+/// body's own call gives; a kernel keeps what a question sets up for the next. A question that
+/// fails leaves the others as they were.
+pub trait BodyQueries {
+    /// Every point where the ray from `origin` along `direction` meets a face, nearest first.
+    ///
+    /// # Errors
+    /// Those of the router's `Body::face_hits_by_ray`.
+    fn face_hits_by_ray(&mut self, origin: [f64; 3], direction: [f64; 3]) -> Result<Vec<FaceHit>, KernelError>;
+
+    /// Where `point` lies against the body.
+    ///
+    /// # Errors
+    /// Those of the router's `Body::classify_point`.
+    fn classify_point(&mut self, point: Vec3) -> Result<PointClass, KernelError>;
 }
 
 /// What a wall between two faces may be (the router's `Body::offset_walls`).
@@ -215,6 +292,19 @@ pub struct MembersClosest {
     pub to: [f64; 3],
 }
 
+/// A face of a body of several solids, against the faces of its other solids, on the exact geometry:
+/// two solids of one body that touch have faces that lie on each other, where a point names either.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TouchingFace {
+    /// A point inside the face where no face of another solid lies. `None` where one lies at every
+    /// point tried.
+    pub free: Option<[f64; 3]>,
+    /// A point inside the face: `free`, or else one where another solid's face lies.
+    pub point: Option<[f64; 3]>,
+    /// Whether a face of another solid lies on part of it or all of it.
+    pub touched: bool,
+}
+
 /// A query the kernel refuses, in its words: a view not a finite unit vector, a size not
 /// finite and positive, an edge or face it cannot read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -254,6 +344,9 @@ pub trait Queries: Backend {
     fn query_outline_stretches(&self, query: &Self::Query<'_>, view: Vec3, size: f64) -> Result<Vec<OutlineStretch>, QueryRefused>;
     /// How far `p` is from edge `e`.
     fn query_edge_distance(&self, query: &Self::Query<'_>, e: usize, p: Vec3, sag: f64) -> Option<f64>;
+    /// As [`Queries::query_edge_distance`], from `points`, the edge's own
+    /// [`Queries::query_edge_points`] taken once by a caller measuring many points from one edge.
+    fn query_edge_distance_from(&self, query: &Self::Query<'_>, e: usize, points: &[(f64, Vec3)], p: Vec3) -> Option<f64>;
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     fn query_face_uv(&self, query: &Self::Query<'_>, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]>;
     /// Face `f`'s unit normal at its parameters `uv`, out of the material.
@@ -278,6 +371,17 @@ pub trait Queries: Backend {
     /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
     /// meeting given is certain; the untested face could come before it.
     fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
+    /// Partial wall-segment answer; backends without certified enclosures retain uncertainty.
+    fn query_ray_known_in_segment(
+        &self,
+        query: &Self::Query<'_>,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.query_ray_known(query, o, d, accept, reach)
+    }
     /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
     /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
     fn query_closest_in_ball_known(
@@ -287,6 +391,10 @@ pub trait Queries: Backend {
         radius: f64,
         accept: f64,
     ) -> (Option<(f64, usize, Vec3)>, Vec<usize>);
+    /// Whether manifold edge `edge` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    fn query_sharp_edge_side(&self, query: &Self::Query<'_>, edge: usize, min_angle_rad: f64, accept: f64) -> Option<bool>;
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
     /// more than `min_angle_rad` radians.
     fn query_sharp_convex_edges(&self, query: &Self::Query<'_>, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])>;

@@ -1462,6 +1462,7 @@ mod tests {
     use super::*;
     use crate::curve::curve::p2::CciGlobalSolver;
     use crate::curve::hermite_curve::HermiteCurve;
+    use crate::geom::global_solver::sorted_adds;
     use crate::geom::solution_array::ObjectKind;
 
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1527,6 +1528,128 @@ mod tests {
         assert!((s.start.parameters[1] - 0.5).abs() < 1e-8);
         assert_eq!(s.objects[0], Some(Obj(0)));
         assert_eq!(s.objects[1], Some(Obj(1)));
+    }
+
+    /// A handle that names a curve, so that solutions are compared over its interval.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Crv(i64);
+
+    impl SolutionObject for Crv {
+        fn kind(&self) -> ObjectKind {
+            ObjectKind::Curve
+        }
+    }
+
+    /// A list long enough for chunks comes out of a solve whole and in order: the zigzag
+    /// through (i, 1, 0) for even i and (i, -1, 0) for odd i, its parameter x, crosses the
+    /// line y = 0 from x = 0 to 401 (parameter x / 401) halfway along each of its 401 spans.
+    #[test]
+    fn a_long_zigzag_crosses_a_line_once_on_each_span() {
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        let k = Kernel::default();
+        let spans = 401_u32;
+        let points: Vec<Vec3> = (0..=spans)
+            .map(|i| Vec3::new(f64::from(i), if i % 2 == 0 { 1.0 } else { -1.0 }, 0.0))
+            .collect();
+        let knots: Vec<f64> = (0..=spans).map(f64::from).collect();
+        let mut multiplicities = vec![1; knots.len()];
+        multiplicities[0] = 2;
+        multiplicities[spans as usize] = 2;
+        let a = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::PolylineForm,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::UniformKnots,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let length = f64::from(spans);
+        let b = hermite(
+            [0.0, 0.0, 0.0],
+            [length, 0.0, 0.0],
+            [length, 0.0, 0.0],
+            [length, 0.0, 0.0],
+        );
+        let ca = make_curve_cache(&k, &a, Some(Crv(0))).unwrap();
+        let cb = make_curve_cache(&k, &b, Some(Crv(1))).unwrap();
+        let mut gs = CciGlobalSolver::new(
+            ca.tree().unwrap(),
+            cb.tree().unwrap(),
+            a.natural_interval(),
+            b.natural_interval(),
+            false,
+            ProjectionType::Parallel,
+        )
+        .with_curves(&a, &b, &k);
+        let mut sols = SolutionArray::new();
+        let req = SolveRequest {
+            operation: SolverOperation::Intersect,
+            solution_requested: SolutionRequested::All,
+            tolerance_3d: 1e-6,
+            ..SolveRequest::default()
+        };
+        gs.solve_it(&req, &mut sols).unwrap();
+        assert_eq!(sols.len(), spans as usize);
+        for (i, s) in (0..spans).zip(sols.as_slice()) {
+            let x = f64::from(i) + 0.5;
+            assert!((s.start.parameters[0] - x).abs() < 1e-6, "{i}: {s:?}");
+            assert!((s.start.parameters[1] - x / length).abs() < 1e-6, "{i}");
+        }
+    }
+
+    /// Two curves with the interval [0, 1]: solutions 1e-3 apart, then each again within the
+    /// duplicate tolerance of 1e-4 of the interval and past it, are the flat list in chunks.
+    #[test]
+    fn a_chunked_curve_list_is_the_flat_one() {
+        let k = Kernel::default();
+        let (from, to) = ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let a = hermite(from, to, to, to);
+        let b = hermite(from, to, to, to);
+        let ca = make_curve_cache(&k, &a, Some(Crv(0))).unwrap();
+        let cb = make_curve_cache(&k, &b, Some(Crv(1))).unwrap();
+        let mut gs = CciGlobalSolver::new(
+            ca.tree().unwrap(),
+            cb.tree().unwrap(),
+            a.natural_interval(),
+            b.natural_interval(),
+            false,
+            ProjectionType::Parallel,
+        )
+        .with_curves(&a, &b, &k);
+        gs.base.operation = SolverOperation::Intersect;
+        gs.base.tolerance_3d = 1e-6;
+        let mut adds: Vec<Solution<Crv>> = (0..1000_u32)
+            .map(|i| {
+                let mut s = Solution::new();
+                s.solution_type = SolutionType::SingleValue;
+                s.num_variables = 2;
+                s.num_objects = 2;
+                s.objects[0] = Some(Crv(0));
+                s.objects[1] = Some(Crv(1));
+                s.start.parameters[0] = f64::from(i * 7 % 1000) / 1000.0;
+                s.start.parameters[1] = 0.5;
+                s
+            })
+            .collect();
+        for i in 0..adds.len() {
+            let mut near = adds[i];
+            near.start.parameters[0] += [-1.5e-4, -0.5e-4, 0.5e-4, 1.5e-4][i % 4];
+            adds.push(near);
+        }
+        let key = SortKey::ByAllParameters;
+        let (flat, _) = sorted_adds(&mut gs, false, &adds, key).unwrap();
+        let (chunked, _) = sorted_adds(&mut gs, true, &adds, key).unwrap();
+        // the 500 within the tolerance are dropped, the 500 past it kept
+        assert_eq!(flat.len(), 1500);
+        assert_eq!(chunked, flat);
     }
 
     #[test]
@@ -1689,6 +1812,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A plane a depth `g` below the farthest point of a circle of radius `r` crosses it at two
+    /// points `2 √(g (2r − g))` apart, however small a part of the circle lies between them
+    /// (tangency-labs/solidcraft#31834: at `r` 8000 and `g` 1e-4 they are 5.6e-5 of the
+    /// circle's interval apart, and one was lost). Both are kept where the circle is more than
+    /// the intersection tolerance (2e-5) off the plane a quarter of the way in, `3g / 4`; the
+    /// depths are also either side of the one where the two are 1e-4 of the interval apart.
+    /// The farthest point is at a knot (the plane's normal along the axis), inside a span (at
+    /// 45 degrees), and at the circle's closing point (square to the axis), where the two lie
+    /// either side of its ends and are kept at any depth. A plane under the tolerance keeps one
+    /// at a knot, as does one that touches the circle there or at its closing point.
+    /// So does one whose readings the rounding of a circle 3e9 from the origin could account for:
+    /// at `g` 1e-4 they are 7.5e-5 and 1e-4, and a point's bound there is 9e-5.
+    #[test]
+    fn a_plane_just_inside_a_large_circle_keeps_both_crossings() {
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let half = core::f64::consts::FRAC_1_SQRT_2;
+        let (knot, closing, span) = (Vec3::Z, Vec3::X, Vec3::new(half, 0.0, half));
+        // the points where the circle of a torus of radii `major` and `r` meets the plane
+        // square to `normal` a depth below the circle's farthest point along it
+        let crossings = |major: f64, r: f64, normal: Vec3, depth: f64| -> Vec<Point3> {
+            let frame = Axis2Placement::default();
+            let torus =
+                Torus::create_canonical(&k, &frame, major, r, TorusOptions::default(), None)
+                    .unwrap();
+            let circle = torus.base().gen_curve().unwrap();
+            let opts = PropertyAnalysisOptions::<Obj> {
+                property_value: Some(-(major * normal.x + r - depth)),
+                opt_vectors: &[normal],
+                ..PropertyAnalysisOptions::default()
+            };
+            let ivl = circle.natural_interval();
+            let plane = CurvePropertyType::PlaneIntersection;
+            let found = circle
+                .global_property_analysis(&k, &ivl, plane, 1e-5, &opts)
+                .unwrap()
+                .solutions;
+            let mut points: Vec<Point3> = Vec::new();
+            for s in found.as_slice() {
+                let p = circle
+                    .evaluate_point(&k, s.start.param(0).unwrap())
+                    .unwrap();
+                // (a contact at the closing point is found at both of the circle's ends)
+                if points.iter().all(|q| q.distance(p) > 1e-5) {
+                    points.push(p);
+                }
+            }
+            points
+        };
+        let mut wrong = Vec::new();
+        for (major, r, depths) in [
+            (30000.0, 8000.0, [2.8e-5, 1e-4, 3.1e-4, 3.4e-4]),
+            (3000.0, 1000.0, [2.8e-5, 3.9e-5, 4.2e-5, 1e-4]),
+            (3000.0, 400.0, [1.7e-5, 2e-5, 2.8e-5, 1e-4]),
+        ] {
+            let mut pairs = Vec::new();
+            for depth in depths {
+                pairs.extend([(knot, depth), (closing, depth)]);
+                if depth > 2e-5 {
+                    pairs.push((span, depth));
+                }
+            }
+            pairs.push((closing, 1.2e-5));
+            for (normal, depth) in pairs {
+                let found = crossings(major, r, normal, depth);
+                let apart = 2.0 * (depth * (2.0 * r - depth)).sqrt();
+                let centre = Point3::new(major, 0.0, 0.0);
+                let off = |p: &Point3| ((*p - centre).dot(normal) - (r - depth)).abs();
+                let good = found.len() == 2
+                    && (found[0].distance(found[1]) - apart).abs() < 1e-5 * apart
+                    && found.iter().all(|p| off(p) < 1e-10);
+                if !good {
+                    wrong.push(format!("r {r} normal {normal:?} depth {depth}: {found:?}"));
+                }
+            }
+            for (normal, depth) in [(knot, 0.0), (knot, 1.2e-5), (closing, 0.0)] {
+                let found = crossings(major, r, normal, depth);
+                if found.len() != 1 {
+                    wrong.push(format!("r {r} normal {normal:?} depth {depth}: {found:?}"));
+                }
+            }
+        }
+        let far = crossings(3e9, 8000.0, knot, 1e-4);
+        if far.len() != 1 {
+            wrong.push(format!("3e9 from the origin: {far:?}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

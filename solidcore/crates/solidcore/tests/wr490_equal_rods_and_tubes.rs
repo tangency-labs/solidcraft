@@ -192,40 +192,23 @@ fn steel_026_tubes_join() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// The seams at which the coped joint fails. Seam 35 failed too (a body
-/// of volume -4592.38, not a manifold solid, check `SmTrimmingTools` tests 3 and 4, as
+/// The coped joint at every seam (check as in [`steel_026_tubes_join`]). Seam 35 failed (a
+/// body of volume -4592.38, not a manifold solid, check `SmTrimmingTools` tests 3 and 4, as
 /// the pinned C++ gives) until WR-751 (#2621): with `MergeIntoObject` splitting each edge
 /// where it passes nearest its point (all sixteen splits nearer, by up to 3.5e-7) it is a
 /// manifold solid within 1.2e-8 of the closed form, its check `SmBrep` test 12 as at the
-/// other seams.
-const COPED_FAILING: [f64; 1] = [90.0];
-
-/// The coped joint at the other seams (check as in [`steel_026_tubes_join`]).
+/// other seams. Seam 90 failed the same way, with either seam-line range, and the pinned
+/// C++ gives the same, until #35136: a run of the classification along an edge up to that
+/// edge's vertex, proved within the intersection tolerance of the edge, is no longer taken
+/// for a mislabel and joined across the vertex; it is a manifold solid of the closed form's
+/// volume.
 #[test]
 fn coped_tubes_join() {
     let mut failures = Vec::new();
-    for seam in SEAMS.into_iter().filter(|s| !COPED_FAILING.contains(s)) {
+    for seam in SEAMS {
         if let Some(w) = tubes(seam, true) {
             failures.push(format!("seam {seam}: {w}"));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
-}
-
-/// At seam 90 deg the last union of the coped joint gives a body of volume -4592.38 that
-/// is not a manifold solid (check: `SmTrimmingTools` tests 3 and 4, `AssertValid`
-/// skipped; before WR-751 `SmBrep` tests 8 and 12), with either seam-line range, and
-/// the pinned C++ gives the same: not WR-490's defect. Fails when it comes out right.
-#[test]
-fn coped_tubes_join_known_failing() {
-    let mut passing = Vec::new();
-    for seam in COPED_FAILING {
-        if tubes(seam, true).is_none() {
-            passing.push(format!("seam {seam}"));
-        }
-    }
-    assert!(
-        passing.is_empty(),
-        "passes, though listed as failing: {passing:#?}"
-    );
 }

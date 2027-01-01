@@ -1,7 +1,9 @@
 //! Contracts and result types for the surface analyses, the commands in
 //! `cmd/surface_analysis.rs`; the handlers validate domain ranges.
+use super::check::whole;
 use super::types::LengthExpr;
 use super::{AxisDir, Point3, present};
+use cad_values::Vec3;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,11 +34,71 @@ pub struct AnalysisState {
     pub active: Option<String>,
 }
 
+/// What Zebra's stripes follow.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZebraPattern {
+    /// Light bars reflected to the viewer: the stripes move over the model as the view turns.
+    #[default]
+    Reflection,
+    /// Equal angles between the surface and the `light`: the stripes stay where they are on the
+    /// model as the view turns.
+    Isophote,
+}
+
+impl ZebraPattern {
+    /// Whether this is the default, which replies leave out.
+    pub(crate) fn is_reflection(&self) -> bool {
+        *self == ZebraPattern::Reflection
+    }
+}
+
+/// The light of Zebra's isophotes.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZebraLight {
+    /// The way to the light: X, Y, Z or a nonzero direction. A reply gives it normalised.
+    #[serde(deserialize_with = "light_direction")]
+    #[schemars(with = "AxisDir")]
+    pub direction: [f64; 3],
+}
+
+impl ZebraLight {
+    /// The pattern and light a Zebra Analysis shows, as replies give them.
+    pub(crate) fn shown(light: Option<Vec3>) -> (ZebraPattern, Option<ZebraLight>) {
+        let pattern = if light.is_some() { ZebraPattern::Isophote } else { ZebraPattern::Reflection };
+        (pattern, light.map(|direction| ZebraLight { direction: direction.into() }))
+    }
+}
+
+/// A light's direction, normalised.
+fn light_direction<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f64; 3], D::Error> {
+    let direction = crate::cmd::axis_dir_form(&Value::deserialize(d)?);
+    direction.map(Into::into).map_err(|_| serde::de::Error::custom(whole("`light.direction` must be X, Y, Z or a non-zero [x, y, z]")))
+}
+
+/// The light, given as an object: a bare direction is refused by name, not read as the fields of
+/// a light in their order.
+fn light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ZebraLight>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        light @ Value::Object(_) => serde_json::from_value(light).map(Some).map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom("must be an object, such as {\"direction\": [0, 0, 1]}")),
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ZebraParams {
     /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
+    /// Isophotes: from facing the light to facing away from it.
+    #[schemars(range(min = 1.0, max = 200.0))]
     pub stripes: Option<f64>,
+    /// What the stripes follow. Default `reflection`.
+    pub pattern: Option<ZebraPattern>,
+    /// The light, for `pattern: isophote` only. Default +Z.
+    #[serde(default, deserialize_with = "light")]
+    pub light: Option<ZebraLight>,
     pub clear: Option<bool>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -177,6 +239,12 @@ pub struct ThicknessParams {
     /// length unit, or an expression; 0 or more and less than 1e6 mm). Default 0.
     #[serde(default)]
     pub edge_margin: Option<LengthExpr>,
+    /// List the thin places: at most this many per body (1 to 256), one for each face that has
+    /// points thinner than `min`, the thinnest first, in `thin_places`. Default: none listed
+    /// (only the thinnest place and the counts).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 256))]
+    pub places: Option<u64>,
     pub clear: Option<bool>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -228,6 +296,11 @@ pub struct ContinuityParams {
 pub enum Analysis {
     Zebra {
         stripes: f64,
+        /// Left out for the reflection.
+        #[serde(default, skip_serializing_if = "ZebraPattern::is_reflection")]
+        pattern: ZebraPattern,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        light: Option<ZebraLight>,
     },
     Draft {
         pull: [f64; 3],
@@ -274,6 +347,22 @@ pub struct ThicknessPlace {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub center: Option<[f64; 3]>,
 }
+/// The thinnest point of one face that has points thinner than `min`.
+#[derive(Serialize, JsonSchema)]
+pub struct ThinPlace {
+    /// The face's name, as `body_topology` gives it (it starts with the feature that made the
+    /// face). Absent when the body names no such face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face_name: Option<String>,
+    /// The body face the point is on.
+    pub face: usize,
+    /// The thickness there (mm).
+    pub thickness: f64,
+    /// The point on the body's surface, in world coordinates (mm).
+    pub point: [f64; 3],
+    /// How many points measured on this face are thinner than `min`.
+    pub points: usize,
+}
 /// An extreme thickness place across all measured bodies.
 #[derive(Serialize, JsonSchema)]
 pub struct BodyPlace {
@@ -292,7 +381,7 @@ pub struct BodyPlace {
 #[derive(Serialize, JsonSchema)]
 pub struct BodyThickness {
     pub body: String,
-    /// Points measured: positions of the body's display mesh, spread over every face.
+    /// Points measured: positions of the body's display mesh, spread over its faces.
     pub measured: usize,
     /// Points that could not be measured.
     pub unmeasured: usize,
@@ -311,15 +400,29 @@ pub struct BodyThickness {
     pub thinnest: Option<ThicknessPlace>,
     /// The thickest of the points measured.
     pub thickest: Option<ThicknessPlace>,
-    /// How many of the points measured are thinner than `min`.
-    pub below_min: usize,
-    /// How many of the points measured are thicker than `max`, when there is one.
+    /// How many of the points measured are thinner than `min`, or `null` when none were measured.
+    pub below_min: Option<usize>,
+    /// With `places`: where they are, one entry for each face that has such points, thinnest
+    /// first (cut at `places`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thin_places: Vec<ThinPlace>,
+    /// How many of the points measured are thicker than `max`, when there is one, or `null` when
+    /// `max` is set and none were measured.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub above_max: Option<usize>,
+    pub above_max: Option<Option<usize>>,
 }
 /// What `inspect.thickness` returns.
 #[derive(Serialize, JsonSchema)]
 pub struct ThicknessResult {
+    /// Whether every shown body was checked at every point the analysis has on it. False: a wall
+    /// thinner than `min` may be there with `below_min` 0, so the reply is no pass (#36377);
+    /// `incomplete` says what was not checked. Left out when the analysis is turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+    /// What was not checked, one sentence for each reason with its bodies' names, when `complete`
+    /// is false.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
     pub analysis: Option<Analysis>,
     /// Which measurement method produced these numbers (`ray` or `ball`).
     pub method: crate::ThicknessMethod,
@@ -344,13 +447,13 @@ pub struct ThicknessResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct Metric {
     pub value: f64,
     pub at: [f64; 3],
     pub edge_fraction: f64,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Smooth,
@@ -358,7 +461,7 @@ pub enum Verdict {
     Sharp,
     Gap,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct EdgeReport {
     pub edge: usize,
     pub length_mm: f64,
@@ -372,6 +475,21 @@ pub struct EdgeReport {
     /// not meet.
     pub order: Option<String>,
     pub verdict: Verdict,
+}
+impl EdgeReport {
+    /// Moves every place in the report by `placed`.
+    pub(crate) fn place(&mut self, placed: impl Fn(cad_values::Vec3) -> cad_values::Vec3) {
+        for metric in [
+            &mut self.gap_mm,
+            &mut self.normal_angle_deg,
+            &mut self.curvature_jump_per_mm,
+            &mut self.curvature_change_jump_per_mm2,
+            &mut self.curvature_change_rate_jump_per_mm3,
+        ] {
+            let at = placed(metric.at.into());
+            metric.at = [at.x, at.y, at.z];
+        }
+    }
 }
 #[derive(Serialize, JsonSchema)]
 pub struct BodyReport {

@@ -1,9 +1,14 @@
 //! The band's room against closed forms: a box edge, a notch, a wedge closing to a point,
-//! faces closing at both ends, a leaning end, and a radius law refused where it runs out.
+//! faces closing at both ends, a leaning end, a radius law refused where it runs out, and a
+//! boundary edge with no hull ahead of the edge that limits the room, and a rational law's
+//! rounding bound.
 
 use super::*;
 use crate::boolean::api_brep::boolean_difference;
 use crate::curve::curve::Curve;
+use crate::geom::extent1d::Extent1d;
+use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+use crate::nurbs::math::CPoint;
 use crate::primitive::api_curves::create_line_segment;
 use crate::primitive::api_primitives::create_box;
 use crate::query::api_queries::edge_closest_point;
@@ -195,4 +200,142 @@ fn a_radius_law_is_refused_where_the_room_runs_out() {
     );
     let follows = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[15.0, 0.0], reversed).unwrap();
     law_fits_band(&k, &mut b, e, &stations, &follows).unwrap();
+}
+
+/// The box edge's top face with one of its side edges stripped of its curve, so it has no
+/// hull to bound the room by, read before the back edge 20 away: the side edge proves no
+/// room, and the back edge still caps it at 20 (#35677). Before, the edge with no hull ended
+/// the reading, and the room had no upper end.
+#[test]
+fn an_edge_with_no_hull_still_lets_the_next_edges_cap_the_room() {
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    let e = edge_at(&k, &b, Point3::new(15.0, 0.0, 10.0));
+    let side_edge = edge_at(&k, &b, Point3::new(0.0, 10.0, 10.0));
+    b.edge_mut(side_edge).unwrap().curve = None;
+    let band = EdgeBand::of(&k, &mut b, e).unwrap().unwrap();
+    let top = band
+        .sides
+        .iter()
+        .find(|s| s.others.contains(&side_edge))
+        .unwrap();
+    let mut others = top.others.clone();
+    others.retain(|&x| x != side_edge);
+    others.insert(0, side_edge);
+    let first = Side { t: top.t, others };
+    let (p, ep) = band.station(0.5);
+    let [lower, upper] = band.reach(&b, &first, p, ep).unwrap();
+    assert_eq!(lower, 0.0);
+    assert!((upper - 20.0).abs() < 1e-11 && upper >= 20.0, "{upper}");
+}
+
+/// The degree-1 law with Euclidean radii `radii` at weights `weights`, over [0, 1].
+fn rational_law(radii: [f64; 2], weights: [f64; 2]) -> BSplineCurve {
+    let cps = [
+        Point3::new(radii[0], 0.0, 0.0),
+        Point3::new(radii[1], 1.0, 0.0),
+    ];
+    BSplineCurve::create_canonical(&CanonicalData {
+        dim: 3,
+        degree: 1,
+        control_points: &cps,
+        form: BSplineCurveForm::Unspecified,
+        knot_multiplicities: &[2, 2],
+        knots: &[0.0, 1.0],
+        knot_type: KnotType::Unspecified,
+        weights: Some(&weights),
+        trim: None,
+    })
+    .unwrap()
+}
+
+/// `a + b` as a double-double (Knuth's two-sum).
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+/// `(1 - u) a + u b` for a dyadic `u` (so `1 - u` is exact), as a double-double: each product
+/// is split exactly by a fused multiply-add.
+fn dd_lerp(u: f64, a: f64, b: f64) -> (f64, f64) {
+    let (p, q) = ((1.0 - u) * a, u * b);
+    let (pe, qe) = ((1.0 - u).mul_add(a, -p), u.mul_add(b, -q));
+    let (s, e) = two_sum(p, q);
+    two_sum(s, e + pe + qe)
+}
+
+/// A rational law (radii 10 to 11, weights 0.001 to 0.003, the least weight a curve takes)
+/// evaluates off its exact radius by more than the polynomial bound `gamma max |x_h|` allows,
+/// the homogeneous radii being near 0.01 while the radius is near 10, and within [`rational_radius_error`] (#35677). The
+/// exact radius is the quotient of the homogeneous sums at each dyadic station, both summed
+/// exactly as double-doubles, the division's residual taken exactly by a fused multiply-add.
+#[test]
+fn a_rational_law_rounds_within_its_weighted_bound() {
+    let curve = rational_law([10.0, 11.0], [1e-3, 3e-3]);
+    let points = curve.control_points().unwrap();
+    let rounds = 2 * curve.degree().unwrap() + 2;
+    let bound = rational_radius_error(points, rounds).unwrap();
+    let polynomial = gamma(rounds) * points.iter().fold(0.0_f64, |m, c| m.max(c.x.abs()));
+    let mut worst = 0.0_f64;
+    for i in 0..=256 {
+        let u = f64::from(i) / 256.0;
+        let r = curve.evaluate_point(u).unwrap().x;
+        let (nh, nl) = dd_lerp(u, points[0].x, points[1].x);
+        let (dh, dl) = dd_lerp(u, points[0].w, points[1].w);
+        let q = nh / dh;
+        // num - q den, exactly to well below an ulp of q
+        let residual = q.mul_add(-dh, nh) + nl - q * dl;
+        let exact_off = residual / dh;
+        worst = worst.max(((r - q) - exact_off).abs());
+    }
+    assert!(worst <= bound, "{worst} > {bound}");
+    assert!(
+        worst > polynomial,
+        "{worst} <= {polynomial}: the case does not need the weights"
+    );
+}
+
+/// Control radii near the largest float over a small weight overflow the rounding bound:
+/// the law is refused, rather than every radius passing a check against an infinite
+/// allowance (#35677). A curve's weights lie within 0.001 to 100, so it takes radii this
+/// large to overflow; the points are given as they would come from the curve.
+#[test]
+fn a_rational_law_whose_bound_overflows_is_refused() {
+    let points = [
+        CPoint::new(f64::MAX / 2.0, 0.0, 0.0, 1e-3),
+        CPoint::new(1.0, 1.0, 0.0, 1.0),
+    ];
+    let err = rational_radius_error(&points, 4).unwrap_err();
+    assert!(matches!(err, SolidError::InvalidInput { .. }), "{err:?}");
+    // the same law at sane radii has a finite bound
+    let points = [
+        CPoint::new(1e-2, 0.0, 0.0, 1e-3),
+        CPoint::new(1.0, 1.0, 0.0, 1.0),
+    ];
+    assert!(rational_radius_error(&points, 4).unwrap().is_finite());
+}
+
+/// A constant radius at weights 0.001 and 0.002 (equal weights make a polynomial curve), three
+/// ulps above the room's upper end at the box edge's middle: the evaluation's rounding,
+/// bounded by the weights (about 2e-14 here), covers three ulps of 10, so the law is not
+/// proved to run out and passes; the polynomial bound `gamma max |x_h|` (about 1e-17, the
+/// homogeneous radii being a few thousandths of the radius) would refuse it (#35677).
+#[test]
+fn a_rational_law_within_its_rounding_of_the_room_is_not_refused() {
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    let e = edge_at(&k, &b, Point3::new(15.0, 0.0, 10.0));
+    let band = EdgeBand::of(&k, &mut b, e).unwrap().unwrap();
+    let upper = band.room_at(&b, 0.5).unwrap().upper;
+    let r = f64::from_bits(upper.to_bits() + 3);
+    let curve = rational_law([r, r], [1e-3, 2e-3]);
+    let points = curve.control_points().unwrap();
+    let rounds = 2 * curve.degree().unwrap() + 2;
+    let polynomial = gamma(rounds) * points.iter().fold(0.0_f64, |m, c| m.max(c.x.abs()));
+    let at = curve.evaluate_point(0.5).unwrap().x;
+    assert!(at - polynomial > upper, "{at} {polynomial} {upper}");
+    assert!(at - rational_radius_error(points, rounds).unwrap() <= upper);
+    let law = FilletLaw::bspline(curve, &Extent1d::from_raw(0.0, 1.0));
+    law_fits_band(&k, &mut b, e, &[0.5], &law).unwrap();
 }

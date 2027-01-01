@@ -35,7 +35,7 @@ These two editors use the shared workspace header without the old setup form,
 page switcher or pinned job footer. Explicit native-studio resource reviews remain
 in the library card, keeping Scene limited to orientation and readiness. The
 shared section_method component supplies method badges, with a gallery sample.
-New copy is in assets/locales/pending/render-shot-scene.json for en, ja, zh, de, ko.
+New copy is in assets/locales/en.json, ja.json, zh.json, de.json and ko.json.
 
 The Shot Target uses the shared number_fields row cells with equal widths. The
 Projection row uses the kit's base label column to leave room for both full

@@ -877,6 +877,104 @@ fn a_cone_stands_on_the_centre_of_a_round_edge() {
 }
 
 #[test]
+fn a_distance_without_a_unit_is_read_in_the_designs_unit() {
+    // #36809: in an inch design a plain 0.5 is 0.5 in, as the feature is built, not 0.5 mm. The
+    // face x = 30 of a step runs from z = 2 to z = 10, and one distance is from an edge of the
+    // plate's foot at z = 0: 0.25 in puts the hole at z = 6.35, on the face; 0.25 mm would not.
+    let step = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 2, "corner": [0, 0, 0], "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 50, "height": 8, "corner": [0, 0, 2], "operation": "join", "targets": ["P"]}));
+        run(&mut s, "document.units", json!({"units": "in"}));
+        s
+    };
+    let into_step = |side: Value, up: Value| {
+        json!({"position": [30, 25, 6], "diameter": "1 mm", "depth": "3 mm", "name": "H",
+            "references": [{"edge": [30, 50, 6], "distance": side}, {"edge": [50, 25, 0], "distance": up}]})
+    };
+    let drilled = |s: &Session, how: &str| {
+        let id = s.doc.find_feature("H").unwrap().id;
+        assert!(s.model.result(id).is_some_and(|r| r.error.is_none()), "{how}: {:?}", s.model.result(id).map(|r| &r.error));
+        let (position, _) = hole(s);
+        assert!(position.dist(Vec3::new(30.0, 37.3, 6.35)) < 1e-6, "{how}: the hole is placed at (30, 37.3, 6.35), not {position:?}");
+        assert!(!solid_at(s, Vec3::new(28.5, 37.3, 6.35)) && solid_at(s, Vec3::new(28.5, 38.3, 6.35)), "{how}: the bore is there");
+    };
+    for (side, up) in
+        [(json!("0.5 in"), json!("0.25")), (json!(0.5), json!(0.25)), (json!("0.5"), json!("0.25 in")), (json!("12.7 mm"), json!("=0.25"))]
+    {
+        let mut s = step();
+        run(&mut s, "solid.hole", into_step(side.clone(), up.clone()));
+        drilled(&s, &format!("{side}, {up}"));
+    }
+    // Edited later, the same: from 1 in and 0.2 in to 0.5 in and 0.25 in.
+    let mut s = step();
+    run(&mut s, "solid.hole", into_step(json!("1 in"), json!("0.2 in")));
+    run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": into_step(json!("0.5"), json!("0.25"))}));
+    drilled(&s, "redefined");
+    // And a plain distance past the face is refused as it is typed: 3 in, where 3 mm would fit.
+    let mut s = plate();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let before = s.doc.features.len();
+    for (command, mut params) in [
+        ("solid.hole", referenced(json!([{"edge": [0, 20, 10], "distance": "3"}]))),
+        ("solid.cylinder", standing(json!([{"edge": [0, 20, 10], "distance": "3"}]))),
+        ("solid.cone", standing_cone(json!([{"edge": [0, 20, 10], "distance": "3"}]))),
+    ] {
+        in_mm(&mut params);
+        match s.execute(command, &params) {
+            Err(e) => assert!(e.to_string().contains("off its face"), "{command}: {e}"),
+            Ok(r) => panic!("{command} takes 3 in on a 50 mm plate: {r}"),
+        }
+        assert_eq!(s.doc.features.len(), before, "{command} adds nothing");
+    }
+}
+
+/// The sizes of a hole's, a cylinder's or a cone's parameters, given as bare numbers, in mm.
+fn in_mm(params: &mut Value) {
+    for key in ["diameter", "depth", "radius", "top_radius", "height"] {
+        if let Some(v) = params.get_mut(key) {
+            *v = json!(format!("{v} mm"));
+        }
+    }
+}
+
+#[test]
+fn what_stands_on_references_keeps_the_place_a_plain_number_gives_it() {
+    // #36809: the base a cylinder or a cone keeps, and a hole's position, are where the feature is
+    // built in an inch design: on the plate, 1 in and 0.5 in from its edges; on the boss, 0.1 in
+    // along X and 0.1 in back along Y from the centre of its top edge (20, 15).
+    let number = |e: &solidcraft_doc::Expr| e.to_string().parse::<f64>().unwrap();
+    let edges = json!([{"edge": [0, 20, 10], "distance": 1}, {"edge": [25, 0, 10], "distance": "0.5"}]);
+    let circle = json!([{"circle": [28, 15, 15], "offset": ["0.1", -0.1]}]);
+    let near = |p: Vec3, q: Vec3| assert!(p.dist(q) < 1e-6, "at {q:?}, not {p:?}");
+    for (mut s, references, picked, at) in
+        [(plate(), edges, [30, 25, 10], Vec3::new(25.4, 12.7, 10.0)), (plate_with_boss(), circle, [21, 16, 15], Vec3::new(22.54, 12.46, 15.0))]
+    {
+        run(&mut s, "document.units", json!({"units": "in"}));
+        let mut place = |command: &str, mut params: Value, key: &str| {
+            in_mm(&mut params);
+            params[key] = json!(picked);
+            run(&mut s, command, params);
+            let id = s.doc.features.last().unwrap().id;
+            assert!(s.model.result(id).is_some_and(|r| r.error.is_none()), "{command}: {:?}", s.model.result(id).map(|r| &r.error));
+            let placed = match command {
+                "solid.hole" => hole(&s).0,
+                "solid.cylinder" => Vec3::from(cylinder(&s).0.each_ref().map(number)),
+                _ => Vec3::from(cone(&s).0.each_ref().map(number)),
+            };
+            near(placed, at);
+            // Built there: a hole leaves its axis empty below the face, the others stand on it.
+            assert_eq!(solid_at(&s, at - Vec3::Z), command != "solid.hole", "{command} below the face");
+            assert_eq!(solid_at(&s, at + Vec3::Z), command != "solid.hole", "{command} above the face");
+            run(&mut s, "edit.undo", json!({}));
+        };
+        place("solid.hole", referenced(references.clone()), "position");
+        place("solid.cylinder", standing(references.clone()), "base");
+        place("solid.cone", standing_cone(references), "base");
+    }
+}
+
+#[test]
 fn a_bad_cone_reference_is_refused() {
     let mut s = plate();
     let before = s.doc.features.len();

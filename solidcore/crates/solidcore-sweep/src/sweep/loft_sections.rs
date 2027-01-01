@@ -19,6 +19,7 @@
 //! | [`open`]                   | (none; SolidCraft's open sections) |
 //! | [`points`]                 | (none) |
 //! | [`runs`]                   | (none) |
+//! | [`loft_row_params`]        | (none) |
 //!
 //! **Winding.** Each section winds the way the section before it does about the normal they
 //! share (its plane's normal, turned over where it faces back from the one before, as
@@ -156,6 +157,55 @@ pub struct LoftSection {
     pub segs: Vec<Seg2>,
 }
 
+/// Where each row of a loft to a point lies along it (#15860): `rows` are the rows, each given
+/// by points on it (its pieces' starts), and `apex` the point past the last. Each row is placed
+/// at its centre (the mean of its points), and the rows and the apex are spaced by the straight
+/// distances between those centres, divided by their sum: 0 at the first row, exactly 1 at the
+/// apex. On a cone or pyramid through the apex, rows spaced by distance keep each skinned wall on
+/// its straight generator, so sections on one cone loft into that cone, not a bulged wall.
+/// `None` for no row, an empty row, or centres and apex not strictly apart in order (a zero or
+/// non-finite length), also once divided by the sum: two lengths that differ only in their last
+/// bits can round to one parameter (#34991 review).
+#[must_use]
+pub fn loft_row_params(rows: &[Vec<Vec3>], apex: Vec3) -> Option<Vec<f64>> {
+    let mut stops = Vec::new();
+    for row in rows {
+        let n = row.len() as f64;
+        // summed about the row's first point, not the origin: far from the origin a sum of world
+        // coordinates rounds the centre off by far more than the rows' spacing (#34991 review)
+        // (an empty row has no first point: `None`)
+        let &base = row.first()?;
+        let sum = row
+            .iter()
+            .fold(Vec3::new(0.0, 0.0, 0.0), |s, p| s + (*p - base));
+        stops.push(base + sum * (1.0 / n));
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    stops.push(apex);
+    let mut along = vec![0.0];
+    let mut total = 0.0;
+    for pair in stops.windows(2) {
+        let &[a, b] = pair else { continue };
+        total += (b - a).length();
+        along.push(total);
+    }
+    if !(total.is_finite() && total > 0.0)
+        || along.windows(2).any(|w| !matches!(w, [a, b] if a < b))
+    {
+        return None;
+    }
+    let mut params: Vec<f64> = along.iter().map(|d| d / total).collect();
+    if let Some(last) = params.last_mut() {
+        *last = 1.0;
+    }
+    if params.windows(2).any(|w| !matches!(w, [a, b] if a < b)) {
+        return None;
+    }
+    Some(params)
+}
+
 /// Whether the last segment closes an already ordered chain at its first segment,
 /// in sketch coordinates. This does not check the interior joins.
 #[must_use]
@@ -282,35 +332,6 @@ fn cross3(a: Vec3, b: Vec3) -> Vec3 {
         a.z * b.x - a.x * b.z,
         a.x * b.y - a.y * b.x,
     )
-}
-
-fn unit3(a: Vec3) -> Option<Vec3> {
-    let l = dot3(a, a).sqrt();
-    (l > 1e-300 && l.is_finite()).then(|| a * (1.0 / l))
-}
-
-/// A unit vector perpendicular to `n`.
-fn any_perp(n: Vec3) -> Vec3 {
-    let other = if n.x.abs() < 0.9 {
-        Vec3::new(1.0, 0.0, 0.0)
-    } else {
-        Vec3::new(0.0, 1.0, 0.0)
-    };
-    unit3(cross3(n, other)).unwrap_or(Vec3::new(1.0, 0.0, 0.0))
-}
-
-/// `axis` (perpendicular to the unit normal `from`) carried onto the plane of the unit normal
-/// `to` by the least rotation taking `from` onto `to`.
-fn carried(axis: Vec3, from: Vec3, to: Vec3) -> Vec3 {
-    let k = cross3(from, to);
-    let (sin, cos) = (dot3(k, k).sqrt(), dot3(from, to));
-    let turned = match unit3(k) {
-        Some(k) if sin > 1e-12 => {
-            axis * cos + cross3(k, axis) * sin + k * (dot3(k, axis) * (1.0 - cos))
-        }
-        _ => axis,
-    };
-    unit3(turned - to * dot3(to, turned)).unwrap_or_else(|| any_perp(to))
 }
 
 // --- Segments ------------------------------------------------------------------------------
@@ -4012,7 +4033,7 @@ fn match_runs(
             before.is_some_and(|c| crate::geom::plane_height::faces_back(normal, c, pn, middle));
         before = Some(middle);
         let n = if back { pn * -1.0 } else { pn };
-        axis = carried(axis, normal, n);
+        axis = crate::geom::plane_height::carry_section_axis(axis, normal, n);
         normal = n;
         let side = cross3(n, axis);
         // A vertex is soft where its segment comes from the curve of the one before and carries
@@ -6671,7 +6692,7 @@ mod tests {
         let given = [at(0.0, first), at(40.0, second)];
         let point = |piece, fraction| SectionPoint { piece, fraction };
         let connectors = [vec![point(0, 0.5), point(0, 0.25)]];
-        let m = open::match_open_loft_sections(&given, &[], &connectors, 100).unwrap();
+        let m = open::match_open_loft_sections(&given, &[], &connectors, 100, false).unwrap();
         sound(&m.sections);
         // Three pieces each: [0, 30], [30, 60], [60, 100] and [0, 20], two halves of the rest.
         assert_eq!(m.sections[0].segs.len(), 3);
@@ -6702,7 +6723,7 @@ mod tests {
             piece: 0,
             fraction: 0.5,
         };
-        let paired = points::paired_points(&given, &[], &[], &[], 0, middle, 100)
+        let paired = points::paired_points(&given, &[], &[], &[], 0, middle, 100, true)
             .unwrap()
             .unwrap();
         assert_eq!(paired.len(), 2);

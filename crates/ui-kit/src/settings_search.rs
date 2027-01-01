@@ -548,16 +548,27 @@ pub fn hidden_response(ui: &mut Ui) -> Response {
     child.allocate_response(Vec2::ZERO, Sense::hover())
 }
 
-pub fn run_hidden<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+#[inline(never)]
+pub(crate) fn begin_hidden(ui: &mut Ui, salt: &str) -> Ui {
     with(ui, |state| state.hiding = state.hiding.saturating_add(1));
-    let mut child = ui.new_child(
+    ui.new_child(
         UiBuilder::new()
             .invisible()
             .id_salt(("prefs-search-hidden", salt))
             .max_rect(Rect::from_min_size(egui::pos2(0.0, -10_000.0), vec2(480.0, 800.0))),
-    );
-    let result = add(&mut child);
+    )
+}
+
+#[inline(never)]
+pub(crate) fn end_hidden(ui: &mut Ui) {
     with(ui, |state| state.hiding = state.hiding.saturating_sub(1));
+}
+
+#[inline]
+pub fn run_hidden<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut child = begin_hidden(ui, salt);
+    let result = add(&mut child);
+    end_hidden(ui);
     result
 }
 
@@ -588,7 +599,15 @@ fn text_matches(query: &str, text: &str) -> bool {
     setting_score(query, text) > 0
         || setting_score(&solidcraft_ui_text::bidi::visual(query), text) > 0
         || english_hit(query, text)
-        || keywords(text).iter().any(|word| setting_score(query, word) > 0)
+        || keywords(text).iter().any(|word| keyword_matches(query, word))
+}
+
+fn keyword_matches(query: &str, keyword: &str) -> bool {
+    // Keep "Box" searches for placed features from matching the end of "spinbox".
+    if keyword == "spinbox" {
+        return query.chars().count() >= 2 && keyword.starts_with(&fold(query));
+    }
+    setting_score(query, keyword) > 0
 }
 
 /// Prefix, the start of a word, or a run of at least three characters. Scattered letters are not
@@ -652,8 +671,38 @@ fn keywords(text: &str) -> &'static [&'static str] {
         return sketch;
     }
     match fold(text).as_str() {
+        "file size limits" => &["largest file to open"],
+        "file size limits: step and import" => &[
+            "largest file to open",
+            "largest file to open: step and import",
+            "import limit",
+            "import size",
+            "step limit",
+            "import memory limit",
+            "fcstd",
+            "freecad",
+        ],
+        "file size limits: design" => &["largest file to open", "largest file to open: design"],
         "design" => &["design defaults"],
-        "step values with arrows and wheel" => &["step values with the arrow keys and the wheel"],
+        "show arrow buttons in value fields" => &[
+            "use arrow buttons and up/down keys",
+            "pfeiltasten",
+            "step values with arrows and wheel",
+            "step values with the arrow keys and the wheel",
+            "spinbox",
+            "spinner",
+            "arrow keys",
+            "stepper",
+            "increment",
+            "decrement",
+            "number field",
+            "numeric input",
+            "arrows",
+            "pfeile",
+            "inkrement",
+            "zahlenfeld",
+        ],
+        "change values with the mouse wheel" => &["mausrad", "wheel stepping"],
         "show values beside their handles" => &["show values beside their handles in the view"],
         "files from unknown programs" => &["for files from unknown programs"],
         "origin visibility" => &["hide origin by default", "hide the origin folder in new designs"],
@@ -687,7 +736,14 @@ fn keywords(text: &str) -> &'static [&'static str] {
         "anti-aliasing" | "antialiasing" => &["antialiasing", "msaa"],
         "curved surfaces" => &["display quality"],
         "perspective" => &["perspective view"],
-        "quick measurement" => &["quick measurement in the view's corner"],
+        "quick measurement" => &[
+            "quick measurement in the view's corner",
+            "quickmeasure",
+            "measure on selection",
+            "edge length",
+            "selection measurements",
+            "automatic measurement",
+        ],
         "analysis" => &["show viewport analysis status"],
         "section" => &["show viewport section status"],
         "live details" => &["live viewport details"],
@@ -773,7 +829,7 @@ fn english_hit(query: &str, shown: &str) -> bool {
             lines.iter().any(|english| {
                 setting_score(query, english) > 0
                     || keywords(english).iter().any(|word| {
-                        setting_score(query, word) > 0
+                        keyword_matches(query, word)
                             // The old label of a renamed setting, as the language wrote it.
                             || translated.get(&word.to_lowercase()).is_some_and(|legacy| legacy.iter().any(|text| setting_score(query, text) > 0))
                     })
@@ -933,6 +989,27 @@ mod tests {
     /// Two pages of a host's settings window.
     const PAGE_LAYOUT: usize = 2;
     const PAGE_GRAPHICS: usize = 3;
+
+    #[test]
+    fn file_size_limits_keep_the_old_names_and_distinguish_the_import_field() {
+        let import = "File size limits: STEP and import";
+        let design = "File size limits: Design";
+        for query in ["size", "limit", "file", "largest file to open"] {
+            assert!(matches_text(query, &[import]) && matches_text(query, &[design]), "{query}");
+        }
+        for query in ["STEP", "import", "import limit", "memory limit", "largest file to open: step", "FCStd"] {
+            assert!(matches_text(query, &[import]) && !matches_text(query, &[design]), "{query}");
+        }
+        assert!(matches_text("largest file to open: design", &[design]));
+    }
+
+    #[test]
+    fn spinbox_alias_matches_prefixes_but_not_box() {
+        let labels = &["Show arrow buttons in value fields"];
+        assert!(matches_text("Spinb", labels));
+        assert!(matches_text("Spinbox", labels));
+        assert!(!matches_text("Box", labels));
+    }
 
     /// A renamed setting is still found by its old label in the user's language, not only in English.
     #[test]

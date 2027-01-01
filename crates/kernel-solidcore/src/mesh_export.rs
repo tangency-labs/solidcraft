@@ -39,6 +39,7 @@ pub(crate) fn plan_stats(stats: solidcore_tess::PlanStats) -> api::PlanStats {
         unsampled_edges,
         over_tolerance,
         kept_strict,
+        kept_coarse,
         edges_capped,
         averaged_poles,
         unshaped,
@@ -52,6 +53,7 @@ pub(crate) fn plan_stats(stats: solidcore_tess::PlanStats) -> api::PlanStats {
         unsampled_edges: unsampled_edges.into_iter().map(refused_edge).collect(),
         over_tolerance: over_tolerance.into_iter().map(over).collect(),
         kept_strict: kept_strict.into_iter().map(refused_edge).collect(),
+        kept_coarse: kept_coarse.into_iter().map(refused_edge).collect(),
         edges_capped: edges_capped.into_iter().map(capped).collect(),
         averaged_poles: averaged_poles.into_iter().map(pole).collect(),
         unshaped: unshaped.into_iter().map(short).collect(),
@@ -145,6 +147,7 @@ mod tests {
                 caps: vec![solidcore_tess::Cap::GridThinned { asked: [9, 10], kept: [11, 12] }, solidcore_tess::Cap::Refine],
             }],
             kept_strict: vec![solidcore_tess::RefusedEdge { edge: 13, reason: "d".into() }],
+            kept_coarse: vec![solidcore_tess::RefusedEdge { edge: 17, reason: "f".into() }],
             edges_capped: vec![solidcore_tess::CappedEdge {
                 edge: 14,
                 cap: solidcore_tess::EdgeCap::Depth,
@@ -184,6 +187,7 @@ mod tests {
             }]
         );
         assert_eq!(api.kept_strict, vec![api::RefusedEdge { edge: 13, reason: "d".into() }]);
+        assert_eq!(api.kept_coarse, vec![api::RefusedEdge { edge: 17, reason: "f".into() }]);
         assert_eq!(api.edges_capped, vec![api::CappedEdge { edge: 14, cap: api::EdgeCap::Depth, sag: 1.5, excess: 2.5, tol: 0.125, within: true }]);
         assert_eq!(
             api.averaged_poles,

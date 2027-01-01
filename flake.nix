@@ -114,6 +114,8 @@
 
           cargoLock = {
             lockFile = ./Cargo.lock;
+            # Covers all crates from the temporary wgpu backport in Cargo.toml.
+            outputHashes."wgpu-30.0.2" = "sha256-6C19DOejqQvIhuKFehblBBVo+02JQX7d9ZpmhaSP0AM=";
           };
 
           # The CLI draws the same packaging icons as the other Linux distributions.

@@ -11,7 +11,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 use solidcraft_doc::drawing::centre_circle::{CentreCircle, MAX_CIRCLE_HOLES, MIN_CIRCLE_HOLES, names_a_hole_twice};
-use solidcraft_doc::drawing::centre_line::CentreLine;
+use solidcraft_doc::drawing::centre_line::{CentreLine, LineEnds};
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{CornerPick, Reference, Status};
 use solidcraft_doc::ids;
@@ -32,14 +32,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<CircleResult>)
-        .params("view: saved view id; holes: 3 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: how far each radial line runs past its hole on paper. The hole centres must lie on one circle within the bodies' tolerance: never a best fit. The view must draw the parts and show the assembled design. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); holes: 3 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: how far each radial line runs past its hole on paper; from_centre: true starts each radial line at the circle's centre, out through its hole (default false: across the hole alone). The hole centres must lie on one circle within the bodies' tolerance: never a best fit. The view must draw the parts and show the assembled design. One undo step."),
     CommandSpec::new(EDIT, "Edit Center Circle", crate::checked!("drawing.center_circle.edit", edit))
         .icon("edit")
         .in_drawing()
         .doc_only()
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<ChangeResult>)
-        .params("circle: id; overshoot_mm: how far each radial line runs past its hole on paper. One undo step if changed."),
+        .params("circle: id; overshoot_mm: how far each radial line runs past its hole on paper; from_centre: whether each radial line starts at the circle's centre. Give one or both; what is left out stays. One undo step if changed."),
     CommandSpec::new(INSPECT, "Inspect Center Circle", crate::checked!("drawing.center_circle.inspect", inspect))
         .icon("inspect")
         .in_drawing()
@@ -59,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<MadeResult>)
-        .params("view: saved view id; holes: 1 to 1024 rim edge picks, each a circle seen face-on; overshoot_mm: on paper, how far each centre mark and radial line runs past its hole's rim, and a centre line past each hole's centre (its mark's arm already reaches past the rim) → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); holes: 1 to 1024 face-on rim picks (one or two picks may also be open model arcs seen obliquely); overshoot_mm: on paper, how far each centre mark and radial line runs past its hole's rim, and a centre line past each hole's centre (its mark's arm already reaches past the rim); from_centre: true starts a pitch circle's radial lines at its centre (default false; no effect on one or two holes) → made (mark, line or circle) and the new ids. One hole makes a centre mark; two make a mark on each and a centre line between them; three or more make a pitch circle, as drawing.center_circle.add does. One undo step."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -117,7 +117,7 @@ impl Made {
 fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<Made> {
     let circle = request.holes.len() >= MIN_CIRCLE_HOLES;
     let record = s.drawing(cmd)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, cmd)?;
     record.view(view).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, if circle { "centre circles" } else { "centre marks" }, cmd)?;
     let holes = request
@@ -144,18 +144,18 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
     let mut made = Made::default();
     if circle {
         let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-        made.circles.push(Arc::new(CentreCircle { id, view, holes, overshoot_mm }));
+        made.circles.push(Arc::new(CentreCircle { id, view, holes, overshoot_mm, from_centre: request.from_centre }));
         probe.add_centre_circles(made.circles.clone());
     } else {
         for edge in holes {
             let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-            let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm, end_overshoot_mm: None });
+            let mark = Arc::new(CentreMark { id, view, edge, overshoot_mm, end_overshoot_mm: None, along: None });
             probe.add_centre_marks([mark.clone()]);
             made.marks.push(mark);
         }
         if let Some((a, b)) = centres {
             let id = probe.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-            made.lines.push(Arc::new(CentreLine { id, view, a, b, overshoot_mm, end_overshoot_mm: None }));
+            made.lines.push(Arc::new(CentreLine { id, view, runs: LineEnds::Points { a, b }, overshoot_mm, end_overshoot_mm: None }));
             probe.add_centre_lines(made.lines.clone());
         }
     }
@@ -181,6 +181,9 @@ fn add_through_holes(s: &mut Session, cmd: &str, request: &AddParams) -> Result<
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let request: EditParams = crate::schema::read(EDIT, p)?;
+    if request.overshoot_mm.is_none() && request.from_centre.is_none() {
+        return Err(bad(EDIT, "give overshoot_mm, from_centre or both"));
+    }
     let id = request.circle.0;
     let record = s.drawing(EDIT)?;
     let view = record.centre_circle(id).ok_or_else(|| bad(EDIT, format!("no centre circle {}", ids::encode(id))))?.view;
@@ -188,11 +191,16 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = s.edit_drawing(EDIT, |d| {
         let index = d.centre_circle_index(id).ok_or_else(|| bad(EDIT, format!("no centre circle {}", ids::encode(id))))?;
         let circle = d.centre_circles.get_mut(index).map(Arc::make_mut).ok_or_else(|| bad(EDIT, "centre circle no longer exists"))?;
-        if circle.overshoot_mm == request.overshoot_mm {
-            return Ok(Vec::new());
+        let mut changed = Vec::new();
+        if let Some(overshoot_mm) = request.overshoot_mm.filter(|mm| *mm != circle.overshoot_mm) {
+            circle.overshoot_mm = overshoot_mm;
+            changed.push("overshoot_mm".into());
         }
-        circle.overshoot_mm = request.overshoot_mm;
-        Ok(vec!["overshoot_mm".into()])
+        if let Some(from_centre) = request.from_centre.filter(|from| *from != circle.from_centre) {
+            circle.from_centre = from_centre;
+            changed.push("from_centre".into());
+        }
+        Ok(changed)
     })?;
     change_reply(id, changed)
 }

@@ -64,9 +64,27 @@ pub fn mixed_color_field(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f6
     response
 }
 
+/// The same picker drawn as a sample of a [`super::centred_swatch_grid`]: the colour of the
+/// user's own beside the listed ones, ringed as they are when it is the one in use.
+pub fn color_field_swatch(ui: &mut Ui, rgb: &mut [u8; 3], selected: bool, tip: &str) -> Response {
+    let t = Tokens::get();
+    let side = t.control_height + t.space_6;
+    let (allocation, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    let rect = allocation.shrink(t.space_2);
+    if selected {
+        ui.painter().rect_stroke(allocation, t.radius_lg, egui::Stroke::new(t.space_2, t.form_primary), egui::StrokeKind::Inside);
+    }
+    let color = solidcraft_theme::srgb(rgb.map(|c| f32::from(c) / 255.0));
+    ui.painter().rect(rect, t.control_radius, color, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
+    // a plus tells it from a listed colour, in the theme's ink that reads on it
+    let ink = super::layout::ink_on(&t, color, t.form_ink, 3.0);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(t.font_subtitle), ink);
+    color_popup(ui, response, rgb, None, false).backing_on_hover_text(tip)
+}
+
 fn color_field_inner(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f64>, mixed: bool) -> Response {
     let t = Tokens::get();
-    let (rect, mut response) = ui.allocate_exact_size(vec2(t.control_height + t.space_6, t.control_height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(t.control_height + t.space_6, t.control_height), Sense::click());
     ui.painter().rect(
         rect,
         t.control_radius,
@@ -74,6 +92,13 @@ fn color_field_inner(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f64>, 
         t.control_border_stroke(t.control_border),
         egui::StrokeKind::Inside,
     );
+    let response = color_popup(ui, response, rgb, opacity, mixed);
+    if ui.style().explanation_tooltips { response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.edit")) } else { response }
+}
+
+/// The picker's popover, opened by a click on `response`.
+fn color_popup(ui: &mut Ui, mut response: Response, rgb: &mut [u8; 3], opacity: Option<&mut f64>, mixed: bool) -> Response {
+    let t = Tokens::get();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, ui.is_enabled(), solidcraft_ui_text::tr_by_id("color.edit")));
     publish(&format!("dialog:color:{}", label(ui)), &response);
     let mut edited = false;
@@ -99,8 +124,7 @@ fn color_field_inner(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f64>, 
     if edited {
         response.mark_changed();
     }
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if ui.style().explanation_tooltips { response.backing_on_hover_text(solidcraft_ui_text::tr_by_id("color.edit")) } else { response }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A wheel button for an opaque picker with a single copyable hex field.

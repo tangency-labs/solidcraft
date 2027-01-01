@@ -1,0 +1,44 @@
+{
+  "en": {
+    "ui.agent_tool.capture_views": "Capture multiple standard views",
+    "ui.agent_tool.conjure_mode": "Switch to Conjure mode",
+    "ui.agent_tool.cross_section": "Inspect a cross-section view",
+    "ui.agent_tool.finalize_part": "Validate and export a finished part"
+  },
+  "ar": {
+    "ui.agent_tool.capture_views": "التقاط عدة عروض قياسية",
+    "ui.agent_tool.conjure_mode": "التبديل إلى وضع Conjure",
+    "ui.agent_tool.cross_section": "فحص عرض المقطع العرضي",
+    "ui.agent_tool.finalize_part": "التحقق من القطعة المكتملة وتصديرها"
+  },
+  "he": {
+    "ui.agent_tool.capture_views": "לכידת מספר תצוגות תקניות",
+    "ui.agent_tool.conjure_mode": "מעבר למצב Conjure",
+    "ui.agent_tool.cross_section": "בדיקת תצוגת חתך",
+    "ui.agent_tool.finalize_part": "אימות וייצוא של חלק מוגמר"
+  },
+  "ja": {
+    "ui.agent_tool.capture_views": "複数の標準ビューをキャプチャ",
+    "ui.agent_tool.conjure_mode": "Conjure モードに切り替え",
+    "ui.agent_tool.cross_section": "断面ビューを確認",
+    "ui.agent_tool.finalize_part": "完成したパーツを検証してエクスポート"
+  },
+  "vi": {
+    "ui.agent_tool.capture_views": "Chụp nhiều góc nhìn tiêu chuẩn",
+    "ui.agent_tool.conjure_mode": "Chuyển sang chế độ Conjure",
+    "ui.agent_tool.cross_section": "Kiểm tra mặt cắt",
+    "ui.agent_tool.finalize_part": "Xác thực và xuất chi tiết hoàn chỉnh"
+  },
+  "zh": {
+    "ui.agent_tool.capture_views": "捕获多个标准视图",
+    "ui.agent_tool.conjure_mode": "切换到 Conjure 模式",
+    "ui.agent_tool.cross_section": "检查剖面视图",
+    "ui.agent_tool.finalize_part": "验证并导出完成的零件"
+  },
+  "de": {
+    "ui.agent_tool.capture_views": "Mehrere Standardansichten aufnehmen",
+    "ui.agent_tool.conjure_mode": "In den Conjure-Modus wechseln",
+    "ui.agent_tool.cross_section": "Eine Schnittansicht prüfen",
+    "ui.agent_tool.finalize_part": "Ein fertiges Bauteil prüfen und exportieren"
+  }
+}

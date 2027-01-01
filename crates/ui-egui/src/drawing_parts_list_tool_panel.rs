@@ -36,8 +36,12 @@ pub(crate) struct ListFields<'a> {
     /// 0: the heading at the top; 1: at the bottom.
     pub(crate) heading: &'a mut usize,
     pub(crate) row_height: &'a mut String,
+    pub(crate) padding_horizontal: &'a mut String,
+    pub(crate) padding_vertical: &'a mut String,
     pub(crate) columns: Vec<ColumnFields<'a>>,
     pub(crate) hardware: &'a mut bool,
+    /// Set when Renumber is pressed: the caller numbers the list again.
+    pub(crate) renumber: &'a mut bool,
     /// Why the fields make no list, if they don't: OK and Apply wait, and the card says why.
     pub(crate) refused: Option<&'a str>,
 }
@@ -57,7 +61,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, title: &str, hint
 /// The card for a placed list: `list`'s fields, then Cancel, Apply and OK (D08). The answer: the
 /// button pressed, if any.
 pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list: ListFields<'_>) -> Option<ui_kit::Action> {
-    let ListFields { model, heading, row_height, columns, hardware, refused } = list;
+    let ListFields { model, heading, row_height, padding_horizontal, padding_vertical, columns, hardware, renumber, refused } = list;
     let actions = ToolActions { secondary: Some(SecondaryAction::ApplyAndContinue("Apply")), ..ToolActions::confirm(refused.is_none()) };
     // Each column's field ids and test handles, by the column's own name.
     let names: Vec<[String; 4]> = columns
@@ -73,8 +77,6 @@ pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list
         })
         .collect();
     let sides = [tr!("ui.top"), tr!("ui.bottom")];
-    // Renumber is shown, but off: its help says where it is.
-    let mut renumber = false;
     drawing_tool_panel::show(app, ctx, Card { key: CARD, command: COMMAND, title, actions }, |_, fields| {
         let mut rows = Vec::new();
         for (column, [shown, width, shown_at, width_at]) in columns.into_iter().zip(&names) {
@@ -95,9 +97,21 @@ pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list
         if let Some(why) = refused {
             list.push(Field::error_status("refused", why));
         }
-        let renumber_row =
-            Field::action("renumber", tr!("ui.drawing_panel.renumber"), false, &mut renumber).with_help(tr!("ui.drawing_parts_list.renumber"));
+        let renumber_row = Field::action("renumber", tr!("ui.drawing_panel.renumber"), true, renumber)
+            .with_help(tr!("ui.drawing_parts_list.renumber"))
+            .target("drawing:parts_list:renumber");
         list.push(Field::section("items", tr!("ui.drawing_panel.items"), true, vec![renumber_row]));
+        let padding = vec![
+            Field::expr("padding_horizontal", tr!("ui.drawing_panel.padding_horizontal"), padding_horizontal, "")
+                .with_help(tr!("ui.drawing_panel.padding_horizontal_help"))
+                .with_quantity(Quantity::Length)
+                .target("drawing:parts_list:padding_horizontal"),
+            Field::expr("padding_vertical", tr!("ui.drawing_panel.padding_vertical"), padding_vertical, "")
+                .with_help(tr!("ui.drawing_panel.padding_vertical_help"))
+                .with_quantity(Quantity::Length)
+                .target("drawing:parts_list:padding_vertical"),
+        ];
+        list.push(Field::section("padding", tr!("ui.drawing_panel.padding"), true, padding));
         fields.fields(list);
     })
 }

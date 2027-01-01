@@ -9,6 +9,8 @@ pub(super) struct StatusLine {
     navigation: NodeId,
     sketch: NodeId,
     feature: NodeId,
+    selection: NodeId,
+    component: NodeId,
 }
 
 impl StatusLine {
@@ -20,6 +22,8 @@ impl StatusLine {
             navigation: root.child("navigation")?,
             sketch: root.child("sketch")?,
             feature: root.child("feature")?,
+            selection: root.child("selection")?,
+            component: root.child("component")?,
             id,
         })
     }
@@ -87,6 +91,22 @@ impl Module<SolveApp> for StatusLine {
                 kind: NodeKind::StatusItem { label: message("operations.feature"), value: editing, severity: Severity::Info },
                 hints: Hints::default(),
             });
+        }
+        // What is selected in the view by kind; with nothing there, how many rows are picked in the Browser or the History.
+        let selection = status_bar::selection_summary(app).map(Text::User).or_else(|| {
+            let args = [("count".into(), Arg::Text(contents.selected.to_string()))].into();
+            (contents.selected > 0).then(|| Text::Msg { id: MessageId("status.selected".into()), args })
+        });
+        for (id, label, value) in
+            [(&self.selection, "ui.selection", selection), (&self.component, "ui.active_component", status_bar::active_component(app))]
+        {
+            if let Some(value) = value {
+                children.push(Node {
+                    id: id.clone(),
+                    kind: NodeKind::StatusItem { label: message(label), value, severity: Severity::Info },
+                    hints: Hints::default(),
+                });
+            }
         }
         Node {
             id: self.id.as_node_id().clone(),

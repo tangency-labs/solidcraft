@@ -1,0 +1,228 @@
+{
+  "id": "material-1-4462-duplex",
+  "look": "appearance-stainless-steel-brushed",
+  "card": {
+    "schema_version": 2,
+    "designation": "1.4462 (duplex)",
+    "family": "metal",
+    "description": "Outokumpu Forta DX 2205. Table 5: the values are EN 10088-2 / EN 10088-3 minimums unless marked otherwise. \"A80 initial length = 80 mm, A initial length = 5.65√S0 (A5)\". The card keeps the first printed product form, C (cold rolled coil), for the minimums.\nTable 8: \"Mechanical properties at 20 °C/68 °F, typical values\". Table 10: \"Values according to EN 10088-1\" (no basis word). Table 12: \"Typical values *)\"; its note says the values differ slightly from one duplex grade to another. The elasticity joins Table 10's E and Table 12's ν from the same datasheet.\nThe two maximum hardnesses are the ASTM A 240 values as the Euro Inox tables quote them.",
+    "designations": [
+      "1.4462",
+      "Forta DX 2205",
+      "UNS S32205",
+      "S31803"
+    ],
+    "sources": [
+      {
+        "id": "S8",
+        "title": "Outokumpu, \"Duplex stainless steels, Outokumpu Forta range datasheet\", 1008EN-US:11, June 2021",
+        "kind": "public_reference",
+        "license": "Facts cited from Outokumpu's public page; the page is not copied or redistributed.",
+        "reference": "https://images.insights.outokumpu.com/Web/OutokumpuOyj/{6c6b49c2-fb15-4948-86d7-20bb0e667bb4}_Outokumpu_Forta_Duplex_Datasheet.pdf"
+      },
+      {
+        "id": "NEW-5",
+        "title": "Euro Inox, \"Stainless Steel: Tables of Technical Properties\", Materials and Applications Series, Volume 5, Second Edition 2007, ISBN 978-2-87997-242-8",
+        "kind": "public_reference",
+        "license": "Facts cited from Euro Inox's public page; the page is not copied or redistributed.",
+        "reference": "https://www.edelstahl-rostfrei.de/fileadmin/user_upload/ISER/downloads/Tables_TechnicalProperties_EN.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7800
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; Table 10 \"Values according to EN 10088-1\"; no temperature printed for density"
+        }
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 200000000000,
+            "poisson_ratio": 0.3
+          }
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "E: Table 10, \"Modulus of elasticity at 20 °C\", basis not stated on the page; ν: Table 12 \"Typical values\", 20 °C column; the note says the values differ slightly from one duplex grade to another"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.000013,
+            0.000013,
+            0.000013
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20–100 °C"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            15,
+            15,
+            15
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at 20 °C"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 500
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Thermal capacity at 20 °C\""
+        }
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 500000000
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "EN 10088-2 minimum; Rp0.2; C (cold rolled coil)"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.2
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "A 20 and A80 20; C"
+        },
+        "basis": "minimum"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 690000000
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 8 typical values; Rp0.2; at 20 °C; C"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 880000000
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 8 typical values; at 20 °C; C"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.26
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "A80 (\"*) A80 initial length = 80 mm\"); Table 8; at 20 °C; C"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "rockwell_b",
+          "value": 101
+        },
+        "source_id": "S8",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "Table 8; at 20 °C; C; scale printed \"HRBW\""
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "rockwell_c",
+          "value": 31
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "heading \"Hardness HRB max / HB or HV max\"; note (33) \"Hardness (HRC) according to ASTM A 240 / A 240 M-05a\"; product form H; AT (solution annealed)"
+        },
+        "basis": "maximum"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 293
+        },
+        "source_id": "NEW-5",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "heading \"... HB or HV max\"; note (42) \"According to ASTM A 240 / A 240 M-05a\"; product form H; AT (solution annealed)"
+        },
+        "basis": "maximum"
+      }
+    ]
+  }
+}

@@ -90,6 +90,9 @@ pub struct PlanStats {
     pub over_tolerance: Vec<OverTolerance>,
     /// Edges whose coarser sampling failed and kept their nodes at the rules' own level.
     pub kept_strict: Vec<RefusedEdge>,
+    /// Edges of a narrow band whose finer sampling failed and kept their nodes at the rules' own
+    /// level, so their chords may cross the band.
+    pub kept_coarse: Vec<RefusedEdge>,
     /// Edges whose sampling stopped at a bound.
     pub edges_capped: Vec<CappedEdge>,
     /// Poles whose limit normal the kernel refused, meshed with an averaged display normal.

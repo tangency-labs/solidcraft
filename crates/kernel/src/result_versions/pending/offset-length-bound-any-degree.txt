@@ -1,1 +1,0 @@
-offset: Offset and Move Faces' put-back runs the fillet session, and a shell or draft may join bodies; both prove edge pieces and lengths with the faster certified length bound on cubic and rational spline edges
