@@ -5457,3 +5457,30 @@ fn rounds_as_deep_as_the_edge_at_their_corner_build_and_keep_their_names() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A shaft with the two perpendicular cuts of the #45556 reconstruction, saved by 0.78.0
+/// with a 1.5 mm chamfer. The release refuses an increase to 8.9016 mm. Integrating between
+/// the contacts of the ball inside the slanted plane and shaft wall gives the removed volume
+/// of 7793.08 mm³, leaving the short arc between the cuts sharp.
+#[test]
+fn a_two_slice_shaft_saved_with_a_small_chamfer_can_take_a_larger_one() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-two-slices-0.78.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let small = volume(&mut opened);
+    assert!((small - 574_180.298_716).abs() < 0.1, "saved volume: {small}");
+
+    run(&mut opened, "parameters.change", json!({"name": "chamfer_width", "expression": "8.9016 mm"}));
+    assert!(opened.model.results.iter().all(|result| result.error.is_none()), "{:?}", opened.model.results);
+    let large = volume(&mut opened);
+    assert!((large - (574_387.518_462 - 7_793.08)).abs() < 0.1, "larger chamfer: {large}");
+    let state = opened.model.state();
+    let body = &state.body("Shaft").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - small).abs() < 1e-3);
+    run(&mut opened, "edit.redo", json!({}));
+    assert!((volume(&mut opened) - large).abs() < 1e-3);
+}
