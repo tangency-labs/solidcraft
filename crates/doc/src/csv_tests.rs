@@ -1,4 +1,4 @@
-use super::{FORMULA_STARTS, NEEDS_QUOTES, field, quoted, unguard};
+use super::{FORMULA_STARTS, NEEDS_QUOTES, field, line_feeds, quoted, unguard};
 
 #[test]
 fn a_field_a_spreadsheet_would_run_gets_an_apostrophe() {
@@ -40,10 +40,19 @@ fn a_whole_plain_number_stays_a_number() {
 
 #[test]
 fn other_fields_are_left_as_they_are() {
-    for text in ["", "Plate", "PL-100", "a=b", "x+1", "'quoted' word", "'", "''", "5 mm", " 5", "é=", "μ-5"] {
+    for text in ["", "Plate", "PL-100", "a=b", "x+1", "'quoted' word", "'", "''", "5 mm", "a  b", "é=", "μ-5"] {
         assert_eq!(field(text), text, "{text:?}");
         assert_eq!(unguard(text), text, "{text:?}");
     }
+}
+
+/// A reader takes the spaces off the ends of a field without quotes, as the parameter import does.
+#[test]
+fn a_field_with_a_space_at_an_end_is_quoted() {
+    for text in [" 5", "5 ", "  indented ", " ", "\u{a0}x", "x\u{a0}"] {
+        assert_eq!(field(text), format!("\"{text}\""), "{text:?}");
+    }
+    assert_eq!(field("-5 mm "), "\"'-5 mm \"");
 }
 
 #[test]
@@ -84,6 +93,15 @@ fn fuzz_every_field_reads_back_and_never_starts_a_formula() {
         let bare = inner.trim_start_matches(' ');
         assert!(!bare.starts_with(FORMULA_STARTS) || text.parse::<f64>().is_ok_and(f64::is_finite), "{text:?} written as {written:?}");
         assert!(!text.contains(NEEDS_QUOTES) || written.starts_with('"'), "{text:?} written as {written:?}");
+        assert!(written.trim() == written, "{text:?} written as {written:?}");
         assert_eq!(quoted(&text), format!("\"{}\"", inner.replace('"', "\"\"")), "{text:?}");
     }
+}
+
+#[test]
+fn a_carriage_return_alone_ends_a_line() {
+    assert_eq!(line_feeds("a,b\r1,2\r"), "a,b\n1,2\n");
+    assert_eq!(line_feeds("a,b\r\n1,2\r\n"), "a,b\r\n1,2\r\n");
+    // Inside quotes it is part of the cell.
+    assert_eq!(line_feeds("a,\"x\ry\"\r1,2"), "a,\"x\ry\"\n1,2");
 }

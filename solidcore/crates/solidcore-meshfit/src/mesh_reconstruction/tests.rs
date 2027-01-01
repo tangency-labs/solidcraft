@@ -861,6 +861,78 @@ fn chained_collinear_slivers_are_resolved_in_either_order() {
     }
 }
 
+/// A 10 mm cube and, beside it, a speck as a decimated scan leaves them: a closed tetrahedron
+/// 0.12 mm long and 3.6e-6 mm across, whose corner `m` lies on its side `c`-`d` and within the
+/// weld distance of its side `c`-`a`. The mesh is 24.7 mm across, so corners weld within
+/// 2.47e-6 mm: `m` is 1.8e-6 mm off `c`-`a`, which makes `a m c` and `c m d` slivers, while `a`
+/// is 3.6e-6 mm off `c`-`d`, so `a c d` and `a d m` are kept. Both slivers have their long side
+/// on `a c d`. Whichever splits it first leaves a half on the other's three corners, which was
+/// then split at its own corner into triangles of two corners, and the cube was refused with
+/// "degenerate triangle". The speck bounds no volume: the cube converts as it does alone, and
+/// no triangle of the speck is left, with either kept triangle wound either way.
+#[test]
+fn a_speck_whose_corner_lies_on_two_of_its_sides_is_dropped_in_either_order() {
+    let l = 0.1;
+    let (c, a, d, m) = (8, 9, 10, 11);
+    let mut positions: Vec<_> = [
+        [0., 0., 0.],
+        [10., 0., 0.],
+        [10., 10., 0.],
+        [0., 10., 0.],
+        [0., 0., 10.],
+        [10., 0., 10.],
+        [10., 10., 10.],
+        [0., 10., 10.],
+    ]
+    .map(|[x, y, z]| Vec3::new(x, y, z))
+    .into();
+    positions.extend([
+        Vec3::new(20., 0., 0.),
+        Vec3::new(20. + l, 3.6e-6, 0.),
+        Vec3::new(20. + 1.2 * l, 0., 0.),
+        Vec3::new(20. + 0.5 * l, 0., 0.),
+    ]);
+    let cube = [
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    let (on_ca, on_cd) = ([a, m, c], [c, m, d]);
+    // A scan's speck is not always wound one way: either kept triangle may run backwards.
+    for kept in [
+        [[a, c, d], [a, d, m]],
+        [[a, c, d], [a, m, d]],
+        [[a, d, c], [a, d, m]],
+        [[a, d, c], [a, m, d]],
+    ] {
+        for slivers in [[on_ca, on_cd], [on_cd, on_ca]] {
+            let triangles: Vec<_> = cube.into_iter().chain(kept).chain(slivers).collect();
+            // Nothing of the speck is left for the later steps, whichever way it was wound.
+            let welded = weld(&positions, &triangles, 0.05).unwrap();
+            assert_eq!(
+                welded.triangles.len(),
+                12,
+                "kept {kept:?}, slivers {slivers:?}"
+            );
+            let mut k = Kernel::default();
+            let result = reconstruct(&mut k, &positions, &triangles, 0.05)
+                .unwrap_or_else(|e| panic!("kept {kept:?}, slivers {slivers:?}: {e:?}"));
+            assert_eq!(result.kind, ReconstructionKind::Analytic);
+            assert_eq!(result.body.face_list().len(), 6);
+            assert_volume(&mut k, &mut { result.body }, 1000., 1e-7);
+        }
+    }
+}
+
 /// A 30 x 20 x 10 mm box whose edge `y = 0, z = 10` is split at `top` by the top face and at
 /// `front` by the front face, the two joined by the zero-area triangles of `strip`, each given by
 /// the `x` of its corners along that edge.
@@ -3216,40 +3288,72 @@ fn a_post_through_a_plate_is_united_with_it() {
     }
 }
 
-/// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box from half its height, which leaves
-/// 36 · 4 = 144 mm³ above it, and one more box that meets one of them along an edge alone:
-/// - 6 x 6 x 4.5 from z = 0.5, its corner on the first box's: 36 · 3 = 108 mm³ above the plate.
-///   The plate joins the two, so they are one solid with four faces on the edge x = y = 0 from
-///   z = 2 to 5.
-/// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only: a solid of
-///   its own.
+/// The same plate and posts kept apart, as they were built before facets were united: a post out
+/// of both sides counts the 2 mm it shares with the plate twice, and only that is said to overlap.
+/// A post that ends 1 mm above the plate's underside is a boss, which the certified planes hold as
+/// one solid, before and since: it counts the 1 mm they share once.
 #[test]
-fn united_parts_may_touch_along_an_edge() {
+fn a_post_through_a_plate_stays_its_own_shell_when_asked() {
+    let plate = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    let outline = circular_points(Vec2::ZERO, 6., 12, 0.);
+    for (what, lift, counted, shared) in [
+        ("out of both sides", -1., 8., true),
+        ("ending inside the plate", 1., 7., false),
+        ("clear of the plate", 3., 8., false),
+    ] {
+        let mut mesh = plate.clone();
+        add_shell(&mut mesh, &prism(&[&outline], 8.), lift);
+        let mut k = Kernel::default();
+        let result = super::convert(
+            &mut k,
+            &mesh.positions,
+            &mesh.triangles,
+            0.05,
+            Strips::Close,
+            Overlaps::Keep,
+        )
+        .unwrap();
+        assert_eq!(result.overlapping, shared, "{what}");
+        let mut body = result.body;
+        let volume = native::volume(&mut k, &mut body).unwrap().unwrap();
+        let expected = 800. + 108. * counted;
+        assert!((volume - expected).abs() < 1e-6, "{what}: {volume}");
+    }
+}
+
+/// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box (180 mm³) from half its height, and one more
+/// box that meets one of them along an edge alone. The three stay the shells the mesh has, 18 faces,
+/// the material they share counted for each, and are said to overlap: designs saved by 0.72.0 name
+/// their faces so.
+/// - 6 x 6 x 4.5 (162 mm³) from z = 0.5, its corner on the first box's: 800 + 180 + 162 = 1142 mm³.
+/// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only:
+///   800 + 180 + 54 = 1034 mm³.
+#[test]
+fn parts_that_meet_along_an_edge_alone_stay_shells() {
     let mut boxed = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
     add_shell(&mut boxed, &prism(&[&rectangle(-6., -6., 6., 6.)], 5.), 1.);
-    for (what, part, lift, regions, volume) in [
+    for (what, part, lift, volume) in [
         (
             "two boxes corner to corner",
             prism(&[&rectangle(0., 0., 6., 6.)], 4.5),
             0.5,
-            2,
-            800. + 144. + 108.,
+            800. + 180. + 162.,
         ),
         (
             "a box on the plate's edge",
             prism(&[&rectangle(10., -3., 3., 6.)], 3.),
             -3.,
-            3,
-            800. + 144. + 54.,
+            800. + 180. + 54.,
         ),
     ] {
         let mut mesh = boxed.clone();
         add_shell(&mut mesh, &part, lift);
         let mut k = Kernel::default();
         let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
-        assert!(!result.overlapping, "{what}");
+        assert!(result.overlapping, "{what}");
+        assert_eq!(result.kind, ReconstructionKind::Faceted, "{what}");
         let mut body = result.body;
-        assert_eq!(regions_and_shells(&mut k, &body).0, regions, "{what}");
+        assert_eq!(body.face_list().len(), 18, "{what}");
         let got = native::volume(&mut k, &mut body).unwrap().unwrap();
         assert!((got - volume).abs() < 1e-6, "{what}: {got} of {volume}");
     }

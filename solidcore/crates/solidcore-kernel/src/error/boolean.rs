@@ -369,6 +369,10 @@ pub enum BooleanFailure {
     SolidLeaks {
         /// The face, of the B-rep the operation edits.
         face: FaceId,
+        /// Whether the union, constrained to the regions a face's mated edges share, put a face
+        /// in another region than the plain search does (#42255). Where it did not, the same
+        /// union by the plain search leaks the same way.
+        by_rule: bool,
     },
     /// A stage could not continue, as the phrase says (for example "a different entity is
     /// already related to it"). The form not yet reviewed: new code builds
@@ -427,6 +431,11 @@ pub enum BooleanFailure {
         in_other: bool,
         /// Whether the merge had deleted every face of the primary B-rep.
         result_empty: bool,
+        /// The loop is closed, but round one piece of the cut only, and the finished result is
+        /// wrong at this point in model space: a separate piece was kept or dropped whole that
+        /// should not be (tangency-labs/solidcraft#39067). It has its own message. `None` for a
+        /// loop left open.
+        misplaced: Option<Point3>,
     },
     /// A shell vertex of one operand classifies to no region of the other: it lies on the
     /// other's boundary (a face, an edge or a vertex) or the classification found nothing.
@@ -479,7 +488,7 @@ impl BooleanFailure {
     #[must_use]
     pub fn entity(&self) -> Option<EntityRef> {
         match *self {
-            Self::SolidLeaks { face } => Some(EntityRef::Face(face)),
+            Self::SolidLeaks { face, .. } => Some(EntityRef::Face(face)),
             Self::StageFailed { .. }
             | Self::EntityMissing { .. }
             | Self::RelateConflict { .. }
@@ -648,6 +657,8 @@ impl BooleanFailure {
 }
 
 impl core::fmt::Display for BooleanFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::AbsorbedCoverReachesVertex { needed } => write!(
@@ -689,6 +700,16 @@ impl core::fmt::Display for BooleanFailure {
             Self::EdgeListLimit { limit } => write!(
                 f,
                 "the edges split off exceed the bound of {limit} edges on an edge list"
+            ),
+            Self::LoopLeftOpenAcrossCut {
+                misplaced: Some(at),
+                ..
+            } => write!(
+                f,
+                "a separate piece of one body was put on the wrong side of the other, at \
+                 ({:.4}, {:.4}, {:.4}): the result would keep or lose it whole. Move one of the \
+                 bodies very slightly and try again",
+                at.x, at.y, at.z
             ),
             Self::EdgeMergeOverreaches { .. } | Self::LoopLeftOpenAcrossCut { .. } => {
                 f.write_str(Self::LOOP_LEFT_OPEN)
@@ -831,7 +852,7 @@ impl core::fmt::Display for BooleanFailure {
             Self::SliceNeedsSheet => {
                 f.write_str("a slice needs a sheet, and the other B-rep is not one")
             }
-            Self::SolidLeaks { face } => write!(
+            Self::SolidLeaks { face, .. } => write!(
                 f,
                 "the union deleted face {} and the solid it bounded merged into the outside",
                 face.index()
@@ -887,6 +908,8 @@ impl crate::SolidError {
 
     /// [`crate::SolidError::Failed`] for `failure`, with its status.
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn boolean(operation: &'static str, failure: BooleanFailure) -> Self {
         super::Failure::new(operation, failure).into_error()
     }
@@ -894,6 +917,8 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a reviewed [`BooleanFailure::Defect`] of `stage`,
     /// with status [`SM_ERR`].
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn boolean_defect(
         operation: &'static str,
         stage: BooleanStage,
@@ -906,6 +931,8 @@ impl crate::SolidError {
     /// where a thing the kernel built is not there, with status [`SM_ERR_NULL_POINTER`]
     /// (upstream `NER(ptr)` on a `NULL` pointer).
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn boolean_null_defect(
         operation: &'static str,
         stage: BooleanStage,
@@ -921,6 +948,8 @@ impl crate::SolidError {
     /// (#19837 named the proto topology's three); the class tests keep it until the variant
     /// is retired.
     #[cfg(test)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn boolean_stage_failed(
         operation: &'static str,
         stage: BooleanStage,
@@ -934,6 +963,8 @@ impl crate::SolidError {
     /// site builds this form any more (#19856); the class tests keep it until the variant
     /// is retired.
     #[cfg(test)]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn boolean_entity_missing(
         operation: &'static str,
         stage: BooleanStage,
@@ -944,6 +975,8 @@ impl crate::SolidError {
 
     /// [`crate::SolidError::Failed`] for a relation refused because `entity` already has a
     /// different mate, with status [`SM_ERR`] (upstream `Relate`'s `return SE(SM_ERR)`).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn boolean_relate_conflict(
         operation: &'static str,
         side: RelateSide,

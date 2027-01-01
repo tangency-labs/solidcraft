@@ -5,10 +5,11 @@
 //! it can't be read, that part stays out of the way and the rest opens:
 //! - a feature this build can't read keeps its place on the timeline as
 //!   [`FeatureKind::NewerFileFeature`](crate::FeatureKind::NewerFileFeature), which reports an error when evaluated;
-//! - a parameter it can't read is left out;
+//! - a parameter or a point cloud it can't read is left out;
 //! - any other top-level section it can't read is left out whole;
 //! - a field it doesn't know, which typed reading would drop, is noticed by comparing the file
-//!   with what was read.
+//!   with what was read; so is a setting it doesn't know of a weld in a symbol standard it doesn't
+//!   know ([`without_newer_weld_settings`]).
 //!
 //! A top-level record list past its ceiling (features, parameters, components, occurrences, timeline
 //! folders) is not salvaged in a newer file: it is refused with the update hint ([`unreadable`]),
@@ -22,7 +23,7 @@
 //! upgrade its own data as if it were old. What can't be put back because the design changed around
 //! it ([`not_kept`]) is said in the reply to the save.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,10 @@ const FOREIGN_TAG: &str = "newer_file_feature";
 const CORE: [&str; 3] = ["name", "params", "features"];
 /// Fields a design container adds beside what a design holds; not unknown to this build.
 const CONTAINER_ONLY: [&str; 6] = ["step_blob", "mesh_blob", "image_blob", "points_blob", "hdr_blob", "texture_blob"];
+
+/// The longest list of point clouds read one at a time to find those this build can't read. A
+/// longer one is left out whole.
+const MAX_CLOUD_TRIES: usize = 1_000;
 
 /// A feature as a newer build wrote it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,22 +84,44 @@ pub(crate) fn read(
     let (mut doc, read_as) = match format::decode(raw.clone(), version, applied_names, drawing_text) {
         Ok(doc) => (doc, raw),
         Err(_) => {
-            let mut foreign = BTreeMap::new();
-            let mut doc = salvage(&mut raw, version, applied_names, &mut file, &mut foreign, drawing_text).map_err(|why| unreadable(&newer, &why))?;
-            fill_foreign(&mut doc, foreign);
-            (doc, raw)
+            // `file` takes what is left out of `raw`
+            let around = |raw: &mut Value, file: &mut NewerFile| {
+                let mut foreign = BTreeMap::new();
+                let mut doc = salvage(raw, version, applied_names, file, &mut foreign, drawing_text)?;
+                fill_foreign(&mut doc, foreign);
+                Ok::<Document, String>(doc)
+            };
+            let aside = without_newer_weld_settings(&raw).and_then(|mut most| {
+                let mut kept = newer_file(&newer);
+                let doc = around(&mut most, &mut kept).ok()?;
+                // Compared below with the file's own welds, which finds what was set aside. None where the
+                // welds were left out all the same: then read as if nothing had been.
+                *most.get_mut("welds")? = raw.get("welds")?.clone();
+                Some((doc, most, kept))
+            });
+            if let Some((doc, most, kept)) = aside {
+                file = kept;
+                (doc, most)
+            } else {
+                let doc = around(&mut raw, &mut file).map_err(|why| unreadable(&newer, &why))?;
+                (doc, raw)
+            }
         }
     };
+    doc.tangents_estimated = DESIGN.predates_change(version, applied_names, format::TANGENTS_EXACT);
     let mut upgraded = read_as;
     // Compared with what was read, the file's own shape after the same upgrade.
     format::upgrade(&mut upgraded, version, applied_names)?;
-    let known = serde_json::to_value(&doc).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
+    let mut known = serde_json::to_value(&doc).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     // Repairs are understood edits, not fields to restore from the newer file.
     // Keep unknown fields on surviving curves while aligning only repair-owned data.
     if let (Some(raw_features), Some(known_features)) =
         (upgraded.get_mut("features").and_then(Value::as_array_mut), known.get("features").and_then(Value::as_array))
     {
         for (raw, known) in raw_features.iter_mut().zip(known_features) {
+            if let (Some(raw), Some(known)) = (raw.as_object_mut(), known.as_object()) {
+                crate::pick_distances::leave_out_dropped(raw, known);
+            }
             let (Some(raw), Some(known)) = (raw.get_mut("sketch"), known.get("sketch")) else { continue };
             let Some(repaired) = known.get("curves").and_then(Value::as_array) else { continue };
             if let Some(curves) = raw.get_mut("curves").and_then(Value::as_array_mut) {
@@ -139,7 +166,12 @@ pub(crate) fn read(
     if let Some(object) = upgraded.as_object_mut() {
         object.remove("plugin_data");
     }
+    leave_read_parts(&mut upgraded);
+    open_complexes(&mut upgraded);
+    open_complexes(&mut known);
     file.compare(&upgraded, &known, FOREIGN_TAG, &CONTAINER_ONLY);
+    // A file with a change this build doesn't know can still be from before one it does.
+    format::keep_mesh_centres(&mut doc, version, applied_names);
     if newer.format > newer.reads_up_to {
         // The file's own number and list: it still holds what that build wrote.
         doc.format = DESIGN.format_string(newer.format);
@@ -152,12 +184,114 @@ pub(crate) fn read(
     Ok(doc)
 }
 
+/// Take out of `upgraded` the names of the parts a container's reader reads an import's records and
+/// a point cloud's numbers from. Not in [`CONTAINER_ONLY`], which goes for every record: a newer
+/// build may use these names in a record where this build doesn't read them, and there they are
+/// unknown fields to keep.
+fn leave_read_parts(upgraded: &mut Value) {
+    let mut leave = |section: &str, field: &str, read: fn(&Value) -> bool| {
+        for record in upgraded.get_mut(section).and_then(Value::as_array_mut).into_iter().flatten().filter(|record| read(record)) {
+            if let Some(record) = record.as_object_mut() {
+                record.remove(field);
+            }
+        }
+    };
+    leave("features", "records_blob", |feature| feature.get("type").and_then(Value::as_str) == Some("import"));
+    leave("point_clouds", "complex_blob", |_| true);
+}
+
+/// Make each point cloud's `complex` in `design`, a design's JSON, one that fields can be kept in and
+/// put back into one by one; [`close_complexes`] undoes it. Returns how many clouds there are.
+/// - It is there even when empty, which a writer leaves out: a container's reader fills in the
+///   segments and triangles only after the comparison, and an edit can empty it.
+/// - Its columns are told apart by name, and a name may be on the points, the segments and the
+///   triangles at once, so each is named with what it is on (`quality (triangle)`), and by its
+///   number too when even that repeats.
+fn open_complexes(design: &mut Value) -> usize {
+    let mut count = 0;
+    for cloud in design.get_mut("point_clouds").and_then(Value::as_array_mut).into_iter().flatten() {
+        count += 1;
+        let Some(cloud) = cloud.as_object_mut() else { continue };
+        let complex = cloud.entry("complex").or_insert_with(|| json!({}));
+        let mut repeats: BTreeMap<String, usize> = BTreeMap::new();
+        for column in complex.get_mut("columns").and_then(Value::as_array_mut).into_iter().flatten() {
+            let Some(name) = column.get("name").and_then(Value::as_str) else { continue };
+            let on = column.get("on").and_then(Value::as_str).unwrap_or("point");
+            let first = format!("{name} ({on})");
+            let repeat = repeats.entry(first.clone()).or_insert(0);
+            *repeat += 1;
+            let told_apart = if *repeat == 1 { first } else { format!("{name} ({on}, {repeat})") };
+            column["name"] = told_apart.into();
+        }
+    }
+    count
+}
+
+/// Undo [`open_complexes`] on the first `count` point clouds of `design`: those after them were put
+/// back as the file has them.
+fn close_complexes(design: &mut Value, count: usize) {
+    for cloud in design.get_mut("point_clouds").and_then(Value::as_array_mut).into_iter().flatten().take(count) {
+        let Some(cloud) = cloud.as_object_mut() else { continue };
+        let columns = cloud.get_mut("complex").and_then(|complex| complex.get_mut("columns")).and_then(Value::as_array_mut);
+        for column in columns.into_iter().flatten() {
+            let name = column.get("name").and_then(Value::as_str).and_then(|name| name.rsplit_once(" (")).map(|(name, _)| name.to_owned());
+            if let Some(name) = name {
+                column["name"] = name.into();
+            }
+        }
+        if cloud.get("complex").and_then(Value::as_object).is_some_and(Map::is_empty) {
+            cloud.remove("complex");
+        }
+    }
+}
+
 /// Why a design a newer build saved can't be read at all, with the hint to update.
 pub(crate) fn unreadable(newer: &Newer, why: &str) -> DocError {
     DocError::Invalid(format!(
         "this design was saved by a newer SolidCraft (format {}, this version reads up to {}) and this version can't read it: {why}. Update SolidCraft to open it",
         newer.format, newer.reads_up_to
     ))
+}
+
+/// The most settings of one weld set aside.
+const MAX_WELD_SETTINGS_ASIDE: usize = 16;
+
+/// `raw` without the settings this build doesn't know of the welds whose symbol standard it doesn't know: a newer
+/// standard may ask some of its own (a joint standard's number), and one of them would leave out every weld of
+/// the design. A weld in a standard we have keeps them, and isn't read: they may change its bead. None where
+/// nothing was taken.
+fn without_newer_weld_settings(raw: &Value) -> Option<Value> {
+    if !raw.get("welds")?.as_array()?.iter().any(in_newer_standard) {
+        return None;
+    }
+    let mut most = raw.clone();
+    let mut taken = false;
+    for weld in most.get_mut("welds")?.as_array_mut()?.iter_mut().filter(|weld| in_newer_standard(weld)) {
+        taken |= !take_unknown_settings(weld).is_empty();
+    }
+    taken.then_some(most)
+}
+
+/// Whether `weld`, a saved one, names a symbol standard this build doesn't know.
+fn in_newer_standard(weld: &Value) -> bool {
+    let name = weld.get("settings").and_then(|settings| settings.get("symbol_standard")).and_then(Value::as_str);
+    name.is_some_and(|name| crate::weld_standard_unknown::shown(name).is_some())
+}
+
+/// Take the settings this build doesn't know off `weld`, a saved one, [`MAX_WELD_SETTINGS_ASIDE`] at most: their names.
+fn take_unknown_settings(weld: &mut Value) -> Vec<String> {
+    let mut taken = Vec::new();
+    let Some(settings) = weld.get_mut("settings") else { return taken };
+    for _ in 0..MAX_WELD_SETTINGS_ASIDE {
+        let Err(why) = crate::weld::WeldSettings::deserialize(&*settings) else { break };
+        let why = why.to_string();
+        let key = why.strip_prefix("unknown field `").and_then(|rest| rest.split_once("`, expected")).map(|(key, _)| key);
+        // (a field inside one of its settings is not one of them)
+        let gone = key.zip(settings.as_object_mut()).and_then(|(key, settings)| settings.remove_entry(key));
+        let Some((key, _)) = gone else { break };
+        taken.push(key);
+    }
+    taken
 }
 
 /// Read the design around what can't be read, which moves to `file`. `raw` ends as what was read.
@@ -196,6 +330,21 @@ fn salvage(
             }
         });
     }
+    // So does a point cloud it can't read, when that is what the section doesn't read for.
+    if let Some(Value::Array(clouds)) = top.get_mut("point_clouds")
+        && clouds.len() <= MAX_CLOUD_TRIES
+        && piece("point_clouds", &json!(clouds)).is_err()
+    {
+        let mut at = 0;
+        clouds.retain(|cloud| {
+            let read = piece("point_clouds", &json!([cloud]));
+            if let Err(why) = &read {
+                file.keep_record("point_clouds", at, cloud.clone(), cloud_note(cloud, &why.to_string()));
+            }
+            at += 1;
+            read.is_ok()
+        });
+    }
     // Any other section, by itself.
     leave_out_unreadable(top, file, "design", piece);
     if !top.get("name").is_some_and(Value::is_string) {
@@ -205,6 +354,12 @@ fn salvage(
         top.entry(key).or_insert_with(|| json!([]));
     }
     read_around(top, file, &CORE, "design", |top: &Map<String, Value>| format::decode(Value::Object(top.clone()), version, applied, drawing_text))
+}
+
+/// How the notice names a point cloud, as the file has it, that this build can't read.
+pub fn cloud_note(cloud: &Value, why: &str) -> String {
+    let name = cloud.get("name").and_then(Value::as_str).unwrap_or("unnamed");
+    format!("point cloud `{name}` ({})", short(why, "design"))
 }
 
 fn feature_note(feature: &Value, why: &str) -> String {
@@ -274,7 +429,25 @@ pub fn restore(doc: &Document, value: &mut Value) -> Vec<String> {
             unwrapped(feature);
         }
     }
-    file.restore_into(value)
+    let clouds = open_complexes(value);
+    // A weld put in a symbol standard this build knows has no use for what its old one asked, and that setting would
+    // keep every weld out at the next opening. Asked before anything goes back: welds left out whole go back whole.
+    let known = |weld: &&Value| !in_newer_standard(weld);
+    let id = |weld: &Value| weld.get("id").and_then(Value::as_u64);
+    let ours: BTreeSet<u64> = value.get("welds").and_then(Value::as_array).into_iter().flatten().filter(known).filter_map(id).collect();
+    let mut lost = file.restore_into(value);
+    close_complexes(value, clouds);
+    for weld in value.get_mut("welds").and_then(Value::as_array_mut).into_iter().flatten() {
+        if id(weld).is_none_or(|id| !ours.contains(&id)) {
+            continue;
+        }
+        let number = weld.get("number").and_then(Value::as_u64).unwrap_or_default();
+        let named = |key: String| {
+            format!("setting `{}` of weld W{number}, which the symbol standard it had asked for", key.chars().take(60).collect::<String>())
+        };
+        lost.extend(take_unknown_settings(weld).into_iter().map(named));
+    }
+    lost
 }
 
 /// What of the file a newer build saved the next save can't keep, because the design was changed

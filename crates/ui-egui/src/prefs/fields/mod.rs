@@ -42,7 +42,7 @@ macro_rules! all_preferences {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FIELD_PAGES, Prefs};
+    use super::super::{Prefs, field_pages};
 
     /// The stored text has exactly one key per field, whichever page file holds it, and reads
     /// back to the same preferences.
@@ -51,9 +51,10 @@ mod tests {
         let prefs = Prefs::default();
         let saved = serde_json::to_value(&prefs).unwrap();
         let keys: std::collections::BTreeSet<&str> = saved.as_object().unwrap().keys().map(String::as_str).collect();
-        let fields: std::collections::BTreeSet<&str> = FIELD_PAGES.iter().map(|(field, _)| *field).collect();
+        let pages = field_pages();
+        let fields: std::collections::BTreeSet<&str> = pages.iter().map(|(field, _)| *field).collect();
         assert_eq!(keys, fields);
-        assert_eq!(fields.len(), FIELD_PAGES.len(), "a field is in two page files");
+        assert_eq!(fields.len(), pages.len(), "a field is in two page files");
         let back: Prefs = serde_json::from_str(&saved.to_string()).unwrap();
         assert_eq!(back, prefs);
     }

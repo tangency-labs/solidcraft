@@ -1,0 +1,1 @@
+offset: moving a wall at an outside corner with a fold in its top or bottom chooses the corner's ends as it did before #40373, which refused moves that built right and built a few with a wrong volume; that change is taken out for now (#40254)

@@ -138,6 +138,7 @@ use crate::nurbs::srf_adv::p6::{
 };
 use crate::nurbs::srf_basic::{size_arrays, Direction, Surface, SurfaceIndices};
 use crate::nurbs::srf_common::ruled_srf;
+use crate::nurbs::srf_nurb::IsoUSpan;
 use crate::nurbs::srf_tool::p3::{join, make_compatible as make_surfaces_compatible};
 use crate::nurbs::srf_tool::p4::make_compatible_uv;
 
@@ -1896,21 +1897,39 @@ impl BSplineSurface {
             return Ok(());
         }
 
-        // clamped to the natural domain as `evaluate_simple` clamps it (upstream's
-        // `EvaluateSimple`, whatever the out-of-bounds flag); not within the mass
-        // integration's scope where a face's continuation is certified (#16735, adapted
-        // from #15946)
-        let mut s_uv = uv;
-        let natural_uv_domain = self.natural_uv_domain();
-        if !natural_uv_domain.contains_point(s_uv, 0.0) && !self.continues_past_domain() {
-            s_uv = natural_uv_domain.clamp_point(s_uv);
-        }
-
+        let s_uv = self.first_derivs_uv(uv);
         let uflg = if u_from_left { Side::Left } else { Side::Right };
         let vflg = if v_from_left { Side::Left } else { Side::Right };
         let sur = surface_nurb(self, OP)?;
         sur.first_derivs_into(s_uv.x, s_uv.y, uflg, vflg, only_upper_half, d)
             .map_err(SolidError::nurbs_routine(OP))
+    }
+
+    /// Where [`BSplineSurface::evaluate_simple_first_into`] evaluates for `uv`: clamped to
+    /// the natural domain as `evaluate_simple` clamps it (upstream's `EvaluateSimple`,
+    /// whatever the out-of-bounds flag); not within the mass integration's scope where a
+    /// face's continuation is certified (#16735, adapted from #15946).
+    fn first_derivs_uv(&self, uv: Point2) -> Point2 {
+        let natural_uv_domain = self.natural_uv_domain();
+        if natural_uv_domain.contains_point(uv, 0.0) || self.continues_past_domain() {
+            uv
+        } else {
+            natural_uv_domain.clamp_point(uv)
+        }
+    }
+
+    /// The line of constant `uv.x` over the inside of the v knot span that holds `uv.y`,
+    /// evaluated from the left in u ([`Surface::iso_u_span`]): its points are those of
+    /// [`BSplineSurface::evaluate_simple_first_into`]. `None` where that evaluation does not
+    /// read the NURB's net (a [`BSplineSurfaceForm::Polynomial`]), and where the NURB gives
+    /// no such line.
+    #[must_use]
+    pub fn iso_u_span(&self, uv: Point2) -> Option<IsoUSpan> {
+        if self.form == BSplineSurfaceForm::Polynomial {
+            return None;
+        }
+        let s_uv = self.first_derivs_uv(uv);
+        self.gw_nurb()?.iso_u_span(s_uv.x, s_uv.y, Side::Left)
     }
 
     /// The point at `uv` (`EvaluatePoint`): `N_SrfEvalPt` from the left at knots, or the

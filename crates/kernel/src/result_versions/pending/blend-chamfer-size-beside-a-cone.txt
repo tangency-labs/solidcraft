@@ -1,1 +1,0 @@
-blend: a chamfer of one or two distances between a cone and a flat measures them on the cone, not as on a straight face, so it no longer takes off too much (#38176)

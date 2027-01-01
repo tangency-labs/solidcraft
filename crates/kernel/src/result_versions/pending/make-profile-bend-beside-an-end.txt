@@ -1,1 +1,0 @@
-make: a profile curve that turns sharply just inside its end is cut there exactly and builds (#15301)

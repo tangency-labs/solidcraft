@@ -144,7 +144,14 @@ fn made(file: &str, paper: Sheet, sketch: Sketch, texts: Vec<Words>) -> Result<(
         Ok(id)
     };
     if !sketch.curves.is_empty() {
-        made.sketches.push(Arc::new(SheetSketch { id: fresh()?, owner: Owner::Sheet(sheet), name: "Sheet format".into(), sketch, format: true }));
+        made.sketches.push(Arc::new(SheetSketch {
+            id: fresh()?,
+            owner: Owner::Sheet(sheet),
+            name: "Sheet format".into(),
+            sketch,
+            format: true,
+            weights: Default::default(),
+        }));
     }
     let (mut notes, mut fields) = (Vec::with_capacity(texts.len()), Vec::new());
     for Words { at, cap_mm, text, field } in texts {
@@ -178,8 +185,10 @@ fn made(file: &str, paper: Sheet, sketch: Sketch, texts: Vec<Words>) -> Result<(
             cap_mm: Some(cap_mm),
             wrap_mm: None,
             align: Some(HAlign::Left),
+            rotation: 0.0,
             branches: Vec::new(),
             hardware: None,
+            joint: None,
             format: true,
         }));
     }
@@ -200,7 +209,7 @@ fn property_named(name: &str) -> Option<&'static str> {
     [metadata::PROJECT, metadata::DESCRIPTION, metadata::LICENSE].into_iter().find(|known| *known == key)
 }
 
-/// The built-in title block's cell a field named `name` stands for, by the cell's own name or a common
+/// The built-in title blocks' cell a field named `name` stands for, by the cell's own name or a common
 /// other one, and what that cell reads; none for another name, or a cell that reads no field.
 fn cell_named(name: &str) -> Option<(String, Content)> {
     let key = field_key(name);
@@ -214,9 +223,11 @@ fn cell_named(name: &str) -> Option<(String, Content)> {
         "weight" => "mass",
         "company" | "organization" => "legal_owner",
         "rev" => "revision",
+        "file_name" | "filename" => "reference",
         other => other,
     };
-    title_block::default_block().cells.into_iter().find(|c| c.name == cell).and_then(|c| match c.kind {
+    let cells = title_block::iso_7200_block().cells.into_iter().chain(title_block::default_block().cells);
+    cells.into_iter().find(|c| c.name == cell).and_then(|c| match c.kind {
         CellKind::Text(text) if text.content.0.iter().any(|part| matches!(part, Part::Field { .. })) => Some((c.name, text.content)),
         CellKind::Text(_) | CellKind::ProjectionSymbol => None,
     })

@@ -175,9 +175,9 @@ enum Fit {
 }
 
 /// The plane a loop's height field stands on (see [`fill_loop`]): through the fitted points'
-/// centroid `o`, normal `n` by Newell's method turned so that its largest component is positive,
-/// first axis `x` towards the fitted point farthest from the centroid in the plane, `y = n × x`;
-/// and whether the points run counter-clockwise about `n`.
+/// centroid `o`, normal `n` by Newell's method turned so that its largest component (the first of
+/// equal ones) is positive, first axis `x` towards the fitted point farthest from the centroid in
+/// the plane, `y = n × x`; and whether the points run counter-clockwise about `n`.
 #[derive(Clone, Copy, Debug)]
 pub struct LoopFrame {
     pub o: Vec3,
@@ -197,7 +197,11 @@ pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
     let at = |k: usize| fit.get(k % m).copied().unwrap_or(Vec3::ZERO);
     let area = (0..m).fold(Vec3::ZERO, |a, k| a + (at(k) - o).cross(at(k + 1) - o));
     let Some(normal) = area.normalized() else { return invalid("the loop encloses no area") };
-    let largest = [normal.x, normal.y, normal.z].into_iter().fold(0.0f64, |a, c| if c.abs() > a.abs() { c } else { a });
+    // On a plane at 45° two components are as large as each other, and rounding, which follows the
+    // point the loop starts with, must not choose between them.
+    let parts = [normal.x, normal.y, normal.z];
+    let most = parts.into_iter().fold(0.0f64, |a, c| a.max(c.abs()));
+    let largest = parts.into_iter().find(|c| c.abs() > most - 1e-9).unwrap_or(most);
     let counter_clockwise = largest > 0.0;
     let n = if counter_clockwise { normal } else { normal * -1.0 };
     // The first axis towards the fitted point farthest from the centroid in the plane: the axes,
@@ -207,26 +211,20 @@ pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
         d - n * d.dot(n)
     };
     // Points as far as each other (within rounding) are told apart by their height, and points
-    // alike in both by their coordinates: the same point is chosen however the loop is given,
-    // and as the loop moves, but for ties its symmetry makes.
-    let key = |p: &Vec3| (flat(p).len(), (*p - o).dot(n));
-    let reach = fit.iter().map(|p| key(p).0).fold(0.0, f64::max);
+    // alike in both by the first coordinate they differ in: the same point is chosen however the
+    // loop is given, and as the loop moves, but for ties its symmetry makes. Each time all points
+    // near the largest stay: compared two by two, a second point near both a first and a third that
+    // are not near each other would leave the choice to the point the loop starts with. Points left
+    // after all five lie beside each other, and the axis runs between them: none comes first.
+    let reach = fit.iter().map(|p| flat(p).len()).fold(0.0, f64::max);
     let near = 1e-9 * reach;
-    let far = fit.iter().fold(None::<&Vec3>, |best, p| match best {
-        None => Some(p),
-        Some(b) => {
-            let ((db, hb), (dp, hp)) = (key(b), key(p));
-            let better = if (dp - db).abs() > near {
-                dp > db
-            } else if (hp - hb).abs() > near {
-                hp > hb
-            } else {
-                (p.x, p.y, p.z) > (b.x, b.y, b.z)
-            };
-            Some(if better { p } else { b })
-        }
-    });
-    let far = far.map(flat).unwrap_or(Vec3::ZERO);
+    let ranks: [&dyn Fn(&Vec3) -> f64; 5] = [&|p| flat(p).len(), &|p| (*p - o).dot(n), &|p| p.x, &|p| p.y, &|p| p.z];
+    let mut far: Vec<&Vec3> = fit.iter().collect();
+    for rank in ranks {
+        let most = far.iter().map(|p| rank(p)).fold(f64::NEG_INFINITY, f64::max);
+        far.retain(|p| rank(p) >= most - near);
+    }
+    let far = far.into_iter().map(flat).reduce(|a, p| a + p).unwrap_or(Vec3::ZERO);
     let x = far.normalized().ok_or_else(|| SplineError::Invalid("the loop has no extent in its plane".into()))?;
     let y = n.cross(x);
     Ok(LoopFrame { o, x, y, n, counter_clockwise })
@@ -869,6 +867,59 @@ mod tests {
                 let p = Vec3::new(x, y, z(x, y));
                 let gap = f.point_over(p).unwrap().dist(g.point_over(p).unwrap());
                 assert!(gap < 1e-7, "{name}: {gap}");
+            }
+        }
+    }
+
+    /// The frame of a loop given from each of its lines and both ways round (#44258), its lines
+    /// each run from the same end every time. On planes at 45° two components of the normal are as
+    /// large as each other: rounding chose which one was positive, and a crown rose on the other
+    /// side of the loop. The kite's two far corners are as far out as each other, and on its slope
+    /// their `x` is the same: rounding chose which one the first axis runs to. Of the arrow's three
+    /// far corners the first two are each as far out as the last, within the 1e-9 allowed, but not as
+    /// each other: the start chose among them. The house's far corner is cut by an edge of 2e-8, whose
+    /// points are alike within the 1e-9 in all: the start chose among them too.
+    #[test]
+    fn a_loops_frame_is_the_same_from_every_start_and_either_way_round() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let quad = [[-15.0, 15.0], [10.0, 10.0], [-10.0, -25.0], [-30.0, 30.0]];
+        let kite = [[16.4, -42.7], [25.762, -12.5], [16.4, 17.7], [-3.23, -12.5]];
+        // The mean of its corners, and so of its points, is the origin.
+        let (one, two) = (1.0 + 0.8e-9, 1.0 + 1.6e-9);
+        let [a, b, c] = [[24.0, 7.0], [-15.0 * two, 20.0 * two], [-7.0 * one, -24.0 * one]];
+        let arrow = [a, b, c, [-(a[0] + b[0] + c[0]), -(a[1] + b[1] + c[1])]];
+        let house = [[60.0, -1e-8], [60.0, 1e-8], [0.0, 20.0], [-10.0, 0.0], [0.0, -20.0]];
+        // The kite's slope: its normal along (3, 2, 5), `v` level in x, `u = v × n`.
+        let n = Vec3::new(3.0, 2.0, 5.0).normalized().unwrap();
+        let v = n.cross(Vec3::new(1.0, 0.0, 0.0)).normalized().unwrap();
+        let planes: [(&[[f64; 2]], Vec3, Vec3, Vec3); 6] = [
+            (&quad, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, half, half), Vec3::new(0.0, half, -half)),
+            (&quad, Vec3::new(half, 0.0, half), Vec3::new(0.0, 1.0, 0.0), Vec3::new(half, 0.0, -half)),
+            (&quad, Vec3::new(half, half, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(half, -half, 0.0)),
+            (&kite, v.cross(n), v, n),
+            (&arrow, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+            (&house, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        ];
+        for (corners, u, v, normal) in planes {
+            let at: Vec<Vec3> = corners.iter().map(|[x, y]| Vec3::new(3.7, -1.3, 2.9) + u * *x + v * *y).collect();
+            let m = at.len();
+            let frame = |start: usize, back: bool| {
+                let points: Vec<Vec3> = (0..24 * m)
+                    .map(|i| (i / 24, f64::from(i as u32 % 24) / 24.0))
+                    .map(|(k, t)| if back { ((start + m - 1 - k) % m, 1.0 - t) } else { ((start + k) % m, t) })
+                    .map(|(k, t)| at[k] + (at[(k + 1) % m] - at[k]) * t)
+                    .collect();
+                loop_frame(&points).unwrap()
+            };
+            let first = frame(0, false);
+            assert!((first.n - normal).len() < 1e-9, "{:?} for {normal:?}", first.n);
+            for start in 0..m {
+                for back in [false, true] {
+                    let this = frame(start, back);
+                    let apart = (this.n - first.n).len().max((this.x - first.x).len());
+                    assert!(apart < 1e-12, "from {start}, back {back}, on {normal:?}: {apart:e} apart");
+                    assert_eq!(this.counter_clockwise, first.counter_clockwise != back);
+                }
             }
         }
     }

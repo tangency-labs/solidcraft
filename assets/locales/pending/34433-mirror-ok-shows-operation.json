@@ -4,8 +4,8 @@
     "ui.mirror_ok_new_body": "The copy is apart from its body, so the operation is now New Body. Press OK again to apply it."
   },
   "ar": {
-    "ui.mirror_ok_joins": "النسخة تلامس جسمها، لذا أصبحت العملية الآن ضم. اضغط موافق مرة أخرى لتطبيقها، أو اختر جسم جديد.",
-    "ui.mirror_ok_new_body": "النسخة منفصلة عن جسمها، لذا أصبحت العملية الآن جسم جديد. اضغط موافق مرة أخرى لتطبيقها."
+    "ui.mirror_ok_joins": "النسخة تلامس جسمها، لذا أصبحت العملية الآن «ضم». اضغط «موافق» مرة أخرى لتطبيقها، أو اختر «جسم جديد».",
+    "ui.mirror_ok_new_body": "النسخة منفصلة عن جسمها، لذا أصبحت العملية الآن «جسم جديد». اضغط «موافق» مرة أخرى لتطبيقها."
   },
   "de": {
     "ui.mirror_ok_joins": "Die Kopie berührt ihren Körper, daher ist die Operation jetzt Verbinden. Drücken Sie erneut OK, um sie anzuwenden, oder wählen Sie Neuer Körper.",

@@ -348,7 +348,7 @@ fn sum_of_tolerances(tolerances: &[f64]) -> Option<f64> {
 /// torus's box is that of the surface itself. A surface that keeps a procedural definition or
 /// a fitted net may be evaluated off the net its box holds. So only planes, cones (cylinders),
 /// spheres and tori with neither are skipped; every other face is kept.
-pub(crate) fn face_box_holds_surface(surface: &Surface) -> bool {
+pub fn face_box_holds_surface(surface: &Surface) -> bool {
     use crate::surface::surface::SurfaceKind;
     matches!(
         surface.kind(),

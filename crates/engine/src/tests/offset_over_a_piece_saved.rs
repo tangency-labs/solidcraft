@@ -98,6 +98,56 @@ fn faces_0_70_0_moved_across_a_piece_keep_it_when_the_step_runs_again() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// #39274: `offset-beside-a-touching-piece-0.71.0.sc`, saved by SolidCraft 0.71.0. `P` and `N` are
+/// each two 10 cubes that share an edge, joined as one body. In `P` the upper one's top is moved 1
+/// out, in `N` the lower one's end 1 in; 0.71.0 made the lower cube a hollow of the upper one, so
+/// 1100 less 1000 and 1000 less 900. Opened, both are shown as saved, and the rebuild keeps them so and says it;
+/// Undo shows both with their two cubes, with no step failed.
+#[test]
+fn faces_0_71_0_moved_beside_a_touching_piece_keep_it_when_the_step_runs_again() {
+    let holds = |s: &mut Session, want: [f64; 2], when: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        let got = ["P", "N"].map(|name| bodies.iter().find(|b| b["name"] == name).and_then(|b| b["volume_mm3"].as_f64()).unwrap());
+        assert!(got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-9), "{when}: {got:?} not {want:?}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-beside-a-touching-piece-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = [100.0, 100.0];
+    holds(&mut s, saved, "shown as 0.71.0 saved them");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(["P came out differently", "N came out differently"].iter().all(|m| said.contains(m)), "{said}");
+    holds(&mut s, saved, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, [2100.0, 1900.0], "rebuilt");
+    assert_areas(&mut s, [1200.0 + 40.0, 1200.0 - 40.0]);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// #39274: Offset Face with the default settings on two cubes that share an edge, one body: the top
+/// of the upper one moved out keeps the lower one, and a hole made after it in the moved top goes
+/// down through the upper cube only.
+#[test]
+fn a_top_moved_beside_a_piece_that_shares_an_edge_keeps_the_piece() {
+    for d in [0.2, 1.0, 1.5, 3.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [10, 0, -10], "length": 10, "width": 10, "height": 10, "operation": "join", "touching": "one_body"}),
+        );
+        run(&mut s, "solid.offset_face", json!({"faces": [[5, 5, 10]], "distance": d}));
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let (got, want) = (volume(&mut s), 2000.0 + 100.0 * d);
+        assert!(rel(got, want) < 1e-9, "{d}: {got} not {want}");
+        run(&mut s, "solid.box", json!({"corner": [3, 3, -1], "length": 4, "width": 4, "height": 20, "operation": "cut"}));
+        let (got, want) = (volume(&mut s), want - 16.0 * (10.0 + d));
+        assert!(rel(got, want) < 1e-9, "{d}, cut: {got} not {want}");
+    }
+}
+
 /// Two pieces that end up crossing are not one inside the other, and neither is dropped. In `N`
 /// the inner 10 cube's underside goes 25 down, out through the outer cube's floor: the walls
 /// (64000 - 8000), the bar in the hollow (100 x 15) and the bar below the cube (100 x 10). In `P`
@@ -178,4 +228,32 @@ fn a_piece_grown_exactly_onto_another_skin_is_not_a_wrong_block() {
             assert!(rel(got, want) < 1e-9, "{by}: {got} not {want}");
         }
     }
+}
+
+/// #39494: `combine-cut-shrunk-past-its-middle-0.71.0.sc`, saved by SolidCraft 0.71.0
+/// (`solidcraft-cli run --save`): a 60 x 50 x 30 `Block` cut by a 24 x 14 x 3 `Tool` (kept) shrunk
+/// 1.8 with round edges, of which nothing is left; 0.71.0 cut a 20.4 x 10.4 x 0.6 pocket. Opened,
+/// the block is shown as saved, and the rebuild keeps it so and says it; Undo shows it whole, the
+/// step refused. Shrunk 0.5 instead, the step cuts the 23 x 13 x 2 that is left.
+#[test]
+fn a_cut_0_71_0_made_with_a_tool_shrunk_past_its_middle_is_kept_and_refused_when_it_runs_again() {
+    let block = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Block").and_then(|b| b["volume_mm3"].as_f64()).unwrap()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-cut-shrunk-past-its-middle-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 90_000.0 - 20.4 * 10.4 * 0.6;
+    assert!(rel(block(&mut s), saved) < 1e-9, "shown as 0.71.0 saved it: {}", block(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!(rel(block(&mut s), saved) < 1e-9, "kept as saved: {}", block(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(block(&mut s), 90_000.0) < 1e-9, "not cut: {}", block(&mut s));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("nothing is left of the body")), "{refused:?}");
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "-0.5 mm"}));
+    assert!(rel(block(&mut s), 90_000.0 - 23.0 * 13.0 * 2.0) < 1e-9, "{}", block(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }

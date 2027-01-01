@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.drawing_panel.padding": "Cell padding",
+    "ui.drawing_panel.padding_horizontal": "Horizontal",
+    "ui.drawing_panel.padding_horizontal_help": "Space between a cell's text and the lines at its left and right.",
+    "ui.drawing_panel.padding_vertical": "Vertical",
+    "ui.drawing_panel.padding_vertical_help": "Space between a cell's text and the lines above and below it. A row grows when its height leaves less."
+  },
+  "ar": {
+    "ui.drawing_panel.padding": "هامش الخلايا",
+    "ui.drawing_panel.padding_horizontal": "أفقي",
+    "ui.drawing_panel.padding_horizontal_help": "المسافة بين نص الخلية والخطوط على يسارها ويمينها.",
+    "ui.drawing_panel.padding_vertical": "رأسي",
+    "ui.drawing_panel.padding_vertical_help": "المسافة بين نص الخلية والخطوط أعلاها وأسفلها. يزداد ارتفاع الصف إذا لم يترك مسافة كافية."
+  },
+  "he": {
+    "ui.drawing_panel.padding": "ריווח בתאים",
+    "ui.drawing_panel.padding_horizontal": "אופקי",
+    "ui.drawing_panel.padding_horizontal_help": "המרווח בין הטקסט בתא לקווים שמשמאלו ומימינו.",
+    "ui.drawing_panel.padding_vertical": "אנכי",
+    "ui.drawing_panel.padding_vertical_help": "המרווח בין הטקסט בתא לקווים שמעליו ומתחתיו. השורה גדלה אם גובהה משאיר פחות מכך."
+  },
+  "ja": {
+    "ui.drawing_panel.padding": "セルの余白",
+    "ui.drawing_panel.padding_horizontal": "左右",
+    "ui.drawing_panel.padding_horizontal_help": "セルの文字と左右の線との間隔です。",
+    "ui.drawing_panel.padding_vertical": "上下",
+    "ui.drawing_panel.padding_vertical_help": "セルの文字と上下の線との間隔です。行の高さが足りない場合は行が高くなります。"
+  },
+  "vi": {
+    "ui.drawing_panel.padding": "Lề trong ô",
+    "ui.drawing_panel.padding_horizontal": "Ngang",
+    "ui.drawing_panel.padding_horizontal_help": "Khoảng cách giữa chữ trong ô và các đường kẻ bên trái, bên phải.",
+    "ui.drawing_panel.padding_vertical": "Dọc",
+    "ui.drawing_panel.padding_vertical_help": "Khoảng cách giữa chữ trong ô và các đường kẻ phía trên, phía dưới. Hàng sẽ cao thêm nếu chiều cao không đủ."
+  },
+  "zh": {
+    "ui.drawing_panel.padding": "单元格边距",
+    "ui.drawing_panel.padding_horizontal": "水平",
+    "ui.drawing_panel.padding_horizontal_help": "单元格文字与左右线条之间的距离。",
+    "ui.drawing_panel.padding_vertical": "垂直",
+    "ui.drawing_panel.padding_vertical_help": "单元格文字与上下线条之间的距离。行高不足时，该行会自动增高。"
+  },
+  "de": {
+    "ui.drawing_panel.padding": "Zellenabstand",
+    "ui.drawing_panel.padding_horizontal": "Horizontal",
+    "ui.drawing_panel.padding_horizontal_help": "Abstand zwischen dem Text einer Zelle und den Linien links und rechts.",
+    "ui.drawing_panel.padding_vertical": "Vertikal",
+    "ui.drawing_panel.padding_vertical_help": "Abstand zwischen dem Text einer Zelle und den Linien darüber und darunter. Eine Zeile wächst, wenn ihre Höhe weniger lässt."
+  },
+  "ko": {
+    "ui.drawing_panel.padding": "셀 여백",
+    "ui.drawing_panel.padding_horizontal": "가로",
+    "ui.drawing_panel.padding_horizontal_help": "셀의 글자와 왼쪽·오른쪽 선 사이의 간격입니다.",
+    "ui.drawing_panel.padding_vertical": "세로",
+    "ui.drawing_panel.padding_vertical_help": "셀의 글자와 위·아래 선 사이의 간격입니다. 행 높이가 부족하면 행이 높아집니다."
+  }
+}

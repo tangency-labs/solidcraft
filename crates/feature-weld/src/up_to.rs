@@ -1,7 +1,7 @@
 //! A fillet's size taken up to picked geometry instead of typed (T355): measured once and written
-//! as a number. A leg reaches a straight edge, a point or a flat face, measured from the face the
-//! weld rises against; the leg lies on the joint's other face. Plain numbers here; the faces' planes
-//! and the edge's line come from the kernel.
+//! as a number. A leg reaches an edge, a point or a face, flat or curved (W136), measured from the
+//! face the weld rises against; the leg lies on the joint's other face. Plain numbers here; the
+//! faces' planes, the edge's line and the points on curved picks come from the kernel.
 
 use cad_geom::det::DetMath;
 
@@ -121,6 +121,30 @@ pub fn line_meets_plane(from: [f64; 3], along: [f64; 3], plane: &Plane) -> Optio
     q.iter().all(|v| v.is_finite()).then_some(q)
 }
 
+/// The point of `plane` straight under `p`.
+pub fn foot(plane: &Plane, p: [f64; 3]) -> Option<[f64; 3]> {
+    line_meets_plane(p, normal(plane)?, plane)
+}
+
+/// Which of the joint's two faces `planes` the leg up to the point `p` lies on (W136): the one whose
+/// plane holds `p` within `tol`; else `leg`, the one asked for; else the one `p` stands nearer in
+/// front of, or beside where it is in front of the other alone. `None` where neither is told: on
+/// both, as near to both, or behind both.
+pub fn leg_face(planes: &[Plane; 2], p: [f64; 3], leg: Option<usize>, tol: f64) -> Option<usize> {
+    match planes.map(|plane| on_plane(&plane, p, None, tol)) {
+        [true, true] => return None,
+        [true, false] => return Some(0),
+        [false, true] => return Some(1),
+        [false, false] => {}
+    }
+    leg.or(match planes.map(|plane| point_off_plane(&plane, p)) {
+        [Some(a), Some(b)] if (a - b).abs() > tol => Some(usize::from(b < a)),
+        [Some(_), None] => Some(1),
+        [None, Some(_)] => Some(0),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +211,21 @@ mod tests {
         // straight down the step's face onto the plate
         assert_eq!(line_meets_plane([10.0, 3.0, 13.0], [0.0, 0.0, -1.0], &TOP), Some([10.0, 3.0, 8.0]));
         assert_eq!(line_meets_plane([10.0, 3.0, 13.0], [1.0, 0.0, 0.0], &TOP), None);
+    }
+
+    #[test]
+    fn a_point_off_both_faces_takes_the_leg_on_the_nearer_one() {
+        let planes = [WEB, TOP];
+        // 12 off the web and 10 off the plate: along the plate; asked for the web's leg, up the web
+        assert_eq!(leg_face(&planes, [16.0, 0.0, 18.0], None, 1e-6), Some(1));
+        assert_eq!(leg_face(&planes, [16.0, 0.0, 18.0], Some(0), 1e-6), Some(0));
+        // on the plate's plane, whichever leg is asked for; under the plate, in front of the web alone
+        assert_eq!(leg_face(&planes, [16.0, 0.0, 8.0], Some(0), 1e-6), Some(1));
+        assert_eq!(leg_face(&planes, [16.0, 0.0, 0.0], None, 1e-6), Some(1));
+        // as near to both, on both, behind both
+        for p in [[24.0, 0.0, 28.0], [4.0, 0.0, 8.0], [0.0, 0.0, 0.0]] {
+            assert_eq!(leg_face(&planes, p, None, 1e-6), None, "{p:?}");
+        }
+        assert_eq!(foot(&TOP, [16.0, 3.0, 18.0]), Some([16.0, 3.0, 8.0]));
     }
 }

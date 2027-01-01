@@ -13,7 +13,7 @@
   },
   "fr": {
     "file_load.elapsed": "{time} jusqu'ici",
-    "file_load.plugin_step": "{plugin} : {step}"
+    "file_load.plugin_step": "{plugin} : {step}"
   },
   "he": {
     "file_load.elapsed": "{time} עד כה",

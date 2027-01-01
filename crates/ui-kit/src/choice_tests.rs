@@ -18,6 +18,30 @@ fn form_checkbox_hit_target_fits_an_overwide_scroll_body() {
 }
 
 #[test]
+fn a_form_checkbox_label_longer_than_its_row_wraps_inside_it() {
+    let ctx = context();
+    let label = "Als Roboterkoordinatensystem exportieren";
+    let output = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+        ui.set_width(150.0);
+        ui.set_clip_rect(ui.available_rect_before_wrap());
+        let t = solidcraft_theme::Tokens::get();
+        let long = form_checkbox_with_help(ui, label, false, None).rect;
+        assert!(long.height() > t.control_height, "the row grows for a second line: {long:?}");
+        let short = form_checkbox_with_help(ui, "Flip", false, None).rect;
+        assert_eq!(short.height(), t.control_height, "a label that fits keeps the row's height");
+    });
+    let drawn = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => Some((text.galley.rect.translate(text.pos.to_vec2()), s.clip_rect)),
+            _ => None,
+        })
+        .expect("the label is drawn");
+    assert!(drawn.1.expand(1.0).contains_rect(drawn.0), "the whole label is inside its clip: {drawn:?}");
+}
+
+#[test]
 fn suggestion_popup_uses_the_screen_width_for_long_names() {
     use crate::choice::suggestion_width;
 
@@ -561,6 +585,37 @@ fn output_radio_rows_keep_titles_summaries_and_disabled_choices_in_both_themes()
     }
 }
 
+/// A choice card's radio and icon sit on the middle of the title's first line, whatever the
+/// font's line gap. Placed a fixed distance below the card's top, they sat above the title, and
+/// further above Japanese drawn with Hiragino Sans, which has half an em of line gap.
+#[test]
+fn choice_card_radio_and_icon_sit_on_the_title_line() {
+    let ctx = context();
+    let choices = [SettingsChoice { key: "test:choice:all", icon: Some("warning"), title: "Do everything", summary: "Never asks", detail: "" }];
+    let mut selected = 0;
+    let output = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+        ui.set_width(320.0);
+        settings_choices(ui, &choices, &mut selected);
+    });
+    let title = text_shapes(&output).find(|text| text.galley.text() == "Do everything").unwrap();
+    let line = title.pos.y + title.galley.rows[0].rect().center().y;
+    // The radio is the card's first circle; the icon is drawn after it.
+    let mut radio = None;
+    for clipped in &output.shapes {
+        each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Circle(circle) = shape
+                && radio.is_none()
+            {
+                radio = Some(circle.center.y);
+            }
+        });
+    }
+    let radio = radio.expect("the card draws its radio");
+    let icon = registry::rect_of("test:choice:all:icon").unwrap().center().y;
+    assert!((radio - line).abs() <= 0.5, "radio at {radio}, title line at {line}");
+    assert!((icon - line).abs() <= 0.5, "icon at {icon}, title line at {line}");
+}
+
 /// #11089: a checkbox grid keeps its columns while the labels fit them, and gives up columns, down
 /// to one, when the widest label would be cut ("..." in a translated dialog).
 #[test]
@@ -577,4 +632,100 @@ fn a_checkbox_grid_gives_up_columns_for_labels_that_do_not_fit() {
     assert_eq!(fits(&[50.0, 120.0, 60.0], 300.0, 3), 2);
     assert_eq!(fits(&[50.0, 120.0, 60.0], 300.0, 1), 1, "a single column stays one");
     assert_eq!(fits(&[], 300.0, 2), 2, "no labels, no change");
+}
+
+/// #9083: segments as wide as their words become a dropdown when the words don't fit, instead of
+/// being cut off, and stay side by side when they do.
+#[test]
+fn proportional_segments_that_do_not_fit_become_a_dropdown() {
+    for (width, side_by_side) in [(120.0, false), (400.0, true)] {
+        let ctx = crate::test_support::context();
+        frame(&ctx, vec![], |ui| {
+            let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 120.0));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            let mut selected = 0;
+            let config = Segments { proportional: true, targets: &["test:one", "test:two", "test:both"], ..Default::default() };
+            assert!(!segmented(&mut row, &mut selected, &["One Side", "Two Sides", "Symmetric"], config));
+            assert_eq!(solidcraft_ui_registry::rect_of("test:two").is_some(), side_by_side, "{width} points wide");
+        });
+    }
+}
+
+/// #9083: a keyboard choice in that dropdown closes it and gives the focus back to its field.
+#[test]
+fn a_keyboard_choice_closes_the_dropdown_in_place_of_segments() {
+    let ctx = crate::test_support::context();
+    let mut selected = 0;
+    let mut picks = 0;
+    let mut step = |events: Vec<egui::Event>| {
+        frame(&ctx, events, |ui| {
+            let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(120.0, 120.0));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            let config = Segments { proportional: true, targets: &["test:one", "test:two", "test:both"], ..Default::default() };
+            picks += usize::from(segmented(&mut row, &mut selected, &["One Side", "Two Sides", "Symmetric"], config));
+        });
+        (selected, picks, registry::rect_of("test:two").is_some(), ctx.memory(|m| m.focused()))
+    };
+    step(vec![]);
+    let (.., open, trigger) = step(key(egui::Key::Tab));
+    assert!(!open && trigger.is_some(), "Tab reaches the field");
+    step(key(egui::Key::Enter));
+    let (.., open, _) = step(vec![]);
+    assert!(open, "Enter opens the list");
+    for _ in 0..2 {
+        step(key(egui::Key::Tab));
+    }
+    step(key(egui::Key::Enter));
+    for _ in 0..30 {
+        step(vec![]);
+    }
+    assert_eq!(step(vec![]), (1, 1, false, trigger), "the choice is made once, the list closed, the field focused");
+}
+
+/// A line to choose reads as a button with its state and takes the keyboard. Its text is marked by
+/// a drag and copied, alone or on into the report line below it, and only a click chooses.
+#[test]
+fn a_line_to_choose_keeps_its_text_to_mark_and_copy() {
+    use egui::{Event, Key, OutputCommand};
+    const LINE: &str = "R  2.00 mm";
+    const BELOW: &str = "Circumference  12.57 mm";
+    let ctx = context();
+    ctx.enable_accesskit();
+    let mut time = 0.0;
+    let mut step = |events: Vec<Event>| {
+        // Slow enough that no two clicks are a double-click.
+        time += 0.2;
+        let mut clicked = false;
+        let output = raw_frame(&ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                clicked |= line_picker(ui, "radius", LINE, true).clicked();
+                text(ui, BELOW, Text::Report("below", false));
+            });
+        });
+        (clicked, output.platform_output)
+    };
+    let copied = |output: &egui::PlatformOutput| {
+        output.commands.iter().find_map(|c| if let OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None })
+    };
+    step(vec![]);
+    let tree = step(vec![]).1.accesskit_update.unwrap();
+    let node = tree.nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(LINE)).unwrap();
+    assert_eq!((node.role(), node.toggled()), (egui::accesskit::Role::Button, Some(egui::accesskit::Toggled::True)));
+
+    let line = registry::rect_of("dialog:list:radius").unwrap();
+    let below = registry::rect_of("dialog:report:below").unwrap();
+    let start = egui::pos2(line.left() + 1.0, line.center().y);
+    for (end, marked) in [(egui::pos2(line.right() - 1.0, start.y), vec![LINE]), (below.right_center() - egui::vec2(1.0, 0.0), vec![LINE, BELOW])] {
+        let chosen = [pointer(start, true), vec![Event::PointerMoved(end)], pointer(end, false)].map(|events| step(events).0);
+        assert_eq!(chosen, [false; 3], "a drag chooses nothing");
+        let text = copied(&step(vec![Event::Copy]).1).unwrap();
+        assert_eq!(text.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>(), marked);
+    }
+    step(pointer(line.center(), true));
+    assert!(step(pointer(line.center(), false)).0, "a click chooses");
+    assert_eq!(copied(&step(vec![Event::Copy]).1).as_deref(), Some(LINE), "with nothing marked the clicked line is copied, as any label");
+    ctx.memory_mut(|m| m.stop_text_input());
+    step(key(Key::Tab));
+    assert!(ctx.memory(|m| m.focused()).is_some(), "Tab reaches it");
+    assert!(step(key(Key::Enter)).0, "Enter chooses");
 }

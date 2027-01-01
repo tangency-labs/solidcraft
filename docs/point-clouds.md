@@ -2,8 +2,8 @@
 
 A point cloud is scanned points kept in the design as a reference to model from (#5151): a
 lidar or SLAM map, a photogrammetry result, a part from a handheld scanner. It is drawn as dots
-in the viewport, depth-tested with the bodies, and never becomes a body; nothing in the timeline
-depends on it.
+in the viewport, depth-tested with the bodies. A scan mesh keeps its own copy of the measured
+surface. The cloud remains available as a reference.
 
 ## Files
 
@@ -31,8 +31,10 @@ after the turn.
 
 ## Reloading
 
-A cloud remembers where its file was (`source`, the absolute path it was inserted from), so a
-file that changed can be read again: **Reload from file** in the Edit Point Cloud card, or
+A cloud remembers where its file was (`source`), so a file that changed can be read again. The
+open design has the whole path; a saved one names the file from the design's own folder, as a
+link does, or keeps the whole path for a file on another drive or server. To read it again, use
+**Reload from file** in the Edit Point Cloud card, or
 `pointcloud.reload`. The points, colours, segments, triangles and properties are replaced; the
 name, placement, units, up axis, point size and colouring are kept, and so are the filters on properties
 the file still has. A filter on a set of named values goes when the file no longer names them.
@@ -128,21 +130,32 @@ colours).
 
 ## Deviation from a body
 
-`pointcloud.deviation` measures how far each point of a cloud lies from a body. It reads the
-cloud and the body where they are placed now and changes nothing: no placement, no colour, no undo
-step. It does not align the cloud, scale it or leave points out as outliers.
+`pointcloud.deviation` measures how far a scan lies from a CAD body. Give either a point cloud
+(`cloud`, by id or name) or a mesh body (`mesh`, by its placed body name). Both inputs keep their
+current placements. Measuring leaves the design and its undo history unchanged.
+
+For example, to check a partial STL or OBJ scan called Scan against a part called Housing, use
+
+```json
+{"command": "pointcloud.deviation", "params": {"mesh": "Scan", "body": "Housing", "tolerance": 0.1, "per_point": true}}
+```
+
+The command samples the mesh body's stored vertices in index order. A vertex shared by several
+triangles counts once. Indices in `worst` and `failures` refer to the placed mesh, whose vertex
+order can differ from the file's. The result gives `mesh` and `mesh_vertices` in place of
+`cloud` and `cloud_points`. The cloud's `point_precision_mm` field is absent for a mesh.
 
 - **Exact geometry.** Each distance is the kernel's closest-point solve on the body's faces as they
   are trimmed, with their edges and vertices. A point past a face's edge is measured to that edge,
   not to the face's unbounded surface. The display mesh plays no part, so a finer or coarser view
-  gives the same result. A mesh body is refused.
+  gives the same result. The reference `body` must have exact faces.
 - **Sign.** For a body that encloses a volume, measured on all its faces, each distance has a sign:
   positive outside the material, negative inside it, zero on the boundary within the body's own
   tolerance. The kernel's exact point classification decides the side. A face set (`faces`) or an
   open body has no inside, so its distances are unsigned and `signed: true` is refused.
-- **Sampling.** At most `max_samples` points are measured (100,000 unless asked). A larger cloud is
+- **Sampling.** At most `max_samples` points are measured (100,000 unless asked). A larger scan is
   sampled at every *n*-th point, from the first point, with *n* the smallest whole number that keeps
-  the count within the limit. The result gives `cloud_points`, `sample_step`, `sampled`, `measured`
+  the count within the limit. The result gives `sample_step`, `sampled`, `measured`
   and `failed`, and `sampled` = `measured` + `failed`. A point the kernel cannot measure is listed in
   `failures` and left out of the statistics; it never counts as 0.
 - **Statistics.** `mean_abs_mm`, `rms_mm`, `max_abs_mm`, `mean_signed_mm` (signed only) and
@@ -150,8 +163,16 @@ step. It does not align the cloud, scale it or leave points out as outliers.
   `within_tolerance_fraction` is `within_tolerance` / `measured`. With no measured point, each is
   `null`, not 0. `worst` lists the farthest points with their closest point on the body, and
   `per_point: true` adds every distance in sampling order.
-- **Filters and visibility** change only what the view shows. Every point of the cloud is a
-  candidate to measure.
+- **Filters and visibility** are ignored by default. For a cloud, set `shown_only: true`
+  to apply visibility and up to four point filters before sampling. This uses the placed
+  points, regardless of camera position or occlusion. A hidden cloud, or one in a hidden Point
+  Clouds folder, gives no measurements. The filters are read as the 3D view reads them: limits
+  as 32-bit floats, ends included, and of a property's named values only those less than 32
+  above the smallest.
+  The command refuses mesh inputs, filters on other elements and more than four filters
+  with this option. `left_out` counts excluded points before sampling. `left_out_by` lists
+  the active filter properties or `visibility`. With `per_point: true`, `sample_indices`
+  maps the distances back to the original cloud.
 
 What the numbers do and do not say:
 
@@ -159,7 +180,7 @@ What the numbers do and do not say:
   `body_tolerance_mm` is the body's own tolerance. The cloud stores its coordinates as 32-bit floats,
   and `point_precision_mm` says how far a stored point may lie from the value in its file.
 - **Sampling error.** `max_abs_mm` is the largest distance among the measured points, not a
-  certified maximum. A point the cloud does not have, or that sampling skipped, may lie farther.
+  certified maximum. A point missing from the scan or skipped by sampling may lie farther.
 - **Coverage.** The distances go from the points to the body only. A part of the body with no
   points near it does not show up, so a missing feature or a gap in the scan can go unseen.
 - **Scanner uncertainty.** The scanner's own noise and errors are in the points, and the command
@@ -210,6 +231,72 @@ preview moves the point cloud, click the points where the preview shows them to 
 origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
 Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
+## An open mesh from height samples
+
+For a surface with one height per location, preview the measured patches in a CLI script or
+through MCP. For example, project along the design's Z axis onto XY.
+
+```json
+{"command":"scan.mesh","params":{"cloud":"Tiles","direction":[0,0,1],"max_edge":1.5,"preview":true}}
+```
+
+The command uses the placed points, including hidden ones. To choose a region, pass
+`rows` with distinct zero-based indices into the stored cloud, after any thinning at insert.
+Select between 3 and 2,000,000 samples. The command reports both rows if their heights
+disagree at the same projected location. Use a smaller region or change the direction.
+
+`max_edge` limits each triangle edge in 3D, in millimetres. On a square grid with 1 mm spacing
+a diagonal measures about 1.414 mm. A limit of 1.5 mm keeps these triangles, while 1.4 mm
+leaves the grid empty. Short edges alone cannot prove that the space between samples was
+measured. Inspect the patch areas, boundaries and unused points before applying.
+`spacing_mm` describes the shortest incident edges on the retained mesh, or is null for an
+empty preview. Counts are complete. Lists show up to 100 patches and 4096 rows per category.
+`truncated` flags shorter lists. A boundary always ends with an edge back to its first row.
+
+To add the mesh at the root of the design, run the same request with `preview` set to false
+(the default). Optionally set `body_name` and pass the preview's `source.digest` as
+`expected_digest` to refuse a changed scan. Undo removes the mesh in one step. The mesh
+can be sectioned or exported and keeps its open edges. Reopening requires no scan file.
+
+Call `scan.mesh_source` with the returned `feature` to check the saved settings and the
+source row of each vertex. Use `offset` to page through the vertex and unused row lists,
+4096 entries at a time. Moving the cloud or reloading changed measurements sets `stale`
+without moving or replacing the mesh. Deleting the cloud also sets `missing`. To use new
+measurements, preview and create another mesh.
+
+Pasting a scan mesh in the same design keeps its link to the cloud. When Break Link
+brings in a mesh's history from another design, the measurements stay there. The saved
+rows and settings remain available. The report gives `source.cloud` as 0 and sets both
+`missing` and `stale`, even if a local cloud has the same number as the original.
+
+## A plane through scan points
+
+`construct.plane.best_fit` makes the construction plane nearest three or more picked points (least
+squares), to sketch on a scanned face. It is a command only for now, without a button.
+
+```json
+{"command": "construct.plane.best_fit", "params": {"name": "Top", "points": [
+  {"cloud": "Scan", "point": [0, 0, 5]}, {"cloud": "Scan", "point": [40, 0, 5]},
+  {"cloud": "Scan", "point": [40, 30, 5]}, {"cloud": "Scan", "point": [0, 30, 5]}]}}
+```
+
+- Each scan point is the shown point of the cloud nearest the place given. Up to 1000 points.
+- Fixed points can go with them. A plane on vertices, construction points or sketch points takes no
+  scan points: it follows the model, and one on a scan follows the scan.
+- The reply says how well the plane fits: `points`, how many; `rms`, the root mean square of their
+  distances from it; and `largest`, the largest of them (mm).
+- Three points give the plane `construct.plane.three_points` makes: it starts at the first, its X
+  runs towards the second, it faces by the order of the picks, and nothing is off it. From four
+  points on, its origin is the middle of the points. Its X and the side it faces still come from
+  the order of the picks, so they turn with the cloud. `reverse` turns either round.
+- A scan point is known by its place in the cloud's file. The plane follows the cloud when it is
+  moved, aligned or given another unit or up axis, and a reload finds the points again whatever
+  their order and whichever others came or went.
+- When the cloud no longer has one of the points (another scan, a point thinned out, the cloud
+  deleted), the plane stays where it was, with a warning to pick its points again.
+- A plane copied with its component, into another design or pasted somewhere else keeps its points
+  where they are; the copy does not follow the cloud.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of
@@ -223,8 +310,8 @@ Scripted `view.pick` calls use the stored point cloud placement, even while the 
   `occurrence.move` takes it).
 - `pointcloud.reload` — `cloud`; reads its file again (see [Reloading](#reloading)).
 - `pointcloud.delete`.
-- `pointcloud.deviation` — `cloud`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
-  `max_samples?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
+- `pointcloud.deviation` — `cloud` or `mesh`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
+  `max_samples?`, `shown_only?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
 - `pointcloud.list` — each cloud with its `source`, its segment and triangle counts, its properties (name, whole-numbered or not, span, named
   values), its filters and its ramp's range as drawn (`color_range`).
 - `view.pick` — with `clouds: true` (or `cloud_radius`, or `point_px` in the app) picks cloud

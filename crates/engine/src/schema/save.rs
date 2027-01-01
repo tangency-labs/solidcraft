@@ -98,6 +98,9 @@ pub struct SaveParams {
     /// design's own file. Default: false.
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// Create any missing parent folders under `path`, inside the allowed folders. Default: false.
+    #[serde(default)]
+    pub create_folders: Option<bool>,
     /// Sign the saved design with GnuPG, appending one record to its provenance. Default: false.
     /// Accepted only from the app's own Save (the user chose the key); a script or agent is
     /// refused.
@@ -166,6 +169,9 @@ pub struct SaveAsParams {
     /// program or computer changed it. Default: false.
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// Create any missing parent folders under `path`, inside the allowed folders. Default: false.
+    #[serde(default)]
+    pub create_folders: Option<bool>,
     /// Sign the saved design with GnuPG, appending one record to its provenance. Default: false.
     /// Accepted only from the app's own Save (the user chose the key); a script or agent is
     /// refused.
@@ -223,6 +229,11 @@ pub struct SaveResult {
     /// the file will say. Also the last of `warnings`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_warning: Option<String>,
+    /// Saving to another file: the drawings the design kept in drawing files (`.scdwg`) of their
+    /// own, by name. The new file holds them itself; the drawing files are not changed and still
+    /// draw the original (#39388). Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drawings_moved_in: Vec<String>,
     /// The bodies the design shows, by their shown names (each placement of a component by its
     /// own), whose print faces (`body.print_face`) the file was written without, because print
     /// faces are not kept (#11512); the design on screen keeps them. Empty when it has none or

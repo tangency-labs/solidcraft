@@ -211,6 +211,11 @@ pub(crate) fn command_opened(app: &mut SolveApp, id: &str, reply: &serde_json::V
     if matches!(id, "drawing.open" | "drawing.create") {
         app.drawing_workspace.return_to = None;
     }
+    if id == "drawing.create"
+        && let Some(made) = app.session.open_drawing
+    {
+        app.drawing_workspace.projection_seen.insert((app.session.uid, made));
+    }
     if !app.preferences.design_sub_tab_sheets || !matches!(id, "drawing.open" | "drawing.create" | "drawing.sheet.add") {
         return;
     }
@@ -236,7 +241,10 @@ pub(crate) fn menu_entries(app: &SolveApp) -> Vec<(String, String)> {
         .drawings
         .iter()
         .flat_map(|drawing| {
-            drawing.sheets.iter().map(|sheet| (format!("sheet.open:{}", subject(drawing.id, sheet.id)), format!("{} · {}", drawing.name, sheet.name)))
+            drawing.sheets.iter().map(|sheet| {
+                let name = crate::i18n::tr_sheet_name(&sheet.name);
+                (format!("sheet.open:{}", subject(drawing.id, sheet.id)), format!("{} · {name}", drawing.name))
+            })
         })
         .collect()
 }

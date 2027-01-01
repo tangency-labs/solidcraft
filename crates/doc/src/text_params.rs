@@ -435,6 +435,23 @@ impl Document {
         self.text_params.iter().find(|p| p.name == name)
     }
 
+    /// An explicit font reference can include a namespace (`=Fonts.ttf`).
+    /// A literal file with that name is written as `./=Fonts.ttf`.
+    pub fn font_parameter(font: &str) -> Option<&str> {
+        let name = font.trim_start().strip_prefix('=')?.trim();
+        crate::expr::parameter_path(name).then_some(name)
+    }
+
+    /// Resolve a sketch text's font family. Only literal font choices can name files.
+    pub fn text_font(&self, name: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
+        let value = self.text_value(name, vals)?;
+        let family = value.trim();
+        if family.is_empty() || solidcraft_sketch::check_family(family).is_err() {
+            return Err(DocError::Invalid(format!("text parameter `{name}` must give a font family name")));
+        }
+        Ok(family.to_string())
+    }
+
     /// Resolve a thread size with the sketch text evaluator, preserving literal designations.
     pub fn eval_thread_designation(&self, source: &str, vals: &BTreeMap<String, Value>) -> String {
         // A designation the thread service reads is literal, whatever words it shares with a

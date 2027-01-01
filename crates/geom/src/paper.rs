@@ -169,12 +169,43 @@ pub enum ObjectKind {
     FeatureFrame,
     /// A GD&T datum feature: its boxed letters, with the leader to its filled triangle.
     DatumFeature,
+    /// A weld symbol's strokes, fills, lettering and its leader to what it welds.
+    WeldAnnotation,
     /// An export's provenance stamp: the line naming the design version it was made from, drawn
     /// only into an exported file, never on the sheet page.
     Provenance,
 }
 
 impl ObjectKind {
+    /// Whether it is a table on the sheet (a parts list, a revision table, and any table kind added
+    /// later): what snaps to the drawing border, the title block and the other tables when placed or
+    /// dragged. Every kind is named, with no catch-all, so a new kind can't build until it says
+    /// whether it is a table.
+    pub fn is_table(self) -> bool {
+        match self {
+            ObjectKind::PartsList | ObjectKind::RevisionTable => true,
+            ObjectKind::SheetBorder
+            | ObjectKind::DrawingBorder
+            | ObjectKind::TitleBlock
+            | ObjectKind::View
+            | ObjectKind::Sketch
+            | ObjectKind::Fill
+            | ObjectKind::PlacedSymbol
+            | ObjectKind::Dimension
+            | ObjectKind::Note
+            | ObjectKind::CentreMark
+            | ObjectKind::CentreLine
+            | ObjectKind::ViewLabel
+            | ObjectKind::Balloon
+            | ObjectKind::RevisionTag
+            | ObjectKind::SheetImage
+            | ObjectKind::FeatureFrame
+            | ObjectKind::DatumFeature
+            | ObjectKind::WeldAnnotation
+            | ObjectKind::Provenance => false,
+        }
+    }
+
     /// The layer DXF and PDF put this kind's groups on: its name in capitals, as DXF layers are
     /// named.
     pub fn layer(self) -> &'static str {
@@ -198,6 +229,7 @@ impl ObjectKind {
             ObjectKind::PlacedSymbol => "PLACED_SYMBOL",
             ObjectKind::FeatureFrame => "FEATURE_FRAME",
             ObjectKind::DatumFeature => "DATUM_FEATURE",
+            ObjectKind::WeldAnnotation => "WELD_ANNOTATION",
             ObjectKind::Provenance => "PROVENANCE",
         }
     }
@@ -218,7 +250,8 @@ impl ObjectKind {
             | ObjectKind::ViewLabel
             | ObjectKind::Balloon
             | ObjectKind::FeatureFrame
-            | ObjectKind::DatumFeature => 3,
+            | ObjectKind::DatumFeature
+            | ObjectKind::WeldAnnotation => 3,
             ObjectKind::Note => match of {
                 DrawnFor::View => 3,
                 DrawnFor::Sheet => 5,

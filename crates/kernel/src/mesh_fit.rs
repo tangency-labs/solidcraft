@@ -11,7 +11,8 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
 
 pub use solidcraft_kernel_api::mesh_fit::{
-    ConvertedMesh, FACE_ORDER_VERSION, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind, SourceMesh,
+    ConvertedMesh, FACE_ORDER_VERSION, HeightMesh, HeightPatch, MAX_HEIGHT_SAMPLES, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport,
+    Overlaps, ReconstructionKind, SourceMesh,
 };
 
 #[cfg(not(feature = "solidcore"))]
@@ -27,10 +28,10 @@ use solidcraft_kernel_solidcore::backend::Solidcore;
 /// # Errors
 /// [`MeshFitError`]: a malformed or too large mesh, an invalid tolerance, a failure while building
 /// or exporting the solid, and cancellation; always in the stub build.
-pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshReconstruction, MeshFitError> {
+pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, overlaps: Overlaps) -> Result<MeshReconstruction, MeshFitError> {
     match which(OpKind::MeshFit) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.reconstruct_mesh(positions, triangles, tolerance),
+        Which::Solidcore => Solidcore.reconstruct_mesh(positions, triangles, tolerance, overlaps),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(MeshFitError::Failed(format!("fitting a mesh: {NO_KERNEL}").into())),
     }
@@ -48,10 +49,11 @@ pub fn reconstruct_repaired_mesh(
     repaired: SourceMesh<'_>,
     given: SourceMesh<'_>,
     tolerance: f64,
+    overlaps: Overlaps,
 ) -> Result<(MeshReconstruction, ConvertedMesh), MeshFitError> {
     match which(OpKind::MeshFit) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.reconstruct_repaired_mesh(repaired, given, tolerance),
+        Which::Solidcore => Solidcore.reconstruct_repaired_mesh(repaired, given, tolerance, overlaps),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(MeshFitError::Failed(format!("fitting a mesh: {NO_KERNEL}").into())),
     }
@@ -68,6 +70,33 @@ pub fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRep
     match which(OpKind::MeshFit) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.repair_mesh(positions, triangles, &|| crate::stop_token().is_some_and(|token| token.is_cancelled())),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(MeshFitError::Failed(format!("repairing a mesh: {NO_KERNEL}").into())),
+    }
+}
+
+/// Make open patches from measured points with one height per projected location.
+///
+/// # Errors
+/// Invalid input, a failed or cancelled triangulation, or no kernel.
+pub fn mesh_heights(points: &[Vec3], direction: Vec3, max_edge: f64) -> Result<HeightMesh, MeshFitError> {
+    match which(OpKind::MeshFit) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.mesh_heights(points, direction, max_edge),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(MeshFitError::Failed(format!("meshing a scan: {NO_KERNEL}").into())),
+    }
+}
+
+/// Whether [`repair_mesh`] would close the mesh, asked with a small part of its work limit:
+/// `None` where that is not enough to tell.
+///
+/// # Errors
+/// [`MeshFitError`]: a malformed mesh, and cancellation; always in the stub build.
+pub fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Option<bool>, MeshFitError> {
+    match which(OpKind::MeshFit) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.repair_closes(positions, triangles, &|| crate::stop_token().is_some_and(|token| token.is_cancelled())),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(MeshFitError::Failed(format!("repairing a mesh: {NO_KERNEL}").into())),
     }

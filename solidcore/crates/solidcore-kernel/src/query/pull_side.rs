@@ -619,7 +619,7 @@ fn no_answer(e: &SolidError) -> bool {
 /// The outward unit normal of face `f` of `b` at `p`, a point of it (within the body's zone
 /// tolerance and the face's own): exact, from the face's surface. `None` for a point off the
 /// face, and where the kernel gives none (a pole, a face with material on both sides).
-fn normal_at(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Result<Option<Vec3>> {
+pub fn normal_at(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Result<Option<Vec3>> {
     let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let Ok(face) = b.face(f) else { return Ok(None) };
     let face_tol = zone_tol3d(k, face.tolerance);

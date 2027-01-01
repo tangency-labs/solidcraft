@@ -1,1 +1,0 @@
-exchange: a STEP B-spline edge that stops short of the vertex ahead of it is carried on to it, so the body meshes

@@ -37,13 +37,15 @@ pub const INTERFERENCE_DOC: &str = "study: id|name; occurrences?: [ids or names]
      default every occurrence), with against?: [ids or names] (check only against these) or \"*\" (against the rest of the design), \
      or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (skip pairs by occurrence id or name, \
      including descendants, or placed body name; occurrences take precedence); samples? \
-     (2…1000, default the study's steps + 1); budget_s?: seconds (above 0, at most 86400; default a fixed work budget): the \
+     (2…1000, default the study's steps + 1, at most 1000); budget_s?: seconds (above 0, at most 86400; default a fixed work budget): the \
      time the check may take instead, looked at between samples, for a mechanism such as a gear train that needs longer → intended?: [{a, b, reason}] (pairs of bodies declared intended, for the session or saved in the design with assembly.intended_contact.add: not checked, never a collision); collisions: [{a, b, first_step, last_step, steps: [[from, to]…] (the step ranges where they overlap), \
      volume_mm3 (the most volume they share at a sample, worked out exactly from the bodies), deepest_step (the first sample \
      sharing that volume), not_measured (null, or why the volume was not worked out at every sample they overlap, such as \
      a budget it ran past: then volume_mm3 and deepest_step are null, never an estimate), depth_mm (the greatest certified \
      lower bound on penetration at the checked samples; 0 where a face has no depth bound and the shared volume alone found \
-     the overlap)}], clear (every sample checked and none collide; never while truncated), \
+     the overlap)}], clear (every sample checked and none collide; never while truncated; it says nothing of the steps between samples), \
+     note? (when the samples are fewer than the study's steps + 1: how many poses the study is played at, so not every step is \
+     checked), \
      pairs (checked), samples (taken), truncated (the work budget, or budget_s, ran out; checked_to: the last step checked), budget_s \
      (when given), stopped_at, \
      stopped_by_loop. The study plays as motion.play plays it but contact sets do not stop it, on a copy (the design is not \
@@ -697,10 +699,18 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         .into_values()
         .map(|(cable, samples, reason)| UnbuiltCable { cable, first_step: step_of(&m, samples[0], n), steps: ranges(&m, &samples, n), reason })
         .collect();
+    // Fewer samples than steps (the limit, or `samples`) leaves steps between them unchecked.
+    let note = (n <= m.steps as usize).then(|| {
+        format!(
+            "the study has {} steps and was to be checked at only {n} poses spread evenly along it, not at every step: an overlap that begins and ends between two of them is missed",
+            m.steps
+        )
+    });
     let reply = MotionInterference {
         study: m.name.clone(),
         steps: m.steps,
         clear,
+        note,
         collisions,
         unbuilt,
         intended,

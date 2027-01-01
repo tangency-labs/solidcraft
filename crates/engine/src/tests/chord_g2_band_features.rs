@@ -152,19 +152,32 @@ fn a_g2_round_over_a_counterbore_whose_pin_touches_its_wall_builds() {
     }
 }
 
-/// #36692: a chord or G2 round over a pin taller than the round is refused, naming the pin, as
-/// the constant round is, and the part stays as it was. Both removed it with no message.
+/// #36692: a chord or G2 round keeps a pin taller than the round. A concave round adds material,
+/// so its result is the union of the bare rounded block and the pin, in either feature order.
 #[test]
-fn chord_and_g2_rounds_that_would_remove_a_pin_are_refused() {
+fn chord_and_g2_rounds_keep_a_tall_pin() {
     for off in [0.8, 1.0] {
         for (kind, size) in sizes() {
-            let mut s = Session::default();
-            block(&mut s, 0.0, "B");
-            pin(&mut s, off, 6.0);
-            let before = volume(&mut s);
-            let e = s.execute("solid.fillet", &json!({"edges": [[5, -10, 12]], "radius": size, "type": kind})).unwrap_err().to_string();
-            assert!(e.contains("boss inside its band"), "{kind}, {off} from the wall: {e}");
-            assert!((volume(&mut s) - before).abs() < 1e-9, "{kind}, {off} from the wall");
+            let built = |round_first: bool| {
+                let mut s = Session::default();
+                block(&mut s, 0.0, "B");
+                let round = |s: &mut Session| run(s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+                if round_first {
+                    round(&mut s);
+                    assert!((volume(&mut s) - 9000.0 - fill()).abs() < 1e-5);
+                }
+                pin(&mut s, off, 6.0);
+                if !round_first {
+                    round(&mut s);
+                }
+                volume(&mut s)
+            };
+            let (got, want) = (built(false), built(true));
+            assert!((got - want).abs() < 1e-5, "{kind}, {off} from the wall: {got} against {want}");
+            if kind == "chord" {
+                let by_hand = 9000.0 + fill() + 6.0 * PI * 0.25 - over_hole(off);
+                assert!((got - by_hand).abs() < 1e-5, "{off} from the wall: {got} against {by_hand}");
+            }
         }
     }
 }
@@ -218,8 +231,8 @@ fn error_of(s: &Session, name: &str) -> Option<String> {
 /// (`solidcraft-cli run --save`): "Pinned", whose chord round removed its pin, and "Drilled",
 /// whose G2 round filled its hole, both saved with no error as the block with its round alone,
 /// `9000 + (1 - pi/4) 2.5^2 20`. Opened, both are shown as saved. The rebuild says both came out
-/// differently and keeps the saved ones. Undo shows the rebuild: the chord round refused, the pin
-/// there, and the G2 round with the hole through it.
+/// differently and keeps the saved ones. Undo shows the rebuild: the chord round with its pin
+/// standing in it, and the G2 round with the hole through it.
 #[test]
 fn rounds_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
     let lost = 9000.0 + fill();
@@ -235,14 +248,13 @@ fn rounds_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
         assert!((volume_of(&mut s, name) - lost).abs() < 1e-5, "{name} kept: {}", volume_of(&mut s, name));
     }
     run(&mut s, "edit.undo", json!({}));
-    let refused = error_of(&s, "Chord round");
-    assert!(refused.as_deref().is_some_and(|e| e.contains("boss inside its band")), "{refused:?}");
+    assert_eq!(error_of(&s, "Chord round"), None);
     assert_eq!(error_of(&s, "G2 round"), None);
     // the pin stands 6 over the block; the hole takes 4 of its circle below the block's top and
     // its piece of the round, which is not the circle's here but within 0.05 of it
     let circle = PI * 0.25;
     let pinned = volume_of(&mut s, "Pinned");
-    assert!((pinned - (9000.0 + 6.0 * circle)).abs() < 1e-5, "{pinned}");
+    assert!((pinned - (lost + 6.0 * circle - over_hole(1.0))).abs() < 1e-5, "{pinned}");
     let drilled = volume_of(&mut s, "Drilled");
     assert!((drilled - (lost - 4.0 * circle - over_hole(1.0))).abs() < 0.05, "{drilled}");
 }
@@ -317,16 +329,16 @@ fn a_wide_round_that_gets_a_pins_piece_back_loses_nothing_of_itself() {
 }
 
 /// #36825: a pin 0.3 high and 1.6 from the wall, where the round is only 0.168 high at its middle:
-/// its top stands clear of the round there, and it is refused by name as before.
+/// its top stands clear of the round there. The round adds its fill less the overlap with the pin.
 #[test]
-fn a_round_that_would_remove_the_middle_of_a_short_pin_is_refused() {
+fn a_round_keeps_the_middle_of_a_short_pin() {
     let mut s = Session::default();
     block(&mut s, 0.0, "B");
     pin(&mut s, 1.6, 0.3);
     let before = volume(&mut s);
-    let e = s.execute("solid.fillet", &json!({"edges": [[5, -10, 12]], "radius": R})).unwrap_err().to_string();
-    assert!(e.contains("boss inside its band"), "{e}");
-    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+    run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": R}));
+    let want = before + fill() - under_round(1.6, 0.3);
+    assert!((volume(&mut s) - want).abs() < 1e-5, "{} against {want}", volume(&mut s));
 }
 
 /// #36825: a pin the round covers all over builds as before with every type, however little the
@@ -384,9 +396,9 @@ fn a_g2_round_over_a_touching_pin_refused_by_0_69_0_builds_when_opened() {
     assert!(error_of(&s, "Fillet1").is_some_and(|e| e.contains("carried on")), "0.69.0 refused it: {:?}", error_of(&s, "Fillet1"));
     assert!((volume(&mut s) - sharp).abs() < 1e-5, "as saved: {} against {sharp}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "P");
     assert!((volume(&mut s) - sharp).abs() < 1e-5, "kept: {} against {sharp}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(error_of(&s, "Fillet1"), None);
     // as in the test of the three parts: the part with its hole and round alone, and the pin
     let round = 16_924.516_188 + pin;

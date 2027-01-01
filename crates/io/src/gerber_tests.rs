@@ -659,6 +659,49 @@ fn clear_polarity_cuts_a_hole() {
     assert!((covered(&l) - (100.0 - std::f64::consts::PI)).abs() < 1e-9, "{}", covered(&l));
 }
 
+/// A 10 by 10 copper square.
+const SQUARE: &str = "G36*X0Y0D02*G01*X10000000Y0D01*Y10000000D01*X0D01*Y0D01*G37*";
+
+/// Checks the area inside each contour of the layer `body` draws, largest first.
+fn assert_loop_areas(body: &str, want: &[f64]) {
+    let l = layer(body);
+    let mut areas: Vec<f64> = l.loops.iter().map(|x| loop_area(x).abs()).collect();
+    areas.sort_by(|a, b| b.total_cmp(a));
+    assert_eq!(areas.len(), want.len(), "{body}: {areas:?}");
+    for (a, w) in areas.iter().zip(want) {
+        assert!((a - w).abs() < 1e-9, "{body}: {areas:?} vs {want:?}");
+    }
+    assert!(l.warnings.is_empty(), "{body}: {:?}", l.warnings);
+}
+
+#[test]
+fn a_clear_shape_with_a_hole_leaves_the_copper_in_its_hole() {
+    let pi = std::f64::consts::PI;
+    // The square, the clear shape's edge of radius 2, and the island of radius 1 in its hole.
+    let island = [100.0, 4.0 * pi, pi];
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,4X2*%D10*X5000000Y5000000D03*"), &island);
+    // The same ring drawn as a full circle of radius 1.5 with a round aperture of 1.
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,1*%D10*G75*X6500000Y5000000D02*G03*X6500000Y5000000I-1500000J0D01*"), &island);
+    // Without a hole, nothing stays.
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,4*%D10*X5000000Y5000000D03*"), &island[..2]);
+}
+
+#[test]
+fn the_copper_in_a_clear_shapes_hole_is_what_was_there() {
+    let pi = std::f64::consts::PI;
+    // The copper already has a hole of radius 0.5 there: the island keeps it.
+    assert_loop_areas(
+        &format!("{SQUARE}%LPC*%%ADD10C,4X2*%%ADD11C,1*%D11*X5000000Y5000000D03*D10*X5000000Y5000000D03*"),
+        &[100.0, 4.0 * pi, pi, 0.25 * pi],
+    );
+    // Centred on the square's edge: half of the ring is over copper, and half of its hole.
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,4X2*%D10*X0Y5000000D03*"), &[100.0 - 2.0 * pi, 0.5 * pi]);
+    // A pad of its own that lies wholly in the hole stays as it is.
+    assert_loop_areas("%ADD10C,4X2*%%ADD11C,1*%D11*X5000000Y5000000D03*%LPC*%D10*X5000000Y5000000D03*", &[0.25 * pi]);
+    // No copper under the hole: nothing comes back.
+    assert_loop_areas(&format!("{SQUARE}%LPC*%%ADD10C,4X2*%%ADD11C,3*%D11*X5000000Y5000000D03*D10*X5000000Y5000000D03*"), &[100.0, 4.0 * pi]);
+}
+
 #[test]
 fn a_region_reaching_its_hole_by_a_cut_in_line_has_a_hole() {
     // Outer square, in to the inner square along y = 3, round it the other way, and back out.
@@ -752,6 +795,87 @@ fn aperture_shapes_that_keep_too_many_corners_together_are_refused() {
     assert_eq!(l.loops.len(), 1, "{:?}", l.warnings);
     let e = layer_refusal(&format!("{mac}{}D10*X0Y0D03*", defs(fit + 1)));
     assert!(e.contains(&format!("more than {MAX_APERTURE_VERTICES} corners")), "{e}");
+}
+
+#[test]
+fn gerber_x2_drill_reads_hits_slots_arcs_plating_and_warns_on_unsupported() {
+    let text = "\
+%TF.FileFunction,Plated,1,2,PTH,Drill*%
+%FSLAX46Y46*%
+%MOMM*%
+%TA.AperFunction,Plated,PTH,ViaDrill*%
+%ADD10C,0.3*%
+%TA.AperFunction,Plated,PTH,ComponentDrill*%
+%ADD11C,1.0*%
+%TD.AperFunction*%
+%ADD12C,2.0*%
+%TA.AperFunction,NonPlated,NPTH,MechanicalDrill*%
+%ADD13R,1.0X2.0*%
+D10*
+X5000000Y5000000D03*
+D11*
+X10000000Y5000000D03*
+G01*
+X12000000Y5000000D02*
+X15000000Y5000000D01*
+X16000000Y5000000D02*
+X16000000Y5000000D01*
+G75*
+X18000000Y8000000D02*
+G02X20000000Y6000000I0J-2000000D01*
+D12*
+X4000000Y8000000D03*
+D13*
+X6000000Y8000000D03*
+G36*
+G01*
+X0Y0D02*
+X1000000Y0D01*
+G37*
+%LPC*%
+X1000000Y1000000D03*
+M02*
+";
+    let d = read_gerber_drills(text).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        d.hits,
+        vec![
+            DrillHit { at: p(5.0, 5.0), diameter: 0.3, plated: Some(true), via: Some(true) },
+            DrillHit { at: p(10.0, 5.0), diameter: 1.0, plated: Some(true), via: Some(false) },
+            DrillHit { at: p(16.0, 5.0), diameter: 1.0, plated: Some(true), via: Some(false) },
+            DrillHit { at: p(4.0, 8.0), diameter: 2.0, plated: Some(true), via: None },
+        ]
+    );
+    assert_eq!(d.slots, vec![DrillSlot { a: p(12.0, 5.0), b: p(15.0, 5.0), diameter: 1.0, plated: Some(true) }]);
+    // Clockwise arc from (18, 8) to (20, 6) about (18, 6) is stored counter-clockwise from (20, 6) to (18, 8).
+    assert_eq!(d.arcs, vec![DrillArc { c: p(18.0, 6.0), a: p(20.0, 6.0), b: p(18.0, 8.0), diameter: 1.0, plated: Some(true) }]);
+    assert!(d.warnings.iter().any(|w| w.contains("non-round aperture D13")), "{:?}", d.warnings);
+    assert!(d.warnings.iter().any(|w| w.contains("Regions")), "{:?}", d.warnings);
+    assert!(d.warnings.iter().any(|w| w.contains("Clear polarity")), "{:?}", d.warnings);
+    assert!(d.hits.iter().all(|h| h.at != p(1.0, 1.0)), "clear-polarity flash must be skipped: {:?}", d.hits);
+}
+
+#[test]
+fn gerber_x2_drill_supports_inches_and_step_and_repeat() {
+    let text = "\
+%TF.FileFunction,NonPlated,1,2,NPTH,Drill*%
+%FSLAX24Y24*%
+%MOIN*%
+%ADD10C,0.1000*%
+D10*
+%SRX2Y1I0.5J0*%
+X1000Y2000D03*
+%SR*%
+M02*
+";
+    let d = read_gerber_drills(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+    assert_eq!(d.hits.len(), 2);
+    assert!((d.hits[0].at.x - 2.54).abs() < 1e-9 && (d.hits[0].at.y - 5.08).abs() < 1e-9);
+    assert!((d.hits[1].at.x - 15.24).abs() < 1e-9 && (d.hits[1].at.y - 5.08).abs() < 1e-9);
+    assert!((d.hits[0].diameter - 2.54).abs() < 1e-9);
+    assert_eq!(d.hits[0].plated, Some(false));
+    assert_eq!(d.hits[1].plated, Some(false));
 }
 
 #[test]

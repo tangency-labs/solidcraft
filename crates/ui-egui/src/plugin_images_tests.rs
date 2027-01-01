@@ -414,6 +414,7 @@ fn panel_button_package_icons_load_and_missing_or_refused_images_show_label_alon
             zones: vec![model::DockZone::Right],
             initially_visible: true,
             default_height: None,
+            on_show: None,
             layout: model::Layout { root: 0, nodes: vec![model::Node { widget: model::Widget::Button(over_button) }] },
         }],
         workspaces: Vec::new(),

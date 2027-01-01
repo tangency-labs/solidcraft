@@ -105,7 +105,7 @@ use std::sync::{Arc, OnceLock};
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::geom::context::ProofWork;
 use crate::limits;
-use crate::math::Vec3;
+use crate::math::{Point2, Vec3};
 use crate::nurbs::basis_basic::PTOL;
 use crate::nurbs::crv_tool::p2::make_compatible;
 use crate::nurbs::funcs_basic::CurveFunction;
@@ -182,6 +182,23 @@ impl PartialEq for KnotStorage {
     }
 }
 
+/// Not upstream: whether a B-spline of degree `p` on `knots` (nondecreasing, as many as
+/// its control points call for) evaluates at every finite parameter, points and
+/// derivatives (`sm_CrvEval`, `sm_CrvDerivs`): a degree below the evaluators' scratch
+/// bounds, finite knots, and every positive knot gap far above the `1e-24` (basis) and
+/// `SM_EFF_ZERO_SQ` (derivative) divisor guards. Each divisor they test is a difference
+/// of two knots on either side of the evaluated span (which `FindSpan` returns nonempty),
+/// so it is at least that span's length less a few roundings of the knots' size.
+fn evaluates_everywhere(knots: &[f64], p: usize) -> bool {
+    let size = knots.iter().fold(0.0_f64, |m, u| m.max(u.abs()));
+    let shortest = 1e-12 * (1.0 + size);
+    p < MAX_DEGREE
+        && size.is_finite()
+        && knots
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if b == a || b - a >= shortest))
+}
+
 /// A NURBS curve (upstream `NL_CURVE`): control points `Pw[0..=n]`, degree `p`,
 /// knots `U[0..=m]`.
 ///
@@ -199,21 +216,35 @@ pub struct Curve {
     /// Knot storage, at least `m + 1` entries.
     u: Arc<KnotStorage>,
     m: usize,
-    /// The curve's content digest, worked out once and shared by its clones ([`DigestMemo`]).
-    digest: DigestMemo,
+    /// What the curve has worked out once about itself, shared by its clones ([`CurveMemo`]).
+    memo: CurveMemo,
 }
 
-/// Not upstream: the content digest of a curve ([`crate::geom::content`]), kept once worked
+/// Not upstream: what a curve keeps about itself once worked out: its content digest and the
+/// box its points lie in as a UV trim ([`Curve::trim_hull`]).
+///
+/// The digest: the content digest of a curve ([`crate::geom::content`]), kept once worked
 /// out. Checks key each edge by its curve's digest, and a body carried from operation to
 /// operation brings the same curves (clones sharing their storage) to every check: about 88%
 /// of the control points hashed opening a design were a curve hashed before (T-7072, 1.1
 /// million points). Shared by clones, as the storage is, and dropped by every write to the
 /// curve ([`Curve::written`]), so a digest is never a curve's from before a write. Not part of
 /// what the curve is: equal curves are equal whatever either has worked out.
+///
+/// The box: a point tested against a face reads the box of every trim of the face's loops, a
+/// trim's many control points each time, and a face is tested at thousands of points. It took
+/// nearly half of the time of a shell of a drum with 120 holes (#24801).
 #[derive(Debug, Clone, Default)]
-struct DigestMemo(Arc<OnceLock<Option<crate::geom::content::ContentId>>>);
+struct CurveMemo(Arc<WorkedOut>);
 
-/// The curve as it is, without what it has worked out ([`DigestMemo`]): two equal curves read
+/// The values of a [`CurveMemo`].
+#[derive(Debug, Default)]
+struct WorkedOut {
+    digest: OnceLock<Option<crate::geom::content::ContentId>>,
+    trim_hull: OnceLock<Option<(Point2, Point2)>>,
+}
+
+/// The curve as it is, without what it has worked out ([`CurveMemo`]): two equal curves read
 /// alike whether or not either has been digested (structural snapshots compare these).
 impl std::fmt::Debug for Curve {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -223,7 +254,7 @@ impl std::fmt::Debug for Curve {
             p,
             u,
             m,
-            digest: _,
+            memo: _,
         } = self;
         f.debug_struct("Curve")
             .field("pw", pw)
@@ -235,16 +266,17 @@ impl std::fmt::Debug for Curve {
     }
 }
 
-impl PartialEq for DigestMemo {
+impl PartialEq for CurveMemo {
     fn eq(&self, _: &Self) -> bool {
         true
     }
 }
 
 impl Curve {
-    /// Drops the curve's digest ([`DigestMemo`]) ahead of a write: its clones keep theirs.
+    /// Drops what the curve has worked out ([`CurveMemo`]) ahead of a write: its clones keep
+    /// theirs.
     fn written(&mut self) {
-        self.digest = DigestMemo::default();
+        self.memo = CurveMemo::default();
     }
 
     /// Curve over whole arrays (`n = pw.len() - 1`, `m = u.len() - 1`).
@@ -268,7 +300,7 @@ impl Curve {
             p,
             u: Arc::new(KnotStorage::new(u)),
             m,
-            digest: DigestMemo::default(),
+            memo: CurveMemo::default(),
         })
     }
 
@@ -298,7 +330,7 @@ impl Curve {
             p,
             u: Arc::new(KnotStorage::new(u)),
             m,
-            digest: DigestMemo::default(),
+            memo: CurveMemo::default(),
         })
     }
 
@@ -315,7 +347,7 @@ impl Curve {
                 limits::try_filled(nk, 0.0).ok_or_else(mem)?,
             )),
             m,
-            digest: DigestMemo::default(),
+            memo: CurveMemo::default(),
         })
     }
 
@@ -390,6 +422,40 @@ impl Curve {
     #[must_use]
     pub(crate) fn knots_are_nondecreasing(&self) -> bool {
         self.u.knots.len() > self.m && self.u.nondecreasing_prefix() > self.m
+    }
+
+    /// Not upstream: the box `(lo, hi)` of the curve's control points in `x` and `y`, which
+    /// holds every point the curve evaluates to between its end knots (the convex hull
+    /// property), or `None` unless the curve is one that evaluates at every parameter there:
+    /// as many knots as its control points call for, none below the one before it
+    /// ([`evaluates_everywhere`]), every weight positive and every point finite. Worked out
+    /// once and kept with the curve ([`CurveMemo`]).
+    #[must_use]
+    pub(crate) fn trim_hull(&self) -> Option<(Point2, Point2)> {
+        *self.memo.0.trim_hull.get_or_init(|| {
+            let (p, knots, cpts) = (self.p, self.knots(), self.cpts());
+            let well_made = p >= 1
+                && cpts.len() > p
+                && knots.len() == cpts.len() + p + 1
+                && knots.windows(2).all(|w| matches!(w, [a, b] if a <= b));
+            if !(well_made && evaluates_everywhere(knots, p)) {
+                return None;
+            }
+            let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
+            let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for c in cpts {
+                if !(c.w == NOW || (c.w > 0.0 && c.w.is_finite())) {
+                    return None;
+                }
+                let e = c.to_euclid();
+                if !(e.x.is_finite() && e.y.is_finite()) {
+                    return None;
+                }
+                lo = Point2::new(lo.x.min(e.x), lo.y.min(e.y));
+                hi = Point2::new(hi.x.max(e.x), hi.y.max(e.y));
+            }
+            (lo.x <= hi.x && lo.y <= hi.y).then_some((lo, hi))
+        })
     }
 
     /// Inclusive range of control-point indices active over `[lo, hi]` inside the natural
@@ -1588,9 +1654,9 @@ impl crate::geom::content::Content for Curve {
             p,
             u,
             m,
-            digest,
+            memo,
         } = self;
-        let own = digest.0.get_or_init(|| {
+        let own = memo.0.digest.get_or_init(|| {
             let mut own = crate::geom::content::Digest::new();
             own.tag(0xC0);
             pw.as_slice().content(&mut own)?;
@@ -1628,7 +1694,7 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    /// A curve's digest is worked out once and kept with it ([`DigestMemo`]), and every write
+    /// A curve's digest is worked out once and kept with it ([`CurveMemo`]), and every write
     /// drops it: a written curve gets the digest of its new content (the digest a fresh curve
     /// of that content gets), while a clone taken before the write keeps the old one, as it
     /// keeps the old storage. Each writing method drops it, not only the storage's.
@@ -1674,6 +1740,37 @@ mod tests {
             Some(before),
             "equal content, equal digest"
         );
+    }
+
+    /// A trim's box ([`Curve::trim_hull`]) is worked out once and kept with the curve and its
+    /// clones, and every write drops it: a written curve gets the box of its new points, while
+    /// a clone taken before the write keeps the old one. The box is the control points' own:
+    /// of the arc's `(1, 0)`, `(1, 1)` and `(0, 1)`, the unit square.
+    #[test]
+    fn a_trims_box_is_kept_until_the_curve_is_written() {
+        let square = |x: f64, y: f64| Some((Point2::new(0.0, 0.0), Point2::new(x, y)));
+        let kept = |c: &Curve| c.memo.0.trim_hull.get().copied();
+        let a = arc();
+        assert_eq!(kept(&a), None);
+        assert_eq!(a.trim_hull(), square(1.0, 1.0));
+        let mut b = a.clone();
+        assert_eq!(kept(&b), Some(square(1.0, 1.0)), "a clone starts afresh");
+        b.cpts_mut()[2] = CPoint::new(0.0, 3.0, 0.0, 1.0);
+        assert_eq!(kept(&b), None, "a written curve kept its old box");
+        assert_eq!(b.trim_hull(), square(1.0, 3.0));
+        assert_eq!(kept(&a), Some(square(1.0, 1.0)), "the clone lost its box");
+        // no box where the curve may not evaluate: a knot below the one before it, a weight
+        // that is not positive, a point that is not finite
+        let mut c = a.clone();
+        c.knots_mut()[3] = -1.0;
+        assert_eq!(c.trim_hull(), None);
+        let mut d = a.clone();
+        d.cpts_mut()[1].w = 0.0;
+        assert_eq!(d.trim_hull(), None);
+        let mut e = a.clone();
+        e.cpts_mut()[0].x = f64::NAN;
+        assert_eq!(e.trim_hull(), None);
+        assert_eq!(a.trim_hull(), square(1.0, 1.0));
     }
 
     fn line2() -> Curve {

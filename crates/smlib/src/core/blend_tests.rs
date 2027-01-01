@@ -403,7 +403,7 @@ fn a_refused_round_names_a_size_that_builds() {
 /// ([`solidcore_ops::blend::session_refusal`]), one case per reason a SolidCraft blend of
 /// boxes and cylinders gives, each the kernel's or ops' own case of that reason
 /// (solidcore's `wr696_fit_sizes.rs`): the L's inner edge past its
-/// wall's top, a square top chamfered across, a bossed can's rim past the boss, both
+/// floor's far edge, a square top chamfered across, a bossed can's rim past the boss, both
 /// edges of a narrow end, a cube's corner. The collapsed offset's is solidcraft-kernel's
 /// `a_ball_as_wide_as_the_round_it_rolls_on_is_refused_saying_why`. ops' thin wall
 /// (`BreaksThrough`) builds with SolidCraft's fixes, and the rest reach SolidCraft only from
@@ -416,18 +416,19 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
     let rim = |r: f64, z: f64| [r * 100f64.to_radians().det_cos(), r * 100f64.to_radians().det_sin(), z];
     #[allow(clippy::type_complexity)]
     let cases: Vec<(&str, Body, Blend, Vec<[f64; 3]>, f64, R, K, [f64; 2])> = vec![
-        // fit 8 less the margin: the rail on the wall at z = 2 + r reaches its top; r 8.0001
-        // reaches 0.14° past it (within the 0.5° angle tolerance), so it does not roll onto the
-        // wall's top edge (r 9 builds by edge contact per wr696_fit_sizes) and still refuses
+        // the floor beside the wall is 18 wide and the wall 8 high over it. Past 8 the round rolls
+        // onto the wall's top edge (tangency-labs/solidcraft#41435: from the first hair past it),
+        // and its rail on the floor runs `sqrt(r^2 - (r - 8)^2) = sqrt(16 r - 64)` from the wall:
+        // to the floor's far edge at r 24.25. At 30 it leaves the floor: refused, naming 24.25 less the margin
         (
             "l_wall",
             union(Shape::Box([0.0; 3], [20.0, 20.0, 2.0]), Shape::Box([0.0; 3], [2.0, 20.0, 10.0])),
             Blend::Round,
             vec![[2.0, 10.0, 2.0]],
-            8.0001,
+            30.0,
             R::RailLeavesFace,
             K::Radius,
-            [7.98, 8.0],
+            [24.23, 24.25],
         ),
         // the chamfers take the whole top of a 10 cube at its depth 5, less the margin, as
         // their distance (a can's rim chamfered across its top builds a cone, #17198). At 5
@@ -535,7 +536,8 @@ fn a_setback_short_of_where_the_rails_cross_names_the_least() {
 /// tangent into the top line) chamfered past its arc: the arc is a quarter circle, so its far
 /// end, `(TIP - R, -R)`, is `R sqrt 2 = 29.70` from the tip in a straight line, and no distance
 /// round it reaches farther (200 is past the circle's diameter too). Refused as a blend with no
-/// room on its faces; no other size is built in its place. 29 builds the closed form of
+/// room on its faces, its line leaving the face it runs along, at the knife edge's middle
+/// (solidcraft#32866); no other size is built in its place. 29 builds the closed form of
 /// `knife_edge_chamfers`: the triangle tip, top foot, arc foot (`d^3 / 4R`) less the arc's
 /// circular segment, `R^2 / 2 (phi - sin phi)`, `phi = 2 asin(d / 2R)`, over the height. (The
 /// ball's convention built 200 short of the whole part, naming 184.03, #15250.)
@@ -557,7 +559,16 @@ fn a_knife_edge_chamfer_past_its_arc_is_refused() {
     for d in [200.0, 30.0] {
         let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
         let e = timed("knife_past_arc", move || blend(&part, Blend::Chamfer, &[tip], &[d], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
-        assert!(matches!(e, Error::NoRoom), "d {d}: {e:?}");
+        let Error::Refused(solidcore_ops::Error::NoRoomBecause {
+            why: crate::RoomReason::RailLeavesFace,
+            said: None,
+            at: Some(solidcore_ops::RefusedAt::Edge(at)),
+            ..
+        }) = e
+        else {
+            panic!("d {d}: {e:?}")
+        };
+        assert!(at.iter().zip(tip).all(|(a, t)| (a - t).abs() < 1e-9), "d {d}: at {at:?}");
     }
     let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
     let cut = timed("knife_29_builds", move || blend(&part, Blend::Chamfer, &[tip], &[29.0], TOL, &[], &[], Corners::Filled).unwrap());
@@ -616,8 +627,10 @@ fn overlap_refusal(e: &Error) -> bool {
 
 /// The capi's `overflow_goes_first` (fork 241f7ba): R21 on a 20 cube's edge takes all of both faces
 /// that edge lies on, and rounds with it on other edges go after it. With R5 on the corner's other
-/// two edges those edges are gone (the two R5 points flagged) and the result is the R21's alone,
-/// 20 (F(w) - F(1) - (w - 1)) with F the integral of sqrt(441 - u²) and w = sqrt(440). With R5 on
+/// two edges the R21 takes those whole, and their own rounds are built too (#33887): the R21's alone,
+/// 20 (F(w) - F(1) - (w - 1)) with F the integral of sqrt(441 - u²) and w = sqrt(440), less what each
+/// R5 takes off inside its circle, the integral over 0 < y < 5 of c (20 - z), c = 5 - sqrt(25 - (5 - y)²)
+/// and z = 21 - sqrt(441 - (y - 21)²) (the two don't meet: z(5) = 7.4). With R5 on
 /// the back upright that upright's round runs above the R21 cylinder, taking the corner's piece
 /// over it too (Simpson on 4000 spans, against a bound of its quartic end edge's tolerance).
 #[test]
@@ -637,8 +650,22 @@ fn overflow_goes_first() {
     }
     let corner = sum * h / 3.0;
     assert!((corner - 106.612_300_588).abs() < 1e-6, "{corner}");
+    // y = 5 (1 - sin t), from the circle's y at z = 20 to 5
+    let top = (1.0 - (21.0 - w) / 5.0).det_asin();
+    let end = |t: f64| {
+        let y = 5.0 * (1.0 - t.det_sin());
+        let z = 21.0 - (441.0 - (y - 21.0) * (y - 21.0)).max(0.0).sqrt();
+        5.0 * (1.0 - t.det_cos()) * (20.0 - z) * 5.0 * t.det_cos()
+    };
+    let h = top / f64::from(n);
+    let mut taken = end(0.0) + end(top);
+    for i in 1..n {
+        taken += f64::from(if i % 2 == 1 { 4 } else { 2 }) * end(f64::from(i) * h);
+    }
+    let taken = taken * h / 3.0;
+    assert!((taken - 27.203_329).abs() < 1e-6, "{taken}");
     let cases: [(&[[f64; 3]], &[f64], &[bool], f64, f64); 2] = [
-        (&[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], &[21.0, 5.0, 5.0], &[false, true, true], alone, 1e-9 * alone),
+        (&[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], &[21.0, 5.0, 5.0], &[false; 3], alone - 2.0 * taken, 1e-7 * alone),
         (&[[10.0, 0.0, 0.0], [0.0, 20.0, 10.0]], &[21.0, 5.0], &[false, false], alone - corner, 0.02),
     ];
     for (points, sizes, dropped, want, bound) in cases {
@@ -997,7 +1024,7 @@ fn a_variable_round_is_the_union_of_its_balls() {
     assert!(rel(removed(&[1.0, 3.0], [30.0, 0.0, 10.0]), linear) < 1e-8);
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
     let folds = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]).err();
-    assert_eq!(folds, Some(Error::NoRoom));
+    assert!(matches!(folds, Some(Error::Refused(solidcore_ops::Error::NoRoomBecause { why: crate::RoomReason::BallsFold, .. }))), "{folds:?}");
     // A pick that misses is still named first.
     assert_eq!(fillet_variable(&b, [90.0; 3], TOL, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 3.0]).err(), Some(Error::NoMatch { point: 0 }));
 }
@@ -1305,8 +1332,9 @@ fn a_chamfer_ending_where_its_face_comes_to_a_point_is_refused_with_a_reason() {
     // The ledge's straight rim: the side y = -10 from the corner to the outer parabola, at z = 10.
     let side = [0.5 * (-10.0 + p0[0]), -10.0, 10.0];
     let e = blend(&body, Blend::Chamfer, &[side], &[1.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err();
-    // No room, the rail leaving its face (main: Status(1001)); a chamfer's words name no rolling ball.
-    assert_eq!(e, Error::NoRoom);
+    // No room, the rail leaving its face (main: Status(1001)); a chamfer's words name no rolling
+    // ball, nor the kernel's note of it, which speaks of a round's.
+    assert!(matches!(e, Error::Refused(solidcore_ops::Error::NoRoomBecause { why: crate::RoomReason::RailLeavesFace, said: None, .. })), "{e:?}");
     assert!(!e.to_string().contains("ball"), "{e}");
     // The wide part of the ledge takes the chamfer: one face more, 0.5 mm² along ~14 mm of parabola.
     let mid = para(a3, c3, b3, 0.5);

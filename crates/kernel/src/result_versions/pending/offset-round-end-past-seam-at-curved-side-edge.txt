@@ -1,1 +1,0 @@
-offset: a Move or Offset Faces put-back that reblends a round ending past a tangent seam and a short curved side edge builds it as Fillet does, where it was refused (#38477)

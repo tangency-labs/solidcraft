@@ -1,1 +1,0 @@
-split: splits and surface trims of such walls take the one tangent edge they share rather than an overlap (#36877)

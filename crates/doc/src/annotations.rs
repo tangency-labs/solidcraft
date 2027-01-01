@@ -27,7 +27,8 @@
 //! without I, O and Q; a frame names at most three datums; at most [`MAX_PLANES`] planes, and at
 //! most [`MAX_PER_PLANE`] frames and as many datums on each.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
@@ -35,10 +36,12 @@ use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{self, Characteristic, DatumReference, Feature, Standard, Zone};
 use solidcraft_sketch::Sketch;
 
-use crate::drawing::dimension::{check_edge, check_face};
+use crate::drawing::dimension::{check_edge, check_face, gone};
 use crate::drawing::gdt::{Attention, check_letters, next_letter};
 use crate::format::MAX_REAL;
 use crate::model_ref::{ModelEdge, ModelFace, Reference, Status};
+use crate::naming::strip_edge_piece;
+use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::{DocError, Document, Model, PlaneRef, Result};
 
 /// The most annotation planes a design may have.
@@ -139,6 +142,30 @@ impl ModelControls {
     }
 }
 
+/// Which annotation of a design this is, for a list outside it such as an inspection report:
+/// `frame/7`, `datum/5` or `dimension/4/k1` (the plane, then the dimension on it).
+///
+/// Made of the ids the design saves and nothing else, so it is the same after a step is moved, a body
+/// renamed, an annotation edited or the design saved and opened, and it needs no list of its own.
+/// Ids aren't given twice, so a deleted annotation's never means another one. It holds inside one
+/// design.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AnnotationId {
+    Frame(u64),
+    Datum(u64),
+    Dimension { plane: u64, constraint: String },
+}
+
+impl std::fmt::Display for AnnotationId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AnnotationId::Frame(id) => write!(f, "frame/{id}"),
+            AnnotationId::Datum(id) => write!(f, "datum/{id}"),
+            AnnotationId::Dimension { plane, constraint } => write!(f, "dimension/{plane}/{constraint}"),
+        }
+    }
+}
+
 /// A feature control frame on the model: the drawing frame's content, hosted on a plane.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,9 +179,122 @@ pub struct ModelFrame {
     /// Primary, secondary and tertiary, as many as it has.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datums: Vec<DatumReference>,
+    /// Measurement conditions of this requirement, distinct from surface texture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<FlatnessFilter>,
+    /// Results in acquisition order. Editing a frame never rewrites an earlier check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<FlatnessCheck>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOwner {
+    Feature,
+    Tolerance,
+}
+
+/// Keep the supplied units. Only compare like quantities, in parameter order.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterParameter {
+    Mm(f64),
+    Um(f64),
+    Count(u32),
+}
+
+impl FilterParameter {
+    const UM_PER_MM: f64 = 1000.0;
+
+    fn in_mm(self) -> Option<f64> {
+        match self {
+            Self::Mm(mm) => Some(mm),
+            Self::Um(um) => Some(um / Self::UM_PER_MM),
+            Self::Count(_) => None,
+        }
+    }
+
+    fn equivalent(self, other: Self) -> bool {
+        match (self, other) {
+            // Validated lengths are finite and positive, so bit distance counts representable
+            // steps. Converting 2.1 µm rounds one step above the literal 0.0021 mm.
+            (Self::Mm(mm), Self::Um(um)) | (Self::Um(um), Self::Mm(mm)) => mm.to_bits().abs_diff((um / Self::UM_PER_MM).to_bits()) <= 1,
+            _ => self == other,
+        }
+    }
+}
+
+/// A declaration about the supplied measurements. The point checker never filters them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FlatnessFilter {
+    Gaussian { owner: FilterOwner, parameters: Vec<FilterParameter> },
+}
+
+impl FlatnessFilter {
+    fn equivalent(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Gaussian { owner, parameters }, Self::Gaussian { owner: other, parameters: values }) => {
+                owner == other && parameters.len() == values.len() && parameters.iter().zip(values).all(|(&x, &y)| x.equivalent(y))
+            }
+        }
+    }
+}
+
+pub fn validate_filters(filters: &[FlatnessFilter]) -> Result<()> {
+    require(filters.len() <= 2, || "at most one filter on the feature and one on the tolerance".into())?;
+    let mut previous = None;
+    for FlatnessFilter::Gaussian { owner, parameters } in filters {
+        require(previous != Some(*owner), || "a filter owner is repeated".into())?;
+        previous = Some(*owner);
+        require(parameters.len() <= 8 && parameters.first().is_some_and(|p| p.in_mm().is_some()), || {
+            "a Gaussian filter starts with a cut-off length and takes at most eight parameters".into()
+        })?;
+        for &p in parameters {
+            let valid = match p {
+                FilterParameter::Count(n) => n > 0,
+                _ => p.in_mm().is_some_and(|mm| mm > 0.0 && mm <= MAX_REAL),
+            };
+            require(valid, || "a filter parameter must be a positive count or a finite positive length within the model limits".into())?;
+        }
+    }
+    Ok(())
+}
+
+/// A saved check describes one flatness requirement on one named face. Display position
+/// and camera changes have no bearing on whether the requirement still matches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlatnessCheck {
+    pub face: ModelFace,
+    pub standard: Standard,
+    pub tolerance_mm: f64,
+    pub filters: Vec<FlatnessFilter>,
+    pub points: usize,
+    pub point_uncertainty_mm: f64,
+    pub width_mm: f64,
+    pub fits: bool,
+}
+
+pub const MAX_FLATNESS_CHECKS: usize = 100;
+
+impl FlatnessCheck {
+    pub fn matches_requirement(&self, frame: &ModelFrame, standard: Standard) -> bool {
+        self.standard == standard
+            && frame.characteristic == Characteristic::Flatness
+            && matches!(&frame.controls, ModelControls::Face { face, .. } if face == &self.face)
+            && self.tolerance_mm == frame.zone.value_mm
+            && frame.frame(standard).validate().is_ok()
+            && frame.matches_filters(&self.filters)
+    }
 }
 
 impl ModelFrame {
+    pub fn matches_filters(&self, filters: &[FlatnessFilter]) -> bool {
+        // Each owner occurs at most once. Only the parameters within its declaration are ordered.
+        self.filters.len() == filters.len() && self.filters.iter().all(|a| filters.iter().any(|b| a.equivalent(b)))
+    }
+
     /// The frame as [`gdt`] reads it, in `standard`.
     pub fn frame(&self, standard: Standard) -> gdt::Frame {
         gdt::Frame {
@@ -162,9 +302,135 @@ impl ModelFrame {
             characteristic: self.characteristic,
             feature: self.controls.feature(),
             zone: self.zone.clone(),
+            tolerance_text: String::new(),
             datums: self.datums.clone(),
         }
     }
+}
+
+/// Where the leader of an annotation on the model ends, in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeaderEnd {
+    pub at: Vec3,
+    /// On a face: its unit normal there, out of the material (a surface body's: to the side the face
+    /// faces). None on an edge, on a face not found, and where a face has none, as at a cone's tip.
+    pub normal: Option<Vec3>,
+    /// On a face that is found: its index in its body.
+    pub face: Option<usize>,
+}
+
+impl LeaderEnd {
+    /// The end on face `index` of `body` of a leader put at `near`, in the body's frame: the kernel's
+    /// closest point on the face as it is trimmed, and the face's normal there, both exact. None when
+    /// the kernel finds no closest point, as on a mesh body.
+    pub fn on_face(body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<LeaderEnd> {
+        Self::on_faces(body, &[(index, near)]).pop().flatten()
+    }
+
+    /// [`LeaderEnd::on_face`] of each face and point of `asked`, in order.
+    ///
+    /// The kernel reads the whole body for each call, and the view asks for every annotation after any
+    /// change to the design. So the ends found are kept ([`LeaderEnds`]), and the others are asked for
+    /// in one call: again only for another body, face or point.
+    pub fn on_faces(body: &solidcraft_kernel::Body, asked: &[(usize, Vec3)]) -> Vec<Option<LeaderEnd>> {
+        let known: Vec<_> = LEADER_ENDS.with(|ends| {
+            let mut ends = ends.borrow_mut();
+            asked.iter().map(|&(index, near)| ends.find(body, index, near)).collect()
+        });
+        let new: Vec<_> = asked.iter().zip(&known).filter(|(_, end)| end.is_none()).map(|(of, _)| *of).collect();
+        let mut found = if new.is_empty() { Vec::new() } else { Self::ask(body, &new) }.into_iter();
+        known.into_iter().map(|end| end.unwrap_or_else(|| found.next().flatten())).collect()
+    }
+
+    /// [`LeaderEnd::on_faces`], asked of the kernel and kept.
+    fn ask(body: &solidcraft_kernel::Body, asked: &[(usize, Vec3)]) -> Vec<Option<LeaderEnd>> {
+        let found = body.closest_on_faces_with_normals(asked);
+        // Work told to stop has found nothing for that alone.
+        let stopped = matches!(found, Err(solidcraft_kernel::KernelError::Stopped(_)));
+        let mut found = found.unwrap_or_default().into_iter();
+        LEADER_ENDS.with(|ends| {
+            let mut ends = ends.borrow_mut();
+            ends.calls += 1;
+            let kept = |&(index, near): &(usize, Vec3)| {
+                let end = found.next().flatten().map(|(at, normal)| LeaderEnd { at, normal, face: Some(index) });
+                if !stopped {
+                    ends.keep(body, index, near, end);
+                }
+                end
+            };
+            asked.iter().map(kept).collect()
+        })
+    }
+}
+
+/// The status on `model` of an annotation on `face` when its name finds no face, or several ([`missing`]).
+fn not_one_face(model: &Model, face: &ModelFace) -> Status {
+    missing(model, &face.name, Some(face.origin_feature), format!("face `{}` is not found as one face", face.name))
+}
+
+/// How many answers [`LeaderEnds`] takes before it lets go of the ones not asked for since it last did:
+/// more than the annotations of a large design, and it holds at most twice as many.
+pub(crate) const KEPT_ENDS: usize = 4096;
+
+/// A face's index in its body and the exact point a leader was put at.
+type EndAsked = (usize, [u64; 3]);
+/// The answers to the same question on different bodies.
+type EndsFound = HashMap<EndAsked, Vec<(solidcraft_kernel::WeakBodyIdentity, Option<LeaderEnd>)>>;
+
+/// What the kernel answered [`LeaderEnd::on_faces`], each for the very body it was asked on: a body
+/// changed in any way is another one. The bodies are held weakly, so none is kept alive.
+#[derive(Default)]
+struct LeaderEnds {
+    /// The answers given or used since `older` was let go, and how many.
+    recent: EndsFound,
+    count: usize,
+    /// The ones before them: used again, one moves to `recent`.
+    older: EndsFound,
+    /// How often the kernel was called.
+    calls: usize,
+}
+
+thread_local! {
+    /// Kept per thread: the window's thread asks for the annotations it draws, and never waits for another.
+    static LEADER_ENDS: RefCell<LeaderEnds> = RefCell::default();
+}
+
+impl LeaderEnds {
+    fn key(index: usize, near: Vec3) -> EndAsked {
+        (index, [near.x, near.y, near.z].map(f64::to_bits))
+    }
+
+    fn find(&mut self, body: &solidcraft_kernel::Body, index: usize, near: Vec3) -> Option<Option<LeaderEnd>> {
+        let key = Self::key(index, near);
+        let known = |ends: &EndsFound| ends.get(&key)?.iter().find(|(of, _)| of.matches(body)).map(|(_, end)| *end);
+        if let Some(end) = known(&self.recent) {
+            return Some(end);
+        }
+        let end = known(&self.older)?;
+        self.keep(body, index, near, end);
+        Some(end)
+    }
+
+    fn keep(&mut self, body: &solidcraft_kernel::Body, index: usize, near: Vec3, end: Option<LeaderEnd>) {
+        if self.count >= KEPT_ENDS {
+            self.older = std::mem::take(&mut self.recent);
+            self.count = 0;
+        }
+        self.count += 1;
+        let same = self.recent.entry(Self::key(index, near)).or_default();
+        // The body this one replaced, once nothing else has it.
+        let before = same.len();
+        same.retain(|(of, _)| of.is_alive());
+        self.count -= before - same.len();
+        same.push((body.weak_identity(), end));
+    }
+}
+
+/// How often this thread has called the kernel for where leaders end on a body's faces
+/// ([`LeaderEnd::on_faces`]): for tests.
+#[doc(hidden)]
+pub fn leader_end_calls() -> usize {
+    LEADER_ENDS.with(|ends| ends.borrow().calls)
 }
 
 /// A datum feature on the model: the drawing datum's content, hosted on a plane.
@@ -181,10 +447,42 @@ pub struct ModelDatum {
 /// The face of `b` that a model annotation's face `name` finds, as [`Document::finds_one`] reads it:
 /// none when the name finds no face or several.
 pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
-    match crate::drawing::dimension::faces_named(b, name).0.as_slice() {
-        [face] => Some(*face),
+    annotated_face_match(b, name).map(|(face, _)| face)
+}
+
+/// The single face found for an annotation and whether its name follows exact history.
+/// A lone survivor of a split can match the stem of a different, removed piece.
+pub fn annotated_face_match(b: &crate::ModelBody, name: &str) -> Option<(usize, bool)> {
+    let (faces, exact) = crate::drawing::dimension::faces_named(b, name);
+    match faces.as_slice() {
+        [face] => Some((*face, exact)),
         _ => None,
     }
+}
+
+/// How the face, edge or corner called `name` stands on `model` when it isn't found: suppressed when
+/// a feature its name holds, or `maker` (the one that made its body), is suppressed or rolled back,
+/// failed when one failed, else lost, because `lost`. A suppressed one comes back with its feature,
+/// so there is nothing to pick again. What a deleted feature made doesn't, and is lost whatever else is
+/// suppressed.
+pub fn missing(model: &Model, name: &str, maker: Option<u64>, lost: String) -> Status {
+    if is_deleted(model, name) {
+        return Status::lost(lost);
+    }
+    let makers: Vec<FeatureId> = features_named(name).into_iter().chain(maker).map(FeatureId).collect();
+    gone(model, &makers, lost)
+}
+
+/// Whether a feature that made the face, edge or corner called `name` is no longer in the timeline.
+/// Those that made the faces around a piece don't count: the piece is found without them.
+fn is_deleted(model: &Model, name: &str) -> bool {
+    features_named(&strip_edge_piece(name)).iter().any(|id| model.results.iter().all(|r| r.id != *id))
+}
+
+/// The features the face, edge or corner name `name` holds, each once in order: what made it, and
+/// for an edge or a corner what made each of its faces. Empty for a name that doesn't read.
+pub fn features_named(name: &str) -> BTreeSet<u64> {
+    EdgeName::parse(name).map_or_else(|_| BTreeSet::new(), |read| read.faces.iter().flat_map(FaceName::features).map(|f| f.0).collect())
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -214,6 +512,57 @@ impl Annotations {
         } else {
             Standard::Iso1101_2017Iso5459_2024
         })
+    }
+
+    /// The frames `after` refuses in a design in `units_after` that these annotations don't in one
+    /// in `units`: what another standard, or other units, leave needing attention. In plane then id
+    /// order.
+    pub fn newly_refused(&self, units: &str, after: &Annotations, units_after: &str) -> Vec<u64> {
+        let refused = |a: &Annotations, units: &str| -> Vec<u64> {
+            a.findings(units)
+                .into_iter()
+                .filter_map(|f| match f {
+                    Attention::InvalidFrame { frame, .. } => Some(frame),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before: BTreeSet<u64> = refused(self, units).into_iter().collect();
+        refused(after, units_after).into_iter().filter(|id| !before.contains(id)).collect()
+    }
+
+    /// Follow simultaneous body renames (old name to new) in what frames and datums are on, in the
+    /// faces planes lie on, in the faces of a frame's saved flatness checks, and in the model
+    /// geometry a plane's dimensions are on, as a drawing's references do (#44672).
+    pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
+        if renames.is_empty() {
+            return;
+        }
+        let follow = |body: &mut String| {
+            if let Some(&new) = renames.get(body.as_str()) {
+                *body = new.to_string();
+            }
+        };
+        let links: BTreeMap<String, String> = renames.iter().map(|(old, new)| ((*old).to_string(), (*new).to_string())).collect();
+        for plane in &mut self.planes {
+            if let PlaneSource::Face { face, .. } = &mut plane.on {
+                follow(&mut face.body);
+            }
+            for frame in &mut plane.frames {
+                frame.checks.iter_mut().for_each(|check| follow(&mut check.face.body));
+            }
+            let frames = plane.frames.iter_mut().map(|f| &mut f.controls);
+            for controls in frames.chain(plane.datums.iter_mut().map(|d| &mut d.controls)) {
+                match controls {
+                    ModelControls::Face { face, .. } => follow(&mut face.body),
+                    ModelControls::Edge { edge, .. } => follow(&mut edge.body),
+                    ModelControls::Dimension { .. } => {}
+                }
+            }
+            for link in &mut plane.sketch.links {
+                crate::clipboard::remap_link(&mut link.source, &BTreeMap::new(), &links, 0);
+            }
+        }
     }
 
     /// Every id the annotations use: planes, frames and datums.
@@ -299,6 +648,9 @@ impl Annotations {
         for plane in &self.planes {
             require(plane.id != 0 && ids.insert(plane.id), || format!("annotation plane {} repeats an id", plane.id))?;
             check_name(&plane.name)?;
+            require(plane.sketch.plane_placement.as_ref().is_none_or(crate::is_placement), || {
+                format!("where the part of annotation plane {} stood is not a placement", plane.id)
+            })?;
             match &plane.on {
                 PlaneSource::Plane { .. } => {}
                 PlaneSource::Face { face, plane: at, offset_mm } => {
@@ -316,6 +668,24 @@ impl Annotations {
                 require(frame.id != 0 && ids.insert(frame.id), || format!("frame {} repeats an id", frame.id))?;
                 check_controls(plane, &frame.controls)?;
                 check_at(frame.at)?;
+                if !frame.filters.is_empty() {
+                    require(frame.characteristic == Characteristic::Flatness && matches!(frame.controls, ModelControls::Face { .. }), || {
+                        "filters require a flatness frame on a face".into()
+                    })?;
+                    validate_filters(&frame.filters)?;
+                }
+                require(frame.checks.len() <= MAX_FLATNESS_CHECKS, || "too many saved flatness checks on one frame".into())?;
+                for check in &frame.checks {
+                    check_face(&check.face)?;
+                    validate_filters(&check.filters)?;
+                    require(
+                        (4..=100_000).contains(&check.points)
+                            && (0.0..=1000.0).contains(&check.point_uncertainty_mm)
+                            && (0.0..=MAX_REAL).contains(&check.width_mm)
+                            && (1e-9..=10_000.0).contains(&check.tolerance_mm),
+                        || "invalid saved flatness check".into(),
+                    )?;
+                }
                 require(frame.datums.len() <= 3, || "a frame names at most three datums".into())?;
                 for datum in &frame.datums {
                     check_letters(&datum.identifier)?;
@@ -389,20 +759,14 @@ pub fn check_controls(plane: &AnnotationPlane, controls: &ModelControls) -> Resu
 impl Document {
     /// Where annotation plane `plane` stands with the model now: a face it lies on that is no
     /// longer found as one face, or a plane that no longer resolves, is lost (the plane stays where
-    /// it was last found, with its annotations).
+    /// it was last found, with its annotations). A face a suppressed feature made is suppressed.
     pub fn annotation_plane_status(&self, model: &Model, plane: &AnnotationPlane) -> Status {
         // A plane whose component was deleted is kept for recovery, and reads lost.
         if plane.component != 0 && !self.components.iter().any(|c| c.id == plane.component) {
             return Status::lost(format!("component {} is gone", plane.component));
         }
         match &plane.on {
-            PlaneSource::Face { face, .. } => {
-                if self.finds_one(model, Reference::Face(face)) {
-                    Status::Ok
-                } else {
-                    Status::lost(format!("face `{}` is not found as one face", face.name))
-                }
-            }
+            PlaneSource::Face { face, .. } => self.annotated_face_status(model, face),
             PlaneSource::Plane { plane: at } => {
                 let st = model.state();
                 match self.resolve_plane_in(&self.evaluation_values(), at, 0, plane.component, Some(&st)) {
@@ -410,6 +774,26 @@ impl Document {
                     Err(e) => Status::lost(e.to_string()),
                 }
             }
+        }
+    }
+
+    /// Where a face an annotation names stands with the model now: found as one face, away with a
+    /// suppressed or failed feature ([`missing`]), or lost.
+    fn annotated_face_status(&self, model: &Model, face: &ModelFace) -> Status {
+        if self.finds_one(model, Reference::Face(face)) {
+            return Status::Ok;
+        }
+        not_one_face(model, face)
+    }
+
+    /// Where an edge an annotation names stands with the model now, and the point `along` it. As a
+    /// face is, it is lost with a deleted feature, whatever else is suppressed ([`missing`]).
+    fn annotated_edge(&self, model: &Model, edge: &ModelEdge, along: Option<f64>) -> (Status, Option<Vec3>) {
+        match self.edge_along(model, edge, along) {
+            (Status::Suppressed | Status::Failed(_), _) if is_deleted(model, &edge.name) => {
+                (Status::lost(format!("edge `{}` no longer exists", edge.name)), None)
+            }
+            found => found,
         }
     }
 
@@ -428,25 +812,87 @@ impl Document {
         }
     }
 
-    /// Where what `controls` names on `plane` stands with the model now, and the model point its
-    /// leader ends on when it ends on one: an edge's middle (or `along` it), a face's picked point.
-    pub fn resolve_model_controls(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> (Status, Option<Vec3>) {
-        match controls {
-            ModelControls::Edge { edge, along } => self.edge_along(model, edge, *along),
-            ModelControls::Face { face, at } => {
-                if self.finds_one(model, Reference::Face(face)) {
-                    (Status::Ok, Some(*at))
-                } else {
-                    (Status::lost(format!("face `{}` is not found as one face", face.name)), Some(*at))
-                }
-            }
-            ModelControls::Dimension { constraint } => {
-                if plane.sketch.constraints.iter().any(|c| &c.id == constraint) {
-                    (Status::Ok, None)
-                } else {
-                    (Status::lost(format!("dimension `{constraint}` is gone")), None)
-                }
-            }
+    /// The plane that the sketch of annotation plane `plane` is on, in the frame of the plane's component, which it is
+    /// projected in: [`Self::annotation_plane_frame`], and of a plane on a face, that one as the component had it when
+    /// the plane was put there. It stays so when the part is moved or turned afterwards.
+    pub fn annotation_sketch_plane(
+        &self,
+        vals: &BTreeMap<String, crate::expr::Value>,
+        st: &crate::ModelState,
+        plane: &AnnotationPlane,
+    ) -> Result<Plane> {
+        let frame = self.annotation_plane_frame(vals, st, plane)?;
+        let (PlaneSource::Face { .. }, Some(stood)) = (&plane.on, &plane.sketch.plane_placement) else { return Ok(frame) };
+        crate::mat_inverse(stood)
+            .and_then(|into| crate::map_plane(&into, &frame))
+            .ok_or_else(|| DocError::Invalid(format!("where the part of annotation plane {} stood is not a placement", plane.name)))
+    }
+
+    /// Where component `component` stands in the design as `face`, on it or inside it, is placed: at the placement that
+    /// the face's path goes through, else at its first.
+    pub fn annotated_part_placement(&self, component: u64, face: &ModelFace) -> Result<crate::Mat> {
+        if component == 0 {
+            return Ok(crate::IDENTITY);
         }
+        let path = if face.path.is_empty() { self.first_path(self.body_component(&face.body, face.origin_feature)) } else { face.path.clone() };
+        let of_component = |id: &u64| self.occurrences.iter().any(|o| o.id == *id && o.component == component);
+        let (stands, placements) = match path.iter().position(of_component).and_then(|end| path.get(..=end)) {
+            Some(path) => (self.placement_frame(path)?, path.len()),
+            None => (self.component_transform(component), self.first_path(component).len()),
+        };
+        // Placements that are each within the tolerance can go beyond it together: saved, it is made exact.
+        crate::exact_placement(&stands)
+            .filter(|_| crate::is_composed_placement(&stands, placements))
+            .ok_or_else(|| DocError::Invalid(format!("component {component} has no valid placement")))
+    }
+
+    /// Where what `controls` names on `plane` stands with the model now, without where its leader ends
+    /// ([`Document::resolve_annotations`]).
+    pub fn model_controls_status(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
+        match controls {
+            ModelControls::Edge { edge, along } => self.annotated_edge(model, edge, *along).0,
+            ModelControls::Face { face, .. } => self.annotated_face_status(model, face),
+            ModelControls::Dimension { constraint } if plane.sketch.constraints.iter().any(|c| &c.id == constraint) => Status::Ok,
+            ModelControls::Dimension { constraint } => Status::lost(format!("dimension `{constraint}` is gone")),
+        }
+    }
+
+    /// Every frame and datum by its id: where what it controls stands with the model now, and where
+    /// its leader ends on the model when it ends on it: an edge's middle (or `along` it), the point of
+    /// a face nearest the picked one. A face not found keeps the picked point.
+    pub fn resolve_annotations(&self, model: &Model) -> BTreeMap<u64, (Status, Option<LeaderEnd>)> {
+        let all: Vec<(u64, &AnnotationPlane, &ModelControls)> = self
+            .annotations
+            .planes
+            .iter()
+            .flat_map(|plane| {
+                let datums = plane.datums.iter().map(|d| (d.id, &d.controls));
+                datums.chain(plane.frames.iter().map(|f| (f.id, &f.controls))).map(move |(id, controls)| (id, plane, controls))
+            })
+            .collect();
+        // Together, so that the kernel is asked once a body.
+        let faces: Vec<(&ModelFace, Vec3)> = all
+            .iter()
+            .filter_map(|(_, _, controls)| match controls {
+                ModelControls::Face { face, at } => Some((face, *at)),
+                _ => None,
+            })
+            .collect();
+        let mut on_faces = self.points_on_faces(model, &faces).into_iter();
+        let resolved = |(id, plane, controls): (u64, &AnnotationPlane, &ModelControls)| {
+            let found = match controls {
+                ModelControls::Edge { edge, along } => {
+                    let (status, at) = self.annotated_edge(model, edge, *along);
+                    (status, at.map(|at| LeaderEnd { at, normal: None, face: None }))
+                }
+                ModelControls::Face { face, at } => match on_faces.next().flatten() {
+                    Some(end) => (Status::Ok, Some(end)),
+                    None => (not_one_face(model, face), Some(LeaderEnd { at: *at, normal: None, face: None })),
+                },
+                ModelControls::Dimension { .. } => (self.model_controls_status(model, plane, controls), None),
+            };
+            (id, found)
+        };
+        all.into_iter().map(resolved).collect()
     }
 }

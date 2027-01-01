@@ -1,1 +1,0 @@
-make: a body read back from its record keeps a spline face on the piece of its surface between creases that lie only beyond the face, so it passes the kernel's check

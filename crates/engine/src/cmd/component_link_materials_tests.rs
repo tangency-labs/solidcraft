@@ -260,3 +260,26 @@ fn bench_update_links_with_linked_materials() {
         );
     }
 }
+
+#[test]
+fn inserting_a_design_with_a_weld_says_the_weld_is_left_out() {
+    let dir = folder("welds-left-out");
+    let path = dir.join("welded.scprt");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 80, "width": 50, "height": 8, "body_name": "Base"}));
+    run(&mut part, "solid.cylinder", json!({"base": [40, 25, 8], "radius": 10, "height": 20, "operation": "new", "body_name": "Pin"}));
+    run(
+        &mut part,
+        "weld.create",
+        json!({"weld_type": "fillet", "all_around": true, "size_by_leg": true, "size": {"z": 4},
+               "picks": {"line": [{"body": "Pin", "index": 1, "edge": [30, 25, 8]}]}}),
+    );
+    run(&mut part, "file.save", json!({"path": path}));
+    let mut asm = Session::default();
+    let reply = run(&mut asm, "component.insert_design", json!({"path": path}));
+    assert!(reply.to_string().contains("W1 left out"), "{reply}");
+    run(&mut part, "weld.to_bodies", json!({}));
+    run(&mut part, "file.save", json!({"path": path}));
+    let reply = run(&mut Session::default(), "component.insert_design", json!({"path": path}));
+    assert!(!reply.to_string().contains("left out"), "{reply}");
+}

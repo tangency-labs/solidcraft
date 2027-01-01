@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/extend-two-trimmed-ends-follow-the-bend-0.70.0.sc | SolidCraft contributors | a sheet between two bends, written to STEP, read back, and extended at both ends, saved by the released SolidCraft 0.70.0; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

@@ -1,5 +1,6 @@
 //! At a vertex where edges meet: the direction an edge leaves it in, how far one edge turns
-//! from running straight on into another there, whether an edge is convex there, where an edge
+//! from running straight on into another there, whether an edge is convex there, which side of the
+//! faces beside an edge a point off it is on, where an edge
 //! continued past its end goes against a face beside it, and where a crease closes. The
 //! measures a tangent-chain walk (and a sheet's extension past a corner) takes at each vertex.
 //!
@@ -10,6 +11,7 @@
 //! | [`leaving`], [`leaving_derivative`] | (none) |
 //! | [`turn_at`]   | (none)   |
 //! | [`convex_at`] | (none)   |
+//! | [`material_off`] | (none) |
 //! | [`past_corner`] | (none) |
 //! | [`crease_closings`] | (none) |
 //! | [`cylinders_touch`] | (none) |
@@ -19,7 +21,7 @@
 //! Deviations: no upstream counterpart.
 
 use crate::blend::fillet_section::interval::Ivl;
-use crate::error::{Result, SolidError};
+use crate::error::{Result, SolidError, SM_FALSE, SM_TRUE};
 use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::interval_vector::{cross as cross_ivl, dot as dot_ivl, norm as norm_ivl};
 use crate::geom::vector2d::Vec2;
@@ -31,7 +33,7 @@ use crate::nurbs::math::UNIT;
 use crate::query::tangent_edge::face_use_normal;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "query::edge_turn";
 
@@ -146,6 +148,97 @@ pub fn turn_at(k: &Kernel, b: &Brep, e: EdgeId, f: EdgeId, v: VertexId) -> Resul
     )))
 }
 
+/// Edge `e`'s use on the material's side and its radial partner: their face uses bound the
+/// material, and their normals point into it (the primary edge use may be on the void's, whose
+/// normals point out). `None` for an edge with no use on a material region's side.
+fn material_edgeuses(b: &Brep, e: EdgeId) -> Result<Option<(EdgeuseId, EdgeuseId)>> {
+    for eu in edge::edgeuses(b, e, None, None)? {
+        let Some(fu) = eu1::faceuse(b, eu)? else {
+            continue;
+        };
+        if let Some(r) = eu1::faceuse_region(b, fu)? {
+            if b.region(r)?.is_void() == 0 {
+                return Ok(eu1::radial(b, eu)?.map(|radial| (eu, radial)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `point` lies in the material, where the point of the whole body nearest to it is edge
+/// `e`'s at parameter `t`. A point square off an edge at its nearest point lies in the cone of the
+/// two faces' normals there, all of them out of the material or all into it, so its side is that
+/// of the normals' middle. `None` for an edge not between two faces that each have the material on
+/// one side and a void on the other, faces folded onto each other there (their normals have no
+/// middle), a point no further off than the edge's tolerance, which the faces may pass it by,
+/// one not square off the edge, as past its end, where the faces of the vertex count, and one
+/// outside that cone, whose nearest point is not this one.
+///
+/// # Errors
+///
+/// Those of the topology queries and the evaluations.
+pub fn material_off(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    t: f64,
+    point: Vec3,
+) -> Result<Option<bool>> {
+    /// The cosine left for the rounding of the nearest point and the normals.
+    const ROUNDING: f64 = 1e-3;
+    // one side of the face of an edge use material and the other void
+    let parts = |b: &Brep, eu: EdgeuseId| -> Result<bool> {
+        let Some(f) = eu1::face(b, eu)? else {
+            return Ok(false);
+        };
+        let [Some(up), Some(down)] = crate::topology::face::p2::face_side_regions(b, f)? else {
+            return Ok(false);
+        };
+        let sides = [b.region(up)?.is_void(), b.region(down)?.is_void()];
+        Ok(sides.contains(&SM_FALSE) && sides.contains(&SM_TRUE))
+    };
+    if !edge::is_manifold(b, e)? || eu1::edge_is_lamina(b, e)? {
+        return Ok(None);
+    }
+    let Some((eu0, eu_r)) = material_edgeuses(b, e)? else {
+        return Ok(None);
+    };
+    if !(parts(b, eu0)? && parts(b, eu_r)?) {
+        return Ok(None);
+    }
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let at = curve.evaluate(k, t, 1, true, true)?;
+    let (Some(&foot), Some(&tangent)) = (at.first(), at.get(1)) else {
+        return Ok(None);
+    };
+    let off = point - foot;
+    let square = off.dot(tangent).abs() <= ROUNDING * off.length() * tangent.length();
+    if !square || off.length() <= edge::tolerance(b, e)? {
+        return Ok(None);
+    }
+    let (Some(na), Some(nc)) = (
+        face_use_normal(k, b, eu0, t)?,
+        face_use_normal(k, b, eu_r, t)?,
+    ) else {
+        return Ok(None);
+    };
+    let unit = |n: [Ivl; 3]| Vec3::new(n[0].mid(), n[1].mid(), n[2].mid()).unitize();
+    // into the material; the length is twice the cosine of half the angle between the normals,
+    // the widest a point of their cone is from their middle
+    let middle = unit(na)? + unit(nc)?;
+    let widest = (middle.length() / 2.0 - ROUNDING).max(ROUNDING);
+    let along = off.dot(middle) / (off.length() * middle.length());
+    Ok(if along >= widest {
+        Some(true)
+    } else if along <= -widest {
+        Some(false)
+    } else {
+        None
+    })
+}
+
 /// Whether edge `e` is convex at its end `v` (its faces meet at less than 180 degrees inside
 /// the material there): the direction from the edge into its second face, square to it,
 /// points along its first face's inward normal (the face use normals of the edge use on the
@@ -187,25 +280,7 @@ pub fn convex_at(
     let Some((t, _)) = end_at(b, e, v)? else {
         return Ok(None);
     };
-    // the edge use on the material's side: its face use and its radial partner's bound the
-    // material, and their normals point into it (the primary edge use may be on the void's,
-    // whose normals point out)
-    let mut eu0 = None;
-    for eu in edge::edgeuses(b, e, None, None)? {
-        let Some(fu) = eu1::faceuse(b, eu)? else {
-            continue;
-        };
-        if let Some(r) = eu1::faceuse_region(b, fu)? {
-            if b.region(r)?.is_void() == 0 {
-                eu0 = Some(eu);
-                break;
-            }
-        }
-    }
-    let Some(eu0) = eu0 else {
-        return Ok(None);
-    };
-    let Some(eu_r) = eu1::radial(b, eu0)? else {
+    let Some((eu0, eu_r)) = material_edgeuses(b, e)? else {
         return Ok(None);
     };
     // the two face use normals, enclosed (positive multiples of the unit normals, into the
@@ -625,6 +700,73 @@ pub fn angle_between_deg(a: Vec3, b: Vec3) -> f64 {
     det::atan2(a.cross(b).length(), a.dot(b)).to_degrees()
 }
 
+/// The cosine of the angle between two unit directions.
+#[must_use]
+pub fn cosine_between(a: Vec3, b: Vec3) -> f64 {
+    a.dot(b)
+}
+
+/// How far `to` lies from `from` along the unit direction `dir`, either way.
+#[must_use]
+pub fn distance_along(from: Vec3, dir: Vec3, to: Vec3) -> f64 {
+    (to - from).dot(dir).abs()
+}
+
+/// How far point `p` lies from the line where two planes meet, each given by a point and a unit
+/// normal; `None` for parallel planes.
+///
+/// With `a` and `b` how far `p` lies from each plane and `c` the cosine between the normals `m` and
+/// `n`, the line's nearest point is `p + x m + y n` with `x + c y = -a` and `c x + y = -b`.
+#[must_use]
+pub fn distance_to_meeting_line(p: Vec3, one: (Vec3, Vec3), two: (Vec3, Vec3)) -> Option<f64> {
+    let (a, b) = ((p - one.0).dot(one.1), (p - two.0).dot(two.1));
+    let c = one.1.dot(two.1);
+    let sine = one.1.cross(two.1).length();
+    (sine > 1e-6).then(|| (a * a + b * b - 2.0 * a * b * c).max(0.0).sqrt() / sine)
+}
+
+/// The flat end of a round bar, square to its axis: its centre, the unit axis out of the bar and the
+/// bar's radius.
+pub type BarEnd = (Vec3, Vec3, f64);
+
+/// How far two round bars have to be lengthened, both by as much, for their ends to stand a wall
+/// apart (solidcraft#41434): where the ends' planes meet in a line that is an edge of the joined
+/// bars but lies in the wall alone once they are hollowed by `wall`. `None` for any other two ends.
+///
+/// The line lies `D = (c2 - c1) . n2 / s` before the first end's centre `c1`, in that end's plane,
+/// with `n1` and `n2` the axes and `s` the sine between them: before it the first end is under the
+/// second one's plane. It crosses both ends where `D` is less than the radius `r` of each bar, and lies
+/// in the wall alone where `D` is more than each `r - wall`, here by a thousandth of the wall at least.
+/// Lengthened by `e`, `D` grows by `e (1 - n1 . n2) / s`; the ends are apart where it is `r + wall`.
+///
+/// `None` too where the bars open by a right angle or more. Below that, the hollow of each bar behind
+/// its own end stays behind the other bar's end too, all along it, so what the longer hollow has past
+/// one end is none of the other bar's. Past a right angle a bar's far part comes round before the
+/// other's end.
+#[must_use]
+pub fn bar_ends_part_after([one, two]: [BarEnd; 2], wall: f64) -> Option<f64> {
+    let (cosine, sine) = (one.1.dot(two.1), one.1.cross(two.1).length());
+    let radii = one.2.min(two.2);
+    let fits = wall > 0.0 && wall < radii && sine > 1e-3 && cosine > 0.0;
+    if !fits {
+        return None;
+    }
+    let before = |a: BarEnd, b: BarEnd| (b.0 - a.0).dot(b.1) / sine;
+    let ends = [(before(one, two), one.2), (before(two, one), two.2)];
+    let in_the_wall = ends
+        .iter()
+        .all(|&(line, radius)| line > radius - 0.999 * wall);
+    let an_edge = ends.iter().all(|&(line, radius)| line < radius);
+    if !(in_the_wall && an_edge) {
+        return None;
+    }
+    let after = ends
+        .iter()
+        .map(|&(line, radius)| (radius + wall - line) * sine / (1.0 - cosine))
+        .fold(0.0, f64::max);
+    after.is_finite().then_some(after)
+}
+
 /// How far point `p` lies from the line through `origin` along `dir`.
 #[must_use]
 pub fn distance_to_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
@@ -780,5 +922,44 @@ mod hole_measure_tests {
         );
         assert!((d - 5.0).abs() < 1e-12);
         assert!((cone_radius(5.0, PI / 4.0) - 5.0).abs() < 1e-12);
+    }
+
+    /// Two bars of radius 13 and length 80 from one point (solidcraft#41434): their ends' planes meet
+    /// 80 tan(a / 2) from either axis. In a wall of 2 that lies between 2 atan(11 / 80) = 15.66 and
+    /// 2 atan(13 / 80) = 18.46 degrees, and lengthened until they stand 2 apart the bars are
+    /// 15 / tan(a / 2) long.
+    #[test]
+    fn two_bars_whose_ends_share_an_edge_in_the_wall_part_when_longer() {
+        let ends = |degrees: f64, radius: f64| {
+            let (sin, cos) = det::sin_cos(degrees * PI / 180.0);
+            let tilted = Vec3::new(sin, 0.0, cos);
+            let upright = Vec3::new(0.0, 0.0, 1.0);
+            [
+                (upright * 80.0, upright, 13.0),
+                (tilted * 80.0, tilted, radius),
+            ]
+        };
+        for degrees in [15.0, 15.6, 18.5, 40.0, 90.0] {
+            assert_eq!(
+                bar_ends_part_after(ends(degrees, 13.0), 2.0),
+                None,
+                "{degrees}"
+            );
+        }
+        for degrees in [15.7, 16.0, 17.0, 18.4] {
+            let (sin, cos) = det::sin_cos(0.5 * degrees * PI / 180.0);
+            let want = 15.0 * cos / sin - 80.0;
+            let got = bar_ends_part_after(ends(degrees, 13.0), 2.0).unwrap();
+            assert!((got - want).abs() < 1e-9, "{degrees}: {got} against {want}");
+        }
+        // The edge is in the wall of one bar only, a wall as thick as a bar, and bars side by side.
+        assert_eq!(bar_ends_part_after(ends(17.0, 14.5), 2.0), None);
+        assert_eq!(bar_ends_part_after(ends(17.0, 13.0), 13.0), None);
+        assert_eq!(bar_ends_part_after(ends(0.0, 13.0), 2.0), None);
+        // Two stubs 7 long that open by 120 degrees: the line lies 12.12 before both ends, in the wall.
+        let (sin, cos) = det::sin_cos(2.0 * PI / 3.0);
+        let axes = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(sin, 0.0, cos)];
+        let stubs = axes.map(|axis| (axis * 7.0, axis, 13.0));
+        assert_eq!(bar_ends_part_after(stubs, 2.0), None);
     }
 }

@@ -521,6 +521,42 @@ impl Band {
         self.boundary_event(end, true)
     }
 
+    /// Whether, at `end`, consecutive flanks have crossed at the inner land, so that nothing
+    /// of the ridge that tapers outwards from it is left anywhere in the band.
+    ///
+    /// Of the two gaps between consecutive flanks, the ridge's and the groove's, whose sum is
+    /// the pitch, one narrows with the radius: `D_R` keeps one sign over the family, so that
+    /// gap is widest at the inner land, and where it is negative there it is negative at every
+    /// radius of the band. The original sections are proved ordered and the family regular up
+    /// to `end`, so the gaps keep their identity through the move.
+    ///
+    /// # Errors
+    /// The original sections are not proved ordered, or the family not proved regular.
+    pub fn closed_at_inner_land(&self, end: f64) -> Result<bool> {
+        if !end.is_finite()
+            || end <= 0.0
+            || !self.pitch.is_finite()
+            || self.pitch <= 0.0
+            || self.winding.unsigned_abs() > 12_000
+        {
+            return Err(bad("invalid thread closing family"));
+        }
+        let initial = self.state(Ivl::from(0.0))?;
+        if initial.gaps.iter().any(|gap| gap.lo <= 0.0) {
+            return Err(bad("original thread sections are not proved ordered"));
+        }
+        let whole = self.state(Ivl::new(0.0, end))?;
+        let [lower, rest, _, _] = self.state(Ivl::from(end))?.gaps;
+        let narrowing = if whole.radial_rate.hi < 0.0 {
+            lower
+        } else if whole.radial_rate.lo > 0.0 {
+            rest
+        } else {
+            return Err(bad("thread radial order changes over the offset family"));
+        };
+        Ok(narrowing.hi < 0.0)
+    }
+
     fn boundary_event(&self, end: f64, surviving: bool) -> Result<Option<Ivl>> {
         if !end.is_finite()
             || end <= 0.0
@@ -1470,6 +1506,58 @@ mod tests {
         let [left, right] = band.surviving_section(1.0).unwrap();
         assert!(matches!(left, SectionBoundary::Cylinder { index: 0, .. }));
         assert!(matches!(right, SectionBoundary::Cylinder { index: 1, .. }));
+    }
+
+    /// A 60 degree ridge of pitch 1.75 on a land of radius 5, 1.3 wide there, inset by `t`
+    /// with its lands (solidcraft#29672). Without a lead, each flank moves `t sec 30` along the
+    /// axis into the ridge while the sinking land uncovers `t tan 30` more of it, so half the
+    /// ridge is `0.65 - t (sec 30 - tan 30) = 0.65 - t / sqrt(3)` wide at the land and closes
+    /// at `t = 0.65 sqrt(3) = 1.1258`. The lead tilts the normal, which only adds to the axial
+    /// move: solving the offset point `p + t n` of the wall for the radius `5 - t` and height 0
+    /// puts the closing at `t = 1.1220`. So 1.11 leaves a ridge and 1.13 does not.
+    #[test]
+    fn a_ridge_closes_at_its_root_once_the_inset_passes_its_half_width() {
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 1.75, None).unwrap();
+        let slope = 1.0 / 3.0_f64.sqrt();
+        let closed = |t: f64| {
+            // the ridge lies between z = -h(r) and z = h(r), h(r) = 0.65 - (r - 5) / sqrt(3);
+            // both walls' normals, profile tangent cross turn tangent, point up the axis, so
+            // the lower flank moves into the ridge along its normal and the upper one against
+            let flanks = [(-1.0, t), (1.0, -t)].map(|(side, distance)| Flank {
+                section: ScrewOffsetSection::new(
+                    Vec3::new(5.0, 0.0, side * 0.65),
+                    Vec3::new(6.0, 0.0, side * (0.65 - slope)),
+                    &motion,
+                    distance,
+                )
+                .unwrap(),
+                radius: Affine {
+                    origin: Ivl::from(5.0),
+                    rate: Ivl::from(1.0),
+                },
+                distance: Affine {
+                    origin: Ivl::from(0.0),
+                    rate: Ivl::from(distance),
+                },
+                radial: Vec3::X,
+                cancel: None,
+            });
+            let inset = Band {
+                flanks,
+                radii: [5.0, 6.0].map(|r| Affine {
+                    origin: Ivl::from(r),
+                    rate: Ivl::from(-t),
+                }),
+                pitch: 1.75,
+                winding: 0,
+                cancel: None,
+            };
+            inset.closed_at_inner_land(1.0).unwrap()
+        };
+        assert!(!closed(0.2));
+        assert!(!closed(1.11));
+        assert!(closed(1.13));
+        assert!(closed(1.2));
     }
 
     #[test]

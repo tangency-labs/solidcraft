@@ -198,9 +198,6 @@ pub trait ChatBackend {
     /// The user's custom instructions (#8220), added to the system note of every session that
     /// starts after this call. The panel sets them before the first session and before New chat.
     fn set_instructions(&mut self, _text: &str) {}
-    /// The user's configured allowed folders (#20326), forwarded to the MCP bridge of every
-    /// session that starts after this call. The panel updates them before New chat.
-    fn set_allow_paths(&mut self, _paths: &[std::path::PathBuf]) {}
     /// Answer an [`Event::Permission`] with one of its options (`None`: cancelled).
     fn answer_permission(&mut self, key: u64, option: Option<&str>);
     /// Ask the backend to sign in by itself with one of its methods (it opens the browser).
@@ -220,6 +217,16 @@ pub trait ChatBackend {
     /// Its process, for status and tests.
     fn pid(&self) -> Option<u32> {
         None
+    }
+    /// The tool call it is on, or was on last, counted from 1: only a backend that sends the calls
+    /// itself, one at a time, knows it.
+    fn tool_call(&self) -> Option<u64> {
+        None
+    }
+    /// It gave up on this one of those calls without an answer: its tools may still be in it, and
+    /// undo its steps long after the message ended.
+    fn call_left_behind(&self, _call: u64) -> bool {
+        false
     }
     /// It is Claude Code's adapter, as its command said when it started (its read tools are on
     /// only then, [`super::acp::CLAUDE_ASK_TOOLS`]).
