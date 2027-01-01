@@ -934,6 +934,26 @@ fn it_reads_only_and_refuses_what_makes_no_sense() {
     }
 }
 
+/// The stack of #44187, 6 deep on a base that ends at 12. With P5 the whole has its centre at
+/// 12.5, without it at 12, on the edge. P2 and P3 have only P0 under them, which tips.
+#[test]
+fn what_stands_on_a_part_that_tips_falls_with_it() {
+    let mut s = crate::session();
+    part(&mut s, "Base", [12.0, 6.0, 4.0], [0.0, 0.0, -4.0]);
+    for (name, x, width, z) in
+        [("P0", 0.0, 16.0, 0.0), ("P2", 8.0, 8.0, 4.0), ("P3", 4.0, 16.0, 8.0), ("P4", 8.0, 16.0, 12.0), ("P5", 12.0, 8.0, 16.0)]
+    {
+        part(&mut s, name, [width, 6.0, 4.0], [x, 0.0, z]);
+    }
+    let out = check(&mut s, json!({"fixed": ["Base"], "steps": [{"action": "install", "parts": ["P5"], "moves": [[0, 0, -60]]}]}));
+    assert_eq!((&out["start"], &out["first_unsupported"]), (&json!([]), &json!(0)), "{out}");
+    let step = &out["steps"][0];
+    for name in ["P0", "P2", "P3", "P4", "P5"] {
+        assert_eq!(group(step, name)["state"], "falls", "{name}: {step}");
+    }
+    assert!(close(&group(step, "P0")["margin_mm"], -0.5), "{step}");
+}
+
 /// Only cancelling ends the whole check.
 #[test]
 fn cancelling_ends_it() {
@@ -948,5 +968,39 @@ fn cancelling_ends_it() {
     gate(&mut s);
     let p = json!({"steps": [{"action": "install", "parts": ["Bar"], "moves": [[0, 0, -60]]}]});
     let r = solidcraft_kernel::watch::watching(Arc::new(Stop), || s.execute(CMD, &p));
+    assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
+}
+
+/// Twelve loose blocks on each other: the contacts of 13 parts are read in 78 pairs, and of the 77
+/// that are left once two are fastened. What is asked beyond that is asked while they are weighed
+/// up, and cancelling there ends the check too.
+#[test]
+fn cancelling_ends_the_weighing_up() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct After {
+        asked: AtomicUsize,
+        most: usize,
+    }
+    impl solidcraft_kernel::watch::Watch for After {
+        fn cancelled(&self) -> bool {
+            self.asked.fetch_add(1, Ordering::Relaxed) >= self.most
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+    let mut s = crate::session();
+    part(&mut s, "Base", [10.0, 10.0, 5.0], [0.0, 0.0, -5.0]);
+    for i in 0..12 {
+        part(&mut s, &format!("B{i}"), [10.0, 10.0, 5.0], [0.0, 0.0, 5.0 * f64::from(i)]);
+    }
+    let p = json!({"fixed": ["Base"], "steps": [{"action": "fasten", "parts": ["B0", "B1"]}]});
+    let mut ask = |most: usize| {
+        let watch = Arc::new(After { asked: AtomicUsize::new(0), most });
+        let r = solidcraft_kernel::watch::watching(watch.clone(), || s.execute(CMD, &p));
+        (r, watch.asked.load(Ordering::Relaxed))
+    };
+    let (whole, asked) = ask(usize::MAX);
+    assert_eq!(whole.unwrap()["status"], "ok");
+    assert!(asked > 78 + 77 + 100, "{asked}");
+    let (r, _) = ask(78 + 10);
     assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
 }

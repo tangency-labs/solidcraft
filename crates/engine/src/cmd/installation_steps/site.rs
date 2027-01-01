@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use cad_geom::facing::opposed;
-use cad_geom::standing::Patch;
+use cad_geom::standing::{Effort, Patch};
 use cad_geom::vec_geom::span_along;
 use solidcraft_doc::joints::{JointKind, MAX_JOINTS};
 use solidcraft_doc::{ModelBody, ModelState};
@@ -16,7 +16,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 
-use super::{CMD, MAX_BODIES};
+use super::{CMD, MAX_BODIES, cancelled};
 use crate::cmd::envelopes::Envelopes;
 use crate::cmd::mass_properties;
 use crate::cmd::sweep_clearance::gap;
@@ -63,6 +63,8 @@ pub(super) struct Site {
     pub moving: Vec<(usize, usize, String)>,
     pub tolerance: f64,
     pub warnings: Vec<String>,
+    /// What all the steps together may take to weigh up their contacts.
+    pub effort: Effort<'static>,
     flat: HashMap<(usize, usize), Flat>,
     other: HashMap<(usize, usize), std::result::Result<bool, String>>,
 }
@@ -161,6 +163,7 @@ impl Site {
             moving: Vec::new(),
             tolerance,
             warnings,
+            effort: Effort::new(&cancelled),
             flat: HashMap::new(),
             other: HashMap::new(),
         };

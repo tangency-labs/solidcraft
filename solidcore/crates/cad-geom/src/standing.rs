@@ -6,6 +6,7 @@
 //! What friction, a clamp or a fastener would hold is not worked out here: a part that rests on
 //! its contacts alone is told from one that would need friction and from one nothing could keep.
 
+mod balance;
 mod equilibrium;
 mod patch;
 
@@ -14,7 +15,7 @@ use cad_values::Vec2;
 use crate::polyline::point_segment_distance;
 use crate::vec_geom::Vec2Geom as _;
 
-pub use equilibrium::{Held, Load, Push, Standing, standing};
+pub use equilibrium::{Effort, Held, Load, Push, Standing, standing};
 pub use patch::Patch;
 
 /// How far off the line between two points (mm) a centre of mass still counts as on it.

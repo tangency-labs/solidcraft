@@ -143,7 +143,9 @@ mod tests {
             mass: 2.0,
         }];
         let pushes: Vec<Push> = patch.pushes(Some(0), None).collect();
-        let held = super::super::standing(&part, &pushes).unwrap();
+        let held =
+            super::super::standing(&part, &pushes, &mut super::super::Effort::new(&|| false))
+                .unwrap();
         assert_eq!(held[0].standing, super::super::Standing::Stands);
     }
 }

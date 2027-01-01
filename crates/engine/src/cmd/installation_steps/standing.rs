@@ -165,7 +165,8 @@ pub(super) fn picture(site: &mut Site, plan: &Sequence, state: &State) -> Result
             Load { centre, mass }
         })
         .collect();
-    let held: Option<Vec<Held>> = standing(&loads, &pushes);
+    let held: Option<Vec<Held>> = standing(&loads, &pushes, &mut site.effort);
+    stop_if_cancelled()?;
     // What each group is connected to through contacts that are there.
     let mut near: Vec<Vec<Side>> = vec![Vec::new(); groups.len()];
     let mut rests: Vec<Vec<String>> = vec![Vec::new(); groups.len()];

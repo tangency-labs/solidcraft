@@ -68,9 +68,14 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Check Installatio
          Parts installed in different steps are one rigid piece only from a fasten step on. Another grip or order gives the steps it affects another basis (reads only: nothing changes)",
     )];
 
+/// Whether the caller has cancelled.
+fn cancelled() -> bool {
+    solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled())
+}
+
 /// An error when the caller has cancelled: the one thing that ends the whole check.
 fn stop_if_cancelled() -> Result<()> {
-    if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) { Err(EngineError::Cancelled(CMD.into())) } else { Ok(()) }
+    if cancelled() { Err(EngineError::Cancelled(CMD.into())) } else { Ok(()) }
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {

@@ -1299,7 +1299,9 @@ start together; parts put in one after the other are joined only by a `fasten` s
 something else, or isn't modelled, give its points in `contacts`. Each group that doesn't stand
 is reported as `falls` (its contacts can't carry its weight), `free` (it touches nothing that
 is held up) or `unresolved` (it can't be told from the contacts, for example of a round bar on
-a table, and `why` says so). `lost` names what held it before the step.
+a table, and `why` says so). `lost` names what held it before the step. Weighing up
+very many contacts ends after a few seconds for all steps together: what it didn't get to is
+`unresolved` too.
 
 **The way in and out** is a list of straight `moves` in world mm. An installed part moves along
 them to its place in the design, a removed one from there. Add a `grip` to check what carries
