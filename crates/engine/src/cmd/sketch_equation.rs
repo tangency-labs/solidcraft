@@ -11,7 +11,7 @@ use solidcraft_doc::sketch_equation::{self, DEFAULT_TOLERANCE, EquationFit, Equa
 use solidcraft_sketch::{Coordinates, EquationCurve, Sketch, VariableUnit};
 
 use super::sketch::{edit, mark_construction};
-use super::{CommandSpec, in_sketch};
+use super::{CommandSpec, in_sketch, sketch_store};
 use crate::params::bad;
 use crate::schema::sketch_equation::{EquationCurveParams, EquationCurveResult, EquationEditParams, EquationEditResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -269,13 +269,21 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
 fn edit_curve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.equation_curve.edit";
     let id = p.get("curve").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`curve` must be an equation curve's id"))?.to_string();
+    // Nothing outside a drawing sheet's sketch names its points.
+    let sketch = if s.sheet_sketching() { None } else { Some(sketch_store::target(s, p, cmd)?) };
+    let fit_points = |sk: &Sketch| sk.wire_index(&id).and_then(|i| sk.wires.get(i)).map(|w| w.fit.clone());
     let (made, info) = edit(s, p, cmd, false, |sk: &mut Sketch, doc| {
         if sk.curve_index(&id).is_none() && sk.wire_index(&id).is_none() {
             return Err(bad(cmd, format!("unknown curve `{id}`")));
         }
         let old = sk.equation_of(&id).cloned().ok_or_else(|| bad(cmd, format!("`{id}` is not an equation curve")))?;
         let eq = equation(p, cmd, Some(&old))?;
-        place(sk, doc, p, cmd, &eq, Some(&old))
+        let was = fit_points(sk);
+        let made = place(sk, doc, p, cmd, &eq, Some(&old))?;
+        if let (Some(sketch), Some(was), Some(now)) = (sketch, was, fit_points(sk)) {
+            doc.follow_equation_curve_end(sketch, &id, &was, &now);
+        }
+        Ok(made)
     })?;
     // A dimension on one of the points made again went with it, and its parameter goes too.
     s.doc_mut().prune_model_params();
