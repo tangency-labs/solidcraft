@@ -1810,7 +1810,7 @@ impl FilletSession<'_> {
         )
     }
 
-    fn refuse_section(
+    pub(super) fn refuse_section(
         &mut self,
         edge: EdgeId,
         face: Option<crate::topology::FaceId>,
@@ -1823,6 +1823,7 @@ impl FilletSession<'_> {
         let (why, detail) = match reason {
             SectionFailure::MissingFoot(text) => (NoRoomReason::RailLeavesFace, text),
             SectionFailure::Offsets(text) => (NoRoomReason::ChamferOffsetsUnavailable, text),
+            SectionFailure::OffItsFlat(text) => (NoRoomReason::BallDoesNotFit, text),
         };
         let object = |e| FilletObject::Topology(FilletBody::Target, e);
         let error = &mut self.executive.error;

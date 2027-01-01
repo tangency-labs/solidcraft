@@ -42,6 +42,7 @@ use super::ball_regular::{ball_section_at, ball_section_from, ops_of, set_ball_r
 use super::fit_size::{circle_of, support_of, Support};
 use super::trim_at_creases::curve_plane_crossings;
 use super::{FilletObject, FilletSession, PastWalls, SessionObjects, SolverObject};
+use crate::blend::chamfer_section::SectionFailure;
 use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
     edge_pipe_between, held_by_edge, outward_normal_near, EdgeSupport, FanParameter, FanReach,
@@ -194,6 +195,10 @@ enum Apart {
 /// The intervals a round's edge is cut into to tell where its ball's contacts lie: the ball's
 /// section is solved at each cut, the edge's ends among them.
 const SAMPLES: u32 = 16;
+
+/// Why a chamfer that leaves its own flat beside a round face is refused
+/// ([`crate::blend::fillet_tangent_rollover::flat_past_round_sides`]).
+const OFF_ITS_FLAT: &str = "Fillet Error: no flat of the chamfer's size ends on the faces beside its edge or the next ones";
 
 /// What a solver rolls over with: its filleted edge, the face of each rail's edge use, each
 /// rail's signed offset and the tangency tolerance.
@@ -403,13 +408,15 @@ impl FilletSession<'_> {
                 })
             })
             .collect();
-        // a chamfer that no offsets from its round face hold keeps the flat between its two feet,
-        // run on over that face where it is the shorter, or isn't rolled over it at all
+        // a chamfer beside a round face keeps the flat between its two feet, run on over that face
+        // where it is the shorter; one whose ball touches the faces off that flat is too large
         let mut flats: Vec<Option<CarriedFlat>> = vec![None; ids.len()];
-        for (((own, decision), flat), &id) in all_inputs
+        let mut off_its_flat: Vec<Option<FaceId>> = vec![None; ids.len()];
+        for ((((own, decision), flat), off), &id) in all_inputs
             .iter()
             .zip(&mut own_decisions)
             .zip(&mut flats)
+            .zip(&mut off_its_flat)
             .zip(&ids)
         {
             let asked = self.objects.solver(id)?.base().chamfer_asked_feet;
@@ -419,7 +426,7 @@ impl FilletSession<'_> {
             if !own.chamfer {
                 continue;
             }
-            (*sides, *flat) = flat_past_round_sides(
+            let rolled = flat_past_round_sides(
                 k,
                 &mut *self.objects.target,
                 (own.edge, own.faces),
@@ -428,6 +435,16 @@ impl FilletSession<'_> {
                 *sides,
                 own.tangency,
             )?;
+            if let Some(rolled) = rolled {
+                (*sides, *flat) = rolled;
+            } else {
+                let [first, _] = own.faces;
+                let mut left = own.faces.iter().zip(sides.iter());
+                *off = left
+                    .find_map(|(&face, side)| side.map(|_| face))
+                    .or(Some(first));
+                *sides = [None, None];
+            }
         }
         for decision in &mut own_decisions {
             // only a cancellation or an unported step stops here, as `ignored` lets through;
@@ -461,6 +478,17 @@ impl FilletSession<'_> {
             } else {
                 self.round_apart(k, i, ends.as_deref(), inputs, &decided, &mut tangency)?
             };
+            let off = off_its_flat.get(i).copied().flatten();
+            if let Some(face) = off.filter(|_| lone || apart != Apart::No) {
+                if !self.executive.classify_only {
+                    let edge = inputs.edge;
+                    return Err(self.refuse_section(
+                        edge,
+                        Some(face),
+                        SectionFailure::OffItsFlat(OFF_ITS_FLAT),
+                    ));
+                }
+            }
             let closed = if lone || apart != Apart::No {
                 match own_decisions.get_mut(i).and_then(Option::take) {
                     Some(decision) => decision?,
@@ -488,7 +516,10 @@ impl FilletSession<'_> {
                 [None, Some(smooth)] => Some((r, 1usize, 0usize, smooth)),
                 _ => None,
             });
+            // (a chamfer whose flat is proved to end on its faces rests on no edge)
+            let proved = flats.get(i).is_some_and(Option::is_some);
             let sharp_all = !self.executive.classify_only
+                && !proved
                 && !inputs.not_circular
                 && (lone || apart != Apart::No)
                 && match &closed {
