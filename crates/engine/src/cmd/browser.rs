@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("settings")
         .contract(&UNITS_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentUnitsResult>)
-        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning)"),
+        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning) → {units, kept, needs_attention?}. needs_attention: the frames of model annotations that the standard going with the new units refuses, in components that have chosen none (annotation.standard); they are kept"),
     CommandSpec::new("document.certify_geometry", "Certify Geometry", crate::checked!("document.certify_geometry", document_certify_geometry))
         .icon("settings")
         .contract(&CERTIFY_CONTRACT)
@@ -209,10 +209,10 @@ pub static COMMANDS: &[CommandSpec] = &[
          or routes?: [cable route id or name] (their centrelines; their Cable bodies stay as they are); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
          or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, o:4/joints (the joints a subassembly owns), c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, o:4/joints (the joints a subassembly owns), c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or every weld's beads: c0/welds, or one weld's: c0/welds/<weld id> (its symbol: weld.symbol.visibility)] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
-         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with visible:true. With paths or items of bodies: everything else is hidden, other placements as placements. With items that are all sketches, or all construction items: the others in that Browser folder of the component are hidden and nothing else changes); \
-         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
+         or paths?: [[occurrence ids]] (exact placements and descendants: hiding and then showing one leaves the bodies hidden one by one below it hidden; showing one that is not hidden itself, or whose bodies are all hidden one by one, shows them), isolate?: bool (with visible:true. With paths or items of bodies: everything else is hidden, other placements as placements. With items that are all sketches, or all construction items: the others in that Browser folder of the component are hidden and nothing else changes. With tree_folders of welds' beads: the other welds' beads are hidden and every part stays); \
+         or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does, and every weld's beads; sketches, construction items and joints stay as they are). \
          A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
          of solid.hole at sketch points (not single:true), of sheet.flange as a base or contour flange or as its profile, or of sheet.perforate's outline. \
          A hidden component, Sketches folder or group hides every sketch in it, used or not. \
@@ -486,7 +486,7 @@ fn settle(d: &mut solidcraft_doc::Document, component: u64, folder: &str, holder
 }
 
 /// Take entries out of every list of a component's folder: its groups' and the top level's.
-fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone: &[BrowserEntry]) {
+pub(super) fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone: &[BrowserEntry]) {
     for g in d.browser_groups.iter_mut().filter(|g| g.component == component && g.folder == folder) {
         g.items.retain(|e| !gone.contains(e));
     }
@@ -496,6 +496,31 @@ fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone
             d.browser_order.remove(&format!("{component}/{folder}"));
         }
     }
+}
+
+/// Put the item `key` of a component's folder in the group at `path`, names from the folder's top
+/// level down; a group that is not there is made.
+pub(super) fn file_in(d: &mut solidcraft_doc::Document, component: u64, folder: &str, path: &[&str], key: &str) -> Result<()> {
+    let item = BrowserEntry::item(key);
+    take_out(d, component, folder, std::slice::from_ref(&item));
+    let mut parent = None;
+    for name in path {
+        let there = d.browser_groups.iter().find(|g| g.component == component && g.folder == folder && g.parent == parent && g.name == *name);
+        let id = match there.map(|g| g.id) {
+            Some(id) => id,
+            None => {
+                let id = d.new_object_id()?;
+                let (name, folder) = ((*name).to_string(), folder.to_string());
+                d.browser_groups.push(solidcraft_doc::BrowserGroup { id, name, component, folder, parent, items: Vec::new() });
+                id
+            }
+        };
+        parent = Some(id);
+    }
+    if let Some(g) = d.browser_groups.iter_mut().find(|g| Some(g.id) == parent) {
+        g.items.push(item);
+    }
+    Ok(())
 }
 
 /// Refuse a key that names nothing in a component's folder: stored, it would show nowhere while
@@ -902,10 +927,11 @@ pub(crate) fn find_kinds(v: Option<&Value>) -> std::result::Result<Vec<Kind>, St
             .iter()
             .map(|k| k.as_str().and_then(Kind::from_id))
             .collect::<Option<Vec<Kind>>>()
-            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas, feature and group".into()),
-        Some(_) => {
-            Err(format!("`kinds` must list at most {} of component, body, sketch, construction, joint, canvas, feature and group", Kind::ALL.len()))
-        }
+            .ok_or_else(|| "`kinds` takes component, body, sketch, construction, joint, canvas, feature, group, weld and weld_symbol".into()),
+        Some(_) => Err(format!(
+            "`kinds` must list at most {} of component, body, sketch, construction, joint, canvas, feature, group, weld and weld_symbol",
+            Kind::ALL.len()
+        )),
     }
 }
 
@@ -914,9 +940,10 @@ pub(crate) const ANNOTATION_KINDS: [&str; 5] = ["dimensions", "frames", "datums"
 
 /// A browser folder or group key (`Visibility::hidden_folders`): `c0` or `o:<ids>`, then
 /// `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/origin` or `/g<group id>`; or `c<id>/annotations`,
-/// and one kind in it: `c<id>/annotations/dimensions`, `/frames`, `/datums` or `/notes`.
+/// and one kind in it: `c<id>/annotations/dimensions`, `/frames`, `/datums` or `/notes`; or
+/// `c0/welds`, every weld's beads, and `c0/welds/<weld id>`, one weld's.
 pub(crate) fn tree_folder_key(k: &str) -> bool {
-    if crate::origins::folder_path(k).is_some() {
+    if crate::origins::folder_path(k).is_some() || k == Session::WELDS_FOLDER {
         return true;
     }
     // A component's Annotations folder (RFC 0025) belongs to the component, wherever it is placed;
@@ -925,12 +952,10 @@ pub(crate) fn tree_folder_key(k: &str) -> bool {
     let component = parts.next().and_then(|c| c.strip_prefix('c')).is_some_and(|id| id.parse::<u64>().is_ok());
     if component && parts.next() == Some("annotations") {
         let kind = parts.next();
-        // or one weld's symbol in it (W87): c0/annotations/welds/<weld id>
-        let one = match parts.next() {
-            None => true,
-            Some(id) => kind == Some("welds") && id.parse::<u64>().is_ok() && parts.next().is_none(),
-        };
-        return k.len() <= 2048 && one && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
+        return k.len() <= 2048 && parts.next().is_none() && kind.is_none_or(|kind| ANNOTATION_KINDS.contains(&kind));
+    }
+    if let Some(weld) = k.strip_prefix("c0/welds/") {
+        return weld.parse::<u64>().is_ok();
     }
     let Some((scope, last)) = k.rsplit_once('/') else { return false };
     let scope_ok =
@@ -1132,6 +1157,8 @@ fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<
 /// Keeps what an Isolate is about to change, with the bodies on screen now, unless an earlier
 /// Isolate is still in effect (#8120).
 fn remember_before_isolate(s: &mut Session) {
+    // (welds alone isolated so far: the parts are kept as they are only now)
+    let welds = s.visibility.before_isolate.take_if(|before| before.only_welds);
     if s.visibility.before_isolate.is_some() {
         return;
     }
@@ -1140,7 +1167,53 @@ fn remember_before_isolate(s: &mut Session) {
     s.visibility.remember_before_isolate();
     if let Some(before) = s.visibility.before_isolate.as_mut() {
         before.shown_bodies = shown;
+        if let Some(welds) = welds {
+            (before.hidden_folders, before.hidden_welds) = (welds.hidden_folders, welds.hidden_welds);
+            before.welds_folder_hidden = welds.welds_folder_hidden;
+        }
     }
+}
+
+/// Isolate welds (#24180 W64): the beads named by `keep` (`c0/welds/<weld id>`) stay, shown where they were
+/// hidden, and every other weld's are hidden. Parts and weld symbols stay as they are, and so do the bodies made
+/// from a weld, which show and hide by their own rows.
+fn isolate_welds(s: &mut Session, keep: Vec<String>) -> Result<Value> {
+    let cmd = "browser.visibility";
+    let converted = s.converted_welds();
+    let beads: Vec<String> = s.doc.welds.iter().filter(|w| !converted.contains(&w.id)).map(|w| Session::weld_bead_key(w.id)).collect();
+    if let Some(key) = keep.iter().find(|key| !beads.contains(key)) {
+        return Err(bad(cmd, format!("no weld's beads are `{key}`: isolate takes `tree_folders` of welds only, `c0/welds/<weld id>`")));
+    }
+    let folder_hidden = s.welds_folder_hidden();
+    let v = &mut s.visibility;
+    if v.before_isolate.is_none() {
+        v.remember_before_isolate();
+        if let Some(before) = v.before_isolate.as_mut() {
+            before.only_welds = true;
+        }
+    }
+    v.hidden_folders.retain(|key| !keep.contains(key));
+    let hide: Vec<String> = beads.into_iter().filter(|key| !keep.contains(key) && !v.hidden_folders.contains(key)).collect();
+    v.hidden_folders.extend(hide.iter().cloned());
+    if let Some(before) = v.before_isolate.as_mut() {
+        before.hidden_welds.extend(hide);
+        before.welds_folder_hidden |= folder_hidden;
+    }
+    // (the whole folder's eye closed would keep them hidden)
+    s.set_welds_folder_hidden(false);
+    s.refresh_display();
+    let visibility = VisibilityState::from(&s.visibility);
+    reply(
+        cmd,
+        BrowserVisibilityResult {
+            visible: true,
+            changed: None,
+            isolated: Some(Isolated::Welds(keep)),
+            hidden_by_folder: Vec::new(),
+            visibility,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// `occurrence.enable`: turn exact placements on or off. Every path is checked before anything
@@ -1442,10 +1515,24 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     // Isolate hides bodies and placements only, so with none on record that is what comes back:
     // not every sketch, construction item and joint the user hid (#22707).
     let Some(before) = s.visibility.before_isolate.take() else {
-        return visibility(s, &json!({ "folder": "bodies", "visible": true }));
+        // a design saved while a weld was isolated opens with the other beads hidden: they come back too (W64)
+        let folders = s.visibility.hidden_folders.len();
+        s.visibility.hidden_folders.retain(|key| !key.starts_with("c0/welds/"));
+        let beads = folders - s.visibility.hidden_folders.len();
+        let mut shown = visibility(s, &json!({ "folder": "bodies", "visible": true }))?;
+        if let Some(changed) = shown.get_mut("changed") {
+            *changed = json!(changed.as_u64().unwrap_or(0) + beads as u64);
+        }
+        return Ok(shown);
     };
-    s.visibility.hidden_bodies = before.hidden_bodies;
-    s.visibility.hidden_occurrences = before.hidden_occurrences;
+    if before.welds_folder_hidden {
+        s.set_welds_folder_hidden(true);
+    }
+    s.visibility.hidden_folders.retain(|key| !before.hidden_welds.contains(key));
+    if !before.only_welds {
+        s.visibility.hidden_bodies = before.hidden_bodies;
+        s.visibility.hidden_occurrences = before.hidden_occurrences;
+    }
     // Isolate only ever shows folders: hide those again, and keep a folder hidden while isolating.
     for key in before.hidden_folders {
         if !s.visibility.hidden_folders.contains(&key) {
@@ -1563,15 +1650,24 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             .as_array()
             .filter(|a| !a.is_empty() && a.len() <= 10_000)
             .ok_or_else(|| bad(cmd, "`tree_folders` must list 1..10000 browser folder or group keys"))?;
+        // A script recorded up to 0.77.0 names one weld's symbol by a folder key.
+        let (symbols, keys): (Vec<&Value>, Vec<&Value>) =
+            keys.iter().partition(|k| !contents && !isolate && k.as_str().and_then(solidcraft_doc::weld_symbol_key).is_some());
         // Every key is checked before anything changes.
         let keys: Vec<String> = keys
-            .iter()
+            .into_iter()
             .map(|k| {
                 k.as_str().filter(|k| tree_folder_key(k)).map(str::to_string).ok_or_else(|| {
                     bad(cmd, "a browser folder or group key is `<c0 | o:ids>/<folder | g<group id>>`, such as `c0/bodies` or `o:4/g7`")
                 })
             })
             .collect::<Result<_>>()?;
+        if bool_(p, "isolate").unwrap_or(false) {
+            if !visible || contents {
+                return Err(bad(cmd, "isolate requires visible:true, and no `contents`"));
+            }
+            return isolate_welds(s, keys);
+        }
         // With `contents`, the groups inside each group and every item in them go too (#26012).
         let (keys, items) = if contents { group_contents(s, &keys, cmd)? } else { (keys, Vec::new()) };
         // A component Origin folder's placement has to exist, and showing one is bounded.
@@ -1583,6 +1679,12 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             shown.extend(keys.iter().filter_map(|key| crate::origins::folder_path(key)));
             if shown.len() > crate::origins::MAX_SHOWN {
                 return Err(bad(cmd, "at most 10000 component origins can be shown at once"));
+            }
+        }
+        for id in symbols.into_iter().filter_map(Value::as_str).filter_map(solidcraft_doc::weld_symbol_key) {
+            s.visibility.hidden_weld_symbols.retain(|h| *h != id);
+            if !visible && s.doc.welds.iter().any(|w| w.id == id) {
+                s.visibility.hidden_weld_symbols.push(id);
             }
         }
         for k in &keys {
@@ -3027,14 +3129,14 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
     };
     let old = s.doc.units.clone();
-    let reply = |kept: Vec<String>, left: Vec<String>| {
+    let reply = |kept: Vec<String>, left: Vec<String>, needs_attention: Vec<u64>| {
         let warning = (!left.is_empty())
             .then(|| format!("read in `{u}` now, not in `{old}`, so the size may differ: {}; give the numbers a unit", left.join(", ")));
-        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, warning, param_warnings: Vec::new() })
+        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, needs_attention, warning, param_warnings: Vec::new() })
             .map_err(|e| bad(cmd, e.to_string()))
     };
     if old == u {
-        return reply(Vec::new(), Vec::new());
+        return reply(Vec::new(), Vec::new(), Vec::new());
     }
     // What the geometry reads: every feature's length inputs.
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
@@ -3098,6 +3200,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
             left.push(format!("the equation curve of {}", f.name));
         }
     }
+    left.extend(parameters_read_in_the_unit(&was, &s.doc));
     s.doc_mut().preserve_configuration_units(&old, &kept, &|cell, values| super::clipboard_foreign::cell_with_unit(cell, &old, values));
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
@@ -3107,7 +3210,55 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         form.keep_driven_units(&was, &s.doc)?;
     }
     s.settle_value_edit(&solved)?;
-    reply(kept, left)
+    // A component that has chosen no standard takes the other one's rules with the units.
+    let needs_attention = was.annotations.newly_refused(&old, &s.doc.annotations, u);
+    reply(kept, left, needs_attention)
+}
+
+/// The parameters whose own formula reads a plain number in the design's unit, so that their value is
+/// another in `now` than it was in `was`, each with what uses it: `(w + 1) / 1 mm`, a number, or an area
+/// (a length has a unit of its own to be read in). One that nothing uses is left out.
+fn parameters_read_in_the_unit(was: &solidcraft_doc::Document, now: &solidcraft_doc::Document) -> Vec<String> {
+    use solidcraft_doc::{ParamUser, expr};
+    let scale = |doc: &solidcraft_doc::Document| expr::unit_info(expr::length_unit_or_mm(&doc.units)).map_or(1.0, |(_, scale)| scale);
+    let values = now.param_values().0;
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    let differs = |def: &expr::ParamDef| {
+        let read = |doc: &solidcraft_doc::Document| expr::eval_def(def, &look, scale(doc)).ok().map(|value| value.v);
+        matches!((read(was), read(now)), (Some(a), Some(b)) if (a - b).abs() > 1e-9 * a.abs().max(1.0))
+    };
+    let mut out = Vec::new();
+    for p in &now.params {
+        if !differs(&expr::ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() }) {
+            continue;
+        }
+        // What reads it, through other parameters too.
+        let (mut names, mut users): (Vec<String>, Vec<String>) = (vec![p.name.clone()], Vec::new());
+        let mut next = 0;
+        while let Some(name) = names.get(next).cloned() {
+            next += 1;
+            // A feature's own input (`d1`) is a parameter to `param_readers`: the feature is what it is for.
+            for f in now.features.iter().filter(|f| f.param_names.contains(&name)) {
+                if !users.contains(&f.name) {
+                    users.push(f.name.clone());
+                }
+            }
+            for user in now.param_readers(&name) {
+                let (list, user) = match user {
+                    ParamUser::Parameter { name } => (&mut names, name),
+                    ParamUser::Feature { name, .. } | ParamUser::Dimension { name, .. } => (&mut users, name),
+                    other => (&mut users, other.describe()),
+                };
+                if !list.contains(&user) {
+                    list.push(user);
+                }
+            }
+        }
+        if !users.is_empty() {
+            out.push(format!("`{}` of the parameter {} (used by {})", p.expr, p.name, users.join(", ")));
+        }
+    }
+    out
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3546,6 +3697,21 @@ fn replace_body_names(v: &mut Value, renames: &BTreeMap<String, String>, names_b
         Value::Array(a) => a.iter_mut().fold(false, |acc, x| replace_body_names(x, renames, names_body, depth + 1) | acc),
         Value::Object(o) => o.iter_mut().fold(false, |acc, (k, x)| replace_body_names(x, renames, BODY_KEYS.contains(&k.as_str()), depth + 1) | acc),
         _ => false,
+    }
+}
+
+/// The names [`replace_body_names`] would look at in `v`, added to `names`.
+fn collect_body_names(v: Value, names_body: bool, depth: usize, names: &mut BTreeSet<String>) {
+    if depth > 64 {
+        return;
+    }
+    match v {
+        Value::String(s) if names_body => {
+            names.insert(s);
+        }
+        Value::Array(a) => a.into_iter().for_each(|x| collect_body_names(x, names_body, depth + 1, names)),
+        Value::Object(o) => o.into_iter().for_each(|(k, x)| collect_body_names(x, BODY_KEYS.contains(&k.as_str()), depth + 1, names)),
+        _ => {}
     }
 }
 
@@ -4878,6 +5044,10 @@ pub(super) fn rename_import_bodies_batch(
         }
     }
 
+    // A name the design keeps settings under for a body that is gone (one a Combine used up) is not
+    // free either: a body renamed to it would take or overwrite them (#42592).
+    let kept = super::clipboard::gone_body_names(s);
+
     // The bodies whose new name is free are renamed first, in order, and so is a body whose new
     // name a body renamed before it frees (a source whose names shift along its bodies). Next,
     // any body whose target is genuinely blocked outside the remaining batch (another body outside
@@ -4892,9 +5062,9 @@ pub(super) fn rename_import_bodies_batch(
     let mut planned: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut pending: Vec<&(String, usize, String)> = candidates.iter().collect();
     while !pending.is_empty() {
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()) && !kept.contains(target)
+        }) {
             let (old, _slot, target) = pending.remove(at);
             if let Err(e) =
                 validate_body_rename(s, cmd, old, target, |n| live_names.contains(n), remove_targets.get(target.as_str()).map(String::as_str))
@@ -4912,19 +5082,21 @@ pub(super) fn rename_import_bodies_batch(
         }
 
         let pending_olds: HashSet<&str> = pending.iter().map(|(old, _, _)| old.as_str()).collect();
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| remove_targets.contains_key(target.as_str()) || !pending_olds.contains(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            remove_targets.contains_key(target.as_str()) || kept.contains(target) || !pending_olds.contains(target.as_str())
+        }) {
             let (old, _slot, target) = pending.remove(at);
             let clash = if live_names.contains(target.as_str()) {
                 Some(format!("another body is called `{target}`"))
             } else {
-                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`"))
+                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`")).or_else(|| {
+                    kept.contains(target).then(|| format!("`{target}` still keeps the material or other settings of a body that is gone"))
+                })
             };
             let why = clash.as_deref().unwrap_or("");
-            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !wanted.contains(c));
+            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !kept.contains(c) && !wanted.contains(c));
             // Every taken name can rule out one candidate at most.
-            let tries = live_names.len() + remove_targets.len() + wanted.len() + 2;
+            let tries = live_names.len() + remove_targets.len() + kept.len() + wanted.len() + 2;
             let name = match (2..=tries).map(|k| format!("{target} ({k})")).find(|c| free(c)).filter(|c| c.chars().count() <= MAX_BODY_NAME) {
                 // Already the numbered name an earlier sync gave it.
                 Some(name) if name == *old => {
@@ -5092,11 +5264,8 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
         s.doc = before;
         return false;
     }
-    // Nor is the body that takes the name hidden, locked, see-through or selected for the one that is gone.
     let copies = placed.iter().filter(|(_, own, ..)| taken.contains(own)).map(|(shown, ..)| shown.clone());
-    let shown: BTreeSet<String> = copies.chain(taken.iter().cloned()).collect();
-    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
-    s.forget_display_of(&shown);
+    show_as_new(s, copies.chain(taken.iter().cloned()).collect());
     s.follow_body_renames_batch(&before, &st, &renames);
     s.refresh();
     if !placed.is_empty() {
@@ -5106,6 +5275,38 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
         }
     }
     true
+}
+
+/// The body names that the steps after feature `fid` use.
+pub(super) fn names_later_steps_use(s: &Session, fid: u64) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(at) = s.doc.feature_index(fid) else { return names };
+    for f in s.doc.features.iter().skip(at + 1) {
+        names.extend(f.participants.iter().cloned());
+        // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
+        names.extend(f.kind.input_bodies());
+        if let Ok(kind) = serde_json::to_value(&f.kind) {
+            collect_body_names(kind, false, 0, &mut names);
+        }
+    }
+    names
+}
+
+/// Drop what is kept under `names`, of bodies that are gone and whose names new bodies take.
+pub(super) fn forget_gone_bodies(s: &mut Session, names: &BTreeSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    let placed = s.doc.body_frames_with_source(&s.model.state());
+    s.doc_mut().forget_bodies(names);
+    let copies = placed.iter().filter(|(_, own, ..)| names.contains(own)).map(|(shown, ..)| shown.clone());
+    show_as_new(s, copies.chain(names.iter().cloned()).collect());
+}
+
+/// A body that takes the name of one that is gone is not hidden, locked, see-through or selected for it.
+fn show_as_new(s: &mut Session, shown: BTreeSet<String>) {
+    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
+    s.forget_display_of(&shown);
 }
 
 /// Whether sketch `id` fails on its new plane (`trial`) only for projections it lost, so the
@@ -5152,14 +5353,40 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let placement = solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), component, &author_path)?;
     let target = RedefineTarget { author_path, frame, placement };
     let later = later_plane(s, id, p, cmd)?;
-    let out = match redefine_in_place(s, id, p, cmd, &target) {
-        Ok(out) => out,
-        // A construction plane made after the sketch may be built from features that come after
-        // the sketch too, which redefine can't see where the sketch is (#14675). The sketch moves
-        // to just after the plane first, in the same step.
-        Err(error) => match later {
-            Some(plane) => redefine_after(s, id, plane, p, cmd, &target)?,
-            None => return Err(error),
+    // The construction planes the sketch is on now.
+    let on = match &feature.kind {
+        FeatureKind::Sketch { plane, .. } => FeatureKind::ConstructionPlane { plane: plane.clone() }.referenced_features(),
+        _ => Vec::new(),
+    };
+    let out = match later {
+        // In place, the sketch would stay where the plane was saved instead of following it. One
+        // that is on this plane already, in a saved design, moves too when nothing needs it where
+        // it is. Otherwise it is edited in place, and the reply says why it did not move.
+        Some(plane) if s.doc.later_face_plane(vec![plane], id).is_some() => match redefine_after(s, id, plane, p, cmd, &target) {
+            Err(error) if on.contains(&plane) => {
+                let why = match error {
+                    crate::EngineError::BadParams { msg, .. } => msg,
+                    other => other.to_string(),
+                };
+                let mut out = redefine_in_place(s, id, p, cmd, &target)?;
+                let note = format!("the sketch stays where it is in the timeline: {why}");
+                out.note = Some(match out.note.take() {
+                    Some(frame) => format!("{note}; {frame}"),
+                    None => note,
+                });
+                out
+            }
+            moved => moved?,
+        },
+        later => match redefine_in_place(s, id, p, cmd, &target) {
+            Ok(out) => out,
+            // A construction plane made after the sketch may be built from features that come after
+            // the sketch too, which redefine can't see where the sketch is (#14675). The sketch moves
+            // to just after the plane first, in the same step.
+            Err(error) => match later {
+                Some(plane) => redefine_after(s, id, plane, p, cmd, &target)?,
+                None => return Err(error),
+            },
         },
     };
     reply(cmd, out)
@@ -5265,11 +5492,14 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
         }
         // Compare the destination in the author frame that the saved sketch will use.
         solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
+        // A plane on a face that comes after the sketch is found where the sketch's build finds it.
+        let model = trial.model.state();
+        let state = trial.doc.state_to_build(&model, feature);
         let flipped = match p.get("flip") {
             None | Some(Value::Null) if !super::sketch::face::is_face(p) => {
-                keep_facing(&trial, id, evaluated_plane, &plane, p.get("attachment").is_none())
+                keep_facing(&trial, &state, id, evaluated_plane, &plane, p.get("attachment").is_none())
             }
-            _ => super::sketch::flip_param(&trial, p, &plane, cmd)?,
+            _ => super::sketch::flip_param(&trial, &state, p, &plane, cmd)?,
         };
         if let Some(about_y) = flipped {
             plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
@@ -5367,11 +5597,18 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
 /// way, or when either plane cannot be placed (a lost face: nothing to keep).
 ///
 /// `evaluated`: where the sketch is now as the model placed it (a face attachment follows its
-/// face, which may have turned since it was picked); without it, its stored plane.
-fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, next: &PlaneRef, retain: bool) -> Option<bool> {
+/// face, which may have turned since it was picked); without it, its stored plane. `state`: the
+/// model before the sketch.
+fn keep_facing(
+    s: &Session,
+    state: &solidcraft_doc::ModelState,
+    sketch: u64,
+    evaluated: Option<cad_values::Plane>,
+    next: &PlaneRef,
+    retain: bool,
+) -> Option<bool> {
     use solidcraft_geom::{PlaneGeom, Vec3Geom};
     let vals = s.doc.evaluation_values();
-    let state = s.model.state();
     let FeatureKind::Sketch { plane: stored, .. } = &s.doc.feature(sketch)?.kind else { return None };
     // When retaining a local frame, compare the evaluated sketch with the destination
     // carrying that same frame. A replacement rotation is an explicit change of facing,
@@ -5380,14 +5617,14 @@ fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, n
         && retain
     {
         let candidate = PlaneRef::Attached { base: Box::new(next.clone()), attachment: attachment.clone() };
-        (evaluated?, super::sketch::resolve_attached_frame(s, &candidate).ok()?)
+        (evaluated?, super::sketch::resolve_attached_frame(s, state, &candidate).ok()?)
     } else {
         let now = match (stored, evaluated) {
-            (PlaneRef::Attached { base, .. }, _) => s.doc.resolve_attached_plane(&vals, base, s.active_component, &state, &state).ok()?,
+            (PlaneRef::Attached { base, .. }, _) => s.doc.resolve_attached_plane(&vals, base, s.active_component, state, state).ok()?,
             (_, Some(plane)) => plane,
-            (_, None) => s.doc.resolve_plane_in(&vals, stored, 0, s.active_component, Some(&state)).ok()?,
+            (_, None) => s.doc.resolve_plane_in(&vals, stored, 0, s.active_component, Some(state)).ok()?,
         };
-        (now, s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(&state)).ok()?)
+        (now, s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(state)).ok()?)
     };
     if now.normal().dot(next.normal()) >= -1e-9 {
         return None;
@@ -9059,6 +9296,40 @@ mod tests {
         let r = run(&mut s, "document.units", json!({"units": "cm"}));
         let warning = r["warning"].as_str().unwrap_or_default();
         assert!(warning.contains("`round(3*w)` of Rounded;") && !warning.contains("Box"), "{r}");
+    }
+
+    /// A parameter that is a number or an area, and adds a plain number to a length, follows the design's unit: it
+    /// changes what uses it, and the reply names both. A length has its own unit and keeps its value. One that
+    /// nothing uses, or whose numbers have units, is not named.
+    #[test]
+    fn a_change_of_units_names_the_parameters_that_read_a_plain_number_in_it() {
+        let length = |s: &mut Session| {
+            let bbox = run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+            bbox["max"][0].as_f64().unwrap() - bbox["min"][0].as_f64().unwrap()
+        };
+        for (expression, unit, by, mm, inch) in [
+            ("(w + 1) / 1 mm", "", "q * 1 mm", 6.0, 30.4),
+            ("max(w, 1) / 1 mm", "", "q * 1 mm", 5.0, 25.4),
+            ("w * (w + 1)", "mm²", "q / 1 mm", 30.0, 152.0),
+            ("w + 1", "mm", "q", 6.0, 6.0),
+            ("(w + 1 mm) / 1 mm", "", "q * 1 mm", 6.0, 6.0),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "5 mm"}));
+            for name in ["p", "unused"] {
+                run(&mut s, "parameters.add", json!({"name": name, "expression": expression, "unit": unit}));
+            }
+            // The box uses it through another parameter.
+            run(&mut s, "parameters.add", json!({"name": "q", "expression": "p", "unit": unit}));
+            run(&mut s, "solid.box", json!({"length": by, "width": "5 mm", "height": "5 mm", "name": "Box"}));
+            assert!((length(&mut s) - mm).abs() < 1e-6, "{expression}: {}", length(&mut s));
+            let r = run(&mut s, "document.units", json!({"units": "in"}));
+            assert!((length(&mut s) - inch).abs() < 1e-6, "{expression}: {}", length(&mut s));
+            let warning = r["warning"].as_str().unwrap_or_default();
+            let named = format!("`{expression}` of the parameter p (used by Box)");
+            assert_eq!(warning.contains(&named), mm != inch, "{expression}: {r}");
+            assert!(!warning.contains("unused") && warning.is_empty() == (mm == inch), "{expression}: {r}");
+        }
     }
 
     /// #43637: an equation curve whose plain numbers are lengths follows the design's unit, and the reply names its
