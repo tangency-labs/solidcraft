@@ -5540,9 +5540,11 @@ mod tests {
         let [x, y] = [0, 1].map(|i| saved.body.face_area(i).unwrap().unwrap());
         assert!((x - y).abs() > 100.0, "{x} {y}");
         let mut record = saved.body.record().clone();
-        record.faces.swap(0, 1);
+        // (the faces are numbered as the shell lists them)
+        let [solidcraft_kernel::api::record::brep::Shell::Faces { faces, .. }] = record.shells.as_mut_slice() else { panic!("one shell") };
+        faces.reverse();
         let mut rebuilt = saved.clone();
-        rebuilt.body = solidcraft_kernel::Body::from_record(record).unwrap();
+        rebuilt.body = solidcraft_kernel::Body::from_record(record.canonical().unwrap().brep).unwrap();
         assert!((rebuilt.body.face_area(0).unwrap().unwrap() - y).abs() < 1e-6 * y, "the faces in the other order");
         assert_eq!(difference(saved, Some(&rebuilt)), None);
         assert_eq!(difference(&rebuilt, Some(saved)), None);
