@@ -3428,6 +3428,9 @@ pub fn for_feature(
                     kept.insert("sketch".into(), json!(sketch.0));
                 }
             }
+            // A fixed plane and the tool's point are kept in the frame of the body that is split, of
+            // the first one where there are several.
+            let saved = body.as_ref().or(face_bodies.first()).map_or(*frame, |body| shown_frame(s, body.as_ref(), frame));
             // A fixed plane is kept as given (origin and normal), not swapped for a pick. A face
             // tool of a split across bodies reopens on its own body, by its saved name if it has one.
             let tool_items: Vec<Sel> = match (tool, plane) {
@@ -3442,14 +3445,10 @@ pub fn for_feature(
                     .collect()
                 }
                 (None, PlaneRef::Custom { plane }) if sketch.is_none() => {
-                    kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                    kept.insert("plane".into(), crate::dialogs::fixed_plane_value(&saved, plane));
                     Vec::new()
                 }
-                _ => {
-                    // The tool's point is kept in the frame of the body that is split.
-                    let saved = body.as_ref().map_or(*frame, |body| shown_frame(s, body.as_ref(), frame));
-                    tool_sel(app, plane, tool.as_ref(), face_names.get(faces.len()), &saved).into_iter().collect()
-                }
+                _ => tool_sel(app, plane, tool.as_ref(), face_names.get(faces.len()), &saved).into_iter().collect(),
             };
             keep_tool_face(&mut kept, tool.as_ref(), &tool_items);
             // The saved direction in world axes, as a picked direction is: Edit Feature maps both

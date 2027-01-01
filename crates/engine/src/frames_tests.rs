@@ -2922,6 +2922,34 @@ fn multi_body_split_face_uses_the_canonical_path_for_a_nested_component() {
     }
 }
 
+/// A part inside an assembly that is placed twice, the second time turned: a fixed plane given with
+/// the body's name goes by the placement shown by that name, not by the one listed first (#46106).
+/// The block is 40 x 30 x 20 mm and the plane 5 mm up its 30 mm side: 40 x 5 x 20 mm are cut off.
+#[test]
+fn a_fixed_plane_goes_by_the_named_placement_of_a_nested_part() {
+    let build = || {
+        let mut s = Session::default();
+        let sub = run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}))["component"].clone();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let copy = run(&mut s, "occurrence.copy", json!({"component": sub, "translate": [100, 0, 0]}))["occurrence"].clone();
+        run(&mut s, "occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"}));
+        assert_ne!(s.body_frames()[0].0, "Block", "the second placement is listed first");
+        s
+    };
+    let plane = json!({"origin": [20, 5, 10], "normal": [0, 1, 0]});
+    let mut s = build();
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": plane}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let volume = |name: &str| measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()["volume_mm3"].as_f64().unwrap();
+    assert!((volume("Block") - 20_000.0).abs() < 1e-3 && (volume("Block (1)") - 4_000.0).abs() < 1e-3, "{measured}");
+    let mut s = build();
+    let made = run(&mut s, "solid.parting_draft", json!({"body": "Block", "angle": "3 deg", "plane": plane}));
+    let kind = serde_json::to_value(&s.doc.feature(made["feature"].as_u64().unwrap()).unwrap().kind).unwrap();
+    assert_eq!(kind["plane"]["plane"]["origin"], json!([20.0, 5.0, 10.0]), "{kind}");
+}
+
 #[test]
 fn multi_body_split_face_refuses_the_whole_feature_if_it_misses_one_body() {
     let mut s = Session::default();

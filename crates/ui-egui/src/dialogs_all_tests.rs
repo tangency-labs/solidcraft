@@ -3774,9 +3774,10 @@ fn same_saved(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// #46106: Draft, Parting Draft, Replace Face and Split Body keep their fixed plane, and a Draft its
-/// pull, in the frame of the body they change. Edit Feature shows them where that frame is, the
-/// body's own placement in its component included, and OK without a change leaves the part as it was.
+/// #46106: Draft, Parting Draft, Replace Face, Split Body and Split Face keep their fixed plane, and a
+/// Draft its pull, in the frame of the body they change. Edit Feature shows them where that frame is,
+/// the body's own placement in its component included, and OK without a change leaves the part as it
+/// was. A face selected before, on another placement of the part, makes no difference.
 /// The block is 40 x 30 x 20 mm; each plane is square to its 30 mm side. By hand the Draft leaves
 /// 24000 - (25² - 5²) / 2 · 20 · tan 5° mm³.
 #[test]
@@ -3785,12 +3786,18 @@ fn editors_keep_a_fixed_plane_on_a_body_with_its_own_placement() {
     let cases = [
         (
             "solid.draft",
-            json!({"faces": [[0, 15, 10]], "body": "Block", "angle": 5, "neutral": plane([20.0, 5.0, 10.0]), "pull": [0, 1, 0]}),
+            json!({"faces": [[0, 15, 10]], "body": "Block", "angle": "5 deg", "neutral": plane([20.0, 5.0, 10.0]), "pull": [0, 1, 0]}),
             "/neutral/origin",
             [20.0, 5.0, 10.0],
             Some(23475.07),
         ),
-        ("solid.parting_draft", json!({"body": "Block", "angle": 3, "plane": plane([20.0, 5.0, 10.0])}), "/plane/origin", [20.0, 5.0, 10.0], None),
+        (
+            "solid.parting_draft",
+            json!({"body": "Block", "angle": "3 deg", "plane": plane([20.0, 5.0, 10.0])}),
+            "/plane/origin",
+            [20.0, 5.0, 10.0],
+            None,
+        ),
         (
             "solid.replace_face",
             json!({"faces": [[20, 30, 10]], "body": "Block", "target": plane([20.0, 35.0, 10.0])}),
@@ -3805,6 +3812,13 @@ fn editors_keep_a_fixed_plane_on_a_body_with_its_own_placement() {
             [0.0, 5.0, 10.0],
             Some(24000.0),
         ),
+        (
+            "solid.split_face",
+            json!({"faces": [[20, 15, 20]], "body": "Block", "plane": plane([20.0, 5.0, 10.0])}),
+            "/plane/origin",
+            [20.0, 5.0, 10.0],
+            Some(24000.0),
+        ),
     ];
     let volumes = |h: &mut Harness| -> Vec<(String, f64)> {
         let measured = h.app.run("inspect.measure", json!({})).unwrap();
@@ -3813,10 +3827,21 @@ fn editors_keep_a_fixed_plane_on_a_body_with_its_own_placement() {
     };
     let mut failed = Vec::new();
     for (command, params, shown_at, own, volume) in cases {
-        for placing in ["turned body", "turned body, root active", "turned body in a moved part", "second placement turned and active"] {
+        for placing in [
+            "turned body",
+            "turned body, root active",
+            "turned body in a moved part",
+            "second placement turned and active",
+            "second placement turned, its face selected",
+            "second placement of the assembly around it turned",
+        ] {
             let case = format!("{command}, {placing}");
             let mut h = Harness::new();
-            let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap()["component"].clone();
+            let mut part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap()["component"].clone();
+            let placed = part.clone();
+            if placing.contains("assembly") {
+                part = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["component"].clone();
+            }
             h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
             let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
             if let Some(volume) = volume {
@@ -3832,9 +3857,19 @@ fn editors_keep_a_fixed_plane_on_a_body_with_its_own_placement() {
                 h.app.session.refresh();
                 expected = [own[0], -own[2], own[1]];
             } else {
-                let copy = h.app.run("occurrence.copy", json!({"component": part, "translate": [100, 0, 0]})).unwrap()["occurrence"].clone();
+                let copy = h.app.run("occurrence.copy", json!({"component": placed, "translate": [100, 0, 0]})).unwrap()["occurrence"].clone();
                 h.app.run("occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
-                h.app.run("component.activate", json!({"component": part, "occurrence": copy, "path": [copy]})).unwrap();
+                if placing.ends_with("active") {
+                    h.app.run("component.activate", json!({"component": part, "occurrence": copy, "path": [copy]})).unwrap();
+                } else {
+                    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+                }
+                if placing.ends_with("selected") {
+                    // The end face at y = 0 of the block, where the second placement shows it.
+                    let face = face_sel(&h.app.session, Vec3::new(120.0, -10.0, 0.0)).unwrap();
+                    assert!(matches!(&face, Sel::Face { body, .. } if body.ends_with("(Part:2)")), "{case}: {face:?}");
+                    h.app.session.selection = vec![face];
+                }
             }
             if placing != "turned body" && placing.starts_with("turned body") {
                 h.app.run("component.activate", json!({"component": "root"})).unwrap();

@@ -17341,17 +17341,22 @@ pub(crate) fn own_origin_plane(s: &Session, component: u64, name: &str) -> Sel {
     Sel::Plane { name: if path.is_empty() { name.to_string() } else { solidcraft_engine::origins::key(&path, item) }, feature: None }
 }
 
-/// The frame feature `f` keeps its fixed plane and directions in, to where the design shows it, when
-/// it keeps them in the frame of the body it changes: that body's own placement counts too, not its
-/// component's alone (#46106). The body is the one the first input's pick is on, since the command
-/// takes them back into that body's frame, else the `body` the feature names.
-fn changed_body_frame(s: &Session, d: &Dialog, f: &solidcraft_engine::doc::Feature, body: Option<&str>) -> solidcraft_engine::doc::Mat {
+/// Where the design shows the frame of the body `f` changes (`body`, by its shown or its own name),
+/// the body's own placement in its component included (#46106). `f` keeps its fixed plane and its
+/// directions in that frame, and the command takes them back into it. With no body it is the frame
+/// of `f`'s component.
+fn changed_body_frame(s: &Session, f: &solidcraft_engine::doc::Feature, body: Option<&str>) -> solidcraft_engine::doc::Mat {
     let frame = feature_frame(s, f.component);
-    let picked = d.inputs.first().and_then(|input| input.items.first()).and_then(|sel| match sel {
-        Sel::Face { body, .. } | Sel::Body { name: body } => Some(body.as_str()),
-        _ => None,
-    });
-    picked.or(body).map_or(frame, |body| crate::dialogs_surface::shown_frame(s, body, &frame))
+    body.map_or(frame, |body| crate::dialogs_surface::shown_frame(s, body, &frame))
+}
+
+/// The body the first refilled face of `d` is on: the command goes by that pick before `body`, the
+/// one the feature names.
+fn first_face_body<'a>(d: &'a Dialog, body: Option<&'a str>) -> Option<&'a str> {
+    match d.inputs.first().and_then(|input| input.items.first()) {
+        Some(Sel::Face { body, .. }) => Some(body),
+        _ => body,
+    }
 }
 
 /// Refill a plane input in the feature's authoring frame.
@@ -18091,15 +18096,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 pos_name: f.body_names.first().cloned().unwrap_or_default(),
                 neg_name: f.body_names.get(1).cloned().unwrap_or_default(),
             };
-            // An explicit plane (one given by its origin and axes) is kept as it was until another
-            // plane is picked; it need not lie on a face.
             // With no body named it drafts the only one there is.
             let own = s.model.state();
             let drafted = body.as_deref().or_else(|| match own.bodies.as_slice() {
                 [only] => Some(only.name.as_str()),
                 _ => None,
             });
-            let frame = changed_body_frame(s, &d, &f, drafted);
+            let frame = changed_body_frame(s, &f, drafted);
+            // An explicit plane (one given by its origin and axes) is kept as it was until another
+            // plane is picked; it need not lie on a face.
             refill_plane_input_in(s, &mut d, (f.component, &frame), plane, 0, "plane");
             if let (Some(inp), Some(name)) = (d.inputs.get_mut(1), body) {
                 inp.items = vec![Sel::Body { name: name.0.clone() }];
@@ -18129,7 +18134,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     })
                     .collect();
             }
-            let frame = changed_body_frame(s, &d, &f, body.as_deref());
+            let frame = changed_body_frame(s, &f, first_face_body(&d, body.as_deref()));
             if let PlaneRef::Custom { .. } = neutral {
                 refill_plane_input_in(s, &mut d, (f.component, &frame), neutral, 1, "neutral");
             } else if let Some(inp) = d.inputs.get_mut(1) {
@@ -19475,7 +19480,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = vec![Sel::Body { name: body.to_string() }];
             }
-            let frame = changed_body_frame(s, &d, &f, Some(body.as_ref()));
+            let frame = changed_body_frame(s, &f, Some(body.as_ref()));
             // A chain saved without `line` (written by hand) shows its first curve as the tool.
             let first = line.as_ref().or(curves.first());
             if let (Some(k), Some(id)) = (sketch, first) {
@@ -19734,7 +19739,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 inp.items = body_face_sels(s, body.as_deref(), faces);
             }
             if let PlaneRef::Custom { .. } = target {
-                let frame = changed_body_frame(s, &d, &f, body.as_deref());
+                let frame = changed_body_frame(s, &f, first_face_body(&d, body.as_deref()));
                 refill_plane_input_in(s, &mut d, (f.component, &frame), target, 1, "target");
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, target).into_iter().collect();

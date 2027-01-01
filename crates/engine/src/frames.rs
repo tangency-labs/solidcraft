@@ -1088,11 +1088,13 @@ impl Mapper<'_> {
     }
 
     /// The frame a limit point or plane goes into: that of the command's first pick, else of the
-    /// body the command names.
+    /// body the command names. The body shown by exactly that name comes first: in a part placed
+    /// twice, `Block` is the placement shown as `Block`, although another one can be listed before it.
     fn limit_frame(&mut self, body: Option<&str>) -> Option<Mat> {
         if self.first.is_none() {
-            let m = body.and_then(|b| self.f.bodies(self.s).iter().find(|(w, own, _)| w == b || own == b).map(|(.., m)| *m));
-            self.first = m;
+            let frames = self.f.bodies(self.s);
+            let named = |b: &str| frames.iter().find(|(w, ..)| w == b).or_else(|| frames.iter().find(|(_, own, _)| own == b));
+            self.first = body.and_then(named).map(|(.., m)| *m);
         }
         self.first
     }
