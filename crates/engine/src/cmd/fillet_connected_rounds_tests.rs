@@ -3510,11 +3510,11 @@ fn a_round_past_a_low_wall_builds_over_the_pole_of_a_spherical_floor() {
     for (cx, radius, want) in [(1.65_f64, 1.85, 4.196_34), (1.65, 2.85, 7.873_97), (1.8, 1.85, 4.168_38)] {
         let mut s = Session::default();
         let level = 43.0 * 43.0 - cx * cx;
-        run(&mut s, "solid.box", json!({"corner":[0, -3.35, -3], "length":8.5, "width":6.7, "height":8.5, "operation":"new", "body_name":"Foot"}));
+        run(&mut s, "solid.box", json!({"corner":[0, -3.35, -3], "length":8.5, "width":6.7, "height":8.5, "operation":"new", "body_name":"Block"}));
         run(&mut s, "solid.box", json!({"corner":[-4.4, -3.35, 3.5], "length":12.9, "width":6.7, "height":2, "operation":"join"}));
         run(&mut s, "solid.fillet", json!({"edges":[[0, 0, 3.5]], "radius":2.35}));
         run(&mut s, "solid.sphere", json!({"center":[cx, 0, level.sqrt()], "diameter":86, "body_name":"Ball"}));
-        run(&mut s, "solid.combine", json!({"target":"Foot", "tools":["Ball"], "operation":"intersect"}));
+        run(&mut s, "solid.combine", json!({"target":"Block", "tools":["Ball"], "operation":"intersect"}));
         let before = volume(&mut s);
         run(&mut s, "solid.fillet", json!({"edges":[[0, 1, level.sqrt() - (level - 1.0).sqrt()]], "radius":radius}));
         let taken = before - volume(&mut s);
