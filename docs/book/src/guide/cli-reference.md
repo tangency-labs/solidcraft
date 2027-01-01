@@ -83,7 +83,10 @@ design never has its design replaced.
 A command that fails stops the script. A feature can also fail later, when a parameter change
 rebuilds it; `run` then exits with status 1, lists the failing features and writes none of
 its `--out` and `--save` files, because the bodies lack what those features should have made.
-`--allow-errors` writes them anyway. `eval` prints its report in full, with each failing
+`--allow-errors` writes them anyway. A file the script's own steps wrote before the run stopped, as
+`file.save` and `file.export` do, is on disk by then: `file.save` without a `path` writes over the
+design given as `--in`. The error lists the files those steps reported; one a step changed beside
+its own, such as a linked drawing file that `file.save` updates, may be missing from the list. `eval` prints its report in full, with each failing
 feature's `error` in `timeline`, and then exits with status 1 for the same reason and lists the
 failing features on stderr; `eval --allow-errors` exits with status 0, for a design you are
 inspecting because it fails.
@@ -144,7 +147,7 @@ instead of the script's at the first step that sets it, so a plain JSON command 
 whose sizes come from the command line; a later `parameters.change` in the script still changes it: `solidcraft-cli run cabinet.json --param "W=900 mm"`. A script
 given as `--in` runs as it loads, before any override, so overrides are refused there. A missing `=`, an
 empty name or expression, or an expression that does not evaluate fails the run with the command's own
-message, and nothing is written. `eval` takes the same two options.
+message, and no `--out` or `--save` file is written. `eval` takes the same two options.
 
 ```sh
 solidcraft-cli run part.sc --param width=30mm --param depth=width/2 --out part.step
@@ -155,7 +158,7 @@ commands that have one (`describe_command` in the MCP server shows them); the de
 checks nothing. A misspelt optional key, such as `operaton` for `solid.box`'s `operation`, is
 otherwise ignored, and the step builds without it. `warn` runs the step and prints
 ``script.json: step 1: unknown key `operaton`; did you mean `operation`?`` on stderr; `strict`
-stops the run at that step, and nothing is written.
+stops the run at that step. No `--out` or `--save` file is written.
 
 ## Results, timings and profiles
 
@@ -178,12 +181,24 @@ its wall time in the kernel's booleans, in tessellation and in everything else, 
 profiler's table on stderr: where the time went, the kernel's calls to the commands
 (`docs/perf.md`, "Where the time goes"); `--profile-out trace.json` also writes the spans as a
 Chrome trace. `--profile` works on a design or STEP file too. With
-`--results` as well, the results go in the same object as `results`; `--results` alone still
-prints a plain array.
+`--results` as well, the results go in the same object as `results`. On a successful run,
+`--results` alone prints a plain array.
 
 ```sh
 cargo run --release -p solidcraft-cli -- run examples/bracket.json --profile
 ```
+
+If a step in `run script.json --results` fails, the CLI writes an object to stdout or
+the file given by `--json-out`. Its `results` array holds only the steps that finished
+before the failure. Read `error.step` for the step number (starting at 1) and
+`error.error` for the message. When the command is known, `error.command` gives its
+name. Even with `--allow-errors`, the script stops there, exits with status 1 and
+writes no `--out` or `--save` file. A script passed with `--in` runs while loading,
+so a failure there can exit before the CLI writes any results.
+
+A successful cut can split a body into several pieces. If you expect one piece, check
+`created_bodies` on the `solid.combine` cut result before exporting just the named
+target. The cut can list new bodies there even when `warning` is null.
 
 ### Read a wall at one point
 

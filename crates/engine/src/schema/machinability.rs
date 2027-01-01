@@ -1,6 +1,6 @@
 //! Contract and reply types for `inspect.machinability` in `cmd/machinability.rs` (#24119).
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use super::types::{Direction3, StringList};
@@ -20,6 +20,11 @@ pub enum Machine {
     ThreePlusTwo,
     #[serde(rename = "5axis")]
     FiveAxis,
+}
+
+/// A number above 0 and at most 1e6 (null as left out): what `max_ld_ratio` takes.
+fn above_zero_to_a_million(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1000000.0})
 }
 
 /// `inspect.machinability`: check whether bodies can be milled, and which cutters their inside
@@ -47,14 +52,17 @@ pub struct MachinabilityParams {
     /// concave round under it, and a sharp inside corner (radius 0), are reported. Only
     /// corners whose axis runs along a setup count.
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1000000.0))]
     pub min_internal_radius_mm: Option<f64>,
     /// The largest cutter reach over diameter, depth / (2 × radius), above 0 and at most 1e6
     /// (default 5): a deeper round is reported.
     #[serde(default)]
+    #[schemars(schema_with = "above_zero_to_a_million")]
     pub max_ld_ratio: Option<f64>,
     /// The thinnest wall, in mm from 0 to 1e6 (default 1.5). Thin-wall detection is limited
     /// to two opposite parallel planar faces with material between them.
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1000000.0))]
     pub min_wall_mm: Option<f64>,
     /// The shop's cutter diameters in mm, at most 256, each above 0 (default none): each
     /// inside radius R is matched to the largest cutter of at most 2 R, and the radii that
