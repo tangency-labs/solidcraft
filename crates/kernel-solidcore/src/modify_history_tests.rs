@@ -2179,7 +2179,8 @@ mod smlib {
 
     /// [`round_crested_prism`]'s base under a crest of three flats, 3 wide: a bevel either side, from
     /// (±1.5, 9.7) up to (±0.7, 10), and a flat top between them. A wall of 3 uses up both bevels
-    /// and leaves some of the top, which the kernel still refuses.
+    /// and then the flat between them, which the kernel still refuses. The hollow would be a
+    /// triangle: the flanks moved in meet at 6.860, under the top moved in, at 7.
     fn bevelled_crest_prism() -> Body {
         let at = [(-10.0, 0.0), (10.0, 0.0), (1.5, 9.7), (0.7, 10.0), (-0.7, 10.0), (-1.5, 9.7)].map(|(x, y)| Vec2::new(x, y));
         let segs = (0..at.len()).map(|i| solidcore_record::profile::Seg2::Line { a: at[i], b: at[(i + 1) % at.len()] }).collect();
