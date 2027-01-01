@@ -436,7 +436,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "quality?: standard|fine|finest (STL, OBJ and 3MF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); ",
             "objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); ",
             "lay_on_print_faces?: bool (default false: each body with a print face (body.print_face) is saved laid on it; a file sent to `slicer` is laid on them whatever this says); ",
-            "side_by_side?: bool (default false: as file.export)",
+            "side_by_side?: bool (default false: as file.export; true for a file sent to `slicer` with a `preset`, whose objects the slicer does not arrange)",
         )),
     CommandSpec::new("file.send_to_slicer", "Send to Slicer", |s, p| explicit_export(s, p, send_to_slicer))
         .enabled(starts_programs)
@@ -6706,6 +6706,9 @@ const WRITES_THE_PRESET: &str = "`preset` is the file this would write: the proj
 fn keep_preset_whole(path: &str, preset: Option<&str>) -> Result<()> {
     let Some(preset) = preset else { return Ok(()) };
     make_export_folder(path)?;
+    // The file is allowed before anything looks where it leads: a link out of the folders an agent
+    // may use is refused here, not followed and compared first (#36103 review).
+    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     if solidcraft_io::vfs::same_file(preset, path) || solidcraft_io::safe_write::writes_over(path.as_ref(), preset.as_ref()) {
         return Err(EngineError::Other(WRITES_THE_PRESET.into()));
     }
@@ -8645,7 +8648,9 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
                 format,
                 quality,
                 dest: send::Dest::Path(path),
-                side_by_side: how.side_by_side,
+                // A slicer leaves the objects of its own project where the file has them, so they are
+                // laid out for it unless the call says not to (#36103 review).
+                side_by_side: bool_(p, "side_by_side").unwrap_or(preset.is_some()),
                 name: None,
                 copy: None,
                 preset,
@@ -9213,6 +9218,32 @@ mod tests {
         let e = solidcraft_io::vfs::scoped(Some(scope), || super::slicer_project(Some(&path), "file.export_3mf", Some("out.3mf")));
         let e = e.expect_err("a file outside the folders is refused").to_string();
         assert!(e.contains("preset ") && e.matches(&path).count() == 1, "{e}");
+    }
+
+    /// #36103 review: the file an export with a `preset` writes is allowed before it is compared with
+    /// the project. A link in the agent's folder that leads out of it was followed first, to look
+    /// where its file is, and was refused only when the finished file was to be written.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_folders_is_refused_before_it_is_compared_with_the_preset() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let (allowed, outside) = (dir.join("allowed"), dir.join("outside"));
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("other.3mf"), b"other").unwrap();
+        std::os::unix::fs::symlink(outside.join("other.3mf"), allowed.join("link.3mf")).unwrap();
+        let at = |n: &str| allowed.join(n).to_string_lossy().to_string();
+        write_slicer_project(&at("project.3mf"));
+        let keep = |n: &str| {
+            let scope = solidcraft_io::vfs::PathScope::new([allowed.clone()]);
+            solidcraft_io::vfs::scoped(Some(scope), || super::keep_preset_whole(&at(n), Some(&at("project.3mf"))))
+        };
+        let e = keep("link.3mf").expect_err("the link leads out of the folder").to_string();
+        assert!(e.matches(&at("link.3mf")).count() == 1 && !e.contains(super::WRITES_THE_PRESET), "{e}");
+        keep("new/out.3mf").expect("a new file in the folder is allowed");
+        let e = keep("project.3mf").expect_err("the project itself").to_string();
+        assert!(e.contains(super::WRITES_THE_PRESET), "{e}");
     }
 
     /// A path with no file extension says so, rather than naming the path (or the end of a folder's
@@ -10730,8 +10761,8 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// (#34951) A slicer arranges the objects of another program's 3MF, and leaves those of its own
     /// project where the file has them. So two plates of 40 x 30 mm sent with a `preset` lie beside
-    /// each other, 5 mm apart, in the middle of the project's bed of 256 x 256 mm, at a file's path and
-    /// in a folder, with the project's settings in the file. A saved file laid out side by side, the
+    /// each other, 5 mm apart, in the middle of the project's bed of 256 x 256 mm, at a file's path
+    /// (asked for or not) and in a folder, with the project's settings in the file. A saved file laid out side by side, the
     /// case asked about on #36103, lies the same way. Without a `preset` a sent file keeps both plates
     /// where the design has them, one over the other from the origin on, as before.
     #[test]
@@ -10765,6 +10796,7 @@ Shape { geometry Box { size 2 2 2 } }",
         for (cmd, params) in [
             ("file.save_mesh", json!({"path": path("saved.3mf"), "side_by_side": true})),
             ("file.save_mesh", json!({"path": path("sent.3mf"), "side_by_side": true, "slicer": "orca"})),
+            ("file.save_mesh", json!({"path": path("unasked.3mf"), "slicer": "orca"})),
             ("file.send_to_slicer", json!({"slicer": "orca", "copy_to": path("kept")})),
             ("file.send_to_slicer", json!({"slicer": "orca", "copy_to": path("apart"), "objects": "body", "format": "3mf-tagged"})),
         ] {
@@ -10777,6 +10809,11 @@ Shape { geometry Box { size 2 2 2 } }",
             assert_eq!(zip_part(file, "Metadata/project_settings.config"), PROJECT_SETTINGS, "{params}");
             assert!(!reply.to_string().contains("no printable area"), "{reply}");
         }
+        // told not to, the two stay one over the other, in the middle of the bed
+        let together = json!({"path": path("together.3mf"), "slicer": "orca", "side_by_side": false, "bodies": bodies, "preset": project});
+        s.execute("file.save_mesh", &together).unwrap();
+        let in_the_middle = ((108.0, 148.0), (113.0, 143.0));
+        assert_eq!(boxes(&path("together.3mf")), (0.0, vec![in_the_middle, in_the_middle]));
         let plain = s.execute("file.send_to_slicer", &json!({"slicer": "orca", "bodies": bodies, "copy_to": path("plain")})).unwrap();
         let in_the_design = ((0.0, 40.0), (0.0, 30.0));
         assert_eq!(boxes(plain["path"].as_str().unwrap()), (0.0, vec![in_the_design, in_the_design]), "{plain}");

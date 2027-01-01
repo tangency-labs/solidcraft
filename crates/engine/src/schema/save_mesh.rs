@@ -119,7 +119,8 @@ pub struct SaveMeshKeys {
     /// True lays the parts out beside each other in rows, 5 mm apart and each standing on Z = 0, so
     /// none lies over another: on its print face if it has one, unless `lay_on_print_faces` is
     /// false. An object with parts (`objects: component`) is laid out as one. The design itself is not
-    /// changed. Default: false, every body where it lies.
+    /// changed. Default: false, every body where it lies; true for a file sent to `slicer` with a
+    /// `preset`, as a slicer does not arrange the objects of its own project.
     #[serde(default)]
     pub side_by_side: Option<bool>,
 }
