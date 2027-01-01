@@ -3299,6 +3299,40 @@ fn adding_a_placement_keeps_the_placement_reuse_proof() {
     assert!(Arc::ptr_eq(&state, &model.state()), "the evaluated model is kept");
 }
 
+#[test]
+fn a_single_solved_region_needs_no_snapshot_for_leaving_out_slivers() {
+    for extra in [false, true] {
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        sketch.add_circle(Vec2::ZERO, 2.0, None, Some("rim")).unwrap();
+        if extra {
+            sketch.add_circle(Vec2::new(8.0, 0.0), 2.0, None, Some("other")).unwrap();
+        }
+        let mut doc = Document::new("sliver retry");
+        let plane = PlaneRef::Origin { name: "XY".into() };
+        let id = doc.add_feature(FeatureKind::Sketch { plane, sketch }, None).unwrap();
+        let extrude = |profiles| FeatureKind::Extrude {
+            thin: None,
+            sketch: crate::SketchId(id),
+            profiles,
+            extent: serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap(),
+            operation: Operation::NewBody,
+            targets: Vec::new(),
+            target_features: Vec::new(),
+        };
+        let curves = ProfileSel::Curves { loops: vec![vec!["rim".into()]], sides: vec![], holes: vec![], beside: vec![] };
+        let kind = extrude(curves);
+        doc.add_feature(kind.clone(), None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        let state = model.state();
+        assert_eq!(state.bodies.len(), 1);
+        assert_eq!(state.bodies[0].name, "Body1");
+        assert_eq!(super::LeftOutSlivers::needs_snapshot(&state, &kind), extra);
+        assert!(super::LeftOutSlivers::needs_snapshot(&state, &extrude(ProfileSel::All)));
+    }
+}
+
 /// A root design with two 10 x 10 x 4 mm plates, "Plate" at the origin and "Other" 30 mm along Y,
 /// and a sketch on origin plane `plane` of the rectangle `profile` spans (opposite corners, in mm):
 /// (the plate part, the other part, the sketch).
@@ -3902,16 +3936,44 @@ fn saved_named_face_points_refuse_missing_malformed_and_excessive_records() {
     });
 }
 
+#[test]
+fn later_states_share_feature_body_names_until_a_rename() {
+    let mut doc = boxes("Shared body names", 3, 10.0);
+    for (f, name) in doc.features.iter_mut().zip(["Left", "Middle", "Right"]) {
+        f.body_names = vec![name.into()];
+    }
+    let first = doc.features[0].id;
+    let second = doc.features[1].id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let original = model.state();
+    assert!(Arc::ptr_eq(&model.results[0].state.feature_bodies[&first], &original.feature_bodies[&first]));
+
+    doc.features[0].body_names = vec!["Plate".into()];
+    assert!(model.rename_body(&doc, "Left", "Plate"));
+    let renamed = model.state();
+    assert_eq!(original.feature_body_names(first), ["Left"]);
+    assert_eq!(renamed.feature_body_names(first), ["Plate"]);
+    assert!(Arc::ptr_eq(&original.feature_bodies[&second], &renamed.feature_bodies[&second]));
+
+    let mut fresh = Model::new();
+    fresh.evaluate(&doc);
+    for (actual, expected) in model.results.iter().zip(&fresh.results) {
+        assert_eq!(actual.state.feature_bodies, expected.state.feature_bodies);
+        assert!(actual.state.bodies.iter().map(|b| &b.name).eq(expected.state.bodies.iter().map(|b| &b.name)));
+    }
+}
+
 /// Synthetic states isolate cache storage from geometry: every feature made a body of its own and
 /// changed one more, a later state changes and then removes an earlier entry.
 fn model_with_feature_bodies() -> (Document, Model) {
     let (doc, mut model) = model_with_named_face_points();
     let first = doc.features[0].id;
-    let mut bodies = BTreeMap::new();
+    let mut bodies: BTreeMap<u64, Arc<[String]>> = BTreeMap::new();
     for (i, result) in model.results.iter_mut().enumerate() {
-        bodies.insert(result.id, vec![format!("Body{i}"), "Plate".to_string()]);
+        bodies.insert(result.id, Arc::from([format!("Body{i}"), "Plate".to_string()]));
         if i == 6 {
-            bodies.insert(first, vec!["Plate".to_string()]);
+            bodies.insert(first, Arc::from(["Plate".to_string()]));
         }
         if i == 9 {
             bodies.remove(&first);
@@ -11388,6 +11450,18 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
 }
 
 #[test]
+fn merged_side_candidates_keep_only_synonymous_sides_in_face_order() {
+    use crate::history_names::{FaceInfo, Names};
+    let alias = FaceInfo { synonyms: vec!["other".into()], ..Default::default() };
+    let names = Names::new(
+        ["F1:top", "F1:side:a", "F1:side:b", "F1:side:c"].into_iter().map(String::from).collect(),
+        vec![alias.clone(), alias.clone(), FaceInfo::default(), alias],
+    );
+    assert_eq!(names.merged_sides(), &[1, 3]);
+    assert!(std::ptr::eq(names.merged_sides(), names.merged_sides()));
+}
+
+#[test]
 fn frame_joint_stock_is_charged_once_and_keeps_its_naming_source_alive() {
     let post = |height| ModelBody::new("Post".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(50.0, 50.0, height)).unwrap(), 1);
     let source = post(500.0);
@@ -12889,6 +12963,249 @@ fn joint_test_capture(doc: &mut Document, joints: &[u64]) {
     doc.add_feature(FeatureKind::CapturePosition { moves: Vec::new(), joints }, Some("Capture")).unwrap();
 }
 
+/// How many blocks are added to the jointed parts of [`DraggedBesideLoop`], each solving the joints.
+const LOOPED_BLOCKS: usize = 12;
+
+/// Two parts joined by two rigid joints, which close a loop, a part 15 mm along a slider, and a
+/// loose part that a Capture Position at the end of the timeline moves, as a drag in Assemble mode
+/// does (#43617).
+struct DraggedBesideLoop {
+    doc: Document,
+    model: Model,
+    /// The part the two joints place.
+    joined: u64,
+    /// The part on the slider.
+    slid: u64,
+    loose: u64,
+}
+
+impl DraggedBesideLoop {
+    fn new() -> Self {
+        use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+        let mut doc = Document::new("a part dragged beside a loop of joints");
+        let comps = ["Base", "Joined", "Slid", "Loose"].map(|n| doc.add_component(Some(n), 0).unwrap());
+        let occs = comps.map(|comp| doc.occurrences.iter().find(|o| o.component == comp).unwrap().id);
+        for o in &mut doc.occurrences {
+            o.grounded = o.id == occs[0];
+            // A captured drag keeps where its part started.
+            o.base_transform = (o.id == occs[3]).then_some(IDENTITY);
+        }
+        let small = ["10 mm", "10 mm", "10 mm"];
+        for comp in comps {
+            joint_test_block(&mut doc, comp, Vec3::ZERO, small, Operation::NewBody, None);
+        }
+        let top = |occ| JointOrigin::new(occ, Snap::FaceCenter { pick: Vec3::new(5.0, 5.0, 10.0), face: None, x: None, mesh_centre: false });
+        for id in [1, 2] {
+            let rigid = Joint { kind: JointKind::Rigid, values: Vec::new(), limits: Vec::new(), ..joint_test_slider(id, top(occs[0]), top(occs[1])) };
+            doc.assembly.joints.push(rigid);
+        }
+        doc.assembly.joints.push(joint_test_slider(3, joint_test_frame(occs[0]), joint_test_frame(occs[2])));
+        for j in &mut doc.assembly.joints {
+            (j.captured, j.base_values) = (None, None);
+        }
+        for k in 0..LOOPED_BLOCKS {
+            let corner = Vec3::new(20.0 * (k + 1) as f64, 0.0, -50.0);
+            joint_test_block(&mut doc, comps[k % 2], corner, small, Operation::NewBody, None);
+        }
+        let moved = CapturedOccurrenceMove {
+            occurrence: occs[3],
+            space: MoveSpace::Local,
+            translate: ["1 mm".into(), "0".into(), "0".into()],
+            origin: None,
+            rotate_axis: None,
+            angle: None,
+            rotation: None,
+            path: None,
+        };
+        doc.add_feature(FeatureKind::CapturePosition { moves: vec![moved], joints: Vec::new() }, Some("Drag")).unwrap();
+        DraggedBesideLoop { doc, model: Model::new(), joined: occs[1], slid: occs[2], loose: occs[3] }
+    }
+
+    /// The next step of the drag puts the loose part at `x`.
+    fn drag_to(&mut self, x: usize) {
+        let marker = self.doc.features.last_mut().unwrap();
+        let FeatureKind::CapturePosition { moves, .. } = &mut marker.kind else { panic!("the marker is last") };
+        moves[0].translate[0] = format!("{x} mm").into();
+    }
+
+    /// Evaluates the design and returns how often the joints were solved. The parts must stand to
+    /// the bit where an evaluation from nothing puts them.
+    fn solves(&mut self, what: &str) -> usize {
+        let solves = counted(|| self.model.evaluate(&self.doc)).step_joint_solves;
+        let mut fresh = Model::new();
+        fresh.evaluate(&self.doc);
+        let errors = |m: &Model| m.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        assert!(errors(&self.model).is_empty() && errors(&fresh).is_empty(), "{what}: {:?}", errors(&self.model));
+        // Written out, -0.0 is not 0.0.
+        assert_eq!(format!("{:?}", self.model.resolved_occurrences()), format!("{:?}", fresh.resolved_occurrences()), "{what}");
+        solves
+    }
+
+    fn at(&self, occ: u64) -> Vec3 {
+        apply_point(&self.model.resolved_occurrences()[&occ], Vec3::ZERO)
+    }
+}
+
+#[test]
+fn dragging_a_loose_part_solves_the_joints_before_its_marker_once() {
+    let mut s = DraggedBesideLoop::new();
+    assert!(s.solves("first") >= LOOPED_BLOCKS, "the joints are solved along the timeline");
+    let joined = s.at(s.joined);
+    assert!(joined.dist(Vec3::ZERO) > 1.0, "the joints place the part: {joined:?}");
+    for x in 2..6 {
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves <= 2, "step to {x} mm: {solves} solves");
+        assert!(s.at(s.loose).dist(Vec3::new(x as f64, 0.0, 0.0)) < 1e-9, "the loose part is at {:?}", s.at(s.loose));
+        assert!(s.at(s.joined).dist(joined) < 1e-9);
+        assert_eq!(s.solves("the same design again"), 0);
+    }
+}
+
+/// Every change of what the solves along the timeline read has them made again, and setting it
+/// back does too.
+#[test]
+fn a_change_the_joints_read_solves_along_the_timeline_again() {
+    type Edit = fn(&mut DraggedBesideLoop);
+    let first_block_of = |doc: &Document, occ: u64| {
+        let comp = doc.occurrences.iter().find(|o| o.id == occ).unwrap().component;
+        doc.features.iter().find(|f| f.component == comp).unwrap().id
+    };
+    let edits: [(&str, Edit); 5] = [
+        ("a joint value", |s| s.doc.assembly.joints[2].values = vec![20.0]),
+        ("a joint suppressed", |s| s.doc.assembly.joints[2].suppressed = true),
+        ("the fixed part moved", |s| s.doc.occurrences.iter_mut().find(|o| o.grounded).unwrap().transform[3][1] = 7.0),
+        ("a part's shape", |s| {
+            if let FeatureKind::Box { height, .. } = &mut s.doc.features[0].kind {
+                *height = "14 mm".into();
+            }
+        }),
+        ("a linked design", |s| {
+            let link = s.doc.links.values_mut().next().unwrap();
+            link.file_sha256 = Some("content-v1:after".into());
+            let feature = link.feature;
+            if let FeatureKind::Box { length, .. } = &mut s.doc.feature_mut(feature).unwrap().kind {
+                *length = "12 mm".into();
+            }
+        }),
+    ];
+    for (what, edit) in edits {
+        let mut s = DraggedBesideLoop::new();
+        let feature = first_block_of(&s.doc, s.joined);
+        let comp = s.doc.feature(feature).unwrap().component;
+        let link = DesignLink { path: "joined.sc".into(), feature, file_sha256: Some("content-v1:before".into()), ..Default::default() };
+        s.doc.links.insert(comp, link);
+        s.solves(what);
+        s.drag_to(2);
+        assert!(s.solves(what) <= 2, "{what}: the drag before it");
+        let (before, places) = (s.doc.clone(), s.model.resolved_occurrences().clone());
+
+        edit(&mut s);
+        let solves = s.solves(what);
+        assert!(solves >= LOOPED_BLOCKS, "{what}: {solves} solves after the change");
+        assert_ne!(*s.model.resolved_occurrences(), places, "{what}: the change moves a part");
+
+        s.doc = before;
+        let solves = s.solves(what);
+        assert!(solves >= LOOPED_BLOCKS, "{what}: {solves} solves after it was undone");
+        assert_eq!(*s.model.resolved_occurrences(), places, "{what}: undone");
+        s.drag_to(3);
+        assert!(s.solves(what) <= 2, "{what}: the drag after it");
+    }
+}
+
+/// A zero that only changes its sign is a change too: a solve can carry the sign on.
+#[test]
+fn a_zero_of_the_other_sign_solves_along_the_timeline_again() {
+    let mut s = DraggedBesideLoop::new();
+    s.solves("first");
+    for zero in [-0.0, 0.0] {
+        let crate::joints::Snap::Frame { origin, .. } = &mut s.doc.assembly.joints[2].a.snap else { panic!("the slider is on a frame") };
+        origin.x = zero;
+        let solves = s.solves("the sign changed");
+        assert!(solves >= LOOPED_BLOCKS, "{zero:?}: {solves} solves");
+        assert_eq!(s.solves("the same design again"), 0);
+    }
+}
+
+/// Joints solved while the kernel was told to stop may lack a face that was not found for that
+/// reason only, so none of those solves is kept.
+#[test]
+fn joints_solved_while_the_kernel_was_stopped_are_solved_again() {
+    let mut s = DraggedBesideLoop::new();
+    s.solves("first");
+    s.doc.assembly.joints[2].values = vec![20.0];
+    let stop = kernel::Stop::new();
+    stop.stop();
+    let stopped = counted(|| stop.within(|| s.model.evaluate(&s.doc))).step_joint_solves;
+    assert!(stopped >= LOOPED_BLOCKS, "{stopped} solves under the stop");
+    let solves = s.solves("after the stop");
+    assert!(solves >= LOOPED_BLOCKS, "{solves} solves after the stop");
+    assert_eq!(s.solves("the same design again"), 0);
+}
+
+/// A joint that holds from the drag's marker on is left out of the solves before it, as a suppressed
+/// one is of all of them. Suppressing it, or switching it on, is a change all the same.
+#[test]
+fn a_joint_held_from_the_marker_is_told_from_a_suppressed_one() {
+    let mut s = DraggedBesideLoop::new();
+    s.doc.assembly.joints[2].starts_at = Some(s.doc.features.last().unwrap().id);
+    s.solves("first");
+    s.drag_to(2);
+    assert!(s.solves("drag") <= 2);
+    for (suppressed, up) in [(false, 15.0), (true, 0.0), (false, 15.0)] {
+        s.doc.assembly.joints[2].suppressed = suppressed;
+        let what = format!("suppressed: {suppressed}");
+        s.solves(&what);
+        assert!((s.at(s.slid).dist(Vec3::ZERO) - up).abs() < 1e-9, "{what}: the slider's part is at {:?}", s.at(s.slid));
+    }
+}
+
+/// A joint on a plane that stands off by the drag's own distance follows the drag, though its
+/// solves are before the marker.
+#[test]
+fn a_joint_that_reads_the_dragged_distance_is_solved_at_every_step() {
+    use crate::joints::{JointOrigin, Snap};
+    let mut s = DraggedBesideLoop::new();
+    let distance = s.doc.features.last().unwrap().param_names[0].clone();
+    assert!(!distance.is_empty(), "the marker's moves are parameters");
+    let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: distance.as_str().into() };
+    s.doc.assembly.joints[2].a = JointOrigin::new(0, Snap::Plane { plane: Box::new(plane), pick: None, x: None });
+    s.solves("first");
+    for x in 2..5 {
+        let before = s.at(s.slid);
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves >= LOOPED_BLOCKS, "step to {x} mm: {solves} solves");
+        assert!((s.at(s.slid).dist(before) - 1.0).abs() < 1e-9, "the slider's part follows by 1 mm, from {before:?} to {:?}", s.at(s.slid));
+    }
+}
+
+/// The parts a weld ties come from a table filled in beside the design, so nothing tells that they
+/// are the same: a design with welds is solved every time.
+#[test]
+fn a_design_with_welds_is_solved_at_every_step_of_a_drag() {
+    let mut s = DraggedBesideLoop::new();
+    s.doc.welds.push(crate::weld::WeldRecord {
+        id: 900,
+        number: 1,
+        label: None,
+        settings: crate::weld::WeldSettings::default(),
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+        review: None,
+        tests: Vec::new(),
+    });
+    s.solves("first");
+    for x in 2..4 {
+        s.drag_to(x);
+        let solves = s.solves("drag");
+        assert!(solves >= LOOPED_BLOCKS, "step to {x} mm: {solves} solves");
+    }
+}
+
 /// A joint side on a plane or axis made every change of any body, also in parts no joint touches,
 /// solve all joints again. The sides that stay where they are on their part no longer do, the parts
 /// stand where solving at every step puts them, and a side that can change is still followed.
@@ -13040,6 +13357,8 @@ fn beside_a_plane_joint(what: &str) {
             symbol_place: None,
             suppressed: false,
             symbol_deleted: false,
+            review: None,
+            tests: Vec::new(),
         });
         doc.weld_touches.lock().unwrap().insert(900, ["X", "Y"].map(String::from).into());
     } else {
@@ -15048,6 +15367,7 @@ fn planar_surface_network_in_moved_component_recomputes_and_matches_fresh() {
         point: None,
         continuity: kernel::Continuity::G0,
         strength: None,
+        mirror: None,
     };
     let net = doc
         .add_feature(
@@ -16002,6 +16322,7 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
 
         // Reproduce the pre-#42981 fingerprint for this roll with a literal distance, the
         // default rule and no construction geometry. The chain also hashes the sheet settings.
+        // #34077's tag is in it, as every contour flange has that one.
         let f = doc.feature(id).unwrap();
         let before = model.result(sketch).unwrap();
         assert!(param_names(f).is_empty() && doc.sheet.is_empty());
@@ -16013,8 +16334,11 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
         "sheet-equal-halves-31750".hash(&mut h);
         "sheet-cut-on-face-34075".hash(&mut h);
         "sheet-cut-under-bend-20684".hash(&mut h);
+        "sheet-contour-drawn-bend-34077".hash(&mut h);
+        "sheet-bend-relief-local-footprint".hash(&mut h);
         "sheet-contour-chain-as-drawn".hash(&mut h);
         "sheet-relief-along-a-slant".hash(&mut h);
+        "sheet-flat-lies-over-itself".hash(&mut h);
         "sheet-pieces-apart".hash(&mut h);
         "det-maths-28481".hash(&mut h);
         let placed = placement_digest(&doc, f, Some(&before.state), &super::FeatureComponents::new(&doc));
@@ -16028,6 +16352,76 @@ fn only_zero_depth_contour_flanges_recheck_saved_arc_radii() {
         assert!(record["state"].is_number(), "the family tags kept the roll");
         record["fingerprint"] = serde_json::json!(format!("{old:016x}"));
         assert_eq!(Model::adopt(&doc, &saved).is_err(), recheck, "{side:?}");
+    }
+}
+
+/// #44468. Only a contour flange with two lines can have a bend, and so a line too short for one:
+/// only those are checked again. The L's lines (20 and 15) have room, and so has the line
+/// beside a tangent arc, which has no bend at all.
+#[test]
+fn only_contour_flanges_with_two_lines_recheck_saved_line_lengths() {
+    for (corner, side, recheck) in [(true, None, true), (true, Some("side2"), true), (false, None, false), (false, Some("side2"), false)] {
+        let mut doc = Document::new("saved bend");
+        let mut sk = Sketch::new();
+        let [a, b] = [Vec2::ZERO, Vec2::new(20.0, 0.0)].map(|p| sk.add_point(p, None).unwrap());
+        sk.add_line_pts(a, b, Some("l1")).unwrap();
+        if corner {
+            let c = sk.add_point(Vec2::new(20.0, 15.0), None).unwrap();
+            sk.add_line_pts(b, c, Some("c2")).unwrap();
+        } else {
+            // A quarter turn of radius 15 about (20, 15), on from the line to (35, 15).
+            sk.add_arc(Vec2::new(20.0, 15.0), Vec2::new(20.0, 0.0), Vec2::new(35.0, 15.0), [None, Some(b), None], Some("c2")).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let flange = FeatureKind::SheetContour {
+            sketch: SketchId(sketch),
+            curves: vec!["l1".into(), "c2".into()],
+            distance: "30".into(),
+            radius: None,
+            rule: None,
+            orientation: side.map(str::to_owned),
+            symmetric: false,
+            flip: false,
+            reverse: false,
+        };
+        let id = doc.add_feature(flange, None).unwrap();
+        let model = built(&doc);
+        assert_eq!(model.state().surface_sheets.len(), 1);
+        let mut saved = model.saved(&doc).unwrap().up_to_first_changed(&doc).unwrap();
+        assert_eq!(Model::adopt(&doc, &saved).unwrap().last_recomputed, 0);
+
+        // The fingerprint before #44468, as the test above reproduces the one before #42981.
+        let f = doc.feature(id).unwrap();
+        let before = model.result(sketch).unwrap();
+        assert!(param_names(f).is_empty() && doc.sheet.is_empty());
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        before.fingerprint.hash(&mut h);
+        false.hash(&mut h); // not rolled back
+        doc.evaluation_values().get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
+        hash_feature_json(f, &ImportDigests::default(), &mut h);
+        "sheet-equal-halves-31750".hash(&mut h);
+        "sheet-cut-on-face-34075".hash(&mut h);
+        "sheet-cut-under-bend-20684".hash(&mut h);
+        "sheet-contour-drawn-bend-34077".hash(&mut h);
+        "sheet-bend-relief-local-footprint".hash(&mut h);
+        "sheet-contour-chain-as-drawn".hash(&mut h);
+        if side.is_none() {
+            "sheet-contour-side1-arc-radius-42981".hash(&mut h);
+        }
+        "sheet-relief-along-a-slant".hash(&mut h);
+        "sheet-flat-lies-over-itself".hash(&mut h);
+        "sheet-pieces-apart".hash(&mut h);
+        "det-maths-28481".hash(&mut h);
+        let placed = placement_digest(&doc, f, Some(&before.state), &super::FeatureComponents::new(&doc));
+        let mut chain = std::collections::hash_map::DefaultHasher::new();
+        (h.finish() ^ placed).hash(&mut chain);
+        serde_json::to_string(&doc.sheet).unwrap().hash(&mut chain);
+        let old = chain.finish();
+        assert_eq!(model.result(id).unwrap().fingerprint != old, recheck, "{corner} {side:?}");
+        let record = &mut saved.records["features"][1];
+        assert_eq!(record["id"], id);
+        record["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+        assert_eq!(Model::adopt(&doc, &saved).is_err(), recheck, "{corner} {side:?}");
     }
 }
 
@@ -17981,6 +18375,7 @@ fn imports_stay_cached_while_their_feature_is_in_the_design() {
     let import = |n: usize| CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -18021,6 +18416,7 @@ fn kept_results_are_bounded_by_bytes() {
     let e = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -18053,6 +18449,7 @@ fn rebuilt_kept_results_share_one_byte_budget() {
     let e = CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: None,
         import_report: None,
         repair: None,
@@ -18092,6 +18489,7 @@ fn a_rename_gives_the_bytes_it_forgets_back_to_the_shared_budget() {
     let result = |warning: Option<&str>| CachedEval {
         error: None,
         error_code: None,
+        failed_itself: false,
         warning: warning.map(str::to_string),
         import_report: None,
         repair: None,
@@ -18659,6 +19057,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         tab_slot: None,
         living_hinge: None,
         mating: None,
+        joint_plate_checks: None,
         plane_trim_pieces: None,
         name_kept_by: None,
         pattern_left_out: None,
@@ -24213,10 +24612,15 @@ fn twin_chamfer(doc: &mut Document, comp: u64, p: Vec3, name: String) -> u64 {
     id
 }
 
-fn twin_names(doc: &Document, body: &str) -> Vec<String> {
-    let m = cold_model(doc);
-    let st = m.state();
-    st.body(body).map(|b| (*crate::naming::face_names(b)).clone()).unwrap_or_default()
+/// What the faces of each body of `model` answer to besides their names, by body and face: the
+/// names builds before gave a face (its former name, its former name for edges, and the name another
+/// body lent it, `history_names::FaceInfo`).
+fn twin_formers(model: &Model) -> Vec<(String, Vec<[Option<String>; 3]>)> {
+    let st = model.state();
+    let formers = |b: &ModelBody| -> Vec<[Option<String>; 3]> {
+        crate::naming::names(b).info.iter().map(|i| [i.former.clone(), i.edge_former.clone(), i.lent.clone()]).collect()
+    };
+    st.bodies.iter().map(|b| (b.name.clone(), formers(b))).collect()
 }
 
 fn twin_edge(doc: &Document, p: Vec3) -> String {
@@ -24350,17 +24754,28 @@ fn twin_notes(model: &Model) -> TwinNotes {
 struct TwinFresh {
     notes: TwinNotes,
     snapshot: EvalSnapshot,
+    formers: Vec<(String, Vec<[Option<String>; 3]>)>,
 }
 
 impl TwinFresh {
     fn of(d: &Document) -> TwinFresh {
         let cold = cold_model(d);
-        TwinFresh { notes: twin_notes(&cold), snapshot: full_eval_snapshot(&cold) }
+        TwinFresh { notes: twin_notes(&cold), snapshot: full_eval_snapshot(&cold), formers: twin_formers(&cold) }
     }
 
     /// The face names of the body `body`.
     fn names(&self, body: &str) -> &[String] {
         self.snapshot.0.iter().find(|b| b.0 == body).map(|b| b.5.as_slice()).unwrap_or_default()
+    }
+
+    /// What the faces of the body `body` answer to besides their names ([`twin_formers`]).
+    fn formers(&self, body: &str) -> &[[Option<String>; 3]] {
+        self.formers.iter().find(|b| b.0 == body).map(|b| b.1.as_slice()).unwrap_or_default()
+    }
+
+    /// `model`'s faces answer to what the fresh evaluation's do besides their names.
+    fn same_formers(&self, label: &str, model: &Model) {
+        assert_eq!(twin_formers(model), self.formers, "{label}: the kept model's former names differ from a fresh evaluation's");
     }
 
     /// `model` is the one the fresh evaluation made, notes and errors included.
@@ -24375,30 +24790,37 @@ fn twin_same(label: &str, d: &Document, model: &Model) {
 }
 
 /// Twin screws with the same thread in the same place, before the screw and the tube it stands in,
-/// take part in the naming of the screw's thread: its faces are named from the twin's, a later
-/// feature picks one of them by name and chamfers the screw's rims by edge name. Whatever is done
-/// to the neighbours (their order swapped, a thread changed, one removed, the screw put before
-/// them), the model kept is the model a fresh evaluation makes, also when it was saved and opened.
+/// take part in the naming of the screw's thread: its faces lie on the twin's and answer to their
+/// names as former names (builds before named them so, #44164), a later feature picks one of them
+/// by name and chamfers the screw's rims by edge name. Whatever is done to the neighbours (their
+/// order swapped, a thread changed, one removed, the screw put before them), the model kept is the
+/// model a fresh evaluation makes, also when it was saved and opened.
 #[test]
 fn a_thread_named_beside_twin_screws_matches_a_fresh_evaluation_after_each_change() {
     let g = twin_scene(2);
     let start = TwinFresh::of(&g.doc);
     let swapped_doc = twin_edit(&g, "twins swapped");
     let swapped = TwinFresh::of(&swapped_doc);
-    // The neighbours do take part: other names without them, other names in the other order.
+    // The neighbours give the thread's faces none of their names, but take part all the same: other
+    // former names without them, other former names in the other order.
     let mut bare = g.doc.clone();
     for (screw, thread) in &g.twins {
         bare.feature_mut(*screw).unwrap().suppressed = true;
         bare.feature_mut(*thread).unwrap().suppressed = true;
     }
+    let bare = TwinFresh::of(&bare);
     assert!(!start.names("Screw").is_empty(), "the screw has named faces");
-    assert_ne!(start.names("Screw"), twin_names(&bare, "Screw"), "the twins name the thread's faces");
-    assert_ne!(start.names("Screw"), swapped.names("Screw"), "the order of the twins is what names them");
+    assert_eq!(start.names("Screw"), bare.names("Screw"), "the twins name none of the thread's faces");
+    assert_eq!(start.names("Screw"), swapped.names("Screw"), "nor does their order");
+    assert_ne!(start.formers("Screw"), bare.formers("Screw"), "the twins give the thread's faces former names");
+    assert_ne!(start.formers("Screw"), swapped.formers("Screw"), "the order of the twins is what gives them");
 
+    // Each model kept answers to the former names a fresh evaluation gives, too.
     let mut model = Model::new();
     let step = |label: &str, d: &Document, fresh: &TwinFresh, model: &mut Model| {
         model.evaluate(d);
         fresh.same(label, model);
+        fresh.same_formers(label, model);
     };
     step("first evaluation", &g.doc, &start, &mut model);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));

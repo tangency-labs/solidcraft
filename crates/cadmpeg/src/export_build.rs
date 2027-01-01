@@ -148,6 +148,8 @@ impl Writes {
 /// A design (or the chosen bodies of it) as CADIR, with what could not be carried.
 pub(crate) struct Built {
     pub ir: CadIr,
+    /// The design's joints in it ([`crate::export_physics::Physics::written`]).
+    pub joints: Vec<crate::export_physics::Written>,
     pub warnings: Vec<String>,
 }
 
@@ -262,6 +264,8 @@ struct Builder<'a> {
     writes: Writes,
     /// Joints, grounding and mass written ([`crate::export_physics`]).
     physics: bool,
+    /// The design's joints written ([`Built::joints`]).
+    written_joints: Vec<crate::export_physics::Written>,
     /// Each component's bodies' masses in its frame, when [`Self::physics`].
     masses: HashMap<u64, Vec<BodyMass>>,
     /// The image textures a render setup gives bodies ([`crate::export_textures`]).
@@ -318,6 +322,7 @@ impl<'a> Builder<'a> {
             model,
             writes,
             physics: false,
+            written_joints: Vec::new(),
             masses: HashMap::new(),
             surfaces: &[],
             decals: &[],
@@ -383,7 +388,7 @@ impl<'a> Builder<'a> {
             self.ir.model.product_definitions.push(root);
         }
         self.ir.finalize();
-        Ok(Built { ir: self.ir, warnings: self.warnings })
+        Ok(Built { ir: self.ir, joints: self.written_joints, warnings: self.warnings })
     }
 
     /// The stage with Y up: what the root definition holds moves to a definition of its own, which
@@ -1120,6 +1125,7 @@ impl<'a> Builder<'a> {
         {
             let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &design, &self.masses, &self.simulation)?;
             self.warnings.extend(physics.warnings);
+            self.written_joints = physics.written;
             self.joints(&design, physics.joints)?;
             self.ir.model.mass_properties.extend(physics.masses);
             self.ir.model.rigid_bodies.extend(physics.rigid_bodies);

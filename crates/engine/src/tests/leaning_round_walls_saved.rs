@@ -80,3 +80,51 @@ fn a_plug_a_hair_thinner_than_its_hole_joins_with_its_gap() {
         solidcraft_kernel::check_kept(&joined.body).unwrap_or_else(|e| panic!("{radius}: {e}"));
     }
 }
+
+/// #42794: a blind pocket whose round end leans 4e-6 rad into its flat side wall cuts a shallow
+/// interior chord (`4e-6 <= band`) on the wall. Keeping that chord coincident with the cylinder
+/// avoids a pinched grazing-cusp edge, so the cut builds to its exact volume:
+/// `30 * 30 * 11 - 2 * 2 * 1 - (pi / 2) * 1^2 * 1 = 9894.42920367... mm^3` (the O(lean) wedge
+/// correction is ~1.5e-8 mm^3).
+#[test]
+fn a_pocket_with_a_slightly_leaning_round_end_builds_to_exact_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 11, "corner": [0, 0, 0], "operation": "new", "body_name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 3, "corner": [14, 14, 10], "operation": "cut", "targets": ["Base"]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 1, "height": 3, "base": [15, 16, 10], "axis": [4e-6, 0, 1], "operation": "cut", "targets": ["Base"]}),
+    );
+    let exact = 30.0 * 30.0 * 11.0 - 2.0 * 2.0 * 1.0 - std::f64::consts::FRAC_PI_2;
+    let (vol, faces) = plate(&mut s);
+    assert_eq!(faces, 13, "expected 13 faces, got {faces}");
+    assert!((vol - exact).abs() < 1e-4, "volume {vol} vs exact {exact}");
+}
+
+/// #42794 / #37440: raising the flat floor of a pocket with slightly leaning round ends upwards
+/// with Join leaves no extra narrow flat strip where the round begins (11 faces in all) and a
+/// fillet at the foot of the boss succeeds.
+#[test]
+fn a_boss_raised_from_a_leaning_round_end_pocket_leaves_no_strip_and_fillets_at_its_foot() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 8], "length": 30, "width": 30, "height": 1, "operation": "new", "body_name": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [14, 14, 7], "length": 2, "width": 2, "height": 3, "operation": "cut", "targets": ["Base"]}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [15, 16, 7], "axis": [5e-6, 0, 1], "radius": 1, "height": 4, "operation": "cut", "targets": ["Base"]}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [15, 14, 7], "axis": [4e-6, 0, 1], "radius": 1, "height": 4, "operation": "cut", "targets": ["Base"]}),
+    );
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 8, "operation": "join", "targets": ["Base"]}));
+    run(&mut s, "solid.extrude", json!({"face": [15, 15, 8], "distance": 10, "operation": "join"}));
+    let (_, join_faces) = plate(&mut s);
+    assert_eq!(join_faces, 11, "expected 11 faces after boss join with no leftover strip, got {join_faces}");
+    run(&mut s, "solid.fillet", json!({"edges": [[16, 15, 9], [14, 15, 9], [15, 17, 9], [15, 13, 9]], "radius": 0.3}));
+    let (vol, _) = plate(&mut s);
+    assert!(vol > 8100.0 + 9.0 * (4.0 + std::f64::consts::PI), "unexpected filleted volume {vol}");
+}

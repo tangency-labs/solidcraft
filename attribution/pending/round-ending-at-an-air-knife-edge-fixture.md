@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/round-ending-at-an-air-knife-edge-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a slot in its side and half a round boss in the slot, one top edge rounded, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |
