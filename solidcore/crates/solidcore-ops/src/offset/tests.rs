@@ -33953,6 +33953,54 @@ fn shell_keeps_the_wall_of_a_tilted_cross_hole() {
     }
 }
 
+/// solidcraft#45907: a plate with a pocket in its underside whose floor starts at the underside and
+/// rises by `rise` over its length, 0.1 degrees here, shelled `t` to the outside with its top open.
+/// The grown pocket's floor runs out 0.00009 from where the grown underside and end wall meet, and
+/// left a scratch of that length in each of the two faces; glued as one line, they left the cut
+/// that makes the wall open, and the shell was refused.
+///
+/// The plate is `[l, w, h]` with its top at z = 0, the pocket from `a` to `b` in x and from `y0`
+/// over `d` in y. The wall is the grown plate less the plate. Grown, the plate is
+/// (l + 2t)(w + 2t)(h + t), and the pocket's floor, at the angle q with tan q = rise / (b - a), lies
+/// t / cos q below the old one, which leaves the new underside at a + t tan(q / 2): a triangle up to
+/// b - t, half tan q times its length squared, over d - 2t.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_plate_with_a_barely_sloped_pocket_shells_to_the_outside() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+    let [l, w, h] = [19.907_452, 31.138_993_6, 0.659_033_3];
+    let (a, b, rise) = (3.892_342_5, 16.999_678_9, 0.022_931_5);
+    let (y0, d, t) = (0.000_015, 19.426_052_2, 0.106_951_2);
+    let outline = [[a, -h], [b, rise - h], [b, -h - 2.0], [a, -h - 2.0]];
+    let at = |[x, z]: [f64; 2]| [x, y0, z];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: at(outline[i]),
+            end: at(outline[(i + 1) % 4]),
+        })
+        .collect();
+    let pocket = extrude(&sides, [0.0, 1.0, 0.0], d, 0.0, DraftCorner::Round, true).unwrap();
+    let plate = less(make_box([0.0, 0.0, -h], [l, w, h]).unwrap(), pocket);
+    let slope = f64::atan2(rise, b - a);
+    let before = l * w * h - 0.5 * (b - a) * rise * d;
+    let long = b - t - a - t * (slope / 2.0).tan();
+    let grown =
+        (l + 2.0 * t) * (w + 2.0 * t) * (h + t) - 0.5 * slope.tan() * long * long * (d - 2.0 * t);
+    let o = order(&plate);
+    let top = face(&plate, &o, |bx| bx.min().z > -1e-8);
+    shell(&plate, &o, &[top], t).unwrap();
+    let report = plate.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = volume(&plate);
+    assert!(
+        (got - (grown - before)).abs() < 1e-6,
+        "{got} {}",
+        grown - before
+    );
+}
+
 #[test]
 fn shell_at_a_centred_cross_hole_follows_the_open_face_in_both_drill_directions() {
     all_fixes();

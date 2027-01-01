@@ -243,7 +243,8 @@ impl TouchingEdge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cracks {
     /// Glued like any other, at the seam of a closed surface too: for a cut, an intersect and a
-    /// split ([`glue_touching_edges`]), which can part the solid at the line.
+    /// split ([`glue_touching_edges`]), which can part the solid at the line. Not two of them in
+    /// faces that pass through each other ([`crack_faces_cross`]).
     Glued,
     /// Left apart, for a union and every other operation. A union can close the notch's open end,
     /// and the line then ends inside the face at both ends. Of a glued line the merge keeps the
@@ -852,13 +853,7 @@ fn split_end_joins(k: &Kernel, b: &Brep, cracks: Cracks) -> Result<SplitEndJoins
                 if x.kind != y.kind || x.faces.iter().any(|g| y.faces.contains(g)) {
                     continue;
                 }
-                let (de, df) = (b.edge(e)?, b.edge(f)?);
-                let (Some(ce), Some(cf)) = (de.curve.as_ref(), df.curve.as_ref()) else {
-                    continue;
-                };
-                // written so that a NaN bound or tolerance refuses
-                if !coincidence_bound(ce, &de.interval, cf, &df.interval).is_some_and(|d| d <= tol)
-                {
+                if !copies_of_one_line(k, b, e, f, tol)? {
                     continue;
                 }
                 pairs.insert((e.min(f), e.max(f)), [(v, w), (ve, wf)]);
@@ -900,6 +895,85 @@ fn split_end_joins(k: &Kernel, b: &Brep, cracks: Cracks) -> Result<SplitEndJoins
         vertices,
         edges: pairs.into_keys().collect(),
     })
+}
+
+/// The cosine of 0.1 rad (5.7 degrees): two faces nearer to one tangent plane than that touch
+/// along a shared crack line, others pass through each other ([`crack_faces_cross`]). Walls that
+/// touch only within the tolerance `t` lie into each other by as much and then cross at a small
+/// angle, sqrt(2 t (1/r + 1/s)) for round walls of radii r and s from outside. That reaches
+/// 0.1 rad at two radii of 400 t: 0.004 for t = 1e-5, but 4 for a coarse body's t = 0.01. Such walls
+/// are split where they cross, which leaves no crack; the one line drawn in place of two near ones
+/// lies where the walls are deepest in each other, and there their normals are parallel.
+const CRACK_FACES_TOUCH_COS: f64 = 0.995;
+
+/// Not upstream (solidcraft#45907): whether `x` and `y`, two copies of one line, are each a crack
+/// edge with one face on both of its sides, and those two faces pass through each other there.
+///
+/// Where a solid touches itself along a line that runs inside two of its faces, the faces touch
+/// back to back (two round walls, #41061). Two that cross would have the material of one run
+/// through the other, so the copies are then no line the solid touches itself along: they are two
+/// scratches, one in each face, that a tiny edge left behind (a grown plate's corner, whose
+/// underside and end wall each kept one 0.00009 long). Glued, they join the two faces at a place
+/// where neither ends, and the cut that follows leaves the solid open.
+///
+/// The faces' normals are read at the middle of each copy. `false`, so the copies are glued as any
+/// other, for copies with more faces, and where a normal cannot be had.
+///
+/// # Errors
+///
+/// Those of the topology walk; a cancelled evaluation.
+fn crack_faces_cross(k: &Kernel, b: &Brep, x: EdgeId, y: EdgeId) -> Result<bool> {
+    let normal = |e: EdgeId| -> Result<Option<crate::math::Vec3>> {
+        let (_, faces, crack) = edge_faces(b, e)?;
+        let (true, &[face]) = (crack, faces.as_slice()) else {
+            return Ok(None);
+        };
+        let Some(eu) = crate::topology::edge::edgeuse_of_face(b, e, Some(face))? else {
+            return Ok(None);
+        };
+        let at =
+            crate::topology::edgeuse::p3::normalized_evaluate_read_only(k, b, eu, 0.5, true, false)
+                .and_then(|uv| {
+                    let uv = crate::math::Point2::new(uv.point.x, uv.point.y);
+                    let surface = crate::topology::face::surface(b, face)?;
+                    crate::query::brep::evaluate_surface_normal(k, surface, uv)
+                });
+        match at {
+            Ok(n) => {
+                let length = n.length();
+                Ok((length.is_finite() && length > 0.0).then(|| n * (1.0 / length)))
+            }
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    let (Some(n), Some(m)) = (normal(x)?, normal(y)?) else {
+        return Ok(false);
+    };
+    Ok(crate::query::api_queries::normals_cross(
+        n,
+        m,
+        CRACK_FACES_TOUCH_COS,
+    ))
+}
+
+/// Whether `x` and `y` are copies of one line to glue: their curves are proved within `tol` of
+/// each other ([`coincidence_bound`]), and they are no scratches in two faces that pass through
+/// each other ([`crack_faces_cross`]).
+///
+/// # Errors
+///
+/// Those of the topology walk and of [`crack_faces_cross`].
+fn copies_of_one_line(k: &Kernel, b: &Brep, x: EdgeId, y: EdgeId, tol: f64) -> Result<bool> {
+    let (dx, dy) = (b.edge(x)?, b.edge(y)?);
+    let (Some(cx), Some(cy)) = (dx.curve.as_ref(), dy.curve.as_ref()) else {
+        return Ok(false);
+    };
+    // written so that a NaN bound or tolerance refuses
+    Ok(
+        coincidence_bound(cx, &dx.interval, cy, &dy.interval).is_some_and(|d| d <= tol)
+            && !crack_faces_cross(k, b, x, y)?,
+    )
 }
 
 /// Whether every two vertices of each join class of `root` ([`split_end_joins`]) coincide:
@@ -982,13 +1056,12 @@ fn join_root(
     v
 }
 
-/// The shell of an edge's first face use, its faces (each once) and whether it is kept apart, as
-/// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy. An edge with a face on
-/// both of its sides is, where `cracks` leaves them.
+/// The shell of an edge's first face use, its faces (each once) and whether one of them lies on
+/// both of its sides (a crack edge), as [`glue_copies_sharing_ends`] and [`split_end_joins`] both
+/// judge a copy.
 fn edge_faces(
     b: &Brep,
     e: EdgeId,
-    cracks: Cracks,
 ) -> Result<(
     Option<crate::topology::ShellId>,
     Vec<crate::topology::FaceId>,
@@ -1011,9 +1084,9 @@ fn edge_faces(
     }
     faces.sort_unstable();
     // each side of the edge a face lies on holds two of its uses (an edge use and its mate)
-    let apart = cracks == Cracks::Left && faces.chunk_by(|x, y| x == y).any(|uses| uses.len() > 2);
+    let crack = faces.chunk_by(|x, y| x == y).any(|uses| uses.len() > 2);
     faces.dedup();
-    Ok((shell, faces, apart))
+    Ok((shell, faces, crack))
 }
 
 /// An edge as [`split_end_joins`] compares it with another: its faces and curve kind, `None`
@@ -1027,7 +1100,8 @@ fn copy_of(b: &Brep, e: EdgeId, cracks: Cracks) -> Result<Option<TouchingEdge>> 
     let Some(start) = crate::topology::edge::start_vertex(b, e)? else {
         return Ok(None);
     };
-    let (shell, faces, apart) = edge_faces(b, e, cracks)?;
+    let (shell, faces, crack) = edge_faces(b, e)?;
+    let apart = crack && cracks == Cracks::Left;
     Ok((shell.is_some() && !apart).then_some(TouchingEdge {
         edge: e,
         start,
@@ -1093,18 +1167,13 @@ fn glue_copies_sharing_ends(
             continue;
         };
         touch.kind = Some(core::mem::discriminant(curve.kind()));
-        (touch.shell, touch.faces, touch.apart) = edge_faces(b, touch.edge, cracks)?;
+        let crack;
+        (touch.shell, touch.faces, crack) = edge_faces(b, touch.edge)?;
+        touch.apart = crack && cracks == Cracks::Left;
     }
-    // Whether the two edges' curves are proved within `tol` of each other.
-    let coincide = |b: &Brep, x: EdgeId, y: EdgeId| -> Result<bool> {
-        let (dx, dy) = (b.edge(x)?, b.edge(y)?);
-        let (Some(cx), Some(cy)) = (dx.curve.as_ref(), dy.curve.as_ref()) else {
-            return Ok(false);
-        };
-        // written so that a NaN bound or tolerance refuses
-        Ok(coincidence_bound(cx, &dx.interval, cy, &dy.interval).is_some_and(|d| d <= tol))
-    };
-    let pairs = copy_pairs(&touches, &crowded, |x, y| coincide(b, x, y))?;
+    let pairs = copy_pairs(&touches, &crowded, |x, y| {
+        copies_of_one_line(k, b, x, y, tol)
+    })?;
     let glued = glue_all_or_none(
         k,
         b,
