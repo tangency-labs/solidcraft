@@ -24,7 +24,6 @@ use crate::blend::fill_past_flat::{across, meet, normal_on, of_face_first, other
 use crate::blend::fill_past_rim::implicit_of;
 use crate::blend::straight_wedge::{flat_wedge, StraightWedge, CORNER};
 use crate::blend::wall_carried_down::{Prism, Stroke};
-use crate::eval::vec::VecExt;
 use crate::math::det;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::Implicit;
@@ -514,7 +513,7 @@ pub fn plan(
         let [s0, s1] = *spaces else {
             return Ok(None);
         };
-        let Some(piece) = laid_out(&w, [s0, s1], ends, leaves, round.then_some(distance)) else {
+        let Some(piece) = laid_out(&w, &[s0, s1], ends, leaves, round.then_some(distance)) else {
             return Ok(None);
         };
         found.push(piece);
@@ -526,13 +525,13 @@ pub fn plan(
 /// round of `radius`, or a chamfer where that is none.
 fn laid_out(
     w: &StraightWedge,
-    spaces: [Space; 2],
+    spaces: &[Space; 2],
     ends: [End; 2],
     leaves: f64,
     radius: Option<f64>,
 ) -> Option<PastBlendedCorner> {
     let ([i0, i1], [n0, _]) = (w.into, w.normals);
-    let [s0, s1] = spaces;
+    let [s0, s1] = *spaces;
     let [e0, e1] = ends;
     let beyond =
         |s: Space, e: End| highest(s, e, &[e.at, e.at + i0 * leaves, e.at + i1 * leaves]) + leaves;

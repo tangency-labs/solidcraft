@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.view.camera": "View Camera"
+  },
+  "ar": {
+    "cmd.view.camera": "كاميرا العرض"
+  },
+  "de": {
+    "cmd.view.camera": "Ansichtskamera"
+  },
+  "he": {
+    "cmd.view.camera": "מצלמת התצוגה"
+  },
+  "ja": {
+    "cmd.view.camera": "ビューのカメラ"
+  },
+  "ko": {
+    "cmd.view.camera": "뷰 카메라"
+  },
+  "vi": {
+    "cmd.view.camera": "Camera khung nhìn"
+  },
+  "zh": {
+    "cmd.view.camera": "视图相机"
+  }
+}
