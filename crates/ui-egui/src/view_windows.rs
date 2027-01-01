@@ -1659,6 +1659,8 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
     }
     show_window_rename(app, ui.ctx(), id);
     crate::context_menu::show(app, ui.ctx());
+    // Its answer waits in this window's own menu state, which the main window does not draw.
+    crate::identification_menu::show(app, ui.ctx());
     if panels {
         let tab = std::mem::replace(&mut app.ui.tab, panel_context.tab.into());
         crate::panel_runtime::finish_app_host(app, &mut canvas);
@@ -1855,6 +1857,12 @@ impl Host {
         std::mem::swap(&mut app.menu, &mut self.menu);
         std::mem::swap(&mut app.preview, &mut self.preview);
     }
+}
+
+/// The menu state of the view window drawn in `window` (for tests).
+#[cfg(test)]
+pub(crate) fn host_menu(app: &mut SolveApp, window: ViewportId) -> Option<&mut crate::context_menu::MenuState> {
+    app.view_windows.hosts.iter_mut().find(|host| viewport_id(host.tab, host.id) == window).map(|host| &mut host.menu)
 }
 
 /// The view state of the `i`th view window, the one its own passes swap in (for tests).

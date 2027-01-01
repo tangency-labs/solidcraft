@@ -724,7 +724,7 @@ exports ignore it.
 - **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
   **Component Colors** (`inspect.colored_components`) shows or hides it in the view. Geometry
   without one keeps its own appearance unless **Keep original appearance for unmarked geometry**
-  is unchecked.
+  is unchecked. A design without any shows the automatic component colours.
 
 ### interleaved grooves
 

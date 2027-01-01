@@ -2166,7 +2166,9 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         v.splice(at + 1..at + 1, open_body_design_items(app, bodies));
     }
     // In the view the menu is the selection's; a Browser row outside the selection stands alone.
-    let whole = !browser || app.session.selection.iter().any(|s| matches!(s, Sel::Body { name } if bodies.contains(name)));
+    let whole = !browser
+        || (app.session.all_bodies_selected() && several.is_some())
+        || app.session.selection.iter().any(|s| matches!(s, Sel::Body { name } if bodies.contains(name)));
     let colored = if whole { Targets::selected(app, !browser) } else { Targets::bodies(app, bodies) };
     if let Some(at) = v.iter().position(|i| i.id == "ui.appearance")
         && let Some(item) = identification_menu::item(app, &colored)
@@ -2950,6 +2952,8 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
     own.push(act("ui.material", "Physical Material", "material").with(json!({ "bodies": selected_names })).on(has_selected_bodies));
     let picked_row =
         picked.contains(&id) || path.is_some_and(|path| app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if p == path)));
+    // A component only the History bar still follows is not among what is selected.
+    let picked_row = picked_row && (!picked.contains(&id) || crate::browser::selected_components(app).any(|c| c == id));
     own.extend(identification_menu::item(app, &if picked_row { Targets::selected(app, false) } else { Targets::component(id) }));
     if id != 0 {
         own.push(cmd(app, "component.cycle_color", "Cycle Component Color").with(json!({"component": id})));
@@ -7334,6 +7338,86 @@ mod tests {
         h.app.tree.picked_components = vec![parts[2], parts[0]];
         let colors = menu(&h, &Target::Component { id: parts[0] });
         assert_eq!(colors.children[0].params.as_ref().unwrap()["components"], json!([parts[2], parts[0]]));
+    }
+
+    /// #45740: Select All names no body in a design with more than a selection lists. The menu
+    /// still is for every shown one, in the view and on a Browser row.
+    #[test]
+    fn identification_color_is_offered_for_select_all_in_a_large_design() {
+        let mut h = three_root_boxes();
+        h.app.run("browser.visibility", json!({"items": ["BoxC"], "visible": false})).unwrap();
+        h.app.session.clear_selection();
+        h.app.session.selection_all_bodies = true;
+        let menu = |h: &Harness, target: &Target| entries(&h.app, target).into_iter().find(|i| i.id == "appearance.identification_color");
+        for target in [Target::Viewport, Target::Body { name: "BoxA".into() }] {
+            let colors = menu(&h, &target).unwrap_or_else(|| panic!("no menu for {target:?}"));
+            assert_eq!(colors.label, "Identification Color (2 objects)", "{target:?}");
+            assert_eq!(colors.children[0].params.as_ref().unwrap()["bodies"], json!(["BoxA", "BoxB"]), "{target:?}");
+        }
+        assert_eq!(menu(&h, &Target::Body { name: "BoxC".into() }).unwrap().label, "Identification Color", "a hidden body stands alone");
+    }
+
+    /// #45740: the component picked in the Browser stays picked for the History bar when one
+    /// feature is clicked there or one body in the view. It is not marked with them: only what
+    /// Ctrl or Shift added is selected together.
+    #[test]
+    fn identification_color_leaves_out_the_component_the_history_bar_still_follows() {
+        let start = |left: bool| {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.ui.show_browser = true;
+            if left {
+                h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+            }
+            let leg = h.app.run("component.create", json!({"name": "Leg"})).unwrap()["component"].as_u64().unwrap();
+            for (name, x) in [("First", 0), ("Second", 20)] {
+                let size =
+                    json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "operation": "new_body", "name": name, "body_name": name});
+                h.app.run("solid.box", size).unwrap();
+            }
+            h.app.run("component.activate", json!({"component": 0})).unwrap();
+            h.app.run("select.clear", json!({})).unwrap();
+            h.frames(4);
+            let ids = ["First", "Second"].map(|name| h.app.session.doc.find_feature(name).unwrap().id);
+            (h, leg, ids)
+        };
+        let params = |h: &Harness, target: &Target| {
+            let menu = entries(&h.app, target).into_iter().find(|i| i.id == "appearance.identification_color").unwrap();
+            let mut params = menu.children[0].params.clone().unwrap();
+            params.as_object_mut().unwrap().remove("color");
+            params
+        };
+        for left in [false, true] {
+            let (mut h, leg, ids) = start(left);
+            h.app.tree.picked_components = vec![leg];
+            h.frames(3);
+            h.step(&json!({"click": {"handle": "timeline:First"}})).unwrap();
+            assert_eq!(h.app.tree.picked_components, [leg], "the bar keeps its range, left: {left}");
+            assert_eq!(params(&h, &Target::Timeline { feature: ids[0] }), json!({"feature": ids[0]}), "left: {left}");
+            assert_eq!(params(&h, &Target::Component { id: leg }), json!({"component": leg}), "its own row is for the component alone");
+            // Ctrl adds another feature, still without the component.
+            h.step(&json!({"click": {"handle": "timeline:Second"}, "ctrl": true})).unwrap();
+            assert_eq!(params(&h, &Target::Timeline { feature: ids[1] }), json!({"features": ids}), "left: {left}");
+
+            // A body clicked in the view replaces what is selected as well.
+            h.app.tree.picked_components = vec![leg];
+            crate::browser::let_go_of_picks(&mut h.app);
+            h.app.run("select.set", json!({"items": [{"type": "body", "name": "First"}]})).unwrap();
+            assert_eq!(params(&h, &Target::Viewport), json!({"body": "First"}));
+
+            // The same with clicks alone, on the design's row and on a placed component's: a plain
+            // click replaces what was picked, Ctrl adds to it.
+            for (design, ctrl) in [(true, false), (true, true), (false, false), (false, true)] {
+                let (mut h, leg, ids) = start(left);
+                let placed = format!("row:occurrence:{}", h.app.session.doc.occurrence_of(leg).unwrap().id);
+                let (row, component) = if design { ("row:Untitled", 0) } else { (placed.as_str(), leg) };
+                h.step(&json!({"click": {"handle": row}})).unwrap();
+                h.frames(3);
+                h.step(&json!({"click": {"handle": "timeline:First"}, "ctrl": ctrl})).unwrap();
+                let expected = if ctrl { json!({"features": [ids[0]], "components": [component]}) } else { json!({"feature": ids[0]}) };
+                assert_eq!(params(&h, &Target::Timeline { feature: ids[0] }), expected, "{row}, Ctrl: {ctrl}, left: {left}");
+            }
+        }
     }
 
     #[test]

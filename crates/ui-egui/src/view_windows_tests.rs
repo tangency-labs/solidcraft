@@ -29,10 +29,18 @@ thread_local! {
     static MENU_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
     /// The view windows whose last frame drew the open Search commands box.
     static SEARCH_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
+    /// The view windows whose last frame drew the More Colors card.
+    static CARD_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
 }
 
 fn context_menu_area(ctx: &egui::Context) -> bool {
     crate::ui_kit::Menu::is_open(ctx, egui::Id::unique("sc_context_menu"))
+}
+
+/// Whether this window draws the More Colors card.
+fn card_open(ctx: &egui::Context) -> bool {
+    let card = egui::Id::unique("sc_identification_color");
+    ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|layer| layer.id == card))
 }
 
 /// Whether this window draws the open Search commands box; the closed field is on the layer behind.
@@ -84,7 +92,8 @@ fn install_renderer_with_output(observe: impl Fn(egui::ViewportId, &egui::Platfo
             if let Some(found) = search_box(ui.ctx()) {
                 SEARCH.with(|s| s.borrow_mut().insert(id, found));
             }
-            for (windows, drawn) in [(&MENU_IN, context_menu_area(ui.ctx())), (&SEARCH_IN, search_box_open(ui.ctx()))] {
+            let drawn = [(&MENU_IN, context_menu_area(ui.ctx())), (&SEARCH_IN, search_box_open(ui.ctx())), (&CARD_IN, card_open(ui.ctx()))];
+            for (windows, drawn) in drawn {
                 windows.with(|m| {
                     let mut m = m.borrow_mut();
                     m.retain(|w| *w != id);
@@ -628,6 +637,42 @@ fn history_offers_the_1d_and_2d_timeline_buttons_only_in_the_bottom_dock() {
     settle(&mut h);
     assert_eq!(zone(&h), Zone::Bottom);
     assert_eq!(offered(&h), VIEW_BUTTONS, "docked at the bottom, History has them again");
+}
+
+/// #45740: More Colors… chosen in a view window's menu opens its card in that window, where OK sets
+/// the colour and Esc closes it.
+#[test]
+fn more_colors_opens_in_the_view_window_it_was_chosen_in() {
+    let (mut h, children) = windows(2);
+    let cards = |h: &Harness| {
+        let drawn = |window: egui::ViewportId| CARD_IN.with(|m| m.borrow().contains(&window));
+        (card_open(&h.ctx), drawn(children[0]), drawn(children[1]))
+    };
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    for key in [egui::Key::Escape, egui::Key::Enter] {
+        // The menu's choice, made while the window's own menu state is the app's.
+        let choose = |h: &mut Harness| {
+            let app = &mut h.app;
+            let mut menu = std::mem::take(crate::view_windows::host_menu(app, children[0]).unwrap());
+            std::mem::swap(&mut app.menu, &mut menu);
+            crate::identification_menu::ask(app, &json!({"body": body, "color": [1, 2, 3]}));
+            std::mem::swap(&mut app.menu, &mut menu);
+            *crate::view_windows::host_menu(app, children[0]).unwrap() = menu;
+        };
+        choose(&mut h);
+        FOCUSED.with(|f| *f.borrow_mut() = Some(children[0]));
+        for _ in 0..3 {
+            frame(&mut h, Vec::new());
+        }
+        assert_eq!(cards(&h), (false, true, false), "the card is in the window of the menu");
+        send(children[0], type_key(key, ""));
+        for _ in 0..3 {
+            frame(&mut h, Vec::new());
+        }
+        assert_eq!(cards(&h), (false, false, false), "{key:?} closes it");
+        let marked = h.app.session.doc.identification_body(&body).map(|t| t.color);
+        assert_eq!(marked, (key == egui::Key::Enter).then_some([1, 2, 3]), "{key:?}");
+    }
 }
 
 /// Find in Timeline picked in the popped-out Browser's menu brings the History panel to the front

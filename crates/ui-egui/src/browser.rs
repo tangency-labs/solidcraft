@@ -479,6 +479,9 @@ pub struct TreeState {
     pub(crate) links: crate::browser_links::LinkBadges,
     /// Components picked in the tree (they have no viewport selection).
     pub picked_components: Vec<u64>,
+    /// Those of them a later plain click left picked for the History bar alone: they are no part of
+    /// what is selected now ([`selected_components`]).
+    history_components: Vec<u64>,
     /// The last folder label clicked, for V; independent of the geometry selection.
     picked_folder: Option<FolderPick>,
     /// The saved view, named selection or saved section whose row was clicked last, for F2; it
@@ -569,6 +572,7 @@ struct BodyRevealSource {
 pub(crate) struct BrowserPicks {
     session: Option<u64>,
     components: Vec<u64>,
+    history_components: Vec<u64>,
     canvases: Vec<ObjectId>,
     joints: Vec<u64>,
     links: Vec<usize>,
@@ -584,6 +588,7 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
     BrowserPicks {
         session: Some(app.session.uid),
         components: std::mem::take(&mut t.picked_components),
+        history_components: std::mem::take(&mut t.history_components),
         canvases: std::mem::take(&mut t.picked_canvases),
         joints: std::mem::take(&mut t.picked_joints),
         links: std::mem::take(&mut t.picked_links),
@@ -597,13 +602,22 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
 /// Lets go of the canvases, joints, motion links, section and History folders picked. They are no
 /// part of the selection, so a click that replaces the selection calls this too: Delete then takes
 /// what was clicked last, and only that. A picked component is left to the caller: the History bar follows it.
+/// One the caller keeps is no longer part of what is selected ([`selected_components`]).
 pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
     let t = &mut app.tree;
+    t.history_components.clone_from(&t.picked_components);
     t.picked_canvases.clear();
     t.picked_joints.clear();
     t.picked_links.clear();
     t.picked_section = None;
     t.picked_timeline_groups.clear();
+}
+
+/// The components picked in the tree together with what else is selected: not one that only the
+/// History bar still follows after a plain click on something else.
+pub(crate) fn selected_components(app: &SolveApp) -> impl Iterator<Item = u64> + '_ {
+    let t = &app.tree;
+    t.picked_components.iter().copied().filter(|id| !t.history_components.contains(id))
 }
 
 /// Puts back the picks parked with the design now shown; picks parked with another session (the
@@ -614,6 +628,7 @@ pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
     }
     let t = &mut app.tree;
     t.picked_components = picks.components;
+    t.history_components = picks.history_components;
     t.picked_canvases = picks.canvases;
     t.picked_joints = picks.joints;
     t.picked_links = picks.links;
@@ -2929,6 +2944,7 @@ fn component_rows_inner(
                 app.tree.picked_components.retain(|c| *c != id);
             } else {
                 app.tree.picked_components.push(id);
+                app.tree.history_components.retain(|c| *c != id);
             }
         }
     }

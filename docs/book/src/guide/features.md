@@ -128,7 +128,8 @@ the colour picker for any other colour. Each choice is one undo step.
 Everything without an identification colour keeps its own colour, finish and transparency. To see
 the automatic component colours there instead, uncheck **Keep original appearance for unmarked
 geometry**: click the Component Colors pill in the view, or right-click **Component Colors** under
-**Inspect › Check**. The X on the pill turns the colours off.
+**Inspect › Check**. The X on the pill turns the colours off. A design without a single
+identification colour still shows the automatic component colours everywhere.
 
 Scripts use `appearance.identification_color` with either a `body` name, a `feature` id or a `component`
 id (0 for the design root), or with the lists `bodies`, `features` and `components` for several at
