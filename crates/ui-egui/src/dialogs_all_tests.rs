@@ -9263,3 +9263,83 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
         eprintln!("Viewport registration: {note}");
     }
 }
+
+/// Twelve bores across the pull in a 40 × 30 × 20 block, one feature each, and a Parting Draft at 1°
+/// that refuses them as holes that may need a core, kept as a failed feature. Returns the draft's id.
+fn twelve_bores_refused(h: &mut Harness) -> u64 {
+    block_with_twelve_bores(h);
+    failed_parting_draft(h)
+}
+
+fn block_with_twelve_bores(h: &mut Harness) {
+    let s = &mut h.app.session;
+    s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, -10], "body_name": "Part"})).unwrap();
+    for i in 0..12 {
+        let bore = json!({
+            "radius": 0.6, "height": 50, "base": [-25.0, -11.0 + 2.0 * f64::from(i), 5.0], "axis": "X",
+            "operation": "cut", "targets": ["Part"], "name": format!("Bore{}", i + 1),
+        });
+        s.execute("solid.cylinder", &bore).unwrap_or_else(|e| panic!("bore {i}: {e}"));
+    }
+}
+
+/// A Parting Draft at 1° on XY that the design refuses, kept as a failed feature. Returns its id.
+fn failed_parting_draft(h: &mut Harness) -> u64 {
+    let s = &mut h.app.session;
+    s.set_keep_failed_features(true);
+    let _ = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1}));
+    s.set_keep_failed_features(false);
+    let draft = s.doc.features.last().expect("the draft");
+    assert_eq!(draft.kind.kind_key(), "parting_draft", "the setup: the failed draft is kept");
+    draft.id
+}
+
+/// Runs `frames` frames of a dialog that shows a refused draft. Returns on how many of them the
+/// dialog body's view held the place of the list's first heading, and which of those didn't show the
+/// heading whole: it was painted under a clip that cut it.
+fn first_heading_shown(h: &mut Harness, frames: usize) -> (usize, Vec<String>) {
+    fn find(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text.eq_ignore_ascii_case(text) => Some(egui::Rect::from_min_size(t.pos, t.galley.size())),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
+            _ => None,
+        }
+    }
+    let (mut in_view, mut cut) = (0, Vec::new());
+    for frame in 0..frames {
+        h.app.preview.wait_for_worker();
+        h.frame();
+        let Some(heading) = h.app.preview.refused.as_ref().and_then(|r| r.groups.first().map(|g| crate::dialogs::refused_group_text(g, r.head, 0).0))
+        else {
+            continue;
+        };
+        let painted = h.shapes.iter().find_map(|c| find(&c.shape, &heading).map(|at| (at, c.clip_rect)));
+        if let Some((at, clip)) = painted
+            && scenario::rect_of("dialog:body:viewport").is_some_and(|view| view.contains_rect(at))
+        {
+            in_view += 1;
+            if !clip.contains_rect(at) {
+                cut.push(format!("frame {frame}: the heading at {at:?} under the clip {clip:?}"));
+            }
+        }
+    }
+    (in_view, cut)
+}
+
+/// A refused draft opened for editing shows its list's first heading from the first frame that has the
+/// list. The refusal arrives with the preview, on a frame's last pass, and the dialog grows for it then:
+/// the list must not be cut to the dialog's shorter size of the pass before.
+#[test]
+fn a_refused_draft_shows_its_first_heading_from_the_first_frame() {
+    crate::i18n::install();
+    // In a window under about 750 high the list starts below the part of the dialog in view.
+    for height in [800.0, 900.0, 1030.0] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1708.0, "height": height}));
+        let draft = twelve_bores_refused(&mut h);
+        h.app.edit_feature(draft);
+        let (in_view, cut) = first_heading_shown(&mut h, 12);
+        assert!(in_view > 0, "the setup: the heading comes into view in a window {height} high");
+        assert!(cut.is_empty(), "in a window {height} high: {cut:#?}");
+    }
+}

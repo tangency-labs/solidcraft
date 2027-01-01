@@ -1168,6 +1168,16 @@ impl<'a> Panel<'a> {
         let pinned = diagram.is_some();
         let card = |ui: &mut Ui| {
             let t = Tokens::get();
+            // egui clips a window that sizes itself to the size it had on the pass before, which would cut
+            // contents that grow on a frame's last pass (a refusal's list arriving with its preview) to
+            // the shorter card for that frame. They are clipped to the room the card may take instead:
+            // its background is painted at this pass's size, so it lies under all of them. An empty
+            // clip (a sizing pass, a window not shown) stays empty.
+            let clip = ui.clip_rect();
+            let room = self.height_limit(ui.ctx()) - super::Container::new(ui.ctx(), super::Surface::Feature).gap();
+            if clip.height() > 0.0 && clip.max.y < room {
+                ui.set_clip_rect(egui::Rect::from_min_max(clip.min, egui::pos2(clip.max.x, room)));
+            }
             let min = ui.cursor().min;
             let band = egui::Rect::from_min_size(min, vec2(ui.available_width(), super::header_height()));
             if heading.drag_key.is_empty() {
