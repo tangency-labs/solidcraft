@@ -380,4 +380,15 @@ fn cleat_frame_refuses_parallel_skew_and_degenerate_planes() {
         ),
         None
     );
+
+    // Non-finite transformed corner in world_bounds must be rejected, not silently dropped.
+    let overflow_box = crate::Aabb3 {
+        min: Vec3::ZERO,
+        max: Vec3::new(f64::MAX, 1.0, 1.0),
+    };
+    let shifted = CleatFrame {
+        origin: Vec3::new(f64::MAX, 0.0, 0.0),
+        ..CleatFrame::STANDARD
+    };
+    assert_eq!(shifted.world_bounds(&overflow_box), None);
 }

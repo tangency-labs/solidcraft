@@ -281,8 +281,19 @@ impl CleatFrame {
         if !self.is_orthonormal() || local_bounds.is_empty() {
             return None;
         }
-        let world = local_bounds.image_bounds(|p| self.to_world_point(p));
-        (!world.is_empty() && world.min.is_finite() && world.max.is_finite()).then_some(world)
+        let mut world = Aabb3::EMPTY;
+        for x in [local_bounds.min.x, local_bounds.max.x] {
+            for y in [local_bounds.min.y, local_bounds.max.y] {
+                for z in [local_bounds.min.z, local_bounds.max.z] {
+                    let corner = self.to_world_point(Vec3::new(x, y, z));
+                    if !corner.is_finite() {
+                        return None;
+                    }
+                    world.add(corner);
+                }
+            }
+        }
+        (!world.is_empty()).then_some(world)
     }
 
     /// Maps each web hole's beam-web mid-plane centre into world coordinates.

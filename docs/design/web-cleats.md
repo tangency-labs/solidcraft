@@ -150,7 +150,7 @@ angles.
 ### Input refusals (`Err(Refused)` / `None`)
 
 Invalid or hostile parameters are refused before any layout runs, never panicking:
-- any non-finite number (`NaN`, `±Inf`) or coordinate exceeding `1e5` mm;
+- any non-finite number (`NaN`, `±Inf`) or connection dimension exceeding `1e5` mm;
 - `n_rows == 0` or `n_rows > 64`;
 - non-positive thickness, leg width, beam web depth, beam width, gauges, end distance, pitch
   (when `n_rows > 1`), bolt radii, or hole diameter `< 1.0` mm;
@@ -171,8 +171,8 @@ Invalid or hostile parameters are refused before any layout runs, never panickin
 | `WebLegEdgeTooSmall` | Error | `leg_web - g_web < min_edge_distance` |
 | `SupportLegEdgeTooSmall` | Error | `leg_sup - g_sup < min_edge_distance` |
 | `EndDistanceTooSmall` | Error | `e1 < d0 / 2` or `e1 < min_end_distance` |
-| `PitchTooSmall` | Error | `n_rows > 1` and (`pitch < d0` or `pitch < min_pitch`) |
-| `GaugeTooSmall` | Error | `Both` cleats and (`w < d0` or `w < min_gauge`) |
+| `PitchTooSmall` | Error | `n_rows > 1` and (`pitch < d0` or `pitch < 2 * max(web_bolt_radius, sup_bolt_radius, sup_bolt_back_radius)` or `pitch < min_pitch`) |
+| `GaugeTooSmall` | Error | `Both` cleats and (`w < d0` or `w < 2 * sup_bolt_back_radius` or `w < min_gauge`) |
 | `HoleOffBeamWebEnd` | Error | `g_web - gap < d0 / 2` |
 | `BeamWebEndTooSmall` | Error | `g_web - gap < min_end_distance` |
 | `RootRadiusWeb` | Error | `g_web < t + r1 + web_bolt_radius` |
@@ -182,7 +182,7 @@ Invalid or hostile parameters are refused before any layout runs, never panickin
 | `SupportFlangeEdgeTooSmall` | Error | `Flange`: `(support_width - w) / 2 < min_edge_distance` |
 | `SupportFlangeRoot` | Error | `Flange`: `t_w / 2 + g_sup < support_web_t / 2 + support_r1 + sup_bolt_back_radius` |
 | `SupportWebTooNarrow` | Error | `Web`: `max(beam_width / 2, lateral_reach) > support_straight_depth / 2` |
-| `SupportWebBoltFit` | Error | `Web`: `t_w / 2 + g_sup + sup_bolt_back_radius > support_straight_depth / 2` |
+| `SupportWebBoltFit` | Error | `Web`: `t_w / 2 + g_sup + max(sup_bolt_radius, sup_bolt_back_radius) > support_straight_depth / 2` |
 | `EdgeTooLarge` | Warning | cleat end/edge or support flange edge `> max_edge_distance` |
 | `PitchTooLarge` | Warning | `pitch > max_pitch` (`n_rows > 1`) or `w > max_pitch` (`Both`) |
 | `WrenchClearanceTight` | Warning | socket radius tighter than `g_web` or `g_sup` (when no root or bolt clash) |

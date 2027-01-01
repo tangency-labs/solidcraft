@@ -376,3 +376,47 @@ fn connection_frame_wrapper_accepts_orthogonal_and_refuses_parallel_planes() {
     let err = connection_frame(&Plane::XY, &Plane::XY, None, None).unwrap_err();
     assert_eq!(err.operation, "web_cleat");
 }
+
+#[test]
+fn bolt_envelope_checks_cover_pitch_far_side_gauge_and_near_side_web_fit() {
+    // Adjacent row bolt envelopes overlap even when holes clear and FabricationLimits are unset.
+    let mut tight_pitch = wc_a_input();
+    tight_pitch.limits = FabricationLimits::default();
+    tight_pitch.pitch = 25.0; // > 22 mm hole diameter, < 2 * 18.5 = 37 mm washer envelope
+    let p_pitch = plan(&tight_pitch).unwrap();
+    let f = p_pitch.findings.iter().find(|f| f.code == CleatCheckCode::PitchTooSmall).expect("expected PitchTooSmall");
+    assert_eq!(f.severity, Severity::Error);
+    assert!((f.required - 37.0).abs() < 1e-12);
+
+    // Far-side bearing envelopes overlap across a double cleat when sup_bolt_back_radius is large.
+    let mut tight_gauge = wc_a_input();
+    tight_gauge.support_kind = SupportKind::Web;
+    tight_gauge.limits = FabricationLimits::default();
+    tight_gauge.socket_radius = None;
+    tight_gauge.angle_thickness = 6.0;
+    tight_gauge.angle_root_radius = 0.0;
+    tight_gauge.hole_diameter = 14.0;
+    tight_gauge.web_bolt_radius = 12.0;
+    tight_gauge.sup_bolt_radius = 12.0;
+    tight_gauge.sup_bolt_back_radius = 25.0;
+    tight_gauge.g_sup = 20.0; // w = 7.1 + 40 = 47.1 < 2 * 25 = 50.0
+    let p_gauge = plan(&tight_gauge).unwrap();
+    let f = p_gauge.findings.iter().find(|f| f.code == CleatCheckCode::GaugeTooSmall).expect("expected GaugeTooSmall");
+    assert_eq!(f.severity, Severity::Error);
+    assert!((f.required - 50.0).abs() < 1e-12);
+
+    // Near-side support bolt radius larger than back radius still catches support-web flange interference.
+    let mut near_web = wc_a_input();
+    near_web.support_kind = SupportKind::Web;
+    near_web.limits = FabricationLimits::default();
+    near_web.support_thickness = 11.0;
+    near_web.support_root_radius = 0.0;
+    near_web.angle_leg_sup = 95.0;
+    near_web.g_sup = 80.0; // offset = 3.55 + 80 = 83.55; half_depth = 104
+    near_web.sup_bolt_radius = 25.0; // 83.55 + 25 = 108.55 > 104
+    near_web.sup_bolt_back_radius = 18.5; // 83.55 + 18.5 = 102.05 <= 104
+    let p_web = plan(&near_web).unwrap();
+    let f = p_web.findings.iter().find(|f| f.code == CleatCheckCode::SupportWebBoltFit).expect("expected SupportWebBoltFit");
+    assert_eq!(f.severity, Severity::Error);
+    assert!((f.required - 158.0).abs() < 1e-12);
+}

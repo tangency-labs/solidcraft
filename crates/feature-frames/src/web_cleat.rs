@@ -563,6 +563,7 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
     }
 
     if input.n_rows > 1 {
+        let min_bolt_pitch = 2.0 * input.web_bolt_radius.max(input.sup_bolt_radius).max(input.sup_bolt_back_radius);
         if input.pitch < input.hole_diameter - TOL {
             push_finding(
                 &mut findings,
@@ -574,6 +575,19 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
                     "Bolt row pitch ({} mm) is smaller than the hole diameter ({} mm), so adjacent holes overlap.",
                     fmt_mm(input.pitch),
                     fmt_mm(input.hole_diameter)
+                ),
+            );
+        } else if input.pitch < min_bolt_pitch - TOL {
+            push_finding(
+                &mut findings,
+                CleatCheckCode::PitchTooSmall,
+                Severity::Error,
+                input.pitch,
+                min_bolt_pitch,
+                format!(
+                    "Bolt row pitch ({} mm) is smaller than twice the largest bolt bearing radius ({} mm), so adjacent fastener envelopes overlap.",
+                    fmt_mm(input.pitch),
+                    fmt_mm(min_bolt_pitch)
                 ),
             );
         } else if let Some(min_p1) = lim.min_pitch
@@ -602,6 +616,7 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
     }
 
     if input.sides == CleatSides::Both {
+        let min_back_gauge = 2.0 * input.sup_bolt_back_radius;
         if support_gauge < input.hole_diameter - TOL {
             push_finding(
                 &mut findings,
@@ -613,6 +628,19 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
                     "Support bolt gauge ({} mm) is smaller than the hole diameter ({} mm), so the two bolt lines overlap.",
                     fmt_mm(support_gauge),
                     fmt_mm(input.hole_diameter)
+                ),
+            );
+        } else if support_gauge < min_back_gauge - TOL {
+            push_finding(
+                &mut findings,
+                CleatCheckCode::GaugeTooSmall,
+                Severity::Error,
+                support_gauge,
+                min_back_gauge,
+                format!(
+                    "Support bolt gauge ({} mm) is smaller than twice the far-side bolt bearing radius ({} mm), so adjacent far-side fastener envelopes overlap.",
+                    fmt_mm(support_gauge),
+                    fmt_mm(min_back_gauge)
                 ),
             );
         } else if let Some(min_p2) = lim.min_gauge
@@ -851,10 +879,11 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
                 }
             }
 
-            let max_bolt_offset = half_depth - input.sup_bolt_back_radius;
+            let support_bolt_radius = input.sup_bolt_radius.max(input.sup_bolt_back_radius);
+            let max_bolt_offset = half_depth - support_bolt_radius;
             if bolt_offset > max_bolt_offset + TOL {
                 if input.sides == CleatSides::Both {
-                    let max_gauge = input.support_straight_depth - 2.0 * input.sup_bolt_back_radius;
+                    let max_gauge = input.support_straight_depth - 2.0 * support_bolt_radius;
                     push_finding(
                         &mut findings,
                         CleatCheckCode::SupportWebBoltFit,
