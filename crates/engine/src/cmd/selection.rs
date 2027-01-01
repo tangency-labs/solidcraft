@@ -362,7 +362,7 @@ pub(super) fn anchor_from_selection(s: &Session) -> Vec3 {
 
 /// The point a selected item points at, when it names one. An item that names no point (a
 /// feature, a constraint, a profile) leaves the anchor to the next selected item.
-fn anchor_of(s: &Session, sel: &Sel) -> Option<Vec3> {
+pub(super) fn anchor_of(s: &Session, sel: &Sel) -> Option<Vec3> {
     match sel {
         // A picked face, edge, vertex, point-cloud point or cut: the point it was picked at.
         Sel::Face { point, .. }

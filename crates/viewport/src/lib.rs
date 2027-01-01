@@ -36,6 +36,7 @@ pub use camera::Camera;
 pub use camera::CameraAnim;
 pub use camera::Captured;
 pub use camera::FrameFace;
+pub use camera::MAX_PICTURE_SHIFT;
 pub use camera::Mat4;
 pub use camera::Quat;
 pub use camera::StandardView;

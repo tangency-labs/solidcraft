@@ -1,6 +1,11 @@
 use super::*;
+use crate::Sel;
+use cad_geom::det::DetMath as _;
+use cad_values::Vec3;
 use solidcraft_derive::json;
+use solidcraft_geom::Vec3Geom as _;
 use solidcraft_render::job::{CpuHost, JobId};
+use solidcraft_viewport::Camera;
 
 #[cfg(not(target_arch = "wasm32"))]
 // Validate each live receipt before comparing deterministic accounting. RAM
@@ -1587,6 +1592,193 @@ fn registered_product_camera_fit_changes_only_view_and_keeps_orientation() {
     assert_eq!(s.undo.len(), undo);
 }
 
+/// An 80 x 48 x 30 mm housing in a component turned 37 degrees about a slanted axis, and where
+/// a point of the part stands there.
+fn turned_housing() -> (Session, impl Fn([f64; 3]) -> Vec3) {
+    let mut s = Session::default();
+    s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+    s.execute("solid.box", &json!({"length":80,"width":48,"height":30})).unwrap();
+    s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[50,20,10],"axis":[1,2,3],"angle":"37 deg"})).unwrap();
+    let placed = s.doc.placements().into_iter().find(|(_, path, _)| !path.is_empty()).unwrap().2;
+    (s, move |[x, y, z]| solidcraft_doc::apply_point(&placed, Vec3::new(x, y, z)))
+}
+
+/// The edge, or the face, through a point that lies on one alone, picked there.
+fn picked(s: &Session, at: Vec3, face: bool) -> Sel {
+    let state = s.world_state().unwrap();
+    let body = state.bodies.first().unwrap();
+    let near = |index: &usize| {
+        let on = if face {
+            solidcraft_kernel::point_closest(at, &body.body, solidcraft_kernel::Members::Faces(&[*index])).ok().flatten().map(|found| found.to)
+        } else {
+            solidcraft_kernel::edge_closest_point(&body.body, *index, at).ok().flatten()
+        };
+        on.is_some_and(|on| on.dist(at) < 1e-9)
+    };
+    let index = (0..if face { 6 } else { 12 }).find(near).unwrap();
+    if face { Sel::Face { body: body.name.clone(), index, point: at } } else { Sel::Edge { body: body.name.clone(), index, point: at } }
+}
+
+/// Where the picture of `camera`, two wide and one high, shows a point.
+fn in_picture(camera: &Camera, at: Vec3) -> [f64; 2] {
+    let [x, y, _, w] = camera.view_proj(2.0, 500.0).apply(at);
+    [x / w, y / w]
+}
+
+fn aligned(s: &mut Session, params: Value) -> Camera {
+    let reply = s.execute("render.camera.align", &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+    assert_eq!(reply["document_changed"], false);
+    serde_json::from_value(reply["camera"].clone()).unwrap()
+}
+
+/// #45622: squarely on the housing's front, both ends of its lower edge at the same height.
+#[test]
+fn a_shot_looks_squarely_at_a_face_with_an_edge_across_the_picture() {
+    let (mut s, at) = turned_housing();
+    let (face, edge) = (picked(&s, at([40.0, 0.0, 15.0]), true), picked(&s, at([40.0, 0.0, 0.0]), false));
+    let (left, right) = (at([0.0, 0.0, 0.0]), at([80.0, 0.0, 0.0]));
+    let outward = at([0.0, -1.0, 0.0]) - at([0.0; 3]);
+    let doc = s.doc.to_json();
+    let undo = s.undo.len();
+    for fov in [0.0, 0.6] {
+        let before = Camera { yaw: 0.4, pitch: 0.7, roll: 0.9, distance: 260.0, fov, shift: [0.1, -0.2], ..Default::default() };
+        s.execute("render.camera.set", &json!({"camera":before})).unwrap();
+        let square = aligned(&mut s, json!({"mode":"face","items":[face, edge]}));
+        assert!(square.back().dist(outward) < 1e-9, "{:?}", square.back());
+        assert!(square.target.dist(at([40.0, 0.0, 15.0])) < 1e-9);
+        assert_eq!((square.distance, square.fov, square.shift), (before.distance, before.fov, before.shift));
+        let (a, b) = (in_picture(&square, left), in_picture(&square, right));
+        assert!((a[1] - b[1]).abs() < 1e-9 && (a[0] - b[0]).abs() > 0.1, "level: {a:?} {b:?}");
+        // The other way round, and up the picture.
+        let flipped = aligned(&mut s, json!({"mode":"level","items":[edge],"flip":true}));
+        let (c, d) = (in_picture(&flipped, left), in_picture(&flipped, right));
+        assert!((c[1] - d[1]).abs() < 1e-9 && (c[0] - d[0]) * (a[0] - b[0]) < 0.0, "turned round: {c:?} {d:?}");
+        let up = aligned(&mut s, json!({"mode":"face","items":[face, edge],"across":"up"}));
+        let (c, d) = (in_picture(&up, left), in_picture(&up, right));
+        assert!((c[0] - d[0]).abs() < 1e-9 && (c[1] - d[1]).abs() > 0.1, "up: {c:?} {d:?}");
+    }
+    // Level alone keeps the line of sight, also for an edge that runs away from the camera.
+    for fov in [0.0, 0.6] {
+        let before = Camera { target: at([40.0, 24.0, 15.0]), yaw: 1.4, pitch: 0.5, roll: -0.3, distance: 260.0, fov, ..Default::default() };
+        s.execute("render.camera.set", &json!({"camera":before})).unwrap();
+        // Two corners stand for the line through them.
+        for items in [json!([edge]), json!([{"type":"vertex","body":"Body1","point":left}, {"type":"vertex","body":"Body1","point":right}])] {
+            let level = aligned(&mut s, json!({"mode":"level","items":items}));
+            assert!(level.back().dist(before.back()) < 1e-9 && level.eye().dist(before.eye()) < 1e-6);
+            let (a, b) = (in_picture(&level, left), in_picture(&level, right));
+            assert!((a[1] - b[1]).abs() < 1e-9, "level at fov {fov}: {a:?} {b:?}");
+        }
+    }
+    assert_eq!(s.doc.to_json(), doc);
+    assert_eq!(s.undo.len(), undo);
+}
+
+/// #45622: two uprights of the housing stay parallel while the picture moves up, and the edges
+/// that run away from the camera still meet.
+#[test]
+fn uprights_stay_parallel_while_the_picture_shifts() {
+    let (mut s, at) = turned_housing();
+    let upright = picked(&s, at([80.0, 0.0, 15.0]), false);
+    let doc = s.doc.to_json();
+    let before = Camera { target: at([40.0, 24.0, 15.0]), yaw: 0.5, pitch: 0.6, distance: 220.0, fov: 0.9, ..Default::default() };
+    s.execute("render.camera.set", &json!({"camera":before})).unwrap();
+    let corner = aligned(&mut s, json!({"mode":"uprights","items":[upright]}));
+    assert_eq!((corner.target, corner.distance, corner.fov), (before.target, before.distance, before.fov));
+    let along = at([0.0, 0.0, 1.0]) - at([0.0; 3]);
+    assert!(corner.back().dot(along).abs() < 1e-9, "square to the uprights");
+    let mut heights = Vec::new();
+    for shift in [[0.0; 2], [0.0, 0.25], [-0.3, 0.5]] {
+        let moved = Camera { shift, ..corner };
+        s.execute("render.camera.set", &json!({"camera":moved})).unwrap();
+        assert_eq!(s.camera.unwrap().shift, shift);
+        let slope = |from: [f64; 3], to: [f64; 3]| {
+            let (a, b) = (in_picture(&moved, at(from)), in_picture(&moved, at(to)));
+            [b[0] - a[0], b[1] - a[1]]
+        };
+        for [x, y] in [[0.0, 0.0], [80.0, 0.0], [80.0, 48.0], [0.0, 48.0]] {
+            let [across, up] = slope([x, y, 0.0], [x, y, 30.0]);
+            assert!(across.abs() < 1e-9 && up.abs() > 0.05, "upright at {x} {y}: {across} {up}");
+        }
+        let (near, far) = (slope([0.0, 0.0, 30.0], [80.0, 0.0, 30.0]), slope([0.0, 48.0, 30.0], [80.0, 48.0, 30.0]));
+        let turn = (near[0] * far[1] - near[1] * far[0]) / (near[0].det_hypot(near[1]) * far[0].det_hypot(far[1]));
+        assert!(turn.abs() > 1e-3, "the level edges converge: {turn}");
+        heights.push(in_picture(&moved, moved.target)[1]);
+    }
+    assert!((heights[1] - heights[0] - 0.5).abs() < 1e-9 && (heights[2] - heights[0] - 1.0).abs() < 1e-9, "{heights:?}");
+    assert_eq!(s.doc.to_json(), doc);
+}
+
+/// #45622: two points 120 mm deep, one of them 50 mm aside, focus at 120 mm, though the second
+/// is 130 mm from the eye.
+#[test]
+fn a_shot_focuses_by_the_depth_along_its_line_of_sight() {
+    let (mut s, at) = turned_housing();
+    let camera = Camera { target: at([40.0, 0.0, 15.0]), yaw: 0.5, pitch: 0.6, distance: 200.0, fov: 0.9, shift: [0.2, 0.3], ..Default::default() };
+    s.execute("render.camera.set", &json!({"camera":camera})).unwrap();
+    let doc = s.doc.to_json();
+    let (right, _, back) = camera.basis();
+    for (aside, slant) in [(0.0, 120.0), (50.0, 130.0), (-50.0, 130.0)] {
+        let point = camera.eye() - back * 120.0 + right * aside;
+        let found = s.execute("render.camera.focus", &json!({"point":point})).unwrap();
+        let value = |key: &str| found[key].as_f64().unwrap();
+        assert!((value("focus_distance_mm") - 120.0).abs() < 1e-9, "{found}");
+        assert!((value("lateral_mm") - f64::abs(aside)).abs() < 1e-9, "{found}");
+        assert!((value("slant_mm") - slant).abs() < 1e-9, "{found}");
+    }
+    // A picked corner, edge and face: the point on the exact geometry.
+    let corner = at([80.0, 0.0, 30.0]);
+    let deep = (camera.eye() - corner).dot(back);
+    for pick in [picked(&s, at([40.0, 0.0, 30.0]), false), picked(&s, at([40.0, 24.0, 30.0]), true)] {
+        let on = match &pick {
+            Sel::Edge { point, .. } | Sel::Face { point, .. } => *point,
+            other => panic!("{other:?}"),
+        };
+        let found = s.execute("render.camera.focus", &json!({"items":[pick]})).unwrap();
+        assert!((found["focus_distance_mm"].as_f64().unwrap() - (camera.eye() - on).dot(back)).abs() < 1e-9, "{found}");
+    }
+    let found = s.execute("render.camera.focus", &json!({"items":[{"type":"vertex","body":"Body1","point":corner}]})).unwrap();
+    assert!((found["focus_distance_mm"].as_f64().unwrap() - deep).abs() < 1e-9, "{found}");
+    for refused in [json!({"point":camera.eye() + back}), json!({"items":[]}), json!({}), json!({"point":[1e300, 0, 0]})] {
+        assert!(s.execute("render.camera.focus", &refused).is_err(), "{refused}");
+    }
+    assert_eq!(s.camera.unwrap(), camera, "the camera stays");
+    s.execute("render.camera.set", &json!({"camera":Camera { fov: 0.0, ..camera }})).unwrap();
+    assert!(s.execute("render.camera.focus", &json!({"point":camera.target})).is_err(), "parallel light has no focus");
+    assert_eq!(s.doc.to_json(), doc);
+}
+
+/// #45622: a reference the picture shows as a point, or none at all, leaves the camera alone.
+#[test]
+fn a_reference_that_points_at_the_camera_is_refused() {
+    let (mut s, at) = turned_housing();
+    let (front, side, edge) = (
+        picked(&s, at([40.0, 0.0, 15.0]), true),
+        picked(&s, at([80.0, 24.0, 15.0]), true),
+        // Runs straight away from a camera square to the front.
+        picked(&s, at([80.0, 24.0, 0.0]), false),
+    );
+    let square = aligned(&mut s, json!({"mode":"face","items":[front]}));
+    let parallel = Camera { fov: 0.0, ..square };
+    s.execute("render.camera.set", &json!({"camera":parallel})).unwrap();
+    for refused in [
+        json!({"mode":"level","items":[edge]}),
+        json!({"mode":"uprights","items":[edge]}),
+        json!({"mode":"face","items":[front, edge]}),
+        json!({"mode":"level","items":[front]}),
+        json!({"mode":"face","items":[edge]}),
+        json!({"mode":"level","items":[]}),
+        json!({"mode":"uprights"}),
+        json!({"mode":"level","items":[{"type":"vertex","body":"Body1","point":at([0.0; 3])}]}),
+        json!({"mode":"sideways","items":[edge]}),
+        json!({"items":[edge]}),
+    ] {
+        assert!(s.execute("render.camera.align", &refused).is_err(), "{refused}");
+        assert_eq!(s.camera.unwrap(), parallel, "{refused}");
+    }
+    // The normal of another face is as good a reference as an edge.
+    assert!(s.execute("render.camera.align", &json!({"mode":"level","items":[side]})).is_ok());
+}
+
 #[test]
 fn explicit_render_camera_preserves_orientation_and_refuses_invalid_state_atomically() {
     let mut s = Session::default();
@@ -3122,9 +3314,9 @@ mod bounded_render_preparation {
 
     fn camera_bits(
         camera: Option<solidcraft_viewport::Camera>,
-    ) -> Option<(solidcraft_viewport::UpAxis, Option<solidcraft_viewport::ViewFrame>, [u64; 8])> {
-        camera.map(|solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame }| {
-            (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
+    ) -> Option<(solidcraft_viewport::UpAxis, Option<solidcraft_viewport::ViewFrame>, [u64; 10])> {
+        camera.map(|solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame, shift }| {
+            (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov, shift[0], shift[1]].map(f64::to_bits))
         })
     }
     fn fixture() -> (Session, CpuHost) {

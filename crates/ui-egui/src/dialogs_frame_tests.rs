@@ -1388,6 +1388,7 @@ fn railed_box() -> SolveApp {
         up: Default::default(),
         // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
         frame: None,
+        shift: [0.0; 2],
     };
     app
 }
@@ -1650,6 +1651,7 @@ fn from_above(app: &mut SolveApp) {
         up: Default::default(),
         // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
         frame: None,
+        shift: [0.0; 2],
     };
 }
 

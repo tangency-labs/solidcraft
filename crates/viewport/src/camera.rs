@@ -602,12 +602,24 @@ pub struct Camera {
     /// The design's own view frame, when it has one: it takes the place of `up`.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "frame_or_none")]
     pub frame: Option<ViewFrame>,
+    /// How far the lens moves the picture, right and up, as shares of the picture's height. The eye
+    /// and the line of sight stay, so parallel edges the camera faces squarely stay parallel. Only a
+    /// render shot sets it; every other view has none.
+    #[serde(default, skip_serializing_if = "unshifted")]
+    pub shift: [f64; 2],
+}
+
+/// The most a camera's picture moves either way: its own height.
+pub const MAX_PICTURE_SHIFT: f64 = 1.0;
+
+fn unshifted(shift: &[f64; 2]) -> bool {
+    *shift == [0.0; 2]
 }
 
 impl Default for Camera {
     fn default() -> Self {
         let (yaw, pitch) = StandardView::Iso.angles();
-        Camera { target: Vec3::ZERO, yaw, pitch, roll: 0.0, distance: 200.0, fov: 0.0, up: UpAxis::Z, frame: None }
+        Camera { target: Vec3::ZERO, yaw, pitch, roll: 0.0, distance: 200.0, fov: 0.0, up: UpAxis::Z, frame: None, shift: [0.0; 2] }
     }
 }
 
@@ -738,17 +750,42 @@ impl Camera {
         }
         (near.max(near_for_depth_step(self.distance, self.distance * TARGET_STEP)), far)
     }
+    /// The picture shift as the distance it covers in normalized device coordinates, right and up.
+    fn shift_ndc(&self, aspect: f64) -> [f64; 2] {
+        let [x, y] = self.shift;
+        [2.0 * x / aspect, 2.0 * y]
+    }
+    /// The picture shift in the plane through the target, right and up, in millimetres: where the
+    /// target lies from the middle of the picture.
+    pub fn shift_at_target(&self) -> [f64; 2] {
+        self.shift.map(|share| share * 2.0 * self.half_height())
+    }
+    /// The eye and the back vector (one `distance` long in perspective) of a renderer that makes
+    /// its rays from them and the picture's half axes, with the picture shift taken in: a point of
+    /// the picture at `offset` from its middle has the ray `offset - back * distance` in
+    /// perspective, and starts at `eye + offset` in orthographic. The line of sight itself stays
+    /// [`Camera::back`]. `eye` is the one the renderer uses for a camera without a shift.
+    pub fn shifted_rays(&self, eye: Vec3) -> (Vec3, Vec3) {
+        let (right, up, back) = self.basis();
+        if unshifted(&self.shift) {
+            return (eye, back);
+        }
+        let [x, y] = self.shift_at_target();
+        let moved = right * x + up * y;
+        if self.fov > 0.0 { (eye, back + moved / self.distance) } else { (eye - moved, back) }
+    }
     /// Projection to clip space (OpenGL/wgpu style, depth 0..1).
     pub fn proj(&self, aspect: f64, near: f64, far: f64) -> Mat4 {
         let aspect = if aspect.is_finite() && aspect > 1e-6 { aspect } else { 1.0 };
         let (n, f) = (near, far.max(near + 1e-6));
+        let [sx, sy] = self.shift_ndc(aspect);
         if self.fov > 0.0 {
             let t = 1.0 / (self.fov * 0.5).tan();
-            Mat4([[t / aspect, 0.0, 0.0, 0.0], [0.0, t, 0.0, 0.0], [0.0, 0.0, f / (n - f), -1.0], [0.0, 0.0, n * f / (n - f), 0.0]])
+            Mat4([[t / aspect, 0.0, 0.0, 0.0], [0.0, t, 0.0, 0.0], [0.0 - sx, 0.0 - sy, f / (n - f), -1.0], [0.0, 0.0, n * f / (n - f), 0.0]])
         } else {
             let h = self.half_height();
             let w = h * aspect;
-            Mat4([[1.0 / w, 0.0, 0.0, 0.0], [0.0, 1.0 / h, 0.0, 0.0], [0.0, 0.0, 1.0 / (n - f), 0.0], [0.0, 0.0, n / (n - f), 1.0]])
+            Mat4([[1.0 / w, 0.0, 0.0, 0.0], [0.0, 1.0 / h, 0.0, 0.0], [0.0, 0.0, 1.0 / (n - f), 0.0], [sx, sy, n / (n - f), 1.0]])
         }
     }
     pub fn view_proj(&self, aspect: f64, radius: f64) -> Mat4 {
@@ -781,6 +818,8 @@ impl Camera {
         let aspect = w / h.max(1.0);
         let nx = (x / w.max(1.0)) * 2.0 - 1.0;
         let ny = 1.0 - (y / h.max(1.0)) * 2.0;
+        let [sx, sy] = self.shift_ndc(if aspect > 1e-6 { aspect } else { 1.0 });
+        let (nx, ny) = (nx - sx, ny - sy);
         if self.fov > 0.0 {
             let d = (r * (nx * hh * aspect) + u * (ny * hh) - b * self.distance).normalized().unwrap_or(-b);
             (self.eye(), d)
@@ -1013,11 +1052,12 @@ impl Camera {
             _ => StandardView::Right,
         })
     }
-    /// Frame a bounding box.
+    /// Frame a bounding box in the middle of the picture, which takes back a picture shift.
     pub fn fit(&mut self, b: &Bounds) {
         if b.is_empty() {
             return;
         }
+        self.shift = [0.0; 2];
         self.target = b.center();
         let r = (b.diagonal() * 0.5).max(1.0);
         self.distance = if self.fov > 0.0 { r / (self.fov * 0.5).sin() * 1.1 } else { r / 0.4 * 1.15 };
@@ -1159,6 +1199,7 @@ impl Camera {
             fov: a.fov + (b.fov - a.fov) * s,
             up: b.up,
             frame: b.frame,
+            shift: [0, 1].map(|axis| a.shift[axis] + (b.shift[axis] - a.shift[axis]) * s),
         };
         // Keep heading and elevation smooth near straight up or down. A quaternion slerp
         // swings the heading sharply there when moving to Top.
@@ -1176,6 +1217,7 @@ impl Camera {
             && self.distance.is_finite()
             && self.distance > 0.0
             && (0.0..std::f64::consts::PI).contains(&self.fov)
+            && self.shift.iter().all(|share| share.abs() <= MAX_PICTURE_SHIFT)
     }
     /// The view's orientation in degrees, as the viewport's View angles readout shows it (#6032).
     /// These are the camera's own angles: yaw in (−180, 180], pitch in [−90, 90], roll in
@@ -1439,6 +1481,78 @@ mod tests {
         for fov in [-0.1, std::f64::consts::PI, 4.0, f64::NAN, f64::INFINITY] {
             assert!(!Camera { fov, ..Default::default() }.is_valid());
         }
+    }
+
+    /// A picture shift moves every point by the same share of the picture's height, whatever its
+    /// depth and the picture's shape, and the ray through a pixel still meets what is drawn there.
+    #[test]
+    fn a_picture_shift_moves_the_whole_picture_evenly() {
+        let (w, h) = (1280.0, 720.0);
+        let points = [Vec3::new(-40.0, -24.0, 0.0), Vec3::new(40.0, -24.0, 30.0), Vec3::new(12.0, 24.0, 7.0)];
+        for fov in [0.0, 0.5, 2.0] {
+            let plain = Camera { fov, distance: 300.0, roll: 0.3, ..Default::default() };
+            let moved = Camera { shift: [-0.125, 0.25], ..plain };
+            for p in points {
+                let (x, y, depth) = plain.to_screen(p, w, h, 100.0).unwrap();
+                let (mx, my, moved_depth) = moved.to_screen(p, w, h, 100.0).unwrap();
+                assert!((mx - (x - 90.0)).abs() < 1e-9 && (my - (y - 180.0)).abs() < 1e-9, "fov {fov}: {mx} {my} for {x} {y}");
+                assert!((depth - moved_depth).abs() < 1e-12);
+                for (camera, x, y) in [(plain, x, y), (moved, mx, my)] {
+                    let (o, d) = camera.ray(x, y, w, h);
+                    assert!(((p - o) - d * (p - o).dot(d)).len() < 1e-9, "fov {fov}");
+                }
+            }
+            // A renderer that makes its rays from the half axes gets the same ones.
+            let (right, up, _) = moved.basis();
+            let (eye, back) = moved.shifted_rays(moved.eye());
+            let offset = right * (0.4 * moved.half_height() * w / h) + up * (-0.7 * moved.half_height());
+            let (o, d) = moved.ray(0.7 * w, 0.85 * h, w, h);
+            let (from, along) = if fov > 0.0 { (eye, offset - back * moved.distance) } else { (eye + offset, -back) };
+            assert!((along.normalized().unwrap() - d).len() < 1e-12, "fov {fov}");
+            assert!(((from - o) - d * (from - o).dot(d)).len() < 1e-9, "fov {fov}");
+            let [x, y] = moved.shift_at_target();
+            let (tx, ty, _) = plain.to_screen(moved.target + right * x + up * y, w, h, 100.0).unwrap();
+            assert!((tx - (w / 2.0 - 90.0)).abs() < 1e-9 && (ty - (h / 2.0 - 180.0)).abs() < 1e-9);
+        }
+    }
+
+    /// Two uprights faced squarely stay parallel however far the picture moves; a camera tipped to
+    /// the same framing makes them converge.
+    #[test]
+    fn uprights_stay_parallel_while_the_picture_moves() {
+        let level = Camera { yaw: 0.6, pitch: 0.0, fov: 0.7, distance: 260.0, ..Default::default() };
+        let lean = |cam: &Camera, x: f64, y: f64| {
+            let low = cam.to_screen(Vec3::new(x, y, 0.0), 1280.0, 720.0, 100.0).unwrap();
+            let high = cam.to_screen(Vec3::new(x, y, 30.0), 1280.0, 720.0, 100.0).unwrap();
+            assert!(low.1 - high.1 > 20.0);
+            high.0 - low.0
+        };
+        for shift in [[0.0, 0.0], [0.0, 0.2], [0.15, -0.3]] {
+            let cam = Camera { shift, ..level };
+            for (x, y) in [(-40.0, -24.0), (40.0, -24.0)] {
+                assert!(lean(&cam, x, y).abs() < 1e-9, "{shift:?}");
+            }
+        }
+        let tipped = Camera { pitch: 0.3, ..level };
+        assert!((lean(&tipped, -40.0, -24.0) - lean(&tipped, 40.0, -24.0)).abs() > 1.0);
+    }
+
+    #[test]
+    fn a_picture_shift_is_saved_blended_checked_and_taken_back_by_a_fit() {
+        let plain = Camera { fov: 0.6, ..Default::default() };
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("shift"), "{text}");
+        assert_eq!(serde_json::from_str::<Camera>(&text).unwrap().shift, [0.0; 2]);
+        let moved = Camera { shift: [0.25, -0.5], ..plain };
+        assert_eq!(serde_json::from_value::<Camera>(serde_json::to_value(moved).unwrap()).unwrap(), moved);
+        assert_eq!(Camera::interpolate(&plain, &moved, 0.5).shift, [0.125, -0.25]);
+        for bad in [[1.1, 0.0], [0.0, -1.1], [f64::NAN, 0.0], [0.0, f64::INFINITY]] {
+            assert!(!Camera { shift: bad, ..plain }.is_valid(), "{bad:?}");
+        }
+        assert!(Camera { shift: [1.0, -1.0], ..plain }.is_valid());
+        let mut framed = moved;
+        framed.fit(&Bounds { min: Vec3::ZERO, max: Vec3::new(80.0, 48.0, 30.0) });
+        assert_eq!(framed.shift, [0.0; 2]);
     }
 
     /// With the eye inside a large assembly's box the near plane is tiny beside the scene. The

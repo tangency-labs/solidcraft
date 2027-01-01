@@ -1083,6 +1083,7 @@ plastic.snap_fit .position Point3
 plastic.snap_fit .thickness LengthExpr
 plastic.snap_fit .width LengthExpr
 plugin.screen .point Point3
+render.camera.focus .point Point3
 shaft_spline.insert .bore_face Point3
 shaft_spline.insert .bore_start Point3
 shaft_spline.insert .cutter_diameter LengthExpr

@@ -1445,7 +1445,8 @@ fn certify_finite_slab_fixture(scene: &ProductScene, request: &ImageRequest, gla
     }
     let camera = &request.camera;
     let eye = bounded(camera.eye() - origin)?;
-    let (right, up, back) = camera.basis();
+    let (right, up, _) = camera.basis();
+    let (_, back) = camera.shifted_rays(camera.eye());
     let height = (camera.fov * 0.5).tan();
     let horizontal = height * f64::from(request.width) / f64::from(request.height);
     if eye[2] - lo[2] < pad || g.lo[2] - eye[2] < pad || cad_geom::mesh_qualification::frustum_reaches_upper_z(right, up, back, horizontal, height) {
@@ -1610,13 +1611,14 @@ fn camera_window_aspect(
         }
     }
     let c = &request.camera;
-    let (right, up, back) = c.basis();
+    let (right, up, _) = c.basis();
+    let (eye, back) = c.shifted_rays(c.eye());
     let half_vertical = if c.fov > 0.0 { (c.fov * 0.5).tan() } else { c.half_height() };
     let half_horizontal = half_vertical * f64::from(sensor[0]) / f64::from(sensor[1]);
     if !(0.00001..=10_000.0).contains(&half_vertical) || !(0.00001..=10_000.0).contains(&half_horizontal) {
         return Err(invalid("camera projection outside experimental Render v2 limits"));
     }
-    let eye = bounded(c.eye() - c.target)?;
+    let eye = bounded(eye - c.target)?;
     let right = vec(right * half_horizontal);
     let up = vec(up * half_vertical);
     let back = vec(back);
@@ -1624,7 +1626,13 @@ fn camera_window_aspect(
         return Err(scene_error("Penumbra cannot certify all orthographic ray origins outside the optical shell"));
     }
     let mut b = Vec::new();
-    vec4(&mut b, eye, if c.fov > 0.0 { 1.0 } else { 0.0 });
+    // 2 says that `back` leans with the picture shift, as in the path tracer's uniforms.
+    let kind = match (c.fov > 0.0, c.shift == [0.0; 2]) {
+        (false, _) => 0.0,
+        (true, true) => 1.0,
+        (true, false) => 2.0,
+    };
+    vec4(&mut b, eye, kind);
     vec4(&mut b, right, 1.0); // fixed Sobol for this registered producer
     vec4(&mut b, up, o.lens.map_or(0.0, |l| l.focus_distance_mm as f32));
     vec4(&mut b, back, studio.lights.len() as f32);

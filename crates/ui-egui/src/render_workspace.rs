@@ -3909,13 +3909,26 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             })
             .unwrap_or_default();
-        let candidate = assign::candidate(app, &hits, input.mods);
+        let slot = shot::line_up::armed(app);
+        let candidate = match slot {
+            Some(slot) => shot::line_up::candidate(app, slot, &hits),
+            None => assign::candidate(app, &hits, input.mods),
+        };
         // The view moved under a still pointer: the highlight under it stays on the face
         // it was on instead of going off (#2130). It is picked again when the gesture ends.
         if !(hover_frozen && image_inside) {
             app.viewport.hover = candidate.as_ref().map(|(hit, _)| hit.clone());
         }
-        let assigning = assign::input(app, ui, &response, candidate.as_ref(), image_inside && !navigating && geometry_current);
+        if let (Some(slot), Some((_, sel))) = (slot, &candidate)
+            && response.clicked_by(egui::PointerButton::Primary)
+            && image_inside
+            && !navigating
+            && geometry_current
+        {
+            shot::line_up::pick(app, slot, sel.clone());
+        }
+        // A box waiting for a pick takes every click: none changes the selection as well.
+        let assigning = slot.is_some() || assign::input(app, ui, &response, candidate.as_ref(), image_inside && !navigating && geometry_current);
         if !assigning && image_inside && !navigating {
             assign::hover_tooltip(app, &response, candidate.as_ref());
         }

@@ -471,6 +471,10 @@ the saved setup to load. The previous Frame-only projection policy remains behin
 (width over height, 0.000001 to 1000000, default 1) and refuses a fit whose camera would be
 out of range, leaving the current camera as it was.
 
+`render.camera.align` lines the camera up with picked geometry (`mode` `face`, `level` or
+`uprights`), and the camera's `shift` `[right, up]`, each from -1 to 1 times the picture's
+height, moves the picture in the lens plane. See [the Shot editor](render-shot-scene.md).
+
 Preview drafts do not make the document dirty until saved. Unknown backend preferences
 and unsupported modes remain saved intent: the strict resolver reports the unsupported
 viewport request. **Use Integrated Preview** is an explicit draft change, never an

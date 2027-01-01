@@ -600,6 +600,8 @@ pub(crate) fn centre_host_camera(
     let room = egui_rect(region.largest_rect()?);
     let original_fov = cam.fov;
     cam.fov = fov;
+    // The model goes where the layout says, as `Camera::fit` puts it in the middle.
+    cam.shift = [0.0; 2];
     let focus = cam.target;
     let (right, up, _) = cam.basis();
     let h = f64::from(layout.viewport.height());
@@ -738,6 +740,8 @@ pub(crate) fn fit_bounds_sized(mut cam: Camera, bounds: &Aabb3, layout: &Layout,
     }
     let original_fov = cam.fov;
     cam.fov = fov;
+    // The model goes where the layout says, as `Camera::fit` puts it in the middle.
+    cam.shift = [0.0; 2];
     let (r, u, b) = cam.basis();
     let centre = bounds.center();
     let mut hx: f64 = 0.0;

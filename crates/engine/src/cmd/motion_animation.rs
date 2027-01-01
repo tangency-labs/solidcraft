@@ -464,6 +464,7 @@ fn camera_at(base: &Camera, keys: Option<&[ResolvedCameraKey]>, k: usize, n: usi
         roll: lerp(k0.cam.roll, k1.cam.roll),
         distance: lerp(k0.cam.distance, k1.cam.distance),
         fov: lerp(k0.cam.fov, k1.cam.fov),
+        shift: [0, 1].map(|axis| lerp(k0.cam.shift[axis], k1.cam.shift[axis])),
         up: k0.cam.up,
         frame: k0.cam.frame,
     }

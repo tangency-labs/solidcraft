@@ -45,7 +45,9 @@ pub(super) fn handled(id: &str) -> bool {
                 | "render.hdr.inspect"
                 | "render.settings.capture_hdr"
                 | "render.settings.apply"
+                | "render.camera.align"
                 | "render.camera.fit"
+                | "render.camera.focus"
                 | "render.camera.get"
                 | "render.camera.set"
                 | "render.quality.prepare"
@@ -446,7 +448,7 @@ fn navigate(app: &mut SolveApp, id: &str) -> Result<(), String> {
         }
         "render.settings.apply" => inspector::restore_camera(app)?,
         "render.camera.fit" => inspector::fit_subject(app)?,
-        "render.camera.get" | "render.camera.set" => focus(app, shot, None),
+        "render.camera.align" | "render.camera.focus" | "render.camera.get" | "render.camera.set" => focus(app, shot, None),
         "render.quality.prepare" => {
             focus(app, RenderSelection::Sampling, Some("quality"));
             library::review_selected_quality(app)?;

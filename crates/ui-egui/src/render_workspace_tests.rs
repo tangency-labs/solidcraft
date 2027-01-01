@@ -1,6 +1,7 @@
 use super::*;
 use crate::scenario::Harness;
 use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use egui::Color32;
 use solidcraft_engine::Session;
 
@@ -621,6 +622,186 @@ fn render_workspace_frame_opening_editor_and_presets_never_mutates_or_starts_a_j
     inspector::apply_camera_draft(&mut h.app, camera).unwrap();
     h.frames(4);
     assert_eq!(h.app.cam, camera, "opening must preserve valid FOVs outside the slider's usual editing range");
+}
+
+/// Two saved shots of an 80 x 48 x 30 mm housing, the first one open in the editor.
+fn housing_shots() -> Harness {
+    let mut h = frame_editor_fixture();
+    h.call("ui.resize", json!({"width":1800,"height":2200}));
+    h.app.run("solid.box", json!({"length":80,"width":48,"height":30,"body_name":"Housing"})).unwrap();
+    let camera = Camera { target: Vec3::new(40.0, 24.0, 15.0), distance: 220.0, fov: 0.6, roll: 0.0, ..Default::default() }
+        .looking_from(Vec3::new(0.35, -1.0, 0.6).normalized().unwrap());
+    shot::set_camera(&mut h.app, "Hero", Camera { roll: 0.3, ..camera }).unwrap();
+    h.app.run("render.settings.set", json!({"name":"Second","set":{"width":800,"height":600,"camera":camera}})).unwrap();
+    h.app.run("view.render_select", json!({"kind":"shot","id":"Hero"})).unwrap();
+    h.frames(6);
+    h
+}
+
+fn on_screen(h: &Harness, [x, y, z]: [f64; 3]) -> egui::Pos2 {
+    crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()).to_screen(Vec3::new(x, y, z)).unwrap()
+}
+
+/// Click the box `name` of the shot editor, then a point of the model in the picture.
+fn pick_into(h: &mut Harness, name: &str, at: [f64; 3]) {
+    let chip = crate::scenario::rect_of(&format!("dialog:field:{name}")).unwrap_or_else(|| panic!("no box {name}"));
+    h.step(&json!({"click":[chip.center().x,chip.center().y]})).unwrap();
+    assert!(shot::line_up::armed(&h.app).is_some(), "{name} waits for a pick");
+    let at = on_screen(h, at);
+    h.step(&json!({"click":[at.x,at.y]})).unwrap();
+    h.frames(3);
+}
+
+/// #45622: a picked edge levels the shot, a picked face is looked at squarely, the handle in the
+/// picture turns it round; each is one undo step and leaves the other shot and the model alone.
+#[test]
+fn a_shot_lines_up_with_a_face_and_an_edge_picked_in_the_picture() {
+    let mut h = housing_shots();
+    let before = h.app.session.doc.to_json();
+    let second = h.app.session.doc.render.setups["Second"].clone();
+    let (undo, camera) = (h.app.session.undo.len(), h.app.cam);
+    let (left, right) = ([0.0, 0.0, 0.0], [80.0, 0.0, 0.0]);
+
+    // Escape leaves the box and the shot as they were.
+    let chip = crate::scenario::rect_of("dialog:field:Reference").unwrap().center();
+    h.step(&json!({"click":[chip.x,chip.y]})).unwrap();
+    assert_eq!(shot::line_up::armed(&h.app), Some(shot::line_up::Slot::Reference));
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert_eq!(shot::line_up::armed(&h.app), None);
+
+    pick_into(&mut h, "Reference", [40.0, 0.0, 0.0]);
+    assert_eq!(shot::line_up::armed(&h.app), None);
+    assert!(h.app.session.selection.is_empty(), "a pick for the shot selects nothing");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.cam), (before.clone(), undo, camera), "a pick alone changes nothing");
+    assert!((on_screen(&h, left).y - on_screen(&h, right).y).abs() > 5.0);
+
+    h.step(&json!({"click":{"handle":"render:shot:line-up:level"}})).unwrap();
+    h.frames(3);
+    assert!((on_screen(&h, left).y - on_screen(&h, right).y).abs() < 0.01, "level");
+    assert!(h.app.cam.back().dist(camera.back()) < 1e-9, "only the roll changed");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.session.doc.render.setups["Hero"].camera, h.app.cam, "saved with the shot");
+
+    pick_into(&mut h, "Face", [30.0, 0.0, 15.0]);
+    h.step(&json!({"click":{"handle":"render:shot:line-up:face"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.cam.back().dist(Vec3::new(0.0, -1.0, 0.0)) < 1e-9, "squarely: {:?}", h.app.cam.back());
+    let (a, b) = (on_screen(&h, left), on_screen(&h, right));
+    assert!((a.y - b.y).abs() < 0.01 && (a.x - b.x).abs() > 50.0, "{a:?} {b:?}");
+
+    h.step(&json!({"click":{"handle":"render:shot:flip"}})).unwrap();
+    h.frames(3);
+    let (c, d) = (on_screen(&h, left), on_screen(&h, right));
+    assert!((c.y - d.y).abs() < 0.01 && (c.x - d.x) * (a.x - b.x) < 0.0, "turned round: {c:?} {d:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 3);
+
+    let saved = h.app.session.doc.render.setups["Hero"].clone();
+    let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    assert_eq!(reopened.render.setups["Hero"], saved);
+    assert_eq!(h.app.session.doc.render.setups["Second"], second);
+    h.app.run("view.render_select", json!({"kind":"shot","id":"Second"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.render.setups["Hero"], saved, "switching shots saves nothing");
+    for _ in 0..3 {
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
+/// #45622: with a corner edge kept upright, the picture shifts without tipping the camera, and
+/// each adjustment has a reset. A reference that points at the camera leaves the shot alone.
+#[test]
+fn a_shot_keeps_uprights_while_its_picture_shifts_and_refuses_a_reference_seen_as_a_point() {
+    let mut h = housing_shots();
+    pick_into(&mut h, "Reference", [80.0, 0.0, 15.0]);
+    h.step(&json!({"click":{"handle":"render:shot:line-up:uprights"}})).unwrap();
+    h.frames(3);
+    let camera = h.app.cam;
+    for shift in [[0.0; 2], [0.0, 0.2], [-0.1, 0.3]] {
+        shot::set_camera(&mut h.app, "Hero", Camera { shift, ..camera }).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.cam.eye(), camera.eye());
+        for x in [0.0, 80.0] {
+            let (foot, head) = (on_screen(&h, [x, 0.0, 0.0]), on_screen(&h, [x, 0.0, 30.0]));
+            assert!((foot.x - head.x).abs() < 0.01 && foot.y > head.y, "upright at {x}: {foot:?} {head:?}");
+        }
+        let hit = on_screen(&h, [40.0, 0.0, 15.0]);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let on = crate::viewport::pick(&h.app, &proj, hit);
+        let Some(crate::viewport::Hit::Face { point, .. }) = on.first() else { panic!("{on:?}") };
+        assert!(point.dist(Vec3::new(40.0, 0.0, 15.0)) < 0.05, "a shifted picture is picked where it is drawn: {point:?}");
+    }
+    h.step(&json!({"click":{"handle":"render:shot:reset-shift"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.cam, camera);
+    h.app.cam = Camera { shift: [0.2, -0.4], ..camera };
+    inspector::fit_subject(&mut h.app).unwrap();
+    h.settle();
+    assert_eq!(h.app.cam.shift, [0.0; 2], "framing the subject puts it in the middle");
+    shot::set_camera(&mut h.app, "Hero", Camera { roll: 0.4, ..camera }).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"render:shot:reset-roll"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.cam.roll, 0.0);
+
+    // Square to the front in parallel projection, an edge running away from the camera is a point.
+    let square = Camera { fov: 0.0, roll: 0.0, ..camera.looking_from(Vec3::new(0.0, -1.0, 0.0)) };
+    shot::set_camera(&mut h.app, "Hero", square).unwrap();
+    h.frames(3);
+    let away = Camera { roll: 0.0, ..camera.looking_from(Vec3::new(0.35, -1.0, 0.6).normalized().unwrap()) };
+    shot::set_camera(&mut h.app, "Hero", away).unwrap();
+    h.frames(3);
+    pick_into(&mut h, "Reference", [80.0, 24.0, 30.0]);
+    shot::set_camera(&mut h.app, "Hero", square).unwrap();
+    h.frames(3);
+    let before = h.app.session.doc.to_json();
+    for mode in ["level", "uprights"] {
+        h.step(&json!({"click":{"handle":format!("render:shot:line-up:{mode}")}})).unwrap();
+        h.frames(2);
+        assert_eq!((h.app.session.doc.to_json(), h.app.cam), (before.clone(), square), "{mode}");
+        assert!(h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("points straight at the camera")), "{:?}", h.app.status);
+    }
+}
+
+/// #45622: the focus is picked on the product: the depth along the line of sight, with the
+/// camera where it was, and shown in the design's unit.
+#[test]
+fn a_shot_focuses_on_a_corner_picked_in_the_picture() {
+    use solidcraft_engine::doc::render_settings::RenderJob;
+    let mut h = housing_shots();
+    shot::edit_settings(&mut h.app, "Hero", json!({"job":{"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":8,"seed":81}}}}))
+        .unwrap();
+    h.app.render_workspace.view.name = "Hero".into();
+    setups::load(&mut h.app);
+    h.frames(4);
+    let (camera, undo) = (h.app.cam, h.app.session.undo.len());
+    let corner = Vec3::new(80.0, 0.0, 30.0);
+    pick_into(&mut h, "Focus on", [corner.x, corner.y, corner.z]);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.cam, camera, "the camera stays");
+    let saved = &h.app.session.doc.render.setups["Hero"];
+    let Some(RenderJob::CpuRaytrace { options, .. }) = &saved.job else { panic!("the method stays") };
+    let depth = (camera.eye() - corner).dot(camera.back());
+    assert!((options.lens.unwrap().focus_distance_mm - depth).abs() < 1e-9, "{:?} {depth}", options.lens);
+    assert!(crate::scenario::rect_of("dialog:length:Focus distance").is_some(), "a length, in the design's unit");
+    // With the picture moved, a click takes what is drawn under it, and the depth stays.
+    let moved = Camera { shift: [0.1, -0.18], ..camera };
+    shot::set_camera(&mut h.app, "Hero", moved).unwrap();
+    h.frames(3);
+    for at in [[0.0, 0.0, 15.0], [80.0, 0.0, 30.0]] {
+        pick_into(&mut h, "Focus on", at);
+        assert_eq!(h.app.cam, moved);
+        let Some(RenderJob::CpuRaytrace { options, .. }) = &h.app.session.doc.render.setups["Hero"].job else { panic!("the method stays") };
+        let depth = (camera.eye() - Vec3::from(at)).dot(camera.back());
+        assert!((options.lens.unwrap().focus_distance_mm - depth).abs() < 0.2, "{at:?}: {:?} {depth}", options.lens);
+    }
+    // Parallel projection has no focus: the box waits for nothing.
+    shot::set_lens(&mut h.app, "Hero", None).unwrap();
+    shot::set_camera(&mut h.app, "Hero", Camera { fov: 0.0, ..camera }).unwrap();
+    h.frames(3);
+    let chip = crate::scenario::rect_of("dialog:field:Focus on").unwrap().center();
+    h.step(&json!({"click":[chip.x,chip.y]})).unwrap();
+    assert_eq!(shot::line_up::armed(&h.app), None);
 }
 
 #[test]

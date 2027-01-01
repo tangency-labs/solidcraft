@@ -161,7 +161,9 @@ impl Lens {
     pub fn volume(cam: &solidcraft_viewport::Camera, aspect: f64) -> ViewVolume {
         let (right, up, back) = cam.basis();
         let half_height = if cam.fov > 0.0 { None } else { Some(cam.half_height()) };
-        ViewVolume::of_picture(cam.eye(), [right, up, back], cam.fov, half_height, aspect)
+        // A picture moved in the lens plane shows more to one side; the volume stays in the middle.
+        let [x, y] = cam.shift.map(|share| 2.0 * share.abs());
+        ViewVolume::of_picture(cam.eye(), [right, up, back], cam.fov, half_height, aspect).widened([1.0 + x / aspect, 1.0 + y])
     }
 
     /// The space a picture painted over `paint` shows of `cam`'s view framed in `frame`, which it may

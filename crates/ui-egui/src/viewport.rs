@@ -8304,11 +8304,13 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::render_workspace::active(app).hash(&mut h);
+    crate::render_workspace::shot::line_up::picks_edges(app).hash(&mut h);
     pos.x.to_bits().hash(&mut h);
     pos.y.to_bits().hash(&mut h);
     for v in [app.cam.yaw, app.cam.pitch, app.cam.roll, app.cam.distance, app.cam.target.x, app.cam.target.y, app.cam.target.z] {
         v.to_bits().hash(&mut h);
     }
+    app.cam.shift.map(f64::to_bits).hash(&mut h);
     app.session.uid.hash(&mut h);
     app.session.revision.hash(&mut h);
     app.preview.key.hash(&mut h);
@@ -9333,7 +9335,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     if bestf.is_none() {
         bestf = bestd;
     }
-    if crate::render_workspace::active(app) {
+    if crate::render_workspace::active(app) && !crate::render_workspace::shot::line_up::picks_edges(app) {
         return Some(if all { faces.sorted().into_iter().map(|(_, hit)| hit).collect() } else { bestf.into_iter().map(|(_, hit)| hit).collect() });
     }
     // The cut cap, where a plane crosses a body, found independently of the faces: a face within
@@ -12297,6 +12299,9 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     // not lit in the model's draw (`hovered_in_model`).
     app.session.analysis.is_some().hash(&mut h);
     crate::render_workspace::assign::preview_key(app).hash(&mut h);
+    for item in crate::render_workspace::shot::line_up::lit(app) {
+        hash_sel(&item, &mut h);
+    }
     crate::selection_mode::picks(app).hash(&mut h);
     crate::render_workspace::active(app).hash(&mut h);
     (app.session.sketching_view, crate::sketch_view::active_sketch(app)).hash(&mut h);
@@ -27423,6 +27428,7 @@ mod tests {
             up: Default::default(),
             // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
             frame: None,
+            shift: [0.0; 2],
         };
         h.frames(3);
         let at = face_pixel(&h);
@@ -27470,7 +27476,17 @@ mod tests {
         h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 400, "width": 400, "height": 200, "corner": [-200,-200,-100]}}));
         h.app.set_origin_shown(false);
         // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
-        h.app.cam = Camera { target: Vec3::ZERO, yaw: 0.3, pitch: 0.15, roll: 0.0, distance: 700.0, fov: 0.0, up: Default::default(), frame: None };
+        h.app.cam = Camera {
+            target: Vec3::ZERO,
+            yaw: 0.3,
+            pitch: 0.15,
+            roll: 0.0,
+            distance: 700.0,
+            fov: 0.0,
+            up: Default::default(),
+            frame: None,
+            shift: [0.0; 2],
+        };
         h.frames(3);
         // A low orbit through the box centre crosses side faces without
         // tracking a point on the top face as the camera turns.
@@ -27615,6 +27631,7 @@ mod tests {
             up: Default::default(),
             // Test change: Camera gained `frame` (the design's own orientation, #6455); None is the camera as before.
             frame: None,
+            shift: [0.0; 2],
         };
         h.frames(3);
         h

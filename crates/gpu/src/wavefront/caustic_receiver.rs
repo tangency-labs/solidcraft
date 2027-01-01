@@ -46,6 +46,7 @@ fn adaptive_pilot_camera(step: u32) -> Option<solidcraft_viewport::Camera> {
         fov: 0.65,
         up: solidcraft_viewport::UpAxis::Z,
         frame: None,
+        shift: [0.0; 2],
     })
 }
 

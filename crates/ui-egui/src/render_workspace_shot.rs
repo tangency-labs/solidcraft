@@ -1,4 +1,7 @@
 //! Standalone Shot editor and transient frame composition. Commands own every edit.
+#[path = "render_workspace_shot_line_up.rs"]
+pub(crate) mod line_up;
+
 use super::{RenderSelection, Stage, inspector};
 use crate::{SolveApp, ui_kit};
 use cad_geom::det::DetMath;
@@ -13,6 +16,7 @@ pub(crate) struct Frame {
     pub(super) guides: ui_kit::FrameGuides,
     name: Option<(String, String)>,
     exposure: Option<(String, f64, f64)>,
+    pub(crate) line_up: line_up::State,
 }
 
 pub(crate) fn apply_frame(app: &mut SolveApp, request: &Value) {
@@ -370,6 +374,7 @@ fn camera(app: &mut SolveApp, ui: &mut egui::Ui, shot: &str) {
     if crate::viewport::selection_bounds(app).is_none() {
         ui_kit::text(ui, tr!(app, "render.shot_selection_reason"), ui_kit::Text::Note("render.shot_selection_reason"));
     }
+    line_up::camera_rows(app, ui, shot);
 }
 
 pub(super) fn look_at_selection(app: &mut SolveApp, shot: &str) -> Result<(), String> {
@@ -433,8 +438,16 @@ pub(super) fn set_lens(app: &mut SolveApp, shot: &str, lens: Option<solidcraft_e
     Ok(())
 }
 
-fn lens(app: &mut SolveApp, ui: &mut egui::Ui, shot: &str, saved: &RenderSetup) {
+/// What a shot's method can do with a lens, and the lens it has now.
+struct LensState {
+    supported: bool,
+    sampling: bool,
+    lens: Option<solidcraft_engine::render::job::ThinLens>,
+}
+
+fn lens_state(app: &SolveApp, shot: &str) -> Option<LensState> {
     use solidcraft_engine::doc::render_settings::RenderJob;
+    let saved = app.session.doc.render.setups.get(shot)?;
     // A fresh native CPU default is transient until the first numerical edit.
     // Read its visible method here; opening Frame must not write that job to Studio.
     let current = if app.render_workspace.view.name == shot {
@@ -447,6 +460,11 @@ fn lens(app: &mut SolveApp, ui: &mut egui::Ui, shot: &str, saved: &RenderSetup) 
         Some(RenderJob::GpuPath { options, .. }) => (true, true, options.lens),
         _ => (false, false, None),
     };
+    Some(LensState { supported, sampling, lens })
+}
+
+fn lens(app: &mut SolveApp, ui: &mut egui::Ui, shot: &str, saved: &RenderSetup) {
+    let Some(LensState { supported, sampling, lens }) = lens_state(app, shot) else { return };
     let mut on = lens.is_some();
     let mut value = lens.unwrap_or(app.render_workspace.view.studio.lens);
     let perspective = saved.camera.fov > 0.0 && app.cam.fov > 0.0;
@@ -459,14 +477,15 @@ fn lens(app: &mut SolveApp, ui: &mut egui::Ui, shot: &str, saved: &RenderSetup) 
         changed |= response.changed();
     });
     ui.add_enabled_ui(on && compatible, |ui| {
-        changed |=
-            ui_kit::row(ui, tr!(app, "render.shot_aperture"), |ui| ui_kit::number_field(ui, &mut value.aperture_radius_mm, 0.0..=1e7, 0.1, " mm"))
-                .changed();
-        changed |= ui_kit::row(ui, tr!(app, "render.shot_focus_distance"), |ui| {
-            ui_kit::number_field(ui, &mut value.focus_distance_mm, 1e-6..=1e9, 1.0, " mm")
-        })
-        .changed();
+        for (label, length, range, speed) in [
+            ("render.shot_aperture", &mut value.aperture_radius_mm, 0.0..=1e7, 0.1),
+            ("render.shot_focus_distance", &mut value.focus_distance_mm, 1e-6..=1e9, 1.0),
+        ] {
+            let (units, decimals) = (&app.session.doc.units, app.preferences.length_decimals);
+            changed |= ui_kit::row(ui, app.tr_by_id(label), |ui| ui_kit::bounded_length_field(ui, length, units, decimals, range, speed)).changed();
+        }
     });
+    line_up::focus_row(app, ui, compatible);
     let reason = if !supported {
         Some("render.shot_lens_raytrace_reason")
     } else if !sampling {
@@ -580,7 +599,18 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     } else {
         tr!(app, "render.stage_orthographic").to_string()
     };
+    let shot = selected(app).map(str::to_owned);
+    let focus = shot.and_then(|shot| lens_state(app, &shot)).filter(|state| state.sampling && app.cam.fov > 0.0).and_then(|state| state.lens);
+    let focus = focus.map(|lens| lens.focus_distance_mm);
+    let lens = match focus {
+        Some(mm) => {
+            let distance = crate::prefs::format_length(mm, &app.session.doc.units, app.preferences.length_decimals);
+            format!("{lens} · {}", tr!("render.line_up_focus", distance = &distance))
+        }
+        None => lens,
+    };
     frame_chips(ui, app.viewport.layout.as_ref(), frame, &label, &lens);
+    line_up::overlay(app, ui, frame, focus);
 }
 
 pub(super) fn frame_chips(ui: &mut egui::Ui, layout: Option<&crate::viewport_layout::Layout>, frame: Rect, label: &str, lens: &str) {

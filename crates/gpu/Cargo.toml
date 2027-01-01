@@ -41,7 +41,8 @@ solidcraft-render = { workspace = true, features = ["test-support"] }
 solidcraft-kernel = { workspace = true, features = ["solidcore"] }
 # Headless pictures of real designs (capture tests), built by the real kernel, solidcore, as in the
 # apps.
-solidcraft-engine = { workspace = true, features = ["bundled-render-library"] }
+# The CPU rays are what the GPU renderers' camera is compared with.
+solidcraft-engine = { workspace = true, features = ["bundled-render-library", "raytrace-cpu"] }
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 solidcraft-io = { workspace = true }
 serde_json = { workspace = true }

@@ -15,7 +15,9 @@ until the user adopts progressive sampling in Sampling.
 
 Use a perspective camera in `settings.camera` or the current view. Focus distance
 is measured from the eye along the forward axis, to a plane perpendicular to that
-axis. It is not distance along each ray. Aperture is the physical radius in mm,
+axis. It is not distance along each ray: a point 120 mm deep and 50 mm aside focuses at 120,
+though it is 130 mm from the eye. `render.camera.focus` gives the distance for a picked face,
+edge or corner, or for a point. A camera with a picture `shift` keeps the same focus plane. Aperture is the physical radius in mm,
 not an f-number. Units follow the scene; a radius of 0.5 mm is small for a room and
 large for a 3 mm object. Saved CPU and GPU jobs both use `job.options.lens`;
 the setup camera remains their single saved camera authority. The CPU runtime

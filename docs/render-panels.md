@@ -243,10 +243,13 @@ Approved by the owner. Each changes something the earlier design said, or a defa
 
 - Projection: Perspective | Orthographic · Field of view · Distance (× subject size or mm)
 - Target X Y Z · Yaw · Pitch · Roll · Frame subject · Look at selection
+- Shift right · Shift up (share of the picture's height) · Reset shift · Reset roll
+- Face · Reference (picked in the picture) · Reference runs Across | Up
+- Look squarely · Level only · Keep uprights straight · Turn the reference round (on its arrow in the picture)
 
 **Lens  (GPU)**
 
-- Depth of field: enable · aperture radius · focus distance (needs perspective)
+- Depth of field: enable · aperture radius · focus distance · Focus on (picked in the picture; needs perspective)
 
 **Exposure**
 

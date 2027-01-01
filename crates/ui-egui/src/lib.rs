@@ -5835,6 +5835,7 @@ impl SolveApp {
             v.extend(d.highlighted(&self.session));
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
+        v.extend(render_workspace::shot::line_up::lit(self));
         v.extend(agent_chat::model_changes_targets(self));
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_tools::highlighted(self));

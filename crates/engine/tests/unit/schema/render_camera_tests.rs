@@ -1,7 +1,10 @@
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{ApplyParams, CameraApplied, CameraFitted, CameraInfo, CameraSet, FitParams, GetParams, SetParams};
+use super::{
+    AlignParams, ApplyParams, CameraAligned, CameraApplied, CameraFitted, CameraInfo, CameraSet, FitParams, FocusFound, FocusParams, GetParams,
+    SetParams,
+};
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -29,6 +32,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<GetParams>(), &[]);
     assert_keys(input_schema_for::<FitParams>(), &["aspect"]);
     assert_keys(input_schema_for::<ApplyParams>(), &["name"]);
+    assert_keys(input_schema_for::<AlignParams>(), &["across", "flip", "items", "mode"]);
+    assert_keys(input_schema_for::<FocusParams>(), &["items", "point"]);
 }
 
 /// #12288: calls that fail today get the same message in strict. (Inspect Render Camera fails
@@ -55,6 +60,9 @@ fn strict_keeps_todays_errors() {
         ("fov", json!(-1)),
         ("fov", json!(4)),
         ("target", json!([1e10, 0, 0])),
+        ("shift", json!([0, 2])),
+        ("shift", json!([0])),
+        ("shift", json!("up")),
     ] {
         cases.push(("render.camera.set", json!({"camera": camera_with(key, Some(value))})));
     }
@@ -106,6 +114,12 @@ fn the_camera_and_aspect_schemas_take_what_the_handlers_take() {
         ("target", json!([1_000_000_001.0, 0, 0])),
         ("target", json!([0, 0, 0, 0])),
         ("target", json!("origin")),
+        ("shift", json!([0, 0])),
+        ("shift", json!([-1, 1])),
+        ("shift", json!([0.25, 1.01])),
+        ("shift", json!([0.1])),
+        ("shift", json!([0, 0, 0])),
+        ("shift", json!(null)),
     ] {
         calls.push(json!({"camera": camera_with(key, Some(value))}));
     }
@@ -147,9 +161,9 @@ fn the_camera_and_aspect_schemas_take_what_the_handlers_take() {
     }
 }
 
-/// #12288: the four commands reply as their output schemas say, in Warn without warnings:
+/// #12288: the commands reply as their output schemas say, in Warn without warnings:
 /// Inspect before and after a camera is set, Frame with nothing to frame and then a box (wide
-/// and tall), Set, and Apply of a saved setup's camera. The handlers already refuse an unknown
+/// and tall), Set, Apply of a saved setup's camera, and Align and Focus (#45622). The handlers already refuse an unknown
 /// key, so a misspelt one fails in every mode; strict says so in the check's words.
 #[test]
 fn render_camera_commands_reply_with_their_schemas() {
@@ -181,6 +195,14 @@ fn render_camera_commands_reply_with_their_schemas() {
     let mut applied = saved.clone();
     applied["frame"] = Value::Null;
     assert_eq!((&r["name"], &r["camera"]), (&json!("Studio"), &applied), "{r}");
+    s.execute("render.camera.set", &json!({"camera": camera_with("fov", Some(json!(0.6)))})).unwrap_or_else(|e| panic!("{e}"));
+    let plane = json!({"type": "plane", "name": "XY"});
+    let r = run(&mut s, "render.camera.align", json!({"mode": "face", "items": [plane]}), output_schema_for::<CameraAligned>());
+    assert_eq!(r["reference"], Value::Null, "{r}");
+    let axis = json!({"type": "axis", "name": "X"});
+    let r = run(&mut s, "render.camera.align", json!({"mode": "level", "items": [axis], "across": "up"}), output_schema_for::<CameraAligned>());
+    assert_eq!(r["reference"]["direction"], json!([1.0, 0.0, 0.0]), "{r}");
+    run(&mut s, "render.camera.focus", json!({"point": [1, 2, 3]}), output_schema_for::<FocusFound>());
     // A picture far taller than wide moves the camera back beyond what a given camera may be:
     // the reply still matches its schema, which has no size bounds, and the input schema
     // refuses that camera, as Set Render Camera does.

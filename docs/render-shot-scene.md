@@ -21,7 +21,28 @@ Camera; Lens (GPU); Exposure; Frame. Camera contains projection, FOV, distance i
 subject-size units, target XYZ, yaw/pitch/roll, Frame subject and Look at selection.
 Camera controls save through render.settings.set and apply through render.camera.set;
 navigation alone leaves the camera changed banner until Update shot or Revert.
+
+The camera can be lined up with the product. Click **Face** or **Reference**, then the model in
+the picture: a flat face to look squarely at, and a straight edge, a round face for its axis or
+two corners as the reference. Esc leaves the box. A pick alone changes nothing. **Look
+squarely** turns the camera square to the face, with the reference running across or up the
+picture. **Level only** keeps the line of sight and changes the roll. **Keep uprights straight**
+turns the camera about its target until the line of sight is square to the reference, which then
+runs up the picture, so edges along it stay parallel in perspective too. An arrow in the picture
+shows the way the reference runs; the button at its tip turns it round. A reference that points
+straight at the camera is refused and the shot stays as it was. Each step is one undo step. The
+picks are kept while the shot and the model stay and are saved nowhere.
+
+**Shift right** and **Shift up** move the picture in the lens plane without moving or tipping
+the camera, as a share of the picture's height (up to 100 % either way). The shift is saved with
+the shot's camera and is the same in the preview, in picking and in every renderer. A shot saved
+without one opens with none, and Frame subject clears it.
 Remove always uses the shared confirmation and checks for stale document state.
+
+**Focus on** in Lens takes a face, an edge or a corner clicked in the picture and sets the focus
+distance to its depth along the line of sight; the camera stays where it is. With depth of field
+on, a line shows where the focus plane cuts the box around the product, and the lens chip shows
+the distance. Aperture and focus distance are in the design's unit.
 
 Lens values are saved to the selected shot's GPU job while retaining its other
 options. Depth of field needs GPU path tracing and perspective; aperture and focus

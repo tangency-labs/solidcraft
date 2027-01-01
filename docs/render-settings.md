@@ -141,7 +141,7 @@ and full emitter sampling remain the image renderer's responsibility.
 |---|---|---|
 | `backend` | `builtin` | Valid R1 backend ID, at most 64 ASCII bytes; unavailable IDs survive reopen |
 | `mode` | `preview` | R1 `preview` / `final` mode; availability checked by a future render request |
-| `camera` | Existing `Camera::default()` | Snapshot of target, yaw, pitch, roll, distance, fov and up; mm/radians, existing Z-up default |
+| `camera` | Existing `Camera::default()` | Snapshot of target, yaw, pitch, roll, distance, fov, up and picture shift (absent for none); mm/radians, existing Z-up default |
 | `width`, `height` | 1024, 768 | Selected final output size. Legacy/raster: sides at most 4096 and 4,194,304 pixels. Typed GPU: sides at most 8192 and 33,554,432 pixels. Typed CPU: selected resource profile plus output-feature limits; X2 charges the internal grid separately. |
 | `format` | `png` | R1 output format (`png` / `exr`); saving EXR does not add an encoder |
 | `exposure_ev` | 0 | One exposure authority: raster requires 0; CPU raytrace accepts -16 through 16; GPU path accepts -32 through 32. Legacy setups retain -32 through 32. |

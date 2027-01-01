@@ -90,9 +90,9 @@ fn same_moves(a: &BTreeMap<u64, solidcraft_doc::Mat>, b: &BTreeMap<u64, solidcra
 }
 fn camera_bits(
     camera: Option<solidcraft_viewport::Camera>,
-) -> Option<(solidcraft_viewport::UpAxis, Option<solidcraft_viewport::ViewFrame>, [u64; 8])> {
-    camera.map(|solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame }| {
-        (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
+) -> Option<(solidcraft_viewport::UpAxis, Option<solidcraft_viewport::ViewFrame>, [u64; 10])> {
+    camera.map(|solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame, shift }| {
+        (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov, shift[0], shift[1]].map(f64::to_bits))
     })
 }
 fn current(source: &Session, session: &Session) -> bool {

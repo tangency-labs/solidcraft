@@ -46,7 +46,7 @@ fn guide_look(t:Triangle,hit:Hit,direction:vec3<f32>,position:vec3<f32>,travel:f
 fn guide_sharp(t:Triangle,look:GuideLook)->bool {
     return (look.metallic>0.5 && look.roughness<0.25) || (t.coat.x>0.0 && t.coat.y<0.05);
 }
-fn guide_depth(position:vec3<f32>)->f32 {return dot(position-u.eye.xyz,-u.back.xyz);}
+fn guide_depth(position:vec3<f32>)->f32 {return dot(position-u.eye.xyz,-line_of_sight_back());}
 fn guide_footprint(depth:f32)->f32 {
     var footprint=2.0*length(u.up.xyz)/f32(u.image.y);
     if u.eye.w>0.5 {footprint*=max(depth,0.0)/u.back.w;}

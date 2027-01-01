@@ -487,6 +487,10 @@ mod print_face;
 mod remove_history;
 mod render;
 pub(crate) use render::PreparedCapture;
+pub use render::line_up::{
+    Reference as ShotReference, faces as shot_faces, focus_plane, reference as shot_reference, reference_ends as shot_reference_ends,
+    seen as shot_reference_seen,
+};
 pub(crate) use render::prepare_capture_with_metadata;
 pub(crate) use render::read_render_request;
 pub(crate) use render::render_cancel_params;

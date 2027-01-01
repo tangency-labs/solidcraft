@@ -1237,6 +1237,11 @@ fn direct_light(t: Triangle, position: vec3<f32>, physical: PrecisePoint, o: vec
     return result;
 }
 struct CameraRay { origin: vec3<f32>, direction: vec3<f32> };
+// From the picture towards the eye. `u.back` leans with a picture shift (eye.w 2), so that the
+// pinhole and focal rays below need no term of their own; the axes stay square.
+fn line_of_sight_back() -> vec3<f32> {
+    return select(u.back.xyz,cross(unit(u.right.xyz),unit(u.up.xyz)),u.eye.w>1.5);
+}
 // The lens lies in the eye plane. A uniform-area disk (r=sqrt(u), phi=2pi*v)
 // aims at the pinhole ray's intersection with the axial focus plane.
 fn primary_ray(uv: vec2<f32>, lens_sample: vec2<f32>) -> CameraRay {

@@ -3591,6 +3591,8 @@ pub fn camera_of(v: &solidcraft_doc::NamedView) -> solidcraft_viewport::Camera {
         roll: v.roll,
         up: v.up,
         frame: v.frame,
+        // A named view holds no moved picture.
+        shift: [0.0; 2],
     }
 }
 

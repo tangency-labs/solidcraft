@@ -68,8 +68,17 @@ fn fixture_with(snap: bool, cloud: PointCloud) -> (Harness, Proj, egui::Pos2) {
     }}}))
     .unwrap();
     h.app.session.doc_mut().point_clouds.push(cloud);
-    h.app.cam =
-        Camera { target: Vec3::new(10.0, 1.0, 8.0), yaw: 0.4, pitch: 0.9, roll: 0.0, distance: 100.0, fov: 0.0, up: Default::default(), frame: None };
+    h.app.cam = Camera {
+        target: Vec3::new(10.0, 1.0, 8.0),
+        yaw: 0.4,
+        pitch: 0.9,
+        roll: 0.0,
+        distance: 100.0,
+        fov: 0.0,
+        up: Default::default(),
+        frame: None,
+        shift: [0.0; 2],
+    };
     let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 600.0));
     let cam = h.app.cam;
     let proj = Proj { cam, vp: cam.view_proj(960.0 / 600.0, crate::viewport::scene_radius(&h.app)), rect, bounds: None };

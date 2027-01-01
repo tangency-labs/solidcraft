@@ -125,7 +125,7 @@ fn texture_camera_direction_delta(direction:vec3<f32>,delta:vec3<f32>)->vec3<f32
     // Fixed-lens focus_scale/length(q) equals forward cosine / camera distance.
     // Divide the pixel delta first to avoid a large intermediate reciprocal.
     let scaled=delta/u.back.w;
-    return (scaled-direction*dot(direction,scaled))*dot(direction,-unit(u.back.xyz));
+    return (scaled-direction*dot(direction,scaled))*dot(direction,-unit(line_of_sight_back()));
 }
 fn texture_world_gradients(record:u32,dx:vec3<f32>,dy:vec3<f32>)->TextureGradients {
     let inverse_u=texture_vector(record+4u);let inverse_v=texture_vector(record+8u);

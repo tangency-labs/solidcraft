@@ -54,7 +54,7 @@ mod native {
         document: Weak<solidcraft_engine::doc::Document>,
         model: Weak<solidcraft_engine::doc::ModelState>,
         revision: u64,
-        camera: (solidcraft_viewport::UpAxis, [u64; 8]),
+        camera: (solidcraft_viewport::UpAxis, [u64; 10]),
         moves: BTreeMap<u64, solidcraft_engine::doc::Mat>,
         exploded: BTreeMap<u64, solidcraft_engine::doc::Mat>,
         visibility: Value,
@@ -62,9 +62,9 @@ mod native {
         visual: Value,
         lights: solidcraft_engine::schema::render_lights::Visibility,
     }
-    fn camera(app: &SolveApp) -> (solidcraft_viewport::UpAxis, [u64; 8]) {
+    fn camera(app: &SolveApp) -> (solidcraft_viewport::UpAxis, [u64; 10]) {
         let c = app.cam;
-        (c.up, [c.target.x, c.target.y, c.target.z, c.yaw, c.pitch, c.roll, c.distance, c.fov].map(f64::to_bits))
+        (c.up, [c.target.x, c.target.y, c.target.z, c.yaw, c.pitch, c.roll, c.distance, c.fov, c.shift[0], c.shift[1]].map(f64::to_bits))
     }
     fn same_moves(a: &BTreeMap<u64, solidcraft_engine::doc::Mat>, b: &BTreeMap<u64, solidcraft_engine::doc::Mat>) -> bool {
         a.len() == b.len()
@@ -645,8 +645,8 @@ mod native {
         impl Source {
             fn context(s: &solidcraft_engine::Session) -> Value {
                 let cam = |c: solidcraft_viewport::Camera| {
-                    let solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame } = c;
-                    (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
+                    let solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame, shift } = c;
+                    (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov, shift[0], shift[1]].map(f64::to_bits))
                 };
                 json!({"visibility":s.visibility,"sketch":s.active_sketch,"feature_sketch":s.feature_edit_sketch,
                     "component":s.active_component,"occurrence":s.active_occurrence_path,
