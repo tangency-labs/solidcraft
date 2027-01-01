@@ -305,7 +305,11 @@ solidcraft-cli mcp --allow-path ~/designs --allow-path ~/exports   # only these,
 
 `--allow-any-path` lifts the limit again when `--allow-path` is given too, and changes nothing
 otherwise. `--require-allow-path` makes the server refuse to start when no `--allow-path` is given
-or none of the folders named can be used. stderr says at start-up which of the two applies.
+or none of the folders named can be used, so take it out as well when you remove the last
+`--allow-path`. stderr says at start-up which of the two applies.
+
+A design saved in the system's temporary folder is saved, with a note that the system may delete it
+there.
 
 SolidCraft writes these files itself, so a sandbox that the AI app puts around the agent's own commands
 does not limit where its SolidCraft tools save. `--allow-path` does.

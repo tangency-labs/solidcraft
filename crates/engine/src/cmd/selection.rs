@@ -2,6 +2,7 @@
 //! script needs to act on it, without changing the design, the selection or the undo history.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use cad_values::{Vec2, Vec3};
 use serde_json::{Map, Value, json};
@@ -59,60 +60,136 @@ fn selection_get(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// An edge pick as `follow_edge_picks` knows it again: body, number and point.
-type EdgeKey = (String, usize, [u64; 3]);
+/// A face or edge pick as `follow_picks` knows it again: whether a face, body, number and point.
+type ShapeKey = (bool, String, usize, [u64; 3]);
 
-fn edge_key(body: &str, index: usize, point: Vec3) -> EdgeKey {
-    (body.to_string(), index, [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()])
+fn shape_pick(sel: &mut Sel) -> Option<(bool, &str, &mut usize, &mut Vec3)> {
+    match sel {
+        Sel::Face { body, index, point } => Some((true, body, index, point)),
+        Sel::Edge { body, index, point } => Some((false, body, index, point)),
+        _ => None,
+    }
 }
 
-/// The selected edges as they are now, for [`follow_edge_picks`].
-pub(crate) fn edge_picks(s: &Session) -> HashSet<EdgeKey> {
-    s.selection.iter().filter_map(|x| if let Sel::Edge { body, index, point } = x { Some(edge_key(body, *index, *point)) } else { None }).collect()
+fn shape_key(face: bool, body: &str, index: usize, point: Vec3) -> ShapeKey {
+    (face, body.to_string(), index, [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()])
 }
 
-/// A command changed the model from `before`: an edge's number is its place among its body's
-/// edges, so each edge of `picked` still selected takes the number its name has now, and a point
-/// on that edge where its old point is off it. One whose edge is gone, or whose name several edges
-/// have, is left as it was. A pick the command itself set is not in `picked`.
-pub(crate) fn follow_edge_picks(s: &mut Session, before: &solidcraft_doc::ModelState, picked: &HashSet<EdgeKey>) {
-    let Ok(after) = s.world_state() else { return };
-    // Each changed body's edge names before and after, and its edges' lines now, worked out once.
-    let mut bodies: BTreeMap<String, Option<(Vec<String>, Vec<String>, Vec<Vec<Vec3>>)>> = BTreeMap::new();
-    for sel in &mut s.selection {
-        let Sel::Edge { body, index, point } = sel else { continue };
-        if !picked.contains(&edge_key(body, *index, *point)) {
-            continue;
+/// The selected faces and edges as they are now, for [`follow_picks`].
+pub(crate) fn shape_picks(s: &Session) -> HashSet<ShapeKey> {
+    s.selection
+        .iter()
+        .filter_map(|x| match x {
+            Sel::Face { body, index, point } => Some(shape_key(true, body, *index, *point)),
+            Sel::Edge { body, index, point } => Some(shape_key(false, body, *index, *point)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A changed body's face or edge names before and after a command, and what its edges are now,
+/// each worked out once for all its picks.
+struct Renamed {
+    old: Arc<Vec<String>>,
+    new: Arc<Vec<String>>,
+    /// The edges' lines as drawn; none for faces.
+    lines: Vec<Vec<Vec3>>,
+    /// The edges measured, only once a pick is off its edge.
+    edges: Option<Vec<solidcraft_kernel::EdgeInfo>>,
+}
+
+/// Whether two face names are pieces of one face: they differ only in their `#[…]` parts, which a
+/// split adds or rewrites. A copy's suffix and a piece's number stay part of the name.
+fn pieces_of_one_face(a: &str, b: &str) -> bool {
+    fn whole(name: &str) -> String {
+        let mut out = String::new();
+        // How deep in `#[…]` parts, which may hold brackets of their own.
+        let mut depth = 0usize;
+        let mut chars = name.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '#' if chars.peek() == Some(&'[') => {
+                    chars.next();
+                    depth += 1;
+                }
+                '[' if depth > 0 => depth += 1,
+                ']' if depth > 0 => depth -= 1,
+                _ if depth == 0 => out.push(c),
+                _ => {}
+            }
         }
-        let known = bodies.entry(body.clone()).or_insert_with(|| {
+        out
+    }
+    whole(a) == whole(b)
+}
+
+/// A command changed the model from `before`: a face's or edge's number is its place among its
+/// body's, so each one of `picked` still selected takes the number its name has now, and a point
+/// on it where its old point is off it. A pick of one that is gone is deselected, so that nothing
+/// acts on whatever took its number. One whose name several faces or edges have, or whose body is
+/// gone, is left as it was. A pick the command itself set is not in `picked`.
+pub(crate) fn follow_picks(s: &mut Session, before: &solidcraft_doc::ModelState, picked: &HashSet<ShapeKey>) {
+    let Ok(after) = s.world_state() else { return };
+    // Each changed body's names, worked out once for its faces and once for its edges.
+    let mut bodies: BTreeMap<(bool, String), Option<Renamed>> = BTreeMap::new();
+    s.selection.retain_mut(|sel| {
+        let Some((face, body, index, point)) = shape_pick(sel) else { return true };
+        if !picked.contains(&shape_key(face, body, *index, *point)) {
+            return true;
+        }
+        let known = bodies.entry((face, body.to_string())).or_insert_with(|| {
             let (old, new) = (before.body(body)?, after.body(body)?);
             if old.body.same_shape(&new.body) {
                 return None;
             }
-            let lines = new.body.edge_polylines(super::edit::edge_chord(new)).ok()?;
-            Some((solidcraft_doc::naming::edge_names(old), solidcraft_doc::naming::edge_names(new), lines))
+            let names = |b| if face { solidcraft_doc::naming::face_names(b) } else { Arc::new(solidcraft_doc::naming::edge_names(b)) };
+            let lines = if face { Vec::new() } else { new.body.edge_polylines(super::edit::edge_chord(new)).ok()? };
+            Some(Renamed { old: names(old), new: names(new), lines, edges: None })
         });
-        let (Some((old, new, lines)), Some(b)) = (known, after.body(body)) else { continue };
-        let Some(name) = old.get(*index).filter(|n| !n.is_empty()) else { continue };
+        let (Some(Renamed { old, new, lines, edges }), Some(b)) = (known, after.body(body)) else { return true };
+        let Some(name) = old.get(*index).filter(|n| !n.is_empty()) else { return true };
         let now = if new.get(*index) == Some(name) {
             *index
         } else {
             let mut named = new.iter().enumerate().filter(|(_, n)| *n == name);
-            let (Some((now, _)), None) = (named.next(), named.next()) else { continue };
-            now
+            match (named.next(), named.next()) {
+                (Some((now, _)), None) => now,
+                (Some(_), Some(_)) => return true,
+                // No longer called that: the piece of it under the point where it was split, or
+                // the whole of it where a piece was picked, if either is there.
+                (None, _) => {
+                    let piece = if face {
+                        solidcraft_doc::appearance::face_index_at(b, *point)
+                            .filter(|&at| new.get(at).is_some_and(|other| pieces_of_one_face(name, other)))
+                    } else {
+                        solidcraft_doc::naming::locate_edge(b, name, *point).ok().map(|hit| hit.edge)
+                    };
+                    let Some(piece) = piece else { return false };
+                    piece
+                }
+            }
         };
         *index = now;
-        // An edge line is within its chord of the exact curve.
-        let near = super::edit::edge_chord(b);
-        let on = lines.get(now).is_some_and(|line| line.windows(2).any(|w| matches!(w, [a, z] if point.dist_to_segment(*a, *z) <= near)));
-        if !on
-            && let Ok(edges) = b.body.edges(super::edit::edge_chord(b))
-            && let Some(edge) = edges.into_iter().find(|e| e.index == now)
-            && edge.mid.is_finite()
-        {
-            *point = edge.mid;
+        if face {
+            if solidcraft_doc::appearance::face_index_at(b, *point) != Some(now)
+                && let Some(name) = new.get(now)
+                && let Some((_, on)) = solidcraft_doc::naming::face_pick_on_body(&after, body, name, *point)
+            {
+                *point = on;
+            }
+        } else {
+            // An edge line is within its chord of the exact curve.
+            let near = super::edit::edge_chord(b);
+            let on = lines.get(now).is_some_and(|line| line.windows(2).any(|w| matches!(w, [a, z] if point.dist_to_segment(*a, *z) <= near)));
+            if !on
+                && let Some(edge) = edges.get_or_insert_with(|| b.body.edges(near).unwrap_or_default()).iter().find(|e| e.index == now)
+                && edge.mid.is_finite()
+            {
+                *point = edge.mid;
+            }
         }
-    }
+        true
+    });
 }
 
 /// The selection item as `select.set` takes it, with `kind` naming what it is.

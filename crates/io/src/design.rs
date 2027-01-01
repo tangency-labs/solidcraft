@@ -8,7 +8,7 @@ use std::io::Write;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-mod deflate;
+pub(crate) mod deflate;
 mod drawing;
 mod import_cache;
 mod native_cache;
@@ -1451,6 +1451,11 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     /// inspected, so this never decodes or evaluates geometry (#18815).
     pub fn has_model_cache(&self) -> bool {
         native_cache::ENTRIES.iter().all(|entry| self.reader.has_part(entry))
+    }
+
+    /// Whether the display meshes were included, by the container directory alone.
+    pub fn has_preview(&self) -> bool {
+        self.reader.has_part("cache/preview.bin")
     }
 
     /// The saved model, when this build wrote it for exactly this document.

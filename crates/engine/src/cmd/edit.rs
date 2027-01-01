@@ -4097,10 +4097,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other(e));
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
-        super::features_more::refuse_emboss_apart(s, id, Some(f))?;
+        super::features_more::refuse_emboss_apart(s, id, Some(f.clone()))?;
     }
+    super::features::unbuilt_copies_take_plastic_rules(s, &f);
     if let Some(sources) = copy_sources {
-        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), &f.body_names, cmd);
     }
     reply(
         cmd,
@@ -8451,6 +8452,21 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         std::collections::HashMap::new()
     };
     let names_given = params.get("body_name").is_some() || params.get("body_names").is_some();
+    // A ruled joint plate keeps what its command can't be told (design 6.6): edited with the same
+    // set, company set and bolt, it keeps the snapshot it stores, so a later edition of a built-in
+    // set doesn't change it, and under Warn only a bolt's hole set through `timeline.edit` (Enforce
+    // takes the bolt's own). A rivet's or plug weld's hole, which has no bolt, is the command's.
+    if let (
+        FeatureKind::FrameJointPlate { rules: Some(was), hole_diameter: was_hole, .. },
+        FeatureKind::FrameJointPlate { rules: Some(now), hole_diameter, .. },
+    ) = (&old.kind, &mut new.kind)
+        && (was.snapshot.set, &was.snapshot.company, &was.bolt) == (now.snapshot.set, &now.snapshot.company, &now.bolt)
+    {
+        now.snapshot = was.snapshot.clone();
+        if !was.bolt.is_empty() && now.mode == solidcraft_doc::joint_rules::Mode::Warn {
+            hole_diameter.clone_from(was_hole);
+        }
+    }
     let by_profile = if !names_given {
         names_by_profile(s, &model_before, &old, &new, built)
     } else if made_bodies_of(s, id).is_empty() {
@@ -8573,6 +8589,10 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             slot.participant_features = new.participant_features;
         }
         slot.keep_removed = keep_removed;
+        // An edit that leaves the material out keeps the step's own, not set as well as set.
+        if params.get("material").is_some() || params.get("entry").is_some_and(|v| !v.is_null()) {
+            slot.material = new.material;
+        }
         // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
@@ -8593,8 +8613,8 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             trial.pending_joint_bases.remove(&jid);
         }
     }
-    // A face given as the profile made its sketch after the slot: the feature reads it, so it
-    // goes before (#29619).
+    // A face given as the profile made its sketch after the slot, and faces given to Thicken their
+    // sheet (#15322): the feature reads it, so it goes before (#29619).
     let made_for_it: Vec<u64> = trial
         .doc
         .feature(id)
@@ -8602,6 +8622,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         .unwrap_or_default()
         .into_iter()
         .filter(|sketch| s.doc.feature(*sketch).is_none())
+        .chain(super::thicken_faces::sheets_made(&trial.doc, id, |made| s.doc.feature(made).is_none()))
         .collect();
     if !made_for_it.is_empty()
         && let Some(at) = trial.doc.feature_index(id)
@@ -8752,6 +8773,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         doc.edgeless_bodies = s.doc.edgeless_bodies.clone();
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
+        doc.plastic.assigned = s.doc.plastic.assigned.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
         doc.body_masses = s.doc.body_masses.clone();
     } else {
@@ -8787,7 +8809,19 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
+    // The sheets made for faces given to Thicken lie on them: hidden, as a new Thicken hides them.
+    // Taken from the feature, which names them also where the history marker is before it.
+    let on_faces: Vec<String> = match trial.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Thicken { bodies, .. }) => {
+            bodies.iter().filter(|b| model_before.body(b.as_ref()).is_none()).map(|b| b.as_ref().to_string()).collect()
+        }
+        _ => Vec::new(),
+    };
     s.doc = trial.doc;
+    if !on_faces.is_empty() {
+        s.visibility.hidden_bodies.extend(on_faces);
+        s.refresh_display();
+    }
     let table = drop_columns_of_lost_inputs(s, &old);
     if !shown_by_join.is_empty() {
         s.visibility.hidden_bodies.retain(|n| !shown_by_join.contains(n));
@@ -8812,8 +8846,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
+    super::features::unbuilt_copies_take_plastic_rules(s, &old);
     if !rolled_back && let Some(sources) = copy_sources {
-        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), &old.body_names, cmd);
     }
     // A legacy Scale keeps its thread records, but the trial built it with the marker off and
     // its warning says they were dropped; the warning comes from a build with the marker back on.
@@ -8859,6 +8894,8 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         failing_joints: Vec::new(),
         param_warnings: Vec::new(),
         error: failure,
+        material: s.doc.feature(id).and_then(super::step_material::text),
+        entry: params.get("entry").and_then(Value::as_str).filter(|_| s.doc.feature(id).is_some_and(|f| f.material.is_some())).map(str::to_string),
     };
     let mut result = reply(cmd, out)?;
     // Behind the marker the constructor's warning is already in the reply.

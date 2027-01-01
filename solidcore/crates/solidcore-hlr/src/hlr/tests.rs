@@ -2828,6 +2828,85 @@ fn an_edge_leaving_a_left_out_faces_box_in_front_stays_visible() {
     );
 }
 
+/// A spline straight but for its last digits is no circle: its distance from the centre of the one
+/// through its points is rounded by more than it bows, so measuring it there says nothing. Seen
+/// along itself, such an edge was drawn more than 1e12 mm long.
+#[test]
+fn a_spline_straight_to_rounding_is_drawn_where_it_is_from_any_side() {
+    let (long, wide) = (113.8727, 56.8705);
+    for bow in [1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4] {
+        let shape = Brep {
+            shells: vec![Shell {
+                vertices: vec![[0.; 3], [long, 0., 0.], [0.5 * long, wide, 0.]],
+                edges: vec![
+                    Edge {
+                        vertices: [0, 1],
+                        curve: Curve::Spline {
+                            knots: [[0.; 4], [1.; 4]].concat(),
+                            points: vec![
+                                [0.; 3],
+                                [long / 3., bow, 0.],
+                                [long * 2. / 3., bow, 0.],
+                                [long, 0., 0.],
+                            ],
+                        },
+                    },
+                    Edge {
+                        vertices: [1, 2],
+                        curve: Curve::Line {
+                            start: [long, 0., 0.],
+                            end: [0.5 * long, wide, 0.],
+                        },
+                    },
+                    Edge {
+                        vertices: [2, 0],
+                        curve: Curve::Line {
+                            start: [0.5 * long, wide, 0.],
+                            end: [0.; 3],
+                        },
+                    },
+                ],
+                faces: vec![Face {
+                    loops: vec![vec![uses(0, true), uses(1, true), uses(2, true)]],
+                    surface: Surface::Plane {
+                        origin: [0.; 3],
+                        u_axis: [1., 0., 0.],
+                        v_axis: [0., 1., 0.],
+                    },
+                    forward: true,
+                }],
+            }],
+        };
+        let options = Options::default();
+        for d in [
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 0., -1.),
+            Vec3::new(2., 3., -5.),
+        ] {
+            let view = View::new(d, Vec3::new(0., 0.6, 0.8)).unwrap();
+            let defs = [prepare(&shape, &options).unwrap()];
+            let scene = [identity(0, [0.; 3])];
+            let d = hidden_lines(&defs, &scene, &view, &options, &never).unwrap();
+            // Every drawn end within `bow` of the straight line between the curve's ends.
+            let [a, b] = [Vec3::ZERO, Vec3::new(long, 0., 0.)].map(|p| view.screen(p));
+            let mut reached = [false; 2];
+            for g in edge_line(&d, 0, 0).pieces.iter().flat_map(|p| &p.geometry) {
+                for q in [g.point_at(0.), g.point_at(0.5), g.point_at(1.)] {
+                    let off = point_segment([q.x, q.y], a, b);
+                    assert!(off <= bow + 1e-12, "bow {bow}: {g:?} is {off} off");
+                    for (reached, [x, y]) in reached.iter_mut().zip([a, b]) {
+                        *reached |= det::hypot(q.x - x, q.y - y) <= bow + 1e-12;
+                    }
+                }
+            }
+            assert_eq!(
+                reached, [true; 2],
+                "bow {bow}: the edge is drawn end to end"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_nearly_straight_cubic_is_not_taken_for_a_huge_circle() {
     // x = 1000 t, y = 0.071 t - 0.113 t^2 + 0.042 t^3: within 0.002 mm of a circle of radius
@@ -9845,6 +9924,58 @@ fn a_face_is_not_prepared_with_what_was_prepared_of_another_body() {
                 .all(|p| !Arc::ptr_eq(&face.trim, &p.trim)));
             let t = &whole.faces[f].trim;
             assert_eq!((face.trim.lo, face.trim.hi), (t.lo, t.hi), "{f}");
+        }
+    }
+}
+
+/// The chart of a whole tube starts and ends at one point, its outer equator. A point just short of
+/// the end is as near the first sample as the last one: its parameters are found all the same,
+/// from nothing and from either end.
+#[test]
+fn a_point_beside_the_start_of_a_whole_tube_has_its_own_parameters() {
+    let tau = std::f64::consts::TAU;
+    let torus = Analytic::Torus {
+        c: Vec3::new(0., 0., 41.327),
+        a: Vec3::new(0., 0., 1.),
+        major: 7.313,
+        minor: 1.711,
+    };
+    let s = S3::from_analytic(&torus, [0., tau], Vec3::ZERO).unwrap();
+    for angle in [1e-9, 1e-6, 1e-3, 0.01, 0.03, 0.083, 0.2] {
+        for v in [angle, tau - angle] {
+            let p = s.point([1.37, v]);
+            for hint in [None, Some([1.37, 0.]), Some([1.37, tau])] {
+                let uv = s.inverse(p, hint).unwrap();
+                let off = s.point(uv).dist(p);
+                assert!(off < 1e-12, "{v} from {hint:?}: {uv:?}, {off} away");
+            }
+        }
+    }
+}
+
+/// A closed profile can have a corner where it starts and ends. A point off the ring beyond that
+/// corner is nearest to the corner itself, from nothing and from either end.
+#[test]
+fn a_point_beyond_the_corner_a_closed_profile_starts_at_is_nearest_to_it() {
+    let at = |r: f64, h: f64| Vec3::new(r, 0., h);
+    let corner = at(8.4537, 0.);
+    let profile = vec![corner, at(11.2791, -2.0841), at(11.6143, 2.9179), corner];
+    let (origin, up) = (Vec3::ZERO, Vec3::new(0., 0., 1.));
+    let turn = [0., std::f64::consts::TAU];
+    let ring = surface::Rev::new(origin, up, None, C3::Polyline(profile), turn).unwrap();
+    let s = S3::Rev(Box::new(ring));
+    let [first, last] = s.domain()[1];
+    for off in [1e-6, 1e-4, 1e-2, 0.26] {
+        for lean in [-0.37, 0., 0.37] {
+            let p = corner + at(-off, lean * off);
+            for hint in [None, Some([0., first]), Some([0., last])] {
+                let uv = s.inverse(p, hint).unwrap();
+                let miss = s.point(uv).dist(corner);
+                assert!(
+                    miss < 1e-12,
+                    "{off} {lean} from {hint:?}: {uv:?}, {miss} away"
+                );
+            }
         }
     }
 }
