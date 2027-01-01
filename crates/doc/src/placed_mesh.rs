@@ -252,9 +252,9 @@ impl PlacedMesh {
             None => Self {
                 body: source.body.clone(),
                 mesh: source.mesh.clone(),
-                bounds: source.bounds.clone(),
-                plans: source.plan.clone(),
-                plan_meshes: source.plan_mesh.clone(),
+                bounds: source.picks.bounds.clone(),
+                plans: source.plans.plan.clone(),
+                plan_meshes: source.plans.plan_mesh.clone(),
                 running_on: source.running_on.clone(),
                 opposite_hand: source.opposite_hand.clone(),
                 transform: *transform,
@@ -383,9 +383,7 @@ impl ModelBody {
     pub(super) fn keep_meshes_of(&mut self, old: &ModelBody) {
         if same_triangles(&self.body, &old.body) {
             self.mesh = old.mesh.clone();
-            self.plan = old.plan.clone();
-            self.plan_mesh = old.plan_mesh.clone();
-            self.held_plan = old.held_plan.clone();
+            self.plans = old.plans.clone();
             self.opposite_hand = old.opposite_hand.clone();
             self.running_on = old.running_on.clone();
         }
@@ -473,7 +471,7 @@ fn each_hand_unit<'a>(cell: &'a OnceLock<OppositeHand>, f: &mut impl FnMut(UnitO
     let mut hand = cell.get();
     while let Some(h) = hand {
         f(UnitOf::Own(&h.definition));
-        f(UnitOf::Lines(&h.definition.edge_lines));
+        f(UnitOf::Lines(&h.definition.derived.edge_lines));
         hand = h.definition.opposite_hand.get();
     }
 }
@@ -496,9 +494,12 @@ impl UnitOf<'_> {
 
     fn held(&self) -> DisplayUnit {
         match self {
-            UnitOf::Own(b) => {
-                DisplayUnit::Own { mesh: b.mesh.clone(), plan: b.plan.clone(), plan_mesh: b.plan_mesh.clone(), hand: b.opposite_hand.clone() }
-            }
+            UnitOf::Own(b) => DisplayUnit::Own {
+                mesh: b.mesh.clone(),
+                plan: b.plans.plan.clone(),
+                plan_mesh: b.plans.plan_mesh.clone(),
+                hand: b.opposite_hand.clone(),
+            },
             UnitOf::Lines(lines) => DisplayUnit::Lines(Arc::clone(lines)),
             UnitOf::Placed(placed) => DisplayUnit::Placed(Arc::clone(placed)),
         }
@@ -532,7 +533,7 @@ impl ModelBody {
     /// once those copies are gone. A cell not filled yet is only looked at, never filled.
     fn each_display_unit<'a>(&'a self, f: &mut impl FnMut(UnitOf<'a>)) {
         f(UnitOf::Own(self));
-        f(UnitOf::Lines(&self.edge_lines));
+        f(UnitOf::Lines(&self.derived.edge_lines));
         for p in [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten() {
             f(UnitOf::Placed(p));
         }
@@ -746,7 +747,7 @@ impl PlacedMeasure {
                 transform: composed,
             });
         }
-        Some(Self { source: source.body.clone(), measured: source.measured.clone(), placed: placed.clone(), transform: *transform })
+        Some(Self { source: source.body.clone(), measured: source.picks.measured.clone(), placed: placed.clone(), transform: *transform })
     }
 
     /// The definition's body `body` places, or `None` when `body` is not the body this placement was
@@ -1025,7 +1026,7 @@ mod tests {
                 // Held bodies normally have no host plan. Supply the matching box plan to
                 // exercise mesh_with_plan, which delegates to the holding backend.
                 let q = DisplayQuality::Normal;
-                edited.plan[q.index()].set(original.display_plan_at(q)).unwrap();
+                edited.plans.plan[q.index()].set(original.display_plan_at(q)).unwrap();
             }
             let mut copy = ModelBody::new("Copy".into(), edited.body.clone(), 2);
             copy.mesh_placement = Some(Arc::new(PlacedMesh::new(&edited, &crate::IDENTITY).unwrap()));
@@ -1160,7 +1161,7 @@ mod tests {
             assert!(Arc::ptr_eq(&mesh, &own), "the definition's mesh, not a copy");
             let _ = p.reference_bounds();
             let box_of = |b: &ModelBody| b.mesh_placement.as_ref().map(|m| m.bounds.clone()).unwrap();
-            assert!(Arc::ptr_eq(&box_of(p), &source.bounds) && source.mesh_bounds_made(), "its box worked out once for all copies");
+            assert!(Arc::ptr_eq(&box_of(p), &source.picks.bounds) && source.mesh_bounds_made(), "its box worked out once for all copies");
             assert!(!p.mesh_bounds_made());
             let bounds = p.mesh_bounds();
             assert!(p.mesh_bounds_made() && p.clone().mesh_bounds_made(), "worked out once, shared by its clones");
@@ -1213,9 +1214,9 @@ mod tests {
                     p
                 })
                 .collect();
-            assert!(source.plan.get(q.index()).unwrap().get().is_none());
+            assert!(source.plans.plan.get(q.index()).unwrap().get().is_none());
             let plans: Vec<_> = placed.iter().map(|p| p.display_plan_at(q).unwrap()).collect();
-            assert!(source.plan.get(q.index()).unwrap().get().is_some(), "placing plans the definition, in its own cell");
+            assert!(source.plans.plan.get(q.index()).unwrap().get().is_some(), "placing plans the definition, in its own cell");
             let own = source.display_plan_at(q).unwrap();
             let local = kernel::evaluate::plan_mesh(&own).unwrap();
             for (m, plan) in [a, b].iter().zip(&plans) {

@@ -21978,7 +21978,7 @@ pub(in crate::eval) mod plan_mesh_once_tests {
         assert_eq!(taken, 1, "the definition is planned and meshed once");
         for ((mesh, old), copy) in meshes.iter().zip(&old).zip(&new) {
             assert_eq!(bits(mesh), bits(old));
-            assert!(copy.plan[DisplayQuality::Normal.index()].get().is_none(), "the plan is not moved to the copy");
+            assert!(copy.plans.plan[DisplayQuality::Normal.index()].get().is_none(), "the plan is not moved to the copy");
         }
     }
 
