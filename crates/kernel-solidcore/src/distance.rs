@@ -1177,7 +1177,7 @@ fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
 
 /// The volume `piece` encloses, negative where its shell faces inward: the integration of a curved
 /// one refuses that, so it is measured turned over.
-fn signed_volume(piece: &Body) -> Result<f64> {
+pub(crate) fn signed_volume(piece: &Body) -> Result<f64> {
     match piece.validated_volume() {
         Err(e) if !stop(&e) => Ok(-crate::repair::turned_over(piece)?.validated_volume()?),
         volume => volume,
@@ -1196,7 +1196,7 @@ fn surrounds(solid: &Body, void: &Body, points: &[Vec3]) -> Result<bool> {
 }
 
 /// Whether `e`, or the watch, says to stop.
-fn stop(e: &KernelError) -> bool {
+pub(crate) fn stop(e: &KernelError) -> bool {
     crate::watch::stopped() || matches!(e, KernelError::Stopped(_))
 }
 

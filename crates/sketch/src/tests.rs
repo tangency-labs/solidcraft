@@ -9010,6 +9010,412 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
     assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
 }
 
+/// `curve` and a circle, each an area of its own, where the circle touches it at `at` from the side
+/// `out` (a unit vector) points to.
+fn areas_with_a_touching_circle(curve: &Sketch, at: Vec2, out: Vec2, radius: f64) -> Vec<f64> {
+    let mut sk = curve.clone();
+    let c = sk.add_point(at + out * radius, None).unwrap();
+    sk.add_curve(CurveKind::Circle { c, r: radius }, None).unwrap();
+    let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    areas
+}
+
+/// #43948: a circle that touches an ellipse exactly, inside or outside, takes no area away, wherever
+/// the touch lies between the points the ellipse is sampled at.
+#[test]
+fn a_circle_that_touches_an_ellipse_anywhere_leaves_both_areas() {
+    let mut sk = Sketch::new();
+    let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(25.0, 0.0), None).unwrap());
+    sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+    let whole = 25.0 * 15.0 * PI;
+    for k in 0..400 {
+        let t = 0.2 + 0.02 * f64::from(k) / 100.0;
+        let (sin, cos) = t.det_sin_cos();
+        let (at, out) = (v(25.0 * cos, 15.0 * sin), v(15.0 * cos, 25.0 * sin).normalized().unwrap());
+        for (radius, out, rest) in [(5.0, -out, whole - 25.0 * PI), (8.0, out, whole)] {
+            let round = radius * radius * PI;
+            let areas = areas_with_a_touching_circle(&sk, at, out, radius);
+            assert_eq!(areas.len(), 2, "at {t}, radius {radius}: {areas:?}");
+            assert!((areas[0] - round).abs() < 0.01 && (areas[1] - rest).abs() < 0.01, "at {t}, radius {radius}: {areas:?} for {round}, {rest}");
+        }
+    }
+}
+
+/// #43948: two ellipses in one sketch, a circle touching the one inside and the other outside: every area is
+/// there, so an extrusion of all of them leaves none out without a word.
+#[test]
+fn touches_on_two_ellipses_of_a_sketch_leave_every_area() {
+    let all = 2.0 * 25.0 * 15.0 * PI + 64.0 * PI;
+    for k in 0..40 {
+        let (sin, cos) = (0.2 + 0.0005 * f64::from(k)).det_sin_cos();
+        let (at, out) = (v(25.0 * cos, 15.0 * sin), v(15.0 * cos, 25.0 * sin).normalized().unwrap());
+        let mut sk = Sketch::new();
+        for (x, center, radius) in [(0.0, at - out * 5.0, 5.0), (200.0, at + out * 8.0, 8.0)] {
+            let [c, m, round] = [v(x, 0.0), v(x + 25.0, 0.0), center + v(x, 0.0)].map(|p| sk.add_point(p, None).unwrap());
+            sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+            sk.add_curve(CurveKind::Circle { c: round, r: radius }, None).unwrap();
+        }
+        let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        assert!(areas.len() == 4 && (areas.iter().sum::<f64>() - all).abs() < 0.02, "{k}: {areas:?} for {all}");
+    }
+}
+
+/// #43948: a circle touches an ellipse from inside, with a second one free in the ellipse, touching it at the
+/// end of its long axis, or inside the first: each area is there, and together they are the ellipse.
+#[test]
+fn a_second_circle_in_an_ellipse_leaves_every_area_beside_a_touch() {
+    let whole = 25.0 * 15.0 * PI;
+    for k in 0..120 {
+        let (sin, cos) = (0.2 + 0.0005 * f64::from(k / 3)).det_sin_cos();
+        let (at, out) = (v(25.0 * cos, 15.0 * sin), v(15.0 * cos, 25.0 * sin).normalized().unwrap());
+        let (center, r) = [(v(-15.0, 0.0), 3.0), (v(-20.0, 0.0), 5.0), (at - out * 5.0, 1.0)][k as usize % 3];
+        let mut sk = ellipse_25_by_15();
+        for (center, r) in [(center, r), (at - out * 5.0, 5.0)] {
+            let c = sk.add_point(center, None).unwrap();
+            sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
+        }
+        let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        assert!(areas.len() == 3 && (areas.iter().sum::<f64>() - whole).abs() < 0.01, "{k}: {areas:?} for {whole}");
+    }
+}
+
+/// #43948: two large circles in an ellipse that touch it and overlap leave areas that end in a sharp tip at
+/// a touch. The two outlines of a tip meet in the touch itself: beside it their directions crossed, and the
+/// area picked alone was extruded to nothing.
+#[test]
+fn an_area_that_ends_in_a_tip_at_a_touch_is_there() {
+    let (long, short, radius) = (27.86968, 22.834002277712, 14.097866486932887);
+    let mut sk = Sketch::new();
+    let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(long, 0.0), None).unwrap());
+    sk.add_curve(CurveKind::Ellipse { c, m, r: short }, None).unwrap();
+    let centers = [v(-13.751756, -0.430201), v(13.751756, 0.430201)];
+    for center in centers {
+        let c = sk.add_point(center, None).unwrap();
+        sk.add_curve(CurveKind::Circle { c, r: radius }, None).unwrap();
+    }
+    let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    // The two circles share a lens. Each has the rest of itself, and the ellipse is left with one area on
+    // either side of the pair.
+    let apart = centers[0].dist(centers[1]);
+    let lens = 2.0 * radius * radius * (apart / (2.0 * radius)).det_acos() - 0.5 * apart * (4.0 * radius * radius - apart * apart).sqrt();
+    let round = radius * radius * PI - lens;
+    let beside = (long * short * PI - 2.0 * round - lens) / 2.0;
+    let mut want = [lens, beside, beside, round, round];
+    want.sort_by(f64::total_cmp);
+    assert!(areas.len() == 5 && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01), "{areas:?} for {want:?}");
+}
+
+/// #43948: a circle that touches an ellipse from inside, and a smaller one in it that touches both at the same
+/// point. The ellipse's chord could end within the tolerance of the one circle and not of the other: the
+/// area between the circles was left out, and an extrusion of all areas was smaller without a message.
+#[test]
+fn two_circles_that_touch_an_ellipse_at_one_point_leave_every_area() {
+    for (long, short, circles) in [
+        (
+            115.917,
+            72.155,
+            [(-80.9474866153738, -3.2922025197225935, 34.467939005169946), (-91.35013952047642, -6.371853781549086, 23.61900175959104)],
+        ),
+        (
+            185.033,
+            96.087,
+            [(0.00889985080536193, -23.94680425691304, 72.14019560372306), (0.009809287452589131, -52.985348658210434, 43.101651188184675)],
+        ),
+        (
+            121.018,
+            111.254,
+            [(-27.98643767677106, 0.4930336042065111, 93.01844256958817), (-54.687785957651585, 1.913386296640811, 66.27934382285052)],
+        ),
+    ] {
+        let mut sk = Sketch::new();
+        let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(long, 0.0), None).unwrap());
+        sk.add_curve(CurveKind::Ellipse { c, m, r: short }, None).unwrap();
+        for (x, y, r) in circles {
+            let c = sk.add_point(v(x, y), None).unwrap();
+            sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
+        }
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let [outer, inner] = circles.map(|(_, _, r)| r * r * PI);
+        let mut whole = [inner, outer - inner, long * short * PI - outer];
+        whole.sort_by(f64::total_cmp);
+        assert!(areas.len() == 3 && areas.iter().zip(whole).all(|(a, b)| (a - b).abs() < 0.05), "{long}: {areas:?} for {whole:?}");
+    }
+}
+
+/// #43948: the same where the larger circle also runs out of the ellipse and back in, on its far side. That
+/// piece is 1309.4761 mm2 by strips across the circle; the ring between the circles has the rest of the
+/// larger one, and the ellipse beside it is in two pieces.
+#[test]
+fn a_circle_that_touches_an_ellipse_and_crosses_it_elsewhere_leaves_every_area() {
+    let (long, short) = (177.266, 108.479);
+    let circles = [(-81.5334674634898, 8.073919708146121, 94.7918365009538), (-99.1992794800187, -14.07350872487627, 66.46182590442939)];
+    let mut sk = Sketch::new();
+    let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(long, 0.0), None).unwrap());
+    sk.add_curve(CurveKind::Ellipse { c, m, r: short }, None).unwrap();
+    for (x, y, r) in circles {
+        let c = sk.add_point(v(x, y), None).unwrap();
+        sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
+    }
+    let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    let [outer, inner] = circles.map(|(_, _, r)| r * r * PI);
+    let beyond = 1309.4761;
+    assert_eq!(areas.len(), 5, "{areas:?}");
+    for want in [beyond, inner, outer - inner - beyond] {
+        assert!(areas.iter().any(|a| (a - want).abs() < 0.05), "{want} in {areas:?}");
+    }
+    let all = long * short * PI + beyond;
+    assert!((areas.iter().sum::<f64>() - all).abs() < 0.05, "{areas:?} for {all}");
+}
+
+fn ellipse_25_by_15() -> Sketch {
+    let mut sk = Sketch::new();
+    let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(25.0, 0.0), None).unwrap());
+    sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+    sk
+}
+
+/// #43948: the same beside a closed spline and beside an outline with a conic side.
+#[test]
+fn a_circle_that_touches_a_closed_spline_or_a_conic_leaves_both_areas() {
+    let mut spline = Sketch::new();
+    let mut pts: Vec<usize> =
+        [(16.23, 0.0), (4.99, 15.36), (-12.04, 8.75), (-13.49, -9.8), (4.89, -15.04)].map(|(x, y)| spline.add_point(v(x, y), None).unwrap()).to_vec();
+    pts.push(pts[0]);
+    spline.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, None).unwrap();
+    let mut conic = Sketch::new();
+    let [a, b, apex, d, e] =
+        [(0.0, 0.0), (20.0, 0.0), (10.0, 20.0), (0.0, -15.0), (20.0, -15.0)].map(|(x, y)| conic.add_point(v(x, y), None).unwrap());
+    conic.add_curve(CurveKind::Conic { a, b, apex, rho: 0.4 }, None).unwrap();
+    for (a, b) in [(a, d), (d, e), (e, b)] {
+        conic.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    }
+    let area = |sk: &Sketch| find_profiles(sk).iter().map(|p| p.area).sum::<f64>();
+    for (name, sk, middle, inside, radius) in [("spline", &spline, v(0.0, 0.0), false, 2.0), ("conic", &conic, v(10.0, -5.0), true, 5.0)] {
+        let whole = area(sk);
+        let curve = sk.exact_segs(0).unwrap()[0];
+        for k in 0..200 {
+            let t = 0.45 + 0.1 * f64::from(k) / 200.0;
+            let (at, way) = (curve.point_at(t), curve.derivative(t).normalized().unwrap());
+            let right = v(way.y, -way.x);
+            let out = if right.dot(at - middle) > 0.0 { right } else { -right };
+            let round = radius * radius * PI;
+            let (out, rest) = if inside { (-out, whole - round) } else { (out, whole) };
+            let areas = areas_with_a_touching_circle(sk, at, out, radius);
+            assert_eq!(areas.len(), 2, "{name} at {t}: {areas:?}");
+            assert!((areas[0] - round).abs() < 0.01 && (areas[1] - rest).abs() < 0.01, "{name} at {t}: {areas:?} for {round}, {rest}");
+        }
+    }
+}
+
+/// #43948: a circle made tangent to a closed spline at one of the points it is drawn through. Of each of
+/// these the search with touches lost the circle's area, or took the spline and the circle for one.
+/// Both areas are found, or none is, which Extrude says.
+#[test]
+fn a_circle_tangent_to_a_closed_spline_at_its_point_never_loses_an_area_unsaid() {
+    let cases = [
+        (true, [(16.73, 0.0), (4.52, 14.34), (-12.63, 8.32), (-12.01, -8.75), (4.95, -14.87)], (13.729908958585684, -0.049999889485974065), 3.0),
+        (true, [(14.13, 0.0), (4.71, 14.96), (-11.93, 8.62), (-11.57, -7.96), (4.47, -14.62)], (-8.27, -5.69), 4.0),
+        (true, [(14.77, 0.0), (4.4, 13.06), (-12.34, 9.57), (-12.65, -8.38), (4.64, -14.41)], (-8.821042624292124, 6.580790759507669), 4.61),
+        (true, [(13.08, 0.0), (4.92, 13.29), (-11.47, 7.96), (-12.93, -9.85), (4.25, -14.06)], (9.619870062662573, -0.04999977488313508), 3.46),
+        (true, [(14.41, 0.0), (5.14, 13.52), (-11.23, 9.42), (-13.08, -8.34), (4.25, -12.74)], (4.02321706558672, 10.737645200097264), 3.0),
+        (true, [(15.29, 0.0), (4.96, 15.08), (-12.84, 7.79), (-13.54, -8.16), (4.89, -15.21)], (4.237471610312207, 12.734301486606876), 2.45),
+        (true, [(16.45, 0.0), (4.64, 13.78), (-12.45, 9.87), (-10.74, -7.67), (4.37, -14.12)], (-9.194427189814759, 7.545661578098708), 4.0),
+        (false, [(13.54, 0.0), (4.9, 15.73), (-10.72, 7.69), (-13.74, -8.72), (5.02, -12.69)], (-16.27, -10.33), 3.0),
+        (false, [(15.73, 0.0), (4.21, 13.22), (-13.12, 8.75), (-11.31, -8.75), (5.04, -15.7)], (-15.592215756999957, 10.451569632699304), 3.0),
+        (false, [(16.09, 0.0), (4.5, 13.72), (-13.3, 7.9), (-11.04, -9.44), (4.43, -14.03)], (20.18, 0.0), 4.09),
+        (false, [(14.04, 0.0), (4.32, 15.89), (-11.19, 8.06), (-11.81, -9.1), (4.75, -14.54)], (6.037509012157891, -18.32441499552202), 4.0),
+        (false, [(14.66, 0.0), (4.65, 14.49), (-10.96, 9.0), (-12.28, -9.92), (4.1, -15.69)], (5.942375658472727, 18.665228944044344), 4.37),
+        (false, [(14.69, 0.0), (5.02, 12.69), (-13.47, 9.23), (-13.62, -7.9), (4.18, -14.42)], (-16.9787547787297, -10.082479167534308), 4.0),
+        (false, [(16.6, 0.0), (4.36, 13.3), (-12.11, 9.19), (-10.72, -8.69), (5.14, -13.99)], (-14.530164569110278, 10.960123977153374), 3.0),
+        (false, [(13.94, 0.0), (5.11, 14.65), (-11.08, 8.03), (-13.21, -9.15), (4.75, -16.15)], (6.052769756047094, 17.49641043986685), 3.0),
+        (false, [(14.39, 0.0), (4.41, 13.3), (-13.21, 8.25), (-12.7, -8.66), (4.09, -15.15)], (5.482837877604078, -19.55696011163059), 4.62),
+        (false, [(14.5, 0.0), (4.74, 13.9), (-11.11, 8.02), (-11.18, -8.41), (4.39, -12.42)], (-13.549894171604501, -10.24992038692586), 3.0),
+        (false, [(16.6, 0.0), (4.92, 14.12), (-11.42, 9.16), (-12.41, -8.96), (4.7, -15.87)], (-14.54, 11.66), 4.0),
+        (false, [(15.01, 0.0), (4.88, 12.76), (-12.04, 7.81), (-12.83, -7.85), (4.76, -15.28)], (18.008889517242203, 0.19999588936767485), 3.0),
+    ];
+    let mut wrong = Vec::new();
+    for (inside, pts, (x, y), r) in cases {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<usize> = pts.map(|(x, y)| sk.add_point(v(x, y), None).unwrap()).to_vec();
+        pts.push(pts[0]);
+        let s = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, None).unwrap();
+        let c = sk.add_circle(v(x, y), r, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Tangent { a: s, b: c }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        let mut alone = sk.clone();
+        alone.curves[c].construction = true;
+        let whole: f64 = find_profiles(&alone).iter().map(|p| p.area).sum();
+        let r = sk.radius(c).unwrap();
+        let round = r * r * PI;
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let rest = if inside { whole - round } else { whole };
+        let right = areas.len() == 2 && (areas[0] - round).abs() < 0.01 && (areas[1] - rest).abs() < 0.01;
+        println!("circle at ({x}, {y}): {areas:.4?}, by hand {round:.4} and {rest:.4}");
+        if !right && !areas.is_empty() {
+            wrong.push((x, y));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong areas beside the circles at {wrong:?}");
+}
+
+/// #43948: a line that touches the ellipse, the side of a triangle outside it, leaves both areas too.
+#[test]
+fn a_line_that_touches_an_ellipse_anywhere_leaves_both_areas() {
+    let whole = 25.0 * 15.0 * PI;
+    for k in 0..400 {
+        let t = 0.2 + 0.02 * f64::from(k) / 100.0;
+        let (sin, cos) = t.det_sin_cos();
+        let (at, out) = (v(25.0 * cos, 15.0 * sin), v(15.0 * cos, 25.0 * sin).normalized().unwrap());
+        let along = v(-out.y, out.x) * 7.0;
+        let mut sk = Sketch::new();
+        let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(25.0, 0.0), None).unwrap());
+        sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+        let [a, b, d] = [at - along, at + along, at + out * 10.0].map(|p| sk.add_point(p, None).unwrap());
+        for (a, b) in [(a, b), (b, d), (d, a)] {
+            sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        }
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), 2, "at {t}: {areas:?}");
+        assert!((areas[0] - 70.0).abs() < 0.01 && (areas[1] - whole).abs() < 0.01, "at {t}: {areas:?} for 70, {whole}");
+    }
+}
+
+/// #43948: a circle that touches an ellipse up to 0.05 mm beside the end of an axis, where the pieces the
+/// ellipse is made of meet, leaves both areas, and none of their sides is a piece shorter than 0.001 mm that lies on the
+/// other curve: an extrusion of such an outline was refused.
+#[test]
+fn a_circle_that_touches_an_ellipse_beside_the_end_of_an_axis_leaves_both_areas() {
+    for (a, b, radius) in [(14.67, 11.289, 4.4928), (8.3565, 5.2765, 2.1147), (55.3, 21.7, 6.1)] {
+        let mut sk = Sketch::new();
+        let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(a, 0.0), None).unwrap());
+        sk.add_curve(CurveKind::Ellipse { c, m, r: b }, None).unwrap();
+        let (round, whole) = (radius * radius * PI, a * b * PI);
+        for k in 0..160 {
+            let quarter = f64::from(k % 4);
+            let along = 1e-6 * 10.0_f64.det_powf(4.7 * f64::from(k / 8) / 19.0) * if k % 8 < 4 { 1.0 } else { -1.0 };
+            let t = quarter * FRAC_PI_2 + along / if k % 2 == 0 { b } else { a };
+            let (sin, cos) = t.det_sin_cos();
+            let (at, out) = (v(a * cos, b * sin), v(b * cos, a * sin).normalized().unwrap());
+            let mut both = sk.clone();
+            let c = both.add_point(at - out * radius, None).unwrap();
+            both.add_curve(CurveKind::Circle { c, r: radius }, None).unwrap();
+            let profiles = find_profiles(&both);
+            let mut areas: Vec<f64> = profiles.iter().map(|p| p.area).collect();
+            areas.sort_by(f64::total_cmp);
+            let when = format!("{a} x {b}, axis end {quarter}, {along:e} beside it");
+            assert_eq!(areas.len(), 2, "{when}: {areas:?}");
+            assert!((areas[0] - round).abs() < 1e-3 && (areas[1] - (whole - round)).abs() < 1e-3, "{when}: {areas:?} for {round}, {whole}");
+            let shortest = profiles.iter().flat_map(|p| p.region.loops()).flat_map(|l| &l.segs).map(Seg2::length).fold(f64::INFINITY, f64::min);
+            assert!(shortest > 1e-3, "{when}: a side of {shortest:e} mm");
+        }
+    }
+}
+
+/// #43948, #44022: a circle that touches the ellipse 0.0009 mm beside the end of its long axis, one that touches it near the
+/// top, and a line across all three. The areas make up the whole ellipse.
+#[test]
+fn a_line_across_two_circles_that_touch_an_ellipse_leaves_every_area() {
+    let mut sk = Sketch::new();
+    let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(14.67, 0.0), None).unwrap());
+    sk.add_curve(CurveKind::Ellipse { c, m, r: 11.289 }, None).unwrap();
+    for (at, r) in [(v(10.17718140890661, 0.00042353260167566807), 4.492818569710141), (v(0.9080764122480219, 5.544898220587201), 5.7131476120741205)]
+    {
+        let c = sk.add_point(at, None).unwrap();
+        sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
+    }
+    let ends = [v(-37.29981679237982, -24.025452470362037), v(55.19619294049567, 23.519139056916867)];
+    let [a, b] = ends.map(|p| sk.add_point(p, None).unwrap());
+    sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    let whole = 14.67 * 11.289 * PI;
+    assert!((areas.iter().sum::<f64>() - whole).abs() < 0.01, "{areas:?} for {whole}");
+    assert!(areas.iter().any(|a| (a - 109.312_138).abs() < 1e-3), "{areas:?}");
+}
+
+/// #44022: a circle in an ellipse and one outside it that touch it 0.004 to 0.007 mm apart, beside the end of an
+/// axis. Between the two touches the ellipse lies on both circles, within the tolerance. The two circles came
+/// out as one area; the sketch keeps the areas it had before touches were read.
+#[test]
+fn two_circles_that_touch_an_ellipse_next_to_each_other_are_never_one_area() {
+    let sketches = [
+        ((18.773138013352575, 11.512904743731974), [((0.0003127, 2.8489022), 8.664002575126935), ((-0.0067738, 23.8359784), 12.323074195497403)]),
+        ((12.374058800684537, 9.62732490644527), [((0.0005777, 1.9255535), 7.7017714074522825), ((0.0138195, 23.4557902), 13.828468545770944)]),
+        ((18.59971680869583, 13.294773122094638), [((-0.0061908, 6.0437951), 7.250976961345412), ((-0.0020425, 33.028308), 19.733534954650473)]),
+        (
+            (27.001773253329283, 19.313619432102765),
+            [((15.1086591513845, 0.0004309644431493222), 11.8931140536123), ((39.50191515503248, -0.0010269247447989803), 12.500141921740985)],
+        ),
+    ];
+    for ((a, b), circles) in sketches {
+        let mut sk = Sketch::new();
+        let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(a, 0.0), None).unwrap());
+        sk.add_curve(CurveKind::Ellipse { c, m, r: b }, None).unwrap();
+        for ((x, y), r) in circles {
+            let c = sk.add_point(v(x, y), None).unwrap();
+            sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
+        }
+        let both: f64 = circles.iter().map(|(_, r)| r * r * PI).sum();
+        let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        assert!(areas.iter().all(|area| (area - both).abs() > 0.05), "{a} {b}: {areas:?}, both circles {both}");
+    }
+}
+
+/// #44022: a side of 0.001 mm that is drawn beside a touch stays a side. The circle stands on the top of a
+/// plate 0.003 mm short of its corner, where a spline 0.001 mm long goes down 0.0002 mm.
+#[test]
+fn a_drawn_side_of_a_micrometre_beside_a_touch_stays() {
+    let mut sk = Sketch::new();
+    let p = [(-10.0, 0.0), (0.0, 0.0), (0.0004, -0.00005), (0.001, -0.0002), (10.0, -0.0002), (10.0, -4.0), (-10.0, -4.0)]
+        .map(|(x, y)| sk.add_point(v(x, y), None).unwrap());
+    for (a, b) in [(0, 1), (3, 4), (4, 5), (5, 6), (6, 0)] {
+        sk.add_curve(CurveKind::Line { a: p[a], b: p[b] }, None).unwrap();
+    }
+    let short = CurveKind::Spline { pts: vec![p[1], p[2], p[3]], control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    sk.add_curve(short, None).unwrap();
+    let c = sk.add_point(v(-0.003, 5.0), None).unwrap();
+    sk.add_curve(CurveKind::Circle { c, r: 5.0 }, None).unwrap();
+    let profiles = find_profiles(&sk);
+    let mut areas: Vec<f64> = profiles.iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - 25.0 * PI).abs() < 1e-3 && (areas[1] - 79.998).abs() < 1e-3, "{areas:?}");
+    let ends = [v(0.0, 0.0), v(0.001, -0.0002)];
+    let short: f64 = profiles
+        .iter()
+        .flat_map(|p| p.region.loops())
+        .flat_map(|l| &l.segs)
+        .filter(|s| !s.is_line_or_arc() && ends.iter().any(|e| e.dist(s.start()) < 1e-7 || e.dist(s.end()) < 1e-7))
+        .map(Seg2::length)
+        .sum();
+    assert!((short - 1.02e-3).abs() < 2e-5, "{short}");
+}
+
+/// #43948: a circle that runs 9e-6 mm over the ellipse beside the end of its axis, where the ellipse is
+/// sampled, only touches it still. A line that crosses the circle there at 0.004 rad does cross it.
+#[test]
+fn beside_a_sampled_point_an_overlap_is_a_touch_and_a_crossing_line_is_none() {
+    let mut sk = Sketch::new();
+    let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(25.0, 0.0), None).unwrap());
+    sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+    let whole = 25.0 * 15.0 * PI;
+    let (sin, cos) = (0.01f64 / 15.0).det_sin_cos();
+    let (at, out) = (v(25.0 * cos, 15.0 * sin), v(15.0 * cos, 25.0 * sin).normalized().unwrap());
+    let areas = areas_with_a_touching_circle(&sk, at - out * 9e-6, out, 5.0);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - 25.0 * PI).abs() < 0.01 && (areas[1] - whole).abs() < 0.01, "{areas:?}");
+
+    let [a, b] = [v(25.04, -10.0), v(24.96, 10.0)].map(|p| sk.add_point(p, None).unwrap());
+    sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    let areas = areas_with_a_touching_circle(&sk, v(25.0, 0.0), v(-1.0, 0.0), 2.0);
+    assert!(areas.iter().any(|a| (a - 4.0 * PI).abs() < 1e-3), "the disc is there: {areas:?}");
+    assert!((areas.iter().sum::<f64>() - whole).abs() < 0.01, "{areas:?} for {whole}");
+}
+
 /// Areas a rounding apart are of one size, and so are those between which a row of such steps leads; an area
 /// larger by more is not, though it is the next in the list.
 #[test]

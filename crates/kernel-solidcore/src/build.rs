@@ -97,6 +97,42 @@ pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: 
     extrude_with(plane, regions, start, end, Some(one_curve))
 }
 
+/// Refuses `body`, the straight extrusion of `region` over `distance` whichever kernel made it,
+/// where its volume is not the region's area times the distance. Where an area ends in a thin tip
+/// or touches itself, as beside two curves that only just touch, its body can come out turned
+/// inside out or as another part of the sketch and still pass the kernel's check (#44022). Any
+/// other area is not measured.
+///
+/// The two may differ by a thousandth, and by 0.00001 mm along the region's box, more than the
+/// kernel's tolerance moves a wall. A body turned inside out has a negative volume. One that can't
+/// be measured either way says nothing of its volume and is given as it is; stopped work is passed on.
+///
+/// The router asks this of an extrusion with whole sides ([`extrude_whole_sides`]). The prisms
+/// this crate makes for its own booleans are not asked.
+///
+/// # Errors
+/// The refusal, or the stop.
+pub fn holds_region(body: &Body, region: &Region2, distance: f64) -> Result<()> {
+    if body.is_mesh() || !cad_geom::simple_region::may_touch_itself(region) {
+        return Ok(());
+    }
+    let volume = match crate::distance::signed_volume(body) {
+        Ok(volume) => volume,
+        Err(e) if crate::distance::stop(&e) => return Err(e),
+        Err(_) => return Ok(()),
+    };
+    let (area, bounds) = (region.area(), region.bounds());
+    let slack = 1e-3 * area + 1e-5 * 2.0 * (bounds.max - bounds.min).len();
+    if (volume - area * distance).abs() <= slack * distance {
+        return Ok(());
+    }
+    Err(KernelError::Failed(
+        "extrude: this area ends in a very thin tip or touches itself, and the body made of it is not the area drawn. \
+         Extrude it together with the areas beside it, or move the curves that touch there apart by 0.01 mm"
+            .into(),
+    ))
+}
+
 /// The degree of a free-form segment (a conic or a Bézier), none for a line or an arc.
 pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
     match *s {

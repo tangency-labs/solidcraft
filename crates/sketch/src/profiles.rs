@@ -12,6 +12,8 @@
 
 use crate::drawn_twice::{Drawings, LeaveOut};
 use cad_geom::det::DetMath;
+use cad_geom::moved_joint::moved_joint;
+use cad_geom::outline_touch::{ONE_DIRECTION, corners_fit, just_inside, turns_back, turns_off_circle, turns_off_line};
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
 use std::f64::consts::{PI, TAU};
@@ -58,6 +60,15 @@ pub const TANGENT_ANGLE_TOL: f64 = 1e-6;
 /// radius of 15).
 fn leave_same_way(angle: f64, dk: f64, reach: f64) -> bool {
     angle.abs() <= TANGENT_ANGLE_TOL.max(dk.abs() * reach.clamp(0.0, TANGENT_JOIN_TOL) * 0.5)
+}
+
+/// [`leave_same_way`] for a sampled curve and a line or arc it may only touch, at the end of a chord
+/// within [`NODE_TOL`] of that line or arc. That end is not the touch itself but some way `x` along
+/// from it: with bends `dk` apart the gap there is `dk * x^2 / 2`, at most twice [`NODE_TOL`] where
+/// the two run up to [`NODE_TOL`] into each other, and the tangents differ by `dk * x`. Taken as a
+/// crossing, such a touch lost the regions on both sides (#43948).
+fn touch_same_way(angle: f64, dk: f64) -> bool {
+    angle.abs() <= (4.0 * NODE_TOL * dk.abs()).sqrt()
 }
 
 /// A piece's chord, the length [`leave_same_way`] gives the bend to cross back within.
@@ -312,6 +323,22 @@ fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
     bows(off(line.seg.start_tangent(), along.start_tangent())) != bows(off(along.end_tangent(), line.seg.end_tangent()))
 }
 
+/// Whether pieces of two circles between the same two nodes are one path: they stay within twice `tol` of each
+/// other. Two circles that touch a sampled curve at one point meet at their touch and at the end of a chord some
+/// hundredths beside it. The pieces between the two bound no region, but at that end their directions cross, and the
+/// walk took the area inside the one circle and the area outside the other for one (#43948).
+fn arcs_touch_along(a: &Edge, b: &Edge, tol: f64) -> bool {
+    let along = if a.u == b.u { b.seg } else { b.seg.reversed() };
+    let near = |p: Vec2, q: Vec2| p.dist(q) <= 2.0 * tol;
+    let short = |s: &Seg2| matches!(s, Seg2::Arc { sweep, .. } if sweep.abs() < PI);
+    a.u != a.v
+        && short(&a.seg)
+        && short(&along)
+        && near(a.seg.start(), along.start())
+        && near(a.seg.mid(), along.mid())
+        && near(a.seg.end(), along.end())
+}
+
 /// Which edges stay in the graph: of pieces lying on top of each other between the same two
 /// nodes (a side drawn onto a projected edge, which the solver puts there only up to round-off),
 /// the first, so the earliest curve in sketch order names the shared edge, as when the pieces
@@ -319,11 +346,13 @@ fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
 /// round-off in their directions would make the turns at their ends disagree, so the regions on
 /// both sides would be lost (#635). Each piece left out is given as the kept piece it lies on, so
 /// the curve it belongs to still bounds the regions beside it (#20503). A line and an arc that
-/// touch along a piece are one only between the nodes `joins` allows ([`settled_overlaps`]), and
-/// pieces of two free-form curves where `one_course` says so.
+/// touch along a piece are one only between the nodes `joins` allows ([`settled_overlaps`]), as are pieces of
+/// two circles beside a node in `touched` ([`arcs_touch_along`]), and pieces of two free-form curves
+/// where `one_course` says so.
 fn without_overlaps(
     edges: &[Edge],
     tol: f64,
+    touched: &HashSet<usize>,
     one_course: &impl Fn(&Edge, &Edge) -> bool,
     joins: impl Fn(usize, usize) -> bool,
 ) -> Vec<Option<usize>> {
@@ -336,7 +365,9 @@ fn without_overlaps(
         _ if !(a.analytic && b.analytic) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
-            same_circle(center, radius, c2, r2, tol) && a.seg.mid().dist(b.seg.mid()) <= 2.0 * tol
+            let beside_a_touch = || touched.contains(&a.u) || touched.contains(&a.v);
+            (same_circle(center, radius, c2, r2, tol) && a.seg.mid().dist(b.seg.mid()) <= 2.0 * tol)
+                || (beside_a_touch() && joins(a.u, a.v) && arcs_touch_along(a, b, tol))
         }
         (Seg2::Line { .. }, Seg2::Arc { .. }) => joins(a.u, a.v) && touches_along(a, b, tol),
         (Seg2::Arc { .. }, Seg2::Line { .. }) => joins(a.u, a.v) && touches_along(b, a, tol),
@@ -379,17 +410,19 @@ fn settled_overlaps(
     edges: &[Edge],
     tol: f64,
     corners: Option<&[Vec2]>,
+    touched: &HashSet<usize>,
     one_course: &impl Fn(&Edge, &Edge) -> bool,
     course: &impl Fn(usize) -> Option<Seg2>,
 ) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
-    let joined = without_overlaps(edges, tol, one_course, |_, _| true);
-    let is_line = |e: &Edge| matches!(e.seg, Seg2::Line { .. });
-    let touching: Vec<&Edge> = edges
-        .iter()
-        .zip(&joined)
-        .filter(|(e, twin)| twin.and_then(|k| edges.get(k)).is_some_and(|k| is_line(k) != is_line(e)))
-        .map(|(e, _)| e)
-        .collect();
+    let joined = without_overlaps(edges, tol, touched, one_course, |_, _| true);
+    // The circle a piece is part of; none for a line.
+    let circle = |e: &Edge| if let Seg2::Arc { center, radius, .. } = e.seg { Some((center, radius)) } else { None };
+    let one_curve = |a: &Edge, b: &Edge| match (circle(a), circle(b)) {
+        (Some((c, r)), Some((c2, r2))) => same_circle(c, r, c2, r2, tol),
+        (a, b) => a.is_some() == b.is_some(),
+    };
+    let touching: Vec<&Edge> =
+        edges.iter().zip(&joined).filter(|(e, twin)| twin.and_then(|k| edges.get(k)).is_some_and(|k| !one_curve(k, e))).map(|(e, _)| e).collect();
     if touching.is_empty() {
         return (joined, Vec::new());
     }
@@ -408,7 +441,7 @@ fn settled_overlaps(
     let regions = |twins: &[Option<usize>]| -> Vec<(Vec<usize>, f64, f64)> {
         let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
         prune_dangling_edges(n, edges, &mut alive);
-        closed_walks(n, edges, &alive, corners, course)
+        closed_walks(n, edges, &alive, corners, touched, course)
             .into_iter()
             .filter_map(|walk| {
                 let segs: Vec<Seg2> = walk.iter().filter_map(|&h| half_edge(edges, h)).map(|(seg, _, _)| seg).collect();
@@ -418,7 +451,7 @@ fn settled_overlaps(
             })
             .collect()
     };
-    let mut twins = without_overlaps(edges, tol, one_course, |_, _| false);
+    let mut twins = without_overlaps(edges, tol, touched, one_course, |_, _| false);
     let apart = regions(&twins);
     // Whether a region is lost with `twins` left out: it is there where the regions on the same
     // side of its pieces make up its area. What is missing thinner than [`LOBE_WIDTH`], as where
@@ -443,7 +476,7 @@ fn settled_overlaps(
     let mut groups = vec![touches];
     for _ in 0..MAX_JOIN_TRIES {
         let Some(group) = groups.pop() else { break };
-        let with_group = without_overlaps(edges, tol, one_course, |u, _| settled.contains(&touch_at(u)) || group.contains(&touch_at(u)));
+        let with_group = without_overlaps(edges, tol, touched, one_course, |u, _| settled.contains(&touch_at(u)) || group.contains(&touch_at(u)));
         if !loses(&with_group) {
             settled.extend(group);
             twins = with_group;
@@ -541,7 +574,16 @@ fn bounds_a_region(area: f64, perimeter: f64) -> bool {
 /// region it goes round (#38165). A piece runs from node to node there: it starts up to the
 /// tolerance from its node, which between two curves that far apart is enough to turn the wrong
 /// way.
-fn closed_walks(n: usize, edges: &[Edge], alive: &[bool], corners: Option<&[Vec2]>, course: &impl Fn(usize) -> Option<Seg2>) -> Vec<Vec<usize>> {
+///
+/// At the `touched` nodes a sampled curve may only touch a line or arc ([`touch_same_way`]).
+fn closed_walks(
+    n: usize,
+    edges: &[Edge],
+    alive: &[bool],
+    corners: Option<&[Vec2]>,
+    touched: &HashSet<usize>,
+    course: &impl Fn(usize) -> Option<Seg2>,
+) -> Vec<Vec<usize>> {
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (ei, a) in alive.iter().enumerate() {
         if !*a {
@@ -596,7 +638,9 @@ fn closed_walks(n: usize, edges: &[Edge], alive: &[bool], corners: Option<&[Vec2
             let twin = h ^ 1;
             let kt = way(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
             let leaving = outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| way(o).map(|os| (os, o)));
-            let Some(next) = first_turn(back, kt, chord(&seg), leaving) else {
+            let sampled = |h: usize| edges.get(h / 2).is_some_and(|e| e.tag.is_some());
+            let may_touch = |a: Option<usize>, b: usize| touched.contains(&to) && sampled(a.unwrap_or(h)) != sampled(b);
+            let Some(next) = first_turn_at(back, kt, chord(&seg), leaving, may_touch) else {
                 ok = false;
                 break;
             };
@@ -786,6 +830,7 @@ fn restore_exact(
     (exact, places): (&std::collections::HashMap<usize, Vec<Seg2>>, &Places),
     straight_conics: &std::collections::HashMap<usize, Seg2>,
     corners: Option<(&HashSet<usize>, &[Vec2])>,
+    touch_at: &impl Fn(usize) -> Option<Vec2>,
 ) -> (Vec<Seg2>, Vec<LoopSegSource>, Vec<usize>) {
     let Walk { segs, ids, curves, param_ranges, ptags: tags, nodes, .. } = walk;
     let source = |x: usize| {
@@ -895,7 +940,9 @@ fn restore_exact(
         // ending on a curve within the join tolerance, or a chord of the polyline): where the
         // search finds none near the junction, the junction itself is the crossing, moved onto
         // the exact curve.
-        let crossing = refine_crossing(ra, rb, p0).filter(|(p, ..)| p.dist(p0) < 1e-2).or_else(|| project_junction(ra, rb, p0));
+        // Where the two only touch there is no crossing to search for: they meet in the touch.
+        let touch = ends_at.get(a).copied().flatten().and_then(touch_at).and_then(|p| meet_in_touch(ra, rb, p));
+        let crossing = touch.or_else(|| refine_crossing(ra, rb, p0)).filter(|(p, ..)| p.dist(p0) < 1e-2).or_else(|| project_junction(ra, rb, p0));
         let crossing = crossing.filter(|(p, ..)| p.dist(p0) < 1e-2);
         let crossing = match corners {
             None => crossing,
@@ -1756,6 +1803,30 @@ fn project_junction(a: &Run, b: &Run, p: Vec2) -> Option<(Vec2, f64, f64)> {
     (within && q.is_finite() && q.dist(p) <= JUNCTION_TOL).then_some((q, t, t))
 }
 
+/// The junction of an exact run with a line or arc that it only touches, at `p`, a point both pass through
+/// ([`touch_point`]): the point of the exact curve nearest `p` and its parameters. The plain run's end moves
+/// there, along its own circle for an arc, so `None` where that circle runs past the point by more than
+/// [`MERGE_TOL`], which would leave the joint open. `None` for two exact runs too.
+fn meet_in_touch(a: &Run, b: &Run, p: Vec2) -> Option<(Vec2, f64, f64)> {
+    let (seg, t, within, plain) = match (a, b) {
+        (Run::Exact { seg, t0, t1, .. }, Run::Plain(plain)) => {
+            let t = local_param(seg, p, *t1);
+            (seg, t, t > *t0 && t <= 1.0, plain.first())
+        }
+        (Run::Plain(plain), Run::Exact { seg, t0, t1, .. }) => {
+            let t = local_param(seg, p, *t0);
+            (seg, t, t >= 0.0 && t < *t1, plain.last())
+        }
+        _ => return None,
+    };
+    let q = seg.point_at(t);
+    let past = match plain?.0 {
+        Seg2::Arc { center, radius, .. } => (q.dist(center) - radius).abs(),
+        _ => 0.0,
+    };
+    (within && q.is_finite() && q.dist(p) <= NODE_TOL && past <= MERGE_TOL).then_some((q, t, t))
+}
+
 /// Parameter of the point of `s` nearest `p`, by Newton from `t`.
 fn local_param(s: &Seg2, p: Vec2, mut t: f64) -> f64 {
     for _ in 0..30 {
@@ -1837,6 +1908,20 @@ fn curvature(s: &Seg2) -> f64 {
 /// picked lost every region at a corner where two arcs leave along one line. Of equal turns the
 /// first in `leaving` is taken.
 fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterator<Item = (Seg2, T)>) -> Option<T> {
+    first_turn_at(back, kt, reach, leaving, |_, _| false)
+}
+
+/// [`first_turn`], where `may_touch` says which two pieces, by tag (`None` = the arriving one),
+/// [`touch_same_way`] applies to.
+fn first_turn_at<T: Copy>(
+    back: f64,
+    kt: f64,
+    reach: f64,
+    leaving: impl IntoIterator<Item = (Seg2, T)>,
+    may_touch: impl Fn(Option<T>, T) -> bool,
+) -> Option<T> {
+    let same_way =
+        |a: Option<T>, b: T, angle: f64, dk: f64, reach: f64| leave_same_way(angle, dk, reach) || (may_touch(a, b) && touch_same_way(angle, dk));
     // (clockwise turn from the way back, curvature, chord, tag)
     let mut turns: Vec<(f64, f64, f64, T)> = Vec::new();
     for (os, o) in leaving {
@@ -1844,7 +1929,7 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
         let mut raw = (back - os.start_tangent().angle()).rem_euclid(TAU);
         // Leaving along the way back: just clockwise of it when it bends away to the right of
         // it, a whole turn round otherwise.
-        if leave_same_way(raw.min(TAU - raw), kt - k, reach.min(length)) {
+        if same_way(None, o, raw.min(TAU - raw), kt - k, reach.min(length)) {
             raw = if kt - k > 1e-12 { 0.0 } else { TAU };
         }
         turns.push((raw, k, length, o));
@@ -1854,7 +1939,7 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
     let first = turns.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
     turns
         .into_iter()
-        .filter(|t| first.is_some_and(|f| leave_same_way(t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
+        .filter(|t| first.is_some_and(|f| same_way(Some(f.3), t.3, t.0 - f.0, t.1 - f.1, t.2.min(f.2))))
         .min_by(|a, b| b.1.total_cmp(&a.1).then(a.0.total_cmp(&b.0)))
         .map(|t| t.3)
 }
@@ -2506,6 +2591,101 @@ fn search_listed_by(sk: &Sketch, max_edges: usize, split: bool, cached: bool, li
 }
 
 fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea) -> ProfileSearch {
+    let (found, touched, crowded) = search_touching(sk, max_edges, split, cached, listing, true);
+    if !touched {
+        return found;
+    }
+    // The whole sketch again, not only the curves beside the touch: with one area left out and another
+    // kept, an extrusion of all of them would leave the one out without a message.
+    let (crossing, ..) = search_touching(sk, max_edges, split, cached, listing, false);
+    let clear = !crowded
+        && found.profiles.iter().all(|p| corners_fit(&p.region, 2.0 * NODE_TOL))
+        && nothing_lost(&found.profiles, &crossing.profiles)
+        && circles_apart(sk, &found.profiles);
+    if clear { found } else { crossing }
+}
+
+/// Whether `found` has every area of `crossing`, the same sketch with its touches taken for crossings. A
+/// touch read right only adds areas, but one curve can touch two others at a point and be near enough to
+/// only one of them there ([`NODE_TOL`]): read as a touch with the one and a crossing with the other, it lost
+/// the area between the two, without a message (#43948).
+fn nothing_lost(found: &[Profile], crossing: &[Profile]) -> bool {
+    let length = |p: &Profile| p.region.loops().flat_map(|l| &l.segs).map(Seg2::length).sum::<f64>();
+    let area = |of: &[Profile]| of.iter().map(|p| p.area).sum::<f64>();
+    // The two readings put a corner at another point of a gap at most twice the tolerance wide.
+    let moved = crossing.iter().map(length).sum::<f64>() * 2.0 * NODE_TOL;
+    // The crumbs between two crossings beside one touch are no areas of the drawing.
+    let drawn: Vec<&Profile> = crossing.iter().filter(|p| 2.0 * p.area > length(p) * HAIRLINE_WIDTH).collect();
+    // Just inside the middle of each side.
+    let beside = |p: &Profile| -> Vec<Vec2> {
+        let inside = p.area / length(p).max(NODE_TOL);
+        just_inside(&p.region, inside).into_iter().filter(|q| p.contains(*q)).collect()
+    };
+    area(found) >= area(crossing) - moved
+        && found.len() >= drawn.len()
+        && drawn.iter().all(|p| beside(p).iter().all(|q| found.iter().any(|f| f.contains(*q))))
+}
+
+/// Whether each circle that no other curve crosses is filled by areas of its own, none of which runs on
+/// past it. Beside a closed spline a touch at one of its points can leave a circle in it with no area, or
+/// take the spline and a circle outside it for one: the search without touches has no area there, so
+/// [`nothing_lost`] sees neither (#43948).
+fn circles_apart(sk: &Sketch, found: &[Profile]) -> bool {
+    let round = |ci: usize| match sk.curves.get(ci)?.kind {
+        CurveKind::Circle { c, r } => Some((sk.point(c)?, r)),
+        _ => None,
+    };
+    // A circle that is the whole outline of an area is all right: most are, as in a plate full of holes.
+    let alone: HashSet<&str> = found.iter().filter_map(|p| if let [id] = p.outer_curves.as_slice() { Some(id.as_str()) } else { None }).collect();
+    let curves = searched_curves(sk);
+    let unsure: Vec<(usize, Vec2, f64)> = curves
+        .iter()
+        .filter(|&&ci| sk.curves.get(ci).is_some_and(|c| !alone.contains(c.id.as_str())))
+        .filter_map(|&ci| round(ci).map(|(c, r)| (ci, c, r)))
+        .collect();
+    if unsure.is_empty() {
+        return true;
+    }
+    // On the curves as they are: a chord of one that touches a circle inside it cuts into the circle.
+    let drawn = |ci: usize| sk.exact_segs(ci).unwrap_or_else(|| sk.segs(ci));
+    let along = |s: Seg2| (0..=32).map(move |k| s.point_at(f64::from(k) / 32.0));
+    let points: Vec<(usize, Vec<Vec2>)> = curves.iter().map(|&ci| (ci, drawn(ci).into_iter().flat_map(along).collect())).collect();
+    unsure.into_iter().all(|(ci, c, r)| {
+        let crosses = |pts: &[Vec2]| {
+            let side = |out: f64| pts.iter().any(|p| (p.dist(c) - r) * out > TOLD_APART);
+            side(1.0) && side(-1.0)
+        };
+        if points.iter().any(|(other, pts)| *other != ci && crosses(pts)) {
+            return true;
+        }
+        // Just inside the circle, at places no drawing puts a corner or a chord on purpose.
+        let within = |p: &Profile| p.region.outer.segs.iter().flat_map(|s| [s.start(), s.point_at(0.5)]).all(|q| q.dist(c) <= r + TOLD_APART);
+        let rim = sk.segs(ci);
+        rim.iter().flat_map(|s| [0.137, 0.459, 0.823].map(|t| s.point_at(t))).all(|q| {
+            let q = c + (q - c) * 0.99;
+            found.iter().any(|p| p.contains(q) && within(p))
+        })
+    })
+}
+
+thread_local! {
+    /// `touching` of the [`search_touching`] under way on this thread, for every [`island_loops`] it calls.
+    static TOUCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// [`search_without_closing_lines`], with `touching` where a sampled curve may only touch a line or arc
+/// beside the end of a chord ([`touch_same_way`]). Without it such a touch is taken for a crossing, and the
+/// areas beside it are left out. Also says whether there was such a touch, and whether two were too near
+/// each other to be told apart ([`Island::crowded`]).
+fn search_touching(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea, touching: bool) -> (ProfileSearch, bool, bool) {
+    /// Puts the setting back, also when the search panics.
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            TOUCHING.set(self.0);
+        }
+    }
+    let _before = Before(TOUCHING.replace(touching));
     let curves = searched_curves(sk);
     let groups = if split { islands(sk, &curves) } else { vec![curves] };
     // The islands this search finds or puts are not dropped for its later ones.
@@ -2516,8 +2696,10 @@ fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cach
             if !cached {
                 return Arc::new(island_drawn_once(sk, group, max_edges));
             }
-            let key = fingerprint(sk, group, max_edges);
-            if let Some(hit) = island_cache::get(key) {
+            let key = fingerprint(sk, group, max_edges) ^ u128::from(!touching);
+            // An island where no curve was taken to only touch another is the same either way.
+            let same = || island_cache::get(key ^ 1).filter(|i| !touching && !i.touched);
+            if let Some(hit) = island_cache::get(key).or_else(same) {
                 return hit;
             }
             let island = Arc::new(island_drawn_once(sk, group, max_edges));
@@ -2525,7 +2707,8 @@ fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cach
             island
         })
         .collect();
-    ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), profiles: assemble(sk, &found, listing) }
+    let search = ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), profiles: assemble(sk, &found, listing) };
+    (search, found.iter().any(|i| i.touched), found.iter().any(|i| i.crowded))
 }
 
 /// How the walk round the regions turns where pieces of several free-form curves meet.
@@ -2663,6 +2846,13 @@ struct Island {
     whole: bool,
     /// Whether an edge was left out because it leads nowhere.
     loose: bool,
+    /// Whether a sampled curve was taken to only touch a line or arc beside the end of a chord ([`TOUCHING`]).
+    touched: bool,
+    /// Those touches, where they were found ([`touch_point`]).
+    touch_points: Vec<Touch>,
+    /// Whether a sampled curve touches two others so near to each other that the three can't be told apart there
+    /// ([`touches_beside`]): two circles, one in an ellipse and one outside, came out as one area (#44022).
+    crowded: bool,
 }
 
 struct IslandLoop {
@@ -2786,6 +2976,155 @@ fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, other: &Shape, tol: f
             s.is_finite() && s * s_off.signum() >= -tol
         })
         .then_some(on)
+}
+
+/// How far the free-form segment `seg` turns off `other` at `t`, times its speed: of either sign beside a touch.
+fn turn_off(seg: &Seg2, other: &Shape, t: f64) -> f64 {
+    match *other {
+        Shape::Line { a, b } => turns_off_line(seg, t, [a, b], MERGE_TOL),
+        Shape::Round { c, .. } => turns_off_circle(seg, t, c, MERGE_TOL),
+    }
+}
+
+/// The difference in bend of `seg` at `t` and `other`, with its sign: the change of [`turn_off`] along the segment.
+fn bends_apart(seg: &Seg2, other: &Shape, t: f64) -> f64 {
+    let (speed, dt) = (seg.derivative(t).len(), 1e-6);
+    ((turn_off(seg, other, t + dt) - turn_off(seg, other, t - dt)) / (2.0 * dt)) / (speed * speed).max(1e-300)
+}
+
+/// Whether `seg`, which touches `other` at or beside its point `at`, touches `third` at another point so near
+/// that all of it between the two touches lies within [`TOLD_APART`] of both. At a way `x` from a touch it turns
+/// off by `x` times the difference in bend, and lies half of `x` times that beside it.
+fn touches_beside(seg: &Seg2, at: Vec2, other: &Shape, third: &Shape) -> bool {
+    if third.param_on(at, TOLD_APART).is_none() && end_param(third, at, TOLD_APART).is_none() {
+        return false;
+    }
+    let t = seg.closest_param(at);
+    let speed = seg.derivative(t).len().max(1e-300);
+    // The way along to the touch with `with`, and how far that can be.
+    let way = |with: &Shape| {
+        let bend = bends_apart(seg, with, t);
+        let bend = if bend.abs() < 1e-12 { 1e-12 } else { bend };
+        (turn_off(seg, with, t) / speed / bend, (4.0 * TOLD_APART / bend.abs()).sqrt())
+    };
+    let ((to_other, _), (to_third, reach)) = (way(other), way(third));
+    to_third.abs() <= reach && (to_third - to_other).abs() > MERGE_TOL
+}
+
+/// The point of the free-form segment `seg` where it touches `other`, near `on`, the end of a chord within
+/// `tol` of `other`: there the two run the same way. The gap between them grows by half their difference in
+/// bend times the square of the way from the touch, so `on` is within [`touch_same_way`]'s way of it, and the
+/// touch is looked for up to twice as far. `None` where the two don't run the same way in that reach.
+///
+/// `None` too where the two are further apart there than [`MERGE_TOL`], and so share no point.
+///
+/// Beside an end of the segment that lies on `other` within `tol`, the piece between the two lies on it all
+/// along, a side the kernel refuses beside the other's. Where the two run one way at that end, the end is
+/// the touch. Else it is told, for the piece of the curve on its other side to go on to the touch instead
+/// ([`with_joints_moved`]). A side drawn off `other` is no such piece, however short.
+fn touch_point(seg: &Seg2, other: &Shape, on: Vec2, tol: f64) -> Option<Touch> {
+    let t0 = seg.closest_param(on);
+    let off = |t: f64| turn_off(seg, other, t);
+    let (speed, apart) = (seg.derivative(t0).len(), bends_apart(seg, other, t0).abs());
+    let step = 2.0 * (4.0 * tol / apart.max(1e-12)).sqrt() / speed.max(1e-12);
+    let (mut lo, mut hi) = ((t0 - step).max(0.0), (t0 + step).min(1.0));
+    let (lo_reach, hi_reach) = (lo, hi);
+    let first = off(lo);
+    if !(first.is_finite() && off(hi).is_finite()) || first * off(hi) > 0.0 {
+        return None;
+    }
+    // Halved until the two are neighbouring numbers.
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if off(mid) * first > 0.0 { lo = mid } else { hi = mid }
+    }
+    let at = seg.point_at(0.5 * (lo + hi));
+    let touches = |p: &Vec2| p.is_finite() && side_of(other, *p).abs() <= MERGE_TOL;
+    if !touches(&at) {
+        return None;
+    }
+    let end = [(0.0, seg.start()), (1.0, seg.end())]
+        .into_iter()
+        .filter(|(t, p)| (lo_reach..=hi_reach).contains(t) && side_of(other, *p).abs() <= tol)
+        .min_by(|(_, p), (_, q)| p.dist(at).total_cmp(&q.dist(at)));
+    Some(match end {
+        Some((t, p)) if touches(&p) && off(t).abs() <= 0.5 * ONE_DIRECTION * seg.derivative(t).len() => Touch { at: p, joint: None },
+        Some((_, p)) if p.dist(at) > MERGE_TOL => Touch { at, joint: Some(p) },
+        _ => Touch { at, joint: None },
+    })
+}
+
+/// A place where a sampled curve only touches a line or arc ([`touch_point`]).
+#[derive(Clone, Copy)]
+struct Touch {
+    at: Vec2,
+    /// The end of the curve's segment beside it, where all between the two lies on the line or arc.
+    joint: Option<Vec2>,
+}
+
+/// How far (mm) curves have to part between two touches for the areas there to come out right. Of 800 ellipses
+/// with two circles touching them 0.0001 to 0.2 mm apart, some went wrong up to 6.5 times [`NODE_TOL`].
+const TOLD_APART: f64 = 10.0 * NODE_TOL;
+
+/// How near (mm) two ends are one point, for a joint of a curve's own segments.
+const ONE_JOINT: f64 = 1e-9;
+
+/// A joint of a curve's segments that [`with_joints_moved`] moved.
+struct MovedJoint {
+    from: Vec2,
+    to: Vec2,
+    /// The two segments it joined, as they were.
+    drawn: [Seg2; 2],
+}
+
+/// Moves each joint of `segs`, the segments of one curve, that a touch is beside ([`Touch::joint`]) to the
+/// touch, so no segment of a few micrometres is left between them. Gives those it moved. An end the
+/// drawing gives the curve joins nothing and stays.
+fn with_joints_moved(segs: &mut [Seg2], touches: &[Touch]) -> Vec<MovedJoint> {
+    let mut moved = Vec::new();
+    for (to, from) in touches.iter().filter_map(|t| Some((t.at, t.joint?))) {
+        for i in 0..segs.len() {
+            let next = (i + 1) % segs.len();
+            let (Some(a), Some(b)) = (segs.get(i).copied(), segs.get(next).copied()) else { continue };
+            if i == next || a.end().dist(from) > ONE_JOINT || b.start().dist(from) > ONE_JOINT {
+                continue;
+            }
+            if let Some((longer, shorter)) = moved_joint(&a, &b, to, ONE_JOINT) {
+                for (k, s) in [(i, longer), (next, shorter)] {
+                    if let Some(slot) = segs.get_mut(k) {
+                        *slot = s;
+                    }
+                }
+                moved.push(MovedJoint { from, to, drawn: [a, b] });
+            }
+        }
+    }
+    moved
+}
+
+/// `segs`, an outline, with every joint it runs straight on through put back where the curve has it: only
+/// a corner needs it at the touch, and a segment as drawn has its curve's name.
+fn with_joints_back(mut segs: Vec<Seg2>, moved: &[MovedJoint]) -> Vec<Seg2> {
+    for m in moved {
+        for i in 0..segs.len() {
+            let next = (i + 1) % segs.len();
+            let (Some(a), Some(b)) = (segs.get(i).copied(), segs.get(next).copied()) else { continue };
+            if i == next || a.end().dist(m.to) > ONE_JOINT || b.start().dist(m.to) > ONE_JOINT || turns_back(&a, &b) {
+                continue;
+            }
+            let Some((a, b)) = moved_joint(&a, &b, m.from, ONE_JOINT) else { continue };
+            let as_drawn = |s: Seg2| {
+                let same = |d: &Seg2| [0.0, 0.5, 1.0].iter().all(|t| d.point_at(*t).dist(s.point_at(*t)) <= ONE_JOINT);
+                m.drawn.iter().flat_map(|d| [*d, d.reversed()]).find(same).unwrap_or(s)
+            };
+            for (k, s) in [(i, a), (next, b)] {
+                if let Some(slot) = segs.get_mut(k) {
+                    *slot = as_drawn(s);
+                }
+            }
+        }
+    }
+    segs
 }
 
 /// How far apart two curves' pieces must be to search them separately: well past every
@@ -3189,7 +3528,24 @@ fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
     a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
 }
 
+/// The closed loops of a group of curves, with touches read as [`TOUCHING`] says.
+///
+/// Where a sampled curve is found to only touch a line or arc beside the end of a chord, it is searched once
+/// more with that chord ending in the touch itself ([`touch_point`]): beside it the two curves run apart by a
+/// few hundredths of a radian, and an area ending in a tip there turned inside out (#43948).
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
+    let found = island_loops_through(sk, curves, max_edges, turns, &[]);
+    if found.touch_points.is_empty() {
+        return found;
+    }
+    let mut through = island_loops_through(sk, curves, max_edges, turns, &found.touch_points);
+    through.crowded |= found.crowded;
+    through
+}
+
+/// [`island_loops`], the sampled curves passing through each of `touch_points` that lies on them.
+fn island_loops_through(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, touch_points: &[Touch]) -> Island {
+    let touching = TOUCHING.get();
     let tol = NODE_TOL;
     let mut incomplete = false;
     let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
@@ -3237,6 +3593,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         .filter(|p| p.is_finite())
         .collect();
     curve_ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+    // The sampled curves pass through the touches too, which are no ends of a curve.
+    let mut passed: Vec<Vec2> = curve_ends.iter().copied().chain(touch_points.iter().map(|t| t.at)).collect();
+    let mut moved_joints: Vec<MovedJoint> = Vec::new();
+    passed.sort_by(|a, b| a.x.total_cmp(&b.x));
     for &ci in curves {
         let Some(c) = sk.curves.get(ci) else { continue };
         if c.construction || c.centerline || c.infinite {
@@ -3284,7 +3644,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             // Free-form curves take part as polylines of their exact segments; loops that use
             // a whole segment get the exact one back.
             _ => match sk.exact_segs(ci) {
-                Some(ex) => {
+                Some(mut ex) => {
+                    moved_joints.extend(with_joints_moved(&mut ex, touch_points));
                     if matches!(c.kind, CurveKind::Ellipse { .. } | CurveKind::Spline { periodic: true, .. })
                         || ex.first().zip(ex.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= ENDPOINT_JOIN_TOL)
                     {
@@ -3293,7 +3654,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     let denom = ex.len() as f64;
                     let mut spans = Vec::with_capacity(ex.len());
                     for (k, seg) in ex.iter().enumerate() {
-                        let (poly, at) = polyline_through(seg, &curve_ends, tol);
+                        let (poly, at) = polyline_through(seg, &passed, tol);
                         let n = poly.len().saturating_sub(1);
                         spans.push(n);
                         for (j, (w, u)) in poly.windows(2).zip(at.windows(2)).enumerate() {
@@ -3505,6 +3866,11 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // whole circle at most, as two whole circles keep their crossings.
     let mut carrier: Vec<usize> = (0..shapes.len()).collect();
     let mut anchors: Vec<Vec2> = Vec::new();
+    // Ends of chords where a sampled curve may only touch a line or arc ([`chord_crossing_from_sampling`]).
+    let mut touches: Vec<Vec2> = Vec::new();
+    // The touches themselves, one for those closer than cuts are told apart.
+    let mut exact_touches: Vec<Touch> = Vec::new();
+    let mut crowded = false;
     if crossings {
         let mut whole: Vec<bool> = shapes.iter().map(|(_, s)| s.is_full()).collect();
         for (i, (ci, x)) in shapes.iter().enumerate() {
@@ -3547,7 +3913,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     let tag = tags.get(c).copied().flatten();
                     match (chord, tag) {
                         (Some(chord), Some((ci, k, _, _))) => {
-                            exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|seg| chord_crossing_from_sampling(&chord, seg, other, tol))
+                            let seg = exact.get(&ci).and_then(|ex| ex.get(k))?;
+                            let on = chord_crossing_from_sampling(&chord, seg, other, tol)?;
+                            Some((on, touch_point(seg, other, on, tol), (ci, seg, *other)))
                         }
                         _ => None,
                     }
@@ -3555,7 +3923,17 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 let unsampled = |c: usize| tags.get(c).copied().flatten().is_none();
                 let touch = if unsampled(gj) { sampled(i, gy) } else { None }.or_else(|| if unsampled(gi) { sampled(j, gx) } else { None });
                 let mut pts = intersections_within(gx, gy, tol);
-                if let Some(on) = touch {
+                if let Some((on, exactly, (curve, seg, other))) = touch {
+                    if touching {
+                        touches.push(on);
+                        let at = exactly.map_or(on, |t| t.at);
+                        let by = if curve == *ci { *cj } else { *ci };
+                        let thirds = shapes.iter().zip(&tags).filter(|((c, _), tag)| tag.is_none() && *c != curve && *c != by);
+                        crowded = crowded || thirds.map(|((_, third), _)| third).any(|third| touches_beside(seg, at, &other, third));
+                        if let Some(p) = exactly.filter(|p| exact_touches.iter().all(|q| q.at.dist(p.at) > tol * 100.0)) {
+                            exact_touches.push(p);
+                        }
+                    }
                     pts.retain(|p| p.dist(on) <= tol * 100.0);
                 }
                 // A tangent touch gives two nearly equal roots: one point.
@@ -3846,6 +4224,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     for e in &edges {
         *between.entry((e.u.min(e.v), e.u.max(e.v))).or_default() += 1;
     }
+    let touched: Vec<usize> = touches.iter().map(|p| node(*p, None)).collect();
     let mut short: Vec<usize> = (0..nodes.len()).collect();
     let edge_count = edges.len();
     edges.retain(|e| {
@@ -3864,6 +4243,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         e.u = find(&mut short, e.u);
         e.v = find(&mut short, e.v);
     }
+    let touched: HashSet<usize> = touched.into_iter().map(|i| find(&mut short, i)).collect();
     // A line or short arc whose ends merged into one node within `tol` is a zero-length
     // self-loop (such as a micro-step between MERGE_TOL and tol): left in the graph, its two
     // half-edges break the face walk around the enclosing loop. Longer self-loops (a full
@@ -3922,7 +4302,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                         })
                     }))
         };
-        settled_overlaps(n, &edges, tol, corners, &one_course, &course)
+        settled_overlaps(n, &edges, tol, corners, &touched, &one_course, &course)
     };
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
@@ -3974,7 +4354,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         let mut lobe_twins: HashSet<usize> = HashSet::new();
         let mut traced: Vec<(usize, Vec<usize>, bool)> = Vec::new();
         let joints = node_joints(n, &edges, &alive);
-        let walks = closed_walks(n, &edges, &alive, corners, &course);
+        let walks = closed_walks(n, &edges, &alive, corners, &touched, &course);
         let whole = pass == 0 && walks_every_region(n, &edges, &alive, &walks);
         let mut traces: Vec<Walk> = Vec::new();
         for mut hs in walks {
@@ -4032,6 +4412,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         // By pieces, the curves come back in all loops together: a corner where one keeps the
         // chords is one of chords in each that has it, or two regions' copies of a shared edge
         // would differ.
+        let touch_at = |node: usize| nodes.get(node).copied().filter(|_| touched.contains(&node));
         let mut by_chords: HashSet<usize> = HashSet::new();
         let mut restored: Vec<(Vec<Seg2>, Vec<LoopSegSource>)> = vec![Default::default(); traces.len()];
         let mut again: Vec<usize> = (0..traces.len()).collect();
@@ -4039,7 +4420,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             let mut more: HashSet<usize> = HashSet::new();
             for &i in &again {
                 let (Some(w), Some(to)) = (traces.get(i), restored.get_mut(i)) else { continue };
-                let (segs, sources, without) = restore_exact(w, (&exact, &places), &straight_conic_segs, corners.map(|at| (&by_chords, at)));
+                let (segs, sources, without) =
+                    restore_exact(w, (&exact, &places), &straight_conic_segs, corners.map(|at| (&by_chords, at)), &touch_at);
                 *to = (segs, sources);
                 more.extend(without);
             }
@@ -4055,7 +4437,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             for src in &mut seg_sources {
                 src.closed = closed_curves.contains(&src.curve);
             }
-            let lp = Loop2 { segs: close_line_joints(segs, ENDPOINT_JOIN_TOL) };
+            let lp = Loop2 { segs: with_joints_back(close_line_joints(segs, ENDPOINT_JOIN_TOL), &moved_joints) };
             let area = lp.signed_area();
             let perimeter: f64 = lp.segs.iter().map(Seg2::length).sum();
             // A sliver a chorded curve's chords leave against an analytic curve where the two
@@ -4114,7 +4496,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
         break whole;
     };
-    Island { loops, incomplete, whole, loose }
+    Island { loops, incomplete, whole, loose, touched: !(touches.is_empty() && touch_points.is_empty()), touch_points: exact_touches, crowded }
 }
 
 /// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via
@@ -5938,6 +6320,29 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcraft_geom::Aabb2;
 
+    /// #43948: areas read with touches stand only where they hold every area there is without. One left out,
+    /// one too small, and one kept while another is left out all count as lost.
+    #[test]
+    fn an_area_missing_or_cut_down_is_lost() {
+        let squares = |sizes: &[(f64, f64)]| {
+            let mut sk = Sketch::new();
+            for (x, size) in sizes {
+                let corners = [(0.0, 0.0), (*size, 0.0), (*size, 10.0), (0.0, 10.0)].map(|(dx, y)| Vec2::new(x + dx, y));
+                for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+                    sk.add_line(*a, *b, None, None, None).unwrap();
+                }
+            }
+            find_profiles(&sk)
+        };
+        let two = squares(&[(0.0, 10.0), (30.0, 10.0)]);
+        assert_eq!(two.len(), 2);
+        assert!(nothing_lost(&two, &two));
+        assert!(nothing_lost(&squares(&[(0.0, 10.0), (30.0, 10.0), (60.0, 10.0)]), &two), "one more is no loss");
+        for less in [vec![], vec![(0.0, 10.0)], vec![(0.0, 10.0), (30.0, 9.0)], vec![(0.0, 10.0), (60.0, 10.0)]] {
+            assert!(!nothing_lost(&squares(&less), &two), "{less:?}");
+        }
+    }
+
     /// The end joins' hasher is fixed (the same key hashes the same in every process), keys
     /// differing in order differ, and neighbouring cells and indices spread over the low bits a
     /// table takes its bucket from.
@@ -7224,6 +7629,9 @@ mod tests {
                 incomplete: false,
                 whole: true,
                 loose: false,
+                touched: false,
+                touch_points: Vec::new(),
+                crowded: false,
             }));
             curve_seq += 1;
             cid
@@ -7275,7 +7683,15 @@ mod tests {
         let mut with_nan = islands.clone();
         let mut nan_loop = IslandLoop::new(rect_loop(500.0, 0.0, 510.0, 10.0), vec!["nan".into()], 0, None, (1, curve_seq, 0));
         nan_loop.area = f64::NAN;
-        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true, loose: false }));
+        with_nan.push(Arc::new(Island {
+            loops: vec![nan_loop],
+            incomplete: false,
+            whole: true,
+            loose: false,
+            touched: false,
+            touch_points: Vec::new(),
+            crowded: false,
+        }));
         assert_same(&assemble(&sk, &with_nan, shown_area), &assemble_naive(&sk, &with_nan));
     }
 
@@ -7393,6 +7809,28 @@ mod tests {
         assert_eq!(every, (0..10).collect::<Vec<usize>>());
         let then: Vec<Profile> = old.iter().map(|n| now[*n].clone()).collect();
         assert_ne!(row(&then), drawn);
+    }
+
+    /// The numbers older designs saved are looked up among the areas the list has now, also where a
+    /// circle touches the ellipse it is drawn in (#43948): the list by the old areas keeps the same ones.
+    #[test]
+    fn numbers_up_to_0_61_are_of_the_same_areas_beside_a_touch() {
+        for k in 0..40 {
+            let (sin, cos) = cad_geom::det::sin_cos(0.2 + 0.0005 * f64::from(k));
+            let at = Vec2::new(25.0 * cos, 15.0 * sin);
+            let inward = Vec2::new(-15.0 * cos, -25.0 * sin).normalized().unwrap();
+            let mut sk = Sketch::new();
+            let (c, m) = (sk.add_point(Vec2::ZERO, None).unwrap(), sk.add_point(Vec2::new(25.0, 0.0), None).unwrap());
+            sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+            sk.add_circle(at + inward * 5.0, 5.0, None, None).unwrap();
+            let now = find_profiles(&sk);
+            let then = search_listed_by(&sk, MAX_EDGES, true, true, area_about_origin).profiles;
+            assert_eq!((now.len(), then.len()), (2, 2), "touch {k}");
+            let numbers = profile_numbers_up_to_0_61(&sk);
+            for (old, number) in then.iter().zip(&numbers) {
+                assert_eq!((old.area.to_bits(), &old.region), (now[*number].area.to_bits(), &now[*number].region), "touch {k}: {numbers:?}");
+            }
+        }
     }
 
     /// A circle drawn twice at one place is one region far from the origin too (#5543): the two
@@ -8355,7 +8793,15 @@ mod tests {
         fn island_of(weight: usize) -> Arc<Island> {
             let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
             let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
-            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true, loose: false })
+            Arc::new(Island {
+                loops: vec![lp],
+                incomplete: false,
+                whole: true,
+                loose: false,
+                touched: false,
+                touch_points: Vec::new(),
+                crowded: false,
+            })
         }
 
         /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in

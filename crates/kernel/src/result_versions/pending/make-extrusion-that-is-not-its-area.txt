@@ -1,0 +1,1 @@
+make: a straight extrusion that is not as big as its area times its height is refused where the area ends in a tip or touches itself (#44022)
