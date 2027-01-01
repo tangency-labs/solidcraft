@@ -364,6 +364,9 @@ pub struct ViewportState {
     /// ([`section_preview_state`]). The model's key, picking, the clip, the dialog's arrow, rings
     /// and panel all read it every frame: it is worked out once for each change (#28122).
     section_preview: std::sync::Mutex<Option<SectionPreview>>,
+    /// The lengths typed in that dialog, read for its command, which is made before the preview
+    /// above can be looked up (#46315).
+    pub(crate) typed_lengths: crate::length_input::TypedLengths,
     /// How many times [`section_preview_state`] worked a preview out.
     #[cfg(test)]
     pub(crate) section_previews: std::sync::atomic::AtomicUsize,

@@ -2,10 +2,54 @@
 //! parameter expressions keep their meaning. The engine and saved geometry remain in mm.
 
 use cad_geom::det::DetMath;
+use solidcraft_engine::Session;
 use solidcraft_engine::doc::{
     Document,
     expr::{Kind, unit_info},
 };
+
+/// The lengths typed in a window as its command takes them ([`Session::typed_length_text`]), read
+/// once while the text and the design stay the same: reading one works out every parameter of the
+/// design, and an open Section Analysis window is asked for its command many times a frame.
+///
+/// The design is held weakly. While it is, a change of it, its unit or a parameter, gives it another
+/// address, and its own cannot come back as another design's.
+#[derive(Default)]
+pub(crate) struct TypedLengths {
+    read: std::sync::Mutex<ReadLengths>,
+    /// How many times a length was read.
+    #[cfg(test)]
+    pub(crate) reads: std::sync::atomic::AtomicUsize,
+}
+
+/// The design, and each text read in it with what the command gets.
+type ReadLengths = (std::sync::Weak<Document>, Vec<(String, Option<String>)>);
+
+impl TypedLengths {
+    /// More texts than a window has lengths; a drag reads another one each frame.
+    const KEPT: usize = 4;
+
+    /// [`Session::typed_length_text`] of `typed` in the design of `s`.
+    pub(crate) fn text(&self, s: &Session, typed: &str) -> Option<String> {
+        let mut kept = self.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (doc, texts) = &mut *kept;
+        if !std::ptr::eq(doc.as_ptr(), std::sync::Arc::as_ptr(&s.doc)) {
+            *doc = std::sync::Arc::downgrade(&s.doc);
+            texts.clear();
+        }
+        if let Some((_, text)) = texts.iter().find(|(t, _)| t == typed) {
+            return text.clone();
+        }
+        #[cfg(test)]
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let text = s.typed_length_text(typed);
+        if texts.len() >= Self::KEPT {
+            texts.remove(0);
+        }
+        texts.push((typed.to_string(), text.clone()));
+        text
+    }
+}
 
 pub(crate) fn unit(doc: &Document) -> &str {
     solidcraft_engine::doc::expr::length_unit_or_mm(&doc.units)

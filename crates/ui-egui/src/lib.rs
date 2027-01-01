@@ -472,6 +472,8 @@ mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
 pub(crate) mod section_look_at;
+#[cfg(test)]
+mod section_window_cost_tests;
 pub mod select_other;
 pub mod selection;
 pub(crate) mod selection_mode;

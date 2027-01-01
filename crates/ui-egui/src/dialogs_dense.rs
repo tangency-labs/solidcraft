@@ -3157,15 +3157,10 @@ pub(super) struct SavedSectionDraft {
 /// The design's saved Section Analyses (#20649): pick one to show it, save the section on show
 /// under a name, rename or delete one. Each action is a command.
 fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
-    let list = app.run("inspect.section.list", json!({})).unwrap_or(Value::Null);
-    let shown = list.get("shown").and_then(Value::as_str).map(str::to_string);
-    let names: Vec<String> = list
-        .get("sections")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|x| x.get("name").and_then(Value::as_str).map(str::to_string))
-        .collect();
+    // Read from the design, not with `inspect.section.list`: this runs every frame, and what goes
+    // with a command costs more the larger the design is (#46315).
+    let names: Vec<String> = app.session.doc.saved_sections.iter().map(|x| x.name.clone()).collect();
+    let shown = app.session.saved_section_on_show().map(|x| x.name.clone());
     let live = !app.session.section.is_empty() || !app.session.section_hidden.is_empty();
     if names.is_empty() && !live {
         return;
