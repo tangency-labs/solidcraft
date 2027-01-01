@@ -16364,6 +16364,7 @@ fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edg
         return None;
     }
     let st = s.model.state();
+    let stored = point;
     let (source, index, point) = if edge {
         let (b, hit) = st
             .bodies
@@ -16379,6 +16380,13 @@ fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edg
     } else {
         let hit = naming::locate_face(&st, name, point)?;
         (st.bodies.get(hit.body)?, hit.face, hit.point)
+    };
+    // The command finds the face again by this point. Where the face has moved off the stored
+    // point, its nearest point is on an edge, and a pick there takes the face beside it.
+    let point = if edge || point.dist(stored) <= 1e-6 {
+        point
+    } else {
+        naming::face_pick_on_body(&st, &source.name, name, stored).filter(|(found, _)| *found == index).map_or(point, |(_, clear)| clear)
     };
     world_sel(s, &st, source, index, point, edge)
 }
