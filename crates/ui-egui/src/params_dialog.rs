@@ -3598,7 +3598,7 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.call("ui.resize", json!({"width":900,"height":600}));
-        let name = "part_description_".to_owned() + &"x".repeat(46);
+        let name = format!("part_description_{}", "x".repeat(46));
         h.app.run("parameters.add", json!({"name":name,"expression":"Long description ".repeat(5),"unit":"text"})).unwrap();
         open_variants(&mut h, &name);
         h.app.params.as_mut().unwrap().comparison.as_mut().unwrap().fill_first_row(&["trial"; 8]);
