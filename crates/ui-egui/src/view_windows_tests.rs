@@ -29,6 +29,14 @@ thread_local! {
     static MENU_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
     /// The view windows whose last frame drew the open Search commands box.
     static SEARCH_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
+    /// The view windows whose last frame drew the Custom Opacity card.
+    static OPACITY_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
+}
+
+/// Whether this window draws the Custom Opacity card.
+fn opacity_card(ctx: &egui::Context) -> bool {
+    let card = egui::Id::unique("sc_custom_opacity");
+    ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|layer| layer.id == card))
 }
 
 fn context_menu_area(ctx: &egui::Context) -> bool {
@@ -84,7 +92,8 @@ fn install_renderer_with_output(observe: impl Fn(egui::ViewportId, &egui::Platfo
             if let Some(found) = search_box(ui.ctx()) {
                 SEARCH.with(|s| s.borrow_mut().insert(id, found));
             }
-            for (windows, drawn) in [(&MENU_IN, context_menu_area(ui.ctx())), (&SEARCH_IN, search_box_open(ui.ctx()))] {
+            let drawn = [(&MENU_IN, context_menu_area(ui.ctx())), (&SEARCH_IN, search_box_open(ui.ctx())), (&OPACITY_IN, opacity_card(ui.ctx()))];
+            for (windows, drawn) in drawn {
                 windows.with(|m| {
                     let mut m = m.borrow_mut();
                     m.retain(|w| *w != id);
@@ -431,6 +440,32 @@ fn right_click_rows(h: &mut Harness, window: egui::ViewportId, wanted: impl Fn(&
         }
     }
     false
+}
+
+/// Custom Opacity chosen in a view window's menu opens its card in that window, where Esc closes
+/// it and a typed percentage is applied with Enter (#46114).
+#[test]
+fn custom_opacity_opens_in_the_view_window_it_was_chosen_in() {
+    let (mut h, children) = windows(2);
+    let body = h.app.session.model.state().bodies[0].name.clone();
+    let drawn = |h: &Harness| (opacity_card(&h.ctx), OPACITY_IN.with(|m| m.borrow().clone()));
+    let opacity = |h: &Harness| solidcraft_engine::cmd::state::common_opacity(&h.app.session, std::slice::from_ref(&body), &[]);
+    FOCUSED.with(|f| *f.borrow_mut() = Some(children[0]));
+    for (key, percent) in [(egui::Key::Escape, 100), (egui::Key::Enter, 35)] {
+        crate::view_windows::with_host_menu(&mut h.app, children[0], |app| crate::opacity_menu::ask(app, &json!({"bodies": [body]})));
+        for _ in 0..3 {
+            frame(&mut h, Vec::new());
+        }
+        assert_eq!(drawn(&h), (false, vec![children[0]]), "only the window of the menu draws the card");
+        send(children[0], vec![egui::Event::Text("35".into())]);
+        frame(&mut h, Vec::new());
+        send(children[0], type_key(key, ""));
+        for _ in 0..3 {
+            frame(&mut h, Vec::new());
+        }
+        assert_eq!(drawn(&h), (false, Vec::new()), "{key:?} closes it");
+        assert_eq!(opacity(&h), Some(percent), "{key:?}");
+    }
 }
 
 /// A right-click on a row of the Browser popped out into its own window opens the row's menu, and
