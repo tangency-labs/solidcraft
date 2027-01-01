@@ -1092,9 +1092,9 @@ fn a_chinese_sentence_takes_one_chinese_font_over_a_japanese_and_a_pixel_font() 
         std::fs::write(folder.0.join(name), build_font(name, &glyphs)).unwrap();
     };
     // Sorted before the Chinese font: a pixel font with everything, and a Japanese font.
-    let all = "明性线说这边說啟。：";
+    let all = "明性线说这边說啟。：〔〕";
     write(&folder, "a-unifont.ttf", all);
-    write(&folder, "b-japanese.ttf", "明性。：");
+    write(&folder, "b-japanese.ttf", "明性。：〔〕");
     write(&folder, "c-chinese.ttf", all);
     write(&without, "a-unifont.ttf", all);
     write(&without, "b-japanese.ttf", "明性");
@@ -1107,7 +1107,7 @@ fn a_chinese_sentence_takes_one_chinese_font_over_a_japanese_and_a_pixel_font() 
     assert_eq!(fonts(&folder, "zh-CN", "明性线说"), ["c-chinese.ttf"; 4]);
     assert_eq!(fonts(&folder, "zh-TW", "明性說"), ["c-chinese.ttf"; 3]);
     // So does the punctuation of the sentence.
-    assert_eq!(fonts(&folder, "zh-CN", "。："), ["c-chinese.ttf"; 2]);
+    assert_eq!(fonts(&folder, "zh-CN", "。：〔〕"), ["c-chinese.ttf"; 4]);
     // Characters the Japanese font has too, asked for on their own.
     assert_eq!(fonts(&folder, "zh-CN", "性"), ["c-chinese.ttf"]);
     // Other languages take the first font in order, as before.
