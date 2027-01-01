@@ -461,13 +461,17 @@ fn reach_with(
         carry.damping = if damping.is_finite() { damping.clamp(1e-9, MOST_CARRIED_DAMPING) } else { START_DAMPING };
     }
     let mut out = Reached::default();
-    // Off a line of sight only: how deep along it the point is counts a little in the solver, so that a
-    // free joint does not run off, but a point on the line is there (#42172 review).
-    let missed = Vec3::from(std::array::from_fn(|i| res.get(i).copied().unwrap_or(0.0)));
-    let point_miss = r.along.map_or_else(|| missed.len(), |v| v.off(missed));
+    // In millimetres off the target or off the line of sight, as `joint.reach` tells what it reached: in the
+    // solver how deep along the line the point is counts a little, so that a free joint does not run off
+    // (#42172 review), and a miss near the eye counts up to 20 times as large (#45464 review).
+    let point_miss = || {
+        let (end, _) = &mut *stride_work.borrow_mut();
+        values_at(asm, &vals, &vars, &apply_balls(&x, &balls), end);
+        tree.world(r.occurrence, end).map_or(f64::INFINITY, |t| r.miss(apply_point(&t, r.point)))
+    };
     let turn_miss = (res.iter().skip(3).take(mt - 3).map(|v| v * v).sum::<f64>().sqrt() / scale).to_degrees();
     let mut f = |x: &[f64]| misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent, &[], None);
-    if explain && (point_miss > REACH_TOL || turn_miss > REACH_TOL) {
+    if explain && (turn_miss > REACH_TOL || point_miss() > REACH_TOL) {
         // The limits it rests on: the target pulls the value past them (−Jᵀr over the target's
         // rows, ignoring pulls at right angles to the miss: under a millionth of the value's own
         // reach times the miss).
@@ -1265,6 +1269,7 @@ mod tests {
             let x: Vec<f64> = vars.iter().map(|(id, i)| base[id][*i]).collect();
             let sloped = vec![true; vars.len()];
             let seen = |eye| Sight::new(Vec3::new(1.0, -2.0, 4.0), eye);
+            let aside = seen(Some(500.0)).and_then(|v| v.facing(Vec3::new(-1.0, 1.0, 3.0)));
             for (axis, closers, along) in [
                 (None, vec![6], None),
                 (Some((Vec3::Y, Vec3::Z)), vec![6], None),
@@ -1272,6 +1277,7 @@ mod tests {
                 (None, vec![6], seen(None)),
                 (Some((Vec3::Y, Vec3::Z)), vec![6], seen(Some(500.0))),
                 (None, vec![], seen(Some(500.0))),
+                (None, vec![6], aside),
             ] {
                 let r = Reach {
                     occurrence: 3,

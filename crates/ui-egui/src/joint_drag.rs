@@ -544,6 +544,7 @@ fn reach_params(occurrence: u64, path: &[u64], at: Vec3, aim: Aim, (scope, only)
         params["along"] = json!([v.dir.x, v.dir.y, v.dir.z]);
         if let Some(eye) = v.eye {
             params["eye_distance"] = json!(eye);
+            params["view_axis"] = json!([v.axis.x, v.axis.y, v.axis.z]);
         }
     }
     params
@@ -606,7 +607,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         // for the pointer's point less the shift between the design's placement and the shown one
         // (#25873). A part that only turns about a pivot aims in the design's own space already,
         // its pointer's move a difference the shift leaves alone.
-        let (mut reach, mut along) = (target, Sight::from_eye(o, dir, target, proj.cam.fov > 0.0));
+        let (mut reach, mut along) = (target, Sight::from_eye(o, dir, -proj.cam.back(), target, proj.cam.fov > 0.0));
         if d.pivot.is_none() && matches!(d.frames, Frames::Applied { .. }) && !app.session.pending_moves.is_empty() {
             let shown = world_of(&app.session.placed_document(), d.occurrence, &d.shown_path);
             let design_shown = world_of(frame_doc, d.occurrence, &d.shown_path);
@@ -614,7 +615,7 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         }
         if let Some(to_solve) = shown_to_solve(frame_doc, d.occurrence, &d.path, &d.shown_path) {
             reach = apply_point(&to_solve, reach);
-            along = along.and_then(|v| Sight::new(apply_vector(&to_solve, v.dir), v.eye));
+            along = along.and_then(|v| v.turned(|u| apply_vector(&to_solve, u)));
         }
         let aimed = aim(&d, &world, reach, along);
         if d.pivot.is_some() {
@@ -1388,6 +1389,40 @@ mod tests {
         press_and_move(&mut h, from, to);
         release(&mut h, to);
         assert!(arm_at(&h, grabbed).dist(there) < 0.5, "along the rail: {:?}", arm_at(&h, grabbed));
+    }
+
+    /// Away from the middle of a wide view a part goes where its rail shows nearest to the pointer as well. The
+    /// view looks straight down, so a rail along X shows as a level line, and the nearest place on it is the one
+    /// right above or below the pointer. Measured square to the pointer's own line, the part stopped over 10 mm
+    /// short of that (#45464 review).
+    #[test]
+    fn a_part_away_from_the_middle_of_the_view_goes_where_it_shows_nearest_the_pointer() {
+        let grabbed = Vec3::new(0.0, 0.0, 15.0);
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (name, corner, size) in [("Base", [-60, -60, 0], [120, 120, 5]), ("Arm", [-5, -5, 5], [10, 10, 10])] {
+            run(&mut h, "component.activate", json!({"component": "root"}));
+            run(&mut h, "component.create", json!({"name": name}));
+            run(&mut h, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+        }
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        run(&mut h, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+        let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": [1, 0, 0]});
+        run(&mut h, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Rail"}));
+        run(&mut h, "assemble.begin", json!({}));
+        h.app.preferences.perspective_fov = 85_f64.to_radians();
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.distance = 150.0;
+        h.app.cam.target = Vec3::new(80.0, 60.0, 0.0);
+        (h.app.ui.auto_ortho_faces, h.app.ui.perspective) = (false, true);
+        h.frames(3);
+        assert!(h.app.view_fov() > 1.4, "a wide perspective view");
+        let (from, to) = (screen(&mut h, grabbed), screen(&mut h, Vec3::new(-20.0, -45.0, 15.0)));
+        press_and_move(&mut h, from, to);
+        assert!(h.app.viewport.joint_drag.is_some(), "a joint drag");
+        release(&mut h, to);
+        let there = Vec3::new(-20.0, 0.0, 15.0);
+        assert!(arm_at(&h, grabbed).dist(there) < 0.5, "{:?}", arm_at(&h, grabbed));
     }
 
     /// #31869: seen at an angle, a part dragged along its joint stays under the pointer wherever the

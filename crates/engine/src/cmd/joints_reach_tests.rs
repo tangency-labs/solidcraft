@@ -459,6 +459,20 @@ fn a_part_on_the_line_of_sight_is_not_stopped_by_a_limit() {
     assert_eq!((&seen["reached"], &seen["stopped_by_limit"]), (&json!(true), &Value::Null), "{seen}");
     let asked = reach(&mut s, "Ram", Vec3::ZERO, json!({"point": [0, 0, 20]}));
     assert_eq!(asked["stopped_by_limit"], json!([{"joint": "Rail", "value": "distance", "limit": "max"}]), "{asked}");
+    // Near the eye the part shows large: held at its limit 0.00005 mm off the line, 1 mm from an eye that stands
+    // 100 mm from the target, it is on the line, and the limit did not keep it away (#45464 review).
+    for (off, there) in [(0.00005, true), (0.0002, false)] {
+        let mut s = Session::default();
+        part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+        part(&mut s, "Ram", [-1.0, -1.0, 2.0]);
+        let base = occ(&s, "Base");
+        run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+        pin(&mut s, "slider", "Rail", "Base", "Ram", Vec3::ZERO, Vec3::X);
+        run(&mut s, "joint.limits", json!({"joint": "Rail", "min": -10, "max": 0}));
+        let r = reach(&mut s, "Ram", Vec3::ZERO, json!({"point": [off, 0, 99], "along": [0, 0, 1], "eye_distance": 100}));
+        let named = if there { Value::Null } else { json!([{"joint": "Rail", "value": "distance", "limit": "max"}]) };
+        assert_eq!((&r["reached"], &r["stopped_by_limit"]), (&json!(there), &named), "{off}: {r}");
+    }
 }
 
 /// A slider on its own (a chain with no size) still travels the whole way.
@@ -1629,13 +1643,47 @@ fn a_reach_seen_in_perspective_goes_where_it_shows_nearest() {
     assert!(seen.abs() < 0.05, "{seen}");
     assert!((parallel - 7.6).abs() < 0.2, "{parallel}");
     let mut s = made();
-    for (key, wrong) in [("eye_distance", json!(0)), ("eye_distance", json!("far")), ("along", Value::Null)] {
+    // The way the view faces goes with an eye in front of the line.
+    let refused = [
+        ("eye_distance", json!(0)),
+        ("eye_distance", json!("far")),
+        ("eye_distance", Value::Null),
+        ("along", Value::Null),
+        ("view_axis", json!([0, 0, 0])),
+        ("view_axis", json!([0, -30, 100])),
+    ];
+    for (key, wrong) in refused {
         let mut p = ask.clone();
         p["eye_distance"] = json!(104.4);
+        p["view_axis"] = json!([0, 0, -1]);
         p[key] = wrong;
         if p["along"].is_null() {
             p.as_object_mut().unwrap().remove("along");
         }
         assert!(s.execute("joint.reach", &p).is_err(), "{p}");
+    }
+}
+
+/// Away from the middle of a perspective view the screen has the last word too: an eye 100 mm over the origin
+/// looks straight down at a part on a rail along X through y = 40, and the pointer is over (100, 0, 0). On the
+/// screen the rail is nearest at x = 100. Without the way the view faces the pointer counts as in the middle of
+/// the view, where x = 116 would show nearest (#45464 review).
+#[test]
+fn a_reach_seen_away_from_the_middle_of_the_view_goes_where_it_shows_nearest() {
+    for (faces, x) in [(Some(json!([0, 0, -1])), 100.0), (None, 116.0)] {
+        let mut s = Session::default();
+        part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+        part(&mut s, "Ram", [-1.0, 39.0, -1.0]);
+        let base = occ(&s, "Base");
+        run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+        pin(&mut s, "slider", "Rail", "Base", "Ram", Vec3::new(0.0, 40.0, 0.0), Vec3::X);
+        let mut ask = json!({"point": [100, 0, 0], "along": [100, 0, -100], "eye_distance": 100.0 * std::f64::consts::SQRT_2});
+        if let Some(faces) = faces {
+            ask["view_axis"] = faces;
+        }
+        let at = Vec3::new(0.0, 40.0, 0.0);
+        let r = reach(&mut s, "Ram", at, ask);
+        let there = place(&s, "Ram", at);
+        assert!((there.x - x).abs() < 0.05 && (there.y - 40.0).abs() < 1e-9, "{there:?}, not at x = {x}: {r}");
     }
 }

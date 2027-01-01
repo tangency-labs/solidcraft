@@ -4231,7 +4231,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
             Some(_) => given(k).and_then(Vec3::normalized).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a direction [x, y, z]"))),
         }
     };
-    let (z, axis, along) = (unit("z")?, unit("axis")?, unit("along")?);
+    let (z, axis, along, view_axis) = (unit("z")?, unit("axis")?, unit("along")?, unit("view_axis")?);
     let eye = match p.get("eye_distance").filter(|v| !v.is_null()) {
         None => None,
         Some(_) if along.is_none() => return Err(bad(cmd, "`eye_distance` goes with `along`, the way the view looks")),
@@ -4242,6 +4242,11 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         ),
     };
     let along = along.and_then(|v| cad_geom::sight_line::Sight::new(v, eye));
+    let along = match (along, view_axis) {
+        (_, Some(_)) if eye.is_none() => return Err(bad(cmd, "`view_axis` goes with `eye_distance`, in a perspective view")),
+        (Some(v), Some(faces)) => Some(v.facing(faces).ok_or_else(|| bad(cmd, "`view_axis` must be less than 87° from `along`"))?),
+        (along, _) => along,
+    };
     if axis.is_some() && z.is_none() {
         return Err(bad(cmd, "`axis` goes with `z`, the way it points"));
     }

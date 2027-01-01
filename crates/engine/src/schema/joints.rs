@@ -3290,13 +3290,19 @@ pub struct ReachParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("exclusiveMinimum" = 0))]
     pub eye_distance: Option<f64>,
+    /// With `eye_distance`: the direction in the world the view faces, square to its screen, less than
+    /// 87° from `along`. Away from the middle of the view it is not `along`, and another place shows
+    /// nearest to the pointer. Default: `along`, as with the pointer in the middle of the view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "WorldDirection")]
+    pub view_axis: Option<[f64; 3]>,
 }
 
 fn reach_required(schema: &mut Schema) {
     require(schema, "occurrence");
     require(schema, "point");
     // `axis` goes with `z`.
-    schema.insert("dependentRequired".into(), json!({"axis": ["z"], "eye_distance": ["along"]}));
+    schema.insert("dependentRequired".into(), json!({"axis": ["z"], "eye_distance": ["along"], "view_axis": ["eye_distance"]}));
 }
 
 impl<'de> Deserialize<'de> for ReachParams {
@@ -3315,6 +3321,7 @@ impl<'de> Deserialize<'de> for ReachParams {
         let z = reach_vector(&m, "z", true)?;
         let axis = reach_vector(&m, "axis", true)?;
         let along = reach_vector(&m, "along", true)?;
+        let view_axis = reach_vector(&m, "view_axis", true)?;
         let eye_distance = match m.get("eye_distance").filter(|v| !v.is_null()) {
             None => None,
             Some(v) => Some(
@@ -3350,6 +3357,7 @@ impl<'de> Deserialize<'de> for ReachParams {
             frame_checks,
             along,
             eye_distance,
+            view_axis,
         })
     }
 }

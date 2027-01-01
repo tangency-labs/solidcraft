@@ -121,6 +121,7 @@ fn schemas_and_the_key_check_agree() {
             "point",
             "quiet",
             "scope",
+            "view_axis",
             "z",
         ],
     );
@@ -1755,7 +1756,10 @@ fn the_remaining_schemas_take_what_the_handlers_read() {
     assert_eq!(cam.as_value()["then"], json!({"required": ["radius"]}));
     let screw = input_schema_for::<ScrewParams>();
     assert_eq!(screw.as_value()["anyOf"], json!([{"required": ["joint"]}, {"required": ["a", "b"]}]));
-    assert_eq!(input_schema_for::<ReachParams>().as_value()["dependentRequired"], json!({"axis": ["z"], "eye_distance": ["along"]}));
+    assert_eq!(
+        input_schema_for::<ReachParams>().as_value()["dependentRequired"],
+        json!({"axis": ["z"], "eye_distance": ["along"], "view_axis": ["eye_distance"]})
+    );
     // The eight existing origin forms and the new pair of distinct parallel faces.
     assert_eq!(
         input_schema_for::<MakeJointOriginParams>().as_value()["anyOf"],
