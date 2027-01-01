@@ -1021,6 +1021,37 @@ library can't be changed.
 - **Elsewhere:** material library, material database, appearance library.
 - **For translators:** a collection of materials; not a code library or a book library.
 
+### Merge Edge
+
+A Form edit that makes two open rims of a cage one: the points pair one to one along the rims,
+and each pair becomes one point.
+
+A rim is a whole opening or a stretch of one. Both rims are on the edited Form, or the second is
+on another Form, which then joins the edited one.
+
+- **In SolidCraft:** `form.prototype.merge_edge` with `first`, `second`, `other` and `keep`;
+  **Merge Edge** in the Forms panel's topology section; the reply's `merge_edge` reports `merged`,
+  `gap`, `flipped`, `second` and `copies`.
+- **Don't use:** zip, join edges, sew (for this command).
+- **Elsewhere:** merge edges, weld edges.
+- **For translators:** not Weld, which joins two Forms at whole openings; not Bridge, which builds
+  new faces between two rims; not Collapse, which merges two points.
+
+### mirror plane (of an edge)
+
+Plane that contains an edge of a surface and that the surface leaves at a right angle, so that the
+surface's mirror image in the plane carries on from the edge smoothly.
+
+A curved edge lies in one plane, which is found from it. A straight edge lies in many, so its plane
+is picked.
+
+- **In SolidCraft:** the **Mirror Plane** choice beside the continuity levels of Patch, Boundary
+  Surface and Match Surface, and the input its plane is picked in; `mirror` with `plane` in
+  `surface.patch`, `surface.boundary` and `surface.match`.
+- **Don't use:** symmetry continuity, normal to plane.
+- **Elsewhere:** symmetry plane, normal to a plane.
+- **For translators:** the same words as the plane a Mirror copies bodies in; here nothing is copied.
+
 ### modeling track
 
 The part of the 2D Timeline that lists a design's features in timeline order, with a row for each
@@ -1343,6 +1374,20 @@ design's parameters.
 - **Don't use:** amount, count (for a quantity).
 - **Elsewhere:** quantity, BOM quantity, base quantity.
 - **For translators:** not a count of placements (`count`).
+
+### cable branch
+
+A cable route that starts at an anchor of another route, its trunk, as a wire that leaves a harness.
+
+It takes that anchor as its own first one, so the two stay joined as the design moves. The *split*
+is the place where they part. Each route's length is its own cable only; the conductor length
+runs from the start of the harness, along every trunk before the branch, to the branch's end.
+
+- **In SolidCraft:** `from` of `route.create` and `route.edit`; `branch` in the reply of
+  `route.check`; `conductor_length_mm` in `route.list`.
+- **Don't use:** child route (for a branch), fork.
+- **Elsewhere:** breakout, branch, harness leg.
+- **For translators:** not a branch of a design's version history.
 
 ### reference edge
 
