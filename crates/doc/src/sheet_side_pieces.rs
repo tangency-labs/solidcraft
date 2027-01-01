@@ -171,16 +171,12 @@ pub fn picked_on_each_piece(st: &ModelState, f: &Feature) -> Option<FeatureKind>
         let Some(near) = near.get(k).copied() else { continue };
         for (n, (name, _)) in pieces.iter().enumerate() {
             let Some(at) = middle(name, near) else { continue };
-            // The first is the edge picked; the others take its angle and height as the window sends none for them.
+            // The first is the edge picked; the others have its angle and height, which they are bent at.
+            if n > 0 {
+                add_edge(&mut kind, k, at);
+                continue;
+            }
             let picked = match &mut kind {
-                FeatureKind::SheetFlange { edges, .. } if n > 0 => {
-                    edges.push(FlangeEdge::at(at));
-                    None
-                }
-                FeatureKind::SheetHem { edges, .. } if n > 0 => {
-                    edges.push(Position(at));
-                    None
-                }
                 FeatureKind::SheetFlange { edges, .. } => edges.get_mut(k).map(|e| &mut e.point),
                 FeatureKind::SheetHem { edges, .. } => edges.get_mut(k),
                 _ => None,

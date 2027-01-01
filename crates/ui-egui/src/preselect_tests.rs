@@ -4282,10 +4282,20 @@ fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
 }
 
 /// Edit Feature of a flange or hem on a side that a Break cut (#43215) shows an edge on each piece, and OK keeps the one
-/// bend of 60 along both. With one of the two taken out of the box, the bend runs along the other alone.
+/// bend of 60 along both. With one of the two taken out of the box, the bend runs along the other alone, as high as it
+/// was, also where the side has a height of its own.
 #[test]
 fn a_flange_on_a_broken_side_reopens_on_every_piece() {
-    for (command, size) in [("sheet.flange", "height"), ("sheet.hem", "length")] {
+    let lips = [
+        ("sheet.flange", json!({"edges":[[100,30,0]],"height":15,"name":"Lip"})),
+        ("sheet.flange", json!({"edges":[{"point":[100,30,0],"height":15}],"height":25,"name":"Lip"})),
+        ("sheet.hem", json!({"edges":[[100,30,0]],"length":15,"name":"Lip"})),
+    ];
+    let lowest = |app: &mut SolveApp| {
+        let bodies = app.session.execute("inspect.measure", &json!({})).unwrap();
+        bodies["bodies"][0]["bbox"]["min"][2].as_f64().unwrap()
+    };
+    for (command, lip) in lips {
         for (taken_out, want) in [(None, 60.0), (Some(1), 40.0), (Some(0), 20.0)] {
             let mut app = app_with(json!([
                 {"command":"sheet.manage_rules","params":{"name":"Plate2","thickness":2,"bend_radius":2,"active":true}},
@@ -4297,15 +4307,14 @@ fn a_flange_on_a_broken_side_reopens_on_every_piece() {
                 {"command":"sketch.finish","params":{}},
                 {"command":"sheet.flange","params":{"sketch":"Outline","name":"Base","body_name":"Sheet"}}
             ]));
-            let mut lip = json!({"edges":[[100,30,0]],"name":"Lip"});
-            lip[size] = json!(15);
             app.session.execute(command, &lip).unwrap();
+            let low = lowest(&mut app);
             app.session.execute("sketch.break", &json!({"sketch":"Outline","curve":"r","points":[[100,40]]})).unwrap();
-            let lip = app.session.doc.find_feature("Lip").unwrap().id;
+            let id = app.session.doc.find_feature("Lip").unwrap().id;
             let marker = app.session.doc.marker;
-            let before = app.session.doc.feature_index(lip).unwrap();
+            let before = app.session.doc.feature_index(id).unwrap();
             app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
-            let mut dialog = crate::dialogs::for_feature(&app, lip, marker).unwrap();
+            let mut dialog = crate::dialogs::for_feature(&app, id, marker).unwrap();
             let picked = dialog.inputs.iter_mut().find(|input| input.items.iter().any(|item| matches!(item, Sel::Edge { .. }))).unwrap();
             assert_eq!(picked.items.len(), 2, "{command}: {:?}", picked.items);
             if let Some(n) = taken_out {
@@ -4317,7 +4326,9 @@ fn a_flange_on_a_broken_side_reopens_on_every_piece() {
             app.session.execute(&sent.0, &sent.1).unwrap();
             let flat = app.session.execute("sheet.flat_pattern", &json!({"body":"Sheet"})).unwrap();
             let bends: Vec<f64> = flat["bends"].as_array().unwrap().iter().filter_map(|b| b["length"].as_f64()).collect();
-            assert!(bends.len() == 1 && (bends[0] - want).abs() < 1e-6, "{command}, without {taken_out:?}: {bends:?}");
+            assert!(bends.len() == 1 && (bends[0] - want).abs() < 1e-6, "{command} {lip}, without {taken_out:?}: {bends:?}");
+            let now = lowest(&mut app);
+            assert!((now - low).abs() < 1e-6, "{command} {lip}, without {taken_out:?}: down to {now}, was {low}");
         }
     }
 }
