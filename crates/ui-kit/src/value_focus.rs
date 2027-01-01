@@ -88,6 +88,143 @@ pub(crate) fn add_plain_number<'a>(ui: &mut egui::Ui, drag: egui::DragValue<'a>,
     add_number(ui, drag, move |value, decimals| formatter.format(value, decimals), parse)
 }
 
+/// Logical points of pointer drag per snapped increment when a field sets a fixed drag step.
+const DRAG_SNAP_POINTS_PER_STEP: f64 = 10.0;
+
+#[derive(Clone)]
+struct DragSnap {
+    start: f64,
+    delta: f64,
+    on_grid: bool,
+}
+
+fn is_on_grid(value: f64, step: f64) -> bool {
+    let q = value / step;
+    q.is_finite() && (q - q.round()).abs() <= (q.abs() * 1e-12).clamp(1e-9, 1e-6)
+}
+
+fn clean_multiple(index: f64, step: f64) -> f64 {
+    let raw = index * step;
+    if !raw.is_finite() {
+        return raw;
+    }
+    // Round short decimal steps (e.g. `3 * 0.1` -> `0.3`) only when the scaled integer step
+    // round-trips exactly to `step`, without losing integer precision.
+    let cleaned = (0..=9)
+        .find_map(|decimals| {
+            let scale = 10.0_f64.powi(decimals);
+            let scaled = step * scale;
+            let rounded_step = scaled.round();
+            if scaled.is_finite() && rounded_step >= 1.0 && rounded_step / scale == step && (raw * scale).abs() <= 9_007_199_254_740_992.0 {
+                let rounded = (raw * scale).round() / scale;
+                rounded.is_finite().then_some(rounded)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(raw);
+    if cleaned == 0.0 { 0.0 } else { cleaned }
+}
+
+/// Minimum decimal places needed to display `drag_step` when it is finer than `speed`.
+pub(crate) fn drag_step_max_decimals(drag_step: Option<f64>, speed: f64) -> Option<usize> {
+    let step = drag_step.filter(|s| s.is_finite() && *s > 0.0 && *s < speed.abs())?;
+    let places = (-step.log10()).ceil().clamp(0.0, 9.0) as usize;
+    (places > 2).then_some(places)
+}
+
+/// Apply mouse-drag snapping when `drag_step` is set, leaving keyboard and typed edits untouched.
+pub(crate) fn apply_drag_snap(
+    ui: &egui::Ui,
+    response: &mut egui::Response,
+    before: f64,
+    shown: f64,
+    range: std::ops::RangeInclusive<f64>,
+    drag_step: Option<f64>,
+) -> f64 {
+    let Some(step) = drag_step.filter(|s| s.is_finite() && *s > 0.0) else {
+        return shown;
+    };
+    let key = response.id.with("sc_drag_snap");
+    if !response.dragged() {
+        ui.data_mut(|d| d.remove::<DragSnap>(key));
+        return shown;
+    }
+    let (lo, hi) = (*range.start(), *range.end());
+    if lo.is_nan() || hi.is_nan() || lo > hi || !before.is_finite() {
+        return shown;
+    }
+    let mut state = if response.drag_started() || ui.input(|i| i.pointer.any_pressed()) { None } else { ui.data(|d| d.get_temp::<DragSnap>(key)) }
+        .unwrap_or_else(|| DragSnap { start: before, delta: 0.0, on_grid: is_on_grid(before, step) });
+
+    // Horizontal drag matches SolidCraft's scrub controls and avoids vertical drift across a
+    // single-line input box.
+    let delta_points = f64::from(response.drag_delta().x);
+    if delta_points == 0.0 {
+        ui.data_mut(|d| d.insert_temp(key, state));
+        response.flags.set(egui::response::Flags::CHANGED, false);
+        return before;
+    }
+    let slow = ui.input(|i| i.modifiers.shift_only());
+    let speed = step / DRAG_SNAP_POINTS_PER_STEP / if slow { 10.0 } else { 1.0 };
+    let next_delta = state.delta + delta_points * speed;
+    if next_delta.is_finite() {
+        let min_delta = if lo.is_finite() { lo - state.start } else { f64::NEG_INFINITY };
+        let max_delta = if hi.is_finite() { hi - state.start } else { f64::INFINITY };
+        state.delta = if min_delta <= max_delta { next_delta.clamp(min_delta, max_delta) } else { next_delta };
+    }
+    let sum = state.start + state.delta;
+    if !sum.is_finite() {
+        ui.data_mut(|d| d.insert_temp(key, state));
+        response.flags.set(egui::response::Flags::CHANGED, false);
+        return before;
+    }
+    let accum = sum.clamp(lo, hi);
+
+    let snap = |accum: f64| {
+        if lo.is_finite() && accum <= lo {
+            return lo;
+        }
+        if hi.is_finite() && accum >= hi {
+            return hi;
+        }
+        let q = (accum / step).round();
+        if q.is_finite() {
+            let candidate = clean_multiple(q, step);
+            if candidate.is_finite() { candidate.clamp(lo, hi) } else { before }
+        } else {
+            accum
+        }
+    };
+    let next = if !state.on_grid {
+        let q = state.start / step;
+        if !q.is_finite() {
+            accum
+        } else {
+            let up = clean_multiple(q.ceil(), step);
+            let down = clean_multiple(q.floor(), step);
+            let eps = step * 1e-9;
+            if (up.is_finite() && accum >= up - eps) || (down.is_finite() && accum <= down + eps) {
+                state.on_grid = true;
+                snap(accum)
+            } else if lo.is_finite() && accum <= lo && lo < state.start {
+                lo
+            } else if hi.is_finite() && accum >= hi && hi > state.start {
+                hi
+            } else {
+                before
+            }
+        }
+    } else {
+        snap(accum)
+    };
+    let next = if next.is_finite() { next } else { before };
+
+    ui.data_mut(|d| d.insert_temp(key, state));
+    response.flags.set(egui::response::Flags::CHANGED, next != before);
+    next
+}
+
 /// Whether the next `DragValue` to be added in `ui` (identified by `id`) is hovered, clipped to
 /// `ui.clip_rect()`, and not covered by another layer.
 pub(crate) fn hovered_number(ui: &egui::Ui, id: egui::Id) -> bool {

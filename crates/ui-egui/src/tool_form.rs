@@ -114,7 +114,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
     let mut fields = fields.into_iter().peekable();
     let short_group = fields.size_hint().1.is_some_and(|count| count <= 4);
     let mut first = true;
-    while let Some(Field { id, mut element, help, target, enabled, .. }) = fields.next() {
+    while let Some(Field { id, mut element, help, target, enabled, drag_step, .. }) = fields.next() {
         if let Element::Reference { attention, .. } = &mut element {
             *attention = ReferenceAttention::Fixed(match *attention {
                 ReferenceAttention::Edited => true,
@@ -151,7 +151,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
                 offer_variable(ui, value);
                 enter
             } else {
-                let draw = |ui: &mut egui::Ui| show(ui, id, host_id, element, help, &mut control_rect, scoped.as_deref());
+                let draw = |ui: &mut egui::Ui| show(ui, id, host_id, element, help, drag_step, &mut control_rect, scoped.as_deref());
                 if let Some(help) = help { kit::with_row_label_tooltip(ui, help, draw) } else { draw(ui) }
             }
         });
@@ -210,6 +210,7 @@ fn show(
     host_id: egui::Id,
     element: Element<'_>,
     help: Option<&str>,
+    drag_step: Option<f64>,
     control_rect: &mut Option<egui::Rect>,
     scoped: Option<&str>,
 ) -> bool {
@@ -352,7 +353,7 @@ fn show(
         }
         Element::Accessory(control) => accessory::show(ui, id, control, control_rect),
         Element::Numeric(control) => {
-            *control_rect = Some(numeric::show(ui, control).rect);
+            *control_rect = Some(numeric::show(ui, control, drag_step).rect);
             false
         }
         Element::Content(value) => report::show(ui, id, host_id, value, control_rect),

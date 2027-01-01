@@ -228,13 +228,20 @@ pub(crate) struct Layout {
     pub(crate) unit: Option<String>,
     /// An `https` page the field's help link opens.
     pub(crate) help: Option<String>,
+    /// Optional fixed increment snapped to when dragging the field with the mouse.
+    pub(crate) drag_step: Option<f64>,
 }
 impl Layout {
     fn read(property: &Value, collapsible: bool) -> Self {
-        use craft_plugin::layout::{HELP, SECTION, SECTION_OPEN, UNIT_FROM, help_url};
+        use craft_plugin::layout::{DRAG_STEP, HELP, SECTION, SECTION_OPEN, UNIT_FROM, help_url, valid_integer_drag_step};
         let text = |key: &str| property.get(key).and_then(Value::as_str).map(str::trim).map(str::to_owned);
         let section = text(SECTION);
         let collapsible = collapsible && section.as_ref().is_some_and(|s| !s.is_empty());
+        let drag_step = match property.get("type").and_then(Value::as_str) {
+            Some("number") => property.get(DRAG_STEP).and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0),
+            Some("integer") => property.get(DRAG_STEP).and_then(Value::as_i64).filter(|n| valid_integer_drag_step(*n)).map(|n| n as f64),
+            _ => None,
+        };
         Self {
             collapsible,
             section_folded: collapsible && property.get(SECTION_OPEN).and_then(Value::as_bool) == Some(false),
@@ -243,6 +250,7 @@ impl Layout {
             unit_from: property.get(UNIT_FROM).and_then(Value::as_str).map(str::to_owned),
             unit: ["unit", "x-unit", "units"].into_iter().find_map(|key| text(key).filter(|u| !u.is_empty())),
             help: text(HELP).filter(|url| help_url(url)),
+            drag_step,
         }
     }
 }
@@ -386,8 +394,8 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
     }
     let choice = p.contains_key("enum") || p.contains_key("oneOf");
     let allowed: &[&str] = match (kind, choice) {
-        ("number", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"],
-        ("integer", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"],
+        ("number", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", craft_plugin::layout::DRAG_STEP],
+        ("integer", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", craft_plugin::layout::DRAG_STEP],
         ("boolean", false) => &[],
         // A list of values, or of `{"const": value, "title": shown}` options; not both.
         ("string", true) if p.contains_key("enum") != p.contains_key("oneOf") => &["enum", "oneOf", "minLength", "maxLength", "format"],
@@ -453,6 +461,9 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             if p.contains_key("multipleOf") && step.is_none() {
                 return None;
             }
+            if p.contains_key(craft_plugin::layout::DRAG_STEP) && number(craft_plugin::layout::DRAG_STEP).filter(|s| *s > 0.0).is_none() {
+                return None;
+            }
             if let (Some(lo), Some(hi)) = (min, max)
                 && (lo > hi || (lo == hi && (exclusive_min || exclusive_max)))
             {
@@ -465,6 +476,14 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             (Kind::Number { min, max, exclusive_min, exclusive_max, step, unit }, input)
         }
         "integer" if !choice => {
+            if p.contains_key(craft_plugin::layout::DRAG_STEP)
+                && p.get(craft_plugin::layout::DRAG_STEP)
+                    .and_then(Value::as_i64)
+                    .filter(|s| craft_plugin::layout::valid_integer_drag_step(*s))
+                    .is_none()
+            {
+                return None;
+            }
             let (min, max) = (integer_bound(p, true)?, integer_bound(p, false)?);
             if let (Some(lo), Some(hi)) = (min, max)
                 && lo > hi
