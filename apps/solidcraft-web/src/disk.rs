@@ -1218,8 +1218,9 @@ mod tests {
         assert_eq!(once.len(), offered.len(), "no duplicates in {offered:?}");
         // A dialog shows the start of the list, so no named format is behind Creo's versions (#45600).
         let place = |ext: &str| offered.iter().position(|x| x.strip_prefix('.') == Some(ext));
+        let first_version = place("prt.1").min(place("asm.1"));
         for e in solidcraft_engine::io::formats::open_extensions(true) {
-            assert!(place(e) < place("prt.1"), "{e} is behind a version in {offered:?}");
+            assert!(place(e) < first_version, "{e} is behind a version in {offered:?}");
         }
     }
 
