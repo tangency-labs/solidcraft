@@ -185,7 +185,7 @@ pub(super) fn collect<'a>(
             .into_iter()
             .fold(0.0, f64::max);
         // (a flank moved any other way is not this operation's)
-        if !(across <= slack) || !first.is_finite() || !second.is_finite() {
+        if across.is_nan() || across > slack || !first.is_finite() || !second.is_finite() {
             return Ok(None);
         }
         let shift = Shift {
