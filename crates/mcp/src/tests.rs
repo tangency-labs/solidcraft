@@ -14170,6 +14170,8 @@ enum Person {
     Closes,
     /// Nothing: B is in front from the start, and the client names A.
     Watches,
+    /// Saves design A, which the client names by its title, under another name.
+    Renames,
 }
 
 /// An app with two open designs, neither saved. `tabs[0]` is A, with the parameter `w` and a box;
@@ -14178,6 +14180,8 @@ struct TwoDesigns {
     tabs: Vec<Headless>,
     front: usize,
     closed: bool,
+    /// What A is called.
+    title: &'static str,
 }
 
 /// Everything a call that goes back must leave as it was: the design, its checkpoints, and what
@@ -14205,7 +14209,7 @@ fn two_designs(at: &'static str, person: Person, same_revision: bool) -> (String
     b.execute("solid.box", &boxed("Undone")).unwrap();
     b.execute("edit.undo", &json!({})).unwrap();
     let front = usize::from(person == Person::Watches);
-    let app = Arc::new(Mutex::new(TwoDesigns { tabs: vec![Headless::new(a), Headless::new(b)], front, closed: false }));
+    let app = Arc::new(Mutex::new(TwoDesigns { tabs: vec![Headless::new(a), Headless::new(b)], front, closed: false, title: "Mine" }));
     let window = app.clone();
     let (addr, _) = scripted_app(move |request| {
         let (method, mut params) = (request["method"].as_str().unwrap_or(""), request["params"].clone());
@@ -14222,7 +14226,7 @@ fn two_designs(at: &'static str, person: Person, same_revision: bool) -> (String
             return json!({"ok": true, "result": {"document_id": id(app, 1)}});
         }
         let on = match params.as_object_mut().and_then(|p| p.remove("document")) {
-            Some(named) => (usize::from(app.closed)..2).find(|i| named == json!(id(app, *i))),
+            Some(named) => (usize::from(app.closed)..2).find(|i| named == json!(id(app, *i)) || *i == 0 && named == app.title),
             None => Some(app.front),
         };
         let Some(on) = on else {
@@ -14248,6 +14252,9 @@ fn two_designs(at: &'static str, person: Person, same_revision: bool) -> (String
         }
         if command == at {
             app.closed |= person == Person::Closes;
+            if person == Person::Renames {
+                app.title = "Theirs";
+            }
             app.front = 1;
         }
         reply
@@ -14314,6 +14321,31 @@ fn a_call_goes_back_in_its_own_design_after_a_tab_change() {
         let app = app.lock().unwrap();
         assert_eq!(names_in(&app.tabs[0]), ["A", "First", "Second"], "{reply}");
         assert_eq!(names_in(&app.tabs[1]), ["B"], "{reply}");
+    }
+
+    // What it expects is measured there too, with a delta for each step or without.
+    for args in [
+        json!({"commands": steps, "expect": {"bodies": 3}}),
+        json!({"commands": steps, "expect": {"bodies": 3}, "delta": true}),
+        json!({"commands": steps, "expect": {"bodies": 3}, "rollback": false}),
+    ] {
+        let (addr, app) = two_designs("solid.cylinder", Person::Turns, false);
+        let reply = raw_tool(&mut server_of(&addr), "batch", args);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(names_in(&app.lock().unwrap().tabs[0]), ["A", "First", "Second"], "{reply}");
+    }
+
+    // The checkpoint round a batch is taken and dropped there as well: B has one with its number.
+    let (addr, app) = two_designs("solid.cylinder", Person::Turns, true);
+    let before = all_of(&app.lock().unwrap().tabs[1]);
+    let held = app.lock().unwrap().tabs[0].session.checkpoints().collect::<Vec<_>>();
+    let opts = crate::Options { conjure: true, core_tools: false, ..Default::default() };
+    let reply = raw_tool(&mut server_of(&addr).with_options(opts), "batch", json!({"commands": steps, "screenshot": false}));
+    {
+        let app = app.lock().unwrap();
+        assert_eq!(names_in(&app.tabs[0]), ["A", "First", "Second"], "{reply}");
+        assert_eq!(app.tabs[0].session.checkpoints().collect::<Vec<_>>(), held, "{reply}");
+        assert!(all_of(&app.tabs[1]) == before, "{reply}");
     }
 
     // A batch that shows another tab itself goes on there.
@@ -14418,6 +14450,32 @@ fn a_call_whose_design_was_closed_leaves_the_others_alone() {
         assert_eq!(body[done], false, "{name}: {body}");
         let app = app.lock().unwrap();
         assert!(app.closed && all_of(&app.tabs[1]) == before, "{name}: {body}");
+    }
+}
+
+/// A design that the client named by its title and that someone saves under another name meanwhile is
+/// still open, with what was tried in it: the reply warns of that and does not call it closed.
+#[test]
+fn a_design_saved_under_another_name_meanwhile_is_not_called_closed() {
+    let calls = [
+        ("run_script", "solid.cylinder", json!({"source": cylinder_line("First"), "dry_run": true})),
+        ("batch", "solid.cylinder", json!({"commands": [cylinder_step("First")], "dry_run": true})),
+        ("check_parameters", "parameters.change", json!({"set": {"w": 20}})),
+    ];
+    for (name, at, mut args) in calls {
+        let (addr, app) = two_designs(at, Person::Renames, false);
+        args["document"] = json!("Mine");
+        let before = all_of(&app.lock().unwrap().tabs[1]);
+        let reply = raw_tool(&mut server_of(&addr), name, args);
+        assert!(!reply.to_string().contains("was closed"), "{name}: {reply}");
+        let body = tool_body(&reply);
+        let done = if name == "check_parameters" { "restored" } else { "rolled_back" };
+        assert_eq!(body[done], false, "{name}: {body}");
+        if name != "run_script" {
+            assert!(body["restore_error"].as_str().is_some_and(|w| w.contains("no open design matches")), "{name}: {body}");
+            assert!(body["note"].as_str().is_some_and(|n| n.contains("STILL HOLD")), "{name}: {body}");
+        }
+        assert!(all_of(&app.lock().unwrap().tabs[1]) == before, "{name}: {body}");
     }
 }
 

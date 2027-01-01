@@ -1391,6 +1391,9 @@ struct DocumentScopedBackend<'a> {
     document: Value,
     /// What the call named.
     named: Value,
+    /// Whether `named` is the design's id, looked up here. A caller may have named the design by its
+    /// title or path, which another name given to it meanwhile takes away.
+    by_id: bool,
     /// Whether a reply gave the design another id during the call.
     moved: bool,
     /// What the app says of the first design it left open with its unsaved changes to start another
@@ -1436,6 +1439,13 @@ fn opens_beside(b: &mut dyn Backend, step: &Value, document: &Value) -> Option<S
 }
 
 impl DocumentScopedBackend<'_> {
+    /// From here on every request names the design with this id.
+    fn pin(&mut self, design: Value) {
+        self.by_id = design.is_string();
+        self.document = design.clone();
+        self.named = design;
+    }
+
     /// When `reply` says that the app started a design beside one with unsaved changes: what
     /// follows names the new design, which the person may turn away from.
     fn follow_beside(&mut self, reply: &Value) {
@@ -1624,6 +1634,14 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.design_state_of(&self.document)
     }
 
+    fn design_state_of(&mut self, document: &Value) -> Option<crate::backend::DesignState> {
+        self.inner.design_state_of(if self.document.is_null() { document } else { &self.document })
+    }
+
+    fn names_design_by_id(&self) -> bool {
+        if self.document.is_null() { self.inner.names_design_by_id() } else { self.by_id || self.document != self.named }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::backend::ChangeEvent) + Send>) -> crate::backend::SubscribeOutcome {
         self.inner.subscribe_changes(on_event)
@@ -1715,7 +1733,8 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone(), moved: false, beside: None, takes_back };
+        let mut scoped =
+            DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone(), by_id: false, moved: false, beside: None, takes_back };
         let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
@@ -1737,7 +1756,8 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     if pins && let Some(design) = design_shown(b) {
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
         let document = json!(design);
-        let mut scoped = DocumentScopedBackend { inner: target, document: document.clone(), named: document, moved: false, beside: None, takes_back };
+        let mut scoped =
+            DocumentScopedBackend { inner: target, document: document.clone(), named: document, by_id: true, moved: false, beside: None, takes_back };
         let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
@@ -1745,7 +1765,8 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     // Steps after a new design are for that one, also where the call names none.
     if matches!(name, "batch" | "run_script") {
         let target = if let Some(active) = b.batch_backend() { active } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: Value::Null, named: Value::Null, moved: false, beside: None, takes_back };
+        let mut scoped =
+            DocumentScopedBackend { inner: target, document: Value::Null, named: Value::Null, by_id: false, moved: false, beside: None, takes_back };
         let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
@@ -3999,7 +4020,27 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
     // Discovery can change the backend while the headless session is still empty. Use one
     // session for preflight, every step, and the final expectation or checkpoint restore.
     let b = if let Some(active) = b.batch_backend() { active } else { b };
+    // What comes after the steps (the expectation, the checkpoint round them) is for the design they
+    // ran in, also when someone turns to another tab before it is done: `batch_run` leaves that design
+    // pinned here. Where a request comes before or after the steps, it is pinned before the first.
+    let b = &mut DocumentScopedBackend {
+        inner: b,
+        document: Value::Null,
+        named: Value::Null,
+        by_id: false,
+        moved: false,
+        beside: None,
+        takes_back: false,
+    };
     let need_batch_rollback = opts.conjure && !dry_run && want_rollback;
+    if !dry_run
+        && (expect.is_some() || need_batch_rollback)
+        && a.get("document").is_none_or(Value::is_null)
+        && batch_steps_safe_for_outer_checkpoint(a)
+        && let Some(design) = design_shown(b)
+    {
+        b.pin(json!(design));
+    }
     let batch_before = need_batch_rollback.then(|| crate::step_delta::Snapshot::take(b));
     let safe_for_outer_cp = need_batch_rollback && batch_steps_safe_for_outer_checkpoint(a);
     let mut outer_cp = safe_for_outer_cp.then(|| crate::conjure::take_rollback_point(b)).flatten();
@@ -4181,7 +4222,7 @@ fn preflight_refusal(refusal: solidcraft_engine::batch_preflight::Refusal, steps
 /// The batch itself: its reply and whether it failed.
 #[allow(clippy::too_many_arguments)]
 fn batch_run(
-    b: &mut dyn Backend,
+    b: &mut DocumentScopedBackend<'_>,
     a: &Map<String, Value>,
     dry_run: bool,
     report: bool,
@@ -4489,12 +4530,19 @@ fn batch_run(
     }
     // From here the steps go one by one, so someone else can change the design between them, or turn
     // to another tab: steps that don't turn to one themselves are pinned to the design in front now
-    // (#42039; a dry run is already). A step that turns to a design names it for the steps after it.
+    // (#42039; a dry run is already, and so is a batch with something to ask after its steps). A step
+    // that turns to a design names it for the steps after it.
     let unnamed = a.get("document").is_none_or(Value::is_null);
     let stays = |step: &Value| batch_step_command(step).is_some_and(|(id, _)| !changes_design(&json!({"command": id})));
-    let pinned = (!dry_run && unnamed && steps.iter().all(stays)).then(|| design_shown(b)).flatten().map_or(Value::Null, Value::String);
-    let b =
-        &mut DocumentScopedBackend { inner: b, document: pinned.clone(), named: pinned, moved: false, beside: None, takes_back: rollback || dry_run };
+    if b.document.is_null()
+        && !dry_run
+        && unnamed
+        && steps.iter().all(stays)
+        && let Some(design) = design_shown(b)
+    {
+        b.pin(json!(design));
+    }
+    b.takes_back = rollback || dry_run;
     let start = if dry_checkpoint.is_none() && rollback {
         let (start, from) = Undo::begin(b, steps);
         own = from;
@@ -4645,8 +4693,7 @@ fn batch_run(
                 Ok(v) => {
                     if switches && unnamed && !b.in_process() && !command.is_some_and(|id| rereads_design(id, Some(&params))) {
                         // Without a name in the reply, the steps go to the design shown.
-                        b.document = v.get("document_id").filter(|id| id.is_string()).cloned().unwrap_or_default();
-                        b.named = b.document.clone();
+                        b.pin(v.get("document_id").filter(|id| id.is_string()).cloned().unwrap_or_default());
                     }
                     if watch.is_none() {
                         // A step with no delta may still change the design (`edit.undo` keeps no
