@@ -155,9 +155,7 @@ pub fn principal(inertia: &Tensor3, equal: f64) -> Option<([f64; 3], [Vec3; 3])>
     order.sort_by(|&x, &y| a[x][x].total_cmp(&a[y][y]));
     let moments = order.map(|k| a[k][k]);
     let [e0, e1, _] = order.map(|k| Vec3::new(v[0][k], v[1][k], v[2][k]));
-    let largest = moments.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-    let same = |x: f64, y: f64| (y - x).abs() <= equal * largest;
-    let (low, high) = (same(moments[0], moments[1]), same(moments[1], moments[2]));
+    let [low, high] = equal_moments(&moments, equal);
     let (first, second) = if low && high {
         (Vec3::X, Vec3::Y)
     } else if low {
@@ -173,6 +171,20 @@ pub fn principal(inertia: &Tensor3, equal: f64) -> Option<([f64; 3], [Vec3; 3])>
     let (first, second) = (forward(first), forward(second));
     let axes = [first, second, first.cross(second)];
     (moments.iter().all(|x| x.is_finite()) && axes.iter().all(|e| e.is_finite())).then_some((moments, axes))
+}
+
+/// The share of the largest principal moment by which two moments of a measured body may differ and
+/// still be equal: a round mesh body's triangles tell its two equal moments apart by about 1e-4,
+/// which turns their axes at random.
+pub const EQUAL_MEASURED: f64 = 1e-3;
+
+/// Whether the first two and the last two of the principal `moments` (smallest first) are equal to
+/// within `equal`, a share of the largest. Equal ones have no axis of their own: every direction
+/// in the plane they share is one, and every direction at all when all three are equal.
+pub fn equal_moments(moments: &[f64; 3], equal: f64) -> [bool; 2] {
+    let largest = moments.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let same = |x: f64, y: f64| (y - x).abs() <= equal * largest;
+    [same(moments[0], moments[1]), same(moments[1], moments[2])]
 }
 
 /// `e` turned to point along the world axis it is nearest to, so the same body gives the same

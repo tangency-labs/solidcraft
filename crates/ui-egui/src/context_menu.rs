@@ -408,6 +408,8 @@ pub struct MenuState {
     /// What the Properties window measured (command, params, title) and the design it measured:
     /// the design changing measures it again.
     pub props_of: Option<crate::design_properties::Asked>,
+    /// The principal axis its rows and the view point out together (#45711).
+    pub props_axis: crate::design_properties::AxisFocus,
     /// The viewport menu opened over something: it offers Select Other.
     pub over_geometry: bool,
     /// The plane under the cursor when the viewport menu opened: it offers a sketch on it.

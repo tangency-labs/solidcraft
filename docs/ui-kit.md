@@ -531,6 +531,10 @@ scenario identity, but owns its single tooltip: the action hint alone when the
 name fits, or the full name followed by the hint when it is clipped. Use it instead
 of adding a second hover tooltip to `Text::NameCell`.
 
+`number_mark(ui, mark, name, tip)` is a small numbered disc that is a toggle, for a value
+with a counterpart in the view; `NumberMark::paint` draws the same disc there. Lit, the disc
+is filled and larger, so its colour is never the only cue.
+
 Examples:
 
 ```rust

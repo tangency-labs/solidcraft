@@ -24,10 +24,6 @@ fn descendants(p: &Value, cmd: &str) -> Result<bool> {
     }
 }
 
-/// Principal moments this close (a share of the largest) count as equal: a round mesh body's
-/// triangles tell its two equal moments apart by about 1e-4, which turns their axes at random.
-const EQUAL_MOMENTS: f64 = 1e-3;
-
 /// The 3 × 3 linear part of a placement, row by row: its turn, and any scale or mirror.
 fn linear(m: &Mat) -> Tensor3 {
     [0, 1, 2].map(|i| [0, 1, 2].map(|j| m[j][i]))
@@ -893,7 +889,7 @@ fn measure_together(
         }
         (any && sum.iter().flatten().all(|x| x.is_finite())).then_some(sum)
     });
-    let principal = at_centre.and_then(|i| inertia::principal(&i, EQUAL_MOMENTS));
+    let principal = at_centre.and_then(|i| inertia::principal(&i, inertia::EQUAL_MEASURED));
     let bbox = (!bodies.is_empty()).then_some(BoundingBox { min: bounds.min, max: bounds.max });
     let inertia_about = about.map(|about| about.reply(centroid.zip(at_centre), mass));
     Ok(PhysicalProperties {

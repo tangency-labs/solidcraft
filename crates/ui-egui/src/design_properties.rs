@@ -24,6 +24,8 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::metadata::{ALSO_EXPORT, ALSO_EXPORT_FORMATS, CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
 use solidcraft_engine::doc::progress::Progress;
 
+use solidcraft_engine::geom::inertia;
+
 use crate::SolveApp;
 use crate::ui_kit;
 use crate::ui_kit::BackingTooltipExt as _;
@@ -362,6 +364,93 @@ pub fn close_object(app: &mut SolveApp) {
     app.menu.props_measuring = None;
     app.menu.props_follows = None;
     app.menu.props_of = None;
+    app.menu.props_axis = AxisFocus::default();
+}
+
+/// The principal axis pointed out in the Properties window and in the view at once (#45711), by its
+/// place (from 0): the one whose row or moment is under the pointer or has the keyboard focus, else
+/// the one whose line is under the pointer, else the one kept by a click on its number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AxisFocus {
+    row: Option<usize>,
+    line: Option<usize>,
+    kept: Option<usize>,
+}
+
+impl AxisFocus {
+    fn lit(self) -> Option<usize> {
+        self.row.or(self.line).or(self.kept)
+    }
+}
+
+/// Esc lets go of the axis kept in the Properties window before it closes the window. Whether it
+/// took the key.
+pub(crate) fn let_go_of_axis_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    let kept = app.menu.props.is_some() && app.menu.props_axis.kept.is_some();
+    if !kept || app.tool.is_some() || app.dialog.is_some() || ui_kit::Menu::any_open(ctx) {
+        return false;
+    }
+    let taken = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if taken {
+        app.menu.props_axis.kept = None;
+    }
+    taken
+}
+
+/// The principal axes of what the window measured, and which of them the body does not single out.
+struct Principal {
+    axes: [Vec3; 3],
+    /// Whether the moments of the first two, and of the last two, are equal.
+    equal: [bool; 2],
+}
+
+impl Principal {
+    fn of(v: &Value) -> Option<Principal> {
+        let three = |key: &str| v["total"][key].as_array().filter(|a| a.len() == 3);
+        let axes: Vec<Vec3> = three("principal_axes")?.iter().filter_map(point).collect();
+        let moments: Vec<f64> = three("principal_moments_g_mm2")?.iter().filter_map(Value::as_f64).collect();
+        let equal = inertia::equal_moments(&moments.try_into().ok()?, inertia::EQUAL_MEASURED);
+        Some(Principal { axes: axes.try_into().ok()?, equal })
+    }
+
+    /// Whether the `n`th axis is the only one for its moment. With equal moments the reply still
+    /// names an axis for each, picked from all those the moments share.
+    fn is_unique(&self, n: usize) -> bool {
+        match n {
+            0 => !self.equal[0],
+            1 => self.equal == [false; 2],
+            _ => !self.equal[1],
+        }
+    }
+
+    /// The unique axis across which two equal moments share a plane.
+    fn across(&self) -> Option<usize> {
+        match self.equal {
+            [true, false] => Some(2),
+            [false, true] => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Whether the view has anything to show for the axes: nothing when all three moments are equal.
+    fn is_shown(&self) -> bool {
+        self.equal != [true; 2]
+    }
+
+    /// Whether pointing at the `lit` axis points at the `n`th too: itself, and those that share its
+    /// moment.
+    fn together(&self, n: usize, lit: Option<usize>) -> bool {
+        lit.is_some_and(|lit| lit == n || !self.is_unique(lit) && !self.is_unique(n))
+    }
+
+    /// What the `n`th axis' row says instead of a vector when its direction is not unique.
+    fn any_direction(&self, n: usize) -> Option<String> {
+        match self.across() {
+            _ if self.is_unique(n) => None,
+            Some(across) => Some(tr!("ui.properties.axis_any_across", number = &(across + 1).to_string())),
+            None => Some(tr!("ui.properties.axis_any").to_string()),
+        }
+    }
 }
 
 /// What the Properties window measured, and the design it measured.
@@ -639,24 +728,49 @@ fn cell_name(label: &str, cells: usize, i: usize, value: &str) -> String {
     }
 }
 
+/// A row under Moment of inertia.
+struct InertiaRow {
+    label: String,
+    cells: Vec<String>,
+    marks: Marks,
+}
+
+/// Which principal axis an [`InertiaRow`] is about (#45711).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marks {
+    /// None: the tensor.
+    None,
+    /// Each cell one: the principal moments.
+    Cells,
+    /// The whole row one: its direction, or that it has none of its own.
+    Row(usize),
+}
+
 /// The rows under Moment of inertia (#8095): label and cells, the tensor's three first.
-fn inertia_rows(app: &SolveApp, total: &Value) -> Vec<(String, Vec<String>)> {
+fn inertia_rows(app: &SolveApp, v: &Value) -> Vec<InertiaRow> {
+    let total = &v["total"];
     let k = crate::prefs::unit_scale(&app.session.doc.units).0;
     let Some(i) = shown_tensor(app, total) else {
         return Vec::new();
     };
-    let mut rows: Vec<(String, Vec<String>)> = ["x", "y", "z"]
+    let mut rows: Vec<InertiaRow> = ["x", "y", "z"]
         .iter()
         .zip(i)
-        .map(|(axis, r)| (app.tr_by_id(&format!("ui.properties.inertia_{axis}")).to_string(), r.map(|x| number_text(app, x)).to_vec()))
+        .map(|(axis, r)| {
+            let label = app.tr_by_id(&format!("ui.properties.inertia_{axis}")).to_string();
+            InertiaRow { label, cells: r.map(|x| number_text(app, x)).to_vec(), marks: Marks::None }
+        })
         .collect();
+    let principal = Principal::of(v);
     if let Some(moments) = total["principal_moments_g_mm2"].as_array() {
-        let moments = moments.iter().map(|m| number_text(app, m.as_f64().unwrap_or(f64::NAN) * k * k)).collect();
-        rows.push((tr!(app, "ui.properties.principal_moments").to_string(), moments));
+        let cells = moments.iter().map(|m| number_text(app, m.as_f64().unwrap_or(f64::NAN) * k * k)).collect();
+        let marks = if principal.is_some() { Marks::Cells } else { Marks::None };
+        rows.push(InertiaRow { label: tr!(app, "ui.properties.principal_moments").to_string(), cells, marks });
     }
-    for (n, axis) in total["principal_axes"].as_array().into_iter().flatten().enumerate() {
-        let Some(e) = point(axis) else { continue };
-        rows.push((axis_label(n), [e.x, e.y, e.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec()));
+    for (n, axis) in principal.iter().flat_map(|p| p.axes.iter().enumerate()) {
+        let vector = || [axis.x, axis.y, axis.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec();
+        let any = principal.as_ref().and_then(|p| p.any_direction(n));
+        rows.push(InertiaRow { label: axis_label(n), cells: any.map_or_else(vector, |any| vec![any]), marks: Marks::Row(n) });
     }
     rows
 }
@@ -685,17 +799,81 @@ fn axis_label(n: usize) -> String {
     tr!("ui.properties.principal_axis", number = &(n + 1).to_string())
 }
 
+/// How far from a principal axis' line in the view the pointer still points at it, in points.
+const LINE_REACH: f32 = 6.0;
+/// The sides of the circle drawn for two equal moments.
+const CIRCLE_SIDES: usize = 64;
+
+/// The circle through the ends of the two axes that share the plane across the `across`th, on the
+/// screen: any direction in it is as good as the two the reply names.
+fn shared_circle(principal: &Principal, across: usize, centre: Vec3, reach: f64, proj: &Proj) -> Option<Vec<egui::Pos2>> {
+    let [u, v] = [(across + 1) % 3, (across + 2) % 3].map(|n| principal.axes[n] * reach);
+    (0..CIRCLE_SIDES)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * i as f64 / CIRCLE_SIDES as f64;
+            proj.to_screen(centre + u * angle.det_cos() + v * angle.det_sin())
+        })
+        .collect()
+}
+
 /// While the Properties window is open: its centre of mass, with each principal axis standing
 /// out of it (#8095) in the principal axis colours, never the X, Y and Z ones, and named at its
-/// tip as the window's row names it, "Principal axis 1" (#24488).
-pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let Some((centre, axes, reach)) = app.menu.props.as_ref().and_then(|(_, v)| centre_and_axes(v)) else { return };
+/// tip as the window's row names it, "Principal axis 1" (#24488), beside the number the row has
+/// (#45711). The axis pointed out in the window is drawn heavier and the others dimmed; pointing at
+/// a line points out its row. Two equal moments have a circle instead of lines, and three nothing:
+/// the body has no such axis of its own.
+pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let measured = app.menu.props.as_ref().and_then(|(_, v)| Some((centre_and_axes(v)?, Principal::of(v))));
+    let Some(((centre, _, reach), principal)) = measured else { return };
     let Some(at) = proj.to_screen(centre) else { return };
+    let ctx = painter.ctx().clone();
+    let pointer = ctx.input(|i| (!i.pointer.any_down()).then(|| i.pointer.hover_pos()).flatten());
+    let pointer = pointer.filter(|p| painter.clip_rect().contains(*p) && ctx.layer_id_at(*p) == Some(painter.layer_id()));
     let tk = solidcraft_theme::Tokens::view();
-    for (n, (axis, colour)) in axes.iter().zip(tk.principal_axes()).enumerate() {
-        let Some(tip) = proj.to_screen(centre + *axis * reach) else { continue };
-        painter.line_segment([at, tip], Stroke::new(2.0, colour));
-        painter.text(tip, Align2::LEFT_BOTTOM, axis_label(n), FontId::proportional(tk.font_small), colour);
+    let mut line = None;
+    if let Some(principal) = &principal {
+        let circle = principal.across().and_then(|across| shared_circle(principal, across, centre, reach, proj));
+        let tips = [0, 1, 2].map(|n| principal.is_unique(n).then(|| proj.to_screen(centre + principal.axes[n] * reach)).flatten());
+        if let Some(p) = pointer {
+            let nearest = |line: &[egui::Pos2]| line.windows(2).map(|s| crate::viewport::seg_dist(p, s[0], s[1])).fold(f32::INFINITY, f32::min);
+            let lines = tips.iter().enumerate().filter_map(|(n, tip)| Some((n, nearest(&[at, (*tip)?]))));
+            let circles = circle.iter().zip(principal.across()).map(|(c, across)| ((across + 1) % 3, nearest(c)));
+            line = lines.chain(circles).filter(|(_, d)| *d <= LINE_REACH).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(n, _)| n);
+        }
+        let lit = AxisFocus { line, ..app.menu.props_axis }.lit();
+        let look = |n: usize| {
+            let (on, colour) = (principal.together(n, lit), tk.principal_axes()[n]);
+            let colour = if lit.is_some() && !on { colour.gamma_multiply(0.6) } else { colour };
+            (ui_kit::NumberMark { number: n + 1, colour, lit: on, kept: false }, Stroke::new(if on { 4.0 } else { 2.0 }, colour))
+        };
+        let named = |tip: egui::Pos2, text: String, colour| {
+            let size = if lit.is_some() { tk.font_body } else { tk.font_small };
+            painter.text(tip, Align2::LEFT_CENTER, text, FontId::proportional(size), colour)
+        };
+        let gap = egui::vec2(ui_kit::NumberMark::RADIUS + tk.space_4, 0.0);
+        if let (Some(circle), Some(across)) = (circle, principal.across()) {
+            let [first, second] = if across == 0 { [1, 2] } else { [0, 1] };
+            let ((mark, stroke), (other, _)) = (look(first), look(second));
+            // Their numbers side by side where the circle is furthest right, on no axis of their own.
+            let right = circle.iter().copied().fold(at, |a, b| if b.x > a.x { b } else { a });
+            painter.add(egui::Shape::closed_line(circle, stroke));
+            mark.paint(painter, right, tk.panel);
+            other.paint(painter, right + 2.0 * gap, tk.panel);
+            let text = tr!("ui.properties.principal_axes_shared", first = &(first + 1).to_string(), second = &(second + 1).to_string());
+            named(right + 3.0 * gap, text, mark.colour);
+        }
+        for (n, tip) in tips.into_iter().enumerate() {
+            let Some(tip) = tip else { continue };
+            let (mark, stroke) = look(n);
+            painter.line_segment([at, tip], stroke);
+            mark.paint(painter, tip, tk.panel);
+            named(tip + gap, axis_label(n), mark.colour);
+        }
+    }
+    if line != app.menu.props_axis.line {
+        // The window's rows are drawn from it.
+        app.menu.props_axis.line = line;
+        ctx.request_repaint();
     }
     painter.circle(at, 6.0, tk.panel.gamma_multiply(0.8), Stroke::new(1.6, tk.accent));
     painter.line_segment([at - egui::vec2(10.0, 0.0), at + egui::vec2(10.0, 0.0)], Stroke::new(1.2, tk.accent));
@@ -861,7 +1039,10 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         .map(|(name, count)| with_count(name, count))
         .collect();
     let omitted_text = (!omitted.is_empty()).then(|| tr!("ui.properties.inertia_omitted", bodies = &omitted.join(", ")));
-    let inertia = inertia_rows(app, total);
+    let inertia = inertia_rows(app, &v);
+    let principal = Principal::of(&v);
+    let mut axis = app.menu.props_axis;
+    let mut pointed = None;
     let note = tr!("ui.properties.inertia_note", unit = unit);
     // A component's closed bodies have mass, but a mesh that would not close gave no tensor.
     let unavailable = inertia.is_empty()
@@ -916,15 +1097,8 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                         return;
                     }
                     ui_kit::text(ui, &note, ui_kit::Text::Note("inertia_note"));
-                    for (n, (label, cells)) in inertia.iter().enumerate() {
-                        ui_kit::row(ui, label, |ui| {
-                            ui.columns(cells.len(), |columns| {
-                                for (i, (column, cell)) in columns.iter_mut().zip(cells).enumerate() {
-                                    let name = cell_name(label, cells.len(), i, cell);
-                                    copied |= ui_kit::copy_cell(column, cell, &name, true, &copy_hint);
-                                }
-                            })
-                        });
+                    for (n, row) in inertia.iter().enumerate() {
+                        copied |= inertia_row(ui, row, principal.as_ref(), &mut axis, &mut pointed, &copy_hint);
                         // Under the tensor's last row: copy it whole.
                         if n == 2
                             && let Some(text) = &copy
@@ -941,12 +1115,96 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                 });
             }
         });
+    if axis.row != pointed {
+        // The view draws the axis from it, and is drawn before the window.
+        axis.row = pointed;
+        ctx.request_repaint();
+    }
+    app.menu.props_axis = axis;
     if copied {
         app.set_status(tr!("ui.properties.value_copied"), false);
     }
     if closed || action == ui_kit::Action::Cancel {
         close_object(app);
     }
+}
+
+/// One row under Moment of inertia: its values, each of which copies itself, and the numbers of the
+/// principal axes they are about (#45711). `pointed` becomes the axis whose value or number is under
+/// the pointer or has the focus; a click on a number keeps its axis in `axis`, and another click
+/// lets it go. Whether a value was copied.
+fn inertia_row(
+    ui: &mut egui::Ui,
+    row: &InertiaRow,
+    principal: Option<&Principal>,
+    axis: &mut AxisFocus,
+    pointed: &mut Option<usize>,
+    copy_hint: &str,
+) -> bool {
+    let colours = solidcraft_theme::Tokens::get().principal_axes();
+    let lit = axis.lit();
+    let marked = principal.is_some_and(Principal::is_shown);
+    let mut copied = false;
+    let mut mark = |ui: &mut egui::Ui, n: usize, pointed: &mut Option<usize>| {
+        let on = principal.is_some_and(|p| p.together(n, lit));
+        let look = ui_kit::NumberMark { number: n + 1, colour: colours[n], lit: on, kept: axis.kept == Some(n) };
+        let response = ui_kit::number_mark(ui, &look, &axis_label(n), tr!("ui.properties.axis_mark_tip"));
+        if response.clicked() {
+            axis.kept = (axis.kept != Some(n)).then_some(n);
+        }
+        if response.hovered() || response.has_focus() {
+            *pointed = Some(n);
+        }
+    };
+    // Each moment under the number of its axis: beside it, a long value would be cut off.
+    if marked && row.marks == Marks::Cells {
+        ui_kit::row(ui, tr!("ui.properties.principal_axes"), |ui| {
+            ui.columns(row.cells.len(), |columns| {
+                for (n, column) in columns.iter_mut().enumerate() {
+                    mark(column, n, pointed);
+                }
+            });
+        });
+    }
+    let count = row.cells.len();
+    let area = ui_kit::row(ui, &row.label, |ui| {
+        let area = ui.max_rect();
+        ui.columns(count, |columns| {
+            for (i, (column, cell)) in columns.iter_mut().zip(&row.cells).enumerate() {
+                let about = match row.marks {
+                    Marks::None => None,
+                    Marks::Cells => Some(i),
+                    Marks::Row(n) => Some(n),
+                };
+                // An axis' row starts with its number.
+                let starts_with = about.filter(|_| marked && i == 0 && matches!(row.marks, Marks::Row(_)));
+                column.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if let Some(n) = starts_with {
+                        mark(ui, n, pointed);
+                    }
+                    if count == 1 {
+                        ui_kit::text(ui, cell, ui_kit::Text::Cell);
+                        return;
+                    }
+                    let name = cell_name(&row.label, count, i, cell);
+                    let (response, was_copied) = ui_kit::copy_cell_response(ui, cell, &name, true, copy_hint);
+                    copied |= was_copied;
+                    if response.hovered() || response.has_focus() {
+                        *pointed = about.or(*pointed);
+                    }
+                });
+            }
+        });
+        area
+    });
+    // The whole row of an axis points at it, its label too.
+    if let Marks::Row(n) = row.marks
+        && ui.rect_contains_pointer(egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(), area.top()), area.max))
+    {
+        *pointed = Some(n);
+    }
+    copied
 }
 
 /// Position and rotation of an occurrence, in its parent or in the world, and a copy of the
@@ -1002,6 +1260,7 @@ fn matrix_copy(m: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath as _;
     use serde_json::json;
     use solidcraft_engine::geom::prelude::*;
 
@@ -1262,6 +1521,200 @@ mod tests {
         let (_, axes, _) = super::centre_and_axes(&v).unwrap();
         for (axis, want) in axes.iter().zip([Vec3::Z, Vec3::X, Vec3::Y]) {
             assert!((*axis - want).len() < 1e-9, "a round pin's axes are the world axes: {axes:?}");
+        }
+    }
+
+    /// The Properties window of the one component `commands` make, placed by `to` when given.
+    fn measured(commands: &[(&str, serde_json::Value)], to: Option<serde_json::Value>) -> Harness {
+        let mut h = Harness::new();
+        let made = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (command, params) in commands {
+            h.app.run(command, params.clone()).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        if let Some(to) = to {
+            h.app.run("occurrence.move", json!({"occurrence": made["occurrence"], "to_matrix": to})).unwrap();
+        }
+        h.app.run("view.fit", json!({})).ok();
+        h.app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path: vec![made["occurrence"].as_u64().unwrap()] }];
+        h.step(&json!({"start": "component.properties"})).unwrap();
+        h.frames(5);
+        assert!(h.app.menu.props.is_some());
+        h
+    }
+
+    fn at(h: &Harness, name: &str) -> egui::Pos2 {
+        let [x, y] = h.widget(name).unwrap_or_else(|| panic!("no {name}"));
+        egui::pos2(x as f32, y as f32)
+    }
+
+    fn point_at(h: &mut Harness, at: egui::Pos2) {
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frames(2);
+    }
+
+    fn click(h: &mut Harness, at: egui::Pos2) {
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            h.frame_with(vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() }]);
+        }
+        h.frames(2);
+    }
+
+    fn escape(h: &mut Harness) {
+        let key = egui::Key::Escape;
+        h.frame_with(vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        h.frames(2);
+    }
+
+    /// The heavy lines the view draws in the `n`th principal axis' colour, from end to end.
+    fn heavy(h: &Harness, n: usize) -> Vec<[egui::Pos2; 2]> {
+        let colour = solidcraft_theme::Tokens::view().principal_axes()[n];
+        let lines =
+            h.shapes.iter().filter_map(|s| if let egui::Shape::LineSegment { points, stroke } = &s.shape { Some((points, stroke)) } else { None });
+        lines.filter(|(_, stroke)| stroke.width == 4.0 && stroke.color == colour).map(|(points, _)| *points).collect()
+    }
+
+    /// The circles the view draws for equal moments, by their stroke's width.
+    fn circles(h: &Harness) -> Vec<f32> {
+        let sides = |p: &egui::epaint::PathShape| p.closed && p.points.len() == super::CIRCLE_SIDES;
+        h.shapes.iter().filter_map(|s| if let egui::Shape::Path(p) = &s.shape { sides(p).then_some(p.stroke.width) } else { None }).collect()
+    }
+
+    /// #45711: a principal moment, its axis' row and its line in the view point each other out, on
+    /// a part with three different moments that is turned out of the world axes.
+    #[test]
+    fn a_principal_moment_points_out_its_axis_and_the_line_its_row() {
+        use cad_values::Vec3;
+        let (s, c) = 30f64.to_radians().det_sin_cos();
+        let turned = json!([[c, -s, 0.0, 40.0], [s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+        let mut h = measured(&[("solid.box", json!({"length": 10, "width": 20, "height": 30}))], Some(turned));
+        let (_, v) = h.app.menu.props.clone().unwrap();
+        let principal = super::Principal::of(&v).unwrap();
+        // The middle moment is about the part's width, which is 30° off the world's Y.
+        assert!((principal.axes[1] - Vec3::new(-s, c, 0.0)).len() < 1e-9, "{:?}", principal.axes);
+        assert_eq!((principal.equal, h.app.menu.props_axis), ([false; 2], super::AxisFocus::default()));
+        assert!((0..3).all(|n| heavy(&h, n).is_empty()));
+
+        // The part to the left of the window.
+        h.call("ui.camera", json!({"target": [100.0, 11.0, 15.0], "yaw": 0.0, "pitch": 0.3, "distance": 150.0}));
+        h.frames(3);
+        let moment = at(&h, "Principal moments 2:");
+        point_at(&mut h, moment);
+        let lines = heavy(&h, 1);
+        assert_eq!((h.app.menu.props_axis.lit(), lines.len()), (Some(1), 1));
+        assert!(heavy(&h, 0).is_empty() && heavy(&h, 2).is_empty(), "the others stay as they are");
+        let [from, to] = lines[0];
+        let on_line = from + (to - from) * 0.7;
+
+        // From the view: the row, by the line's own place.
+        let away = at(&h, "Close");
+        point_at(&mut h, away);
+        assert_eq!(h.app.menu.props_axis.lit(), None);
+        point_at(&mut h, on_line);
+        assert_eq!((h.app.menu.props_axis.line, heavy(&h, 1).len()), (Some(1), 1), "{from:?} {to:?}");
+        point_at(&mut h, on_line + egui::vec2(0.0, 200.0));
+        assert_eq!(h.app.menu.props_axis.lit(), None);
+
+        // A number of the vector points at its axis and still copies itself.
+        let number = at(&h, "Principal axis 3 1:");
+        point_at(&mut h, number);
+        assert_eq!(h.app.menu.props_axis.lit(), Some(2));
+        click(&mut h, number);
+        assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Value copied"));
+        assert_eq!(h.app.menu.props_axis.kept, None, "copying keeps nothing");
+    }
+
+    /// A click on an axis' number keeps it pointed out; another click, Esc, another selection and
+    /// closing the window let it go. The design does not change.
+    #[test]
+    fn a_kept_axis_goes_with_escape_the_selection_and_the_window() {
+        let mut h = measured(&[("solid.box", json!({"length": 10, "width": 20, "height": 30}))], None);
+        let undo = h.app.session.undo.len();
+        let part = h.app.session.selection.clone();
+        let away = at(&h, "Close");
+        let keep = |h: &mut Harness| {
+            let mark = at(h, "Principal axis 2");
+            click(h, mark);
+            point_at(h, away);
+            h.app.menu.props_axis.lit()
+        };
+        assert_eq!((keep(&mut h), heavy(&h, 1).len()), (Some(1), 1));
+        assert_eq!(keep(&mut h), None, "a second click lets go");
+        assert_eq!(keep(&mut h), Some(1));
+        escape(&mut h);
+        assert_eq!((h.app.menu.props_axis.kept, h.app.menu.props.is_some()), (None, true), "Esc lets go first");
+        assert_eq!(keep(&mut h), Some(1));
+        let body = h.app.session.model.state().bodies[0].name.clone();
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: body }];
+        h.frames(3);
+        assert_eq!((h.app.menu.props_axis.kept, h.app.menu.props.is_some()), (None, true), "something else is measured");
+        h.app.session.selection = part;
+        h.frames(3);
+        assert_eq!(keep(&mut h), Some(1));
+        h.step(&json!({"widget": "Close"})).unwrap();
+        assert_eq!((h.app.menu.props_axis, h.app.menu.props.is_none()), (super::AxisFocus::default(), true));
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    /// The keyboard points an axis out as the pointer does, and keeps it.
+    #[test]
+    fn the_focus_points_out_an_axis() {
+        let mut h = measured(&[("solid.box", json!({"length": 10, "width": 20, "height": 30}))], None);
+        let key = |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+        let last = at(&h, "Izz:");
+        click(&mut h, last);
+        h.app.menu.props_axis = super::AxisFocus::default();
+        h.ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
+        let mut seen = Vec::new();
+        for _ in 0..250 {
+            h.frame_with(key(egui::Key::Tab));
+            h.frame_with(vec![egui::Event::PointerGone]);
+            h.frames(2);
+            seen.extend(h.app.menu.props_axis.row);
+            seen.dedup();
+            if seen.len() > 8 {
+                break;
+            }
+        }
+        // The three numbers, the three moments, then the three rows.
+        assert!(seen.windows(9).any(|s| s == [0, 1, 2, 0, 1, 2, 0, 1, 2]), "{seen:?}");
+    }
+
+    /// Two equal moments share a plane: a circle in the view and words in the rows, no axis picked
+    /// out of it; the third is its own. A cube and a ball have no axis at all.
+    #[test]
+    fn equal_moments_claim_no_axis_of_their_own() {
+        let mut h = measured(&[("solid.cylinder", json!({"radius": 4, "height": 40}))], None);
+        let names = |h: &Harness| {
+            let named = |s: &&egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Principal axis 1");
+            h.shapes.iter().filter(named).count()
+        };
+        assert_eq!((circles(&h), names(&h)), (vec![2.0], 2), "the row and the view");
+        let words = "Any direction across axis 1";
+        assert_eq!(h.widgets(words).len(), 2, "axes 2 and 3");
+        assert!(h.widget("Principal axis 1 3:").is_some() && h.widget("Principal axis 2 1:").is_none());
+        for n in [2, 3] {
+            let moment = at(&h, &format!("Principal moments {n}:"));
+            point_at(&mut h, moment);
+            assert_eq!(circles(&h), [4.0], "moment {n} points out the plane");
+            assert!((0..3).all(|n| heavy(&h, n).is_empty()));
+        }
+        let moment = at(&h, "Principal moments 1:");
+        point_at(&mut h, moment);
+        assert_eq!((heavy(&h, 0).len(), circles(&h)), (1, vec![2.0]));
+        // A flat disc: the equal ones come first.
+        let h = measured(&[("solid.cylinder", json!({"radius": 40, "height": 4}))], None);
+        assert_eq!(h.widgets("Any direction across axis 3").len(), 2);
+
+        for solid in [("solid.box", json!({"length": 10, "width": 10, "height": 10})), ("solid.sphere", json!({"radius": 10}))] {
+            let mut h = measured(std::slice::from_ref(&solid), None);
+            assert_eq!(h.widgets("Any direction (equal moments)").len(), 3, "{}", solid.0);
+            assert!(crate::scenario::rect_of("dialog:mark:Principal axis 1").is_none(), "nothing to keep in the view");
+            let moment = at(&h, "Principal moments 1:");
+            point_at(&mut h, moment);
+            assert!(circles(&h).is_empty() && (0..3).all(|n| heavy(&h, n).is_empty()));
+            assert_eq!(names(&h), 1, "the row alone, no name in the view");
         }
     }
 

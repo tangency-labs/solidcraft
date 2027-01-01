@@ -1435,6 +1435,11 @@ pub fn value_cell_with_tooltip(ui: &mut Ui, text: &str, key: &str, error: bool, 
 /// only if the cell clips it; `name` is what it reads as, the value with what it is ("Mass:
 /// 12.500 g"). True on the click that copied.
 pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -> bool {
+    copy_cell_response(ui, value, name, mono, hint).1
+}
+
+/// [`copy_cell`] with its response, for a cell whose hover or focus points something out elsewhere.
+pub fn copy_cell_response(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -> (Response, bool) {
     let response = text_impl(ui, value, if mono { Text::MonoCell } else { Text::Cell }, CellTooltip::Hint(hint));
     let response = if ui.stack().iter().any(|node| node.tags().contains(super::table::CELL_SELECTION)) {
         response.interact(egui::Sense::click())
@@ -1452,7 +1457,7 @@ pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -
     if copied {
         ui.ctx().copy_text(value.to_owned());
     }
-    copied
+    (response, copied)
 }
 
 fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellTooltip<'_>) -> Response {

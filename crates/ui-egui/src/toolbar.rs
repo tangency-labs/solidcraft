@@ -3826,6 +3826,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::revision_dialog::cancel_on_escape(app, ctx) {
         return;
     }
+    if crate::design_properties::let_go_of_axis_on_escape(app, ctx) {
+        app.esc_handled = true;
+        app.last_escape = None;
+        return;
+    }
     if crate::view_tiles::cancel_placement_on_escape(app, ctx) {
         app.esc_handled = true;
         app.last_escape = None;
