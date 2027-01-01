@@ -2,8 +2,10 @@
 //!
 //! [`triangles`] draws lines across the face at fixed `u`, cut to the face's own outline, closer
 //! together until the surface between two of them is nearly flat, and divides all of them in the
-//! same number of steps along `v`. Neighbouring lines are joined into triangles that share their
-//! corners, so no gap is left between two of them. Each corner keeps the surface's true normal:
+//! same number of steps along `v`. Both only ever halve, and a surface that repeats can look the
+//! same at every place that halving finds: so what looks flat there is read off those places too
+//! ([`ASIDE`]), and halved again if it isn't flat. Neighbouring lines are joined into triangles that
+//! share their corners, so no gap is left between two of them. Each corner keeps the surface's true normal:
 //! a flat piece near where the face turns over may lean the wrong way, and the true normals tell
 //! which side it is on. [`patches`] cuts the triangles where that side changes.
 //!
@@ -12,8 +14,10 @@
 //! caller says how many triangles it takes at most. All lines held, those still waiting included,
 //! have no more spans between them than that, of five corners each at first. The steps along `v`
 //! double until the pieces are flat enough. How many triangles they give is worked out before any is
-//! made, and before a line is read finer, so the doubling ends, and no more than about five corners
-//! are held for each triangle allowed. A face that still isn't flat enough then is not told.
+//! made, and before a line is read finer, so the doubling ends, and no more than about seven corners
+//! are held for each triangle allowed. A face that still isn't flat enough then is not told. For each
+//! number of steps, two more places are read in each step of a line and two in each cell between two
+//! lines, at most once.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
@@ -34,6 +38,13 @@ const MOST_HALVINGS: u32 = 12;
 
 /// The steps a line is read in at first. Two lines are compared at the ends of these.
 const FIRST_STEPS: usize = 4;
+
+/// Where between two corners the surface is read as well, as parts of the way, once it is flat at all
+/// places that halving finds. Ribs as even as those, an even number of them from one corner to the
+/// next, are all met at the same spot there. Here one of the two places lies at least 0.08 of a rib
+/// from that spot for up to 100 ribs, and 0.015 for up to 4,096. Rounder numbers would be as blind
+/// again: 100 ribs hide from any two whole hundredths.
+const ASIDE: [f64; 2] = [0.337_839, 0.731_281];
 
 /// What a face's surface is at one place.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,13 +88,13 @@ pub struct Corner {
 /// A trimmed face as flat triangles with their corners on its surface. Between two neighbouring
 /// lines, and between two corners of a line, the surface is within `chord` of flat and turns by
 /// no more than `turn` radians, as far as the places looked at tell. Two lines as close as they get
-/// are only asked to lie within `chord` of each other.
+/// are only asked to lie within `chord` of each other, and so is what is read between them.
 ///
 /// `Ok(None)` when the face answered `None` anywhere, or gave a number that can't be used: it is
 /// unreadable, not smaller. So it is when `chord` or `turn` is not a finite number above 0.
 /// Where two neighbouring lines, as close as they get, still differ in their number of spans, or
-/// lie further than `chord` apart, what lies between them is left out: compare the area with the
-/// face's own.
+/// lie further than `chord` apart or from what is between them, that is left out: compare the area
+/// with the face's own.
 ///
 /// `Ok(None)` too when it would take more than `most` triangles, or lines with more than `most`
 /// spans between them: such a face can't be told. It is never cut short.
@@ -136,12 +147,21 @@ fn cut(
         cos: det::cos(turn.min(PI)),
     };
     let mut surface = Surface::new(face, most, poll)?;
-    let lines = surface.lines(&flat, poll)?;
-    let (lines, stride) = surface.steps(lines, &flat, poll)?;
+    let mut lines = surface.lines(&flat, poll)?;
+    let mut steps = 1;
+    loop {
+        steps = surface.steps(&mut lines, steps, &flat, poll)?;
+        let split;
+        (lines, split) = surface.split(lines, steps, &flat, poll)?;
+        // A new line may need more steps than the others.
+        if !split {
+            break;
+        }
+    }
 
     let mut found = Vec::new();
     for (left, right) in columns(&lines) {
-        for [a, b, c, d] in cells(left, right, stride) {
+        for [a, b, c, d] in cells(left, right, steps) {
             found.push([a, b, c]);
             found.push([a, c, d]);
         }
@@ -163,13 +183,22 @@ impl Flat {
         let [a, inside @ .., b] = run else {
             return true;
         };
-        let near = |p: &Corner, q: &Corner| p.normal.dot(q.normal) >= self.cos;
         let parts = inside.len() as f64 + 1.0;
-        near(a, b)
-            && (1..).zip(inside).all(|(i, corner)| {
-                let straight = a.at.lerp(b.at, f64::from(i) / parts);
-                corner.at.dist(straight) <= self.chord && near(a, corner) && near(corner, b)
-            })
+        self.near(a, b)
+            && (1..)
+                .zip(inside)
+                .all(|(i, corner)| self.on_the_way([a, b], f64::from(i) / parts, corner))
+    }
+
+    /// Whether the surface turns little enough from one corner to another.
+    fn near(&self, p: &Corner, q: &Corner) -> bool {
+        p.normal.dot(q.normal) >= self.cos
+    }
+
+    /// Whether a corner that was read `way` of the way from one to another lies there.
+    fn on_the_way(&self, [a, b]: [&Corner; 2], way: f64, corner: &Corner) -> bool {
+        let straight = a.at.lerp(b.at, way);
+        corner.at.dist(straight) <= self.chord && self.near(a, corner) && self.near(corner, b)
     }
 
     /// Whether four corners lie nearly in one plane. On a twisted surface every line may be
@@ -188,6 +217,12 @@ struct Line {
     spans: Vec<Span>,
     /// Nothing is made between it and the line before it.
     apart: bool,
+    /// How often the column between it and the line before it was halved.
+    halved: u32,
+    /// That column needs no halving, as told by its middle.
+    settled: bool,
+    /// The steps in which it was found flat off its lines too, 0 if it wasn't yet.
+    sure: usize,
 }
 
 /// A part of a line inside the outline.
@@ -196,11 +231,35 @@ struct Span {
     to: f64,
     /// Its corners, evenly from one end to the other.
     row: Vec<Corner>,
+    /// Those at [`ASIDE`] of each step, once all of them were found on the way.
+    aside: Vec<[Corner; 2]>,
+}
+
+impl Span {
+    /// The corners at the ends of `steps` even steps.
+    fn ends(&self, steps: usize) -> impl Iterator<Item = &Corner> {
+        let stride = self.row.len().saturating_sub(1) / steps.max(1);
+        self.row.iter().step_by(stride.max(1))
+    }
+
+    /// The place on the line `way` of the way into a step.
+    fn place(&self, step: usize, way: f64, steps: usize) -> f64 {
+        part([self.from, self.to], (step as f64 + way) / steps as f64)
+    }
 }
 
 /// Whether triangles are made between two neighbouring lines.
 fn joined(left: &Line, right: &Line) -> bool {
     !right.apart && left.spans.len() == right.spans.len()
+}
+
+/// The line in the middle of a column and the one at its end, as the ends of its two halves.
+fn halved(mut middle: Line, mut right: Line) -> [Line; 2] {
+    right.halved += 1;
+    right.settled = false;
+    right.sure = 0;
+    middle.halved = right.halved;
+    [middle, right]
 }
 
 /// The spans that lie side by side on two neighbouring lines.
@@ -211,13 +270,10 @@ fn columns(lines: &[Line]) -> impl Iterator<Item = (&Span, &Span)> {
         .flat_map(|(left, right)| left.spans.iter().zip(&right.spans))
 }
 
-/// The four-sided cells between two spans, taking each `stride`th corner. The corners go round.
-fn cells(left: &Span, right: &Span, stride: usize) -> impl Iterator<Item = [Corner; 4]> {
+/// The four-sided cells between two spans, one for each step. The corners go round.
+fn cells(left: &Span, right: &Span, steps: usize) -> impl Iterator<Item = [Corner; 4]> {
     let across = |skip: usize| {
-        let of = |span: &'_ Span| -> Vec<Corner> {
-            let row = span.row.iter().step_by(stride.max(1));
-            row.skip(skip).copied().collect()
-        };
+        let of = |span: &'_ Span| -> Vec<Corner> { span.ends(steps).skip(skip).copied().collect() };
         of(left).into_iter().zip(of(right))
     };
     across(0)
@@ -343,21 +399,30 @@ impl<'a> Surface<'a> {
                 let v = part(span, step as f64 / FIRST_STEPS as f64);
                 row.push(self.corner(u, v, poll)?);
             }
-            spans.push(Span { from, to, row });
+            let aside = Vec::new();
+            spans.push(Span {
+                from,
+                to,
+                row,
+                aside,
+            });
         }
         Ok(Line {
             u,
             spans,
             apart: false,
+            halved: 0,
+            settled: false,
+            sure: 0,
         })
     }
 
-    /// The lines across the face, in order of `u`, each close enough to the next.
+    /// The lines across the face, in order of `u`, each close enough to the next as told by the
+    /// places that halving finds.
     fn lines(&mut self, flat: &Flat, poll: &mut Poll<'_>) -> Result<Vec<Line>, End> {
         let us = self.bounds[0];
-        let mut lines = vec![self.line(us[0], 1.0, poll)?];
-        // The lines still to come, the next one last, each with how often its column was halved.
-        let mut stack = Vec::new();
+        let first = self.line(us[0], 1.0, poll)?;
+        let mut waiting = Vec::new();
         for column in (1..=COLUMNS).rev() {
             let last = column == COLUMNS;
             let u = if last {
@@ -365,33 +430,49 @@ impl<'a> Surface<'a> {
             } else {
                 part(us, f64::from(column) / f64::from(COLUMNS))
             };
-            stack.push((self.line(u, if last { -1.0 } else { 0.0 }, poll)?, 0));
+            waiting.push(self.line(u, if last { -1.0 } else { 0.0 }, poll)?);
         }
+        waiting.push(first);
+        self.settle(waiting, 1, flat, poll)
+    }
+
+    /// Halves the columns between lines, the next one last, until the middle of each tells that it is
+    /// flat. They take `steps` steps at least.
+    fn settle(
+        &mut self,
+        mut waiting: Vec<Line>,
+        steps: usize,
+        flat: &Flat,
+        poll: &mut Poll<'_>,
+    ) -> Result<Vec<Line>, End> {
+        let mut lines: Vec<Line> = Vec::new();
         // The columns so far.
         let mut found = 0_usize;
-        while let (Some(left), Some((mut right, halved))) = (lines.last(), stack.pop()) {
-            let middle = if halved == MOST_HALVINGS {
-                None
-            } else {
-                Some(self.line(part([left.u, right.u], 0.5), 0.0, poll)?)
+        while let Some(mut right) = waiting.pop() {
+            let Some(left) = lines.last() else {
+                lines.push(right);
+                continue;
             };
-            if let Some(middle) = middle {
-                if !between(left, &middle, &right, flat) {
-                    stack.push((right, halved + 1));
-                    stack.push((middle, halved + 1));
-                    continue;
-                }
-                self.held = self.held.saturating_sub(middle.spans.len());
-            } else {
+            if !right.settled && right.halved == MOST_HALVINGS {
                 // Their middle isn't looked at: what leaves two lines this close by more than the
                 // chord, and is back at the next, would lie between the places read of any column.
                 right.apart = !beside(left, &right, flat.chord);
+            } else if !right.settled {
+                let middle = self.line(part([left.u, right.u], 0.5), 0.0, poll)?;
+                if !between(left, &middle, &right, flat) {
+                    let [middle, right] = halved(middle, right);
+                    waiting.push(right);
+                    waiting.push(middle);
+                    continue;
+                }
+                self.held = self.held.saturating_sub(middle.spans.len());
             }
+            right.settled = true;
             if joined(left, &right) {
                 found = found.saturating_add(right.spans.len());
             }
-            // Each column gives two triangles at least.
-            if found.saturating_mul(2) > self.most {
+            // Each column gives two triangles at least for each step.
+            if found.saturating_mul(2).saturating_mul(steps) > self.most {
                 return Err(End::Unreadable);
             }
             lines.push(right);
@@ -399,15 +480,16 @@ impl<'a> Surface<'a> {
         Ok(lines)
     }
 
-    /// Reads the lines finer until one number of steps is fine enough for all of them. Gives
-    /// them back with how many corners of a row make one step. Only the triangles allowed bound the
-    /// steps: what was not found flat enough is never given back.
+    /// Reads the lines finer until one number of steps, `steps` or more, is fine enough for all of
+    /// them, and gives it. Only the triangles allowed bound the steps: what was not found flat enough
+    /// is never given back.
     fn steps(
         &mut self,
-        mut lines: Vec<Line>,
+        lines: &mut [Line],
+        mut steps: usize,
         flat: &Flat,
         poll: &mut Poll<'_>,
-    ) -> Result<(Vec<Line>, usize), End> {
+    ) -> Result<usize, End> {
         // A line joined to neither of its neighbours is in no column. It need not be flat, and read
         // finer it would hold corners that nothing bounds.
         let pairs = lines.iter().zip(lines.iter().skip(1));
@@ -419,25 +501,23 @@ impl<'a> Surface<'a> {
                 line.spans.clear();
             }
         }
-        let each = columns(&lines).count().saturating_mul(2);
-        let (mut stored, mut steps) = (FIRST_STEPS, 1);
+        let each = columns(lines).count().saturating_mul(2);
         loop {
             if each.saturating_mul(steps) > self.most {
                 return Err(End::Unreadable);
             }
             // The middle of each step must be there to look at.
-            if stored < 2 * steps {
-                for line in &mut lines {
-                    for span in &mut line.spans {
+            for line in lines.iter_mut() {
+                for span in &mut line.spans {
+                    while span.row.len() <= 2 * steps {
                         self.finer(line.u, span, poll)?;
                     }
                 }
-                stored *= 2;
             }
-            let stride = stored / steps;
             let mut rows = lines.iter().flat_map(|line| &line.spans);
             // Every corner that was read is an end of a step or lies inside one.
             let along = rows.all(|span| {
+                let stride = span.row.len().saturating_sub(1) / steps;
                 (0..steps).all(|step| {
                     let from = step * stride;
                     let run = span.row.get(from..=from + stride);
@@ -445,16 +525,116 @@ impl<'a> Surface<'a> {
                 })
             });
             let across = || {
-                columns(&lines).all(|(left, right)| {
-                    cells(left, right, stride).all(|corners| flat.across(&corners))
+                columns(lines).all(|(left, right)| {
+                    cells(left, right, steps).all(|corners| flat.across(&corners))
                 })
             };
-            if along && across() {
-                break;
+            if along && across() && self.aside(lines, steps, flat, poll)? {
+                return Ok(steps);
             }
             steps *= 2;
         }
-        Ok((lines, stored / steps))
+    }
+
+    /// Whether the lines are flat at [`ASIDE`] of each step too. It ends at the first place that is
+    /// not.
+    fn aside(
+        &self,
+        lines: &mut [Line],
+        steps: usize,
+        flat: &Flat,
+        poll: &mut Poll<'_>,
+    ) -> Result<bool, End> {
+        for line in lines {
+            for span in &mut line.spans {
+                if span.aside.len() == steps {
+                    continue;
+                }
+                let mut aside = Vec::new();
+                let ends = span.ends(steps).zip(span.ends(steps).skip(1));
+                for (step, (a, b)) in ends.enumerate() {
+                    let mut pair = [*a; 2];
+                    for (corner, way) in pair.iter_mut().zip(ASIDE) {
+                        *corner = self.corner(line.u, span.place(step, way, steps), poll)?;
+                        if !flat.on_the_way([a, b], way, corner) {
+                            return Ok(false);
+                        }
+                    }
+                    aside.push(pair);
+                }
+                span.aside = aside;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Halves each column that isn't flat off its lines, and says whether there was one. The lines
+    /// must be flat themselves in this number of steps.
+    fn split(
+        &mut self,
+        lines: Vec<Line>,
+        steps: usize,
+        flat: &Flat,
+        poll: &mut Poll<'_>,
+    ) -> Result<(Vec<Line>, bool), End> {
+        // Lines as close as they get may lie on either side of a sharp bend.
+        let closest = Flat {
+            chord: flat.chord,
+            cos: f64::NEG_INFINITY,
+        };
+        let mut all: Vec<Line> = Vec::new();
+        let mut split = false;
+        for mut right in lines {
+            if let Some(left) = all.last()
+                && joined(left, &right)
+                && right.sure != steps
+            {
+                let last = right.halved == MOST_HALVINGS;
+                let flat = if last { &closest } else { flat };
+                if self.inside(left, &right, steps, flat, poll)? {
+                    right.sure = steps;
+                } else if last {
+                    right.apart = true;
+                } else {
+                    let middle = self.line(part([left.u, right.u], 0.5), 0.0, poll)?;
+                    all.extend(halved(middle, right));
+                    split = true;
+                    continue;
+                }
+            }
+            all.push(right);
+        }
+        if split {
+            all.reverse();
+            all = self.settle(all, steps, flat, poll)?;
+        }
+        Ok((all, split))
+    }
+
+    /// Whether each cell of a column is flat at two places that are neither on its lines nor at a
+    /// place that halving finds along them: each [`ASIDE`] of the way from the one on the left line
+    /// to the one on the right line, which were found to lie on the way themselves.
+    fn inside(
+        &self,
+        left: &Line,
+        right: &Line,
+        steps: usize,
+        flat: &Flat,
+        poll: &mut Poll<'_>,
+    ) -> Result<bool, End> {
+        for (a, b) in left.spans.iter().zip(&right.spans) {
+            for (step, (at_a, at_b)) in a.aside.iter().zip(&b.aside).enumerate() {
+                for (way, (at_a, at_b)) in ASIDE.into_iter().zip(at_a.iter().zip(at_b)) {
+                    let u = part([left.u, right.u], way);
+                    let v = [a, b].map(|span| span.place(step, way, steps));
+                    let corner = self.corner(u, part(v, way), poll)?;
+                    if !flat.on_the_way([at_a, at_b], way, &corner) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Reads the middle of each step of a row as well.
@@ -484,7 +664,7 @@ fn part([from, to]: [f64; 2], way: f64) -> f64 {
 /// its arc.
 fn beside(left: &Line, right: &Line, chord: f64) -> bool {
     let rows = left.spans.iter().zip(&right.spans);
-    let mut places = rows.flat_map(|(a, b)| a.row.iter().zip(&b.row));
+    let mut places = rows.flat_map(|(a, b)| a.ends(FIRST_STEPS).zip(b.ends(FIRST_STEPS)));
     places.all(|(a, b)| a.at.dist(b.at) <= chord)
 }
 
@@ -499,7 +679,9 @@ fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
             .zip(&middle.spans)
             .zip(&right.spans)
             .all(|((a, m), b)| {
-                let mut places = a.row.iter().zip(&m.row).zip(&b.row);
+                // A line that was there before may have been read finer.
+                let [a, m, b] = [a, m, b].map(|span| span.ends(FIRST_STEPS));
+                let mut places = a.zip(m).zip(b);
                 places.all(|((a, m), b)| flat.along(&[*a, *m, *b]))
             })
 }
@@ -510,8 +692,8 @@ fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
 /// that they are shaded with.
 ///
 /// A corner exactly on that line belongs to both sides, so a triangle with no corner past it on
-/// one side is not cut. One with all three on it is a wall. What is no wider than a hair is left
-/// out: it has no direction of its own.
+/// one side is not cut. One with all three on it is a wall if it is level itself, and else looks the
+/// way it leans. What is no wider than a hair is left out: it has no direction of its own.
 ///
 /// A triangle with a number that can't be used, or an `up` without a direction, can't be told: it
 /// becomes a [`Shape::Box`], which [`shade`](super::shade) leaves unread. An `error` that is not
@@ -582,10 +764,16 @@ pub fn patches(
             }
         }
         if edge_on {
-            // Its own plane may lean where the surface doesn't.
-            let across = normal - up * normal.dot(up);
-            let normal = across.normalized().unwrap_or(normal);
-            add(normal, normal, corners.map(|corner| corner.at).to_vec());
+            let ring = corners.map(|corner| corner.at).to_vec();
+            let lean = normal.dot(up);
+            if lean.abs() > angle {
+                // The surface can't be level all the way between corners that lie aslant: it is from
+                // the foot of a rib to its top, say, and looks the way the piece does.
+                add(normal, up * lean.signum(), ring);
+            } else {
+                let normal = (normal - up * lean).normalized().unwrap_or(normal);
+                add(normal, normal, ring);
+            }
         }
     }
     found
@@ -969,6 +1157,121 @@ mod tests {
         }
     }
 
+    /// A surface over the square of 1 × 1 whose every line is whole.
+    fn over_the_unit_square(surface: impl Fn(f64, f64) -> (Vec3, Vec3, f64) + 'static) -> Face {
+        Face {
+            bounds: [[0.0, 1.0]; 2],
+            surface: Box::new(surface),
+            spans: |_| Some(vec![[0.0, 1.0]]),
+        }
+    }
+
+    /// A strip, 2 wide, of a shaft of radius 200 and 600 long, with `count` ribs along it: its
+    /// radius is 200 + `height` × sin²(π `count` z / 600), which is 200 and level at the foot of
+    /// each. The shaft's length runs along `v` or along `u`.
+    fn ribs(count: f64, height: f64, along_v: bool) -> Face {
+        over_the_unit_square(move |p, q| {
+            let (round, way) = if along_v { (p, q) } else { (q, p) };
+            let (s, c) = det::sin_cos(0.01 * round);
+            let (wave, slope) = det::sin_cos(PI * count * way);
+            let slope = height * 2.0 * wave * slope * PI * count / 600.0;
+            let out = v(c, s, -slope);
+            let far = rib(count, height, 600.0 * way);
+            let scale = 0.01 * far * 600.0 * out.len();
+            (v(far * c, far * s, 600.0 * way), out / out.len(), scale)
+        })
+    }
+
+    /// The radius of that shaft at `z`.
+    fn rib(count: f64, height: f64, z: f64) -> f64 {
+        let wave = det::sin(PI * count * z / 600.0);
+        200.0 + height * wave * wave
+    }
+
+    /// The triangles at a fineness of [`CHORD`] and [`TURN`], `None` if they are more than `most`.
+    fn within(mut face: Face, most: usize) -> Option<Vec<[Corner; 3]>> {
+        let running = || false;
+        triangles(&mut face, CHORD, TURN, most, &mut Poll::new(&running, None)).unwrap()
+    }
+
+    /// How far off the surface the triangles lie at most, looked at where no corner is. `off` tells
+    /// it of a point.
+    fn furthest(triangles: &[[Corner; 3]], off: impl Fn(Vec3) -> f64) -> f64 {
+        let ways = [
+            [0.43, 0.57, 0.0],
+            [0.0, 0.57, 0.43],
+            [0.57, 0.0, 0.43],
+            [0.21, 0.33, 0.46],
+        ];
+        let places = triangles.iter().flat_map(|[a, b, c]| {
+            ways.map(|[along_a, along_b, along_c]| a.at * along_a + b.at * along_b + c.at * along_c)
+        });
+        places.map(|p| off(p).abs()).fold(0.0, f64::max)
+    }
+
+    /// With 16 or 32 ribs, or 200, every place that halving finds at first is at the foot of one.
+    #[test]
+    fn ribs_as_even_as_the_places_read_are_found() {
+        for (count, height) in [
+            (16.0, 1.125),
+            (32.0, 0.5625),
+            (7.0, 1.125),
+            (12.0, 1.125),
+            (200.0, 0.3),
+        ] {
+            for along_v in [true, false] {
+                let got = within(ribs(count, height, along_v), 200_000).unwrap();
+                let off = furthest(&got, |p| {
+                    det::sqrt(p.x * p.x + p.y * p.y) - rib(count, height, p.z)
+                });
+                assert!(off <= CHORD, "{count} ribs, along v: {along_v}: {off}");
+            }
+        }
+        // They take 2 × 8 triangles at least for each step along them, and a step as long as a rib
+        // lies on none of them.
+        assert_eq!(within(ribs(16.0, 1.125, true), 16 * 16), None);
+    }
+
+    /// 16 ridges, 1 high and 62.5 apart, whose feet are level, and as many each way.
+    #[test]
+    fn ridges_as_even_as_the_places_read_are_found() {
+        let height = |u: f64| {
+            let t = (16.0 * u).fract();
+            16.0 * t * t * (1.0 - t) * (1.0 - t)
+        };
+        let slope = |u: f64| {
+            let t = (16.0 * u).fract();
+            16.0 * 32.0 * t * (1.0 - t) * (1.0 - 2.0 * t) / 1000.0
+        };
+        let ridged = over_the_unit_square(move |p, q| {
+            let out = v(-slope(p), 0.0, 1.0);
+            let at = v(1000.0 * p, 1000.0 * q, height(p));
+            (at, out / out.len(), 1e6 * out.len())
+        });
+        let got = within(ridged, 200_000).unwrap();
+        let off = furthest(&got, |p| p.z - height(p.x / 1000.0));
+        assert!(off <= CHORD, "{off}");
+
+        // Every line at a 16th or an 8th is straight and level, whichever way it runs.
+        let studded = over_the_unit_square(move |p, q| {
+            let out = v(-slope(p) * height(q), -height(p) * slope(q), 1.0);
+            let at = v(1000.0 * p, 1000.0 * q, height(p) * height(q));
+            (at, out / out.len(), 1e6 * out.len())
+        });
+        let got = within(studded, 200_000).unwrap();
+        let off = furthest(&got, |p| p.z - height(p.x / 1000.0) * height(p.y / 1000.0));
+        // The chord along the lines, and as much across them.
+        assert!(off <= 2.0 * CHORD, "{off}");
+    }
+
+    /// At the foot of 32,768 ribs the lines are as close as they get. What lies between them is
+    /// left out.
+    #[test]
+    fn ribs_closer_than_the_lines_get_are_left_out() {
+        let got = within(ribs(32_768.0, 1.0, false), 100_000);
+        assert_eq!(got.map(|t| t.len()), Some(0));
+    }
+
     #[test]
     fn reading_counts_its_steps_and_can_be_stopped() {
         let run = |poll: &mut Poll<'_>| triangles(&mut ball(15.0, 1.0), CHORD, TURN, MOST, poll);
@@ -1246,6 +1549,46 @@ mod tests {
             let mut poll = Poll::new(&running, None);
             let got = shade(&parts, up, &tolerances(), &mut poll).unwrap();
             assert!(got.parts.iter().all(|p| *p == Shade::Unread), "case {i}");
+        }
+    }
+
+    /// From the foot of a rib to its top a piece has level normals at all corners, and leans all the
+    /// same: it is within the chord of a flank that looks down, and the next of one that looks up.
+    #[test]
+    fn a_leaning_piece_with_level_corners_is_no_wall() {
+        let up = v(0.0, 0.0, 1.0);
+        let level = |x: f64, y: f64, z: f64| Corner {
+            at: v(x, y, z),
+            normal: v(1.0, 0.0, 0.0),
+        };
+        for (top, side) in [(0.5, -1.0), (-0.5, 1.0)] {
+            let flank = [
+                level(0.0, 0.0, 0.0),
+                level(0.0, 10.0, 0.0),
+                level(top, 0.0, 10.0),
+            ];
+            let got = patches(0, 0, &[flank], up, CHORD, 1e-6);
+            let [Patch { shape, .. }] = &got[..] else {
+                panic!("{got:?}")
+            };
+            let Shape::Piece { normal, faces } = shape else {
+                panic!("{got:?}")
+            };
+            assert_eq!(*faces, up * side);
+            // It leans by 0.5 over 10, and keeps its own plane.
+            near(normal.dot(up) * side, 0.05 / det::sqrt(1.0025), 1e-12);
+        }
+        // 32 ribs as high as 0.5625 are cut in just these places. All of their 64 flanks but the
+        // lowest and the topmost lie between two others. The strip is 2 × 600, and up to 0.28%
+        // wider and 0.22% longer on the ribs.
+        for along_v in [true, false] {
+            let [above, below, covered] = shaded(ribs(32.0, 0.5625, along_v), up);
+            assert!(
+                (1200.0..1206.1).contains(&(covered * 64.0 / 62.0)),
+                "{covered}"
+            );
+            near(above, 1203.0 / 64.0, 0.1);
+            near(below, above, 1e-6);
         }
     }
 
