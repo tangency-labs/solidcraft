@@ -1411,6 +1411,15 @@ fn a_block_with_an_offset_of_its_own_is_named_after_the_walls_that_cut_it() {
     for piece in ["Block", "Block (1)", "Block (2)"] {
         by_piece.push(walls_of(&mut s, &[piece], "Sheet").into_iter().map(|(_, wall)| wall).collect());
     }
+    // The block stands from x = 10 to 110: each piece stays where it was cut from it.
+    let world = s.world_state().unwrap();
+    let mut spans: Vec<(i64, i64)> = ["Block", "Block (1)", "Block (2)"]
+        .iter()
+        .map(|piece| world.body(piece).unwrap().mesh().bounds())
+        .map(|b| (b.min.x.round() as i64, b.max.x.round() as i64))
+        .collect();
+    spans.sort();
+    assert_eq!(spans, [(10, 60), (60, 90), (90, 110)]);
     by_piece.iter_mut().for_each(|walls| walls.sort());
     by_piece.sort();
     assert_eq!(by_piece, [vec!["l1"], vec!["l1", "l3"], vec!["l3"]]);
@@ -1420,7 +1429,7 @@ fn a_block_with_an_offset_of_its_own_is_named_after_the_walls_that_cut_it() {
 #[test]
 fn a_round_on_a_face_cut_from_a_moved_component_follows_it() {
     let mut s = cut_from_another_component(30, 30, 45);
-    run(&mut s, "solid.fillet", json!({"edges": [[60, 20, 30]], "radius": 2, "name": "Round"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[60, 20, 30]], "body": "Block", "radius": 2, "name": "Round"}));
     move_cutter(&mut s, -30);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let faces = listed(&mut s, "Block");
@@ -1462,6 +1471,26 @@ fn a_step_on_a_cut_face_follows_the_moved_component_of_the_cutting_body() {
     let faces = listed(&mut s, "Block");
     let at = |x: f64| faces.iter().any(|(_, _, c)| (c[0] - x).abs() < 1e-6);
     assert!(at(58.0) && at(0.0), "after undo: {faces:?}");
+}
+
+/// So does a sketch on a cut face, with the boss extruded from it.
+#[test]
+fn a_sketch_on_a_face_cut_from_a_moved_component_follows_it() {
+    let mut s = cut_from_another_component(30, 30, 75);
+    run(&mut s, "sketch.create", json!({"plane": {"face": [60, 20, 15], "body": "Block"}, "name": "On the cut"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "On the cut", "distance": 5, "operation": "new", "body_name": "Boss", "name": "Boss"}));
+    let span = |s: &Session| {
+        let b = s.model.state().body("Boss").unwrap().mesh().bounds();
+        (b.min.x, b.max.x)
+    };
+    let before = span(&s);
+    assert!((before.0 - 60.0).abs() < 1e-6 || (before.1 - 60.0).abs() < 1e-6, "{before:?}");
+    move_cutter(&mut s, 5);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let after = span(&s);
+    assert!((after.0 - before.0 - 5.0).abs() < 1e-6 && (after.1 - before.1 - 5.0).abs() < 1e-6, "{before:?} to {after:?}");
 }
 
 /// A push on a face cut by a surface body of a moved component keeps it when a notch before the split
@@ -1525,9 +1554,26 @@ fn a_step_saved_by_0_79_0_on_a_face_cut_from_a_moved_component_stays_there() {
         let at = |x: f64| faces.iter().any(|(_, _, c)| (c[0] - x).abs() < 1e-6);
         assert!(at(62.0) && at(90.0), "{when}: {faces:?}");
     };
+    // Every name as 0.79.0 lists it: the face at 60 of both pieces after the wall at 90, the one at 90 by
+    // its number.
+    let names = [
+        ("Block", ["F1:-z", "F6:face:1", "F1:+z", "F1:+y", "F5:side:l3", "F1:-y"]),
+        ("Block (1)", ["F1:+x", "F1:+z", "F1:+y", "F1:-y", "F1:-z", "F6:face:5"]),
+        ("Block (2)", ["F1:-z", "F1:-x", "F1:-y", "F5:side:l3", "F1:+y", "F1:+z"]),
+    ];
+    let same_names = |s: &mut Session, when: &str| {
+        for (piece, mut want) in names {
+            let mut now: Vec<String> = listed(s, piece).into_iter().map(|(name, _, _)| name).collect();
+            now.sort();
+            want.sort();
+            assert_eq!(now, want, "{piece} {when}");
+        }
+    };
     check(&mut s, "as saved");
+    same_names(&mut s, "as saved");
     run(&mut s, "timeline.compute_all", json!({}));
     check(&mut s, "built again");
+    same_names(&mut s, "built again");
     notch_before_the_split(&mut s);
     check(&mut s, "with a notch");
     // Split again by a new surface body of that component, it stays a split of an older design.
