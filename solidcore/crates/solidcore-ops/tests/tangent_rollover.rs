@@ -15553,12 +15553,25 @@ mod low_wall_on_a_sphere {
         })
     }
 
-    /// The volume taken off by the round `r`, or `None` where it is refused as larger than its
-    /// faces allow: then the body is as it was.
-    fn taken(b: &Body, r: f64, case: &str) -> Option<f64> {
+    /// The volume taken off the [`foot`] by the round `r` of its edge between the wall and the floor,
+    /// or `None` where it is refused as larger than its faces allow: then the body is as it was.
+    ///
+    /// The sphere's seam, towards +x, cuts that edge in two at y = 0 where `cx` is negative, and its
+    /// pole does where `cx` is 0. Both halves are rounded.
+    fn taken(cx: Option<f64>, lean: [f64; 2], r: f64, case: &str) -> Option<f64> {
+        let b = &foot(cx, lean);
         let before = b.volume(1e-9).unwrap();
-        let e = edge_at(b, [0.0, 0.0, 0.0]);
-        let built = blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+        let on_the_edge = |y: f64| {
+            let z = cx.map_or(0.0, |cx| {
+                let level = FLOOR * FLOOR - cx * cx;
+                level.sqrt() - (level - y * y).sqrt()
+            });
+            edge_at(b, [0.0, y, z])
+        };
+        let mut edges = vec![on_the_edge(-1.0), on_the_edge(1.0)];
+        edges.dedup();
+        let radii = vec![r; edges.len()];
+        let built = blend(b, Blend::Round, &edges, &radii, &[], Corners::Filled);
         let report = b.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{case}: {report}");
         let off = before - b.volume(1e-9).unwrap();
@@ -15618,7 +15631,7 @@ mod low_wall_on_a_sphere {
         fixes();
         for r in RADII {
             let case = format!("flat, r {r}");
-            let got = taken(&foot(None, SQUARE), r, &case);
+            let got = taken(None, SQUARE, r, &case);
             let want = removed_on_a_flat_floor(r);
             assert!(
                 got.is_some_and(|got| (got - want).abs() < 1e-6),
@@ -15630,17 +15643,18 @@ mod low_wall_on_a_sphere {
     #[test]
     fn a_round_on_a_sphere_rolls_on_into_the_hollow_round() {
         fixes();
+        let mut wrong = Vec::new();
         for cx in CENTRES {
             for r in RADII {
                 let case = format!("cx {cx}, r {r}");
-                let got = taken(&foot(Some(cx), SQUARE), r, &case);
+                let got = taken(Some(cx), SQUARE, r, &case);
                 let want = removed(cx, FLOOR, SQUARE, r);
-                assert!(
-                    got.is_some_and(|got| (got - want).abs() < 2e-3 * want),
-                    "{case}: took {got:?}, by hand {want}"
-                );
+                if !got.is_some_and(|got| (got - want).abs() < 2e-3 * want) {
+                    wrong.push(format!("{case}: took {got:?}, by hand {want}"));
+                }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Between leaning ends the ball's contact in the plane square to the edge at its end can lie
@@ -15651,20 +15665,21 @@ mod low_wall_on_a_sphere {
     #[test]
     fn a_round_on_a_sphere_between_leaning_ends_is_right_or_refused() {
         fixes();
+        let mut wrong = Vec::new();
         for lean in LEANS {
             for cx in CENTRES {
                 for r in RADII {
                     let case = format!("lean {lean:?}, cx {cx}, r {r}");
-                    let Some(got) = taken(&foot(Some(cx), lean), r, &case) else {
+                    let Some(got) = taken(Some(cx), lean, r, &case) else {
                         continue;
                     };
                     let want = removed(cx, FLOOR, lean, r);
-                    assert!(
-                        (got - want).abs() < 2e-3 * want,
-                        "{case}: took {got}, by hand {want}"
-                    );
+                    if (got - want).abs() >= 2e-3 * want {
+                        wrong.push(format!("{case}: took {got}, by hand {want}"));
+                    }
                 }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

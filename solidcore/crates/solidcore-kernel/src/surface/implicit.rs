@@ -17,7 +17,7 @@ use crate::geom::content::{Content, Digest};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::{CancelToken, Kernel};
 use crate::math::det;
-use crate::math::{Vec2, Vec3, EFF_ZERO, PI};
+use crate::math::{Vec2, Vec3, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::knots::MAX_DEGREE;
@@ -134,7 +134,7 @@ impl Implicit {
             let h = v.dot(axis);
             let w = v - axis * h;
             let rho = w.length();
-            (rho > EFF_ZERO).then(|| (h, w * (1.0 / rho), rho))
+            (rho > crate::math::EFF_ZERO).then(|| (h, w * (1.0 / rho), rho))
         };
         match *self {
             Self::Plane { normal, .. } => Some(normal),
@@ -150,7 +150,7 @@ impl Implicit {
             Self::Sphere { centre, .. } => {
                 let v = x - centre;
                 let length = v.length();
-                (length > EFF_ZERO).then(|| v * (1.0 / length))
+                (length > crate::math::EFF_ZERO).then(|| v * (1.0 / length))
             }
             Self::Torus {
                 centre,
@@ -161,7 +161,7 @@ impl Implicit {
                 let (h, out, rho) = about(centre, axis)?;
                 let v = out * (rho - major) + axis * h;
                 let length = v.length();
-                (length > EFF_ZERO).then(|| v * (1.0 / length))
+                (length > crate::math::EFF_ZERO).then(|| v * (1.0 / length))
             }
         }
     }
@@ -4126,7 +4126,7 @@ impl AnalyticSupport {
                 .as_mut()
                 .map(crate::curve::curve::Curve::kind_mut)
             {
-                let tol = EFF_ZERO * (1.0 + line.line_scale());
+                let tol = crate::math::EFF_ZERO * (1.0 + line.line_scale());
                 if !crate::geom::tol::are_same_to_tol(line.line_scale(), speed, tol) {
                     line.set_line_scale_about_middle(speed);
                 }
