@@ -14220,6 +14220,7 @@ fn an_unsound_body_names_its_entity_by_record_index() {
             },
         ),
         (K::GeometryUnchecked, Unsoundness::GeometryUnchecked),
+        (K::LoopCrossesItself, Unsoundness::LoopCrossesItself),
         (
             K::LoopOrientationUndecided,
             Unsoundness::LoopOrientationUndecided,
@@ -22627,6 +22628,91 @@ fn walls_that_touch_nowhere_have_no_rules_for_touching_walls() {
     assert!(!sheet.faces_touch_at_edge_end().unwrap());
     let refused = thicken_with(&sheet, 1.0, false, false, ShellRules::TouchingWalls);
     assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+}
+
+/// The top of an extruded annular sector, with both radial ends still attached.
+/// The offset end planes cut each continued circular rim at the same points on
+/// several turns. Even a closed wall can contain extra turns of the inner rim.
+#[test]
+#[allow(clippy::disallowed_methods)] // Test fixture coordinates and independent closed-form volume.
+fn thicken_ring_sector_with_both_ends() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    all_fixes();
+    for (inner, outer, height, degrees, t, turn, x, y) in [
+        (25.0, 80.0, 25.0, 120.0, 1.0, 0.0, 0.0, 0.0),
+        (25.0, 80.0, 25.0, 120.0, 0.8, 0.0, 0.0, 0.0),
+        (25.0, 80.0, 25.0, 180.0, 2.0, 0.0, 0.0, 0.0),
+        (30.0, 50.0, 20.0, 160.0, 2.0, 0.0, 0.0, 0.0),
+        (30.0, 50.0, 20.0, 180.0, 2.0, 0.0, 0.0, 0.0),
+        (13.0, 21.0, 6.0, 295.0, 0.8, 0.0, 0.0, 0.0),
+        (150.0, 280.0, 50.0, 240.0, -0.8, 37.0, 0.0, 0.0),
+        (25.0, 80.0, 25.0, 120.0, -1.0, 37.0, 100.0, -60.0),
+    ] {
+        let start = turn * PI / 180.0;
+        let sweep = degrees * PI / 180.0;
+        let end = start + sweep;
+        let center = Vec2::new(x, y);
+        let at = |r: f64, a: f64| Vec2::new(x + r * det::cos(a), y + r * det::sin(a));
+        let segs = vec![
+            Seg2::Arc {
+                center,
+                radius: outer,
+                start,
+                sweep,
+            },
+            Seg2::Line {
+                a: at(outer, end),
+                b: at(inner, end),
+            },
+            Seg2::Arc {
+                center,
+                radius: inner,
+                start: end,
+                sweep: -sweep,
+            },
+            Seg2::Line {
+                a: at(inner, start),
+                b: at(outer, start),
+            },
+        ];
+        let region = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let prism =
+            crate::prism::extrude_planar_regions(&Plane::XY, &[region], 0.0, height).unwrap();
+        let o = order(&prism);
+        let pick = |r, z| {
+            let p = at(r, start + sweep / 2.0);
+            prism.face_at(&o, [p.x, p.y, z], 1e-5).unwrap().unwrap()
+        };
+        let drop = [
+            pick((inner + outer) / 2.0, 0.0),
+            pick(inner, height / 2.0),
+            pick(outer, height / 2.0),
+        ];
+        let sheet = crate::trim::remove_faces(&prism, &o, &drop).unwrap();
+        let case = format!("{inner}/{outer}, {degrees} degrees, {t} mm");
+        thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(sheet.is_manifold_solid().unwrap(), "{case}");
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+
+        // At offset d the ends have area 2 (R-r)(h+d). The top gains a strip at
+        // each end between the two circles. For one radius the contribution of
+        // both strips to volume is 2 integral_0^t (t-u) sqrt(r²-u²) du.
+        let strips = |r: f64| {
+            let q = det::sqrt(r * r - t * t);
+            r * r * t * det::asin(t / r) - (r - q) * (r - q) * (2.0 * r + q) / 3.0
+        };
+        let top = (outer * outer - inner * inner) * sweep / 2.0;
+        let want = (t * (top + (outer - inner) * (2.0 * height + t)) + strips(outer)
+            - strips(inner))
+        .abs();
+        let got = volume(&sheet);
+        assert!(rel(got, want) < 1e-5, "{case}: {got} vs {want}");
+    }
 }
 
 /// The sheet of flat walls between two polylines of as many points, ruled from `low` to `high`.
@@ -33382,6 +33468,120 @@ fn outside_corner_ends_on_the_near_slope_of_the_top() {
     let want = fold_by_hand(0.5, lower, upper, [8.0, 0.0]);
     let got = b.volume(1e-10).unwrap();
     assert!((got - want).abs() < 1e-8, "{got}, expected {want}");
+}
+
+/// solidcore#3361 (acid-3 stage 6): an 80 x 60 x 30 block bored to the M6 minor radius 2.4585
+/// from z = 10 out of the top and tapped M6 x 1 from z = 15, about the axis x = 40, y = 30: a
+/// groove with 60 degree flanks from radius 2.1585 out to a root P/8 wide at radius 3, wound 16
+/// turns of `pitch` up and out of the top (negative: left hand, wound about -z so that it still
+/// rises). `flush` starts the flanks on the bore's radius instead, as the Thread feature makes
+/// them: the same block, each flank one face round all its turns. `filled` leaves a right-hand
+/// thread's teeth out but for the lowest turn's: a hole of radius 3 from z = 16.5, and the
+/// groove's lowest turn and a half with its top 1.3 pitches up; its faces on one surface merged.
+fn tapped_block(pitch: f64, filled: bool, flush: bool) -> Body {
+    use crate::sweep::{screw_sweep_with, Curve, ScrewSweepOptions, ScrewWalls};
+
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let inner = 4.917 / 2.0 - if flush { 0.0 } else { 0.3 };
+    let low = 1.0 / 16.0;
+    let high = low + (3.0 - inner) / det::sqrt(3.0);
+    let groove = |section: &[(f64, f64)], turns: f64| {
+        let at = |(r, z): (f64, f64)| [40.0, 30.0 + r, 15.0 + z];
+        let n = section.len();
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| Curve::Line {
+                start: at(section[i]),
+                end: at(section[(i + 1) % n]),
+            })
+            .collect();
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: 1e-4,
+            walls: ScrewWalls::Joined,
+        };
+        screw_sweep_with(
+            &profile,
+            [40.0, 30.0, 15.0],
+            [0.0, 0.0, pitch.signum()],
+            pitch,
+            turns,
+            &options,
+        )
+        .unwrap()
+    };
+    let block = make_box([0.0; 3], [80.0, 60.0, 30.0]).unwrap();
+    let bored = cut(
+        block,
+        make_cylinder([40.0, 30.0, 10.0], 4.917 / 2.0, 21.0).unwrap(),
+    );
+    if filled {
+        let top = 1.3 - low;
+        let hole = make_cylinder([40.0, 30.0, 16.5], 3.0, 14.5).unwrap();
+        let lowest = groove(
+            &[(inner, -high), (3.0, -low), (3.0, top), (inner, top)],
+            1.5,
+        );
+        let b = cut(cut(bored, hole), lowest);
+        let o = order(&b);
+        crate::stitch::merge_faces(b, &o, &[]).unwrap()
+    } else {
+        cut(
+            bored,
+            groove(
+                &[(inner, -high), (3.0, -low), (3.0, low), (inner, high)],
+                16.0,
+            ),
+        )
+    }
+}
+
+/// solidcore#3361: a closed shell of the tapped block with a wall of 1.2 or 0.77, past the
+/// 0.758 from which the M6 x 1 teeth are consumed. The insets of neighbouring grooves meet on the
+/// cylinder of radius 3 + t, so the cavity is the one the teeth filled leave, and the shell is
+/// the filled block's with the teeth's material added: shell(tapped) - shell(filled) = tapped -
+/// filled. The left-hand block is the right-hand one mirrored across y = 30, and so is its
+/// shell. So is the block with its flanks flush with the bore, whose lowest turn's flank is left
+/// one face round a whole turn. The tapped block offset as it was came out at 0.05 and closed
+/// edges from 0.1 on; at 1.2 it was refused after 281 s in SolidCraft.
+#[test]
+fn a_tapped_blocks_closed_shell_fills_the_consumed_teeth() {
+    all_fixes();
+    for wall in [1.2, 0.77] {
+        let shelled = |pitch: f64, filled: bool, flush: bool| {
+            let case = format!("wall {wall}, pitch {pitch}, filled {filled}, flush {flush}");
+            let b = tapped_block(pitch, filled, flush);
+            let before = volume(&b);
+            shell(&b, &order(&b), &[], -wall).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+            assert_eq!(failures, 0, "{case}");
+            (before, volume(&b))
+        };
+        let (tapped, tapped_shell) = shelled(1.0, false, false);
+        let (filled, filled_shell) = shelled(1.0, true, false);
+        let teeth = tapped - filled;
+        assert!(teeth > 70.0, "wall {wall}: the teeth {teeth}");
+        let (got, want) = (tapped_shell - filled_shell, teeth);
+        assert!(
+            (got - want).abs() < 1e-6 * tapped,
+            "wall {wall}: {got} {want}"
+        );
+        let (left, left_shell) = shelled(-1.0, false, false);
+        assert!(rel(left, tapped) < 1e-9, "wall {wall}: {left} {tapped}");
+        assert!(
+            rel(left_shell, tapped_shell) < 1e-6,
+            "wall {wall}: {left_shell} {tapped_shell}"
+        );
+        let (flush, flush_shell) = shelled(1.0, false, true);
+        assert!(rel(flush, tapped) < 1e-9, "wall {wall}: {flush} {tapped}");
+        assert!(
+            rel(flush_shell, tapped_shell) < 1e-6,
+            "wall {wall}: {flush_shell} {tapped_shell}"
+        );
+    }
 }
 
 /// A cross hole divides the end into two faces. Only the larger is open.
