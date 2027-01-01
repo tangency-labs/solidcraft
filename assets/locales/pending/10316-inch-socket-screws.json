@@ -1,0 +1,208 @@
+{
+  "en": {
+    "parts.family.button_head_cap_screw_inch": "Button head cap screw (inch)",
+    "parts.family.countersunk_socket_screw_inch": "Countersunk socket screw, 82° (inch)",
+    "parts.family.lock_washer_inch": "Spring lock washer, regular (inch)",
+    "parts.family.machine_screw_nut_inch": "Machine screw nut, hex (inch)",
+    "parts.family.set_screw_cup_inch": "Hex socket set screw, cup point (inch)",
+    "parts.family.socket_head_cap_screw_inch": "Socket head cap screw (inch)"
+  },
+  "ar": {
+    "parts.family.button_head_cap_screw_inch": "برغي برأس زرّي بتجويف سداسي (بوصة)",
+    "parts.family.countersunk_socket_screw_inch": "برغي برأس غاطس بتجويف سداسي، 82° (بوصة)",
+    "parts.family.lock_washer_inch": "حلقة زنبركية، سلسلة عادية (بوصة)",
+    "parts.family.machine_screw_nut_inch": "صامولة سداسية لبراغي الآلات (بوصة)",
+    "parts.family.set_screw_cup_inch": "برغي تثبيت بتجويف سداسي، طرف مقعّر (بوصة)",
+    "parts.family.socket_head_cap_screw_inch": "برغي برأس أسطواني بتجويف سداسي (بوصة)"
+  },
+  "ca": {
+    "parts.family.button_head_cap_screw_inch": "Cargol de cap botó (polzades)",
+    "parts.family.countersunk_socket_screw_inch": "Cargol avellanat amb hexàgon interior, 82° (polzades)",
+    "parts.family.lock_washer_inch": "Volandera de molla, sèrie normal (polzades)",
+    "parts.family.machine_screw_nut_inch": "Femella hexagonal per a cargol de màquina (polzades)",
+    "parts.family.set_screw_cup_inch": "Cargol de pressió amb hexàgon interior, punta de copa (polzades)",
+    "parts.family.socket_head_cap_screw_inch": "Cargol cilíndric amb hexàgon interior (polzades)"
+  },
+  "cs": {
+    "parts.family.button_head_cap_screw_inch": "Šroub s půlkulovou hlavou a vnitřním šestihranem (palcový)",
+    "parts.family.countersunk_socket_screw_inch": "Zápustný šroub s vnitřním šestihranem, 82° (palcový)",
+    "parts.family.lock_washer_inch": "Pružná podložka, běžná řada (palcová)",
+    "parts.family.machine_screw_nut_inch": "Šestihranná matice pro malé šrouby (palcová)",
+    "parts.family.set_screw_cup_inch": "Stavěcí šroub s vnitřním šestihranem, s důlkem (palcový)",
+    "parts.family.socket_head_cap_screw_inch": "Šroub s válcovou hlavou a vnitřním šestihranem (palcový)"
+  },
+  "da": {
+    "parts.family.button_head_cap_screw_inch": "Rundhovedet skrue med indvendig sekskant (tommer)",
+    "parts.family.countersunk_socket_screw_inch": "Forsænket skrue med indvendig sekskant, 82° (tommer)",
+    "parts.family.lock_washer_inch": "Fjederskive, normal serie (tommer)",
+    "parts.family.machine_screw_nut_inch": "Sekskantmøtrik til maskinskruer (tommer)",
+    "parts.family.socket_head_cap_screw_inch": "Cylinderskrue med indvendig sekskant (tommer)"
+  },
+  "de": {
+    "parts.family.button_head_cap_screw_inch": "Linsenkopfschraube mit Innensechskant (Zoll)",
+    "parts.family.countersunk_socket_screw_inch": "Senkschraube mit Innensechskant, 82° (Zoll)",
+    "parts.family.lock_washer_inch": "Federring, normale Reihe (Zoll)",
+    "parts.family.machine_screw_nut_inch": "Sechskantmutter für Maschinenschrauben (Zoll)",
+    "parts.family.set_screw_cup_inch": "Gewindestift mit Innensechskant und Ringschneide (Zoll)",
+    "parts.family.socket_head_cap_screw_inch": "Zylinderschraube mit Innensechskant (Zoll)"
+  },
+  "es": {
+    "parts.family.button_head_cap_screw_inch": "Tornillo cabeza botón (pulgadas)",
+    "parts.family.countersunk_socket_screw_inch": "Tornillo avellanado con hexágono interior, 82° (pulgadas)",
+    "parts.family.lock_washer_inch": "Arandela elástica, serie normal (pulgadas)",
+    "parts.family.machine_screw_nut_inch": "Tuerca hexagonal para tornillo de máquina (pulgadas)",
+    "parts.family.set_screw_cup_inch": "Prisionero con hexágono interior, punta de copa (pulgadas)",
+    "parts.family.socket_head_cap_screw_inch": "Tornillo cilíndrico con hexágono interior (pulgadas)"
+  },
+  "fi": {
+    "parts.family.button_head_cap_screw_inch": "Kupukantainen kuusiokoloruuvi (tuuma)",
+    "parts.family.countersunk_socket_screw_inch": "Kuusiokolo-uppokantaruuvi, 82° (tuuma)",
+    "parts.family.lock_washer_inch": "Jousialuslevy, normaali sarja (tuuma)",
+    "parts.family.machine_screw_nut_inch": "Kuusiomutteri koneruuveille (tuuma)",
+    "parts.family.socket_head_cap_screw_inch": "Kuusiokoloruuvi (tuuma)"
+  },
+  "fr": {
+    "parts.family.button_head_cap_screw_inch": "Vis à tête bombée à six pans creux (pouces)",
+    "parts.family.countersunk_socket_screw_inch": "Vis à six pans creux à tête fraisée, 82° (pouces)",
+    "parts.family.lock_washer_inch": "Rondelle élastique, série normale (pouces)",
+    "parts.family.machine_screw_nut_inch": "Écrou hexagonal pour vis à métaux (pouces)",
+    "parts.family.set_screw_cup_inch": "Vis sans tête à six pans creux, bout cuvette (pouces)",
+    "parts.family.socket_head_cap_screw_inch": "Vis à tête cylindrique à six pans creux (pouces)"
+  },
+  "he": {
+    "parts.family.button_head_cap_screw_inch": "בורג ראש כפתור עם שקע משושה (אינץ')",
+    "parts.family.countersunk_socket_screw_inch": "בורג ראש שקוע עם שקע משושה, 82° (אינץ')",
+    "parts.family.lock_washer_inch": "דסקית קפיצית, סדרה רגילה (אינץ')",
+    "parts.family.machine_screw_nut_inch": "אום משושה לברגי מכונה (אינץ')",
+    "parts.family.set_screw_cup_inch": "בורג אלן ללא ראש, קצה קעור (אינץ')",
+    "parts.family.socket_head_cap_screw_inch": "בורג ראש גלילי עם משושה פנימי (אינץ')"
+  },
+  "hu": {
+    "parts.family.button_head_cap_screw_inch": "Belső kulcsnyílású lencsefejű csavar (hüvelykes)",
+    "parts.family.lock_washer_inch": "Rugós alátét, normál sorozat (hüvelykes)",
+    "parts.family.socket_head_cap_screw_inch": "Belső kulcsnyílású hengeresfejű csavar (hüvelykes)"
+  },
+  "it": {
+    "parts.family.button_head_cap_screw_inch": "Vite a testa bombata con esagono incassato (pollici)",
+    "parts.family.countersunk_socket_screw_inch": "Vite a testa svasata con esagono incassato, 82° (pollici)",
+    "parts.family.lock_washer_inch": "Rondella elastica, serie normale (pollici)",
+    "parts.family.machine_screw_nut_inch": "Dado esagonale per viti da macchina (pollici)",
+    "parts.family.set_screw_cup_inch": "Grano a esagono incassato, punta a coppa (pollici)",
+    "parts.family.socket_head_cap_screw_inch": "Vite a testa cilindrica con esagono incassato (pollici)"
+  },
+  "ja": {
+    "parts.family.button_head_cap_screw_inch": "ボタンヘッド六角穴付きボルト（インチ）",
+    "parts.family.countersunk_socket_screw_inch": "六角穴付き皿ボルト、82°（インチ）",
+    "parts.family.lock_washer_inch": "ばね座金、並形（インチ）",
+    "parts.family.machine_screw_nut_inch": "小ねじ用六角ナット（インチ）",
+    "parts.family.set_screw_cup_inch": "六角穴付き止めねじ くぼ先（インチ）",
+    "parts.family.socket_head_cap_screw_inch": "六角穴付きボルト（インチ）"
+  },
+  "ka": {
+    "parts.family.button_head_cap_screw_inch": "ნახევარსფერულთავიანი ხრახნი შიდა ექვსწახნაგით (დუიმური)",
+    "parts.family.countersunk_socket_screw_inch": "ფარულთავიანი ხრახნი შიდა ექვსწახნაგით, 82° (დუიმური)",
+    "parts.family.socket_head_cap_screw_inch": "ცილინდრულთავიანი ხრახნი შიდა ექვსწახნაგით (დუიმური)"
+  },
+  "ko": {
+    "parts.family.button_head_cap_screw_inch": "둥근머리 육각 구멍붙이 볼트 (인치)",
+    "parts.family.countersunk_socket_screw_inch": "접시머리 육각 구멍붙이 볼트, 82° (인치)",
+    "parts.family.lock_washer_inch": "스프링 와셔, 일반형 (인치)",
+    "parts.family.machine_screw_nut_inch": "작은나사용 육각 너트 (인치)",
+    "parts.family.set_screw_cup_inch": "육각 구멍붙이 멈춤나사, 오목 끝 (인치)",
+    "parts.family.socket_head_cap_screw_inch": "육각 구멍붙이 볼트 (인치)"
+  },
+  "lv": {
+    "parts.family.button_head_cap_screw_inch": "Pusapaļgalvas skrūve ar iekšējo sešstūri (collu)",
+    "parts.family.countersunk_socket_screw_inch": "Skrūve ar iegremdējamu galvu un iekšējo sešstūri, 82° (collu)",
+    "parts.family.socket_head_cap_screw_inch": "Cilindriskgalvas skrūve ar iekšējo sešstūri (collu)"
+  },
+  "nb": {
+    "parts.family.button_head_cap_screw_inch": "Linsehodeskrue med innvendig sekskant (tommer)",
+    "parts.family.lock_washer_inch": "Fjærskive, normal serie (tommer)",
+    "parts.family.machine_screw_nut_inch": "Sekskantmutter for maskinskruer (tommer)",
+    "parts.family.socket_head_cap_screw_inch": "Sylinderskrue med innvendig sekskant (tommer)"
+  },
+  "nl": {
+    "parts.family.button_head_cap_screw_inch": "Bolkopschroef met inbus (inch)",
+    "parts.family.lock_washer_inch": "Veerring, normale serie (inch)",
+    "parts.family.machine_screw_nut_inch": "Zeskantmoer voor machineschroeven (inch)",
+    "parts.family.set_screw_cup_inch": "Stelschroef met inbus, kratereind (inch)",
+    "parts.family.socket_head_cap_screw_inch": "Cilinderkopschroef met inbus (inch)"
+  },
+  "pl": {
+    "parts.family.button_head_cap_screw_inch": "Śruba z łbem półokrągłym z gniazdem sześciokątnym (calowa)",
+    "parts.family.countersunk_socket_screw_inch": "Śruba z łbem stożkowym z gniazdem sześciokątnym, 82° (calowa)",
+    "parts.family.lock_washer_inch": "Podkładka sprężysta, seria zwykła (calowa)",
+    "parts.family.machine_screw_nut_inch": "Nakrętka sześciokątna do małych wkrętów (calowa)",
+    "parts.family.set_screw_cup_inch": "Wkręt dociskowy z gniazdem sześciokątnym, końcówka wgłębiona (calowy)",
+    "parts.family.socket_head_cap_screw_inch": "Śruba z łbem walcowym z gniazdem sześciokątnym (calowa)"
+  },
+  "pt-BR": {
+    "parts.family.button_head_cap_screw_inch": "Parafuso de cabeça abaulada com sextavado interno (polegada)",
+    "parts.family.countersunk_socket_screw_inch": "Parafuso de cabeça cônica com sextavado interno, 82° (polegada)",
+    "parts.family.lock_washer_inch": "Arruela de pressão, série normal (polegada)",
+    "parts.family.machine_screw_nut_inch": "Porca sextavada para parafuso de máquina (polegada)",
+    "parts.family.set_screw_cup_inch": "Parafuso sem cabeça com sextavado interno, ponta côncava (polegada)",
+    "parts.family.socket_head_cap_screw_inch": "Parafuso de cabeça cilíndrica com sextavado interno (polegada)"
+  },
+  "ru": {
+    "parts.family.button_head_cap_screw_inch": "Винт с полукруглой головкой и внутренним шестигранником (дюймовый)",
+    "parts.family.countersunk_socket_screw_inch": "Винт с потайной головкой и внутренним шестигранником, 82° (дюймовый)",
+    "parts.family.lock_washer_inch": "Пружинная шайба, нормальная серия (дюймовая)",
+    "parts.family.machine_screw_nut_inch": "Шестигранная гайка для мелких винтов (дюймовая)",
+    "parts.family.set_screw_cup_inch": "Установочный винт с внутренним шестигранником и засверленным концом (дюймовый)",
+    "parts.family.socket_head_cap_screw_inch": "Винт с цилиндрической головкой и внутренним шестигранником (дюймовый)"
+  },
+  "sr": {
+    "parts.family.button_head_cap_screw_inch": "Завртањ са полуоблом главом и унутрашњим шестоугаоником (инч)",
+    "parts.family.countersunk_socket_screw_inch": "Упуштени завртањ са унутрашњим шестоуглом, 82° (инч)",
+    "parts.family.socket_head_cap_screw_inch": "Завртањ са цилиндричном главом и унутрашњим шестоугаоником (инч)"
+  },
+  "sv": {
+    "parts.family.button_head_cap_screw_inch": "Kullrig insexskruv (tum)",
+    "parts.family.countersunk_socket_screw_inch": "Försänkt insexskruv, 82° (tum)",
+    "parts.family.lock_washer_inch": "Fjäderbricka, normal serie (tum)",
+    "parts.family.machine_screw_nut_inch": "Sexkantsmutter för maskinskruv (tum)",
+    "parts.family.set_screw_cup_inch": "Stoppskruv med insex, skålad ände (tum)",
+    "parts.family.socket_head_cap_screw_inch": "Cylinderskruv med insex (tum)"
+  },
+  "tr": {
+    "parts.family.button_head_cap_screw_inch": "Mercimek başlı alyan cıvata (inç)",
+    "parts.family.countersunk_socket_screw_inch": "Altıgen yuvalı havşa başlı vida, 82° (inç)",
+    "parts.family.lock_washer_inch": "Yaylı rondela, normal seri (inç)",
+    "parts.family.machine_screw_nut_inch": "Makine vidası için altıgen somun (inç)",
+    "parts.family.socket_head_cap_screw_inch": "Alyan başlı cıvata (inç)"
+  },
+  "uk": {
+    "parts.family.button_head_cap_screw_inch": "Гвинт із напівкруглою головкою та внутрішнім шестигранником (дюймовий)",
+    "parts.family.countersunk_socket_screw_inch": "Гвинт із потайною головкою та внутрішнім шестигранником, 82° (дюймовий)",
+    "parts.family.lock_washer_inch": "Пружинна шайба, нормальна серія (дюймова)",
+    "parts.family.machine_screw_nut_inch": "Шестигранна гайка для дрібних гвинтів (дюймова)",
+    "parts.family.set_screw_cup_inch": "Установчий гвинт із шестигранним гніздом, засвердлений кінець (дюймовий)",
+    "parts.family.socket_head_cap_screw_inch": "Гвинт із циліндричною головкою та шестигранним гніздом (дюймовий)"
+  },
+  "vi": {
+    "parts.family.button_head_cap_screw_inch": "Vít đầu tròn lục giác chìm (inch)",
+    "parts.family.countersunk_socket_screw_inch": "Vít đầu chìm lục giác chìm, 82° (inch)",
+    "parts.family.lock_washer_inch": "Vòng đệm lò xo, loại thường (inch)",
+    "parts.family.machine_screw_nut_inch": "Đai ốc lục giác cho vít máy (inch)",
+    "parts.family.set_screw_cup_inch": "Vít trí lục giác chìm, đầu lõm (inch)",
+    "parts.family.socket_head_cap_screw_inch": "Bu lông lục giác chìm đầu trụ (inch)"
+  },
+  "zh": {
+    "parts.family.button_head_cap_screw_inch": "圆头内六角螺钉（英制）",
+    "parts.family.countersunk_socket_screw_inch": "沉头内六角螺钉，82°（英制）",
+    "parts.family.lock_washer_inch": "弹簧垫圈，标准型（英制）",
+    "parts.family.machine_screw_nut_inch": "机器螺钉用六角螺母（英制）",
+    "parts.family.set_screw_cup_inch": "内六角凹端紧定螺钉（英制）",
+    "parts.family.socket_head_cap_screw_inch": "内六角圆柱头螺钉（英制）"
+  },
+  "zh-TW": {
+    "parts.family.button_head_cap_screw_inch": "圓頭內六角螺釘（英制）",
+    "parts.family.countersunk_socket_screw_inch": "沉頭內六角螺釘，82°（英制）",
+    "parts.family.lock_washer_inch": "彈簧墊圈，標準型（英制）",
+    "parts.family.machine_screw_nut_inch": "機器螺釘用六角螺母（英制）",
+    "parts.family.set_screw_cup_inch": "內六角凹端緊定螺釘（英制）",
+    "parts.family.socket_head_cap_screw_inch": "內六角圓柱頭螺釘（英制）"
+  }
+}

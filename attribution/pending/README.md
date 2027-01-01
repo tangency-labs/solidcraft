@@ -8,5 +8,5 @@ so two pull requests never edit the same table.
   (`| File | Author | Source | Licence |`); a header line is allowed and ignored.
 - A file that already has a row in `ATTRIBUTION.md` or another pending file fails
   `cargo xtask lists`. `cargo xtask assets` counts pending rows as attributed.
-- After a merge, the Generated files workflow runs `cargo xtask fold-pending` on `main`: it appends
-  the rows to `ATTRIBUTION.md` and deletes the files. Never run it in a pull request.
+- For each release, `cargo xtask fold-pending` appends the rows to `ATTRIBUTION.md` and deletes the
+  files. Never run it in another pull request.

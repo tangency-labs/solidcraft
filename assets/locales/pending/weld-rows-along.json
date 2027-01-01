@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.weld.rows_along": "Rows along",
+    "ui.weld.rows_along.prompt": "Click, then pick a straight edge",
+    "ui.weld.rows_along.pick": "Pick a straight edge",
+    "ui.weld.rows_along.help": "The rows run along this edge of the part. With none picked they run along the longest edge of the face.",
+    "ui.weld.rows_along.straight": "Rows along: pick a straight edge of the part."
+  },
+  "ar": {
+    "ui.weld.rows_along": "الصفوف على طول",
+    "ui.weld.rows_along.prompt": "انقر ثم اختر حافة مستقيمة",
+    "ui.weld.rows_along.pick": "اختر حافة مستقيمة",
+    "ui.weld.rows_along.help": "تسير الصفوف على طول هذه الحافة من القطعة. إذا لم تُختر حافة فإنها تسير على طول أطول حافة للوجه.",
+    "ui.weld.rows_along.straight": "الصفوف على طول: اختر حافة مستقيمة من القطعة."
+  },
+  "he": {
+    "ui.weld.rows_along": "שורות לאורך",
+    "ui.weld.rows_along.prompt": "לחצו ואז בחרו קצה ישר",
+    "ui.weld.rows_along.pick": "בחרו קצה ישר",
+    "ui.weld.rows_along.help": "השורות נמשכות לאורך קצה זה של החלק. אם לא נבחר קצה, הן נמשכות לאורך הקצה הארוך ביותר של הפאה.",
+    "ui.weld.rows_along.straight": "שורות לאורך: בחרו קצה ישר של החלק."
+  },
+  "ja": {
+    "ui.weld.rows_along": "列の方向",
+    "ui.weld.rows_along.prompt": "クリックしてから直線エッジを選択",
+    "ui.weld.rows_along.pick": "直線エッジを選択",
+    "ui.weld.rows_along.help": "列は部品のこのエッジに沿って並びます。選択がない場合は、面の最も長いエッジに沿います。",
+    "ui.weld.rows_along.straight": "列の方向: 部品の直線エッジを選択してください。"
+  },
+  "vi": {
+    "ui.weld.rows_along": "Hàng dọc theo",
+    "ui.weld.rows_along.prompt": "Bấm, rồi chọn một cạnh thẳng",
+    "ui.weld.rows_along.pick": "Chọn một cạnh thẳng",
+    "ui.weld.rows_along.help": "Các hàng chạy dọc theo cạnh này của chi tiết. Nếu không chọn, chúng chạy dọc theo cạnh dài nhất của mặt.",
+    "ui.weld.rows_along.straight": "Hàng dọc theo: chọn một cạnh thẳng của chi tiết."
+  },
+  "zh": {
+    "ui.weld.rows_along": "焊道沿",
+    "ui.weld.rows_along.prompt": "单击，然后选择一条直边",
+    "ui.weld.rows_along.pick": "选择一条直边",
+    "ui.weld.rows_along.help": "各焊道沿零件的这条边排列。未选择时，沿该面最长的边排列。",
+    "ui.weld.rows_along.straight": "焊道沿：请选择零件的一条直边。"
+  },
+  "de": {
+    "ui.weld.rows_along": "Reihen entlang",
+    "ui.weld.rows_along.prompt": "Klicken, dann eine gerade Kante wählen",
+    "ui.weld.rows_along.pick": "Eine gerade Kante wählen",
+    "ui.weld.rows_along.help": "Die Reihen laufen entlang dieser Kante des Teils. Ohne Auswahl laufen sie entlang der längsten Kante der Fläche.",
+    "ui.weld.rows_along.straight": "Reihen entlang: Wählen Sie eine gerade Kante des Teils."
+  },
+  "ko": {
+    "ui.weld.rows_along": "줄 방향",
+    "ui.weld.rows_along.prompt": "클릭한 다음 직선 모서리 선택",
+    "ui.weld.rows_along.pick": "직선 모서리 선택",
+    "ui.weld.rows_along.help": "줄이 부품의 이 모서리를 따라 놓입니다. 선택하지 않으면 면의 가장 긴 모서리를 따릅니다.",
+    "ui.weld.rows_along.straight": "줄 방향: 부품의 직선 모서리를 선택하세요."
+  }
+}

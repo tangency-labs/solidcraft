@@ -1938,6 +1938,8 @@ fn sheet_sketch_statuses_and_supported_strokes_reach_the_export() {
             ("sketch.circle.center", json!({"center": [80,30], "radius": 5})),
             ("sketch.spline.fit_point", json!({"points": [[100,10],[102,12],[104,10]], "connect": false})),
             ("sketch.conic", json!({"start": [120,10], "end": [140,10], "apex": [130,30], "rho": 0.5, "connect": false})),
+            ("sketch.line", json!({"points": [[160,40],[160,10],[190,10]], "ids": ["side", "base"], "infer": false})),
+            ("sketch.fillet", json!({"a": "side", "b": "base", "radius": 5, "type": "curvature", "lead_in": 0.5})),
         ],
     );
     let (doc, model, evaluations, undo, redo) = (s.doc.clone(), s.model.state(), s.evaluations, s.undo.len(), s.redo.len());
@@ -2617,7 +2619,10 @@ fn an_older_section_with_its_letter_hidden_exports_as_it_did_until_its_line_is_s
     assert_ne!(with_line, before, "in a drawing made now the line stays without its letter");
 
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-    saved["drawings"][0]["format_pending"] = json!([]);
+    // Drawing format 39 with its other changes in the list: the cutting line's change runs, whatever
+    // number this build writes.
+    saved["drawings"][0]["format"] = json!("solidcraft-drawing/39");
+    saved["drawings"][0]["format_pending"] = json!(["dimension-text-direction", "linear-diameter", "table-cell-padding", "view-thread-symbols"]);
     let mut older = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     run(&mut older, "drawing.open", json!({"drawing": ids::encode(open)}));
     assert_eq!(drawn(&mut older), before, "it opens and exports as it did");

@@ -19,6 +19,18 @@ pub fn joined_within(pairs: impl IntoIterator<Item = [Vec3; 2]>, over: f64, with
     })
 }
 
+/// Whether `a` and `b` are as many points, each point of `a` lies no further than `tol` from some
+/// point of `b`, and each point of `b` from some point of `a`: the same corners as two builds
+/// place them, in any order. Asked one way only, two points of `a` closer together than `tol`
+/// could both take one point of `b` and leave another of `b` without any. Two sets of no points
+/// are the same. A point that is not finite lies near nothing.
+#[must_use]
+pub fn each_within(a: &[Vec3], b: &[Vec3], tol: f64) -> bool {
+    let near =
+        |from: &[Vec3], to: &[Vec3]| from.iter().all(|p| to.iter().any(|q| p.dist(*q) <= tol));
+    a.len() == b.len() && near(a, b) && near(b, a)
+}
+
 /// The cube `p` lies in, for cubes `width` wide. A coordinate too far out for an `i64` cube number
 /// takes the last number on its side.
 #[must_use]
@@ -110,6 +122,35 @@ mod tests {
         let pair = |d: f64| [[Vec3::ZERO, Vec3::X * d]];
         assert!(!joined_within(pair(0.25), 0.25, 0.5) && joined_within(pair(0.5), 0.25, 0.5));
         assert!(!joined_within([], 0.0, 1.0));
+    }
+
+    #[test]
+    fn points_are_each_within_a_distance_of_another_set_in_any_order() {
+        let corners = [Vec3::ZERO, Vec3::X * 4.0, Vec3::Y * 3.0];
+        let turned = [corners[2], corners[0], corners[1]];
+        assert!(each_within(&corners, &turned, 0.0));
+        // The limit itself is within; anything past it is not.
+        let moved = |d: f64| turned.map(|p| p + Vec3::Z * d);
+        assert!(each_within(&corners, &moved(1e-3), 1e-3));
+        assert!(!each_within(&corners, &moved(2e-3), 1e-3));
+        // One point elsewhere, or a point more or less, is another set.
+        let other = [corners[0], corners[1], Vec3::Y * 3.5];
+        assert!(!each_within(&corners, &other, 1e-3));
+        assert!(!each_within(&corners, &corners[..2], 1e-3));
+        assert!(!each_within(&corners[..2], &corners, 1e-3));
+        assert!(each_within(&[], &[], 1e-3));
+        let nan = [Vec3::new(f64::NAN, 0.0, 0.0)];
+        assert!(!each_within(&nan, &nan, 1e-3));
+    }
+
+    #[test]
+    fn a_point_left_without_a_partner_is_another_set_either_way_round() {
+        // A strip half a thousandth wide: two of its corners lie within the distance of one
+        // corner of the wide strip, whose far corner then has none.
+        let narrow = [Vec3::ZERO, Vec3::X * 5e-4, Vec3::Y * 3.0];
+        let wide = [Vec3::ZERO, Vec3::X * 5.0, Vec3::Y * 3.0];
+        assert!(!each_within(&narrow, &wide, 1e-3));
+        assert!(!each_within(&wide, &narrow, 1e-3));
     }
 
     #[test]

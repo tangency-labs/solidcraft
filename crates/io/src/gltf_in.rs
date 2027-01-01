@@ -153,7 +153,7 @@ pub type Loader<'a> = &'a mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, St
 pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImport> {
     crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64).map_err(|e| IoError::Invalid(format!("glTF {e}")))?;
     let (json, blob) = if bytes.starts_with(b"glTF") { split_glb(bytes)? } else { (bytes, None) };
-    let doc = parse_document(json)?;
+    let (doc, instancing) = parse_document_with_extensions(json)?;
     let stem = std::path::Path::new(file)
         .file_stem()
         .map(|s| s.to_string_lossy().trim().to_string())
@@ -161,6 +161,7 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         .unwrap_or_else(|| "Mesh".into());
     let mut reader = Reader {
         doc: &doc,
+        instancing,
         buffers: Buffers { blob, data: HashMap::new(), total: 0, load },
         meshes: Vec::new(),
         looks: Vec::new(),
@@ -326,8 +327,50 @@ fn check_json_budget(json: &[u8], max_items: usize, mut max_values: usize) -> st
     serde_json::from_slice::<de::IgnoredAny>(json).map(|_| ())
 }
 
-/// The checked glTF document.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NodeInstancing {
+    translation: Option<usize>,
+    rotation: Option<usize>,
+    /// Read from `root.accessors[r_idx].normalized` field in `parse_document_with_extensions`
+    /// so `place_instanced_meshes` does not call `.normalized()`.
+    rotation_normalized: bool,
+    scale: Option<usize>,
+    /// Every attribute accessor index in `EXT_mesh_gpu_instancing.attributes` (including custom
+    /// attributes), in deterministic order, to validate equal `count()` across all.
+    all_accessors: Vec<usize>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawDocExtensions {
+    #[serde(default)]
+    nodes: Vec<RawNodeExtensions>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawNodeExtensions {
+    #[serde(default)]
+    extensions: Option<RawNodeExtMap>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawNodeExtMap {
+    #[serde(rename = "EXT_mesh_gpu_instancing", default)]
+    gpu_instancing: Option<RawGpuInstancing>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawGpuInstancing {
+    #[serde(default)]
+    attributes: std::collections::BTreeMap<String, usize>,
+}
+
+#[cfg(test)]
 fn parse_document(json: &[u8]) -> Result<gltf::Document> {
+    parse_document_with_extensions(json).map(|(doc, _)| doc)
+}
+
+/// The checked glTF document and any parsed per-node `EXT_mesh_gpu_instancing` attributes.
+fn parse_document_with_extensions(json: &[u8]) -> Result<(gltf::Document, HashMap<usize, NodeInstancing>)> {
     check_json_budget(json, MAX_JSON_ITEMS, MAX_JSON_VALUES).map_err(|e| IoError::Invalid(format!("not a glTF file: {e}")))?;
     let parsed = solidcraft_kernel::guard("glTF", || {
         let mut root: gltf::json::Root = match gltf::json::deserialize::from_slice(json) {
@@ -340,7 +383,12 @@ fn parse_document(json: &[u8]) -> Result<gltf::Document> {
         let geometry: Vec<String> = root
             .extensions_required
             .iter()
-            .filter(|e| !LOOK_EXTENSIONS.contains(&e.as_str()) && !e.starts_with("KHR_materials_") && e.as_str() != "KHR_mesh_quantization")
+            .filter(|e| {
+                !LOOK_EXTENSIONS.contains(&e.as_str())
+                    && !e.starts_with("KHR_materials_")
+                    && e.as_str() != "KHR_mesh_quantization"
+                    && e.as_str() != "EXT_mesh_gpu_instancing"
+            })
             .cloned()
             .collect();
         if !geometry.is_empty() {
@@ -351,12 +399,33 @@ fn parse_document(json: &[u8]) -> Result<gltf::Document> {
             };
             return Ok(Err(format!("the file needs glTF extensions that aren't supported: {}{hint}", geometry.join(", "))));
         }
-        // The ones left only change looks (or are the quantized attributes read below).
+        // The ones left only change looks (or are the quantized/instancing attributes read below).
         root.extensions_required.clear();
+        let raw_ext: RawDocExtensions = match serde_json::from_slice(json) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(format!("invalid glTF: EXT_mesh_gpu_instancing: {e}"))),
+        };
+        let accessors = root.accessors.len();
+        let mut instancing = HashMap::new();
+        for (i, node_ext) in raw_ext.nodes.into_iter().enumerate() {
+            let Some(gpu) = node_ext.extensions.and_then(|e| e.gpu_instancing) else { continue };
+            for (attr_name, &idx) in &gpu.attributes {
+                if idx >= accessors {
+                    return Ok(Err(format!(
+                        "invalid glTF: node {i}: EXT_mesh_gpu_instancing attribute `{attr_name}` names accessor {idx}, but the file has {accessors}"
+                    )));
+                }
+            }
+            let translation = gpu.attributes.get("TRANSLATION").copied();
+            let rotation = gpu.attributes.get("ROTATION").copied();
+            let rotation_normalized = rotation.and_then(|idx| root.accessors.get(idx)).is_some_and(|a| a.normalized);
+            let scale = gpu.attributes.get("SCALE").copied();
+            let all_accessors = gpu.attributes.into_values().collect();
+            instancing.insert(i, NodeInstancing { translation, rotation, rotation_normalized, scale, all_accessors });
+        }
         // gltf-json's primitive check reads the POSITION accessor without a bounds check, so one
         // naming an accessor the file lacks panics inside it. The guard catches that on the
         // desktop, but in the browser a panic aborts the app: refuse such a file before (#469).
-        let accessors = root.accessors.len();
         let positions = gltf::json::validation::Checked::Valid(gltf::json::mesh::Semantic::Positions);
         for (m, mesh) in root.meshes.iter().enumerate() {
             for (p, primitive) in mesh.primitives.iter().enumerate() {
@@ -368,7 +437,7 @@ fn parse_document(json: &[u8]) -> Result<gltf::Document> {
                 }
             }
         }
-        Ok(gltf::Document::from_json(root).map_err(|e| format!("invalid glTF: {e}")))
+        Ok(gltf::Document::from_json(root).map(|doc| (doc, instancing)).map_err(|e| format!("invalid glTF: {e}")))
     });
     match parsed {
         Ok(Ok(doc)) => Ok(doc),
@@ -533,29 +602,34 @@ fn scale(s: f64) -> Mat {
     [[s, 0.0, 0.0, 0.0], [0.0, s, 0.0, 0.0], [0.0, 0.0, s, 0.0], [0.0, 0.0, 0.0, 1.0]]
 }
 
+/// Translation, quaternion rotation `(x, y, z, w)`, and scale as a column-major 4×4 matrix.
+fn trs_matrix(t: [f64; 3], r: [f64; 4], s: [f64; 3]) -> Mat {
+    let [mut x, mut y, mut z, mut w] = r;
+    let n = (x * x + y * y + z * z + w * w).sqrt();
+    if n.is_finite() && n > 1e-12 {
+        (x, y, z, w) = (x / n, y / n, z / n, w / n);
+    } else {
+        (x, y, z, w) = (0.0, 0.0, 0.0, 1.0);
+    }
+    let [sx, sy, sz] = s;
+    let rot = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
+        [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
+        [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ];
+    let col = |c: usize, k: f64| {
+        let r = rot.get(c).copied().unwrap_or([0.0; 3]);
+        [r[0] * k, r[1] * k, r[2] * k, 0.0]
+    };
+    [col(0, sx), col(1, sy), col(2, sz), [t[0], t[1], t[2], 1.0]]
+}
+
 /// A node's transform (in the file's units).
 fn node_matrix(node: &gltf::Node<'_>) -> Mat {
     match node.transform() {
         gltf::scene::Transform::Matrix { matrix } => matrix.map(|c| c.map(f64::from)),
         gltf::scene::Transform::Decomposed { translation: t, rotation: r, scale: s } => {
-            let [mut x, mut y, mut z, mut w] = r.map(f64::from);
-            let n = (x * x + y * y + z * z + w * w).sqrt();
-            if n.is_finite() && n > 1e-12 {
-                (x, y, z, w) = (x / n, y / n, z / n, w / n);
-            } else {
-                (x, y, z, w) = (0.0, 0.0, 0.0, 1.0);
-            }
-            let [sx, sy, sz] = s.map(f64::from);
-            let rot = [
-                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
-                [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
-                [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
-            ];
-            let col = |c: usize, k: f64| {
-                let r = rot.get(c).copied().unwrap_or([0.0; 3]);
-                [r[0] * k, r[1] * k, r[2] * k, 0.0]
-            };
-            [col(0, sx), col(1, sy), col(2, sz), [f64::from(t[0]), f64::from(t[1]), f64::from(t[2]), 1.0]]
+            trs_matrix(t.map(f64::from), r.map(f64::from), s.map(f64::from))
         }
     }
 }
@@ -634,6 +708,7 @@ fn charge_key_work(work: &mut usize) -> Result<()> {
 
 struct Reader<'d, 'a, 'l> {
     doc: &'d gltf::Document,
+    instancing: HashMap<usize, NodeInstancing>,
     buffers: Buffers<'a, 'l>,
     meshes: Vec<MeshData>,
     looks: Vec<Option<Look>>,
@@ -733,9 +808,13 @@ impl<'d> Reader<'d, '_, '_> {
         self.slot_meshes.push(node.mesh().and_then(|m| m.name().map(clean_name)).filter(|n| !n.is_empty()));
         self.plan.places.push(PlanPlace { slot, parent, transform: place, name: None });
         self.keys.insert(key, slot);
-        self.node_meshes(index, Some(slot), &rest)?;
-        let children: Vec<usize> = node.children().map(|c| c.index()).collect();
         self.open.push(slot);
+        if let Some(ext) = self.instancing.get(&index).cloned() {
+            self.place_instanced_meshes(index, Some(slot), &rest, depth + 1, &ext)?;
+        } else {
+            self.node_meshes(index, Some(slot), &rest)?;
+        }
+        let children: Vec<usize> = node.children().map(|c| c.index()).collect();
         for c in children {
             self.walk(c, Some(slot), &rest, depth + 1)?;
         }
@@ -750,7 +829,11 @@ impl<'d> Reader<'d, '_, '_> {
             return Ok(());
         }
         let Some(node) = self.node(index) else { return Ok(()) };
-        self.node_meshes(index, parent, local)?;
+        if let Some(ext) = self.instancing.get(&index).cloned() {
+            self.place_instanced_meshes(index, parent, local, depth + 1, &ext)?;
+        } else {
+            self.node_meshes(index, parent, local)?;
+        }
         let children: Vec<usize> = node.children().map(|c| c.index()).collect();
         for c in children {
             if depth + 1 < MAX_COMPONENT_DEPTH && self.plan.slots.len() < MAX_COMPONENTS {
@@ -769,8 +852,15 @@ impl<'d> Reader<'d, '_, '_> {
     fn key(&mut self, index: usize, rest: &Mat, depth: usize) -> Result<u64> {
         charge_key_work(&mut self.key_work)?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        0u8.hash(&mut h);
         let Some(node) = self.node(index) else { return Ok(0) };
         node.mesh().map(|m| m.index()).hash(&mut h);
+        if let Some(ext) = self.instancing.get(&index) {
+            1u8.hash(&mut h);
+            (ext.translation, ext.rotation, ext.rotation_normalized, ext.scale).hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
         hash_mat(rest, &mut h);
         if depth < 8 {
             for child in node.children() {
@@ -793,6 +883,161 @@ impl<'d> Reader<'d, '_, '_> {
             index.hash(&mut h);
         }
         Ok(h.finish())
+    }
+
+    /// Place `EXT_mesh_gpu_instancing` instances of node `index`'s mesh under `parent` in `frame`.
+    fn place_instanced_meshes(&mut self, index: usize, parent: Option<usize>, frame: &Mat, depth: usize, ext: &NodeInstancing) -> Result<()> {
+        let Some(node) = self.node(index) else { return Ok(()) };
+        let Some(mesh) = node.mesh() else { return Ok(()) };
+        if depth > MAX_DEPTH {
+            self.cut_off = true;
+            return Ok(());
+        }
+        let mesh_index = mesh.index();
+        let mesh_name_opt = mesh.name().map(clean_name).filter(|n| !n.is_empty());
+        let node_name_opt = node.name().map(clean_name).filter(|n| !n.is_empty());
+        let base = mesh_name_opt.clone().or_else(|| node_name_opt.clone()).unwrap_or_else(|| self.stem.clone());
+        if !frame.iter().flatten().all(|v| v.is_finite()) || det3(frame).abs() < 1e-18 {
+            self.skipped.push(format!("mesh `{base}` (its node scales it to nothing)"));
+            return Ok(());
+        }
+        if ext.all_accessors.is_empty() {
+            self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing has no attributes"));
+            return Ok(());
+        }
+        let mut expected_count: Option<usize> = None;
+        for &acc_idx in &ext.all_accessors {
+            let Some(acc) = self.doc.accessors().nth(acc_idx) else {
+                self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing accessor {acc_idx} is missing"));
+                return Ok(());
+            };
+            match expected_count {
+                None => expected_count = Some(acc.count()),
+                Some(n) if acc.count() != n => {
+                    self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing attribute counts do not match"));
+                    return Ok(());
+                }
+                Some(_) => {}
+            }
+        }
+        let count = expected_count.unwrap_or(0);
+        if count == 0 {
+            self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing has no instances"));
+            return Ok(());
+        }
+        if let Some(t_idx) = ext.translation {
+            let Some(acc) = self.doc.accessors().nth(t_idx) else {
+                self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing TRANSLATION accessor {t_idx} is missing"));
+                return Ok(());
+            };
+            if acc.dimensions() != Dimensions::Vec3 || acc.data_type() != DataType::F32 {
+                self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing TRANSLATION must be VEC3 F32"));
+                return Ok(());
+            }
+        }
+        if let Some(s_idx) = ext.scale {
+            let Some(acc) = self.doc.accessors().nth(s_idx) else {
+                self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing SCALE accessor {s_idx} is missing"));
+                return Ok(());
+            };
+            if acc.dimensions() != Dimensions::Vec3 || acc.data_type() != DataType::F32 {
+                self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing SCALE must be VEC3 F32"));
+                return Ok(());
+            }
+        }
+        if let Some(r_idx) = ext.rotation {
+            let Some(acc) = self.doc.accessors().nth(r_idx) else {
+                self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing ROTATION accessor {r_idx} is missing"));
+                return Ok(());
+            };
+            let ok_type =
+                matches!(acc.data_type(), DataType::F32) || (matches!(acc.data_type(), DataType::I8 | DataType::I16) && ext.rotation_normalized);
+            if acc.dimensions() != Dimensions::Vec4 || !ok_type {
+                self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing ROTATION must be VEC4 F32 or normalized I8/I16"));
+                return Ok(());
+            }
+        }
+        let allowed = MAX_PLACEMENTS.saturating_sub(self.placements);
+        if allowed == 0 {
+            self.cut_off = true;
+            return Ok(());
+        }
+        let take = count.min(allowed);
+        let translations = match ext.translation.and_then(|idx| self.doc.accessors().nth(idx)) {
+            Some(acc) => match self.accessor(&acc, Dimensions::Vec3, Some(take)) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing TRANSLATION: {e}"));
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
+        let rotations = match ext.rotation.and_then(|idx| self.doc.accessors().nth(idx)) {
+            Some(acc) => match self.accessor(&acc, Dimensions::Vec4, Some(take)) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing ROTATION: {e}"));
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
+        let scales = match ext.scale.and_then(|idx| self.doc.accessors().nth(idx)) {
+            Some(acc) => match self.accessor(&acc, Dimensions::Vec3, Some(take)) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    self.skipped.push(format!("mesh `{base}`: EXT_mesh_gpu_instancing SCALE: {e}"));
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
+        if count > allowed {
+            self.cut_off = true;
+        }
+        let mut singular = 0usize;
+        for k in 0..take {
+            if !self.budget(depth) {
+                break;
+            }
+            let t = translations.as_ref().and_then(|v| v.get(k * 3..k * 3 + 3)).map_or([0.0, 0.0, 0.0], |s| [s[0], s[1], s[2]]);
+            let r = rotations.as_ref().and_then(|v| v.get(k * 4..k * 4 + 4)).map_or([0.0, 0.0, 0.0, 1.0], |s| [s[0], s[1], s[2], s[3]]);
+            let s = scales.as_ref().and_then(|v| v.get(k * 3..k * 3 + 3)).map_or([1.0, 1.0, 1.0], |s| [s[0], s[1], s[2]]);
+            let inst_local = mat_mul(frame, &trs_matrix(t, r, s));
+            if !inst_local.iter().flatten().all(|v| v.is_finite()) || det3(&inst_local).abs() < 1e-18 {
+                singular += 1;
+                continue;
+            }
+            if let Some((place, rest)) = split_rigid(&inst_local).filter(|_| depth < MAX_COMPONENT_DEPTH) {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                1u8.hash(&mut h);
+                mesh_index.hash(&mut h);
+                hash_mat(&rest, &mut h);
+                let key = h.finish();
+                if let Some(&slot) = self.keys.get(&key)
+                    && !self.open.contains(&slot)
+                {
+                    self.plan.places.push(PlanPlace { slot, parent, transform: place, name: None });
+                } else if self.plan.slots.len() < MAX_COMPONENTS {
+                    let slot = self.plan.slots.len();
+                    let slot_name = mesh_name_opt.clone().or_else(|| node_name_opt.clone()).unwrap_or_else(|| format!("Node {index}"));
+                    self.plan.slots.push(slot_name);
+                    self.slot_meshes.push(mesh_name_opt.clone());
+                    self.plan.places.push(PlanPlace { slot, parent, transform: place, name: None });
+                    self.keys.insert(key, slot);
+                    self.node_meshes(index, Some(slot), &rest)?;
+                } else {
+                    self.node_meshes(index, parent, &inst_local)?;
+                }
+            } else {
+                self.node_meshes(index, parent, &inst_local)?;
+            }
+        }
+        if singular > 0 {
+            self.skipped.push(format!("mesh `{base}`: {singular} instance(s) scaled to nothing"));
+        }
+        Ok(())
     }
 
     /// Bodies of node `index`'s mesh, baked with `bake` (its frame in component `slot`).
@@ -899,16 +1144,17 @@ impl<'d> Reader<'d, '_, '_> {
             return Ok(None);
         }
         let acc = prim.get(&gltf::Semantic::Positions).ok_or("no positions")?;
-        let raw = self.accessor(&acc, Dimensions::Vec3)?;
+        let raw = self.accessor(&acc, Dimensions::Vec3, None)?;
         let positions: Vec<Vec3> = raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect();
         let n = positions.len();
         if n > MAX_VERTICES {
             return Err(format!("more than {MAX_VERTICES} vertices in a primitive"));
         }
         let normals: Option<Vec<Vec3>> = match prim.get(&gltf::Semantic::Normals) {
-            Some(nacc) if nacc.count() == n => {
-                self.accessor(&nacc, Dimensions::Vec3).ok().map(|raw| raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect())
-            }
+            Some(nacc) if nacc.count() == n => self
+                .accessor(&nacc, Dimensions::Vec3, None)
+                .ok()
+                .map(|raw| raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect()),
             _ => None,
         };
         let indices: Vec<u32> = match prim.indices() {
@@ -916,7 +1162,7 @@ impl<'d> Reader<'d, '_, '_> {
                 if !matches!(a.data_type(), DataType::U8 | DataType::U16 | DataType::U32) {
                     return Err("indices that aren't unsigned integers".into());
                 }
-                self.accessor(&a, Dimensions::Scalar)?.into_iter().map(|v| v as u32).collect()
+                self.accessor(&a, Dimensions::Scalar, None)?.into_iter().map(|v| v as u32).collect()
             }
             None => (0..u32::try_from(n).map_err(|_| "too many vertices")?).collect(),
         };
@@ -978,7 +1224,8 @@ impl<'d> Reader<'d, '_, '_> {
     }
 
     /// An accessor's values (`dims` per element) as numbers; normalized integers as fractions.
-    fn accessor(&mut self, acc: &gltf::Accessor<'_>, dims: Dimensions) -> std::result::Result<Vec<f64>, String> {
+    /// When `limit` is `Some(n)`, validates the full accessor bounds but decodes at most `n` elements.
+    fn accessor(&mut self, acc: &gltf::Accessor<'_>, dims: Dimensions, limit: Option<usize>) -> std::result::Result<Vec<f64>, String> {
         if acc.dimensions() != dims {
             return Err(format!("accessor {} has {:?} values, not {dims:?}", acc.index(), acc.dimensions()));
         }
@@ -994,7 +1241,8 @@ impl<'d> Reader<'d, '_, '_> {
         if count > max_count {
             return Err(format!("accessor {} is malformed", acc.index()));
         }
-        let total_scalars = count.checked_mul(width).ok_or("accessor too large")?;
+        let read_count = limit.map_or(count, |n| count.min(n));
+        let total_scalars = read_count.checked_mul(width).ok_or("accessor too large")?;
         let normalized = acc.normalized();
         let sparse = acc.sparse();
 
@@ -1027,7 +1275,7 @@ impl<'d> Reader<'d, '_, '_> {
             }
             let base = view.offset().checked_add(acc.offset()).ok_or("accessor too large")?;
             out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
-            for e in 0..count {
+            for e in 0..read_count {
                 for c in 0..width {
                     let at = base + e * stride + c * size;
                     let b = data.get(at..at + size).ok_or("accessor out of range")?;
@@ -1109,6 +1357,9 @@ impl<'d> Reader<'d, '_, '_> {
                     return Err(format!("accessor {} sparse indices must be strictly increasing", acc.index()));
                 }
                 prev = Some(idx);
+                if idx >= read_count {
+                    continue;
+                }
                 for c in 0..width {
                     let vat = val_base + s * elem + c * size;
                     let vb = val_buf.get(vat..vat + size).ok_or("sparse value out of range")?;
