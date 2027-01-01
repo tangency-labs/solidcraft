@@ -402,8 +402,9 @@ fn single_entry(name: &str, bytes: &[u8], deflated: &[Vec<u8>], go_on: impl Fn()
     }
     let directory = size(out.len())?;
     out.extend_from_slice(b"PK\x01\x02");
-    // Made on Unix, so the attributes are a mode: the one the writer gives every part.
-    out.extend_from_slice(&(3u16 << 8 | 20).to_le_bytes());
+    // Match the ZIP writer's platform tag, which determines how readers interpret the attributes.
+    let system = if cfg!(windows) { zip::System::Dos } else { zip::System::Unix };
+    out.extend_from_slice(&(u16::from(system as u8) << 8 | 20).to_le_bytes());
     out.extend_from_slice(&facts);
     // No comment, disk 0, no internal attributes; a plain file, rw-r--r--; its header at the start.
     out.extend_from_slice(&[0; 6]);
