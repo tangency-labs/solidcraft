@@ -475,7 +475,8 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
 
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
     let ignore_engaged = super::thread_engagement::ignore_requested(p, cmd)?;
-    let st = s.world_state()?;
+    // Where the design has its parts, also while an exploded view shows them apart.
+    let st = s.world_to_check()?;
     let envelopes = super::envelopes::Envelopes::of(s, &st);
     let (mesh_bodies, solid): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) = st.bodies.iter().partition(|b| b.body.is_mesh());
     // Mesh bodies are not measured. A mesh body named in `bodies` or `against` is left out of the

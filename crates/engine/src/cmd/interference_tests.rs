@@ -2618,6 +2618,40 @@ fn a_pin_that_fills_its_hole_far_from_the_origin_is_checked_in_little_work() {
     }
 }
 
+/// An exploded view is display only. Two 20 mm cubes in components of their own share 20 x 20 x 5 mm:
+/// the overlap is found also while a view shows the upper one 100 mm higher, and so is the one a
+/// part moved into the lower cube, not captured yet, makes.
+#[test]
+fn an_exploded_view_shown_hides_no_overlap() {
+    let mut s = Session::default();
+    let mut occurrences = Vec::new();
+    for (name, corner) in [("Lower", [0.0, 0.0, 0.0]), ("Upper", [0.0, 0.0, 15.0]), ("Aside", [100.0, 0.0, 0.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        occurrences.push(run(&mut s, "component.create", json!({"name": name}))["occurrence"].clone());
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": corner, "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": occurrences[1], "translate": [0, 0, 100]}]}));
+    let volumes = |i: &Value| -> Vec<f64> { i["interferences"].as_array().into_iter().flatten().map(|o| f(&o["volume_mm3"])).collect() };
+    let are = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w);
+
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert!(are(&volumes(&i), &[2000.0]), "{i}");
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    assert!(s.shown_apart());
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert!(are(&volumes(&i), &[2000.0]), "the view is shown: {i}");
+    assert!((f(&i["interferences"][0]["center"][2]) - 17.5).abs() < 1e-6, "{i}");
+
+    // Moved to x 10 and z -15, it shares 10 x 20 x 5 mm with the lower cube and stays 10 mm under the upper one.
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrences[2], "translate": [-90, 0, -15], "capture": false}));
+    assert!(s.shown_apart());
+    let i = run(&mut s, "inspect.interference", json!({}));
+    let mut found = volumes(&i);
+    found.sort_by(f64::total_cmp);
+    assert!(are(&found, &[1000.0, 2000.0]), "moved, not captured: {i}");
+}
+
 /// #43183: the exact query tells a pair far apart from a near one and from one body inside
 /// another, whose boxes overlap either way.
 #[cfg(feature = "solidcore")]

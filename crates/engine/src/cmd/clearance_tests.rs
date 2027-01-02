@@ -3129,6 +3129,38 @@ fn a_pair_goes_through_every_state() {
     assert_eq!(state(&reviewed(&mut s), "Clash", "Plate"), "new", "nobody decided on it");
 }
 
+/// An exploded view is display only: a clash nobody fixed is still open while a view shows its two
+/// parts 100 mm apart, and saving the check then keeps it, at the place it has.
+#[test]
+fn a_clash_is_not_fixed_by_an_exploded_view_shown() {
+    let mut s = Session::default();
+    let mut upper = Value::Null;
+    for (name, z) in [("Lower", 0.0), ("Upper", 15.0)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        upper = run(&mut s, "component.create", json!({"name": name}))["occurrence"].clone();
+        cube(&mut s, name, 20.0, [0.0, 0.0, z]);
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    save_check(&mut s);
+    run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": upper, "translate": [0, 0, 100]}]}));
+    let assembled = reviewed(&mut s);
+    assert_eq!(state(&assembled, "Lower", "Upper"), "open", "{assembled}");
+
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    assert!(s.shown_apart());
+    let apart = reviewed(&mut s);
+    assert_eq!(apart["overlaps"].as_array().map(Vec::len), Some(1), "{apart}");
+    assert!((f(&apart["overlaps"][0]["volume_mm3"]) - 2000.0).abs() < 1e-6, "{apart}");
+    assert_eq!(state(&apart, "Lower", "Upper"), "open", "neither fixed nor moved: {apart}");
+    let saved = save_check(&mut s);
+    assert_eq!((&saved["check"]["findings"], &saved["counts"]["fixed"]), (&json!(1), &json!(0)), "{saved}");
+
+    run(&mut s, "explode.show", json!({"view": null}));
+    assert!(!s.shown_apart());
+    let again = reviewed(&mut s);
+    assert_eq!(state(&again, "Lower", "Upper"), "open", "{again}");
+}
+
 /// A gap is followed as an overlap is: another width is changed, and by the check's own clearance
 /// it can only be fixed by a check that looks as far.
 #[test]

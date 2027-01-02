@@ -1088,6 +1088,39 @@ impl Session {
         std::borrow::Cow::Owned(self.pending_moves.iter().filter(|(id, m)| self.exploded.get(id) != Some(*m)).map(|(id, m)| (*id, *m)).collect())
     }
 
+    /// The world an overlap or clearance check measures: as [`Session::world_state`] has it, with a
+    /// previewed step or a joint's drag, but each part an exploded view shows apart where the design
+    /// has it.
+    pub(crate) fn world_to_check(&self) -> Result<std::sync::Arc<solidcraft_doc::ModelState>> {
+        if !self.shown_apart() {
+            return self.world_state();
+        }
+        let mut moves = self.uncaptured_moves().into_owned();
+        for (id, at) in self.drag_moves() {
+            // The frame keeps the view's shift: its placement is the view's, the design's undone and
+            // the step's (`after_solution_moved` in `cmd/joints.rs`).
+            let view = self.exploded.get(id).filter(|m| self.pending_moves.get(id) == Some(*m));
+            let own = match view {
+                Some(view) => self
+                    .doc
+                    .occurrences
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .zip(solidcraft_doc::mat_inverse(view))
+                    .map(|(o, back)| mat_mul(&mat_mul(&o.transform, &back), at)),
+                None => Some(*at),
+            };
+            if let Some(own) = own {
+                moves.insert(*id, own);
+            }
+        }
+        let shown = self.pending_poses.is_some().then(|| self.document_with(&moves));
+        let source = shown.as_deref().unwrap_or(&self.doc);
+        let mut placed = solidcraft_doc::PlacedBodies::default();
+        let world = solidcraft_doc::world_state_moved_reusing_keeping_forms(source, &self.model.state(), &moves, &mut placed)?;
+        Ok(std::sync::Arc::new(world))
+    }
+
     /// The document with the design's own uncaptured moves applied ([`Session::uncaptured_moves`]):
     /// [`Session::placed_document`] without the exploded view, for what reports the design's
     /// placements or works a new placement out from them.
