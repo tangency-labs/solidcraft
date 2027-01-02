@@ -50,6 +50,10 @@
 //! halving narrows it about 16 times where the cone's narrows 4 times: a long, winding curve
 //! (a helix of many turns) reaches a narrow bracket within [`MAX_PIECES`], and many fewer
 //! pieces need to carry the rounding of their control points.
+//! A piece no longer than its points' rounding has neither a cone nor a speed proved positive, and
+//! no halving gives it one: an interval that ends a hair past a knot leaves such a piece (#45388).
+//! Its length is at most the largest Bernstein coefficient of `A' W - A W'` over the least `W^2`,
+//! rounding included, which is about that rounding, and it is kept with that upper end.
 //!
 //! **Rounding.** The points are taken in difference form, `w_s (P_s - P_0)` on a span (to
 //! `2u` relative by Kahan's products), so that their rounding scales with the span's size,
@@ -438,8 +442,9 @@ struct Piece {
     b: f64,
     lower: f64,
     upper: f64,
-    /// The part of the width halving narrows (the cone's `c / cos phi - c` or the width
-    /// of the quadrature remainder). The rest is rounding, which halving does not narrow.
+    /// The part of the width halving narrows (the cone's `c / cos phi - c`, the width of the
+    /// quadrature remainder or the largest coefficient of a piece that is mostly rounding). The
+    /// rest is rounding, which halving does not narrow.
     geometric: f64,
 }
 
@@ -559,6 +564,13 @@ impl Span {
             .map(|(j, last)| j.min(last))
             .ok_or_else(|| SolidError::invalid_input(OP, "a malformed B-spline"))?;
         Self::from_window(nurb.degree(), cpts, knots, j)
+    }
+
+    /// The knot span of `c` that holds `[lo, hi]`, a piece between two of its [`breaks`]. The
+    /// middle of two neighbouring doubles can round up to `hi`, which may be the next span's knot.
+    fn over(c: &BSplineCurve, lo: f64, hi: f64) -> Result<Self> {
+        let mid = 0.5 * (lo + hi);
+        Self::of(c, if mid < hi { mid } else { lo })
     }
 
     /// The knot span of `c` that holds `mid`.
@@ -848,12 +860,23 @@ impl Span {
     }
 
     /// Also enclose the integral of the speed (Simpson's rule) when a caller needs a narrow
-    /// bracket.
+    /// bracket, and close a piece that is mostly rounding (module docs).
     fn narrow_piece(&self, a: f64, b: f64) -> Result<Piece> {
         let pts = self.piece_controls(a, b)?;
         let cone = self.cone_piece(a, b, &pts);
         let Some((length, remainder_width)) = simpson::length(&pts, self.rounding, self.rounding_w)
         else {
+            if cone.upper.is_infinite() {
+                let (upper, geometric) = self.hodograph_length_upper(&pts);
+                // (one that halving still narrows, as the callers judge it, stays open)
+                if upper.is_finite() && geometric <= (upper - cone.lower) - geometric {
+                    return Ok(Piece {
+                        upper,
+                        geometric,
+                        ..cone
+                    });
+                }
+            }
             return Ok(cone);
         };
         let lower = cone.lower.max(length.lo);
@@ -1020,11 +1043,13 @@ impl Span {
     /// `pts`, from the Bernstein coefficients of the hodograph numerator `N = A' W - A W'`
     /// divided by `w_min^2` (rounding included). Holds even where the tangent cone stays open
     /// (for example at a zero-derivative endpoint or a sharp turn); returns `f64::INFINITY` only
-    /// on overflow or empty input.
-    fn hodograph_length_upper(&self, pts: &[H]) -> f64 {
+    /// on overflow or empty input. With it, the part of it that halving narrows: the rest is the
+    /// coefficients' rounding.
+    fn hodograph_length_upper(&self, pts: &[H]) -> (f64, f64) {
+        let open = (f64::INFINITY, f64::INFINITY);
         let p = self.p;
         if p == 0 || pts.len() < 2 {
-            return f64::INFINITY;
+            return open;
         }
         let (e, ew) = (self.rounding, self.rounding_w);
         let pf = p as f64;
@@ -1056,7 +1081,7 @@ impl Span {
         let h_max = pts.iter().fold(0.0_f64, |m, h| m.max(h.x.length()));
         let w_max = pts.iter().fold(0.0_f64, |m, h| m.max(h.w));
         let input = pf * ((2.0 * e * w_max + dh_max * ew) + (e * dw_max + h_max * 2.0 * ew));
-        let mut max_n = 0.0_f64;
+        let (mut max_n, mut max_len) = (0.0_f64, 0.0_f64);
         for kk in 0..=n {
             let norm = binom(n, kk);
             let mut v = Vec3::ZERO;
@@ -1084,21 +1109,23 @@ impl Span {
                 terms += mu * h.x.length() * dwj.abs();
             }
             let err = input + gamma(4 * p + 8) * terms;
-            let bound = round_up(v.length() * (1.0 + gamma(4)) + err);
+            let len = v.length();
+            let bound = round_up(len * (1.0 + gamma(4)) + err);
             if !bound.is_finite() {
-                return f64::INFINITY;
+                return open;
             }
             max_n = max_n.max(bound);
+            max_len = max_len.max(len);
         }
         let denom = Ivl::from(self.w_min) * Ivl::from(self.w_min);
         if !denom.is_positive() {
-            return f64::INFINITY;
+            return open;
         }
         let upper = (Ivl::from(max_n) / denom).hi;
         if upper.is_finite() {
-            upper
+            (upper, (Ivl::from(max_len) / denom).hi)
         } else {
-            f64::INFINITY
+            open
         }
     }
 
@@ -1218,7 +1245,7 @@ impl Span {
         }
         // Open tangent cone (e.g. zero derivative at an endpoint or wide bend): enclose position by
         // the Euclidean control-point convex hull and arc length by the hodograph numerator bound.
-        let len_hi = piece.upper.min(self.hodograph_length_upper(&pts));
+        let len_hi = piece.upper.min(self.hodograph_length_upper(&pts).0);
         if !(len_hi.is_finite() && len_hi >= piece.lower) {
             return Ok(open);
         }
@@ -1317,7 +1344,7 @@ fn spline_bound(k: &Kernel, c: &BSplineCurve, a: f64, b: f64, width: f64) -> Res
         if hi <= lo {
             continue;
         }
-        let span = Span::of(c, 0.5 * (lo + hi))?;
+        let span = Span::over(c, *lo, *hi)?;
         queue.push(Queued(spans.len(), span.narrow_piece(*lo, *hi)?));
         spans.push(span);
     }
@@ -1422,7 +1449,7 @@ fn spline_at_most(
         if hi <= lo {
             continue;
         }
-        let span = Span::of(c, 0.5 * (lo + hi))?;
+        let span = Span::over(c, *lo, *hi)?;
         queue.push(Queued(spans.len(), span.piece(*lo, *hi)?));
         spans.push(span);
     }
