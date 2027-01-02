@@ -4282,7 +4282,7 @@ pub(super) fn sharpen_inside_rounds(
     if open.is_empty() {
         return Ok(Sharpened {
             changed: false,
-            corners: corners_of_closed_shell(k, b, wall)?,
+            corners: corners_left(k, b, open, wall, &[])?,
         });
     }
     let faces = crate::topology::brep::p1::faces(b, None)?;
@@ -4311,34 +4311,27 @@ pub(super) fn sharpen_inside_rounds(
         if open.contains(&f) {
             continue;
         }
-        if let Some(section) = inside_round_supports(k, b, f, open, wall, false)? {
+        if let Some(section) = inside_round_supports(k, b, f, open, wall, Inset::Meets)? {
             rounds.push(f);
             radii.push((f, section.radius));
         }
     }
-    if rounds.is_empty() {
+    if rounds.is_empty() || !come_off_exactly(k, b, &rounds)? {
         return Ok(Sharpened {
             changed: removed_rim,
-            corners: InsideCorners::default(),
+            corners: corners_left(k, b, open, wall, &[])?,
         });
     }
     // the points are read off the rounds before they go
-    let corners = sharp_corners(k, b, &radii, wall)?;
-    if !come_off_exactly(k, b, &rounds)? {
-        return Ok(Sharpened {
-            changed: removed_rim,
-            corners: found(InsideCorners::left_on(b, corners))?.unwrap_or_default(),
-        });
-    }
+    let taken = sharp_corners(k, b, &radii, wall)?;
+    let mut corners = corners_left(k, b, open, wall, &rounds)?;
+    corners.sharp = taken.into_iter().map(|(_, corner)| corner).collect();
     // At a smooth corner all four edges of a section can be tangent. Remove
     // adjoining sections together so the chain identifies each section's ends.
     remove_cavity_rounds(k, b, open, &rounds)?;
     Ok(Sharpened {
         changed: true,
-        corners: InsideCorners {
-            sharp: corners.into_iter().map(|(_, corner)| corner).collect(),
-            left: Vec::new(),
-        },
+        corners,
     })
 }
 
@@ -4375,21 +4368,40 @@ fn come_off_exactly(k: &Kernel, b: &Brep, rounds: &[FaceId]) -> Result<bool> {
     Ok(true)
 }
 
-/// The inside corners of a closed shell of `b`, `wall` in, which takes no round off. They are only
-/// said, so they are read as [`sharp_corners`] reads its points: off a copy, out of the shell's work
-/// budget, and a round that cannot be read is left out.
+/// The inside corners under the rounds of `b` that stay on the cavity's source: those not among
+/// `taken`, whatever their turn. They are only said, so they are read as [`sharp_corners`] reads its
+/// points: off a copy, out of the shell's work budget, and a round that cannot be read is left out.
 ///
 /// # Errors
 /// A cancellation.
-fn corners_of_closed_shell(k: &Kernel, b: &Brep, wall: f64) -> Result<InsideCorners> {
+fn corners_left(
+    k: &Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    taken: &[FaceId],
+) -> Result<InsideCorners> {
     let radii = k.with_diagnostic_query(|k| {
+        let mut hairs = Vec::new();
+        for &f in b.face_list() {
+            k.check_cancelled(OP)?;
+            if open.contains(&f) || taken.contains(&f) {
+                continue;
+            }
+            let surface = found(crate::topology::face::p2::surface(b, f))?.flatten();
+            if surface.is_some_and(|s| round_inset(s, wall, b.tolerance(), Inset::Hair).is_some()) {
+                hairs.push(f);
+            }
+        }
         let mut radii = Vec::new();
+        if hairs.is_empty() {
+            return Ok(radii);
+        }
         let Some(mut probe) = found(b.clone_standing_for_self_keeping_definitions())? else {
             return Ok(radii);
         };
-        for &f in b.face_list() {
-            k.check_cancelled(OP)?;
-            let round = inside_round_supports(k, &mut probe, f, &[], wall, false);
+        for f in hairs {
+            let round = inside_round_supports(k, &mut probe, f, open, wall, Inset::Hair);
             if let Some(round) = found(round)?.flatten() {
                 radii.push((f, round.radius));
             }
@@ -4499,7 +4511,7 @@ fn collapsed_round_rim(
     for &f in faces {
         k.check_cancelled(OP)?;
         if !open.contains(&f) {
-            match inside_round_supports(k, b, f, open, wall, true) {
+            match inside_round_supports(k, b, f, open, wall, Inset::Gone) {
                 Ok(Some(section)) => {
                     rounds.insert(f, section);
                 }
@@ -4680,22 +4692,23 @@ fn recorded_round_supports_match(
     Ok((agrees(first, a)? && agrees(last, z)?) || (agrees(first, z)? && agrees(last, a)?))
 }
 
-/// Read the radius from the cylinder or the exact rolling-ball definition. The
-/// radius alone cannot distinguish a fillet from a boss, a hole or a half round.
-fn inside_round_supports(
-    k: &Kernel,
-    b: &mut Brep,
-    f: FaceId,
-    open: &[FaceId],
-    wall: f64,
-    collapsed: bool,
-) -> Result<Option<InsideRound>> {
+/// What the wall leaves of a round inside ([`inside_round_supports`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inset {
+    /// Nothing: its radius is no more than the wall.
+    Gone,
+    /// Too little for a fillet.
+    Hair,
+    /// Too little for a fillet, and its two walls meet within reach of it ([`inside_round_turn_fits`]).
+    Meets,
+}
+
+/// The radius of a round on `s`, from the cylinder or the exact rolling-ball definition, and
+/// whether its spine is straight; `None` where a wall of `wall` does not leave it as `inset` says.
+fn round_inset(s: &Surface, wall: f64, tol: f64, inset: Inset) -> Option<(f64, bool)> {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
 
-    let Some(s) = crate::topology::face::p2::surface(b, f)? else {
-        return Ok(None);
-    };
     let (radius, straight_spine) = match (s.procedural_blend(), s.kind()) {
         (Some(BlendRef::Exact { round, .. }), _)
             if round.order() == 1
@@ -4704,18 +4717,36 @@ fn inside_round_supports(
             (round.radius(), round.class() == ExactClass::Line)
         }
         (None, SurfaceKind::Cone(c)) if c.is_cylinder() => (c.base_radius(), true),
-        _ => return Ok(None),
+        _ => return None,
     };
-    let tol = b.tolerance();
     let residual = Ivl::from(radius) - Ivl::from(wall);
-    let removes_round = if collapsed {
+    let removes_round = if inset == Inset::Gone {
         // Comparing the stored radii needs no subtraction or rounding.
         radius <= wall
     } else {
         residual.is_positive() && !is_radius_supported(residual.hi, tol)
     };
     let resolved = tol.is_finite() && tol > 0.0 && wall >= 2.0 * tol && residual.is_finite();
-    if !(resolved && removes_round && inside_round_turn_fits(k, s, radius, tol)?) {
+    (resolved && removes_round).then_some((radius, straight_spine))
+}
+
+/// The radius alone cannot distinguish a fillet from a boss, a hole or a half round.
+fn inside_round_supports(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    open: &[FaceId],
+    wall: f64,
+    inset: Inset,
+) -> Result<Option<InsideRound>> {
+    let Some(s) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let tol = b.tolerance();
+    let Some((radius, straight_spine)) = round_inset(s, wall, tol, inset) else {
+        return Ok(None);
+    };
+    if !inside_round_turn_fits(k, s, radius, tol, inset == Inset::Hair)? {
         return Ok(None);
     }
     let id = identify_fillet(
@@ -4784,7 +4815,14 @@ fn inside_round_supports(
 /// continuation on each inset wall is (r - wall) tan(a/2). Requiring
 /// 2r cos(a) >= -tol bounds that continuation by the residual radius plus
 /// tol: tan(a/2) <= sqrt((2r+tol)/(2r-tol)) <= 1 + tol/(2r-tol).
-fn inside_round_turn_fits(k: &Kernel, s: &Surface, radius: f64, tol: f64) -> Result<bool> {
+/// With `any_turn`, each turn the chart gives fits.
+fn inside_round_turn_fits(
+    k: &Kernel,
+    s: &Surface,
+    radius: f64,
+    tol: f64,
+    any_turn: bool,
+) -> Result<bool> {
     use crate::blend::fillet_section::interval::{sin_cos_certified, Ivl};
 
     let cosine = match s.kind() {
@@ -4813,7 +4851,7 @@ fn inside_round_turn_fits(k: &Kernel, s: &Surface, radius: f64, tol: f64) -> Res
         _ => return Ok(false),
     };
     let bound = cosine * Ivl::from(radius).mul_f64(2.0);
-    Ok(bound.is_finite() && bound.lo >= -tol)
+    Ok(bound.is_finite() && (any_turn || bound.lo >= -tol))
 }
 
 /// The exact circle class uses a rational quadratic arc as its meridian.

@@ -1531,7 +1531,8 @@ for the cavity. Every selected opening must survive. The ordinary offset collaps
 test still handles individual rounds at r ≤ t.
 
 Where a face around the rounds does not extend exactly (a curved top over an upright round), all
-of them stay on the cavity's source, and a closed shell takes none off. The offset then makes the
+of them stay on the cavity's source. So does a round that turns further than that bound (at an
+acute corner), and a closed shell takes none off (`corners_left`). The offset then makes the
 inside round or drops it: near r − t = 2 tolerances its ends merge and the corner is sharp, at 5 it
 is built. So the finished body decides what is said. `InsideCorners::sharp_in` reads the cylinders
 and tori among its faces and names each such round whose inside surface (the same axis or circle,
