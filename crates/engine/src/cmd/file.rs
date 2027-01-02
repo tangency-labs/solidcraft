@@ -8016,13 +8016,16 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     };
     let pkg = if kinematic {
         warnings.extend(held.iter().map(|name| held_warning(name)));
-        solidcraft_io::sdf_robot(&jointed, &jointed.painted(&st), &options, &robot)?
+        let painted = jointed.painted(&st);
+        warnings.extend(face_colour_note("SDF", &painted, &options.bodies));
+        solidcraft_io::sdf_robot(&jointed, &painted, &options, &robot)?
     } else {
-        let world = solidcraft_doc::world_state(&s.doc, &st)?;
-        solidcraft_io::sdf_model(&s.doc, &st, &s.doc.painted(&world), &options)?
+        // The one link holds the bodies as placed, and `bodies` names them so.
+        let painted = s.doc.painted(&solidcraft_doc::world_state(&s.doc, &st)?);
+        warnings.extend(face_colour_note("SDF", &painted, &options.bodies));
+        solidcraft_io::sdf_model(&s.doc, &st, &painted, &options)?
     };
     warnings.extend(pkg.warnings);
-    warnings.extend(face_colour_note("SDF", &s.doc.painted(&st), &options.bodies));
     let dir = folder.to_string_lossy().to_string();
     if solidcraft_io::vfs::is_file(&dir) {
         return Err(bad(cmd, format!("{dir} is a file: the model is written as a folder")));

@@ -487,3 +487,23 @@ fn a_robot_export_says_when_face_colours_are_left_out() {
     assert!(!warnings.contains("face colours"), "{warnings}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A model of one link names its bodies as they are placed: choosing a second placement of a
+/// painted part by that name still warns, under that name.
+#[test]
+fn an_sdf_model_of_a_chosen_placement_says_when_face_colours_are_left_out() {
+    let d = temp("face-colours-placed");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 10]], "color": "#ff0000"}));
+    let part = run(&mut s, "component.from_bodies", json!({"bodies": ["Plate"]}));
+    let component = s.doc.occurrences.last().map(|o| o.component).unwrap_or_else(|| panic!("no occurrence: {part}"));
+    run(&mut s, "occurrence.copy", json!({"component": component, "translate": [100, 0, 0]}));
+    let placed = s.world_state().unwrap();
+    let second = placed.bodies.last().unwrap().name.clone();
+    assert_ne!(second, "Plate", "the second placement has a name of its own");
+    let reply = run(&mut s, "file.export_sdf", json!({"path": d.join("Placed").to_string_lossy(), "bodies": [second]}));
+    let warnings = reply["warnings"].to_string();
+    assert!(warnings.contains("face colours are left out for 1 body"), "{second}: {warnings}");
+    let _ = std::fs::remove_dir_all(&d);
+}
