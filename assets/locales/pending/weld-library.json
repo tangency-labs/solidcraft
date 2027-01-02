@@ -1,0 +1,18 @@
+{
+  "en": {
+    "cmd.weld.library.apply": "Apply from Weld Library",
+    "cmd.weld.library.delete": "Delete from Weld Library",
+    "cmd.weld.library.export": "Export Weld Library",
+    "cmd.weld.library.import": "Import Weld Library",
+    "cmd.weld.library.list": "List Weld Library",
+    "cmd.weld.library.set": "Enter Weld Procedure or Filler"
+  },
+  "de": {
+    "cmd.weld.library.apply": "Aus Schweißbibliothek anwenden",
+    "cmd.weld.library.delete": "Aus Schweißbibliothek löschen",
+    "cmd.weld.library.export": "Schweißbibliothek exportieren",
+    "cmd.weld.library.import": "Schweißbibliothek importieren",
+    "cmd.weld.library.list": "Schweißbibliothek auflisten",
+    "cmd.weld.library.set": "Schweißanweisung oder Zusatz eingeben"
+  }
+}

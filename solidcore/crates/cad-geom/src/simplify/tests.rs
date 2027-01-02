@@ -549,6 +549,48 @@ fn a_triangle_with_two_corners_at_one_point_is_measured_as_its_segment() {
     assert_eq!(q, e, "three corners at one point are that point");
 }
 
+/// tangency-labs/solidcraft#42198: a point past a triangle's box by more than the reach is further
+/// than the reach from the triangle, and a point within the reach is never past the box. The points
+/// lie on a grid round a leaning triangle, and at the reach itself off each side of its box.
+#[test]
+fn a_point_past_a_triangle_s_box_is_further_than_the_reach() {
+    let [a, b, c] = [
+        Vec3::new(1.0, 2.0, 0.5),
+        Vec3::new(4.0, 2.5, 1.5),
+        Vec3::new(2.0, 5.0, 3.0),
+    ];
+    let (mut past, mut kept) = (0, 0);
+    for reach in [0.0, 0.1, 0.75] {
+        for i in 0..20_i32 {
+            for j in 0..20_i32 {
+                for k in 0..20_i32 {
+                    let p = Vec3::new(f64::from(i), f64::from(j), f64::from(k)) * 0.35;
+                    let away = closest_on_triangle(p, a, b, c).dist(p);
+                    if is_past_triangle_box(p, a, b, c, reach) {
+                        assert!(away > reach, "{p:?} is {away} away, reach {reach}");
+                        past += 1;
+                    } else {
+                        kept += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(past > 0 && kept > 0, "{past} past the box, {kept} not");
+    let (low, high) = (Vec3::new(1.0, 2.0, 0.5), Vec3::new(4.0, 5.0, 3.0));
+    let inside = Vec3::new(2.0, 3.0, 1.5);
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        let off = |side: Vec3, by: f64| inside + axis * ((side - inside).dot(axis) + by);
+        for (at, out) in [(low, -1.0), (high, 1.0)] {
+            let is_past = |by: f64| is_past_triangle_box(off(at, out * by), a, b, c, 0.25);
+            assert!(
+                !is_past(0.0) && !is_past(0.25) && is_past(0.5),
+                "{axis:?} {out}"
+            );
+        }
+    }
+}
+
 /// On a thin triangle the areas that weigh its corners cancel when taken as differences of
 /// products. `p` lies in the first triangle, so it is its own nearest point; the differences
 /// put the answer 0.0027 away, farther than a second triangle that passes 0.001 above `p`.

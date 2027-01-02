@@ -766,7 +766,7 @@ fn ground_values(app: &SolveApp, setup: &RenderSetup) -> Ground {
     let mut value = Ground { margin: 0.25, gap: 0.1, color: [0.18; 3] };
     if let Some(panel) = setup.stage.iter().find(|panel| matches!(panel.id.as_str(), "ground" | "studio_ground")) {
         value.color = panel.reflectance_linear;
-        if let Ok(scene) = solidcraft_engine::product_scene::extract(&app.session)
+        if let Ok(scene) = super::product_scene(app)
             && !scene.bounds.is_empty()
         {
             let bounds = scene.bounds;
