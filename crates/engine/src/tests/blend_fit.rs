@@ -5679,3 +5679,41 @@ fn a_chamfer_on_a_tapered_shafts_flat_never_keeps_only_the_strip() {
         }
     }
 }
+
+/// #43460: exact CLI command sequence for a boss's foot beside a slot whose fillet is wider than
+/// the flat strip. Previously added `12.6411 mm³` (carry-on ridge) when the boss's circle seam lay
+/// just beside the foot, versus `10.0040 mm³` with the seam at 270°. Both now add `10.004048 mm³`.
+#[test]
+fn boss_foot_beside_slot_keeps_exact_volume_with_seam_near_foot() {
+    let want_added = 10.004_048;
+    for (label, x_dir, y_dir) in [
+        ("seam near foot", [0.999_995_672_895_338_4, -0.002_941_800_570_947_003_7, 0.0], [0.002_941_800_570_947_003_7, 0.999_995_672_895_338_4, 0.0]),
+        ("seam at 270 deg", [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-19.821, -12.513, 0], "length": 38.965_877_911_211_18, "width": 12.513, "height": 14.443, "operation": "new", "body_name": "P"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [3.956_877_911_211_176_3, -3.253, -1], "length": 11.188, "width": 8, "height": 16.443, "operation": "cut", "targets": ["P"]}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.024, 0.0], "x_dir": x_dir, "y_dir": y_dir}, "name": "KB"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2.359}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "KB", "distance": 14.443, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": ["B"], "operation": "join"}));
+        let before = volume(&mut s);
+        let reply = run(&mut s, "solid.fillet", json!({"edges": [[2.358_877_911_211_176, 0.0, 7.2215]], "body": "P", "radius": 4.154}));
+        assert!(reply["warning"].is_null(), "{label}: {reply}");
+        let added = volume(&mut s) - before;
+        assert!((added - want_added).abs() < 1e-4, "{label}: added {added:.6} != {want_added:.6}");
+        let state = s.model.state();
+        let body = &state.body("P").unwrap().body;
+        assert_eq!(body.shell_count(), 1);
+        assert!(body.validity().is_empty(), "{label}: {:?}", body.validity());
+    }
+}

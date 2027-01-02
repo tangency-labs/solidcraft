@@ -198,6 +198,42 @@ pub fn cover_rounding_gaps(k: &Kernel, b: &mut Brep) -> Result<bool> {
     Ok(grew)
 }
 
+/// (not upstream, #8916) Covers each vertex of `b` whose edges end inside its ball, but more
+/// than half its tolerance from its point, which the check refuses. Vertices joined to one
+/// keep the largest of their tolerances, each made to cover the ends of its own vertex's
+/// edges, while the point is one of theirs: an edge that ended by another point can end up
+/// to the whole tolerance from the point kept (a thread's crest moved in, where it runs out
+/// through the rod's end: an end 1.1642e-5 mm out against half a tolerance of 1.1628e-5).
+/// Such a vertex takes twice the farthest end's distance
+/// ([`vertex::cover_merged_ends`](crate::topology::vertex)), so no more than twice its
+/// tolerance, and only where its ball is proved to reach nothing it does not bound
+/// ([`super::vertex_ball_reaches`]). An end outside the ball is a gap, and is left for the
+/// check to find. Returns whether any vertex grew.
+///
+/// The local operation's final gate asks this of a body it would otherwise refuse, as it
+/// asks [`cover_rounding_gaps`].
+///
+/// # Errors
+///
+/// Those of the topology queries and the clearance proof; cancellation.
+pub fn cover_ends_inside_vertices(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let mut grew = false;
+    for v in crate::topology::brep::p1::vertices(b, None)? {
+        k.check_cancelled("topology::brep::validation::soundness::cover_ends_inside_vertices")?;
+        let before = b.vertex(v)?.tolerance;
+        crate::topology::vertex::cover_merged_ends(k, b, v)?;
+        if b.vertex(v)?.tolerance <= before {
+            continue;
+        }
+        if super::vertex_ball_reaches(k, b, v)? {
+            b.vertex_mut(v)?.tolerance = before;
+        } else {
+            grew = true;
+        }
+    }
+    Ok(grew)
+}
+
 /// Whether an operation that held a manifold solid lost it: `Some(NotManifoldSolid)` when
 /// the result is no manifold solid and the input was one. An input that was no solid is not
 /// blamed on the operation. The one rule of the local operation's final gate
@@ -307,7 +343,7 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
 
 #[cfg(test)]
 mod tests {
-    use super::empty_parameters;
+    use super::{cover_ends_inside_vertices, empty_parameters};
     use crate::error::offset::Unsoundness;
     use crate::geom::extent1d::Extent1d;
     use crate::geom::extent2d::Extent2d;
@@ -320,6 +356,41 @@ mod tests {
     fn unit_box() -> crate::topology::Brep {
         let mut k = Kernel::default();
         create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap()
+    }
+
+    /// The box with one vertex moved `off` along an edge and given the tolerance `tol`, every
+    /// edge left where it was; the vertex and its tolerance after
+    /// [`cover_ends_inside_vertices`], and what that answers.
+    fn covered(off: f64, tol: f64) -> (f64, bool) {
+        let mut b = unit_box();
+        let v = crate::topology::brep::p1::vertices(&b, None).unwrap()[0];
+        let at = b.vertex(v).unwrap().point;
+        let into = if at.x < 5.0 { off } else { -off };
+        let moved = b.vertex_mut(v).unwrap();
+        moved.point.x += into;
+        moved.tolerance = tol;
+        let others = |b: &crate::topology::Brep| -> Vec<f64> {
+            let all = crate::topology::brep::p1::vertices(b, None).unwrap();
+            let rest = all.into_iter().filter(|&w| w != v);
+            rest.map(|w| b.vertex(w).unwrap().tolerance).collect()
+        };
+        let before = others(&b);
+        let grew = cover_ends_inside_vertices(&Kernel::default(), &mut b).unwrap();
+        assert_eq!(others(&b), before);
+        (b.vertex(v).unwrap().tolerance, grew)
+    }
+
+    /// solidcraft#8916: a vertex whose edges end inside its ball past half its tolerance takes
+    /// twice their distance; one whose edges end within that half, outside the ball, or whose
+    /// wider ball would reach a face it does not bound keeps the tolerance it has.
+    #[test]
+    fn a_vertex_covers_the_ends_inside_its_ball() {
+        let (tol, grew) = covered(0.03, 0.05);
+        assert!(grew && (0.06..0.06 * (1.0 + 1e-9)).contains(&tol), "{tol}");
+        assert_eq!(covered(0.02, 0.05), (0.05, false));
+        assert_eq!(covered(0.07, 0.05), (0.05, false));
+        // (the ball of 8 round a point 6 from the far wall)
+        assert_eq!(covered(4.0, 6.0), (6.0, false));
     }
 
     /// solidcraft#35746/#35926: the shell's final gate passes a sound box, names a face whose

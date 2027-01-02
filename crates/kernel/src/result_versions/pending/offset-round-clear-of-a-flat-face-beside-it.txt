@@ -1,0 +1,1 @@
+offset: a round put back after a face moved keeps its size where its rail is clear of the flat face beside it (#14549)

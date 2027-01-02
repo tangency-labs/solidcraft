@@ -11,6 +11,7 @@ use solidcraft_io::{AirfoilFormat, DxfEntity, DxfLayer, Geom2, MAX_AIRFOIL_BYTES
 use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKind, LinkSource, Profile, Sketch};
 
 use super::CommandSpec;
+use super::optional_flag;
 use super::sketch::{Left, edit_solved, ids_of};
 use super::sketch_store;
 use crate::params::{bad, bool_, num, num_any, opt_vec2, str_};
@@ -757,7 +758,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y, at_z]);
         let flatten = num_any(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
         let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
-        let by_layer = bool_(p, "by_layer").unwrap_or(true);
+        let by_layer = optional_flag(p, "by_layer", true, cmd)?;
         let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
         if want_text && !fresh {
             notes.push("`text_sketch` needs a new sketch: the sketch being edited is 3D and holds no text".into());

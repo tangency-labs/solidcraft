@@ -6330,6 +6330,7 @@
   "prefs.plugin_slot_ribbon": "الشريط: {name} (تظهر علامات التبويب غير المعروفة ضمن الإضافات)",
   "prefs.plugin_theme_unavailable": "السمة {name} غير متاحة (إضافتها مُعطّلة أو أُزيلت، أو تعذّرت قراءة ملفها)؛ السمة الافتراضية مُفعّلة.",
   "prefs.plugin_themes": "السمات: {names}",
+  "prefs.plugin_view_listener": "التحديث عند استقرار العرض ({entry})؛ لا يمكنه التعديل أو كتابة الملفات أو بدء المهام",
   "prefs.plugins_advanced_limits": "عرض حدود fuel والذاكرة المتقدمة",
   "prefs.plugins_advanced_limits_tip": "يعرض حدود الوقود والذاكرة المطبّقة على جميع الإضافات. إيقاف: تبقى مطويّة.",
   "prefs.plugins_enabled": "مفعّل",
