@@ -41,7 +41,7 @@ enum Of {
 }
 
 impl Of {
-    const ALL: [Self; 11] = [
+    const ALL: &[Self] = &[
         Self::Process,
         Self::Quality,
         Self::Position,
@@ -247,7 +247,7 @@ impl Form {
             fit: Fit::default(),
             named,
             processes,
-            rows: Of::ALL.map(row).into(),
+            rows: Of::ALL.iter().copied().map(row).collect(),
             hydrogen,
         })
     }

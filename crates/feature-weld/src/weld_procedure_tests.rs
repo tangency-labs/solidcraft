@@ -324,6 +324,19 @@ fn legacy_combined_preheat_is_matched_converted_on_apply_and_removed_on_revision
         Some(WeldTreatment { preheat: None, interpass: Some("max 250 °C".into()), pwht: None, low_hydrogen: false })
     );
 
+    // Ambiguous historical interpass-only string containing ", interpass " is left intact instead of fabricating preheat
+    let ambiguous_wps = kept(WeldProcedure { preheat: None, interpass: Some("250 C, interpass 200 C at root".into()), ..made_up() });
+    let ambiguous_weld = WeldSettings {
+        wps: Some("WPS-017".into()),
+        treatment: Some(WeldTreatment { preheat: Some("interpass 250 C, interpass 200 C at root".into()), ..Default::default() }),
+        ..Default::default()
+    };
+    let revised_ambiguous = ambiguous_wps.replaced_by(WeldProcedure { preheat: None, interpass: None, ..made_up() }, [&ambiguous_weld].into_iter());
+    let mut after_ambiguous = ambiguous_weld.clone();
+    after_ambiguous.wps = None;
+    KeptProcedure::split_legacy_preheat_from(std::slice::from_ref(&revised_ambiguous), std::iter::empty(), &wps2, &mut after_ambiguous);
+    assert_eq!(after_ambiguous.treatment, ambiguous_weld.treatment);
+
     // Case A: when another WPS in the design still has identical temperatures, re-applying a revised WPS that
     // dropped them does NOT split via the sibling WPS — applying clears its own taken_out cleanly
     let sibling = kept(WeldProcedure { number: "WPS-SIB".into(), ..made_up() });

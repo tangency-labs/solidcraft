@@ -466,16 +466,22 @@ impl KeptProcedure {
         weld.treatment = weld.treatment.take().filter(|t| *t != WeldTreatment::default());
     }
 
-    /// Splits a legacy combined `preheat` string recorded in `taken_out["preheat"]` back into its
-    /// pre-heat and interpass parts.
+    /// Splits an unambiguous legacy combined `preheat` string recorded in `taken_out["preheat"]`
+    /// back into its pre-heat and interpass parts. Leaves ambiguous strings (containing both a
+    /// leading `"interpass "` and `", interpass "`, or multiple `", interpass "` delimiters) intact.
     fn parse_legacy_preheat(text: &str) -> Option<(Option<String>, String)> {
-        if let Some((preheat, interpass)) = text.rsplit_once(", interpass ")
+        let sep_count = text.matches(", interpass ").count();
+        if let Some(interpass) = text.strip_prefix("interpass ") {
+            return (sep_count == 0 && !interpass.trim().is_empty()).then(|| (None, interpass.to_owned()));
+        }
+        if sep_count == 1
+            && let Some((preheat, interpass)) = text.split_once(", interpass ")
             && !preheat.trim().is_empty()
             && !interpass.trim().is_empty()
         {
             return Some((Some(preheat.to_owned()), interpass.to_owned()));
         }
-        text.strip_prefix("interpass ").filter(|interpass| !interpass.trim().is_empty()).map(|interpass| (None, interpass.to_owned()))
+        None
     }
 
     /// This copy once `procedure` takes its place, where the design's welds are `welds`. What this one
