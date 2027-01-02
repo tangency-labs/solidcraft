@@ -274,6 +274,23 @@ pub(crate) fn picks(body: &Brep, kind: PickKind, points: &[[f64; 3]], tolerance:
     json!({"kind": kind, "points": points, "tolerance": tolerance, "picked": picked})
 }
 
+/// As [`picks`], for edges the operation picked itself: `indices` in the own list of `body`, one for
+/// each of `points`, traced as [`picks`] traces them, each at its place in the record a replay reads.
+pub(crate) fn resolved_edges(body: &Brep, points: &[[f64; 3]], tolerance: f64, indices: &[usize]) -> Value {
+    let read = current().and_then(|run| run.edges_read(body.id));
+    let picked = match crate::core::picked::places_in_record(body.core(), read, indices) {
+        Ok(places) => places
+            .into_iter()
+            .map(|place| match place {
+                Some(i) => json!({"index": i, "at": []}),
+                None => json!({"miss": "none"}),
+            })
+            .collect(),
+        Err(e) => json!({"error": e.to_string()}),
+    };
+    json!({"kind": "edge", "points": points, "tolerance": tolerance, "picked": picked})
+}
+
 /// A profile, path or section curve as data.
 pub(crate) fn curve(c: &Curve) -> Value {
     match c {
@@ -381,16 +398,21 @@ mod tests {
         );
     }
 
+    /// The square of 10 with its corner at (10, 10) cut off along x + y = 16.
+    fn cut_square() -> Brep {
+        let square = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let lines: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
+        let cut = Curve::Line { start: [12.0, 4.0, 0.0], end: [4.0, 12.0, 0.0] };
+        Brep::planar_faces(&lines).unwrap().trim_by_dropped_curves(&[vec![cut]], &[[3.0, 3.0, 0.0]], 1e-3).unwrap()
+    }
+
     /// A pick at a corner is equally near two edges: the trace names the one that moved, the first in
     /// the face's loop order, not the first in the body's list. A square with a corner cut off lists
     /// the cut's own edge last, though it lies between two others. The edge moves off both its
     /// corners, so neither end recorded for it is left.
     #[test]
     fn a_pull_back_picked_at_a_corner_names_the_edge_moved() {
-        let square = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
-        let lines: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
-        let cut = Curve::Line { start: [12.0, 4.0, 0.0], end: [4.0, 12.0, 0.0] };
-        let sheet = Brep::planar_faces(&lines).unwrap().trim_by_dropped_curves(&[vec![cut]], &[[3.0, 3.0, 0.0]], 1e-3).unwrap();
+        let sheet = cut_square();
         let along = sheet.core().face_loops(&sheet.core().own_order(), 0).unwrap().concat();
         assert_eq!(along.len(), 5);
         assert!(!along.is_sorted(), "the list runs along the loop: {along:?}");
@@ -461,6 +483,75 @@ mod tests {
             let middle: [f64; 3] = std::array::from_fn(|i| (a[i] + b[i]) / 2.0);
             assert!(middle.iter().zip(at).all(|(m, p)| (m - p).abs() < 1e-9), "{op}: edge {index}, {middle:?}");
         }
+    }
+
+    /// Several edges of a flat sheet moved at once are traced as the edges that moved, also where
+    /// a pick at a corner is as near to the edge beside it. A pick of its own takes the same one:
+    /// of two as near, the first in the face's loop order, as the extension picks.
+    #[test]
+    fn extend_flat_sheet_records_the_edges_it_moved() {
+        let at = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [14.0, 6.0, 0.0], [5.0, 12.0, 0.0], [-4.0, 6.0, 0.0]];
+        let side = |i: usize| crate::sweeps::Curve::Line { start: at[i], end: at[(i + 1) % 5] };
+        let sheet = Brep::planar_faces(&[2, 0, 3, 1, 4].map(side)).unwrap();
+        for i in 0..5 {
+            let (a, b) = (at[(i + 2) % 5], at[(i + 3) % 5]);
+            let points = [at[i], [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0]];
+            let run = Run::new();
+            run.within(|| sheet.extend_flat_sheet(&points, 0.01, 1.0)).unwrap().unwrap();
+            let events = run.take();
+            let recorded = events.iter().find_map(|e| match e {
+                Event::Call { op: "extend_flat_sheet", params, .. } => Some(params["edges"].clone()),
+                _ => None,
+            });
+            let moved = crate::core::trim::flat_sheet_edges(sheet.core(), &points, 0.01).unwrap();
+            let places = places(&sheet, &moved);
+            let picked: Vec<Value> = places.iter().map(|i| json!({"index": i, "at": []})).collect();
+            assert_eq!(recorded, Some(json!({"kind": "edge", "points": points, "tolerance": 0.01, "picked": picked})));
+            let again = picks(&sheet, PickKind::NearestEdge, &points, 0.01);
+            let indices: Vec<&Value> = again["picked"].as_array().unwrap().iter().map(|p| &p["index"]).collect();
+            assert_eq!(json!(indices), json!(places));
+        }
+    }
+
+    /// The edges `own` of `sheet`'s own list, each found by its end points in the record the sheet is
+    /// written as: where a replay reads the edges of a trace.
+    fn places(sheet: &Brep, own: &[usize]) -> Vec<usize> {
+        let near = |a: &[f64; 3], b: &[f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+        let lists = sheet.core().adjacency(&sheet.core().own_order()).unwrap();
+        let record = sheet.to_native().unwrap();
+        own.iter()
+            .map(|&e| {
+                let ends = lists.edge_vertices[e].unwrap().map(|v| lists.vertex_points[v]);
+                let is_it = |r: &b::Edge| {
+                    let [p, q] = r.vertices.map(|v| record.vertices[v as usize].point);
+                    (near(&p, &ends[0]) && near(&q, &ends[1])) || (near(&p, &ends[1]) && near(&q, &ends[0]))
+                };
+                record.edges.iter().position(is_it).unwrap()
+            })
+            .collect()
+    }
+
+    /// A square with a corner cut off lists the cut's own edge last, and its record lists its edges in
+    /// another order: two edges moved at once, one of them the cut's, are traced at their places in the
+    /// record, which a replay reads, not in the sheet's own list.
+    #[test]
+    fn edges_moved_together_are_traced_at_their_places_in_the_record() {
+        let sheet = cut_square();
+        let count = sheet.to_native().unwrap().edges.len();
+        let all: Vec<usize> = (0..count).collect();
+        assert_ne!(places(&sheet, &all), all, "the record lists the edges as the sheet does");
+        // the middles of the cut and of a side it ends on
+        let points = [[8.0, 8.0, 0.0], [10.0, 3.0, 0.0]];
+        let run = Run::new();
+        run.within(|| sheet.extend_flat_sheet(&points, 1e-3, 1.0)).unwrap().unwrap();
+        let events = run.take();
+        let traced = events.iter().find_map(|e| match e {
+            Event::Call { op: "extend_flat_sheet", params, .. } => Some(params["edges"]["picked"].clone()),
+            _ => None,
+        });
+        let moved = crate::core::trim::flat_sheet_edges(sheet.core(), &points, 1e-3).unwrap();
+        let want: Vec<Value> = places(&sheet, &moved).iter().map(|i| json!({"index": i, "at": []})).collect();
+        assert_eq!(traced, Some(json!(want)));
     }
 
     /// Two runs traced side by side on two threads keep their own events: each has its own

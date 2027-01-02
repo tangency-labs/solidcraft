@@ -68,6 +68,14 @@ pub(crate) fn picks(body: &Body, read: Option<usize>, kind: PickKind, points: &[
     Ok(out)
 }
 
+/// The edges `indices` of `body`'s own list, which an operation picked itself, as [`picks`] gives an
+/// edge's index (`read` as there): none for one whose place in the record is not known.
+pub(crate) fn places_in_record(body: &Body, read: Option<usize>, indices: &[usize]) -> Result<Vec<Option<usize>>> {
+    let b = ops_on(CALL, &[], || body.copy())?;
+    let recorded = recorded_edges(&b, &b.own_order(), read)?;
+    Ok(indices.iter().map(|&own| recorded.get(own).copied().flatten()).collect())
+}
+
 /// The place of each edge of `b`'s own list in the record a replay has it from. A body read from a
 /// record (of `read` edges) lists its edges as that does; where it has fewer or more (edges shared
 /// again, or healed) the places are not known. Any other is had from the record it is written as,

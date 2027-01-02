@@ -746,6 +746,89 @@ fn a_part_a_configuration_switches_off_leaves_the_bill_of_materials() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #41614: a part made from a body drawn outside it leaves the lists when a row suppresses the
+/// feature that makes the body: the transfer passes with a note instead of failing, the other
+/// bodies it moves are still moved, and the other row, or the saved file, brings the part back.
+#[test]
+fn a_part_made_from_a_switched_off_body_leaves_the_bill_of_materials() {
+    let dir = scratch("switched-off-moved");
+    for command in ["component.from_bodies", "component.move_bodies"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Cover", "name": "Cover box", "operation": "new"}),
+        );
+        if command == "component.from_bodies" {
+            run(&mut s, command, json!({"bodies": ["Base", "Cover"]}));
+        } else {
+            run(&mut s, "component.create", json!({"name": "Base", "activate": false}));
+            run(&mut s, "component.create", json!({"name": "Cover", "activate": false}));
+            run(&mut s, command, json!({"bodies": ["Base"], "component": "Base"}));
+            run(&mut s, command, json!({"bodies": ["Cover"], "component": "Cover"}));
+        }
+        run(&mut s, "config.configure", json!({"features": ["Cover box"]}));
+        run(&mut s, "config.row", json!({"name": "Open", "values": {"suppress:Cover box": true}}));
+        let listed = |s: &mut Session, show: bool| -> Vec<String> {
+            summary(&run(s, "assembly.bom", json!({"show_suppressed_parts": show}))).into_iter().map(|(_, part, _)| part).collect()
+        };
+        let problems = |s: &mut Session| -> Vec<(bool, String)> {
+            s.model.results.iter().flat_map(|r| [r.error.clone().map(|e| (true, e)), r.warning.clone().map(|w| (false, w))]).flatten().collect()
+        };
+
+        run(&mut s, "config.activate", json!({"row": "Open"}));
+        assert_eq!(listed(&mut s, false), ["Base"], "{command}");
+        assert_eq!(listed(&mut s, true), ["Base", "Cover"], "{command}");
+        assert_eq!(problems(&mut s), [(false, "`Cover` is left out: the feature that makes it is suppressed".to_string())], "{command}");
+
+        let path = dir.join("open.sc");
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": path}));
+        assert_eq!(listed(&mut back, false), ["Base"], "{command}");
+
+        run(&mut back, "config.activate", json!({"row": "Default"}));
+        assert_eq!(listed(&mut back, false), ["Base", "Cover"], "{command}");
+        assert_eq!(problems(&mut back), [], "{command}");
+    }
+
+    // Two bodies moved by one feature into one part: the one that is left stays, and so does the part.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Lid", "name": "Lid box", "operation": "new"}),
+    );
+    run(&mut s, "component.create", json!({"name": "Both", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Lid", "Base"], "component": "Both"}));
+    run(&mut s, "timeline.suppress", json!({"features": ["Lid box"], "suppressed": true}));
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), [(String::new(), "Both".to_string(), 1)]);
+    let state = s.model.state();
+    let both = s.doc.find_component("Both").unwrap();
+    assert_eq!(state.bodies.iter().zip(s.doc.model_body_components(&state)).map(|(b, c)| (b.name.as_str(), c)).collect::<Vec<_>>(), [("Base", both)]);
+
+    // The material a cut keeps and a renamed piece of a join are named apart from a feature's own bodies.
+    let slot = json!({"length": 1, "width": 30, "height": 30, "corner": [6, -10, -10], "operation": "cut", "targets": ["Bar"], "name": "Second", "keep_removed": true});
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "targets": ["Bar"], "name": "Second"});
+    for (second, body) in [(slot, "Body1"), (block, "Bar (1)")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Bar"}));
+        run(&mut s, "solid.box", second);
+        run(&mut s, "component.create", json!({"name": "Lug", "activate": false}));
+        run(&mut s, "body.rename", json!({"body": body, "name": "Piece"}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["Piece"], "component": "Lug"}));
+        let parts = |s: &mut Session| summary(&run(s, "assembly.bom", json!({}))).into_iter().map(|(_, part, _)| part).collect::<Vec<_>>();
+        assert!(parts(&mut s).contains(&"Lug".to_string()), "{body}: {:?}", parts(&mut s));
+        run(&mut s, "timeline.suppress", json!({"features": ["Second"], "suppressed": true}));
+        let said: Vec<_> = s.model.results.iter().flat_map(|r| [r.error.clone(), r.warning.clone()]).flatten().collect();
+        assert_eq!(said, ["`Piece` is left out: the feature that makes it is suppressed"], "{body}");
+        assert!(!parts(&mut s).contains(&"Lug".to_string()), "{body}: {:?}", parts(&mut s));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #32620: the linked design's active row switches the pin off in every placement of the link.
 /// A genuinely empty component is still a part, even though neither it nor the pin has a body.
 #[test]
@@ -1718,6 +1801,63 @@ fn rows_name_their_materials_and_with_mass_weigh_one_part() {
     assert_eq!(weights(&frame["children"]), [weight("Block", "Steel", Some(392.5)), weight("Bracket", "Aluminum; Steel", Some(14.33))]);
 }
 
+/// A body without a usable material is weighed at the default density, and a drawing prints no mass for
+/// it. The list keeps its number and names the body, in the words Check Drawing uses (#44557): also with a
+/// material typed for the part, which is text, and with one the design hasn't got. Nothing is said without
+/// masses, about a body left out of the mass, given a mass, or that weighs nothing (a surface), or once
+/// each body has a material. Of many the first three are named.
+#[test]
+fn a_mass_at_the_default_density_names_the_bodies_without_a_material() {
+    let mut s = frame();
+    let warnings = |s: &mut Session, p: Value| run(s, "assembly.bom", p).get("warnings").cloned();
+    let said = |why: &str| {
+        let text = "weighed at the default density, 1.29 g/cm³. A new drawing prints no mass where a body has no material (material.assign).";
+        Some(json!([format!("no usable material on {why}: {text}")]))
+    };
+    for levels in ["flat", "top", "all"] {
+        assert_eq!(warnings(&mut s, json!({"levels": levels, "mass": true})), said("Spacer"), "{levels}");
+        assert_eq!(warnings(&mut s, json!({"levels": levels})), None, "{levels}");
+    }
+    assert_eq!(warnings(&mut s, json!({"component": "Frame", "mass": true})), None, "the spacer is outside the frame");
+
+    run(&mut s, "component.metadata.set", json!({"component": "Spacer", "material": "Example material"}));
+    let typed = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(weights(&typed)[3], weight("Spacer", "Example material", Some(1.29)), "{typed}");
+    assert_eq!(typed.get("warnings").cloned(), said("Spacer"));
+    // The drawing leaves that mass out for the same reason.
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
+    let check = run(&mut s, "drawing.check", json!({})).to_string();
+    assert!(check.contains("a row's mass has no value: no usable material on Spacer\""), "{check}");
+    run(&mut s, "drawing.close", json!({}));
+
+    s.doc_mut().materials.insert("Spacer".into(), "Gone alloy".into());
+    assert_eq!(warnings(&mut s, json!({"mass": true})), said("Spacer (its Gone alloy isn't in the design or has no density)"));
+    s.doc_mut().materials.remove("Spacer");
+    run(&mut s, "body.mass", json!({"body": "Spacer", "include": false}));
+    assert_eq!(warnings(&mut s, json!({"mass": true})), None);
+    run(&mut s, "body.mass", json!({"body": "Spacer", "include": true}));
+    run(&mut s, "body.mass", json!({"body": "Spacer", "mass": 0.25}));
+    let given = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!((grams(&given["rows"][3]), given.get("warnings")), (Some(250.0), None), "{given}");
+    run(&mut s, "body.mass", json!({"body": "Spacer", "mass": null}));
+    assert_eq!(warnings(&mut s, json!({"mass": true})), said("Spacer"));
+    run(&mut s, "material.assign", json!({"bodies": ["Spacer"], "material": "Steel"}));
+    assert_eq!(warnings(&mut s, json!({"mass": true})), None);
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 50], [10, 50]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Sketch1", "curves": ["l1"], "distance": 10}));
+    assert_eq!((s.model.state().bodies.len(), warnings(&mut s, json!({"mass": true}))), (1, None), "an open surface has no mass");
+    for (at, name) in ["A", "B", "C", "D", "E"].into_iter().enumerate() {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [at * 20, 0, 0], "body_name": name, "operation": "new"}));
+    }
+    assert_eq!(warnings(&mut s, json!({"mass": true})), said("A, B, C and 2 more"));
+}
+
 #[test]
 fn a_reference_placement_adds_nothing_to_what_its_assembly_weighs() {
     let mut s = frame();
@@ -2074,8 +2214,9 @@ fn a_perforated_sheet_weighs_without_its_holes() {
 }
 
 /// One pin modelled two ways, as a cylinder and as a revolved rectangle: one part with one mass.
-/// The kernel measures a body on its exact surfaces (`smlib::measure`), and both pins have the same
-/// cylinder and planes, so they measure exactly alike. A pin 0.1% wider is another part.
+/// The kernel measures a body on its exact surfaces (`smlib::measure`), so both have the mass of the
+/// cylinder they are, but for the last digits: their circles run over other parameters (0 to 1, and
+/// 0 to 22), and the sums over them round differently. A pin 0.1% wider is another part.
 #[test]
 fn equal_parts_modelled_apart_have_one_mass() {
     let mut s = Session::default();
@@ -2095,7 +2236,11 @@ fn equal_parts_modelled_apart_have_one_mass() {
         run(s, "component.properties", json!({"component": name}))["total"]["mass_g"].as_f64().unwrap()
     };
     let (cylinder, revolved) = (pin(&mut s, "Pin A", false, 7.0), pin(&mut s, "Pin B", true, 7.0));
-    assert_eq!(cylinder.to_bits(), revolved.to_bits(), "{cylinder} g as a cylinder, {revolved} g revolved");
+    let want = std::f64::consts::PI * 3.5 * 3.5 * 31.0 * s.doc.density("Pin A") / 1000.0;
+    for (what, grams) in [("as a cylinder", cylinder), ("revolved", revolved)] {
+        assert!((grams - want).abs() <= 1e-12 * want, "{grams} g {what}, not {want}");
+    }
+    assert!((cylinder - revolved).abs() <= 1e-14 * want, "{cylinder} g as a cylinder, {revolved} g revolved");
     let r = run(&mut s, "assembly.bom", json!({"mass": true}));
     assert_eq!(r["rows"].as_array().map(Vec::len), Some(1), "{r}");
     assert!(r["rows"][0]["mass_g"].as_f64().is_some(), "one mass for both: {r}");

@@ -10,7 +10,7 @@ pub fn state_in_face_anchor_frame<'a>(doc: &Document, state: &'a ModelState, anc
     // In place, the body is the model's own, display mesh included: a sketch projecting the
     // face's edges meshes it once for the features after it too, rather than a copy.
     let body = state.body_in_frame(raw, &relative)?;
-    let slot = output.bodies.iter_mut().find(|body| body.name == raw.name).ok_or_else(|| DocError::Unknown("anchored body frame".into()))?;
+    let slot = output.bodies.find_mut(|body| body.name == raw.name).ok_or_else(|| DocError::Unknown("anchored body frame".into()))?;
     *slot = body;
     Ok(Cow::Owned(output))
 }

@@ -1,1 +1,0 @@
-offset: a round put back after a face move, whose chain runs on along the thin end of an older round, gets its own radius; it was refused or reduced (#42053)

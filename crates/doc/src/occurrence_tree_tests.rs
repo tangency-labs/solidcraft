@@ -166,6 +166,40 @@ fn a_walk_uses_the_transform_it_is_given() {
     assert_eq!(walked[2], (2, vec![1, 2], mat_mul(&moved, child)));
 }
 
+/// A walk inside a subassembly lists siblings together, then expands the last sibling
+/// first. The same child occurrence can have a different transform in each copy.
+#[test]
+fn a_subtree_keeps_the_path_and_transform_of_each_sibling() {
+    let doc = with(vec![occurrence(10, 2, 1), occurrence(20, 2, 1), occurrence(30, 3, 2), occurrence(40, 4, 2), occurrence(50, 5, 3)]);
+    let tree = OccurrenceTree::new(&doc);
+    let expected: &[&[u64]] = &[&[], &[10], &[20], &[20, 30], &[20, 40], &[20, 30, 50], &[10, 30], &[10, 40], &[10, 30, 50]];
+    let next = std::cell::Cell::new(1);
+    let (walked, complete) = tree.walk_from(1, |path, o| {
+        let i = next.get();
+        assert_eq!(path, expected[i]);
+        next.set(i + 1);
+        if path == [20, 30] { IDENTITY } else { o.transform }
+    });
+    assert!(complete);
+    assert_eq!(next.get(), expected.len());
+    let paths: Vec<_> = walked.iter().map(|(_, path, _)| path.as_slice()).collect();
+    assert_eq!(paths, expected);
+    let local = |i: usize| &doc.occurrences[i].transform;
+    assert_eq!(walked[5].2, mat_mul(local(1), local(4)));
+    assert_eq!(walked[8].2, mat_mul(&mat_mul(local(0), local(2)), local(4)));
+}
+
+#[test]
+fn a_cycle_stops_at_the_depth_limit_and_the_other_sibling_still_expands() {
+    let doc = with(vec![occurrence(10, 2, 1), occurrence(20, 3, 1), occurrence(30, 3, 3), occurrence(40, 4, 2)]);
+    let (walked, complete) = OccurrenceTree::new(&doc).walk_from(1, |_, o| o.transform);
+    assert!(!complete);
+    // The root, two siblings, MAX_PLACEMENT_DEPTH copies inside the cycle, then the other sibling's child.
+    assert_eq!(walked.len(), MAX_PLACEMENT_DEPTH + 4);
+    assert_eq!(walked[walked.len() - 2].1.len(), MAX_PLACEMENT_DEPTH + 1);
+    assert_eq!(walked.last().unwrap().1, [10, 40]);
+}
+
 /// splitmix64, so each run makes the same documents.
 fn next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -258,6 +292,40 @@ fn benchmark_placements_walk() {
             );
         }
     }
+}
+
+#[test]
+fn completeness_matches_the_children_of_every_reached_placement() {
+    for (name, doc) in shapes() {
+        let tree = OccurrenceTree::new(&doc);
+        let walked = doc.placements();
+        let children: usize = walked.iter().map(|(component, ..)| tree.children(*component).len()).sum();
+        assert_eq!(doc.placements_complete(), walked.len() == 1 + children, "{name}");
+    }
+}
+
+#[test]
+fn completeness_depends_on_which_parents_still_have_children() {
+    assert!(assembly(369, 270, 0).placements_complete()); // 100,000 including the root.
+    let mut doc = assembly(250, 399, 0);
+    assert!(doc.placements_complete()); // 100,001, but only leaves are pending.
+    assert!(!assembly(251, 399, 0).placements_complete());
+
+    // There are exactly 100,000 placements before the final parent expands its 399 leaves.
+    let mut exact = assembly(250, 399, 0);
+    exact.occurrences.extend((0..398).map(|i| occurrence(1000 + i, 500, 0)));
+    assert!(exact.placements_complete());
+    exact.occurrences.push(occurrence(1398, 500, 0));
+    assert!(!exact.placements_complete());
+
+    // Visit a small branch first, so the last big group still fits into the walk.
+    let small = doc.occurrences.len();
+    doc.occurrences.push(occurrence(1000, 500, 0));
+    doc.occurrences.push(occurrence(1001, 501, 500));
+    assert!(doc.placements_complete());
+    // The same occurrences in a different order leave the small branch unexpanded.
+    doc.occurrences.swap(0, small);
+    assert!(!doc.placements_complete());
 }
 
 #[test]

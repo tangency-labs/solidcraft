@@ -5503,11 +5503,18 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
 
         // Not upstream (solidcraft#31615): two open edges tangent at a shared end touch there
         // and share no stretch.
+        let start = geometry.edge_start_vertex(edge)?;
+        let end = geometry.edge_other_vertex(edge, start)?;
+        let reach = [start, end].map(|v| {
+            v.and_then(|v| geometry.topology_tolerance(v))
+                .unwrap_or(0.0)
+        });
         super::edge_touch::touches_not_stretches(
             k,
             geometry,
             curve,
             &interval,
+            reach,
             tolerance,
             &mut solutions,
         )?;

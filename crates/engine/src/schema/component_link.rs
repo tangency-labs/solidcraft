@@ -829,10 +829,19 @@ pub struct RenamedParameter {
     pub to: String,
 }
 
-/// `component.links` takes no parameters.
+/// List the linked components, or find the design file one component is made in.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct LinksParams {}
+pub struct LinksParams {
+    /// Only the design file this component, by id or name, is made in. A linked component gives
+    /// its own link. A component that a linked design keeps inside it gives the file of the
+    /// design it is linked to there, at any depth, or of the design that holds it when it is no
+    /// link there; `path` is then relative to this design, and `changed` is null. Any other
+    /// component gives no link. Default: every linked component.
+    #[serde(default, deserialize_with = "component", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentRef")]
+    pub component: Option<ComponentRef>,
+}
 
 /// What `component.links` returns: every linked component and whether its file is there.
 #[derive(Debug, Serialize, JsonSchema)]

@@ -46,7 +46,7 @@ pub(super) struct Asked<'a> {
     /// The picked edge, as its loop runs it.
     pub(super) picked: &'a Use,
     /// The loop's other edges, from the one after the picked edge round to the one before it
-    /// (two or more).
+    /// (two or more; read by [`outline`] alone).
     pub(super) round: &'a [Use],
     /// The moved edge.
     pub(super) moved: &'a Moved,
@@ -64,22 +64,22 @@ pub(super) struct Asked<'a> {
 }
 
 /// A corner of the picked edge.
-struct Corner<'a> {
+pub(super) struct Corner<'a> {
     /// The corner's point.
-    at: Point3,
+    pub(super) at: Point3,
     /// The unit direction the moved edge moves in there.
-    out: Vec3,
+    pub(super) out: Vec3,
     /// The unit direction the neighbour runs on in past the corner.
-    carried: Vec3,
-    neighbour: &'a Use,
+    pub(super) carried: Vec3,
+    pub(super) neighbour: &'a Use,
     /// Whether the neighbour is the edge before the picked one, not the one after.
-    before: bool,
+    pub(super) before: bool,
     /// Whether the neighbour carried on meets the moved edge.
-    met: bool,
+    pub(super) met: bool,
 }
 
 /// What becomes of a corner's neighbour.
-enum Side {
+pub(super) enum Side {
     /// Carried on along its tangent to the new end.
     Carried,
     /// Kept, a straight side joining the corner to the new end.
@@ -91,9 +91,9 @@ enum Side {
 }
 
 /// Where the moved edge ends at a corner.
-struct End {
-    met: Meeting,
-    side: Side,
+pub(super) struct End {
+    pub(super) met: Meeting,
+    pub(super) side: Side,
 }
 
 impl Corner<'_> {
@@ -123,7 +123,7 @@ impl Corner<'_> {
 
 /// The in-plane unit direction to the right of `u` at its start (`at_end` false) or end, seen
 /// from `normal`: the way the picked edge moves there.
-fn out_at(k: &Kernel, u: &Use, at_end: bool, normal: Vec3) -> Result<Vec3> {
+pub(super) fn out_at(k: &Kernel, u: &Use, at_end: bool, normal: Vec3) -> Result<Vec3> {
     u.direction(k, at_end)?
         .cross(normal)
         .unitize()
@@ -154,7 +154,13 @@ fn arc_of(k: &Kernel, c: &Curve, tol: f64) -> Result<Option<(Point3, f64)>> {
 /// ([`turns_within`]). An edge taken for straight ([`is_straight`]) never does: it moves as the line
 /// between its ends, not as an offset of its curve, so how it bends within `tol` of that line moves
 /// nothing.
-fn folds(k: &Kernel, picked: &Use, normal: Vec3, distance: f64, tol: f64) -> Result<bool> {
+pub(super) fn folds(
+    k: &Kernel,
+    picked: &Use,
+    normal: Vec3,
+    distance: f64,
+    tol: f64,
+) -> Result<bool> {
     if is_straight(&picked.curve, tol)? {
         return Ok(false);
     }
@@ -218,7 +224,7 @@ fn meets(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<Option<Meeting
 }
 
 /// Where the moved edge ends at corner `c` (module docs).
-fn ended(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<End> {
+pub(super) fn ended(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<End> {
     let tol = asked.tol;
     let flat = det::sin(k.tolerances.ang_tol_rad());
     let lean = c.carried.dot(c.out);
@@ -375,7 +381,7 @@ fn joined(k: &Kernel, c: &Corner<'_>, end: &End, tol: f64) -> Result<Vec<(NewCur
 /// the intersector, to a thousandth, can also meet them beside the corner. Two that do
 /// not adjoin cross where they come within the tolerance of each other ([`held`]).
 /// ([`super::curved`]'s own check counts any point but the corner.)
-fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
+pub(super) fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
     let n = curves.len();
     for (i, (a, new)) in curves.iter().enumerate() {
         if !new {

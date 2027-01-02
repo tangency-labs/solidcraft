@@ -67,6 +67,7 @@ const MAX_LEFT_OUT_ROUNDS: usize = 8;
 const MAX_NAMED_FACES: usize = 64;
 
 use geometry::R;
+pub use geometry::restate_stretched_ellipses;
 pub use write::WriteError;
 pub use write::Written;
 pub use write::write_body;
@@ -1033,6 +1034,19 @@ impl<'a> Builder<'_, 'a, '_> {
                         self.asm.add_edge(origin, curve, interval, ends)
                     }),
                     (
+                        geometry::Carrier::Stretched {
+                            frame,
+                            radii,
+                            ahead,
+                        },
+                        Some(interval),
+                    ) => self.asm.add_edge(
+                        origin,
+                        solidcore_record::brep::Curve::Ellipse { frame, radii },
+                        interval.map(|t| t - ahead),
+                        ends,
+                    ),
+                    (
                         geometry::Carrier::Parabola {
                             vertex,
                             axis,
@@ -1064,6 +1078,13 @@ impl<'a> Builder<'_, 'a, '_> {
                     // where its vertices lie on its curve.
                     (geometry::Carrier::Curve { curve, .. }, None) => {
                         self.asm.add_edge_on(origin, curve, ends)
+                    }
+                    (geometry::Carrier::Stretched { frame, radii, .. }, None) => {
+                        self.asm.add_edge_on(
+                            origin,
+                            solidcore_record::brep::Curve::Ellipse { frame, radii },
+                            ends,
+                        )
                     }
                     (_, None) => Err(
                         "not supported yet: a parabola or hyperbola edge without a parameter range"

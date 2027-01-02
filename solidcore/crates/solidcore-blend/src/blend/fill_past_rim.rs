@@ -32,7 +32,13 @@
 //! 3. chamfers the edges on that body: the walls go on past where the chamfer reaches, and it
 //!    builds as on unbounded walls;
 //! 4. keeps, of what the chamfer adds, what lies inside the outside surface, and joins it to
-//!    the body.
+//!    the body. Where a hole touches the floor's outer boundary, the boundary walk is
+//!    split at its repeated topological vertex first. Its simple outside is used to
+//!    carry the walls on, with the holes closed. After joining the fill, each hole's
+//!    column less the original body is cut away. The backing in the original body
+//!    keeps that cut manifold, whereas the fill cut by the hole on its own can have
+//!    two lobes touching along a line. Limits at unpicked continuations preserve a
+//!    selection of only one side of the touching vertex.
 //!
 //! The walls' ruling, the floor and the outside surface are read from the surfaces' kinds,
 //! exact, or, for a B-spline surface, from the plane or cylinder it is within its face's
@@ -40,8 +46,11 @@
 //! rational B-splines that are cylinders), and compared at [`SQUARE`]; the profile's ends are
 //! the floor's vertices seen along the direction, put on the walls' traces.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::blend::straight_wedge::{flat_wedge, StraightWedge};
 use crate::math::det;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
@@ -49,7 +58,7 @@ use crate::surface::implicit::Implicit;
 use crate::surface::recognise::analytic_of;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, vertex, EdgeId, FaceId};
+use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
 
 const OP: &str = "blend::fill_past_rim::plan";
@@ -220,8 +229,17 @@ pub struct FillPastRim {
     /// `x` × `y` the direction.
     pub frame: [Vec3; 3],
     /// The floor's outline seen along the direction, in the frame: the outer loop
-    /// counter-clockwise first, then the holes clockwise.
+    /// counter-clockwise first, then the holes clockwise. When the boundary is pinched,
+    /// the holes are held in `openings` instead, and this is its simple outside alone.
     pub profile: Vec<Vec<Piece>>,
+    /// Holes touching the outer boundary, and the other holes of that floor, excluding
+    /// post footprints whose sides rise above it. They are closed while the walls are
+    /// carried on and reopened only after joining the fill.
+    pub openings: Vec<Vec<Piece>>,
+    /// Alternative keep regions for the added material, each the intersection of its
+    /// bounds. A picked span stops at a touching hole where its continuation was not picked.
+    /// Empty means no additional clipping.
+    pub keeps: Vec<Vec<Bound>>,
     /// The column's extent along the direction from the frame's origin, across the box.
     pub levels: [f64; 2],
     /// The box: the edges' box grown each way by four times the reach, and a margin.
@@ -603,24 +621,84 @@ fn piece(
     }
 }
 
+/// A directed boundary piece, retaining the topological endpoints: coincident projections
+/// of different vertices are not a reason to split a boundary walk.
+#[derive(Clone, Copy)]
+struct ProfileEdge {
+    piece: Piece,
+    vertices: [VertexId; 2],
+    // The adjacent side enters the material below the floor, rather than a post above it.
+    below: bool,
+}
+
+impl ProfileEdge {
+    fn ends(&self) -> ([f64; 2], [f64; 2]) {
+        self.piece.ends()
+    }
+
+    fn reversed(self) -> Self {
+        let [a, b] = self.vertices;
+        Self {
+            piece: self.piece.reversed(),
+            vertices: [b, a],
+            below: self.below,
+        }
+    }
+}
+
+struct FloorProfile {
+    loops: Vec<Vec<Piece>>,
+    cycles: Option<Vec<ProfileCycle>>,
+    pinches: BTreeSet<VertexId>,
+}
+
+/// One simple cycle of the floor walk, with its material-side classification intact.
+struct ProfileCycle {
+    pieces: Vec<Piece>,
+    below: bool,
+}
+
+/// Whether the side beside `floor` leaves their common edge below the floor. Use the
+/// inward conormal of the side, not its outward normal or its surface kind: a leaning
+/// or undercut side can have either sign of normal along the construction's direction.
+/// The floor's outward normal makes this independent of the frame, including reflection.
+fn side_below_floor(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    floor: FaceId,
+    side: FaceId,
+) -> Result<bool> {
+    let Some(uf) = edge::edgeuse_of_face(b, e, Some(floor))? else {
+        return Ok(false);
+    };
+    let Some(us) = edge::edgeuse_of_face(b, e, Some(side))? else {
+        return Ok(false);
+    };
+    let t = b.edge(e)?.interval.evaluate(0.5);
+    let (_, normal) = outward(k, b, uf, t)?;
+    let into_side = evaluate_binormal(k, b, us, t, false, &BinormalOptions::default())?.binormal;
+    Ok(into_side.dot(normal) < 0.0)
+}
+
 /// The floor's loops seen along the frame's normal, each chained end to end (a piece turned
 /// round where its start is not the last one's end), the outer one (the largest) first and
 /// counter-clockwise, the holes clockwise. `None` where a loop does not close within `tol`, a
 /// face beside the floor's boundary is not ruled along the direction, or the outer loop is not
 /// the largest.
-pub(crate) fn floor_profile(
+fn floor_profile(
     k: &Kernel,
     b: &mut Brep,
     floor: FaceId,
     frame: &[Vec3; 3],
     tol: f64,
-) -> Result<Option<Vec<Vec<Piece>>>> {
+) -> Result<Option<FloorProfile>> {
     let d = frame[1].cross(frame[2]);
     // each loop's pieces as its edges give them, and the largest allowance among them
-    let mut found: Vec<Vec<Piece>> = Vec::new();
+    let mut found: Vec<Vec<ProfileEdge>> = Vec::new();
     let mut fit = tol;
     for lp in crate::topology::face::p2::loops(b, floor, false, None)? {
-        let mut pieces: Vec<Piece> = Vec::new();
+        let mut pieces: Vec<ProfileEdge> = Vec::new();
         for e in crate::topology::face::p4::edges(b, floor, None, true, Some(&[lp]))? {
             let beside = edge::faces(b, e, None)?;
             let Some(&w) = beside.iter().find(|f| **f != floor) else {
@@ -636,7 +714,15 @@ pub(crate) fn floor_profile(
                 return Ok(None);
             };
             fit = fit.max(allow);
-            pieces.push(p);
+            let (Some(start), Some(end)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?)
+            else {
+                return Ok(None);
+            };
+            pieces.push(ProfileEdge {
+                piece: p,
+                vertices: [start, end],
+                below: side_below_floor(k, b, e, floor, w)?,
+            });
         }
         found.push(pieces);
     }
@@ -644,8 +730,10 @@ pub(crate) fn floor_profile(
     let reach = 2.0 * fit;
     let near = |p: [f64; 2], q: [f64; 2]| det::hypot(p[0] - q[0], p[1] - q[1]) <= reach;
     let mut loops: Vec<(f64, Vec<Piece>)> = Vec::new();
+    let mut cycles = Some(Vec::new());
+    let mut pinches = BTreeSet::new();
     for given in found {
-        let mut pieces: Vec<Piece> = Vec::new();
+        let mut pieces: Vec<ProfileEdge> = Vec::new();
         for mut p in given {
             if let Some(last) = pieces.last() {
                 let end = last.ends().1;
@@ -675,10 +763,26 @@ pub(crate) fn floor_profile(
         if !near(first.ends().0, last.ends().1) {
             return Ok(None);
         }
+        let mut visits = BTreeSet::new();
+        for p in &pieces {
+            let [start, _] = p.vertices;
+            if !visits.insert(start) {
+                pinches.insert(start);
+            }
+        }
+        cycles = cycles.zip(profile_cycles(&pieces)).map(|(mut all, next)| {
+            all.extend(next);
+            all
+        });
+        let pieces: Vec<_> = pieces.into_iter().map(|p| p.piece).collect();
         let area: f64 = 0.5 * pieces.iter().map(Piece::twice_area).sum::<f64>();
         loops.push((area, pieces));
     }
-    Ok(oriented_loops(&loops))
+    Ok(oriented_loops(&loops).map(|loops| FloorProfile {
+        loops,
+        cycles,
+        pinches,
+    }))
 }
 
 /// The loops (each with its signed area) the outer one (the largest) first and
@@ -772,6 +876,141 @@ pub(crate) fn faces_profile(
         loops.push((area, pieces));
     }
     Ok(oriented_loops(&loops))
+}
+
+/// Split a directed boundary walk only at a repeated topological vertex. Each of
+/// the n input pieces is pushed once and popped once. The ordered map costs O(n log n)
+/// comparisons and O(n) memory; no geometric search or tolerance change is involved.
+fn profile_cycles(profile: &[ProfileEdge]) -> Option<Vec<ProfileCycle>> {
+    let mut cycles = Vec::new();
+    let mut path: Vec<ProfileEdge> = Vec::new();
+    let mut starts = BTreeMap::new();
+    let mut previous_end = None;
+    for &piece in profile {
+        let [start, end] = piece.vertices;
+        if previous_end.is_some_and(|v| v != start) || starts.insert(start, path.len()).is_some() {
+            return None;
+        }
+        previous_end = Some(end);
+        path.push(piece);
+        if let Some(&i) = starts.get(&end) {
+            let mut cycle = Vec::new();
+            let mut below = false;
+            // Each pop removes an input piece, so all these loops together take n pops.
+            while path.len() > i {
+                let p = path.pop()?;
+                let [start, _] = p.vertices;
+                starts.remove(&start);
+                cycle.push(p.piece);
+                below |= p.below;
+            }
+            cycle.reverse();
+            cycles.push(ProfileCycle {
+                pieces: cycle,
+                below,
+            });
+        }
+    }
+    path.is_empty().then_some(cycles)
+}
+
+/// The closed outline `cycle` with each run of lines that go on straight into one another
+/// (every inner end within `tol` of the whole) as one line, also across its start.
+fn joined_lines(cycle: Vec<Piece>, tol: f64) -> Vec<Piece> {
+    // A line with the ends inside it, which every longer line is measured against again.
+    type Run = (Piece, Vec<[f64; 2]>);
+    let whole = |(p, inner): &Run, (q, more): &Run| -> Option<Run> {
+        let (Piece::Line { a, b }, Piece::Line { b: c, .. }) = (*p, *q) else {
+            return None;
+        };
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        let w = [c[0] - a[0], c[1] - a[1]];
+        let room = tol * det::hypot(w[0], w[1]);
+        let inner: Vec<_> = inner.iter().chain([&b]).chain(more).copied().collect();
+        (u[0] * v[0] + u[1] * v[1] > 0.0
+            && inner
+                .iter()
+                .all(|x| (w[0] * (x[1] - a[1]) - w[1] * (x[0] - a[0])).abs() <= room))
+        .then_some((Piece::Line { a, b: c }, inner))
+    };
+    let mut joined: Vec<Run> = Vec::new();
+    for piece in cycle {
+        let next = (piece, Vec::new());
+        match joined.last_mut() {
+            Some(last) => match whole(last, &next) {
+                Some(line) => *last = line,
+                None => joined.push(next),
+            },
+            None => joined.push(next),
+        }
+    }
+    if joined.len() > 1 {
+        let across = joined
+            .last()
+            .zip(joined.first())
+            .and_then(|(p, q)| whole(p, q));
+        if let (Some(line), Some(first)) = (across, joined.first_mut()) {
+            *first = line;
+            joined.pop();
+        }
+    }
+    joined.into_iter().map(|(piece, _)| piece).collect()
+}
+
+/// Limits at the pinches for a straight chain between the same two planes. Joining the
+/// hole temporarily removes the vertices delimiting the picked spans. Limit each span
+/// at every pinch, including a pinch shared by two picks; the union of those intervals
+/// keeps a whole picked run without extending it past its far end.
+/// Each of the 2e ends looks up its vertex in the ordered pinch set: O(e log n),
+/// with e picks and at most n pinches (the floor's boundary-vertex count).
+#[allow(clippy::too_many_arguments)]
+fn pinch_keeps(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    pinches: &BTreeSet<VertexId>,
+    tol: f64,
+    bounds: [Point3; 2],
+) -> Result<Option<Vec<Vec<Bound>>>> {
+    let mut wedges: Vec<StraightWedge> = Vec::new();
+    for &e in edges {
+        let Some(w) = flat_wedge(k, b, e, tol)? else {
+            return Ok(None);
+        };
+        if let Some(first) = wedges.first() {
+            if !w.faces.iter().all(|f| first.faces.contains(f))
+                || w.along.cross(first.along).length() > SQUARE
+            {
+                return Ok(None);
+            }
+        }
+        wedges.push(w);
+    }
+    let [lo, hi] = bounds;
+    let diag = (hi - lo).length();
+    let mut keeps = Vec::new();
+    for w in &wedges {
+        let mut limits = Vec::new();
+        let [start, end] = w.vertices;
+        for (v, p, into) in [(start, w.start, w.along), (end, w.end, -w.along)] {
+            if !pinches.contains(&v) {
+                continue;
+            }
+            limits.push(
+                Outside::Plane {
+                    origin: p,
+                    normal: -into,
+                }
+                .bound(lo, hi, diag)?,
+            );
+        }
+        // One unrestricted alternative covers the whole fill.
+        if limits.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        keeps.push(limits);
+    }
+    Ok(Some(keeps))
 }
 
 /// Where a concave chamfer of the edges `edges`, reaching `reach` from them, fills past its
@@ -915,7 +1154,7 @@ fn plan_with_floor(
         return Ok(None);
     };
     let frame = frame_square_to(origin, direction)?;
-    let Some(profile) = floor_profile(k, b, floor, &frame, tol)? else {
+    let Some(data) = floor_profile(k, b, floor, &frame, tol)? else {
         return Ok(None);
     };
     for e in crate::topology::face::p4::edges(b, floor, None, false, None)? {
@@ -936,10 +1175,16 @@ fn plan_with_floor(
         let p = evaluate_binormal(k, b, uo, t, false, &opts)?.point;
         let plane = implicit_of(k, b, o)?.and_then(|a| Outside::of(a, p, n));
         if let Some(end @ Outside::Plane { normal, .. }) = plane {
+            // A planar post side is not an end of the floor, even when its half-space
+            // contains the entire picked chain. Use the same material-side test as for
+            // openings; otherwise a square post's far side clips the fill beyond it.
+            if !side_below_floor(k, b, e, floor, o)? {
+                continue;
+            }
             let behind = |depth: f64| depth >= -1e3 * tol;
             let across = [normal.dot(frame[1]), normal.dot(frame[2])];
             let whole_floor = || {
-                let mut pieces = profile.iter().flatten();
+                let mut pieces = data.loops.iter().flatten();
                 pieces.all(|p| behind(end.depth(origin) - p.furthest(across)))
             };
             if points.iter().all(|q| behind(end.depth(*q)))
@@ -977,6 +1222,58 @@ fn plan_with_floor(
     let pad = Vec3::new(grow, grow, grow);
     let (lo, hi) = (lo - pad, hi + pad);
     let diag = (hi - lo).length();
+    let mut profile = data.loops;
+    let (openings, keeps) = if data.pinches.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        // As in floor_profile, the largest cycle is the outside. Classify the inner
+        // cycles by their sides before treating them as holes.
+        // A whole-circle edge has no endpoint direction; orient each recovered loop
+        // with the same area rule as ordinary inner loops, rather than its seam's sense.
+        let Some(cycles) = data.cycles else {
+            return Ok(None);
+        };
+        let outer = cycles
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                let area =
+                    |c: &ProfileCycle| c.pieces.iter().map(Piece::twice_area).sum::<f64>().abs();
+                area(a).total_cmp(&area(b))
+            })
+            .map(|(i, _)| i);
+        // An inner floor loop can be a post's foot. Only cycles with material below
+        // the floor bound a hole to reopen. A hole with a post on its rim still has
+        // downward sides; do not infer the whole cycle's kind from its first edge.
+        let areas: Vec<_> = cycles
+            .into_iter()
+            .enumerate()
+            .filter(|(i, cycle)| Some(*i) == outer || cycle.below)
+            .map(|(_, cycle)| {
+                (
+                    cycle.pieces.iter().map(Piece::twice_area).sum::<f64>(),
+                    cycle.pieces,
+                )
+            })
+            .collect();
+        let Some(loops) = oriented_loops(&areas) else {
+            return Ok(None);
+        };
+        let mut loops = loops.into_iter();
+        let Some(outer) = loops.next() else {
+            return Ok(None);
+        };
+        let holes = loops
+            .map(|cycle| cycle.iter().rev().map(Piece::reversed).collect())
+            .collect();
+        let Some(keeps) = pinch_keeps(k, b, edges, &data.pinches, tol, [lo, hi])? else {
+            return Ok(None);
+        };
+        // The wall runs on past the touching holes as one line, so that it is carried on as
+        // one face and the chamfer runs along one edge.
+        profile = vec![joined_lines(outer, tol)];
+        (holes, keeps)
+    };
     // the column across the box: the box's corners' levels along the direction
     let mut levels = [f64::INFINITY, f64::NEG_INFINITY];
     for i in 0..8 {
@@ -996,6 +1293,8 @@ fn plan_with_floor(
         direction,
         frame,
         profile,
+        openings,
+        keeps,
         levels: [levels[0] - margin, levels[1] + margin],
         bounds: [lo, hi],
         inside: surface.bound(lo, hi, diag)?,
@@ -1007,13 +1306,36 @@ fn plan_with_floor(
     }))
 }
 
+/// Whether the walls' remaining neighbours are ruled along the construction's direction.
+/// The floor and outside cap are transverse; the side faces must carry on with the walls.
+/// This distinguishes two possible floors without depending on where an edge's seam puts
+/// its midpoint. A hole through a planar wall, for example, has a cylindrical neighbour
+/// whose axis crosses that direction, even when neither arc's midpoint looks like a rim.
+fn has_ruled_wall_sides(k: &Kernel, b: &Brep, plan: &FillPastRim) -> Result<bool> {
+    for &wall in &plan.walls {
+        for e in crate::topology::face::p4::edges(b, wall, None, false, None)? {
+            for face in edge::faces(b, e, None)? {
+                if face == plan.floor || plan.walls.contains(&face) || plan.outside.contains(&face)
+                {
+                    continue;
+                }
+                if !exact_ruling(k, b, face)?.is_some_and(|r| r.holds(plan.direction)) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Where a concave chamfer of the chain `edges`, reaching `reach` from them (its larger
 /// distance), fills past its walls' rims, and the solids that build it (the module docs).
 /// `None` where the construction does not apply: an edge not concave or not between two
 /// faces; no face, or two, that every edge has (a lone edge whose two faces both qualify is
-/// taken only where one of them gives a plan); a face beside the floor's boundary that is not a
-/// plane or a cylinder ruled along the walls' direction; faces across the walls' rims not on
-/// one plane or one cylinder holding the material, or a wall that leans more than 60 degrees
+/// taken where only one gives a plan, or only one plan has ruled wall sides); a face beside
+/// the floor's boundary that is not a plane or a cylinder ruled along the walls' direction;
+/// faces across the walls' rims not on one plane or one cylinder holding the material, or a
+/// wall that leans more than 60 degrees
 /// from square to it ([`RISE`]); an edge not below it; a floor that is not a plane or a
 /// cylinder holding the material, facing out up the direction within [`RISE`] at every edge.
 ///
@@ -1059,6 +1381,18 @@ pub fn plan(k: &Kernel, b: &mut Brep, edges: &[EdgeId], reach: f64) -> Result<Op
             let second = plan_with_floor(k, b, edges, *c, reach, tol, size)?;
             Ok(match (first, second) {
                 (Some(p), None) | (None, Some(p)) => Some(p),
+                (Some(p), Some(q)) => {
+                    // A midpoint can miss a wall's hole, admitting the swapped floor as well.
+                    // Use the complete adjacency and exact surface kinds to resolve that
+                    // ambiguity. A sole plan keeps its existing construction.
+                    let p_sides = has_ruled_wall_sides(k, b, &p)?;
+                    let q_sides = has_ruled_wall_sides(k, b, &q)?;
+                    match (p_sides, q_sides) {
+                        (true, false) => Some(p),
+                        (false, true) => Some(q),
+                        _ => None,
+                    }
+                }
                 _ => None,
             })
         }
@@ -1069,6 +1403,107 @@ pub fn plan(k: &Kernel, b: &mut Brep, edges: &[EdgeId], reach: f64) -> Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A square of area 36 with a triangular hole of area 2 touching its left
+    /// edge. The boundary visits vertex 4 twice; the two cycles must keep all
+    /// eight segments and signed area 36 - 2, whatever segment starts the walk.
+    #[test]
+    fn a_touching_hole_is_a_cycle_of_the_floor_walk() {
+        let points = [
+            [0.0, 0.0],
+            [6.0, 0.0],
+            [6.0, 6.0],
+            [0.0, 6.0],
+            [0.0, 3.0],
+            [2.0, 4.0],
+            [2.0, 2.0],
+        ];
+        let walk = [0, 1, 2, 3, 4, 5, 6, 4, 0];
+        let pieces: Vec<_> = walk
+            .windows(2)
+            .map(|v| ProfileEdge {
+                piece: Piece::Line {
+                    a: points[v[0]],
+                    b: points[v[1]],
+                },
+                vertices: [
+                    VertexId::from_index(v[0] as u32),
+                    VertexId::from_index(v[1] as u32),
+                ],
+                below: true,
+            })
+            .collect();
+        for offset in 0..pieces.len() {
+            let mut given = pieces.clone();
+            given.rotate_left(offset);
+            let cycles = profile_cycles(&given).unwrap();
+            assert_eq!(cycles.len(), 2);
+            assert_eq!(
+                cycles.iter().map(|c| c.pieces.len()).sum::<usize>(),
+                pieces.len()
+            );
+            let mut areas: Vec<_> = cycles
+                .iter()
+                .map(|c| 0.5 * c.pieces.iter().map(Piece::twice_area).sum::<f64>())
+                .collect();
+            areas.sort_by(f64::total_cmp);
+            assert_eq!(areas, vec![-2.0, 36.0]);
+        }
+        // An open topological walk is never silently truncated into some cycles.
+        assert!(profile_cycles(&pieces[..7]).is_none());
+    }
+
+    /// A 6 x 4 rectangle whose bottom is cut at x = 2 and 5, started in the middle of that
+    /// side: four lines, the corners kept and the area 24.
+    #[test]
+    fn a_side_cut_by_touching_holes_is_one_line_again() {
+        let points = [
+            [2.0, 0.0],
+            [5.0, 0.0],
+            [6.0, 0.0],
+            [6.0, 4.0],
+            [0.0, 4.0],
+            [0.0, 0.0],
+        ];
+        let cycle: Vec<_> = (0..points.len())
+            .map(|i| Piece::Line {
+                a: points[i],
+                b: points[(i + 1) % points.len()],
+            })
+            .collect();
+        let joined = joined_lines(cycle, 1e-9);
+        assert_eq!(joined.len(), 4);
+        assert_eq!(joined.iter().map(Piece::twice_area).sum::<f64>(), 48.0);
+        assert_eq!(joined[0].ends(), ([0.0, 0.0], [6.0, 0.0]));
+    }
+
+    /// A side of three lines that bends a little at each cut, with 0.01 to stay within. The
+    /// whole side from (0, 0) to (30, -0.0126) passes (10, 0.009) at 0.009 + 0.0126/3 = 0.0132,
+    /// although it passes (20, 0) at 0.0084: the third line stays apart, also when the outline
+    /// starts inside the side. Ending at (30, 0) every cut is within 0.009, and it is one line.
+    #[test]
+    fn a_side_is_joined_only_while_every_cut_stays_within_the_tolerance() {
+        for (end, lines) in [(-0.0126, 5), (0.0, 4)] {
+            let points = [
+                [0.0, 0.0],
+                [10.0, 0.009],
+                [20.0, 0.0],
+                [30.0, end],
+                [30.0, 10.0],
+                [0.0, 10.0],
+            ];
+            for start in 0..points.len() {
+                let cycle = (0..points.len())
+                    .map(|i| Piece::Line {
+                        a: points[(start + i) % points.len()],
+                        b: points[(start + i + 1) % points.len()],
+                    })
+                    .collect();
+                let joined = joined_lines(cycle, 0.01);
+                assert_eq!(joined.len(), lines, "end {end}, start {start}");
+            }
+        }
+    }
 
     #[test]
     fn an_arc_reaches_past_its_sample_points() {

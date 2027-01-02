@@ -489,8 +489,8 @@ pub fn validate_pointers(
 }
 
 /// [`validate_pointers`], also saying whether the geometric vertex exclusion (Test #82 for a
-/// vertex at or past the ratio) failed. With a report array that failure is only a report and
-/// the status stays success; `AssertValid` needs it to agree with the reports it carries.
+/// vertex at or past the ratio) or any earlier check failed. A completed walk can still
+/// report failures. `AssertValid` needs that answer even without a report array.
 ///
 /// Not upstream (#21105): `repair_ends` straightens an edge curve or UV trim end that turns
 /// back on itself, as upstream's `ValidatePointers` does (`N_CrvIsNotReversed` with
@@ -1015,13 +1015,11 @@ pub(crate) fn validate_pointers_traced(
             )?;
         }
     }
-    let exclusion_failed = r.failed;
-    r.failed |= !topology_intact;
     // Without a report array the status is the caller's only refusal signal.
-    if exclusion_failed && r.array.is_none() {
+    if r.failed && r.array.is_none() {
         return Ok((PointerCheck::Failed, true));
     }
-    Ok((PointerCheck::Passed, exclusion_failed))
+    Ok((PointerCheck::Passed, !topology_intact || r.failed))
 }
 
 fn check_edges(

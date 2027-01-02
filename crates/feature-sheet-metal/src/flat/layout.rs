@@ -1527,13 +1527,15 @@ fn add_zone(
     };
     let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Taper | Relief::Lean { .. } | Relief::Tear { .. });
     // A panel that runs on past an end by less than the bend relief's width keeps none of it in
-    // its band: left, it would lie against the zone's end, face on face.
+    // its band: left, it would lie against the zone's end, face on face. Only what a relief left
+    // stays, where a cut took the panel beyond it and the relief with it: the bend keeps that.
     let narrow = |r: &Relief, run_on: f64| match *r {
         Relief::Slot { width, .. } | Relief::Obround { width, .. } => width > 0.0 && run_on < width + EDGE_TOL,
         _ => false,
     };
     for (side_no, (panel, place, (u0, u1), line, depth, tail)) in bands.into_iter().enumerate() {
         let keeps = bend.keeps_overhang.get(side_no).copied().unwrap_or_default();
+        let goes = |end: usize, r: &Relief, run_on: f64| narrow(r, run_on) && !keeps.get(end).copied().unwrap_or_default();
         // The band's ends run on past the panel wherever nothing of the panel lies beyond them
         // in the band: always for a trimmed tail, which goes the same way, and for a kept one
         // where the panel ends with the zone. Either way the cut is the same, and an end left
@@ -1592,6 +1594,43 @@ fn add_zone(
                 || overhang(w, u, out_dir, slot_depth).strip
                 || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
+        let (other, beyond) = if depth > 0.0 { (joint.b.panel, far_line) } else { (joint.a.panel, near_line) };
+        let other_anchor = if depth > 0.0 { &joint.b } else { &joint.a };
+        let (over, over_ends) = if depth > 0.0 { (placed.1, far) } else { (placed.0, near) };
+        // How far across the joint a relief slot `w` wide runs: past the band, and beside the
+        // whole of the other panel. That one's anchor lies its setback back across the zone from
+        // its tangent line.
+        let slot_end = |across: f64, w: f64| {
+            let past = beyond + sign * (across - setback + w);
+            if depth > 0.0 { (line + depth).max(past) } else { (line + depth).min(past) }
+        };
+        // The whole band's extent bridges gaps between strips. Ask within this end's own slot, as
+        // far as it runs, so a distant strip cannot turn a tangent-line edge into material inside
+        // the band. With no width, ask just beside the end for the warning.
+        let local = |r: &Relief, u: f64, out_dir: f64| {
+            let w = match *r {
+                Relief::Slot { width, .. } | Relief::Obround { width, .. } | Relief::Lean { width, .. } => width.max(0.0),
+                _ => return true,
+            };
+            let u_over = if out_dir < 0.0 { over_ends.0 } else { over_ends.1 };
+            let slanted = side_end(sheet, other, over, frame, (u_over, beyond), sign).is_some_and(|(u_end, _)| (u_end - u_over).abs() > EDGE_TOL);
+            if slanted || (u_over - u).abs() > EDGE_TOL {
+                // The slot may follow a slanted side: its cut stays.
+                return true;
+            }
+            let Ok(across) = panel_across(sheet, other, other_anchor) else { return true };
+            let (end, l1) = (u + out_dir * if w > 0.0 { w } else { REACH_TOL }, slot_end(across, w));
+            let slot = Loop2::polygon(&[frame.at(u, line), frame.at(end, line), frame.at(end, l1), frame.at(u, l1)]).ccw();
+            // An overlap that is not decided keeps the cut too.
+            solidcraft_kernel::regions_overlap(&region_place.region(region), &Region2 { outer: slot, holes: Vec::new() }, EDGE_TOL) != Some(false)
+                // Keep the existing cut in a deeper gap: the inward part of the slot can still
+                // remove material there. Only an edge along the whole footprint is exempt.
+                || super::segment_in_region(
+                    region,
+                    region_place.inverse().point(frame.at(u + out_dir * EDGE_TOL, line - sign * 2.0 * EDGE_TOL)),
+                    region_place.inverse().point(frame.at(end - out_dir * EDGE_TOL, line - sign * 2.0 * EDGE_TOL)),
+                ) != Some(true)
+        };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
         // whatever of the panel lies on beyond a gap (a notch in the edge) keeps its band.
@@ -1612,8 +1651,38 @@ fn add_zone(
         };
         let sides = (side(&bend.relief.0, u0, -1.0), side(&bend.relief.1, u1, 1.0));
         if let (Tail::Keep, Some((lo, hi))) = (tail, extent) {
+            for (end, relief, run_on) in [(0, &bend.relief.0, u0 - lo), (1, &bend.relief.1, hi - u1)] {
+                if run_on > EDGE_TOL && narrow(relief, run_on) {
+                    out.narrow.push((j, side_no, end));
+                }
+            }
+            for (end_no, relief, u, end, run_on) in [(0, &bend.relief.0, u0, lo, u0 - lo), (1, &bend.relief.1, u1, hi, hi - u1)] {
+                let width = match *relief {
+                    Relief::Slot { width, .. } | Relief::Obround { width, .. } => width,
+                    Relief::Lean { width, .. } if depth > 0.0 => width,
+                    _ => continue,
+                };
+                if !(run_on > EDGE_TOL && width > 0.0 && run_on < width + EDGE_TOL) {
+                    continue;
+                }
+                // What the bend keeps beside a relief stays material: no corner that it takes.
+                if narrow(relief, run_on) && !goes(end_no, relief, run_on) {
+                    continue;
+                }
+                let stretch = |from: f64, to: f64| {
+                    let corners = [frame.at(u, from), frame.at(end, from), frame.at(end, to), frame.at(u, to)];
+                    Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() }
+                };
+                out.corners.push(Trim {
+                    panel,
+                    joint: j,
+                    region: stretch(line, line + depth),
+                    line: [frame.at(u, line), frame.at(end, line)],
+                    slot: Some(stretch(line, line - sign * width)),
+                });
+            }
             let trimmed = |relief: &Relief, run_on: f64, u: f64, out_dir: f64| {
-                run_on > EDGE_TOL && !relieved(relief) && !narrow(relief, run_on) && !supported(relief, u, out_dir)
+                run_on > EDGE_TOL && !relieved(relief) && !narrow(relief, run_on) && !supported(relief, u, out_dir) && local(relief, u, out_dir)
             };
             let (at_start, at_end) = (trimmed(&bend.relief.0, u0 - lo, u0, -1.0), trimmed(&bend.relief.1, hi - u1, u1, 1.0));
             for (end, at, u, out_dir) in [(0, at_start, u0, -1.0), (1, at_end, u1, 1.0)] {
@@ -1639,14 +1708,15 @@ fn add_zone(
             (Tail::Keep, Some((lo, hi))) => (
                 if let Some((x, y)) = sides.0 {
                     x.min(y)
-                } else if lo >= u0 - EDGE_TOL || relieved(&bend.relief.0) || narrow(&bend.relief.0, u0 - lo) || !supported(&bend.relief.0, u0, -1.0) {
+                } else if lo >= u0 - EDGE_TOL || relieved(&bend.relief.0) || goes(0, &bend.relief.0, u0 - lo) || !supported(&bend.relief.0, u0, -1.0)
+                {
                     u0 - reach
                 } else {
                     u0
                 },
                 if let Some((x, y)) = sides.1 {
                     x.max(y)
-                } else if hi <= u1 + EDGE_TOL || relieved(&bend.relief.1) || narrow(&bend.relief.1, hi - u1) || !supported(&bend.relief.1, u1, 1.0) {
+                } else if hi <= u1 + EDGE_TOL || relieved(&bend.relief.1) || goes(1, &bend.relief.1, hi - u1) || !supported(&bend.relief.1, u1, 1.0) {
                     u1 + reach
                 } else {
                     u1
@@ -1692,8 +1762,7 @@ fn add_zone(
         // tangent line runs on beside the zone, not into it.
         let inner = band_extent(region, region_place, frame, line + sign * 2.0 * EDGE_TOL, depth - sign * 2.0 * EDGE_TOL, 0.0);
         let Some((lo, hi)) = inner else { continue };
-        let (other, beyond) = if depth > 0.0 { (joint.b.panel, far_line) } else { (joint.a.panel, near_line) };
-        let across = panel_across(sheet, other, if depth > 0.0 { &joint.b } else { &joint.a })?;
+        let across = panel_across(sheet, other, other_anchor)?;
         for (relief, u, out_dir) in [(bend.relief.0, u0, -1.0), (bend.relief.1, u1, 1.0)] {
             let (w, d, round) = match relief {
                 Relief::Slot { width, depth } => (width, depth, false),
@@ -1701,7 +1770,9 @@ fn add_zone(
                 Relief::Lean { width, depth: reach_in, round } if depth > 0.0 && width > 0.0 => (width, reach_in, round),
                 _ => continue,
             };
-            let runs_on = supported(&relief, u, out_dir) && if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL };
+            let runs_on = supported(&relief, u, out_dir)
+                && if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL }
+                && local(&relief, u, out_dir);
             if !runs_on {
                 continue;
             }
@@ -1717,14 +1788,10 @@ fn add_zone(
             let (from, to) = if out_dir < 0.0 { (lo, s0) } else { (s1, hi) };
             let run_on = [frame.at(from, line), frame.at(to, line), frame.at(to, line + depth), frame.at(from, line + depth)];
             let slot = Some(Region2 { outer: Loop2::polygon(&run_on).ccw(), holes: Vec::new() });
-            // The other panel's anchor lies its setback back across the zone from its tangent line.
-            let past = beyond + depth.signum() * (across - setback + w);
-            let l1 = if depth > 0.0 { (line + depth).max(past) } else { (line + depth).min(past) };
-            let (l0, l1) = (line - depth.signum() * d.max(0.0), l1);
+            let (l0, l1) = (line - depth.signum() * d.max(0.0), slot_end(across, w));
             // An arm of this panel beside the other one (at a corner this panel turns in at) lies
             // along that one's side, which may leave the zone at a slant. The slot follows the
             // zone's end and that side there, as wide along the joint all the way.
-            let (over, over_ends) = if depth > 0.0 { (placed.1, far) } else { (placed.0, near) };
             let u_over = if out_dir < 0.0 { over_ends.0 } else { over_ends.1 };
             let turn = |a: f64, b: f64| if depth > 0.0 { a.max(b) } else { a.min(b) };
             let past_band = turn(line + depth, beyond);
