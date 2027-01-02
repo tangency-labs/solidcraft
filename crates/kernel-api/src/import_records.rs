@@ -37,11 +37,14 @@ pub struct StepReadMode {
     /// holds its value, rather than from its first record as before #33773, when an inch written so
     /// came in as 1 mm.
     pub complex_unit_factors: bool,
+    /// The faces of a surface another system wrote each with edges of its own are joined where they
+    /// meet, rather than left as loose faces as before #46163.
+    pub join_faces: bool,
 }
 
 impl Default for StepReadMode {
     fn default() -> Self {
-        Self { closed_surface_models: true, complex_unit_factors: true }
+        Self { closed_surface_models: true, complex_unit_factors: true, join_faces: true }
     }
 }
 

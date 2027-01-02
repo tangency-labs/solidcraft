@@ -515,6 +515,7 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
             )
         }));
     }
+    group_open_shells(ir);
     // First: the window names only the first warning, and this one says that something is missing.
     warnings.splice(0..0, drawings_note(name, ir));
     let validation = check(ir)?;
@@ -643,6 +644,170 @@ fn drop_loose_shells(ir: &mut CadIr) -> Vec<(Option<String>, usize)> {
     }
     let name = |id: &str| g.bodies.iter().find(|b| b.id.as_str() == id).and_then(|b| b.name.clone());
     per_body.into_iter().map(|(b, n)| (name(&b), n)).collect()
+}
+
+use solidcraft_kernel::api::record::brep::MAX_SHELLS;
+
+/// The largest distance between two faces of a FreeCAD object that the file is taken at its word
+/// for, in millimetres: what the STEP reader takes at most of a file's uncertainty.
+const MOST_FACE_ACCURACY: f64 = 1.0;
+
+/// Put the open faces and shells of each FreeCAD object into one region. cadmpeg gives every child
+/// of a compound shape a region of its own, and a region is imported as one body, so an object
+/// that is a whole part as a group of its faces came in as one body per face (#46170). A solid and
+/// a closed shell of the object keep their own region, and objects are never put together. Nor are
+/// more loose shells than a body may have, unless their corners show that they meet.
+fn group_open_shells(ir: &mut CadIr) {
+    use std::collections::{HashMap, HashSet};
+    if ir.native.namespace("fcstd").is_none() {
+        return;
+    }
+    let open = open_shells(ir);
+    let g = &ir.geometry;
+    let bodies: HashMap<&str, &str> = g.regions.iter().flat_map(|r| r.stated_shells().map(|s| (s.as_str(), r.body.as_str()))).collect();
+    let mut loose: HashMap<&str, usize> = HashMap::new();
+    for body in open.iter().filter_map(|s| bodies.get(s.as_str())) {
+        *loose.entry(body).or_default() += 1;
+    }
+    loose.retain(|_, shells| *shells > MAX_SHELLS);
+    let scattered: HashSet<String> =
+        loose.into_keys().filter(|body| groups_by_corner(ir, |s| bodies.get(s) == Some(body)) > MAX_SHELLS).map(str::to_string).collect();
+    // Each region to go, by the one that takes its shells: the object's first.
+    let mut first: HashMap<&str, &cadmpeg_ir::ids::RegionId> = HashMap::new();
+    let mut into: HashMap<String, cadmpeg_ir::ids::RegionId> = HashMap::new();
+    for region in &g.regions {
+        let mut shells = region.stated_shells().peekable();
+        if region.unstated.is_some()
+            || scattered.contains(region.body.as_str())
+            || shells.peek().is_none()
+            || !shells.all(|s| open.contains(s.as_str()))
+        {
+            continue;
+        }
+        if let Some(taker) = first.get(region.body.as_str()) {
+            into.insert(region.id.as_str().to_string(), (*taker).clone());
+        } else {
+            first.insert(region.body.as_str(), &region.id);
+        }
+    }
+    if into.is_empty() {
+        return;
+    }
+    let mut moved: HashMap<String, Vec<cadmpeg_ir::ids::ShellId>> = HashMap::new();
+    for region in &g.regions {
+        if let Some(taker) = into.get(region.id.as_str()) {
+            moved.entry(taker.as_str().to_string()).or_default().extend(region.stated_shells().cloned());
+        }
+    }
+    let g = &mut ir.geometry;
+    for shell in &mut g.shells {
+        if let Some(taker) = into.get(shell.region.as_str()) {
+            shell.region = taker.clone();
+        }
+    }
+    for region in &mut g.regions {
+        for shell in moved.remove(region.id.as_str()).into_iter().flatten() {
+            region.push_shell(shell);
+        }
+    }
+    g.regions.retain(|r| !into.contains_key(r.id.as_str()));
+    // The names of the regions that went go with them, as in [`drop_loose_shells`].
+    let gone: HashSet<&str> = into.keys().map(String::as_str).collect();
+    let names: std::collections::BTreeMap<_, _> =
+        ir.design.names.entries().iter().filter(|(entity, _)| !gone.contains(entity.id())).map(|(e, n)| (e.clone(), n.clone())).collect();
+    ir.design.names = names.into();
+}
+
+/// How many groups the shells `of` says fall into, where shells with a corner at the same place are
+/// one group.
+fn groups_by_corner(ir: &CadIr, of: impl Fn(&str) -> bool) -> usize {
+    use std::collections::HashMap;
+    let g = &ir.geometry;
+    let places: HashMap<&str, [u64; 3]> =
+        g.points.iter().map(|p| (p.id.as_str(), p.position().coordinates().map(|c| (c.get() + 0.0).to_bits()))).collect();
+    let corners: HashMap<&str, [u64; 3]> = g.vertices.iter().filter_map(|v| Some((v.id.as_str(), *places.get(v.point.as_str())?))).collect();
+    let ends: HashMap<&str, Vec<[u64; 3]>> =
+        g.edges.iter().map(|e| (e.id.as_str(), e.vertices().filter_map(|v| corners.get(v.as_str()).copied()).collect())).collect();
+    // Shells and places are numbered as they come up, and joined where a shell has a place.
+    let (mut shells, mut at): (HashMap<&str, usize>, HashMap<[u64; 3], usize>) = Default::default();
+    let mut up: Vec<usize> = Vec::new();
+    let root = |up: &mut [usize], mut k: usize| {
+        while let Some(&above) = up.get(k).filter(|above| **above != k) {
+            let next = up.get(above).copied().unwrap_or(above);
+            if let Some(slot) = up.get_mut(k) {
+                *slot = next;
+            }
+            k = next;
+        }
+        k
+    };
+    let mut groups = 0;
+    for (shell, edge) in shell_edges(ir).filter(|(shell, _)| of(shell)) {
+        let shell = *shells.entry(shell).or_insert_with(|| {
+            groups += 1;
+            up.push(up.len());
+            up.len() - 1
+        });
+        for place in ends.get(edge).into_iter().flatten() {
+            let place = *at.entry(*place).or_insert_with(|| {
+                groups += 1;
+                up.push(up.len());
+                up.len() - 1
+            });
+            let (a, b) = (root(&mut up, shell), root(&mut up, place));
+            if a != b {
+                groups -= 1;
+                if let Some(slot) = up.get_mut(a.max(b)) {
+                    *slot = a.min(b);
+                }
+            }
+        }
+    }
+    groups
+}
+
+/// The shells of `ir` that have faces and do not close: some edge with a curve is used other than
+/// twice.
+fn open_shells(ir: &CadIr) -> std::collections::HashSet<String> {
+    use std::collections::{HashMap, HashSet};
+    let mut uses: HashMap<(&str, &str), usize> = HashMap::new();
+    let curved: HashSet<&str> = ir.geometry.edges.iter().filter(|e| e.carrier.curve().is_some()).map(|e| e.id.as_str()).collect();
+    for (shell, edge) in shell_edges(ir).filter(|(_, edge)| curved.contains(edge)) {
+        *uses.entry((shell, edge)).or_default() += 1;
+    }
+    uses.into_iter().filter(|(_, n)| *n != 2).map(|((shell, _), _)| shell.to_string()).collect()
+}
+
+/// Each use of an edge by a face of `ir`, with that face's shell.
+fn shell_edges(ir: &CadIr) -> impl Iterator<Item = (&str, &str)> {
+    let g = &ir.geometry;
+    let shells: std::collections::HashMap<&str, &str> = g.faces.iter().map(|f| (f.id.as_str(), f.shell.as_str())).collect();
+    let loops: std::collections::HashMap<&str, &str> = g.loops.iter().filter_map(|l| Some((l.id.as_str(), *shells.get(l.face.as_str())?))).collect();
+    g.coedges.iter().filter_map(move |c| Some((*loops.get(c.owner_loop.as_str())?, c.edge.as_str())))
+}
+
+/// The bodies of a FreeCAD file whose open shells lie in one region ([`group_open_shells`]), each
+/// with how closely its faces meet: the largest tolerance the file gives an edge or a vertex of
+/// them, `None` where it gives none.
+pub(crate) fn grouped_faces(ir: &CadIr) -> std::collections::BTreeMap<String, Option<f64>> {
+    use std::collections::{BTreeMap, HashMap};
+    if ir.native.namespace("fcstd").is_none() {
+        return BTreeMap::new();
+    }
+    let open = open_shells(ir);
+    let grouped = ir.geometry.regions.iter().filter(|r| r.stated_shells().filter(|s| open.contains(s.as_str())).count() > 1);
+    let bodies: HashMap<&str, &str> = grouped.flat_map(|r| r.stated_shells().map(|s| (s.as_str(), r.body.as_str()))).collect();
+    let mut out: BTreeMap<String, Option<f64>> = bodies.values().map(|b| ((*b).to_string(), None)).collect();
+    let edges: HashMap<&str, &cadmpeg_ir::topology::Edge> = ir.geometry.edges.iter().map(|e| (e.id.as_str(), e)).collect();
+    let vertices: HashMap<&str, f64> = ir.geometry.vertices.iter().filter_map(|v| Some((v.id.as_str(), v.tolerance?.get()))).collect();
+    for (shell, edge) in shell_edges(ir) {
+        let (Some(slot), Some(edge)) = (bodies.get(shell).and_then(|b| out.get_mut(*b)), edges.get(edge)) else { continue };
+        let ends = edge.vertices().filter_map(|v| vertices.get(v.as_str()).copied());
+        for tolerance in ends.chain(edge.tolerance.map(|t| t.get())).filter(|t| t.is_finite() && *t > 0.0) {
+            *slot = Some(slot.map_or(tolerance, |most| most.max(tolerance)).min(MOST_FACE_ACCURACY));
+        }
+    }
+    out
 }
 
 /// The global section of an IGES file cadmpeg decoded into `ir`, its lines in the file's order,

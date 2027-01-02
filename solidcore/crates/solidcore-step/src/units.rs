@@ -14,6 +14,44 @@ pub struct Context {
     /// The context's distance uncertainty in millimetres (the last applicable
     /// UNCERTAINTY_MEASURE_WITH_UNIT it lists), if any.
     pub uncertainty: Option<f64>,
+    /// How far apart the edges of two faces written apart may lie and still be one edge, in
+    /// millimetres, where the context says so by name ([`JOINING_ACCURACY`]). It is never the
+    /// context's distance uncertainty.
+    pub joining: Option<f64>,
+}
+
+impl Context {
+    /// The context to read faces that were written apart in: its uncertainty is the accuracy it
+    /// gives for joining them, where that is more.
+    #[must_use]
+    pub fn joining_faces(self) -> Self {
+        let most = self.joining.map(|j| self.uncertainty.map_or(j, |u| u.max(j)));
+        Self { uncertainty: most.or(self.uncertainty), ..self }
+    }
+}
+
+/// The name of the uncertainty that says how closely the faces of an object that were written one
+/// by one meet ([`state_joining_accuracy`]).
+pub const JOINING_ACCURACY: &str = "face_joining_accuracy";
+
+/// STEP text `step` with every context that states its uncertainty stating `mm` millimetres as
+/// [`JOINING_ACCURACY`] too: what a file of another format says of its loose faces' edges and
+/// vertices, which STEP has no place for on the edges themselves. It is listed before the
+/// context's own, so that a reader that takes the last one for its distances reads as before. The
+/// text comes back as it was where it has no such context, or `mm` is no distance.
+pub fn state_joining_accuracy(step: String, mm: f64) -> String {
+    const CONTEXT: &str = "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((";
+    let Some(end) = step.rfind("ENDSEC;").filter(|_| mm.is_finite() && mm > 0.0 && step.contains(CONTEXT)) else { return step };
+    let Some(last) = crate::p21::parse(&step).ok().and_then(|ex| ex.entities.keys().max().copied()).filter(|id| *id < u64::MAX - 2) else {
+        return step;
+    };
+    let (unit, measure) = (last + 1, last + 2);
+    let (data, rest) = step.split_at(end);
+    let data = data.replace(CONTEXT, &format!("{CONTEXT}#{measure},"));
+    format!(
+        "{data}#{unit} = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+         #{measure} = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({mm:?}),#{unit},'{JOINING_ACCURACY}','largest distance between faces that meet');\n{rest}"
+    )
 }
 
 fn si_prefix(p: Option<&Param>) -> f64 {
@@ -189,7 +227,11 @@ pub fn context(ex: &Exchange, id: u64) -> Context {
                     Some(_) => continue,
                     None => c.units.len,
                 };
-                c.uncertainty = Some(v * f).filter(|t| t.is_finite() && *t > 0.0);
+                let distance = Some(v * f).filter(|t| t.is_finite() && *t > 0.0);
+                match m.params().get(2).and_then(Param::as_str) {
+                    Some(JOINING_ACCURACY) => c.joining = distance,
+                    _ => c.uncertainty = distance,
+                }
             }
         }
     }
@@ -333,6 +375,43 @@ pub fn reads_angle(ex: &Exchange, items: &[u64], seen: &mut HashSet<u64>) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #46163: the accuracy faces are joined at is read from its own measure, and is never taken for
+    /// the context's distance uncertainty, whichever of them is listed first.
+    #[test]
+    fn a_joining_accuracy_is_told_from_the_uncertainty() {
+        let file = |order: &str| {
+            format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+                 #1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+                 #2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+                 #3=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+                 #4=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-04),#1,'distance','');
+                 #5=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(({order}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3))REPRESENTATION_CONTEXT('',''));
+                 ENDSEC;END-ISO-10303-21;"
+            )
+        };
+        let read = |text: &str| {
+            let c = context(&crate::p21::parse(text).unwrap(), 5);
+            (c.uncertainty, c.joining, c.joining_faces().uncertainty)
+        };
+        let plain = file("#4");
+        assert_eq!(read(&plain), (Some(1e-4), None, Some(1e-4)));
+        let stated = state_joining_accuracy(plain.clone(), 0.005);
+        assert_eq!(read(&stated), (Some(1e-4), Some(0.005), Some(0.005)));
+        let turned = stated.replace("((#7,#4))", "((#4,#7))");
+        assert_ne!(turned, stated);
+        assert_eq!(read(&turned), (Some(1e-4), Some(0.005), Some(0.005)));
+        // Finer than the file itself: the file's own stands.
+        assert_eq!(read(&state_joining_accuracy(plain.clone(), 1e-6)), (Some(1e-4), Some(1e-6), Some(1e-4)));
+        // No distance, and no context to state it in.
+        for no in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(state_joining_accuracy(plain.clone(), no), plain);
+        }
+        let none = plain.replace("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#4))", "");
+        assert_eq!(state_joining_accuracy(none.clone(), 0.005), none);
+        assert_eq!(state_joining_accuracy("not STEP".into(), 0.005), "not STEP");
+    }
 
     fn read_context(uncertainties: &str) -> Context {
         let data = format!(

@@ -1196,6 +1196,31 @@ pub struct FaceRead {
 /// file has, not how often they are listed.
 pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Vec<FaceRead>> {
     let (shells, _) = item_shells(ex, item)?;
+    read_faces_of(ex, item, shells, context, trims)
+}
+
+/// The shells of a surface to join the faces of: as many as a file may have faces, where a shell
+/// for each face is how it is written. What is made of them is held to the limit of a body.
+fn shells_to_join(ex: &Exchange, item: u64) -> R<Vec<u64>> {
+    let e = entity(ex, item)?;
+    if e.name() != "SHELL_BASED_SURFACE_MODEL" {
+        return item_shells(ex, item).map(|(shells, _)| shells);
+    }
+    let ids = refs(e.params().get(1), "surface model shells")?;
+    if ids.is_empty() || ids.len() > MAX_FILE_FACES {
+        return Err(format!("a surface model with {} shells", ids.len()));
+    }
+    Ok(ids)
+}
+
+/// [`read_faces_with`] of an item whose faces were written apart ([`faces_written_apart`]), to be
+/// joined: as accurate as the file says ([`units::Context::joining_faces`]).
+pub fn read_faces_written_apart(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Vec<FaceRead>> {
+    read_faces_of(ex, item, shells_to_join(ex, item)?, context.joining_faces(), trims)
+}
+
+/// [`read_faces_with`], of the `shells` of `item`.
+fn read_faces_of(ex: &Exchange, item: u64, shells: Vec<u64>, context: units::Context, trims: &dyn Trims) -> R<Vec<FaceRead>> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
     let mut out = Vec::new();
@@ -1237,6 +1262,86 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
         }
     }
     Ok(out)
+}
+
+/// How far apart the edges of two faces of an item that were written apart may lie and still be one
+/// edge. Each face is only as close to the true edge as the file says
+/// ([`units::Context::joining_faces`]), so two of them are within twice that of each other.
+pub fn joining_tolerance(context: &units::Context) -> f64 {
+    2.0 * tolerance(&context.joining_faces())
+}
+
+/// How many groups the faces of `item` fall into by the EDGE_CURVEs they share, where it is a
+/// surface of open shells whose faces another system wrote apart: every face of it, or some of
+/// them, with edges of its own where it meets the others, so that nothing in the file says which
+/// faces meet. `None` where no two groups have an edge used once, to meet at: a sheet whose faces
+/// share their edges is one group, open or not, and a closed shell has no such edge. In a file
+/// SolidCraft wrote the faces of a surface body are apart because they are so in the design. Only
+/// entities are followed: nothing is evaluated, and the work is the file's own length.
+pub fn faces_written_apart(ex: &Exchange, item: u64) -> Option<usize> {
+    let surface = ex.get(item).is_some_and(|e| matches!(e.name(), "SHELL_BASED_SURFACE_MODEL" | "OPEN_SHELL" | "ORIENTED_OPEN_SHELL"));
+    if !surface || own_file(ex) {
+        return None;
+    }
+    let shells = shells_to_join(ex, item).ok()?;
+    if !model_shells(ex, &shells).0.is_empty() {
+        return None;
+    }
+    let (mut faces, mut listed) = (HashSet::new(), 0usize);
+    for shell in shells {
+        let (of_shell, _) = shell_faces(ex, shell).ok()?;
+        listed = listed.saturating_add(of_shell.len());
+        if listed > MAX_FILE_FACES {
+            return None;
+        }
+        faces.extend(of_shell.into_iter().filter_map(|f| face_entity(ex, f, 0).ok()));
+    }
+    // Each edge with how often it is used and one face that uses it, and the faces' union-find.
+    let mut edges: HashMap<(u64, u64), (usize, usize)> = HashMap::new();
+    let mut parent: Vec<usize> = (0..faces.len()).collect();
+    // Each step points its face one further up, so the next walk from it is half as long.
+    let root = |parent: &mut [usize], mut at: usize| {
+        while let Some(&up) = parent.get(at).filter(|up| **up != at) {
+            let above = parent.get(up).copied().unwrap_or(up);
+            if let Some(slot) = parent.get_mut(at) {
+                *slot = above;
+            }
+            at = above;
+        }
+        at
+    };
+    let mut groups = faces.len();
+    for (k, face) in faces.iter().filter_map(|f| ex.get(*f)).enumerate() {
+        for edge in face_edges(ex, face) {
+            let (uses, first) = edges.entry(edge).or_insert((0, k));
+            *uses += 1;
+            let (a, b) = (root(&mut parent, *first), root(&mut parent, k));
+            if a != b {
+                if let Some(slot) = parent.get_mut(a.max(b)) {
+                    *slot = a.min(b);
+                }
+                groups -= 1;
+            }
+        }
+    }
+    let open: HashSet<usize> = edges.values().filter(|(uses, _)| *uses == 1).map(|(_, face)| root(&mut parent, *face)).collect();
+    (open.len() > 1).then_some(groups)
+}
+
+/// The edges face entity `face` uses, as often as it uses them: an EDGE_LOOP's EDGE_CURVEs, each
+/// with 0, and a POLY_LOOP's sides, each by its two points, the lower id first.
+fn face_edges(ex: &Exchange, face: &Entity) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = face_edge_loops(ex, face).into_iter().flatten().map(|e| (e, 0)).collect();
+    let bounds = face.params().get(1).and_then(Param::as_list).unwrap_or_default();
+    for bound in bounds.iter().filter_map(Param::as_ref_id).filter_map(|b| ex.get(b)) {
+        let Some(polygon) = bound.params().get(1).and_then(Param::as_ref_id).and_then(|l| ex.get(l)).filter(|l| l.name() == "POLY_LOOP") else {
+            continue;
+        };
+        let points: Vec<u64> = polygon.params().get(1).and_then(Param::as_list).unwrap_or_default().iter().filter_map(Param::as_ref_id).collect();
+        let next = points.iter().cycle().skip(1);
+        out.extend(points.iter().zip(next).filter(|(a, b)| a != b).map(|(a, b)| (*a.min(b), *a.max(b))));
+    }
+    out
 }
 
 /// A surface model's shells the file calls closed and the others, in its order.

@@ -18460,3 +18460,84 @@ fn a_spline_edge_shorter_than_the_tolerance_reads_as_its_chord() {
         assert!((volume - whole).abs() < 1e-6, "{reversed}: {volume} vs {whole}");
     }
 }
+
+/// Three sides of a unit cube round one corner, as an item of `kind`: with `shared`, the faces use
+/// the same edges where they meet; else each has its own.
+fn three_sides(kind: &str, shared: bool, closed_shell_beside: bool) -> (p21::Exchange, u64) {
+    let mut w = W::default();
+    let corner =
+        |k: usize| [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]][k];
+    let (mut ends, mut made): (HashMap<usize, u64>, HashMap<(usize, usize), u64>) = Default::default();
+    let mut faces = Vec::new();
+    for (sides, z, x) in [
+        ([0, 3, 2, 1], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0, 4, 6, 3], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+    ] {
+        if !shared {
+            ends.clear();
+            made.clear();
+        }
+        let mut oes = Vec::new();
+        for (k, a) in sides.into_iter().enumerate() {
+            let b = sides[(k + 1) % 4];
+            let (lo, hi) = (a.min(b), a.max(b));
+            let edge = match made.get(&(lo, hi)) {
+                Some(edge) => *edge,
+                None => {
+                    let [from, to] = [lo, hi].map(|k| *ends.entry(k).or_insert_with(|| w.vertex(corner(k))));
+                    let edge = w.line_edge((from, corner(lo)), (to, corner(hi)), true, 1.0);
+                    made.insert((lo, hi), edge);
+                    edge
+                }
+            };
+            oes.push(w.oe(edge, a < b));
+        }
+        let bound = w.bound(&oes, true, true);
+        let plane = w.plane([0.0; 3], z, x);
+        faces.push(w.face(&[bound], plane, true));
+    }
+    let item = match kind {
+        "OPEN_SHELL" => {
+            let all = faces.iter().map(|f| format!("#{f}")).collect::<Vec<_>>().join(",");
+            w.add(format!("OPEN_SHELL('',({all}))"))
+        }
+        _ => {
+            let mut shells: Vec<u64> = faces.iter().map(|f| w.add(format!("OPEN_SHELL('',(#{f}))"))).collect();
+            if closed_shell_beside {
+                shells.push(w.add(format!("CLOSED_SHELL('',(#{}))", faces[0])));
+            }
+            let all = shells.iter().map(|s| format!("#{s}")).collect::<Vec<_>>().join(",");
+            w.add(format!("SHELL_BASED_SURFACE_MODEL('',({all}))"))
+        }
+    };
+    (w.file(&[item]), item)
+}
+
+/// #46163: faces are written apart where nothing in the file joins them: in one open shell or in
+/// one each. Faces that share their edges are not, nor are the shells of a model with a closed
+/// one, which is a body of its own, nor the faces of a file of ours, which are as they were made.
+#[test]
+fn only_faces_with_edges_of_their_own_are_written_apart() {
+    for kind in ["OPEN_SHELL", "SHELL_BASED_SURFACE_MODEL"] {
+        let (ex, item) = three_sides(kind, false, false);
+        assert_eq!(faces_written_apart(&ex, item), Some(3), "{kind}");
+        let (ex, item) = three_sides(kind, true, false);
+        assert_eq!(faces_written_apart(&ex, item), None, "{kind}, shared edges");
+    }
+    let (ex, item) = three_sides("SHELL_BASED_SURFACE_MODEL", false, true);
+    assert_eq!(faces_written_apart(&ex, item), None, "a closed shell beside them");
+    let (mut ex, item) = three_sides("SHELL_BASED_SURFACE_MODEL", false, false);
+    ex.preprocessor = crate::write::product::PREPROCESSOR.into();
+    assert_eq!(faces_written_apart(&ex, item), None, "a file of ours");
+}
+
+/// Each face is as close to the true edge as the file says, so two of them are within twice that.
+#[test]
+fn faces_written_apart_join_within_twice_what_the_file_states() {
+    let at = |uncertainty, joining| joining_tolerance(&units::Context { uncertainty, joining, ..Default::default() });
+    assert_eq!(at(Some(0.005), None), 0.01);
+    assert_eq!(at(Some(1e-4), Some(0.005)), 0.01);
+    assert_eq!(at(Some(0.005), Some(1e-4)), 0.01);
+    assert!(at(Some(1e9), Some(1e9)) <= 2.0 * MAX_FIT_TOLERANCE, "however coarse the file claims to be");
+}

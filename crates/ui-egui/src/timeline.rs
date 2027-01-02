@@ -1267,6 +1267,7 @@ pub(crate) fn feature_tip(app: &SolveApp, id: u64) -> Option<StatusTip> {
     }
     let feature = app.session.doc.features.iter().find(|f| f.id == id)?;
     let mut tip = feature_status_tip(&feature.name, &type_label(feature.kind.default_name_kind()), Some(result));
+    tip = with_import_gap(app, id, tip);
     if let Some(report) = result.import_report.as_ref().filter(|r| !r.issues.is_empty()) {
         // A blank line before the details.
         tip.tail.push('\n');
@@ -1316,7 +1317,7 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
         }
         None => return None,
     };
-    result.import_report.as_deref().map(import_summary)
+    result.import_report.as_deref().map(|report| import_summary_of(app, result.id, report))
 }
 
 /// Keep every warning of an open's or an import's `reply` in Messages. The status line has room
@@ -1563,10 +1564,48 @@ pub(crate) fn tick_import_checks(app: &mut SolveApp, ctx: &egui::Context) {
     // Parts the checks healed: the import is its healed bodies from now on.
     app.session.settle_import_checks();
     for id in app.session.model.take_import_notices() {
-        if let Some(summary) = app.session.model.result(id).and_then(|r| r.import_report.as_deref()).map(import_summary) {
+        let report = app.session.model.result(id).and_then(|r| r.import_report.as_deref());
+        if let Some(summary) = report.map(|report| import_summary_of(app, id, report)) {
             app.set_status(summary, false);
         }
     }
+}
+
+/// [`import_summary`] of import feature `id`'s `report`, and where a part that came in open is.
+fn import_summary_of(app: &SolveApp, id: u64, report: &ImportReport) -> String {
+    let summary = import_summary(report);
+    match import_gap_text(app, id) {
+        Some(gap) => format!("{summary} {gap}"),
+        None => summary,
+    }
+}
+
+/// `tip` of feature `id` with its warning saying where a part the import brought in open is open.
+pub(crate) fn with_import_gap(app: &SolveApp, id: u64, mut tip: StatusTip) -> StatusTip {
+    if let Some(warning) = &mut tip.warning
+        && let Some(gap) = import_gap_text(app, id)
+    {
+        warning.push(' ');
+        warning.push_str(&gap);
+    }
+    tip
+}
+
+/// Where a part import feature `id` brought in open has its first gap, in the design's unit, and the
+/// commands that close it. `None` where no part came in open, or it is closed since.
+fn import_gap_text(app: &SolveApp, id: u64) -> Option<String> {
+    let at = solidcraft_engine::doc::import_defects::import_gap(&app.session.model, id)?;
+    // Without the minus sign of a rounded zero.
+    let length = |v: f64| crate::prefs::format_length((v * 1e6).round() / 1e6 + 0.0, &app.session.doc.units, app.preferences.length_decimals);
+    Some(tr!(
+        "import_report.open_at",
+        x = &length(at.x),
+        y = &length(at.y),
+        z = &length(at.z),
+        patch = tr!("cmd.surface_patch"),
+        stitch = tr!("cmd.surface_stitch"),
+        repair = tr!("cmd.body_repair")
+    ))
 }
 
 /// An import's warnings for a person who uses CAD: how many of the file's parts came in as
@@ -2305,7 +2344,7 @@ impl history_bar::Contents for BarSteps<'_> {
             };
             let tip = || {
                 let label = app.session.doc.feature(*id).map(|f| type_label(f.kind.default_name_kind())).unwrap_or_default();
-                feature_tooltip(name, &label, res, rolled, sketch_state, transfer())
+                with_import_gap(app, *id, feature_tooltip(name, &label, res, rolled, sketch_state, transfer()))
             };
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
@@ -4364,6 +4403,30 @@ mod tests {
         assert_eq!(super::hovered_feature(&app), Some(imported));
         app.session.selection = vec![solidcraft_engine::Sel::Face { body, index: 0, point }];
         assert_eq!(super::picked_feature(&app), Some(imported));
+    }
+
+    /// #46163: a part that came in open says so with the place of its first gap, in the design's
+    /// unit, and what closes it; one that came in closed says nothing of the kind.
+    #[test]
+    fn an_import_that_came_in_open_says_where() {
+        let tip = |file: &str, units: &str| {
+            let mut h = Harness::new();
+            h.app.run("document.units", json!({"units": units})).unwrap();
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-regressions").join(file);
+            h.app.run("file.insert_step", json!({"path": path})).unwrap();
+            let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Import { .. })).unwrap().id;
+            let report = h.app.session.model.result(id).unwrap().import_report.clone();
+            report.map(|report| super::import_summary_of(&h.app, id, &report)).unwrap_or_default()
+        };
+        let open = tip("faces_apart_block_side_missing.step", "mm");
+        assert!(open.contains("open") && open.contains("60") && open.contains("Patch, Stitch or Repair Part"), "{open}");
+        // The missing side is at x = 60 mm.
+        let inches = tip("faces_apart_block_side_missing.step", "in");
+        assert!(inches.contains("2.362"), "{inches}");
+        for closed in ["faces_apart_block.step", "faces_apart_channel.step"] {
+            let said = tip(closed, "mm");
+            assert!(!said.contains("Repair Part"), "{closed}: {said}");
+        }
     }
 
     #[test]

@@ -219,6 +219,16 @@ pub fn complex_measures(text: &str) -> bool {
     false
 }
 
+/// Whether STEP text can hold an `OPEN_SHELL` (by either of its names, in either case, and one
+/// inside a string counts too), the shell of a surface whose faces imports left apart before #46163
+/// where the file writes them apart. Never misses one: text without any reads the same either way.
+pub fn open_shells(text: &str) -> bool {
+    text.as_bytes().split(|b| !b.is_ascii_alphanumeric() && *b != b'_').any(|name| {
+        // An ORIENTED_OPEN_SHELL is of an OPEN_SHELL, which is then in the file too.
+        name.eq_ignore_ascii_case(b"OPEN_SHELL") || name.eq_ignore_ascii_case(b"OPNSHL")
+    })
+}
+
 /// Whether an entity name, in either case, is a `..._MEASURE_WITH_UNIT` or the short name of one.
 fn is_measure_with_unit(name: &[u8]) -> bool {
     const LONG: &[u8] = b"MEASURE_WITH_UNIT";
@@ -378,6 +388,17 @@ fn is_iso_datetime(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #46163: an open shell is found by either of its names, in either case; a closed one is none.
+    #[test]
+    fn open_shells_are_found_by_either_name() {
+        for yes in ["#1=OPEN_SHELL('',(#2));", "#1 = open_shell ('',(#2));", "#1=OPNSHL('',(#2));", "#1=(OPEN_SHELL((#2))SHELL())"] {
+            assert!(open_shells(yes), "{yes}");
+        }
+        for no in ["", "#1=CLOSED_SHELL('',(#2));", "#1=ORIENTED_OPEN_SHELL('',*,#2,.T.);", "#1=MY_OPEN_SHELL();", "#1=OPEN_SHELLS();"] {
+            assert!(!open_shells(no), "{no}");
+        }
+    }
 
     const PREFIX: &[u8] = b"ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('demo'),'2;1');\nFILE_NAME('part.step','";
     const SUFFIX: &[u8] = b"',('author'),('org'),'pre','sys','none');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('P',(0.,0.,0.));\nENDSEC;\nEND-ISO-10303-21;\n";

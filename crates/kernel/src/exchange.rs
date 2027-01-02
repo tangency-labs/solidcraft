@@ -31,6 +31,22 @@ pub fn step_string(text: &str) -> Option<String> {
     }
 }
 
+/// STEP text `step` saying too that faces written apart meet within `mm` millimetres, for a file
+/// of another format that gives its edges and vertices tolerances; the text as it was in a build
+/// with no kernel to read STEP.
+#[must_use]
+pub fn step_with_joining_accuracy(step: String, mm: f64) -> String {
+    match which(OpKind::Exchange) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.step_with_joining_accuracy(step, mm),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = mm;
+            step
+        }
+    }
+}
+
 /// A record as native STEP geometry, substituting parameter forms for selected analytic surfaces.
 ///
 /// # Errors

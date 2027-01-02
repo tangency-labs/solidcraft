@@ -45,6 +45,27 @@ pub fn body_issues<'a>(model: &'a Model, body: &'a ModelBody) -> Vec<&'a ImportI
     out
 }
 
+/// Where a part that import feature `feature` says came in open is open: the midpoint of the first
+/// of its edges with a face on one side only, in the part's own component. `None` where its report
+/// says nothing of the kind, or no such body has one now.
+pub fn import_gap(model: &Model, feature: u64) -> Option<cad_values::Vec3> {
+    /// Edges asked for a midpoint at most, so a part whose edges cannot be measured costs little.
+    const MOST_MEASURED: usize = 64;
+    let report = model.result(feature)?.import_report.as_deref()?;
+    let open = |kind| matches!(kind, IssueKind::OpenBody | IssueKind::ImportedAsSurfaces);
+    let items: BTreeSet<u64> = report.issues.iter().filter(|i| open(i.kind)).filter_map(|i| i.item).collect();
+    if items.is_empty() {
+        return None;
+    }
+    let of_part = |b: &&ModelBody| imported_items(&b.body).iter().any(|(producer, item)| *producer == feature && items.contains(item));
+    let state = model.state();
+    state.bodies.iter().filter(of_part).find_map(|b| {
+        let topology = b.body.topology();
+        let gaps = (0..topology.edge_count()).filter(|edge| topology.edge_uses(*edge).is_some_and(|uses| uses.len() == 1));
+        gaps.take(MOST_MEASURED).find_map(|edge| b.exact_edge_measure(edge).map(|(at, _)| at))
+    })
+}
+
 /// The import notes about parts that were not imported, by the component that holds them (the
 /// nearest one the import made).
 pub fn component_import_issues<'a>(doc: &Document, model: &'a Model) -> BTreeMap<u64, Vec<&'a ImportIssue>> {

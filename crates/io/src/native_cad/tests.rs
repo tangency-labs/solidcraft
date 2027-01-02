@@ -2463,3 +2463,64 @@ fn a_rebuilt_solid_is_told_by_where_its_faces_lie() {
     assert_eq!(design::check_against(&[across.clone(), along.clone()], &[along.clone(), across_again.clone()]), Ok(Vec::new()));
     assert!(design::check_against(&[across.clone(), across_again], &[along, across]).is_err());
 }
+
+/// `faces_apart.FCStd` and `faces_within_tolerance.FCStd`, made by
+/// `fixtures/make_faces_apart_fcstd.py`.
+const FACES_APART: &[u8] = include_bytes!("fixtures/faces_apart.FCStd");
+const FACES_WITHIN_TOLERANCE: &[u8] = include_bytes!("fixtures/faces_within_tolerance.FCStd");
+
+/// A 60 x 40 x 20 mm block with a half ball of radius 6 mm sunk into its top.
+const SUNK_BLOCK: f64 = 48000.0 - 2.0 / 3.0 * std::f64::consts::PI * 216.0;
+
+/// Each body's faces and volume (`None` for an open one), by faces and volume.
+#[cfg(feature = "solidcore")]
+fn faces_and_volumes(sf: &crate::StepFeature) -> Vec<(usize, Option<f64>)> {
+    let shape = |b: &solidcraft_kernel::ImportedBody| (b.body.face_count(), b.closed.then(|| solidcraft_kernel::measure(&b.body).unwrap().volume));
+    let mut all: Vec<_> = sf.import.bodies.iter().map(shape).collect();
+    all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    all
+}
+
+/// #46170: the faces of one FreeCAD object are one body, a solid where they close, and keep their
+/// colours; objects that touch stay two; an object with a face missing is one open body, and the
+/// import says so.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_freecad_object_of_single_faces_is_one_body() {
+    for reader in READERS {
+        let sf = read(FACES_APART, "faces_apart.FCStd", reader);
+        let shapes = faces_and_volumes(&sf);
+        let [(6, None), (6, Some(left)), (6, Some(right)), (7, Some(block))] = shapes[..] else {
+            panic!("{reader:?}: {shapes:?}, {:?}", sf.warnings)
+        };
+        assert!((left - 8000.0).abs() < 1e-6 && (right - 8000.0).abs() < 1e-6, "{reader:?}: {shapes:?}");
+        assert!((block - SUNK_BLOCK).abs() < 1e-6, "{reader:?}: {block} vs {SUNK_BLOCK}");
+        let open: Vec<_> = sf.warnings.iter().filter(|w| w.contains("imported as an open body")).collect();
+        assert!(matches!(open[..], [one] if one.contains("its 6 faces leave an opening")), "{reader:?}: {:?}", sf.warnings);
+
+        let painted = sf.import.bodies.iter().find(|b| b.body.face_count() == 7).unwrap();
+        let faces = &painted.body.paint().unwrap_or_else(|| panic!("{reader:?}: no paint")).faces;
+        let mut colours: Vec<[i64; 3]> = faces.iter().map(|f| f.color.map(|v| (v * 255.0).round() as i64)).collect();
+        colours.sort();
+        let mut want = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255], [255, 153, 0]];
+        want.sort();
+        assert_eq!(colours, want, "{reader:?}: a colour for each face");
+        // The ball's own colour, whichever number its face has now: the last in the file.
+        let ball = (0..7).find(|f| matches!(painted.body.record().faces[*f].surface, solidcraft_kernel::api::record::brep::Surface::Sphere { .. }));
+        let of_ball = faces.iter().find(|f| Some(f.face) == ball).map(|f| f.color.map(|v| (v * 255.0).round() as i64));
+        assert_eq!(of_ball, Some([255, 153, 0]), "{reader:?}");
+    }
+}
+
+/// #46170: the faces are joined as closely as the file says its edges and vertices are: 0.005 mm
+/// here, each face moved by 0.004 mm, which changes the volume by less than that times the area.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_freecad_objects_faces_close_within_its_own_tolerance() {
+    for reader in READERS {
+        let sf = read(FACES_WITHIN_TOLERANCE, "faces_within_tolerance.FCStd", reader);
+        let shapes = faces_and_volumes(&sf);
+        let [(7, Some(volume))] = shapes[..] else { panic!("{reader:?}: {shapes:?}, {:?}", sf.warnings) };
+        assert!((volume - SUNK_BLOCK).abs() < 0.004 * 9000.0, "{reader:?}: {volume} vs {SUNK_BLOCK}");
+    }
+}

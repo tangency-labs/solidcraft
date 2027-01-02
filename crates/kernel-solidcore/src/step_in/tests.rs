@@ -2709,7 +2709,7 @@ fn parallel_body_preparation_reports_errors_in_place_and_preserves_placement() {
     // The second item is not in the file.
     let jobs: Vec<_> = [solid, 999_999_999, solid, solid]
         .into_iter()
-        .map(|item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true, alone: false })
+        .map(|item| parallel::Job { source: parallel::Source::Item { item, units, join_faces: true }, placement, check_mesh: true, alone: false })
         .collect();
     let serial = parallel::bodies(&ex, &jobs, 1);
     let threaded = parallel::bodies(&ex, &jobs, 4);
@@ -6460,7 +6460,7 @@ fn a_body_stitched_from_its_faces_says_which_chords_were_read_as_arcs() {
     let faces = solidcore_step::topology::read_faces_with(&ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims).unwrap();
     let said = |returned: Vec<u64>| -> Vec<String> {
         let notes = repaired_alone(&faces, &returned).into_iter();
-        notes.map(|(Note::Repaired(m) | Note::LeftOut(m) | Note::NotSewn(m) | Note::NeedsRepair(m))| m).collect()
+        notes.map(|(Note::Repaired(m) | Note::LeftOut(m) | Note::NotSewn(m) | Note::NeedsRepair(m) | Note::Open(m))| m).collect()
     };
     let arcs = |n: usize| vec![format!("{n} straight edges across a cylinder read as the arcs they are the chords of")];
     assert_eq!(said(faces.iter().map(|f| f.face).collect()), arcs(4));
@@ -18409,4 +18409,81 @@ fn a_cut_whose_bowed_edges_the_result_allows_is_made_as_before() {
     assert!((v - 21236.306566).abs() < 28.0, "{v}");
     let widest = made.record().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
     assert!((widest - 0.018852).abs() < 1e-4, "{widest}");
+}
+
+/// What import `text` comes to: each body's face count and volume (`None` for an open one), and
+/// what its report says of bodies that came in open.
+fn joined_faces(text: &str, mode: StepReadMode) -> (Vec<(usize, Option<f64>)>, Vec<String>) {
+    let imp = step_import_selection_shared_mode(text, None, mode).unwrap();
+    let shape = |b: &ImportedBody| (b.body.face_count(), b.closed.then(|| measure(&b.body).unwrap().volume));
+    let open = imp.report.issues.iter().filter(|i| i.kind == IssueKind::OpenBody).map(|i| i.detail.clone()).collect();
+    (imp.bodies.iter().map(shape).collect(), open)
+}
+
+/// #46163: the block of `faces_apart_block*.step`, 60 x 40 x 20 mm with a half ball of radius 6
+/// sunk into its top, less that half ball.
+const SUNK_BLOCK: f64 = 48000.0 - 2.0 / 3.0 * std::f64::consts::PI * 216.0;
+
+/// #46163: a surface whose faces each have edges of their own is a solid where they close within
+/// what the file states, and is left as it was by a design saved before.
+#[test]
+fn faces_written_apart_are_joined_into_the_solid_they_close() {
+    let block = include_str!("../../../../tests/step-regressions/faces_apart_block.step");
+    let (bodies, open) = joined_faces(block, StepReadMode::default());
+    let [(7, Some(volume))] = bodies[..] else { panic!("{bodies:?}") };
+    assert!((volume - SUNK_BLOCK).abs() < 1e-6, "{volume} vs {SUNK_BLOCK}");
+    assert!(open.is_empty(), "{open:?}");
+    let before = StepReadMode { join_faces: false, ..Default::default() };
+    assert_eq!(joined_faces(block, before), (vec![(7, None)], Vec::new()), "a design saved before #46163");
+
+    // Each face moved by 0.004 mm in a file that states 0.005 mm. A move of the whole boundary by
+    // that much changes the volume by less than it times the area (9 000 mm²).
+    let moved = include_str!("../../../../tests/step-regressions/faces_apart_block_within_tolerance.step");
+    let (bodies, open) = joined_faces(moved, StepReadMode::default());
+    let [(7, Some(volume))] = bodies[..] else { panic!("{bodies:?}") };
+    assert!((volume - SUNK_BLOCK).abs() < 0.004 * 9000.0, "{volume} vs {SUNK_BLOCK}");
+    assert!(open.is_empty(), "{open:?}");
+}
+
+/// #46163: faces that do not close stay one surface body, and the import says that and why; a
+/// surface that is meant to be open is joined without a word.
+#[test]
+fn faces_written_apart_that_do_not_close_say_so() {
+    let read = |text| joined_faces(text, StepReadMode::default());
+    let (bodies, open) = read(include_str!("../../../../tests/step-regressions/faces_apart_block_side_missing.step"));
+    assert_eq!(bodies, [(6, None)]);
+    assert!(matches!(&open[..], [one] if one.contains("its 6 faces leave an opening")), "{open:?}");
+    // Moved by 0.0005 mm in a file that states 0.0001 mm.
+    let (bodies, open) = read(include_str!("../../../../tests/step-regressions/faces_apart_block_past_tolerance.step"));
+    assert_eq!(bodies, [(7, None)]);
+    assert!(matches!(&open[..], [one] if one.contains("its 7 faces do not meet within 0.0002 mm")), "{open:?}");
+
+    let channel = include_str!("../../../../tests/step-regressions/faces_apart_channel.step");
+    assert_eq!(read(channel), (vec![(3, None)], Vec::new()));
+    let imp = step_import(channel).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    // 3 faces of 4 edges, two of which each join two faces.
+    assert_eq!(imp.bodies[0].body.topology().edge_count(), 10, "its faces are joined");
+}
+
+/// #46163: two cubes of side 20 mm that touch in a whole face: two surface models are two solids;
+/// in one model nothing says which face belongs to which cube, so its faces stay apart.
+#[test]
+fn faces_of_bodies_that_touch_are_never_joined_to_each_other() {
+    let (bodies, open) = joined_faces(include_str!("../../../../tests/step-regressions/faces_apart_two_cubes.step"), StepReadMode::default());
+    assert!(matches!(bodies[..], [(6, Some(a)), (6, Some(b))] if (a - 8000.0).abs() < 1e-6 && (b - 8000.0).abs() < 1e-6), "{bodies:?}");
+    assert!(open.is_empty(), "{open:?}");
+    let (bodies, open) =
+        joined_faces(include_str!("../../../../tests/step-regressions/faces_apart_two_cubes_one_model.step"), StepReadMode::default());
+    assert!(matches!(bodies[..], [(_, None)]), "{bodies:?}");
+    assert!(matches!(&open[..], [one] if one.contains("its 12 faces could not be joined")), "{open:?}");
+}
+
+/// #46163: a file of ours writes a surface body's faces as the design has them, so they stay apart.
+#[test]
+fn faces_written_apart_in_a_file_of_ours_stay_apart() {
+    let block = include_str!("../../../../tests/step-regressions/faces_apart_block.step");
+    let ours = block.replace("'Example writer','Example writer'", "'SolidCraft','SolidCraft'");
+    assert_ne!(ours, block);
+    assert_eq!(joined_faces(&ours, StepReadMode::default()), (vec![(7, None)], Vec::new()));
 }

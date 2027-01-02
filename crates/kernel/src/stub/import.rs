@@ -360,6 +360,12 @@ pub fn record_note(_item: Option<u64>, _file: &str, _kind: IssueKind, _faces: us
     detail.to_string()
 }
 
+/// The faces of a record joined where they meet: nothing is joined, and nothing said, without a
+/// kernel.
+pub fn record_faces_joined(_record: &mut solidcraft_kernel_api::import_records::RecordBody, _accuracy: f64) -> Vec<(IssueKind, String)> {
+    Vec::new()
+}
+
 /// What [`import_trims`] lends a reader of exact bodies: the stub makes no trim curves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoTrims;

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use solidcore_record::brep::Brep;
 
-use super::parallel::{Part, placed, record_part, workers};
+use super::parallel::{Note, Part, placed, record_part, workers};
 use super::{ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut, M4, StepImport, StepMetadata, StepNode};
 use crate::{Body, KernelError, Result};
 
@@ -575,6 +575,37 @@ pub fn records_noted(mut records: ImportRecords, imp: &StepImport, notes: Vec<St
     let noted = Arc::new(noted);
     super::remember(recent_key(&records, digest), false, &noted, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok((records, noted))
+}
+
+/// Join the faces of `record`, a surface body of faces its file writes one by one, where they meet
+/// within `accuracy` mm (what the file gives for their edges and vertices), or the record's own
+/// tolerance where that is more, as a STEP import joins them ([`super::apart`]). Returns what
+/// there is to say of the body, for [`record_note`]; the record stays as it is where nothing is
+/// joined.
+pub fn record_faces_joined(record: &mut RecordBody, accuracy: f64) -> Vec<(IssueKind, String)> {
+    let Some(brep) = &record.brep else { return Vec::new() };
+    let tolerance = 2.0 * accuracy.max(brep.tolerance);
+    // The edges are as accurate as the file says, no more: that is the tolerance they get.
+    let mut brep = brep.clone();
+    brep.edges.iter_mut().for_each(|e| e.tolerance = e.tolerance.max(accuracy));
+    brep.vertices.iter_mut().for_each(|v| v.tolerance = v.tolerance.max(accuracy));
+    let pieces = record_part(&brep, &record.face_origin, true).ok().and_then(|part| {
+        let piece = |(k, face): (usize, &u64)| Some((*face, crate::surfaces::face_sheet(&part.body, k).ok()?));
+        part.face_origin.iter().enumerate().map(piece).collect::<Option<Vec<(u64, Body)>>>()
+    });
+    let groups = super::apart::groups(&brep);
+    let Some(sewn) = pieces.and_then(|pieces| super::apart::sewn(&pieces, groups, tolerance)) else { return Vec::new() };
+    if let Some(part) = sewn.part {
+        record.brep = Some(part.body.record().clone());
+        record.sheet = !part.closed;
+        record.face_origin = part.face_origin;
+    }
+    let said = |note| match note {
+        Note::Open(why) => Some((IssueKind::OpenBody, why)),
+        Note::NeedsRepair(why) => Some((IssueKind::NeedsRepair, why)),
+        Note::LeftOut(_) | Note::NotSewn(_) | Note::Repaired(_) => None,
+    };
+    sewn.notes.into_iter().filter_map(said).collect()
 }
 
 /// `records` with the tolerance of each edge raised to a proved bound of the gap its record
