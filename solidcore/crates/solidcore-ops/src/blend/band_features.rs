@@ -35,9 +35,10 @@
 //! A boss with a hole in its top is watched under a round of a concave edge by the hole too, and by
 //! the round over its top: a round that fills the hole, or stays open over the whole boss, is made
 //! once more with every feature kept in the fill ([`with_features_kept_in_fills`]), and covers the
-//! boss with the hole going on up through it (solidcraft#38840). The round of
-//! [`super::carry_on()`] may fill such a hole first, and the finished body is read for it: that
-//! step closes the bores through a tube, and they are opened again after it.
+//! boss with the hole going on up through it (solidcraft#38840). A concave chamfer watches it so
+//! too, and gives back a boss it took where the hole was left as it was (solidcraft#46440). The
+//! round of [`super::carry_on()`] may fill such a hole first, and the finished body is read for
+//! it: that step closes the bores through a tube, and they are opened again after it.
 //!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
@@ -196,8 +197,10 @@ fn in_material(read: Option<Result<PointClass>>) -> Result<Option<bool>> {
 
 /// The probes of `islands` on `body`, each on the side it must stay on: a hole's in its void, a
 /// boss's in its material; `pieces`, whether the bosses' pieces are watched; `bosses_only`, when
-/// only solid bosses are watched (concave chamfers, solidcraft#43467, leaving buried blind bores
-/// and holes as before). `None` where there is none, or none can be read.
+/// only what stands on the face is watched (concave chamfers, solidcraft#43467, leaving the holes
+/// in the face as before): a boss, and the holes in its top with it. A boss whose hole goes
+/// deeper than the boss stands high has its first probe in that hole, and is watched as a
+/// hole there. `None` where there is none, or none can be read.
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
@@ -242,20 +245,18 @@ fn watch(
         }
         let mut bores = Vec::new();
         for probe in &island.bores {
-            if side(read.next())? == Some(PointClass::Outside) && island.fills && !bosses_only {
+            if side(read.next())? == Some(PointClass::Outside) && island.fills {
                 bores.push(point(probe));
             }
         }
         let mut brim = Vec::new();
         for pair in island.brim {
-            if [side(read.next())?, side(read.next())?] == [Some(PointClass::Outside); 2]
-                && !bosses_only
-            {
+            if [side(read.next())?, side(read.next())?] == [Some(PointClass::Outside); 2] {
                 brim.push(pair);
             }
         }
         let kind = match first {
-            Some(PointClass::Outside) if !bosses_only => BandFeatureKind::Hole,
+            Some(PointClass::Outside) if !bosses_only || !bores.is_empty() => BandFeatureKind::Hole,
             Some(PointClass::Inside) => BandFeatureKind::Boss,
             _ => continue,
         };
@@ -447,8 +448,8 @@ pub(super) fn chamfer_sides_over(
 /// is made as before on a copy (`normal`, given the copy and its order). The probes are
 /// classified again. An island whose first probe is read on the other side was lost: the round is
 /// refused ([`Error::BandFeatureLost`]) and the body left as it was. A boss that lost only a
-/// piece, seen by its other probes (or any unbored boss lost by a concave chamfer, solidcraft#43467),
-/// gets it back ([`self`]), and is refused the same way where
+/// piece, seen by its other probes (or a boss lost by a concave chamfer that filled no hole in a
+/// boss's top, solidcraft#43467), gets it back ([`self`]), and is refused the same way where
 /// that join fails. Where a hole in a boss's top is lost, or the boss, the round is made again
 /// keeping what stands in its fill, and refused where that fails or loses one too; under
 /// [`with_bores_unread`] a lost hole alone lets the round stand. A probe read On, or one that cannot be read, keeps the round as main makes
@@ -596,10 +597,10 @@ pub(super) fn round_over(
 }
 
 /// Resolves any watched probes lost by `plain`: refuses lost holes/whole bosses (unless an
-/// all-concave chamfer lost only unbored solid bosses, which [`give_back`] restores by unioning
-/// with `before`), retries with [`with_features_kept_in_fills`] for lost bores, and joins back
-/// lost boss pieces when `can_give_back` is true (all edges concave, so unioning `before` cannot
-/// undo a convex cut).
+/// all-concave chamfer lost bosses and no hole in one that is read, which [`give_back`] restores
+/// by unioning with `before`), retries with [`with_features_kept_in_fills`] for lost bores, and
+/// joins back lost boss pieces when `can_give_back` is true (all edges concave, so unioning
+/// `before` cannot undo a convex cut).
 #[allow(clippy::too_many_arguments)]
 fn resolve_lost(
     body: &Body,
@@ -619,17 +620,21 @@ fn resolve_lost(
         at: [w.at.x, w.at.y, w.at.z],
     };
     let mut gone = lost(&plain, watch)?;
-    let whole_boss_given_back =
-        |w: &Watched| chamfer_fill && can_give_back && w.kind == BandFeatureKind::Boss && !w.bored;
+    let bores_unread = bores_unread();
+    if bores_unread {
+        gone.retain(|w| w.part != Part::Bore);
+    }
+    // a chamfer gives a boss back from the part as it was, unless it filled a hole in a boss's top
+    // that is read: then it is made again with what stands in its fill kept
+    let bore_lost = gone.iter().any(|w| w.part == Part::Bore);
+    let whole_boss_given_back = |w: &Watched| {
+        chamfer_fill && can_give_back && w.kind == BandFeatureKind::Boss && !(w.bored && bore_lost)
+    };
     if let Some(w) = gone
         .iter()
         .find(|w| w.part == Part::Whole && !w.bored && !whole_boss_given_back(w))
     {
         return Err(refused(w));
-    }
-    let bores_unread = bores_unread();
-    if bores_unread {
-        gone.retain(|w| w.part != Part::Bore);
     }
     // a hole in a boss, or that boss: the round once more with what stands in its fill kept
     if let Some(w) = gone

@@ -1,0 +1,1 @@
+blend: a concave chamfer over a boss keeps the hole in its top, and a hole whose mouth a concave blend covers in part goes on up through it (#46440)

@@ -111,18 +111,23 @@
 //!   cuts the round; where the round stands over its top, its bore goes on up from its mouth
 //!   there as a hole's does (`tube_faces`). The holes right through beside it are kept with it.
 //!   A boss of more faces than a caller watches is kept the same way: left to the caller, it
-//!   would be lost without a message. A chamfer is left to its caller unless it asks: refused
-//!   here over a tube, it is cut as the half-space it takes, with every feature in its width. A
-//!   round that would take out a tube, or another boss or hole beside one, is refused
-//!   (`Standing`). A tube that runs into the other wall cuts the round by its outside alone; where
-//!   the round goes on over its top those edges end in the open and part nothing, so the round is
-//!   refused, or made without the tube for a caller that joins it back
+//!   would be lost without a message. A concave chamfer keeps one as a concave round does
+//!   (solidcraft#46440). A round that would take out a tube, or another boss or hole beside one,
+//!   is refused (`Standing`). A tube that runs into the other wall cuts the round by its outside
+//!   alone; where the round goes on over its top those edges end in the open and part nothing,
+//!   so the round is refused, or made without the tube for a caller that joins it back
 //!   (`FilletSession::set_tubes_left_to_caller`).
 //! - **A blind hole in a boss under a concave round (solidcraft#38840).** Where the caller asks for
 //!   every feature, a hole in a boss's top goes on up through a round that covers it, as a tube's
 //!   bore does, whether it ends in the boss or in the body below. A hole that ends in the boss has
 //!   solid ground under it, so the piece of the round over it is told by the hole's own mouth
 //!   (`over_loop`).
+//! - **A hole's mouth a concave round covers in part (solidcraft#46440).** The hole's walls carried
+//!   up keep the pieces the round closes: a wall the round does not cross, and a piece that runs
+//!   on past the whole sheet as far as the wall was carried (`past_the_sheet`), stand over the
+//!   part of the mouth the round leaves open, and go. The face the hole opens in is taken beside
+//!   the pieces kept, even where the round's own edges on it shut it off from the blended edges:
+//!   the tongue inside a U-shaped hole (`edge_on_curves`).
 //! - **A concave round on two sharp far edges (solidcraft#42565).** Too large for both faces beside
 //!   its edge, the round rests on their far edges and covers them whole. Its rails name the faces
 //!   beyond, so the covered faces are taken as faces it rolls on too: a hole in a boss standing on
@@ -141,7 +146,6 @@ use super::{invalid, FilletObject, FilletSession};
 use crate::blend::chamfer_side;
 use crate::blend::fillet_cliff_overflow::{distance_to_surface, edge_curve, plane_of, Refusal};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomType, FilletSurfaceStorage};
-use crate::blend::fillet_solver::p1::{FilletSurfaceGenerator, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p5::{edge_bounds_material_linked, is_concave_edge};
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
@@ -260,6 +264,68 @@ fn edge_along(k: &Kernel, b: &Brep, e: EdgeId, curves: &[Curve], tol: f64) -> Re
         }
         if on {
             return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Not the fork's: whether the edge lies along `curves` together: its ends and three points
+/// between each within `tol` of one of them, not all of the same one ([`edge_along`]).
+fn edge_on_curves(k: &Kernel, b: &Brep, e: EdgeId, curves: &[Curve], tol: f64) -> Result<bool> {
+    let curve = edge::curve(b, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+    let ivl = edge::interval(b, e)?;
+    for i in 0..=4u32 {
+        let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
+        let mut on = false;
+        for c in curves {
+            let dropped = c.drop_point(
+                k,
+                &c.natural_interval(),
+                p,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if dropped.success && dropped.distance <= tol {
+                on = true;
+                break;
+            }
+        }
+        if !on {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not the fork's: whether `piece`, a piece of a hole's wall carried up from its mouth along
+/// `axis` from `at` (`opens`), reaches farther along `axis` than any of `corners`, the sheet's box:
+/// out to where the wall was carried, past the whole sheet. Read at its edges' ends and middles.
+fn past_the_sheet(
+    k: &Kernel,
+    sheet: &Brep,
+    piece: FaceId,
+    opens: Option<(Point3, Vec3, Vec3)>,
+    corners: &[Point3],
+    tol: f64,
+) -> Result<bool> {
+    let Some((at, _, axis)) = opens else {
+        return Ok(false);
+    };
+    let mut most = f64::NEG_INFINITY;
+    for &c in corners {
+        most = smos_max(most, (c - at).dot(axis));
+    }
+    for e in face::p4::edges(sheet, piece, None, false, None)? {
+        let Some(curve) = edge::curve(sheet, e)? else {
+            continue;
+        };
+        let span = edge::interval(sheet, e)?;
+        for share in [0.0, 0.5, 1.0] {
+            if (curve.evaluate_point(k, span.evaluate(share))? - at).dot(axis) > most + tol {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -721,17 +787,18 @@ fn points_along(k: &Kernel, rim_curves: &[Curve]) -> Result<Vec<Point3>> {
     Ok(points)
 }
 
-/// The faces of `b` round the blended edges (along `blended_curves`), up to the edges `stops`:
-/// what the blends take off.
+/// The faces of `b` round the blended edges (along `blended_curves`) and from `seeds`, up to the
+/// edges `stops`: what the blends take off.
 fn taken_faces(
     k: &Kernel,
     b: &Brep,
     stops: &BTreeSet<EdgeId>,
     blended_curves: &[Curve],
+    seeds: &[FaceId],
     tol: f64,
 ) -> Result<BTreeSet<FaceId>> {
-    let mut gone: BTreeSet<FaceId> = BTreeSet::new();
-    let mut front: Vec<FaceId> = Vec::new();
+    let mut gone: BTreeSet<FaceId> = seeds.iter().copied().collect();
+    let mut front: Vec<FaceId> = gone.iter().copied().collect();
     for e in crate::topology::brep::p1::edges(b, None)? {
         if stops.contains(&e) || !edge_along(k, b, e, blended_curves, tol)? {
             continue;
@@ -858,7 +925,7 @@ fn openings_taken(
         }
         pieces.insert(f, of_face);
     }
-    let gone = taken_faces(k, trial, &stops, &blended_curves, tol)?;
+    let gone = taken_faces(k, trial, &stops, &blended_curves, &[], tol)?;
     let mut taken = Vec::new();
     for opening in openings {
         let (strip, left): (Vec<FaceId>, Vec<FaceId>) = pieces
@@ -1747,8 +1814,6 @@ impl FilletSession<'_> {
         // the same with the faces it rolls onto partway along its edge as well: all that the
         // round is tangent to (`rolls_on`)
         let mut tangents: Vec<(Vec<FaceId>, Vec<FaceId>)> = Vec::new();
-        // not the fork's: whether each solver makes a chamfer
-        let mut chamfers: Vec<bool> = Vec::new();
         // not the fork's: whether each round rests on two sharp far edges
         let mut on_two_edges: Vec<bool> = Vec::new();
         for &solver in &solvers {
@@ -1797,21 +1862,11 @@ impl FilletSession<'_> {
             tangents.push((own.clone(), tangent_to));
             rounds.push((own, rolls_on));
             on_two_edges.push(base.rolled_edges.iter().all(Option::is_some));
-            chamfers.push(
-                base.fsg
-                    .as_ref()
-                    .map(FilletSurfaceGenerator::fillet_surface_generator_type)
-                    == Some(FilletSurfaceGeneratorType::Linear),
-            );
         }
-        // not the fork's: whether each round adds material (its edge is concave). A chamfer is
-        // not asked unless its caller wants every feature kept: over a tube its caller cuts the
-        // half-space it takes, which keeps the bosses and holes beside the tube too
+        // not the fork's: whether each round adds material (its edge is concave), a chamfer as a
+        // round
         let mut concave = vec![false; blended_edges.len()];
-        for ((adds, &e), &chamfer) in concave.iter_mut().zip(&blended_edges).zip(&chamfers) {
-            if chamfer && !self.executive.options.keep_in_fills {
-                continue;
-            }
+        for (adds, &e) in concave.iter_mut().zip(&blended_edges) {
             *adds = match is_concave_edge(k, self.objects.target, e) {
                 Ok(is) => is,
                 // read for tubes alone, an edge that cannot be told leaves the round as it was
@@ -2571,13 +2626,21 @@ impl FilletSession<'_> {
             }
         }
         // a boss's continued walls split along their creases, each keeping its piece up to the
-        // footprint
+        // footprint; not the fork's: where the round covers a hole's mouth in part, the pieces of
+        // its walls carried up that the round closes (`walled`, the edges they stand on)
+        let mut walled: Vec<Curve> = Vec::new();
         for feature in &kept {
             if !feature.continued {
                 continue;
             }
             for wall in feature.walls.clone() {
                 let Some(curves) = wall_creases.get(&wall) else {
+                    // a hole's wall carried up that the round does not cross stands over the part
+                    // of the mouth the round leaves open
+                    if feature.fills {
+                        delete(k, sheet, wall)?;
+                        continue;
+                    }
                     self.note_keep_refusal(FilletErrorType::BadMerge, NO_ROUND);
                     return Err(not_built(KeepStop::WallMeetsNoRound));
                 };
@@ -2601,8 +2664,19 @@ impl FilletSession<'_> {
                             break;
                         }
                     }
-                    if !up_to_footprint {
+                    // a piece of a hole's wall carried up that runs on past the whole sheet, as far
+                    // as the wall was carried, is not closed by the round either
+                    let open = up_to_footprint
+                        && feature.fills
+                        && past_the_sheet(k, sheet, piece, feature.opens, &corners, on_tol)?;
+                    if !up_to_footprint || open {
                         delete(k, sheet, piece)?;
+                    } else if feature.fills {
+                        for e in face::p4::edges(sheet, piece, None, false, None)? {
+                            if edge_along(k, sheet, e, &feature.rim_curves, on_tol)? {
+                                walled.push(edge_curve(k, sheet, e)?);
+                            }
+                        }
                     }
                 }
             }
@@ -2669,7 +2743,28 @@ impl FilletSession<'_> {
         for &e in blended_edges {
             blended_curves.push(edge_curve(k, self.objects.target, e)?);
         }
-        let gone = taken_faces(k, self.objects.target, &stops, &blended_curves, tol)?;
+        // not the fork's: where a hole's wall is carried up into a concave round, the face the hole
+        // opens in is under the round beside it, whether or not the round's own edges on that face
+        // shut it off from the blended edges (the tongue inside a U whose mouth the round covers in
+        // part)
+        let mut seeds: Vec<FaceId> = Vec::new();
+        if !walled.is_empty() {
+            let mut hole_walls: BTreeSet<FaceId> = BTreeSet::new();
+            for feature in kept.iter().filter(|f| f.fills && f.continued) {
+                hole_walls.extend(feature.rim_walls.iter().copied());
+            }
+            for e in crate::topology::brep::p1::edges(self.objects.target, None)? {
+                if stops.contains(&e) && edge_on_curves(k, self.objects.target, e, &walled, on_tol)?
+                {
+                    for f in edge::faces(self.objects.target, e, None)? {
+                        if !hole_walls.contains(&f) && !seeds.contains(&f) {
+                            seeds.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        let gone = taken_faces(k, self.objects.target, &stops, &blended_curves, &seeds, tol)?;
         let target_faces = crate::topology::brep::p1::faces(self.objects.target, None)?.len();
         if gone.is_empty() || gone.len() >= target_faces {
             self.note_keep_refusal(FilletErrorType::BadMerge, NOT_CLOSED);
