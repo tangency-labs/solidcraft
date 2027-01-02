@@ -30,8 +30,8 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CircleTwoPointParams>(), &["connect", "construction", "p0", "p1", "sketch"]);
     assert_keys(input_schema_for::<CircleThreePointParams>(), &["connect", "construction", "p0", "p1", "p2", "sketch"]);
     assert_keys(input_schema_for::<ArcThreePointParams>(), &["connect", "construction", "end", "id", "sketch", "start", "through"]);
-    assert_keys(input_schema_for::<SlotCenterToCenterParams>(), &["connect", "p0", "p1", "sketch", "width"]);
-    assert_keys(input_schema_for::<SlotOverallParams>(), &["connect", "p0", "p1", "sketch", "width"]);
+    assert_keys(input_schema_for::<SlotCenterToCenterParams>(), &["connect", "continuity", "lead_in", "p0", "p1", "sketch", "width"]);
+    assert_keys(input_schema_for::<SlotOverallParams>(), &["connect", "continuity", "lead_in", "p0", "p1", "sketch", "width"]);
     assert_keys(
         input_schema_for::<ArcCenterPointParams>(),
         &["center", "clockwise", "connect", "construction", "end", "id", "sketch", "start", "sweep"],
@@ -182,6 +182,12 @@ fn strict_keeps_todays_errors() {
         ("sketch.slot.overall", json!({"p0": [3, 5], "p1": [3, 5], "width": 4})),
         ("sketch.slot.overall", json!({"p0": [0, 5], "p1": [4, 5], "width": 4})),
         ("sketch.slot.overall", json!({"p0": [0, 5], "p1": [3, 5], "width": 4})),
+        ("sketch.slot.center_to_center", json!({"p0": [0, 5], "p1": [10, 5], "width": 4, "continuity": "g3"})),
+        ("sketch.slot.center_to_center", json!({"p0": [0, 5], "p1": [10, 5], "width": 4, "continuity": 2})),
+        ("sketch.slot.center_to_center", json!({"p0": [0, 5], "p1": [10, 5], "width": 4, "lead_in": 0.5})),
+        ("sketch.slot.overall", json!({"p0": [0, 5], "p1": [10, 5], "width": 4, "continuity": "g2", "lead_in": 9})),
+        ("sketch.slot.overall", json!({"p0": [0, 5], "p1": [10, 5], "width": 4, "continuity": "g2", "lead_in": "nope"})),
+        ("sketch.slot.overall", json!({"p0": [0, 5], "p1": [5, 5], "width": 4, "continuity": "g2"})),
     ];
     for (id, p) in &cases {
         let error = |level| session(level).execute(id, p).err().map(|e| e.to_string());
@@ -223,6 +229,10 @@ fn replies_match_the_output_schema_and_forms_are_accepted() {
         ("sketch.slot.center_to_center", json!({"p0": {"x": 0, "y": 120}, "p1": {"x": 20, "y": 120}, "width": 0.5, "connect": false})),
         ("sketch.slot.overall", json!({"p0": [0, 140], "p1": [20, 140], "width": 6})),
         ("sketch.slot.overall", json!({"p0": [0, 160], "p1": [20, 170], "width": 6, "connect": true, "sketch": null})),
+        ("sketch.slot.overall", json!({"p0": [0, 180], "p1": [20, 180], "width": 6, "continuity": " G2 "})),
+        ("sketch.slot.center_to_center", json!({"p0": [0, 200], "p1": [20, 200], "width": 6, "continuity": "curvature", "lead_in": 0.5})),
+        ("sketch.slot.center_to_center", json!({"p0": [0, 220], "p1": [20, 220], "width": 6, "continuity": "g2", "lead_in": "1/2"})),
+        ("sketch.slot.center_to_center", json!({"p0": [0, 240], "p1": [20, 240], "width": 6, "continuity": "", "lead_in": null})),
     ];
     let point_calls = [
         json!({"point": [30, 30]}),
@@ -251,6 +261,32 @@ fn replies_match_the_output_schema_and_forms_are_accepted() {
     let r = run(&mut s, "sketch.point", json!({"point": [3, 95], "constructon": true}));
     assert!(conforms(point, point, &r), "{r} doesn't match {point}");
     assert!(r["param_warnings"].as_array().is_some_and(|w| w.len() == 1), "{r}");
+}
+
+/// The words the schema lists for a slot's ends are the ones the commands read, however they are
+/// typed.
+#[test]
+fn a_slots_continuity_is_read_as_its_schema_says() {
+    let schema = input_schema_for::<SlotCenterToCenterParams>();
+    // `conforms` doesn't read patterns: the text of the one that says what the commands read.
+    let ws = crate::schema::types::whitespace_class();
+    let words = "|[gG][11]|[tT][aA][nN][gG][eE][nN][tT]|[gG][22]|[cC][uU][rR][vV][aA][tT][uU][rR][eE]";
+    assert_eq!(schema.as_value()["$defs"]["SlotContinuity"]["pattern"], json!(format!("^[{ws}]*({words})[{ws}]*$")));
+    for (word, read) in [
+        ("g1", true),
+        ("Tangent", true),
+        ("G2", true),
+        (" curvature\t", true),
+        ("CURVATURE", true),
+        ("", true),
+        ("  ", true),
+        ("g3", false),
+        ("g 2", false),
+        ("g1 g2", false),
+    ] {
+        let p = json!({"p0": [0, 0], "p1": [40, 0], "width": 6, "continuity": word});
+        assert_eq!(session(ParamCheck::Off).execute("sketch.slot.center_to_center", &p).is_ok(), read, "{word:?}");
+    }
 }
 
 /// The same calls give the same JSON with the check off and in strict.

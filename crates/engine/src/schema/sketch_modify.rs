@@ -1,5 +1,5 @@
 //! Contracts and result types for the commands in `cmd/sketch_modify.rs`: `sketch.trim`,
-//! `sketch.trim.path`, `sketch.break`, `sketch.extend`, `sketch.fillet`, `sketch.fillet.edit`, the three
+//! `sketch.trim.path`, `sketch.break`, `sketch.extend`, `sketch.fillet`, `sketch.fillet.edit`, `sketch.slot.edit`, the three
 //! `sketch.chamfer.*`, `sketch.offset`, `sketch.offset.break`, `sketch.mirror`, `sketch.move`,
 //! `sketch.scale`, `sketch.transform` and the two `sketch.pattern.*` (#12551).
 //!
@@ -44,6 +44,7 @@ use super::check::whole;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::Created;
+use super::sketch_shapes::SlotContinuity;
 use super::types::{Direction2, LengthExpr, Move2, Move3, NumberExpr, Point2, Point3, StringList};
 use crate::params::{self, expr, num, str_};
 
@@ -689,6 +690,43 @@ impl FilletEditParams {
     fn read(p: &Value) -> Read<Self> {
         let sketch = sketch_of(p)?;
         Ok(FilletEditParams { curves: names(p, "curves")?, kind: SketchFilletType::read(p)?, lead_in: lead_in_of(p)?, sketch })
+    }
+}
+
+/// Give straight slots already in a sketch other round ends: arcs tangent to the sides become
+/// curvature-continuous ones or the other way round, or the lead-ins of those get longer or shorter.
+/// Each slot keeps the centres of its round ends (its outer ends instead, if `sketch.slot.overall`
+/// drew it), its width and its curves, and its dimensions keep their values. One undo step.
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = slot_edit_required)]
+pub struct SlotEditParams {
+    /// The slots, each by the id of one of its curves (one id is taken as a list of one): a side, a
+    /// round end, a lead-in or the centre line. A slot named twice is changed once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "StringList")]
+    pub curves: Option<Vec<String>>,
+    /// How the round ends meet the sides, as the slot commands draw them: `g1` (also `tangent`) or
+    /// `g2` (also `curvature`). Default: as each slot's do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<SlotContinuity>,
+    /// How long the lead-ins of curvature-continuous ends are, as in the slot commands. Default: as
+    /// long as each slot's are, 1 for one that had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "NumberExpr")]
+    pub lead_in: Option<Expr>,
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+fn slot_edit_required(schema: &mut Schema) {
+    require(schema, "curves");
+}
+
+impl SlotEditParams {
+    fn read(p: &Value) -> Read<Self> {
+        let continuity = if p.get("continuity").is_some_and(|v| !v.is_null()) { Some(SlotContinuity::read(p)?) } else { None };
+        Ok(SlotEditParams { curves: names(p, "curves")?, continuity, lead_in: lead_in_of(p)?, sketch: sketch_of(p)? })
     }
 }
 
@@ -1734,6 +1772,7 @@ read_params!(
     ExtendParams,
     FilletParams,
     FilletEditParams,
+    SlotEditParams,
     ChamferEqualParams,
     ChamferTwoParams,
     ChamferDistanceAngleParams,
@@ -1975,6 +2014,32 @@ pub struct FilletEditResult {
     /// The rounds named, with the ids they had.
     pub curves: Vec<String>,
     /// The constraints that went with points only the old shape had. Left out when none did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<String>,
+    /// The sketch's solve: `{solved, dof}`.
+    pub sketch: Value,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A straight slot that `sketch.slot.edit` changed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EditedSlot {
+    /// Its curves: a side, a round end, the other side and the other round end, with the ids they
+    /// had, then the lead-ins.
+    pub curves: Vec<String>,
+    /// The lead-ins beside its round ends, with `g2` ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead_ins: Vec<String>,
+}
+
+/// What `sketch.slot.edit` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SlotEditResult {
+    /// The slots named, in that order.
+    pub slots: Vec<EditedSlot>,
+    /// The constraints that went with points only the old ends had. Left out when none did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.

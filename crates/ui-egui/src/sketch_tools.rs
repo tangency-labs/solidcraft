@@ -3358,13 +3358,11 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         }
     }
     if let Some(hover) = t.hover.as_ref()
-        && let Some(curve) = crate::tools::preview_curve(
-            t,
-            crate::sketch_dims::shown(app, t, hover),
-            None,
-            crate::sketch_dims::locked_value(app, t, "Rho"),
-            crate::sketch_dims::locked_value(app, t, "Width"),
-        )
+        && let shown = crate::sketch_dims::shown(app, t, hover)
+        && let Some(curve) = crate::sketch_slot::preview(app, t, shown).unwrap_or_else(|| {
+            let locked = |label: &str| crate::sketch_dims::locked_value(app, t, label);
+            crate::tools::preview_curve(t, shown, None, locked("Rho"), locked("Width"))
+        })
     {
         crate::tools::paint_preview_curve(curve, &ss.plane, painter, proj, drawn, crate::sketch_palette::mode(app));
     }

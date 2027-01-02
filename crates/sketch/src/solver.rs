@@ -768,7 +768,10 @@ impl State<'_> {
     /// a few billionths of its size from it: for what measures along a curve.
     fn pieces(&self, c: usize) -> Vec<Seg2> {
         let at = |i: usize| self.p(i);
-        let lead_in = self.sk.curves.get(c).and_then(|curve| crate::lead_in::segs_at(&curve.kind.lead_in()?, &at));
+        let lead_in = self.sk.curves.get(c).and_then(|curve| match curve.kind.lead_in() {
+            Some(points) => crate::lead_in::segs_at(&points, &at),
+            None => curve.kind.circle_lead_in()?.segs(&at),
+        });
         lead_in.unwrap_or_else(|| self.segs(c))
     }
     /// Where a point at share `at` of curve `c`'s length lies, with trial values.
@@ -854,6 +857,16 @@ impl State<'_> {
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => {
                 let (cc, r) = self.round(c);
                 (cc - self.p(p)) / (r * r).max(1e-24)
+            }
+            // A lead-in into an arc has the circle's own curvature at the end that runs into it, and
+            // none where it leaves its side.
+            CurveKind::Spline { .. } if let Some(lead) = kind.circle_lead_in() => {
+                let [_, on_arc] = lead.ends();
+                if on_arc != p {
+                    return Vec2::ZERO;
+                }
+                let (centre, r) = lead.circle(&|i| self.p(i));
+                (centre - self.p(p)) / (r * r).max(1e-24)
             }
             // A lead-in round has none where it leaves its lines.
             CurveKind::Spline { .. } if kind.lead_in().is_some_and(|round| round.ends().contains(&p)) => Vec2::ZERO,
@@ -1379,6 +1392,12 @@ enum Block<'a> {
     },
     /// A lead-in round's points are that round's ([`cad_geom::lead_in::rows`]).
     LeadIn(crate::lead_in::LeadInPoints),
+    /// The points of a lead-in into an arc are that lead-in's, which turns anticlockwise if `left`
+    /// ([`cad_geom::circle_lead_in::CircleLeadIn::rows`]).
+    CircleLeadIn {
+        of: crate::circle_lead_in::CircleLeadInPoints,
+        left: bool,
+    },
     /// A sketch group's member point `p` at its place (u, v) in the frame of the group's axis
     /// from `o` to `x`: `p = o + u·d + v·perp(d)`, `d = x − o`. `f`: the group, by its index
     /// in [`Sketch::frame_rows`].
@@ -1423,6 +1442,7 @@ fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
         Block::Closure { a, b } => Block::Closure { a: *a, b: *b },
         Block::Arc { c, a, b } => Block::Arc { c: *c, a: *a, b: *b },
         Block::LeadIn(points) => Block::LeadIn(*points),
+        Block::CircleLeadIn { of, left } => Block::CircleLeadIn { of: *of, left: *left },
         Block::Frame { p, o, x, u, v, f } => Block::Frame { p: *p, o: *o, x: *x, u: *u, v: *v, f: *f },
         Block::FrameLength { o, x, l0 } => Block::FrameLength { o: *o, x: *x, l0: *l0 },
         Block::FrameRadius { r, o, x, k, l0, f } => Block::FrameRadius { r: *r, o: *o, x: *x, k: *k, l0: *l0, f: *f },
@@ -1447,6 +1467,7 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
             out.push(cc.dist(s.p(*b)) - cc.dist(s.p(*a)));
         }
         Block::LeadIn(points) => out.extend(cad_geom::lead_in::rows(s.p(points.corner), points.sides.map(|p| s.p(p)), points.reach)),
+        Block::CircleLeadIn { of, left } => out.extend(of.shape.rows(of.points.map(|p| s.p(p)), *left)),
         Block::Frame { p, o, x, u, v, .. } => {
             let origin = s.p(*o);
             let d = s.p(*x) - origin;
@@ -1768,6 +1789,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
         Block::Closure { a, b } => vec![P(*a), P(*b)],
         Block::Arc { c, a, b } => vec![P(*c), P(*a), P(*b)],
         Block::LeadIn(points) => std::iter::once(points.corner).chain(points.sides).map(P).collect(),
+        Block::CircleLeadIn { of, .. } => of.points.map(P).to_vec(),
         Block::Frame { p, o, x, .. } => vec![P(*p), P(*o), P(*x)],
         Block::FrameLength { o, x, .. } => vec![P(*o), P(*x)],
         Block::FrameRadius { r, l0: Some(_), .. } => vec![C(*r)],
@@ -4028,6 +4050,10 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
             raw.push(Block::Arc { c, a, b });
         }
         raw.extend(c.kind.lead_in().map(Block::LeadIn));
+        raw.extend(c.kind.circle_lead_in().map(|of| {
+            let left = of.turns_left(&|i| sk.point(i).unwrap_or_default());
+            Block::CircleLeadIn { of, left }
+        }));
     }
     for (_, offset) in sk.driven_offsets() {
         raw.extend(offset.per_piece().into_iter().map(|piece| Block::Offset(std::rc::Rc::new(piece))));
@@ -5356,9 +5382,10 @@ fn mirror_arc(sk: &mut Sketch, arc: usize, p: usize, across: usize) {
     swap_arc_ends(sk, arc);
 }
 
-/// The constraints, by their places, that hold a line to a lead-in round it runs on out of, read at
-/// `pos`, as a fillet's line leaves its arc: the `PointOnCurve` of the round's corner on each of its
-/// lines. A line with no length left, or turned back along the curve, does not run on.
+/// The constraints, by their places, that hold a line to a lead-in it runs on out of, read at `pos`,
+/// as a fillet's line leaves its arc: the `Tangent` of a slot's side with its lead-in, and the
+/// `PointOnCurve` of a curvature-continuous round's corner on each of its lines. A line with no
+/// length left, or turned back along the curve, does not run on.
 fn lines_out_of_lead_ins(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<usize> {
     let rounds: std::collections::BTreeMap<usize, usize> =
         sk.curves.iter().enumerate().filter_map(|(i, c)| Some((c.kind.lead_in()?.corner, i))).collect();
@@ -5371,7 +5398,10 @@ fn lines_out_of_lead_ins(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<usize>
         let far = if p == a { b } else { a };
         Some(cad_geom::sketch::runs_along(pos(p), pos(far), pos(next), pos(p), 1e-9))
     };
+    let lead_in = |curve: usize| sk.curves.get(curve).is_some_and(|c| c.kind.circle_lead_in().is_some());
     let held = |kind: &ConstraintKind| match *kind {
+        ConstraintKind::Tangent { a, b } if lead_in(b) => runs_on(a, b),
+        ConstraintKind::Tangent { a, b } if lead_in(a) => runs_on(b, a),
         ConstraintKind::PointOnCurve { p, c } => rounds.get(&p).and_then(|round| runs_on(c, *round)),
         _ => None,
     };

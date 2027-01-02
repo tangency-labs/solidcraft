@@ -958,6 +958,241 @@ fn sk_dof(s: &Session) -> usize {
     s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.dof
 }
 
+/// What a slot's curvature-continuous ends add to the area between its arcs' centres, over the square
+/// of half its width; `pi` for plain ends. The end is made of a square corner's round of radius 1,
+/// scaled to a half width of 1: that leaves [`ROUND_LEAVES_OUT`] out of its corner and has the
+/// curvature 1.178331274932518 in its middle, 1 - 1/√2 from either side, where the arc takes over.
+fn curvature_ends_add() -> f64 {
+    let [arc, side] = curvature_end();
+    2.0 - 2.0 * ROUND_LEAVES_OUT / (side * side) + std::f64::consts::FRAC_PI_2 * arc * arc
+}
+
+/// The radius of that end's arc over half the width of the slot, and what the round is scaled by.
+fn curvature_end() -> [f64; 2] {
+    use std::f64::consts::FRAC_1_SQRT_2;
+    let bend = 1.178_331_274_932_518;
+    let side = 1.0 - FRAC_1_SQRT_2 + FRAC_1_SQRT_2 / bend;
+    [1.0 / (bend * side), side]
+}
+
+/// `sketch.slot.edit` gives placed slots other ends, one undo step each: about the same centres, or
+/// between the same outer ends for an Overall Slot, as wide, with the same curves, and nothing over once
+/// they are as they were. The width stays the parameter's it was drawn with, and the area says what the
+/// ends are.
+#[test]
+fn placed_slots_change_between_tangent_and_curvature_continuous_ends() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    let first = run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [40, 0], "width": "w"}));
+    let second = run(&mut s, "sketch.slot.overall", json!({"p0": [0, 30], "p1": [50, 30], "width": 10}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["a1.center", "a2.center"]}));
+    let names: Vec<Vec<String>> = [&first, &second].iter().map(|made| curves(made)).collect();
+    let count = |s: &Session| (sk(s).points.len(), sk(s).curves.len(), sk(s).constraints.len());
+    let (plain, dof) = (count(&s), sk_dof(&s));
+    // What the ends add to the area, and the radius of their arcs over half the width.
+    let (plain_ends, usual) = ([std::f64::consts::PI, 1.0], [curvature_ends_add(), curvature_end()[0]]);
+    let half_lead_in = {
+        // the same from a round of half a lead-in: its area and its arc, and what a slot drawn with it has
+        let mut drawn = new_sketch();
+        let made =
+            run(&mut drawn, "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [40, 0], "width": 10, "continuity": "g2", "lead_in": 0.5}));
+        let sketch = sk(&drawn);
+        [(area(&drawn) - 400.0) / 25.0, sketch.radius(sketch.curve_index(&curves(&made)[1]).unwrap()).unwrap() / 5.0]
+    };
+    for (k, of) in half_lead_in.iter().enumerate() {
+        assert!(*of > usual[k] && *of < plain_ends[k], "{half_lead_in:?}");
+    }
+    // The first slot's centres are 40 apart, and the second is 50 long from end to end.
+    let check = |s: &Session, [ends, arc]: [f64; 2], what: &str| {
+        assert!(solved(s), "{what}");
+        let expected = (40.0 + 50.0 - 2.0 * arc * 5.0) * 10.0 + 2.0 * ends * 25.0;
+        assert!((area(s) - expected).abs() < 1e-4, "{what}: {} != {expected}", area(s));
+        let (lo, hi) = sk(s).bounds().unwrap();
+        assert!(lo.x.abs() <= 5.0 + 1e-6 && (hi.x - 50.0).abs() < 1e-6, "{what}: {lo:?} {hi:?}");
+    };
+    for (change, ends) in [
+        (json!({"continuity": "g2"}), usual),
+        (json!({"lead_in": "1 / 2"}), half_lead_in),
+        // the continuity they have already keeps their lead-ins
+        (json!({"continuity": "Curvature"}), half_lead_in),
+        (json!({"continuity": "g1"}), plain_ends),
+        (json!({"continuity": "g2", "lead_in": 0.5}), half_lead_in),
+    ] {
+        let (undo, before) = (s.undo.len(), s.doc.to_json());
+        let mut p = change.clone();
+        // a side, a lead-in or an arc, and the second slot twice
+        let last = sk(&s).curves.iter().rposition(|c| c.kind.circle_lead_in().is_some()).map_or(names[1][1].clone(), |i| sk(&s).curves[i].id.clone());
+        p["curves"] = json!([names[0][0], names[1][2], last]);
+        let reply = run(&mut s, "sketch.slot.edit", p);
+        assert_eq!((&reply["sketch"]["dof"], &reply["released"]), (&json!(dof), &Value::Null), "{change}: {reply}");
+        let slots = reply["slots"].as_array().unwrap();
+        assert_eq!(slots.len(), 2, "{reply}");
+        for (slot, names) in slots.iter().zip(&names) {
+            let (mut now, mut was) = (curves(slot)[..4].to_vec(), names[..4].to_vec());
+            now.sort();
+            was.sort();
+            assert_eq!(now, was, "{change}");
+            assert_eq!(slot["lead_ins"].as_array().map_or(0, Vec::len), if change["continuity"] == "g1" { 0 } else { 4 }, "{change}");
+        }
+        check(&s, ends, &change.to_string());
+        let after = s.doc.to_json();
+        if after != before {
+            assert_eq!(s.undo.len(), undo + 1);
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.to_json(), before, "{change}");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(s.doc.to_json(), after, "{change}");
+        }
+    }
+    run(&mut s, "sketch.slot.edit", json!({"curves": [names[0][0], names[1][0]], "continuity": "g1"}));
+    assert_eq!(count(&s), plain, "nothing is left over");
+    run(&mut s, "sketch.slot.edit", json!({"curves": names[0][0], "continuity": "g2"}));
+    // The first slot is as wide as the parameter says still, and only that one is.
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "16 mm"}));
+    assert!(solved(&s));
+    let expected = 40.0 * 16.0 + curvature_ends_add() * 64.0 + 400.0 + std::f64::consts::PI * 25.0;
+    assert!((area(&s) - expected).abs() < 1e-4, "{} != {expected}", area(&s));
+}
+
+/// What is built from a slot follows its ends without a word: the slot itself extruded, a plate it is
+/// a hole of, and a wall drawn along it. Each is as if the slot had been drawn that way.
+#[test]
+fn features_follow_a_slot_whose_ends_change() {
+    let build = |drawn: &str| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [60, 20]}));
+        let slot = curves(&run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [40, 0], "width": 10, "continuity": drawn})));
+        // A spline's hole beside it: a pick with a free curve anywhere in it is kept hole by hole.
+        run(&mut s, "sketch.ellipse", json!({"center": [20, 13], "major": [26, 13], "minor_radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch = s.doc.features.first().unwrap().id;
+        for (profile, body) in [(plate_or_slot(&s, sketch, true), "Plate"), (plate_or_slot(&s, sketch, false), "Slot")] {
+            run(&mut s, "solid.extrude", json!({"sketch": sketch, "profiles": [profile], "distance": 5, "operation": "new", "body_name": body}));
+        }
+        let wall = json!({"sketch": sketch, "thin": true, "curves": slot, "thickness": 1, "distance": 5, "operation": "new", "body_name": "Wall"});
+        run(&mut s, "solid.extrude", wall);
+        (s, sketch, slot)
+    };
+    let volumes = |s: &Session, what: &str| {
+        for r in &s.model.results {
+            assert!(r.error.is_none() && r.warning.is_none(), "{what}: {:?} {:?}", r.error, r.warning);
+        }
+        ["Plate", "Slot", "Wall"].map(|name| {
+            let state = s.model.state();
+            let body = state.body(name).unwrap_or_else(|| panic!("{what}: no {name}"));
+            solidcraft_kernel::measure(&body.body).unwrap().volume
+        })
+    };
+    let same = |a: [f64; 3], b: [f64; 3], what: &str| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-2), "{what}: {a:?} != {b:?}");
+    let expected = |ends: f64| {
+        let slot = 5.0 * (400.0 + 25.0 * ends);
+        [5.0 * (80.0 * 40.0 - std::f64::consts::PI * 18.0) - slot, slot]
+    };
+    for (from, to) in [("g1", "g2"), ("g2", "g1")] {
+        let (mut s, sketch, slot) = build(from);
+        let (was, wanted) = (volumes(&s, from), volumes(&build(to).0, to));
+        let [plate, own] = expected(if to == "g2" { curvature_ends_add() } else { std::f64::consts::PI });
+        assert!((wanted[0] - plate).abs() < 1e-2 && (wanted[1] - own).abs() < 1e-2, "{to}: {wanted:?} is not {plate}, {own}");
+        run(&mut s, "sketch.slot.edit", json!({"sketch": sketch, "curves": slot[0], "continuity": to}));
+        same(volumes(&s, &format!("{from} to {to}")), wanted, to);
+        run(&mut s, "sketch.slot.edit", json!({"sketch": sketch, "curves": slot[1], "continuity": from}));
+        same(volumes(&s, &format!("{from} to {to} and back")), was, from);
+    }
+}
+
+/// Where another curve crosses a slot just where its round end starts, the regions there are others
+/// with lead-ins. A feature made from one of two that only the sides of the same curves tell apart
+/// says it cannot find it, never takes another one, and has it back with the ends it was picked at.
+#[test]
+fn a_region_that_goes_with_a_slots_round_end_is_missed_not_mistaken() {
+    let mut s = new_sketch();
+    let slot = curves(&run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [40, 0], "width": 10})));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.features.first().unwrap().id;
+    let areas: Vec<f64> = s.model.state().sketch(sketch).unwrap().profiles.iter().map(|p| p.area).collect();
+    let lens = areas.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+    let made = run(&mut s, "solid.extrude", json!({"sketch": sketch, "profiles": [lens], "distance": 5, "operation": "new"}));
+    let feature = made["feature"].as_u64().unwrap();
+    let error = |s: &Session| s.model.results.iter().find(|r| r.id == feature).unwrap().error.clone();
+    assert_eq!(error(&s), None);
+    run(&mut s, "sketch.slot.edit", json!({"sketch": sketch, "curves": slot[0], "continuity": "g2"}));
+    let missed = error(&s).unwrap().to_string();
+    assert!(missed.contains("profile") && missed.contains(&slot[1]), "{missed}");
+    assert!(s.model.state().bodies.is_empty());
+    run(&mut s, "sketch.slot.edit", json!({"sketch": sketch, "curves": slot[0], "continuity": "g1"}));
+    assert_eq!(error(&s), None);
+    let volume = solidcraft_kernel::measure(&s.model.state().bodies.first().unwrap().body).unwrap().volume;
+    assert!((volume - 5.0 * areas[lens]).abs() < 1e-6, "{volume}");
+}
+
+/// The index of the profile that is the plate round the slot, or of the slot in it.
+fn plate_or_slot(s: &Session, sketch: u64, plate: bool) -> usize {
+    let state = s.model.state();
+    let profiles = &state.sketch(sketch).unwrap().profiles;
+    profiles.iter().position(|p| p.area > 1000.0 && plate || !plate && p.area > 400.0 && p.area < 1000.0).unwrap()
+}
+
+/// A mirrored slot changes with its source, whichever is named, and both stay where they are: about
+/// their centres, or between the outer ends of an Overall Slot.
+#[test]
+fn a_mirrored_slot_changes_with_its_source() {
+    mirrored_slots_change("sketch.slot.center_to_center", json!({"p0": [20, 0], "p1": [60, 0], "width": 10}), |_| [20.0, 60.0]);
+    mirrored_slots_change("sketch.slot.overall", json!({"p0": [15, 0], "p1": [65, 0], "width": 10}), |arc| [15.0 + arc, 65.0 - arc]);
+}
+
+/// `centres`: where the centres of the slot's round ends are along it, by the radius of their arcs.
+fn mirrored_slots_change(command: &str, size: Value, centres: fn(f64) -> [f64; 2]) {
+    let mut s = new_sketch();
+    let slot = curves(&run(&mut s, command, size));
+    let axis = curves(&run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 20]], "construction": true})))[0].clone();
+    let copy = curves(&run(&mut s, "sketch.mirror", json!({"entities": slot, "line": axis})));
+    let dof = sk_dof(&s);
+    let (tangent, curvature) = ((std::f64::consts::PI, 5.0), (curvature_ends_add(), 5.0 * curvature_end()[0]));
+    for (named, continuity, (ends, arc)) in [(&slot, "g2", curvature), (&copy, "g1", tangent), (&copy, "g2", curvature)] {
+        let reply = run(&mut s, "sketch.slot.edit", json!({"curves": [named[1]], "continuity": continuity}));
+        assert_eq!((&reply["sketch"]["dof"], &reply["released"]), (&json!(dof), &Value::Null), "{reply}");
+        let [from, to] = centres(arc);
+        let expected = 2.0 * ((to - from) * 10.0 + 25.0 * ends);
+        assert!((area(&s) - expected).abs() < 1e-4, "{command} {continuity}: {} != {expected}", area(&s));
+        let (lo, hi) = sk(&s).bounds().unwrap();
+        assert!((hi.x - to - arc).abs() < 1e-6 && (lo.x + hi.x).abs() < 1e-6 && (lo.y + hi.y).abs() < 1e-6, "{command} {continuity}: {lo:?} {hi:?}");
+    }
+}
+
+/// What cannot change says why and leaves the sketch as it was.
+#[test]
+fn changing_a_placed_slot_says_what_stops_it() {
+    let mut s = new_sketch();
+    let slot = curves(&run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [8, 0], "width": 10})));
+    let long = curves(&run(&mut s, "sketch.slot.center_to_center", json!({"p0": [0, 30], "p1": [40, 30], "width": 10})));
+    let line = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 60], [10, 60]]})))[0].clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": long, "dir": [0, 1], "count": 2, "spacing": 60}));
+    let before = s.doc.to_json();
+    // Of 8 between the centres, the usual lead-ins need 2 x 1.138894 x 5 = 11.38894.
+    for (p, says) in [
+        (json!({"curves": [], "continuity": "g2"}), "curves"),
+        (json!({"curves": ["nope"], "continuity": "g2"}), "unknown curve `nope`"),
+        (json!({"curves": [line], "continuity": "g2"}), "is not part of a straight slot"),
+        (json!({"curves": [slot[0]]}), "say what to change"),
+        (json!({"curves": [slot[0]], "continuity": "g3"}), "g1 (tangent) or g2 (curvature)"),
+        (json!({"curves": [slot[0]], "lead_in": 0.5}), "has tangent ends"),
+        (json!({"curves": [slot[0]], "continuity": "g1", "lead_in": 0.5}), "`lead_in` is for curvature-continuous ends"),
+        (json!({"curves": [slot[0]], "continuity": "g2", "lead_in": 9}), "between 0.2 and 3"),
+        (json!({"curves": [slot[0]], "continuity": "g2"}), "11.38894 mm"),
+        (json!({"curves": [slot[0]], "continuity": "g2"}), "`lead_in` 0.73 or less"),
+        (json!({"curves": [slot[0]], "continuity": "g2", "lead_in": 0.74}), "too short"),
+        (json!({"curves": [long[0]], "continuity": "g2"}), "a pattern or an offset"),
+    ] {
+        let e = s.execute("sketch.slot.edit", &p).unwrap_err().to_string();
+        assert!(e.contains(says), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+    }
+    // The lead-in it names does fit.
+    run(&mut s, "sketch.slot.edit", json!({"curves": [slot[0]], "continuity": "g2", "lead_in": 0.73}));
+    assert!(solved(&s));
+}
+
 #[test]
 fn filleting_a_side_keeps_its_original_midpoint() {
     let mut s = new_sketch();

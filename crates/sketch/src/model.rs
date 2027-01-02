@@ -2703,7 +2703,7 @@ impl Sketch {
                 (Some(a), Some(b)) if a != b => Some(vec![*a, *b]),
                 _ => None,
             },
-            kind => kind.lead_in().is_some().then(|| kind.point_ids()),
+            kind => (kind.lead_in().is_some() || kind.circle_lead_in().is_some()).then(|| kind.point_ids()),
         });
         // A group joins its axis ends, its member points and its member radii.
         let groups = self.frame_rows().into_iter().map(|f| {
@@ -2842,6 +2842,9 @@ impl Sketch {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
                 if let Some(points) = cu.kind.lead_in() {
                     return crate::lead_in::segs_at(&points, &|i| self.point(i).unwrap_or_default());
+                }
+                if let Some(points) = cu.kind.circle_lead_in() {
+                    return points.segs(&|i| self.point(i).unwrap_or_default());
                 }
                 nurbs.segs(&p, *degree)
             }

@@ -12,14 +12,24 @@ use crate::params::{bad, string_list};
 use crate::schema::sketch_modify::{FilletEditResult, SketchFilletType};
 use crate::{Result, Session};
 
+/// What a fillet's `lead_in` is for, and what asks for that.
+pub(super) const ROUND: (&str, &str) = ("a curvature-continuous round", "`type` curvature");
+
 /// How far the curvature-continuous round `p` asks for starts from its corner, over an arc of its
 /// radius (`lead_in`, 1 when left out); `None` for an arc. A sketch keeps the number `lead_in` comes
-/// to now, not the expression.
-pub(super) fn reach_asked(doc: &solidcraft_doc::Document, p: &Value, curvature: bool, paper: bool, cmd: &str) -> Result<Option<f64>> {
+/// to now, not the expression. `(what, how)`: what a `lead_in` is for, and what asks for that.
+pub(in crate::cmd) fn reach_asked(
+    doc: &solidcraft_doc::Document,
+    p: &Value,
+    curvature: bool,
+    paper: bool,
+    cmd: &str,
+    (what, how): (&str, &str),
+) -> Result<Option<f64>> {
     let given = features::optional_expr(p, "lead_in", cmd)?;
     match (curvature, given) {
         (false, None) => Ok(None),
-        (false, Some(_)) => Err(bad(cmd, "`lead_in` is for a curvature-continuous round: give it with `type` curvature")),
+        (false, Some(_)) => Err(bad(cmd, format!("`lead_in` is for {what}: give it with {how}"))),
         (true, None) => Ok(Some(LEAD_IN)),
         (true, Some(given)) => {
             let length = drawn_value(doc, &given, Kind::Unitless, paper).map_err(|e| bad(cmd, format!("lead_in: {e}")))?;
@@ -37,7 +47,11 @@ pub(super) fn reach_asked(doc: &solidcraft_doc::Document, p: &Value, curvature: 
 /// that a round takes does.
 pub(super) fn lead_in_that_fits(reach: f64, needs: f64, room: f64) -> Option<String> {
     let usable = room - solidcraft_sketch::ENDPOINT_JOIN_TOL;
-    let longest = cad_geom::lead_in::length_of(reach * usable / needs);
+    shown_lead_in(cad_geom::lead_in::length_of(reach * usable / needs))
+}
+
+/// The longest lead-in that has room, `longest`, as text, rounded down; `None` for one no round takes.
+pub(in crate::cmd) fn shown_lead_in(longest: f64) -> Option<String> {
     let shown = (longest * 100.0 - 1e-6).floor() / 100.0;
     (shown >= LENGTHS[0]).then(|| format!("{shown}"))
 }
@@ -55,7 +69,7 @@ pub(super) fn edit_fillet(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let paper = s.sheet_sketching();
     let (released, info) = edit(s, p, cmd, true, |sk, doc| {
-        let reach = reach_asked(doc, p, kind != Some(SketchFilletType::Constant), paper, cmd)?;
+        let reach = reach_asked(doc, p, kind != Some(SketchFilletType::Constant), paper, cmd, ROUND)?;
         super::super::sketch_group::refuse_members(sk, &rounds, cmd)?;
         let mut asked = Vec::new();
         for id in &rounds {

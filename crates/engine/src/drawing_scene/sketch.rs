@@ -309,6 +309,8 @@ fn pieces(solved: &SolvedSheetSketch, curve: &Curve, sk: &Sketch, entities: &mut
         }
         // A curvature-continuous fillet draws as a run of polynomial pieces.
         kind if kind.lead_in().is_some() => Ok(cad_geom::lead_in::PIECES),
+        // So does the lead-in beside an arc of a slot's curvature-continuous end.
+        kind if kind.circle_lead_in().is_some() => Ok(cad_geom::circle_lead_in::PIECES),
         CurveKind::Spline { nurbs: Some(nurbs), .. } => Ok(nurbs.knots.windows(2).filter(|pair| pair[0] < pair[1]).count()),
         CurveKind::Spline { pts, degree, control, .. } => Ok(pts.len() - if *control { usize::from(*degree) } else { 1 }),
     }

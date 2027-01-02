@@ -306,7 +306,7 @@ pub enum UpAxis {
 
 /// Case-insensitive words (`word`), each letter in both cases, as a pattern; the pattern allows
 /// the whitespace Rust's `trim` removes around them when `padded`.
-fn words_pattern(words: &[&str], padded: bool) -> String {
+pub(super) fn words_pattern(words: &[&str], padded: bool) -> String {
     let word = |w: &str| w.chars().map(|c| format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())).collect::<String>();
     let alternatives = words.iter().map(|w| word(w)).collect::<Vec<_>>().join("|");
     if padded {

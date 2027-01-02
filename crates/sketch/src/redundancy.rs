@@ -36,6 +36,7 @@ pub(super) fn block_constraint(b: &Block) -> Option<usize> {
         Block::Closure { .. }
         | Block::Arc { .. }
         | Block::LeadIn(_)
+        | Block::CircleLeadIn { .. }
         | Block::Frame { .. }
         | Block::FrameLength { .. }
         | Block::FrameRadius { .. }

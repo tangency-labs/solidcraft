@@ -300,7 +300,7 @@ impl Sketch {
     }
 
     /// Where the mirror image of `p` in line `line` is.
-    fn mirrored_in(&self, p: Vec2, line: usize) -> Option<Vec2> {
+    pub(crate) fn mirrored_in(&self, p: Vec2, line: usize) -> Option<Vec2> {
         let (a, b) = self.line_points(line)?;
         let (a, b) = (self.point(a)?, self.point(b)?);
         Some(crate::loci::reflected(p, a, cad_geom::sketch::line_direction(a, b)?))

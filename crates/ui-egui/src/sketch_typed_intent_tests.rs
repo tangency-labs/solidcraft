@@ -93,6 +93,48 @@ fn slots_keep_typed_length_and_width_as_dimensions_and_start_fresh() {
     }
 }
 
+/// Each straight slot tool draws the ends the Sketch Palette says, at the sizes typed: 30 between the
+/// arcs' centres, or tip to tip for Overall, and 6 between the sides.
+#[test]
+fn straight_slot_tools_draw_the_ends_the_palette_says() {
+    for command in ["sketch.slot.center_to_center", "sketch.slot.overall", "sketch.slot.center_point"] {
+        for (continuity, lead_ins) in [(crate::sketch_slot::TANGENT, 0), (2, 4)] {
+            let mut h = start(command);
+            h.app.ui.slot_continuity = continuity;
+            type_value(&mut h, "30");
+            enter(&mut h);
+            h.step(&json!({"move":{"world":[15,5,0]}})).unwrap();
+            type_value(&mut h, "6");
+            enter(&mut h);
+            let state = h.app.session.world_state().unwrap();
+            let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            assert_eq!(sketch.curves.iter().filter(|c| c.kind.circle_lead_in().is_some()).count(), lead_ins, "{command}, {continuity}");
+            let arcs: Vec<_> = sketch
+                .curves
+                .iter()
+                .filter_map(|c| match c.kind {
+                    CurveKind::Arc { c, a, .. } => Some((sketch.points[c].pos, sketch.points[c].pos.dist(sketch.points[a].pos))),
+                    _ => None,
+                })
+                .collect();
+            let [(c0, r0), (c1, r1)] = arcs[..] else { panic!("{command}: {arcs:?}") };
+            let long = c0.dist(c1) + if command.ends_with("overall") { r0 + r1 } else { 0.0 };
+            assert!((long - 30.0).abs() < 1e-6, "{command}, {continuity}: {long}");
+            let sides: Vec<_> = sketch
+                .curves
+                .iter()
+                .filter(|c| !c.construction)
+                .filter_map(|c| match c.kind {
+                    CurveKind::Line { a, .. } => Some(sketch.points[a].pos.y),
+                    _ => None,
+                })
+                .collect();
+            let [s0, s1] = sides[..] else { panic!("{command}: {sides:?}") };
+            assert!(((s0 - s1).abs() - 6.0).abs() < 1e-6, "{command}, {continuity}: {sides:?}");
+        }
+    }
+}
+
 #[test]
 fn arc_slots_offer_typed_dimensions_and_keep_them_after_creation() {
     for command in ["sketch.slot.arc_center", "sketch.slot.arc_three_point"] {

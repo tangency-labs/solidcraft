@@ -4261,6 +4261,41 @@ fn transform_stretches_width_and_height_apart() {
     assert!(matches!(sketch(&s).curves[i].kind, CurveKind::Ellipse { r, .. } if close(r, 8.0)), "one undo restores it");
 }
 
+/// A slot's curvature-continuous ends and a curvature-continuous round stretched one way more than the
+/// other would be none any more: refused with nothing changed, naming the curve. Scaled evenly they
+/// stay what they are.
+#[test]
+fn transform_scales_lead_ins_evenly_or_not_at_all() {
+    let slot = |s: &mut Session| {
+        ids(&run(s, "sketch.slot.center_to_center", json!({"p0": [0, 0], "p1": [40, 0], "width": 10, "continuity": "g2"}))["curves"])
+    };
+    let round = |s: &mut Session| {
+        let mut curves = ids(&run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}))["curves"]);
+        curves.extend(ids(&run(s, "sketch.fillet", json!({"point": format!("{}.end", curves[0]), "radius": 10, "type": "curvature"}))["curves"]));
+        let sized = sketch(s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Radius { .. })).unwrap().id.clone();
+        run(s, "sketch.delete", json!({"entities": [sized]}));
+        curves
+    };
+    let lead_ins = |s: &Session| -> Vec<String> {
+        let sk = sketch(s);
+        sk.curves.iter().filter(|c| c.kind.lead_in().is_some() || c.kind.circle_lead_in().is_some()).map(|c| c.id.clone()).collect()
+    };
+    let drawings: [(&str, usize, &dyn Fn(&mut Session) -> Vec<String>); 2] = [("slot", 4, &slot), ("round", 1, &round)];
+    for (what, count, draw) in drawings {
+        let mut s = new_sketch();
+        let curves = draw(&mut s);
+        let (named, area, before) = (lead_ins(&s), profiles(&s)[0], s.doc.to_json());
+        assert_eq!(named.len(), count, "{what}");
+        let error = s.execute("sketch.transform", &json!({"entities": curves, "scale_x": 2, "scale_y": 1})).unwrap_err().to_string();
+        assert!(error.contains(&format!("the curvature-continuous curve `{}`", named[0])) && error.contains("`factor`"), "{what}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{what}");
+        let out = run(&mut s, "sketch.transform", json!({"entities": curves, "scale_x": 2, "scale_y": 2}));
+        assert_eq!(out["sketch"]["solved"], true, "{what}: {out}");
+        assert_eq!(lead_ins(&s), named, "{what}");
+        assert!((profiles(&s)[0] - 4.0 * area).abs() < 1e-5 * area, "{what}: {} is not 4 x {area}", profiles(&s)[0]);
+    }
+}
+
 /// A stretch lets go of the relations it breaks, refuses what it cannot keep (a driving
 /// dimension, a text, a group) with nothing changed, and equal factors are an ordinary scale.
 #[test]
