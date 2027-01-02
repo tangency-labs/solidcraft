@@ -204,7 +204,9 @@ unsaved work in every open app is lost. It has been reported with the Radeon Pro
 also with a design that is only a box. The cause isn't known yet.
 
 On such a Mac, save your work in every app before you use Section Analysis, or don't use it until
-this is fixed. Apple menu › About This Mac shows which graphics card a Mac has.
+this is fixed. To see every graphics card a Mac has, hold Option, choose Apple menu › System
+Information, then Graphics/Displays: a MacBook Pro can have two, and About This Mac may show only the
+one in use.
 
 The reports are [#36939](https://github.com/tangency-labs/solidcraft/issues/36939) and
 [#33869](https://github.com/tangency-labs/solidcraft/issues/33869). If it happens on your Mac, add
