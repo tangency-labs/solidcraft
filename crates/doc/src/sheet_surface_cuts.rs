@@ -2199,7 +2199,9 @@ fn moved_a_bends_end(sk: &SurfaceSheet, was: &Body, now: &Body) -> bool {
 /// The sheet `sk` with what was cut from its body, `was` before and `now` after, read onto its
 /// flat panels, and its body built again. Every face the cut made must lie in a panel or a piece
 /// of the flat it was read in. Weighed (`weigh`), the body built again must also weigh what `now`
-/// does: a check of the reading itself, which costs more than the rest of it. The extrude `drawn`
+/// does: a check of the reading itself, which costs more than the rest of it. A cut that took part
+/// of a bend where it leans out over its relief is weighed always, and closely (see [`weighed`]):
+/// the sheet holds some such cuts and not others, and only their weight tells which. The extrude `drawn`
 /// that made the cut, if one did, gives its pockets their depths. Also what is to be said
 /// of it (see [`Noted`]).
 pub(crate) fn cut(
@@ -2226,10 +2228,15 @@ pub(crate) fn cut(
     // weighed always: it must never be dropped without a word (#37307).
     let unread =
         !walls.is_empty() && out.sheet == sk.sheet && out.loose == sk.loose && out.recesses == sk.recesses && out.countersinks == sk.countersinks;
-    if weigh || read.gave_back || unread {
-        weighed(sk, &out, &built, now, read.shadowed, 0.0)?;
+    let slack = if weigh || read.gave_back || unread {
+        Some(0.0)
     } else if moved > 0.0 || read.joined {
-        weighed(sk, &out, &built, now, read.shadowed, moved)?;
+        Some(moved)
+    } else {
+        None
+    };
+    if slack.is_some() || read.leans {
+        weighed(sk, &out, &built, now, read.shadowed, slack, read.leans)?;
     }
     Ok((out, built, read.noted))
 }
@@ -2323,10 +2330,34 @@ fn bends_off(sk: &SurfaceSheet, out: &SurfaceSheet, gone: bool) -> f64 {
         .sum()
 }
 
+/// Why a cut that took part of a bend's leaning end is refused where the sheet can't hold it.
+const LEANS: &str = "takes part of a bend where it leans out over its relief: not supported yet";
+
+/// How far (mm³) the sheet built again may weigh off a cut that took part of a bend's leaning end
+/// (see [`weighed`]), and what share of the cut's weight where that is more. By these the sheets
+/// of #43134 were told apart in its review: those the sheet holds came out within them, and the
+/// others 0.008 mm³ or more too light.
+const LEAN_OFF: f64 = 3e-3;
+const LEAN_SHARE: f64 = 2e-7;
+
 /// Whether `built`, the sheet `out` that the cut of `sk` to `now` was read into, weighs what `now`
-/// does, to a rounding and `slack` (mm³). A shadow takes more than the cut did, and all the cut made
-/// lies in panels read.
-fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shadowed: bool, slack: f64) -> std::result::Result<(), String> {
+/// does, to a rounding and `slack` (mm³), where one is given. A shadow takes more than the cut did,
+/// and all the cut made lies in panels read.
+///
+/// A cut that took part of a bend where it leans out over its relief (`leans`) is held to the cut
+/// both ways, shadow or not, and more closely than a rounding of a large sheet: the sheet built
+/// again came out lighter than the cut by what it lost of the bend there, 0.35 mm³ of 383181 mm³,
+/// which a shadow is allowed and a millionth of the weight covers (#43134). It may be off by
+/// [`LEAN_OFF`] or by [`LEAN_SHARE`] of the weight, whichever is more.
+fn weighed(
+    sk: &SurfaceSheet,
+    out: &SurfaceSheet,
+    built: &Body,
+    now: &Body,
+    shadowed: bool,
+    slack: Option<f64>,
+    leans: bool,
+) -> std::result::Result<(), String> {
     let weigh = |b: &Body| solidcraft_kernel::measure_mass(b).map(|m| m.volume).map_err(|e| e.to_string());
     let (v, w) = (weigh(built)?, weigh(now)?);
     // What the cut's new tabs weigh more flat than they did bent. Unfolded, a tab lay flat
@@ -2343,6 +2374,10 @@ fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shad
             .sum()
     };
     let v = v - flat_more;
+    if leans && (v - w).abs() > LEAN_OFF.max(LEAN_SHARE * w.abs()) {
+        return Err(LEANS.into());
+    }
+    let Some(slack) = slack else { return Ok(()) };
     let slack = slack + 1e-6 * w.abs().max(1.0);
     if shadowed {
         if v > w + slack {
@@ -2631,6 +2666,9 @@ struct Read {
     /// Whether walls that an opening of the sheet parted were read together: such a reading is
     /// weighed whatever the checking asked for.
     joined: bool,
+    /// Whether the cut took part, not all, of a bend where it leans out over its relief (see
+    /// [`bends_over_slots_whole`]): such a reading is weighed closely, both ways.
+    leans: bool,
 }
 
 /// One reading of a cut's walls across joints: the walls, the cuts of the sheet it gives, and
@@ -3913,7 +3951,7 @@ fn onto_panels(
         }
     }
     if strict {
-        bends_over_slots_whole(&slots, &with_slots, out.sheet.cuts.get(known..).unwrap_or_default(), &from_panels, &dev, tol)?;
+        taken.leans = !bends_over_slots_whole(&slots, &with_slots, out.sheet.cuts.get(known..).unwrap_or_default(), &from_panels, &dev, tol)?;
     }
     out.sheet.cuts = cuts_with_slots(&out.sheet.cuts, known, &slots, &from_panels, &dev, tol)?;
     if strict {
@@ -4170,14 +4208,15 @@ fn past_cut(regions: &[Region2], gone: &[Region2], tol: f64) -> std::result::Res
     Ok(left)
 }
 
-/// Refuses a cut that took part of a bend where it leans out over its relief's slot. Each of `with`
-/// (of `slots`) went from its panel's outline whole, with what lies under its own bend there (see
-/// [`Slot::outline`]): the panel has no material under the bend, and the bend stays as it is where
-/// the cut took none of it, or goes where the cut took all of it. Where the cut took some of it
-/// (`cuts`, the sheet's cuts it made, in their panels' charts, and `from_panels`, in the flat), as
-/// one that ends at the flange's end but lower than the bend stands, the sheet built again came out
-/// lighter than the cut body, by about what the cut left of the bend there, and within what the
-/// weighing of a shadow allows (#43134): refused until the bend can keep that.
+/// Whether a cut took all or nothing of each bend where it leans out over its relief's slot. Each of
+/// `with` (of `slots`) went from its panel's outline whole, with what lies under its own bend there
+/// (see [`Slot::outline`]): the panel has no material under the bend, and the bend stays as it is
+/// where the cut took none of it, or goes where the cut took all of it. Where the cut took some of it
+/// (`cuts`, the sheet's cuts it made, in their panels' charts, and `from_panels`, in the flat), the
+/// sheet holds the cut or it doesn't: one through the full height of the bend that ends within the
+/// relief's width came out right, one that ends at the flange's end but lower than the bend stands
+/// came out lighter than the cut body, within what the weighing of a shadow allows (#43134). How
+/// high the cut goes doesn't tell the two apart, so such a cut is weighed (see [`weighed`]).
 fn bends_over_slots_whole(
     slots: &Slots,
     with: &[&Slot],
@@ -4185,7 +4224,7 @@ fn bends_over_slots_whole(
     from_panels: &[Region2],
     dev: &Development,
     tol: f64,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     let without = |of: Vec<Region2>, tool: &Region2| match of.is_empty() {
         true => Ok(of),
         false => planar_regions_boolean(&of, std::slice::from_ref(tool), BoolOp::Cut, tol).map_err(|e| e.to_string()),
@@ -4211,10 +4250,10 @@ fn bends_over_slots_whole(
         }
         let left = area(&rest);
         if whole - left > some && left > perimeter(&rest) * tol * 10.0 {
-            return Err("takes part of a bend where it leans out over its relief: not supported yet".into());
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The sheet's `cuts`, those past the first `known` with the slots and the corners that go with them

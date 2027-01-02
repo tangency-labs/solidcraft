@@ -217,3 +217,57 @@ fn a_cut_up_to_a_leaning_flanges_end_lower_than_its_bend_is_right_or_refused() {
         }
     }
 }
+
+/// A plate 138.6 x 65.8 x 1 with a flange on y = 0 drawn from x = 8.7 to 129.9, 4.3 high and 3.5
+/// wider at the top towards x = 0, its rectangular reliefs 2 wide and 0.5 deep. The bend's radius
+/// is 1, so its line lies at y = 2 and the flange starts at z = 2, where its side has leant out by
+/// 3.5 x 2 / 4.3 = 1.628: the bend leans out over its relief at x = 6.7 to 8.7, evenly round its
+/// quarter turn.
+///
+/// It weighs 9439.6257: the plate, 138.6 x 65.8, less the strip the bend takes, 121.2 x 2, and the
+/// two reliefs, 2 x 2.5 each (8867.48); the bend, whose section from radius 1 to 2 weighs 1.5 per
+/// radian, 121.2 long over π/2 and its leaning end 1.628 long at the flange, so 1.628 / 2 on
+/// average (287.4886); and the flange from z = 2 to 4.3, 121.2 wide and on average (1.628 + 3.5) / 2
+/// more (284.6571).
+fn leaning_low() -> Session {
+    let mut s = Session::default();
+    let rule =
+        json!({"name": "Q", "active": true, "thickness": 1, "k_factor": 0.44, "bend_radius": 1, "gap": 0.5, "relief_width": 2, "relief_depth": 0.5});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [138.6, 65.8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "E"}));
+    let front = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": front, "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[8.7, 0], [129.9, 0], [129.9, 4.3], [5.2, 4.3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"edges": [[69.3, 0, 1]], "height": 1, "profile": "Profile", "bend_relief_shape": "rectangular"}));
+    s
+}
+
+/// The plate's corner off up to the middle of the relief, x = 7.7, past the relief's end, y = 3.5,
+/// and through the full height of the flange (#43134): the cut takes part of the bend where it
+/// leans out over the relief, and the sheet holds it. It takes 28.3324:
+///
+/// - of the plate 7.7 x 3.5 less the half of the relief in it, 1 x 2.5: 24.45;
+/// - of the bend what lies past x = 7.7. With a = 1.628, the bend's end lies a s past x = 8.7 at the
+///   share s of its quarter turn, so past x = 7.7 from s = 1 / a on, by a s - 1: the integral of
+///   that up to s = 1 is (a - 1)² / 2a = 0.1211, times 1.5 per radian over π/2: 0.2853;
+/// - of the flange what lies past x = 7.7 from z = 2 to 4.3, its side at x = 8.7 - 3.5 z / 4.3:
+///   3.5 / 4.3 x (4.3² - 2²) / 2 - 2.3 = 3.5971.
+///
+/// That leaves 9411.2933, which is also what the review of #43134 measured (9411.293), on main too.
+#[test]
+fn a_cut_through_the_full_height_of_a_leaning_bend_within_its_relief_is_kept() {
+    let a = 3.5 * 2.0 / 4.3;
+    let whole = (138.6 * 65.8 - 121.2 * 2.0 - 2.0 * 2.0 * 2.5) + 1.5 * (121.2 * PI / 2.0 + a * PI / 4.0) + 2.3 * (121.2 + (a + 3.5) / 2.0);
+    let took = (7.7 * 3.5 - 2.5) + 1.5 * PI / 2.0 * (a - 1.0) * (a - 1.0) / (2.0 * a) + (3.5 / 4.3 * (4.3 * 4.3 - 4.0) / 2.0 - 2.3);
+    let mut s = leaning_low();
+    let built = volume(&mut s);
+    assert!((built - whole).abs() < 1e-3, "the sheet weighs {built}, not {whole}");
+    let cut = json!({"corner": [-5, -5, -5], "length": 12.7, "width": 8.5, "height": 14.3, "operation": "cut", "targets": ["E"]});
+    run(&mut s, "solid.box", cut);
+    let left = volume(&mut s);
+    assert!((left - (whole - took)).abs() < 1e-3, "the cut left {left}, not {} (9411.2933)", whole - took);
+}
