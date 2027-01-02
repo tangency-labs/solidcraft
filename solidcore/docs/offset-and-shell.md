@@ -728,6 +728,29 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   within the edge's tolerance; an edge that runs past the tangent point lies on it whole. They
   are joined only at a tangent point the edge itself runs through: where it ends there, or
   another edge does (two equal pipes that cross, a tee of two equal bars), the arcs stay apart.
+  Beside a plane that a local operation keeps, a curved face moved along its
+  normal carries their edge across the plane one way only, so a curve on the other side of the old
+  edge is no candidate, however near (`way_across_kept_plane`): a plane meets a wall with a groove
+  beside it on both sides of the groove. The kept face is a plane by its shape, whatever surface
+  holds it: the flat end of a turned part is a line turned about the axis. This rule comes first:
+  the way the faces cross along a curve, and how near a curve left out for that lies, are asked
+  only of the curves on the right side. A loop that runs round to the side the edge goes to, as a
+  cone's on a slanted plane, is one (`lies_the_other_way`). Where only a curve on the other side is
+  found, the move is refused
+  (`OffsetFailure::FacesApart`). Moved farther than the groove is deep, the wall has no such edge
+  left: at the groove's bottom, where the wall is level with the plane, the edge meets the one on
+  the far side and both run out. Where the crest past the groove stands past the plane, the move is
+  refused naming that depth (`edge_runs_out`, `reach.rs`, `OffsetFailure::PastSide`), or without a
+  distance (`OffsetFailure::FacesApart`) where shorter moves are refused too, as on a part turn.
+  The depth is read in sections across the edge. It is named only where the wall has the same
+  section all along the edge (`one_section_along`): a wall turned about a line square to the
+  plane, with the edge a circle about that line, or a wall extruded along the edge, and the
+  offset of either; as a surface of revolution or of extrusion, or as the B-spline surface a body
+  read from its record holds in its place, which is read as the one or the other. Any
+  other wall may have a groove that changes along the edge, whose least depth no number of
+  sections gives: it is read in fifteen sections instead of three, a groove found in any of them
+  refuses the move without a distance, and one that lies between them is not seen. Nor is a
+  groove whose bottom is not level along the edge, where its depth changes.
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent
@@ -2033,7 +2056,8 @@ A reviewer checks each of these on a change to offsets or shells.
 6. **The input's tolerance.** The offset body, the shell's net replacements and the shell's
    boolean run at the input body's tolerance; tolerances only grow.
 7. **Bounded work.** Certificates and searches run fixed budgets (14 rounds, 2048 spans, 20,000
-   patches, 2048 room samples, 48 climbing steps and 64 halvings of a climb's stride) over
+   patches, 2048 room samples, 48 climbing steps and 64 halvings of a climb's stride, 4096 steps
+   across a wall beside a kept plane and 80 cuts of the stretch round a groove's bottom) over
    explicit stacks, and poll the cancel token.
 8. **Tests gate on values a wrong result changes:** exact volumes (the tube formula
    20 (t L ∓ t² π/4) for the parabolic sheet, closed forms for the cup, the sphere and the torus),

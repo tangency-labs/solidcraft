@@ -1770,6 +1770,385 @@ struct Tangent {
     raw: Vec3,
 }
 
+/// The most steps [`runs_out_at`] walks along a wall.
+const WALK_STEPS: usize = 4096;
+
+/// How often [`runs_out_at`] cuts the stretch round the bottom of a groove to two thirds.
+const BOTTOM_STEPS: usize = 80;
+
+/// The most a wall's direction turns over one step of [`runs_out_at`], as a cosine: 0.05 radians.
+const WALK_TURN: f64 = 0.998_75;
+
+/// Where a moved wall's edge on a kept plane runs out ([`edge_runs_out`]).
+#[derive(Clone, Copy)]
+struct RunsOut {
+    /// The distance at which it does.
+    depth: f64,
+    /// Whether the wall can be moved by any distance below that.
+    reached: bool,
+}
+
+/// The distance at which the edge `e` between the kept `plane` and the moved `wall` runs out,
+/// where the wall moves farther; `None` where it does not, or it is not told. `net` is the wall's
+/// new surface.
+///
+/// The edge follows the wall down (or up) from the plane: moved by `s`, the wall meets the plane
+/// where its point stood `s` from it along the wall's normal. Where the wall is level with the
+/// plane, at the bottom of a groove beside a flat end, that is as far as it goes: the edge meets
+/// the one on the groove's far side and both are gone, at a distance of the groove's depth. Moved
+/// farther, the wall stands over the plane from the old edge on, and the plane meets it again only
+/// past the crest. Where the crest stood past the plane before the move, it would be cut away, and
+/// no body has it and the flat face without a new face between them. Where the wall stays on its
+/// side of the plane, the part lay under the plane as a whole and still does: that is no refusal.
+///
+/// Read off sections across the edge ([`sections_run_out`]): a wall that does more between two of
+/// a walk's steps, or only between two sections, is not seen.
+///
+/// # Errors
+///
+/// Those of the topology's queries, the drops and the evaluations.
+fn edge_runs_out(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    (plane, wall): (Tangent, FaceId),
+    net: &net::Net,
+    sine: f64,
+) -> Result<Option<RunsOut>> {
+    let tolerance = b.tolerance();
+    let (Some(surface), Some(curve)) = (
+        crate::topology::face::p2::surface(b, wall)?,
+        edge::curve(b, e)?,
+    ) else {
+        return Ok(None);
+    };
+    let used = crate::topology::face::p2::uv_domain(b, wall)?;
+    let along = (curve, edge::interval(b, e)?, edge::is_closed(b, e)?);
+    sections_run_out(k, (surface, &used), along, plane, net, sine, tolerance)
+}
+
+/// Where along an edge [`sections_run_out`] reads a wall that is not shown to have one section
+/// ([`one_section_along`]): [`SMOOTH_AT`] first, then the other sixteenths.
+const VARYING_AT: [f64; 15] = [
+    0.25, 0.5, 0.75, 0.0625, 0.125, 0.1875, 0.3125, 0.375, 0.4375, 0.5625, 0.625, 0.6875, 0.8125,
+    0.875, 0.9375,
+];
+
+/// A reading that fails tells nothing; only a cancel stops the operation.
+fn told<T>(read: Result<Option<T>>) -> Result<Option<T>> {
+    match read {
+        Err(e) if !e.is_cancelled() => Ok(None),
+        read => read,
+    }
+}
+
+/// Whether the wall `surface` has the same section across an edge all along it, where the edge
+/// lies in a plane of unit normal `up` and has the points and unit directions `at`.
+///
+/// A wall extruded along the edge, which is then one of its lines: a surface of extrusion, or a
+/// B-spline surface that is one (`SurfOfExtrusion::is_nurb_surface_surf_of_extrusion`; a body
+/// read from its record holds an extruded spline so), along every direction of `at`.
+///
+/// A wall turned about a line along `up`, which the plane cuts in circles about that line: a
+/// surface of revolution, or a B-spline surface read as one ([`net::Net::turned_about`]; a body
+/// read from its record holds a turned spline so). The points of `at` are then as far from the
+/// line as each other, within `tolerance`: the edge is one of those circles, and the line is not
+/// merely parallel to the one it is a circle about.
+///
+/// The offset of either too. A plane, a cylinder, a cone, a sphere and a torus are never asked:
+/// they are no nets, and the check of a groove is made of nets only.
+///
+/// # Errors
+///
+/// A cancel.
+fn one_section_along(
+    k: &Kernel,
+    surface: &Surface,
+    at: &[(Vec3, Vec3)],
+    up: Vec3,
+    sine: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+    let mut carrier = surface;
+    while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+        carrier = o.base_surface();
+    }
+    let extruded = match carrier.kind() {
+        SurfaceKind::SurfOfExtrusion(extruded) => Some(extruded.extrusion_vector()),
+        SurfaceKind::BSpline(form) => {
+            let read = SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, form, 1.0);
+            told(read)?.map(|extruded| extruded.extrusion_vector())
+        }
+        _ => None,
+    };
+    if let Some(vector) = extruded {
+        let Ok(vector) = vector.unitize() else {
+            return Ok(false);
+        };
+        return Ok(at
+            .iter()
+            .all(|&(_, along)| vector.cross(along).length() <= sine));
+    }
+    let turned = match told(net::Net::of(k, surface, tolerance))? {
+        Some(read) => told(read.turned_about(k))?,
+        None => None,
+    };
+    let (Some((origin, axis)), Some(&(first, _))) = (turned, at.first()) else {
+        return Ok(false);
+    };
+    let from_line = |p: Vec3| (p - origin).cross(axis).length();
+    let radius = from_line(first);
+    Ok(axis.cross(up).length() <= sine
+        && at
+            .iter()
+            .all(|&(p, _)| (from_line(p) - radius).abs() <= tolerance))
+}
+
+/// [`edge_runs_out`] for the wall `surface` over its parameters `used`, beside `plane` along the
+/// edge `curve` over `interval`, `closed` or not; `net` is the wall's new surface.
+///
+/// The least of the sections ([`runs_out_at`]) at [`SMOOTH_AT`], where the wall has one section all
+/// along the edge ([`one_section_along`]): each is that section. Of any other wall the sections
+/// may differ, so it is read at [`VARYING_AT`], and a groove found in any of them refuses the move;
+/// one that lies between them is still not seen. A section that cannot be read tells nothing of
+/// the edge at [`SMOOTH_AT`], and is left out at the others.
+///
+/// The distance is a room to name ([`RunsOut::reached`]) only where the wall has one section: the
+/// least of some sections is not the least depth of a groove that changes along the edge, and a
+/// move below it may pass the groove elsewhere. Nor is it one at an edge that is neither closed
+/// nor straight, as a part turn's: its meeting with a wall that falls and rises again is proved
+/// for no move. Nor where the groove bends more tightly than it is deep: the moved wall folds
+/// first.
+///
+/// # Errors
+///
+/// Those of the drops and the evaluations; a cancel.
+fn sections_run_out(
+    k: &Kernel,
+    (surface, used): (&Surface, &Extent2d),
+    (curve, interval, closed): (
+        &crate::curve::curve::Curve,
+        crate::geom::extent1d::Extent1d,
+        bool,
+    ),
+    plane: Tangent,
+    net: &net::Net,
+    sine: f64,
+    tolerance: f64,
+) -> Result<Option<RunsOut>> {
+    // the edge's point and unit direction at `t` of its interval
+    let on_edge = |t: f64| -> Result<Option<(Vec3, Vec3)>> {
+        let found = curve.evaluate(k, interval.evaluate(t), 1, true, true)?;
+        let (Some(&start), Some(tangent)) = (found.first(), found.get(1)) else {
+            return Ok(None);
+        };
+        Ok(tangent.unitize().ok().map(|along| (start, along)))
+    };
+    let section_at = |t: f64| -> Result<Option<[Vec3; 4]>> {
+        let Some((start, along)) = on_edge(t)? else {
+            return Ok(None);
+        };
+        Ok(net
+            .image(start)?
+            .map(|moved| [start, along, moved - start, plane.normal]))
+    };
+    let mut middle = Vec::new();
+    for t in SMOOTH_AT {
+        let Some(found) = on_edge(t)? else {
+            return Ok(None);
+        };
+        middle.push(found);
+    }
+    let constant = one_section_along(k, surface, &middle, plane.normal, sine, tolerance)?;
+    let stations: &[f64] = if constant { &SMOOTH_AT } else { &VARYING_AT };
+    let mut least: Option<RunsOut> = None;
+    for (i, &t) in stations.iter().enumerate() {
+        let wanted = i < SMOOTH_AT.len();
+        let section = match section_at(t) {
+            Ok(Some(section)) => section,
+            Ok(None) if wanted => return Ok(None),
+            Err(e) if wanted || e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => continue,
+        };
+        let found = match runs_out_at(k, surface, used, section, sine, tolerance) {
+            Err(e) if wanted || e.is_cancelled() => return Err(e),
+            found => found.unwrap_or(None),
+        };
+        if let Some(found) = found {
+            least = Some(least.map_or(found, |l| RunsOut {
+                depth: l.depth.min(found.depth),
+                reached: l.reached && found.reached,
+            }));
+        }
+    }
+    let Some(least) = least else {
+        return Ok(None);
+    };
+    let proved = constant && (closed || curve.is_linear(k, tolerance, false)?.linear);
+    Ok(Some(RunsOut {
+        reached: least.reached && proved,
+        ..least
+    }))
+}
+
+/// [`edge_runs_out`] in one section, `[start, along, step, up]`: from the edge's point `start`
+/// across the edge's direction `along`, on the wall `surface` over its parameters `used`, moved by
+/// `step` there beside the plane of normal `up`. The wall is walked away from the edge while it
+/// falls from the plane (or rises from it) and the edge has not yet stopped on it; where it turns
+/// back first and comes out through the plane by more than `tolerance`, the farthest it was from it.
+///
+/// # Errors
+///
+/// Those of the drop and the evaluations; a cancel, polled at every step.
+fn runs_out_at(
+    k: &Kernel,
+    surface: &Surface,
+    used: &Extent2d,
+    [start, along, step, up]: [Vec3; 4],
+    sine: f64,
+    tolerance: f64,
+) -> Result<Option<RunsOut>> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    // the wall's point and normal at `uv`, its direction across the edge (the way `like` points)
+    // and the parameters' rates along it
+    let at = |uv: Point2, like: Option<Vec3>| -> Result<Option<(Vec3, Vec3, Vec3, Point2)>> {
+        let (point, su, sv) = surface.evaluate_1st_derivatives(k, uv, false, false)?;
+        let Ok(normal) = su.cross(sv).unitize() else {
+            return Ok(None);
+        };
+        let Ok(across) = normal.cross(along).unitize() else {
+            return Ok(None);
+        };
+        let across = if like.is_some_and(|like| across.dot(like) < 0.0) {
+            across * -1.0
+        } else {
+            across
+        };
+        let (uu, both, vv) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let (x, y) = (across.dot(su), across.dot(sv));
+        let det = uu * vv - both * both;
+        let rate = Point2::new((vv * x - both * y) / det, (uu * y - both * x) / det);
+        Ok((rate.x.is_finite() && rate.y.is_finite()).then_some((point, normal, across, rate)))
+    };
+    let on =
+        |uv: Point2, rate: Point2, by: f64| Point2::new(uv.x + rate.x * by, uv.y + rate.y * by);
+    let distance = step.length();
+    if distance.is_nan() || distance <= tolerance {
+        return Ok(None);
+    }
+    let natural = surface.natural_uv_domain_with_nurb(k)?;
+    let foot = surface.drop_point::<NoObject>(k, start, &natural, &DropPointOptions::default())?;
+    if !foot.success {
+        return Ok(None);
+    }
+    let mut uv = foot.result_uv;
+    let Some((_, normal, across, rate)) = at(uv, None)? else {
+        return Ok(None);
+    };
+    // the wall's normals turned to the side it moves to, and that side of the plane
+    let toward = if normal.dot(step) < 0.0 { -1.0 } else { 1.0 };
+    let side = step.dot(up).signum();
+    // into the wall: the one side of the edge its parameters are on
+    let probe = 1e-3 * distance;
+    let (ahead, behind) = (
+        used.contains_point(on(uv, rate, probe), 0.0),
+        used.contains_point(on(uv, rate, -probe), 0.0),
+    );
+    let (mut across, mut rate) = match (ahead, behind) {
+        (true, false) => (across, rate),
+        (false, true) => (across * -1.0, Point2::new(-rate.x, -rate.y)),
+        _ => return Ok(None),
+    };
+    // only where the wall moves along its normal, to the side that takes the edge onto it, and
+    // does not run into the plane smoothly
+    let falls = across.dot(up);
+    if step.dot(across).abs() > sine * distance
+        || falls.abs() <= sine
+        || falls * step.dot(up) >= 0.0
+    {
+        return Ok(None);
+    }
+    // how far a point of the wall is from the plane, on the side the wall leaves it to
+    let below = |point: Vec3| (point - start).dot(up) * falls.signum();
+    // how far it can go at this rate before it is off the wall
+    let room = |x: f64, rate: f64, lo: f64, hi: f64| match rate.partial_cmp(&0.0) {
+        Some(std::cmp::Ordering::Greater) => (hi - x) / rate,
+        Some(std::cmp::Ordering::Less) => (lo - x) / rate,
+        _ => f64::INFINITY,
+    };
+    let (lo, hi) = (used.min(), used.max());
+    let longest = room(uv.x, rate.x, lo.x, hi.x).min(room(uv.y, rate.y, lo.y, hi.y)) / 256.0;
+    if !(longest.is_finite() && longest > 0.0) {
+        return Ok(None);
+    }
+    let mut by = longest;
+    // the farthest from the plane so far, and the points walked just before and after it
+    let (mut deepest, mut before, mut after) = (0.0_f64, uv, None);
+    // the most the wall bends towards the side it moves to, over a length
+    let mut bend = 0.0_f64;
+    for _ in 0..WALK_STEPS {
+        k.check_cancelled(LOCAL_OP)?;
+        let next = on(uv, rate, by);
+        if !used.contains_point(next, 0.0) {
+            return Ok(None);
+        }
+        let Some((point, normal, on_across, on_rate)) = at(next, Some(across))? else {
+            return Ok(None);
+        };
+        if on_across.dot(across) < WALK_TURN && by > 1e-6 * longest {
+            by *= 0.5;
+            continue;
+        }
+        bend = bend.max((on_across - across).dot(normal) * toward / by);
+        let far = below(point);
+        // (past where the wall turns square to the plane the moved one leans back over it)
+        if after.is_none() && far >= distance * normal.dot(up) * toward * side {
+            // the edge stops here
+            return Ok(None);
+        }
+        if far > deepest {
+            (deepest, before, after) = (far, uv, None);
+        } else {
+            let last = *after.get_or_insert(next);
+            if far < -tolerance {
+                let between = |s: f64| {
+                    Point2::new(
+                        before.x + (last.x - before.x) * s,
+                        before.y + (last.y - before.y) * s,
+                    )
+                };
+                let far_at =
+                    |s: f64| -> Result<f64> { Ok(below(surface.evaluate_point(k, between(s))?)) };
+                let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+                for _ in 0..BOTTOM_STEPS {
+                    k.check_cancelled(LOCAL_OP)?;
+                    let third = (hi - lo) / 3.0;
+                    if far_at(lo + third)? < far_at(hi - third)? {
+                        lo += third;
+                    } else {
+                        hi -= third;
+                    }
+                }
+                let bottom = 0.5 * (lo + hi);
+                let depth = far_at(bottom)?;
+                // level there both ways, not only across the edge; and passed, not just missed
+                // between two steps
+                let level = at(between(bottom), Some(across))?
+                    .is_some_and(|(_, normal, _, _)| normal.cross(up).length() <= sine);
+                return Ok((level && depth < distance).then_some(RunsOut {
+                    depth,
+                    reached: bend * depth < 1.0,
+                }));
+            }
+        }
+        (uv, across, rate) = (next, on_across, on_rate);
+        by = (2.0 * by).min(longest);
+    }
+    Ok(None)
+}
+
 /// The point nearest `p` where the planes `a` and `b` meet: on their line of meeting, the
 /// point `p + α a.n + β b.n` (`α + β c = h_a`, `α c + β = h_b`, `c = a.n·b.n`, `h` each
 /// plane's height over `p`). Planes within `tangent_sine` of parallel meet only where they
@@ -7367,6 +7746,34 @@ pub fn local_extension_reach_across(
                     }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
+                    // (not upstream, #40062) a moved wall past the distance at which its edge on
+                    // the kept plane runs out: refused, naming that distance where it can be reached.
+                    // Where that cannot be read, the move goes on as it did.
+                    let (flat, wall) = if matches!(own, Exact::Plane(_)) {
+                        (own_face, other_face)
+                    } else {
+                        (other_face, own_face)
+                    };
+                    if let (Some(side), Some(face)) = (flat, wall) {
+                        if is_moved(wall) && !is_moved(flat) {
+                            let out = match edge_runs_out(k, b, e, (plane, face), n, tangent_sine) {
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                out => out.unwrap_or(None),
+                            };
+                            if let Some(RunsOut { depth, reached }) = out {
+                                let why = if reached {
+                                    OffsetFailure::PastSide {
+                                        face,
+                                        side,
+                                        largest: depth,
+                                    }
+                                } else {
+                                    OffsetFailure::FacesApart { face }
+                                };
+                                return Err(Failure::new(LOCAL_OP, why).into_error());
+                            }
+                        }
+                    }
                     let guess = std::cell::Cell::new(None);
                     let followed = n.is_closed() || !not_followed.contains(&e);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
@@ -13238,5 +13645,327 @@ mod tests {
                 assert!(pieces < MAX_INTERVALS / 16, "{name} {d}: {pieces} pieces");
             }
         }
+    }
+
+    /// The profile of a wall with a groove beside the plane z = 0, in (y, z): a cubic Bézier from
+    /// the edge (8, 0) on the plane, with its second control point `a` under the plane.
+    fn grooved_profile(a: f64) -> [[f64; 2]; 4] {
+        [[8.0, 0.0], [10.0, -a], [15.0, 7.0], [18.0, -10.0]]
+    }
+
+    /// A wall along x from 0 to 20 with [`grooved_profile`] across it, as a B-spline surface:
+    /// quadratic along x over the knots 0, 0.2, 0.3, 0.4 and 1, its six rows at their Greville
+    /// points times 20, so that x is 20 u, with `a` as `lows` gives it for each row.
+    fn grooved_wall(lows: [f64; 6]) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+        let at = [0.0, 2.0, 5.0, 7.0, 14.0, 20.0];
+        let rows = at
+            .iter()
+            .zip(lows)
+            .map(|(&x, a)| {
+                grooved_profile(a)
+                    .iter()
+                    .map(|&[y, z]| CPoint::new(x, y, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let along = vec![0.0, 0.0, 0.0, 0.2, 0.3, 0.4, 1.0, 1.0, 1.0];
+        let across = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let patch = Patch::new(rows, 2, 3, along, across).unwrap();
+        Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// [`grooved_profile`] at x = 0 extruded along x by 20: a surface of extrusion.
+    fn extruded_grooved_wall(k: &Kernel, a: f64) -> Surface {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        let points = grooved_profile(a)
+            .iter()
+            .map(|&[y, z]| CPoint::new(0.0, y, z, NOW))
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let profile = Curve::from(BSplineCurve::from_nurb(
+            NlCurve::new(points, 3, knots).unwrap(),
+            3,
+            false,
+        ));
+        let over = Extent2d::from_bounds(0.0, 0.0, 1.0, 20.0);
+        let start = Point3::new(0.0, 8.0, 0.0);
+        let mut wall = SurfOfExtrusion::new(k, profile, start, Vec3::X, over, false).unwrap();
+        wall.make_nurb(k).unwrap();
+        Surface::from(wall)
+    }
+
+    /// The wall of [`grooved_wall`] with `a` all along it, as a B-spline surface of two rows, at
+    /// x = 0 and x = 20: what a body read from its record holds for an extruded spline.
+    fn two_row_grooved_wall(a: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+        let rows = [0.0, 20.0]
+            .iter()
+            .map(|&x| {
+                grooved_profile(a)
+                    .iter()
+                    .map(|&[y, z]| CPoint::new(x, y, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let along = vec![0.0, 0.0, 1.0, 1.0];
+        let across = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let patch = Patch::new(rows, 1, 3, along, across).unwrap();
+        Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// [`grooved_profile`] in the plane y = 0, its first coordinate along x, turned a whole turn
+    /// about the z axis: a surface of revolution.
+    fn turned_grooved_wall(k: &Kernel, a: f64) -> Surface {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let points = grooved_profile(a)
+            .iter()
+            .map(|&[r, z]| CPoint::new(r, 0.0, z, NOW))
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let profile = Curve::from(BSplineCurve::from_nurb(
+            NlCurve::new(points, 3, knots).unwrap(),
+            3,
+            false,
+        ));
+        let turned =
+            SurfOfRevolution::create_canonical(k, profile, Point3::ZERO, Vec3::Z, false).unwrap();
+        Surface::from(turned)
+    }
+
+    /// The straight edge of the walls along x, from (0, 8, 0) to (20, 8, 0).
+    fn straight_edge() -> crate::curve::curve::Curve {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        let (from, to) = (Point3::new(0.0, 8.0, 0.0), Point3::new(20.0, 8.0, 0.0));
+        crate::curve::curve::Curve::from(BSplineCurve::create_line_segment(3, from, to).unwrap())
+    }
+
+    /// The edge of the turned walls: the circle of radius 8 about the z axis in the plane z = 0.
+    fn round_edge() -> crate::curve::curve::Curve {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        let frame = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+        let circle = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            8.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        );
+        crate::curve::curve::Curve::from(circle.unwrap())
+    }
+
+    /// [`sections_run_out`] for `wall` moved out by `d` beside the plane z = 0, along their `edge`,
+    /// `closed` or not.
+    fn groove_run_out(
+        k: &Kernel,
+        wall: &Surface,
+        (edge, closed): (&crate::curve::curve::Curve, bool),
+        d: f64,
+    ) -> Option<RunsOut> {
+        use crate::surface::offset_surface::OffsetSurface;
+        let tolerance = 1e-6;
+        let used = wall.natural_uv_domain_with_nurb(k).unwrap();
+        // out of the part is up: y only grows along the profile, so its normal is never level
+        let (lo, hi) = (used.min(), used.max());
+        let middle = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
+        let (_, su, sv) = wall
+            .evaluate_1st_derivatives(k, middle, false, false)
+            .unwrap();
+        let out = if su.cross(sv).z > 0.0 { d } else { -d };
+        let moved = Surface::from(OffsetSurface::new(k, out, wall.clone(), true, 0).unwrap());
+        let net = net::Net::of(k, &moved, tolerance).unwrap().unwrap();
+        let end = Tangent {
+            point: Vec3::ZERO,
+            normal: Vec3::Z,
+            raw: Vec3::Z,
+        };
+        let along = (edge, edge.natural_interval(), closed);
+        sections_run_out(k, (wall, &used), along, end, &net, 1e-3, tolerance).unwrap()
+    }
+
+    /// What `cases` (a wall's name, the wall, its edge and whether that is closed, the move, and
+    /// the depth found and whether it is named, `None` for a move that is not refused) give
+    /// otherwise, every one of them.
+    #[allow(clippy::type_complexity)] // one row per case
+    fn grooves_read_otherwise(
+        k: &Kernel,
+        cases: &[(
+            &str,
+            &Surface,
+            (&crate::curve::curve::Curve, bool),
+            f64,
+            Option<(f64, bool)>,
+        )],
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for &(name, wall, edge, d, want) in cases {
+            let found = groove_run_out(k, wall, edge, d).map(|out| (out.depth, out.reached));
+            let same = match (found, want) {
+                (None, None) => true,
+                (Some((depth, named)), Some((least, name_it))) => {
+                    (depth - least).abs() < 1e-5 && named == name_it
+                }
+                _ => false,
+            };
+            if !same {
+                wrong.push(format!("{name} by {d}: {found:?} against {want:?}"));
+            }
+        }
+        wrong
+    }
+
+    /// A groove beside a flat face whose depth changes along their straight edge is refused from
+    /// its least depth on, and no distance is named for it; a groove of one section all along
+    /// the edge still names its depth.
+    ///
+    /// By hand: under the plane the profile of [`grooved_profile`] is at
+    /// `f(s) = 3 a s (1 - s)² - 21 s² (1 - s) + 10 s³ = 3 a s - (6 a + 21) s² + (3 a + 31) s³`,
+    /// deepest where `f' = 0`, at `s = (6 a + 21 - √((6 a + 21)² - 9 a (3 a + 31))) / (9 a + 93)`:
+    /// for `a = 1` at `s = 0.063069`, 0.090339 deep, and for `a = 1.5` at `s = 0.089087`,
+    /// 0.187897 deep. The wall of [`grooved_wall`] with `a = 1` in its first three rows and 1.5
+    /// in the others has the first profile up to x = 4 (u = 0.2, the span of the first three
+    /// rows), the second from x = 8 on (u = 0.4) and goes from one to the other between them,
+    /// where the groove's bottom slopes along the edge (by 0.022, 0.044 and 0.014 at x = 5, 6.25
+    /// and 7.5, where it is 0.100964, 0.147299 and 0.184443 deep) and no section is read as a
+    /// groove. The sections at a quarter, a half and three quarters of the edge are at x = 5,
+    /// 10 and 15: the last two are 0.187897 deep, and that was named, more than twice the least
+    /// depth; a move by 0.12, which passes the groove up to x = 4, was not refused at all.
+    #[test]
+    fn a_groove_that_changes_along_a_straight_edge_is_refused_from_its_least_depth_with_no_distance(
+    ) {
+        let k = Kernel::default();
+        let (shallow, deep) = (0.090_339, 0.187_897);
+        let changing = grooved_wall([1.0, 1.0, 1.0, 1.5, 1.5, 1.5]);
+        // the same section all along, but as six rows, which nothing reads as an extrusion
+        let six_rows = grooved_wall([1.5; 6]);
+        let two_rows = two_row_grooved_wall(1.5);
+        let extruded = extruded_grooved_wall(&k, 1.5);
+        let line = straight_edge();
+        let edge = (&line, false);
+        let wrong = grooves_read_otherwise(
+            &k,
+            &[
+                ("changing", &changing, edge, 0.08, None),
+                ("changing", &changing, edge, 0.12, Some((shallow, false))),
+                ("changing", &changing, edge, 0.19, Some((shallow, false))),
+                ("changing", &changing, edge, 0.3, Some((shallow, false))),
+                ("six rows", &six_rows, edge, 0.18, None),
+                ("six rows", &six_rows, edge, 0.19, Some((deep, false))),
+                ("two rows", &two_rows, edge, 0.18, None),
+                ("two rows", &two_rows, edge, 0.19, Some((deep, true))),
+                ("extruded", &extruded, edge, 0.18, None),
+                ("extruded", &extruded, edge, 0.19, Some((deep, true))),
+                ("extruded", &extruded, edge, 0.3, Some((deep, true))),
+            ],
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A turned wall with a groove beside its flat end names the groove's depth, as a surface of
+    /// revolution and as the B-spline surface a body read from its record holds for it (the app's
+    /// own turned parts: their walls are such nets, and lost the distance while only the kind was
+    /// asked). The profile is [`grooved_profile`] with `a = 1.5`, 0.187897 deep
+    /// (`a_groove_that_changes_along_a_straight_edge_is_refused_from_its_least_depth_with_no_distance`),
+    /// the edge the circle of radius 8 about the axis.
+    #[test]
+    fn a_turned_walls_groove_names_its_depth_as_a_revolution_and_as_its_net() {
+        let k = Kernel::default();
+        let deep = 0.187_897;
+        let turned = turned_grooved_wall(&k, 1.5);
+        let as_net = Surface::from(as_b_spline(&k, &turned).unwrap().unwrap().into_owned());
+        assert!(matches!(as_net.kind(), SurfaceKind::BSpline(_)));
+        let circle = round_edge();
+        let edge = (&circle, true);
+        let wrong = grooves_read_otherwise(
+            &k,
+            &[
+                ("turned", &turned, edge, 0.18, None),
+                ("turned", &turned, edge, 0.19, Some((deep, true))),
+                ("turned", &turned, edge, 0.3, Some((deep, true))),
+                ("its net", &as_net, edge, 0.18, None),
+                ("its net", &as_net, edge, 0.19, Some((deep, true))),
+                ("its net", &as_net, edge, 0.3, Some((deep, true))),
+            ],
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A wall has one section along an edge only where the edge is a circle about the wall's own
+    /// line, or a line along its extrusion: the turned walls beside the circle of radius 8 about
+    /// the z axis, not beside one about the line through (1, 0, 0), whose points are √65, 7 and
+    /// √65 from the axis, nor under a plane that is not square to the axis; the extruded walls
+    /// along x, not along y. Six rows of one section are read as neither.
+    #[test]
+    fn a_wall_has_one_section_only_about_its_own_line_or_along_its_extrusion() {
+        let k = Kernel::default();
+        let turned = turned_grooved_wall(&k, 1.5);
+        let as_net = Surface::from(as_b_spline(&k, &turned).unwrap().unwrap().into_owned());
+        let (extruded, two_rows) = (extruded_grooved_wall(&k, 1.5), two_row_grooved_wall(1.5));
+        let six_rows = grooved_wall([1.5; 6]);
+        // three points of the circle of radius 8 about (x, 0, 0), and its directions there
+        let round = |x: f64| {
+            [
+                (Vec3::new(x, 8.0, 0.0), Vec3::X * -1.0),
+                (Vec3::new(x - 8.0, 0.0, 0.0), Vec3::Y * -1.0),
+                (Vec3::new(x, -8.0, 0.0), Vec3::X),
+            ]
+        };
+        let along = |way: Vec3| [0.25, 0.5, 0.75].map(|t| (Vec3::new(20.0 * t, 8.0, 0.0), way));
+        let (own, shifted) = (round(0.0), round(1.0));
+        let (along_x, along_y) = (along(Vec3::X), along(Vec3::Y));
+        let leaning = Vec3::new(0.0, 0.6, 0.8);
+        let cases = [
+            ("turned, about its axis", &turned, &own, Vec3::Z, true),
+            (
+                "turned, about another line",
+                &turned,
+                &shifted,
+                Vec3::Z,
+                false,
+            ),
+            (
+                "turned, under a leaning plane",
+                &turned,
+                &own,
+                leaning,
+                false,
+            ),
+            ("its net, about its axis", &as_net, &own, Vec3::Z, true),
+            (
+                "its net, about another line",
+                &as_net,
+                &shifted,
+                Vec3::Z,
+                false,
+            ),
+            (
+                "its net, under a leaning plane",
+                &as_net,
+                &own,
+                leaning,
+                false,
+            ),
+            ("extruded, along it", &extruded, &along_x, Vec3::Z, true),
+            ("extruded, across it", &extruded, &along_y, Vec3::Z, false),
+            ("two rows, along them", &two_rows, &along_x, Vec3::Z, true),
+            ("two rows, across them", &two_rows, &along_y, Vec3::Z, false),
+            ("six rows", &six_rows, &along_x, Vec3::Z, false),
+        ];
+        let mut wrong = Vec::new();
+        for (name, wall, at, up, want) in cases {
+            let found = one_section_along(&k, wall, at, up, 1e-3, 1e-6).unwrap();
+            if found != want {
+                wrong.push(format!("{name}: {found} against {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

@@ -1,0 +1,1 @@
+offset: a curved wall moved beside a flat face that stays ends on the side of their old edge it moves to, so a groove beside the flat face is kept where a nearer meeting on its far side filled it (#40027)

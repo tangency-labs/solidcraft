@@ -1,0 +1,1 @@
+blend: a curved face moved by a blend past the depth of the groove between it and a flat face that stays is refused, as Offset Face now refuses it
