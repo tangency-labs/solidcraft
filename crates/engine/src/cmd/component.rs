@@ -339,12 +339,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("copy")
         .contract(&COPY_CONTRACT)
         .output(output_schema_for::<CopyResult>)
-        .params("component (or occurrence): what to place again; path?: validates selected occurrence; parent?: component (default: the same parent); translate?: [x,y,z]; in_place?: bool (default false: the selected transform within the parent; true: where the selected placement is in the world, translate in world axes; a parent placed more than once is placed by parent_path?, else the active placement, and every instance gets the copy). Copies the selected effective transform, including pending moves. A part a Combine used up a body of, tools not kept, would lose it at every placement: it is placed as a copy of its own, made as Paste New makes it, and `independent` says so"),
+        .params("component (or occurrence): what to place again; path?: validates selected occurrence; parent?: component (default: the same parent); translate?: [x,y,z] (numbers or lengths as text, such as \"1 in\"; not parameters); in_place?: bool (default false: the selected transform within the parent; true: where the selected placement is in the world, translate in world axes; a parent placed more than once is placed by parent_path?, else the active placement, and every instance gets the copy). Copies the selected effective transform, including pending moves. A part a Combine used up a body of, tools not kept, would lose it at every placement: it is placed as a copy of its own, made as Paste New makes it, and `independent` says so"),
     CommandSpec::new("component.paste_new", "Paste New", crate::checked!("component.paste_new", paste_new)).begins_edit()
         .icon("paste")
         .contract(&PASTE_NEW_CONTRACT)
         .output(output_schema_for::<PasteNewResult>)
-        .params("component: independently copy its nested definition graph and history, materials and styles; occurrence?, path?: selected source placement; parent?: component the copy goes in (default: the source placement's; not the component or one inside it); in_place?, parent_path?: as occurrence.copy; translate?: [x,y,z]. Reassigned external bodies become base geometry; retained external links and omitted boundary joints are reported"),
+        .params("component: independently copy its nested definition graph and history, materials and styles; occurrence?, path?: selected source placement; parent?: component the copy goes in (default: the source placement's; not the component or one inside it); in_place?, parent_path?: as occurrence.copy; translate?: as occurrence.copy. Reassigned external bodies become base geometry; retained external links and omitted boundary joints are reported"),
     CommandSpec::new("occurrence.move", "Move Occurrence", crate::checked!("occurrence.move", move_occurrence)).begins_edit_when(crate::edit_start::captures_history)
         .icon("move")
         .contract(&MOVE_CONTRACT)
@@ -513,6 +513,16 @@ fn expressed_point(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(Vec3
         return Err(bad(cmd, format!("{key} exceeds supported numeric range")));
     }
     Ok((Vec3::new(v[0], v[1], v[2]), kept))
+}
+
+/// `translate` of a command that places a copy: numbers or lengths as text, as `occurrence.move`
+/// takes them. A parameter is refused: the copy is placed once and would not follow it.
+fn placed_translate(s: &Session, p: &Value, cmd: &str) -> Result<Vec3> {
+    let (t, kept) = expressed_point(s, p, "translate", cmd)?;
+    match kept.iter().flatten().next() {
+        Some(e) => Err(bad(cmd, format!("translate: `{e}` would not be followed here; give a length, or move the copy with occurrence.move"))),
+        None => Ok(t),
+    }
 }
 
 /// An expressed move as typed, before its frame (`space`) is known.
@@ -1499,7 +1509,7 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         let name = s.doc.components.iter().find(|c| c.id == comp).map_or("", |c| c.name.as_str());
         return Err(bad(cmd, format!("can't place a copy of {name} inside itself or a component within it")));
     }
-    let t = move_vector(p, "translate", Vec3::ZERO, true, cmd)?;
+    let t = placed_translate(s, p, cmd)?;
     let m = if bool_(p, "in_place") == Some(true) {
         placing::in_place(s, &occurrence_path(s, p, src.id, cmd)?, parent, placing::parent_path(p, cmd)?.as_deref(), t, cmd)?
     } else {
@@ -1569,7 +1579,7 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.doc.occurrence_of(comp).cloned()
     };
-    let t = move_vector(p, "translate", Vec3::ZERO, true, cmd)?;
+    let t = placed_translate(s, p, cmd)?;
     let parent = if p.get("parent").is_some() { component(s, p, "parent", cmd)? } else { occ.as_ref().map(|o| o.parent).unwrap_or(src.parent) };
     // A copy of a component holds what the component holds: not a place for it to go.
     if s.doc.inside_component(parent, comp) {

@@ -13,9 +13,7 @@ use solidcraft_doc::Occurrence;
 use super::check::{located, whole};
 use super::component_link::{ComponentList, ComponentRef, component_key, require};
 use super::edit::FailingFeature;
-use super::types::{
-    AngleExpr, Direction3, IdOrName, LengthExpr, Move3, PatternAxis, Point3, PointExpr3, StringList, not_blank_pattern, picked_at, present,
-};
+use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, PatternAxis, Point3, PointExpr3, StringList, not_blank_pattern, picked_at, present};
 use crate::cmd::{AboutForm, MirrorAs, about_form, mirror_as_form, mirror_symmetry_form};
 use crate::params;
 
@@ -1508,8 +1506,6 @@ macro_rules! move_point {
     };
 }
 
-move_point!(translate_key, "translate", true, Move3);
-
 /// `occurrence.move`'s `translate`: three numbers, or three entries of which some are length
 /// expressions (#8192). Whether the expressions work out is the handler's to say.
 #[derive(Clone, Debug, PartialEq)]
@@ -2061,10 +2057,11 @@ pub struct CopyKeys {
     #[serde(default, deserialize_with = "parent", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentRef")]
     pub parent: Option<ComponentRef>,
-    /// Move the copy by this much, in mm (up to 1e9). Default: no move.
-    #[serde(default, deserialize_with = "translate_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Move3")]
-    pub translate: Option<Move3>,
+    /// Move the copy by this much (up to 1e9 mm): numbers in mm, or lengths as text such as
+    /// `"1 in"`. A parameter is refused: the copy would not follow it. Default: no move.
+    #[serde(default, deserialize_with = "move_translate_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PointExpr3")]
+    pub translate: Option<MoveTranslate>,
     /// `false`: the copy has the selected transform within its parent. `true`: it sits where the
     /// selected placement is in the world, and `translate` is along the world axes. Default:
     /// `false`.
@@ -2168,10 +2165,11 @@ pub struct PasteNewKeys {
     #[serde(default, deserialize_with = "parent", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentRef")]
     pub parent: Option<ComponentRef>,
-    /// Move the copy by this much, in mm (up to 1e9). Default: no move.
-    #[serde(default, deserialize_with = "translate_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Move3")]
-    pub translate: Option<Move3>,
+    /// Move the copy by this much (up to 1e9 mm): numbers in mm, or lengths as text such as
+    /// `"1 in"`. A parameter is refused: the copy would not follow it. Default: no move.
+    #[serde(default, deserialize_with = "move_translate_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PointExpr3")]
+    pub translate: Option<MoveTranslate>,
     /// `false`: the copy has the source transform within its parent. `true`: it sits where the
     /// source placement is in the world, and `translate` is along the world axes. Default:
     /// `false`.

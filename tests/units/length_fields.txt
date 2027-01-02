@@ -35,7 +35,11 @@ component.capture_position .moves[]<CapturedMoveParam>.translate[] LengthExpr
 component.insert_design .matrix<MoveMatrixExprs> LengthExpr
 component.insert_design .origin Point3
 component.insert_design .to_matrix<MoveMatrixExprs> LengthExpr
-component.paste_new .translate Move3
+component.paste_new .translate PointExpr3
+component.paste_new .translate<PointExpr3>.x LengthExpr
+component.paste_new .translate<PointExpr3>.y LengthExpr
+component.paste_new .translate<PointExpr3>.z LengthExpr
+component.paste_new .translate<PointExpr3>[] LengthExpr
 component.properties .about<InertiaAboutParam> Point3
 component.properties .about<InertiaAboutParam>.axis<PatternAxis><AxisLine>.edge Point3
 component.properties .about<InertiaAboutParam>.axis<PatternAxis><AxisLine>.face Point3
@@ -1038,7 +1042,11 @@ occurrence.align .to_plane<AlignPlane>.origin<PointExpr3>.x LengthExpr
 occurrence.align .to_plane<AlignPlane>.origin<PointExpr3>.y LengthExpr
 occurrence.align .to_plane<AlignPlane>.origin<PointExpr3>.z LengthExpr
 occurrence.align .to_plane<AlignPlane>.origin<PointExpr3>[] LengthExpr
-occurrence.copy .translate Move3
+occurrence.copy .translate PointExpr3
+occurrence.copy .translate<PointExpr3>.x LengthExpr
+occurrence.copy .translate<PointExpr3>.y LengthExpr
+occurrence.copy .translate<PointExpr3>.z LengthExpr
+occurrence.copy .translate<PointExpr3>[] LengthExpr
 occurrence.drag .at Point3
 occurrence.drag .point Point3
 occurrence.drag .rotate<DragRotate>.origin Point3

@@ -4135,3 +4135,24 @@ fn a_disc_on_a_projected_rim_is_copied_with_the_part_moved() {
         }
     }
 }
+
+/// The commands that place a copy take a length as text in `translate`, as `occurrence.move` does,
+/// and refuse a parameter, which the copy would not follow.
+#[test]
+fn a_copy_takes_lengths_as_text_in_translate() {
+    for command in ["occurrence.copy", "component.paste_new"] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"gap","expression":"30 mm"}));
+        let part = component(&mut s, "Part");
+        box2(&mut s);
+        run(&mut s, "component.activate", json!({"component":0}));
+        let made = run(&mut s, command, json!({"component":part,"translate":["1 in",0,"2 cm"]}));
+        let placed = s.doc.occurrences.iter().find(|o| Some(o.id) == made["occurrence"].as_u64()).unwrap();
+        near(placed.transform[3][0], 25.4);
+        near(placed.transform[3][2], 20.0);
+        let before = s.doc.occurrences.len();
+        let refused = s.execute(command, &json!({"component":part,"translate":["gap",0,0]})).unwrap_err().to_string();
+        assert!(refused.contains("`gap`"), "{command}: {refused}");
+        assert_eq!(s.doc.occurrences.len(), before, "{command}: nothing was placed");
+    }
+}
