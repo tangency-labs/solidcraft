@@ -976,8 +976,9 @@ pub struct HoleOpts {
     pub head_filled: Option<(usize, String)>,
     /// Edit Hole's record of the near recess (#36051): the bolt size, head and recess diameter it
     /// opened with, and whether the head sized that recess, which an OK with all three unchanged
-    /// keeps. None in a new hole, and for a hole whose record does not say.
-    pub recess_record: Option<(String, usize, String, bool)>,
+    /// keeps. None in a new hole, and for a hole whose record does not say. Boxed, as
+    /// [`HoleOpts::custom_rows`] is.
+    pub recess_record: Option<Box<(String, usize, String, bool)>>,
     /// Custom nominal diameter and pitch being edited, separate from the saved designation.
     pub custom_thread: Option<Box<crate::dialogs_thread::HoleThreadDraft>>,
     /// The Custom series' rows of the tapped thread (its profile, diameter, pitch and a V's angle),
@@ -1007,6 +1008,8 @@ pub struct HoleOpts {
     pub bridge: String,
     /// Countersink: cylindrical access pocket depth above the cone; empty for none.
     pub head_clearance: String,
+    /// The least wall the hole must leave round it (#12378); empty: not checked.
+    pub min_wall: String,
     /// The seat on the far side, where the hole comes out (#17908): an index into
     /// [`FAR_SEAT_LABELS`] (none, counterbore, countersink). Sent with Through All or To Object.
     pub far: usize,
@@ -1062,6 +1065,7 @@ impl Default for HoleOpts {
             drill_overrides: Default::default(),
             bridge: String::new(),
             head_clearance: String::new(),
+            min_wall: String::new(),
             far: 0,
             far_diameter: "10 mm".into(),
             far_depth: "3 mm".into(),
@@ -13843,6 +13847,17 @@ fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<
 }
 
 /// [`dialog_commands`] as each window builds them.
+/// Whether `text` is a least wall `solid.hole` takes: a length over nought, a formula read with the
+/// design's unit for its bare numbers, as the command reads it.
+pub(crate) fn least_wall_is_a_length(doc: &solidcraft_engine::doc::Document, text: &str) -> bool {
+    let wall = if solidcraft_engine::doc::expr::is_literal(text) {
+        doc.eval(text, ValueKind::Length)
+    } else {
+        solidcraft_engine::doc::Document::eval_as_features(&doc.evaluation_values(), text, ValueKind::Length)
+    };
+    wall.is_ok_and(|w| w.is_finite() && w > 0.0)
+}
+
 fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     let s = &app.session;
     let need = |i: usize, what: &str| -> Result<(), String> { if sels(d, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) } };
@@ -15518,6 +15533,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         }
                     }
                     _ => {}
+                }
+                let min_wall = opts.min_wall.trim();
+                if !min_wall.is_empty() {
+                    if !least_wall_is_a_length(&app.session.doc, min_wall) {
+                        return Err("the least wall must be a length over 0, such as 1.6 mm, or empty for no check".into());
+                    }
+                    params["min_wall"] = json!(min_wall);
                 }
                 if let Some(targets_input) = d.inputs.iter().find(|i| i.label == targets::TARGETS) {
                     if !targets_input.items.is_empty() {
@@ -18576,6 +18598,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             far,
             // The bolt a clearance hole was sized for: it reopens as one (#17948).
             clearance,
+            min_wall,
             // The Allowance row's (#36051).
             allowance,
         } => {
@@ -18607,6 +18630,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     None => {}
                 }
                 opts.all = depth.is_none();
+                opts.min_wall = min_wall.as_ref().map(ToString::to_string).unwrap_or_default();
                 opts.angled = matches!(hole, HoleKind::Drilled { .. });
                 opts.multiple = points.as_ref().is_some_and(|sp| !sp.single);
                 if let Some(th) = thread {
@@ -18723,8 +18747,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 if let (Some(c), Some((_, text))) = (clearance, solidcraft_engine::doc::hole_recess_text(&f, false))
                     && (c.head_diameter.is_some() || allowance.is_some())
                 {
-                    opts.recess_record =
-                        Some((opts.clearance_size.trim().to_string(), opts.head, text.to_string(), c.head_diameter.as_deref() == Some(text)));
+                    let sized = c.head_diameter.as_deref() == Some(text);
+                    opts.recess_record = Some(Box::new((opts.clearance_size.trim().to_string(), opts.head, text.to_string(), sized)));
                 }
             }
             d.kind = k;
@@ -21854,6 +21878,78 @@ mod refused_ok_tests {
         let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
         assert_eq!(opts.head_clearance, "2 mm");
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["head_clearance"], "2 mm");
+    }
+
+    /// The Hole window has the least wall to leave (#12378) for a plain hole too. Empty by default, it
+    /// is not sent; a length over nought is, as typed; anything else is refused before the command
+    /// runs. A hole opened again shows its own.
+    #[test]
+    fn the_least_wall_is_sent_as_typed_and_shown_again() {
+        let mut h = hole_dialog();
+        h.frames(2);
+        let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+        assert!(crate::scenario::rect_of("dialog:widget:ui.hole_min_wall").is_some());
+        assert!(commands(&h).unwrap()[0].1.get("min_wall").is_none(), "empty by default: no check");
+        let mut type_in = |text: &str| {
+            let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not the Hole window") };
+            opts.min_wall = text.into();
+            h.frames(2);
+            commands(&h)
+        };
+        assert_eq!(type_in("1.6 mm").unwrap()[0].1["min_wall"], "1.6 mm");
+        for bad in ["0 mm", "-1 mm", "abc", "30 deg"] {
+            assert!(type_in(bad).is_err_and(|why| why.to_string().contains("least wall")), "{bad:?}");
+        }
+        // A bare number beside a parameter is in the design's unit, as the command reads it: in an
+        // inch design 1 - w is 0.9 in, not 1 mm less 2.54 mm.
+        let mut h = Harness::new();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "w", "expression": "0.1 in"})).unwrap();
+        for (text, taken) in [("1 - w", true), ("1 in - w", true), ("0.05 - w", false)] {
+            assert_eq!(least_wall_is_a_length(&h.app.session.doc, text), taken, "{text}");
+        }
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20})).unwrap();
+        h.app.run("solid.hole", json!({"position": [20, 20, 20], "diameter": 6, "min_wall": "2.5 mm", "name": "H"})).unwrap();
+        let feature = h.app.session.doc.find_feature("H").unwrap().id;
+        h.app.edit_feature(feature);
+        h.frames(1);
+        let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("not the Hole window") };
+        assert_eq!(opts.min_wall, "2.5 mm");
+        assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["min_wall"], "2.5 mm");
+    }
+
+    /// The Hole window says that the wall is thinner than asked for before OK, for a new hole and
+    /// for one opened again (whose command replies with no warning), and stops saying it once the
+    /// wall is thick enough.
+    #[test]
+    fn the_hole_window_says_that_a_wall_is_too_thin() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20})).unwrap();
+        h.app.run("solid.hole", json!({"position": [5, 20, 20], "diameter": 6, "min_wall": "2.5 mm", "name": "H"})).unwrap();
+        let feature = h.app.session.doc.find_feature("H").unwrap().id;
+        h.app.edit_feature(feature);
+        let said = |h: &mut Harness, wall: Option<&str>| {
+            if let (Some(wall), Some(Kind::Hole { opts, .. })) = (wall, h.app.dialog.as_mut().map(|d| &mut d.kind)) {
+                opts.min_wall = wall.into();
+            }
+            h.frames(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.app.preview.busy || !(h.app.preview.active || h.app.preview.error.is_some()) {
+                assert!(std::time::Instant::now() < deadline, "the preview did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                h.frame();
+            }
+            h.frames(2);
+            assert_eq!(h.app.preview.error, None);
+            h.app.preview.hole_past_body.clone().unwrap_or_default()
+        };
+        assert_eq!(said(&mut h, None), "the wall beside the hole is 2 mm, and 2.5 mm was asked for", "opened again");
+        assert_eq!(said(&mut h, Some("1.5 mm")), "");
+        let mut h = hole_dialog();
+        assert!(said(&mut h, Some("100 mm")).contains("and 100 mm was asked for"), "a new hole");
+        assert_eq!(said(&mut h, Some("0.1 mm")), "");
     }
 
     /// What the dialog shows in red once the live preview has finished: its own error, else the

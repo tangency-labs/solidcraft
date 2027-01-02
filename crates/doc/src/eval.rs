@@ -28012,7 +28012,7 @@ fn hole_tools_reaching(
                 let side = up.any_perp();
                 let rp = Plane::new(*position, side, up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
                 // The bore meets the drill point where the point's cone is the bore's radius.
-                let shoulder = bottom - (r - rb) / half.det_tan();
+                let shoulder = -cad_geom::hole_wall::drill_shoulder(-bottom, r, rb, half);
                 let pts = [Vec2::new(0.0, top), Vec2::new(rb, top), Vec2::new(rb, shoulder), Vec2::new(0.0, bottom - tip)];
                 let region = Region2 { outer: Loop2::polygon(&pts), holes: vec![] };
                 return Ok(kernel::revolve(&rp, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?
@@ -42950,6 +42950,8 @@ enum Tapped {
     Listed(Vec<ThreadInfo>),
 }
 
+#[path = "eval_hole_wall.rs"]
+mod hole_wall;
 #[path = "eval_thread.rs"]
 mod thread;
 use thread::thread_on;
@@ -46687,6 +46689,9 @@ fn eval_feature_kind(
                 Vec::new()
             };
             let (tools, cut_slots) = hole_feature_tools(doc, vals, st, f, &mut report, spotted.then_some((spots.as_slice(), dir)))?;
+            // Measured on the bodies as they are, a sheet's too, and said after what the cut itself
+            // has to say.
+            let thin_wall = hole_wall::hole_wall_warning(doc, vals, st, f, &spots, dir, spotted)?;
             // A drill square through a flat panel of a sheet made from surfaces the hole cuts goes
             // into its outline, and one along the panel into its rim is a bore of it.
             let handled = if st.surface_sheets.is_empty() { Vec::new() } else { more::surface_hole_cut(f, st, &tools)? };
@@ -46734,6 +46739,9 @@ fn eval_feature_kind(
                 }
             } else {
                 apply_beside_sheet_cut(doc, st, f, tools, Operation::Cut, &[], &handled)?;
+            }
+            if let Some(thin) = thin_wall {
+                append_warning(warning, thin);
             }
             match report.moved {
                 Some(d) => {

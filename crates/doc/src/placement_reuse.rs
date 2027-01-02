@@ -906,6 +906,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             drilled_then_sized: _,
             far: _,
             clearance: _,
+            min_wall: _,
             allowance: _,
         } => {
             no_edge_attachments(f)

@@ -2454,6 +2454,12 @@ pub enum FeatureKind {
         /// (every hole of an older design).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clearance: Option<HoleClearance>,
+        /// The least material the hole is to leave beside it, under it and between its own holes
+        /// (#12378), measured on every rebuild: the feature warns when there is less. It never
+        /// changes the hole. None: nothing is measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Least wall")]
+        min_wall: Option<Expr>,
         /// A print allowance on the hole's diameter (#36051), a length expression, negative to drill
         /// it smaller: the hole is drilled at the size it has without it (its `diameter`, the ISO
         /// 273 size of a bolt given as a text parameter, or its thread's drill) plus the allowance,
