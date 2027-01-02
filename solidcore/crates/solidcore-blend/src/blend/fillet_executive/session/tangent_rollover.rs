@@ -679,7 +679,10 @@ impl FilletSession<'_> {
                     rolled
                 }
             };
-            if apart == Apart::No && rollovers.iter().all(Option::is_none) && ids.len() >= 3 {
+            // One whole-rail proposal can already be half of a crossed pair.
+            // Complete it only when the same rail crosses the same seam onto
+            // the same support with the same orientation.
+            if apart == Apart::No && ids.len() >= 3 && rollovers.contains(&None) {
                 if let Some(pair) = ignored(crossed_contacts(
                     k,
                     self.objects.target,
@@ -687,7 +690,12 @@ impl FilletSession<'_> {
                     &all_inputs,
                 ))?
                 .flatten()
-                {
+                .filter(|pair| {
+                    rollovers
+                        .iter()
+                        .zip(pair)
+                        .all(|(old, new)| old.is_none_or(|r| r == *new))
+                }) {
                     let base = self.objects.solver_mut(id)?.base_mut();
                     base.crossed_seams = Some(pair.map(|r| r.edge));
                     base.rollover_proof = RolloverProof::AfterTrace;

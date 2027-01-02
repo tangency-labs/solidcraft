@@ -1,0 +1,1 @@
+blend: a round on a tapered chain can transfer both contacts across tangent seams when one rail is already past its face
