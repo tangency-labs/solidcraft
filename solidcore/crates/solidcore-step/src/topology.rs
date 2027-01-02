@@ -1080,18 +1080,39 @@ fn read_at_joined<'a>(
     b.asm.stated = stated.max(tol);
     b.asm.beside = beside;
     // The file's faces, edges, vertices and their geometry read into the builder.
-    let (ids, kind) = item_shells(ex, item)?;
+    let (ids, kind, links) = item_shell_links(ex, item, Some(left_out))?;
     b.chords = std::sync::Arc::new(b.item_chord_arcs(&ids));
     let mut skipped = false;
     let mut shells = Vec::new();
     let mut expected = Vec::new();
-    for s in ids {
+    for &s in &ids {
         let (faces, any) = b.shell(s, left_out)?;
         skipped |= any;
         shells.push(faces);
         if let Ok((listed, _)) = shell_faces(ex, s) {
             expected.extend(listed.into_iter().map(|f| (f, face_entity(ex, f, 0))));
         }
+    }
+    let mut listed = HashMap::new();
+    if !links.is_empty() {
+        // A zero-length line the reader left out cannot hold two shells together.
+        let groups = shell_groups(shells.len(), links.into_iter().filter(|(e, _, _)| b.edge_ids.contains_key(e)))?;
+        let mut joined_shells = Vec::new();
+        for (i, (group, faces)) in groups.into_iter().zip(shells).enumerate() {
+            if group == joined_shells.len() {
+                joined_shells.push(Vec::new());
+            }
+            for &(f, _) in &faces {
+                let origin = b.asm.faces.get(f as usize).ok_or("face reference")?.origin;
+                listed.insert(origin, index(i)?);
+            }
+            joined_shells.get_mut(group).ok_or("shell reference")?.extend(faces);
+        }
+        shells = joined_shells;
+    }
+    if skipped && ids.len() > 1 && ids.iter().all(|&s| is_open_shell(ex, s)) {
+        // Recovery can omit the only face of a listed open shell.
+        shells.retain(|faces| !faces.is_empty());
     }
     // Check provenance after all cleanup, including faces deliberately left out by a
     // recovery read. A successful build must never hide a missing source face.
@@ -1102,6 +1123,14 @@ fn read_at_joined<'a>(
             // each is a shell of its own there, and none encloses the others
             if kind == Kind::Voids && !skipped && !sheets && !solid.sheet {
                 leave_outside_voids(&mut solid)?;
+            }
+            // Components can interleave in the file. Keep the original numbering even
+            // after assembly has reordered or dropped faces.
+            if !listed.is_empty() {
+                let order = solid.face_origin.iter().map(|f| listed.get(f).copied().ok_or("face reference")).collect::<Result<Vec<_>, _>>()?;
+                if !order.is_sorted() || !solid.shell_as_listed.is_empty() {
+                    solid.shell_as_listed = order;
+                }
             }
             let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
             for (listed, resolved) in expected {
@@ -1275,9 +1304,20 @@ fn own_file(ex: &Exchange) -> bool {
 
 /// The shells of a solid item (the outer shell first, then its voids), and what kind it is.
 fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
+    let (ids, kind, _) = item_shell_links(ex, item, None)?;
+    Ok((ids, kind))
+}
+
+/// A shared EDGE_CURVE and the two listed shells that use it.
+type ShellLink = (u64, usize, usize);
+
+/// A whole-body read needs the links between shells that remain. Other callers
+/// only need them to check a model that lists more shells than a record can hold.
+fn item_shell_links(ex: &Exchange, item: u64, left_out: Option<&HashSet<u64>>) -> R<(Vec<u64>, Kind, Vec<ShellLink>)> {
     let e = entity(ex, item)?;
     let p = e.params();
-    match e.name() {
+    let mut links = Vec::new();
+    let (ids, kind) = match e.name() {
         // A FACETED_BREP is a manifold solid whose faces are planar polygons (POLY_LOOPs).
         "MANIFOLD_SOLID_BREP" | "FACETED_BREP" => Ok((vec![rid(p.get(1), "outer shell")?], Kind::Solid)),
         "BREP_WITH_VOIDS" => {
@@ -1290,14 +1330,28 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
             Ok((shells, Kind::Voids))
         }
         "SHELL_BASED_SURFACE_MODEL" => {
-            let ids = refs(p.get(1), "surface model shells")?;
-            if ids.is_empty() || ids.len() > brep::MAX_SHELLS {
-                return Err(format!("a surface model with {} shells", ids.len()));
+            // Each listed shell needs at least one face. Bound the raw list before
+            // allocating anything for it, even when all its faces might connect.
+            let count = p.get(1).and_then(Param::as_list).ok_or("surface model shells: expected a list")?.len();
+            if count == 0 || count > MAX_FACES {
+                return Err(format!("a surface model with {count} shells"));
             }
+            let ids = refs(p.get(1), "surface model shells")?;
             // Its closed shells, where it has open ones too, are items of their own ([`items`]).
             // A model of closed shells only, in a file SolidCraft wrote, is a closed surface so
             // our own export round-trips; in another system's file it stays the solid it encloses.
             let (closed, open) = model_shells(ex, &ids);
+            if count > 1 && (left_out.is_some() || count > brep::MAX_SHELLS) && closed.is_empty() && ids.iter().all(|&s| is_open_shell(ex, s)) {
+                links = shared_edges(ex, &ids, left_out)?;
+            }
+            // Refuse independent shells before reading geometry, also on the
+            // face-at-a-time recovery path.
+            if count > brep::MAX_SHELLS {
+                if links.is_empty() {
+                    return Err(format!("a surface model with {count} shells"));
+                }
+                shell_groups(count, links.iter().copied())?;
+            }
             match (closed.is_empty(), open.is_empty()) {
                 (false, true) if own_file(ex) => Ok((ids, Kind::Surface)),
                 (_, true) | (true, _) => Ok((ids, Kind::Model)),
@@ -1309,7 +1363,116 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
         "CLOSED_SHELL" | "ORIENTED_CLOSED_SHELL" | "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" => Ok((vec![item], Kind::Model)),
         n if FACE_ITEMS.contains(&n) => Ok((vec![item], Kind::Model)),
         n => Err(unsupported(n)),
+    }?;
+    Ok((ids, kind, links))
+}
+
+fn is_open_shell(ex: &Exchange, id: u64) -> bool {
+    let Some(shell) = ex.get(id) else { return false };
+    match shell.name() {
+        "OPEN_SHELL" => true,
+        "ORIENTED_OPEN_SHELL" => shell.params().get(2).and_then(Param::as_ref_id).and_then(|s| ex.get(s)).is_some_and(|s| s.name() == "OPEN_SHELL"),
+        _ => false,
     }
+}
+
+/// A seam, or an edge used three or more times, picks no pair of neighbours.
+/// Bound work on repeated lists before expanding them, as for chord recovery.
+fn shared_edges(ex: &Exchange, ids: &[u64], left_out: Option<&HashSet<u64>>) -> R<Vec<ShellLink>> {
+    enum Uses {
+        One(usize),
+        Pair(usize, usize),
+        Many,
+    }
+    let mut edges = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut faces_left = MAX_FACES;
+    let mut left = ex.entities.len().saturating_mul(2).min(brep::item_limit(ex.source_bytes as u64));
+    for (i, &id) in ids.iter().enumerate() {
+        let (faces, _) = shell_faces(ex, id)?;
+        faces_left = faces_left.checked_sub(faces.len()).ok_or_else(|| format!("more than {MAX_FACES} faces"))?;
+        for f in faces {
+            if solidcore_ops::cancel::is_cancelled() {
+                return Err("STEP import cancelled".into());
+            }
+            if left_out.is_some_and(|omit| omit.contains(&f)) {
+                continue;
+            }
+            let source = face_entity(ex, f, 0)?;
+            if left_out.is_some_and(|omit| omit.contains(&source)) {
+                continue;
+            }
+            if !seen.insert(source) {
+                return Err(format!("face #{source} is used twice"));
+            }
+            let face = entity(ex, source)?;
+            let bounds = face.params().get(1).and_then(Param::as_list).unwrap_or_default();
+            if bounds.len() > MAX_BOUNDS {
+                return Err(format!("face #{source} with {} bounds", bounds.len()));
+            }
+            // Charge the bounds before following them, then the uses before
+            // resolving them. Beyond this budget keep the shells as listed.
+            let Some(rest) = left.checked_sub(bounds.len()) else { return Ok(Vec::new()) };
+            let Some(rest) = rest.checked_sub(face_use_count(ex, face)) else { return Ok(Vec::new()) };
+            left = rest;
+            let Some(uses) = face_edge_uses(ex, face) else { return Ok(Vec::new()) };
+            for (edge, _) in uses {
+                if ex.get(edge).is_none_or(|e| e.name() != "EDGE_CURVE") {
+                    continue;
+                }
+                edges
+                    .entry(edge)
+                    .and_modify(|uses| {
+                        *uses = match *uses {
+                            Uses::One(a) if a != i => Uses::Pair(a, i),
+                            _ => Uses::Many,
+                        };
+                    })
+                    .or_insert(Uses::One(i));
+            }
+        }
+    }
+    Ok(edges
+        .into_iter()
+        .filter_map(|(e, uses)| match uses {
+            Uses::Pair(a, b) => Some((e, a, b)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Connected components in order of first appearance, irrespective of edge order.
+fn shell_groups(count: usize, links: impl Iterator<Item = ShellLink>) -> R<Vec<usize>> {
+    let mut neighbours = vec![Vec::new(); count];
+    for (_, a, b) in links {
+        neighbours.get_mut(a).ok_or("shell reference")?.push(b);
+        neighbours.get_mut(b).ok_or("shell reference")?.push(a);
+    }
+    let mut groups = vec![usize::MAX; count];
+    let mut next = 0;
+    let mut pending = Vec::new();
+    for seed in 0..count {
+        let group = groups.get_mut(seed).ok_or("shell reference")?;
+        if *group != usize::MAX {
+            continue;
+        }
+        *group = next;
+        pending.push(seed);
+        while let Some(i) = pending.pop() {
+            for &j in neighbours.get(i).ok_or("shell reference")? {
+                let group = groups.get_mut(j).ok_or("shell reference")?;
+                if *group == usize::MAX {
+                    *group = next;
+                    pending.push(j);
+                }
+            }
+        }
+        next += 1;
+    }
+    if next > brep::MAX_SHELLS {
+        return Err(format!("a surface model with {next} shells"));
+    }
+    Ok(groups)
 }
 
 /// The faces a shell lists, and whether the shell turns them over (an oriented shell used

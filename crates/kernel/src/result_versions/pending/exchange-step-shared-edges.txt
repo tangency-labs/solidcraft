@@ -1,0 +1,1 @@
+exchange: a STEP surface model joins open shells that share the same edge references (#46589)
