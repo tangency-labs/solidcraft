@@ -36,16 +36,30 @@ const MISALIGNED: &str = "linear misalignment";
 /// shortcut: known by its words; by the notice once it has a kind of its own.
 const DEPTH_ALONG: &str = "the depth changes along the joint:";
 
+/// Comparison allowance (mm) above a standard's outside misalignment limit before a groove note grades as a fault.
+pub(crate) const OUTSIDE_ALLOWANCE: f64 = 0.005;
+
 /// How far the plates of a groove's note `text` are out of line, in mm, and their sizes: how thick, and whether they are the
-/// walls of a tube or a hollow section, which have a row of their own. `None` for another note. shortcut: read back from the note's words, to 0.01 mm; carry the numbers in the notice when what is saved
-/// of a weld's notices next changes.
+/// walls of a tube or a hollow section, which have a row of their own. `None` for another note.
+/// Legacy fallback for welds saved before [`crate::weld_groove::WeldNote::high_low`] existed (reads back from the note's
+/// words, to 0.01 mm).
 fn out_of_line(text: &str) -> Option<(f64, Sizes)> {
-    let number = |after: &str| text.split_once(after)?.1.split_once(" mm")?.0.parse::<f64>().ok().filter(|v| v.is_finite());
+    let number = |after: &str| text.split_once(after)?.1.split_once(" mm")?.0.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
     if !text.contains(MISALIGNED) {
         return None;
     }
     let (t, tube) = number("for plates ").map(|t| (t, false)).or_else(|| Some((number("for walls ")?, true)))?;
     Some((number("offset by ")?, Sizes { t, tube, ..Sizes::default() }))
+}
+
+/// How far the plates or hollow-section walls of a groove's `note` are out of line (mm), and their sizes.
+/// Uses the structured [`crate::weld_groove::WeldNote::high_low`] numbers when present; falls back to
+/// [`out_of_line`] text parsing only for older saved notes without structured numbers.
+fn misalignment(note: &crate::weld_groove::WeldNote) -> Option<(f64, Sizes)> {
+    if let Some(hl) = note.high_low {
+        return hl.is_valid().then_some((hl.by, Sizes { t: hl.thickness, tube: hl.tube, ..Sizes::default() }));
+    }
+    out_of_line(&note.text)
 }
 
 /// The band of plates of these `sizes` out of line, in the weld's own standard.
@@ -156,7 +170,7 @@ impl WeldNotice {
             Self::FilletApart(ApartNotice::Overlap { by }) => past("overlap", *by, "mm", Joint::Fillet, Deviation::Overlap),
             Self::FaceBelowSheets { depth, limit, source, .. } => row("face_below_sheets", *depth, *limit, "mm", Some(*source)),
             Self::LargerThanParts { legs, thinner } => row("leg_over_part", *legs, Some(*thinner), "mm", Some("AWS D1.1:2025 Table 7.7 note b")),
-            Self::Groove(n) => match out_of_line(&n.text).and_then(|(by, sizes)| Some((by, line_band(settings, sizes)?))) {
+            Self::Groove(n) => match misalignment(n).and_then(|(by, sizes)| Some((by, line_band(settings, sizes)?))) {
                 Some((by, b)) => row("misalignment", by, Some(b.silent), "mm", Some(source(b))),
                 None => plain("groove"),
             },
@@ -205,7 +219,7 @@ impl WeldNotice {
             // (passes nobody asked for are not drawn)
             Self::PassesNotShown => !settings.passes_shown,
             Self::SpotRule(rule) => rule.unchecked(),
-            Self::Groove(n) => n.text.starts_with(DEPTH_ALONG),
+            Self::Groove(n) => n.high_low.is_none() && n.text.starts_with(DEPTH_ALONG),
             _ => false,
         }
     }
@@ -232,7 +246,7 @@ impl WeldNotice {
             Self::FaceBelowSheets { .. } => true,
             Self::Groove(n) => {
                 let most = |sizes| line_band(settings, sizes).and_then(|band| band.outside);
-                n.warning || out_of_line(&n.text).is_some_and(|(by, sizes)| most(sizes).is_some_and(|most| by > most + 0.005))
+                n.warning || misalignment(n).is_some_and(|(by, sizes)| most(sizes).is_some_and(|most| by > most + OUTSIDE_ALLOWANCE))
             }
             Self::Edge(EdgeNotice::Step { outside, .. }) => outside.is_some(),
             Self::PlugGap { gap } => settings
@@ -295,7 +309,7 @@ mod tests {
     #[test]
     fn what_the_user_asked_for_is_information_w69() {
         let s = weld("iso2553_2019_a", None);
-        let depths = WeldNote { text: "the depth changes along the joint: 6.00 mm at 20.00 mm, 2.00 mm at 80.00 mm".into(), warning: false };
+        let depths = WeldNote::plain("the depth changes along the joint: 6.00 mm at 20.00 mm, 2.00 mm at 80.00 mm");
         for asked in [WeldNotice::Groove(depths), WeldNotice::PassesNotShown] {
             assert!(asked.grade(&s) == Grade::Ok && !asked.to_string().is_empty(), "{asked:?}");
         }
@@ -341,7 +355,7 @@ mod tests {
                 "the {what} are offset by {by:.2} mm on the arrow side: linear misalignment (ISO 6520-1 no. 507) past ISO 5817 level B, \
                  0.80 mm for {what} 8.00 mm thick"
             );
-            WeldNotice::Groove(WeldNote { text, warning: false }).grade(s)
+            WeldNotice::Groove(WeldNote::plain(text)).grade(s)
         };
         let told = |by: f64, s: &WeldSettings| told_of("plates", by, s);
         let walls = |standard: &str| [3.5, 4.5].map(|by| told_of("walls", by, &weld(standard, Some("ISO 5817-C"))));
@@ -355,7 +369,176 @@ mod tests {
             let s = weld(standard, Some(quality));
             assert_eq!([1.5, 2.5].map(|by| told(by, &s)), want, "{standard} {quality}");
         }
-        let other = |warning| WeldNotice::Groove(WeldNote { text: "the root is filled through".into(), warning }).grade(&WeldSettings::default());
+        let other = |warning| {
+            WeldNotice::Groove(WeldNote { text: "the root is filled through".into(), warning, ..WeldNote::default() }).grade(&WeldSettings::default())
+        };
         assert_eq!([other(false), other(true)], [Grade::Notice, Grade::Fault]);
+    }
+
+    /// Equal-thickness butt plates at the ISO 5817 3 mm branch: 3.004 mm thick, 0.884 mm offset.
+    /// Rounded prose says "3.00 mm" and "0.88 mm" (Level C 0.65, Level D 0.95 -> Notice), whereas
+    /// the measured values give Level C 0.4506 mm and Level D 0.7510 mm (+ 0.005 = 0.7560 -> Fault).
+    /// A 3.000 mm control stays Notice.
+    #[test]
+    fn butt_misalignment_uses_unrounded_thickness_at_three_mm() {
+        use crate::weld_groove::HighLow;
+        let s = weld("iso2553_2019_a", Some("ISO 5817-C"));
+        let rounded_text = "the plates are offset by 0.88 mm on the arrow side: linear misalignment (ISO 6520-1 no. 507) \
+                            past ISO 5817:2023 Table 1 row 3.1, level C, 0.45 mm for plates 3.00 mm thick";
+
+        let measured = WeldNotice::Groove(WeldNote::high_low(rounded_text, HighLow { by: 0.884, thickness: 3.004, tube: false }));
+        let finding = measured.finding(&s).unwrap();
+        assert_eq!(measured.grade(&s), Grade::Fault);
+        assert_eq!(finding.rule, "misalignment");
+        assert_eq!(finding.grade, Grade::Fault);
+        assert_eq!(finding.unit, "mm");
+        assert_eq!(finding.source, Some("ISO 5817:2023 Table 1 row 3.1"));
+        assert!((finding.value.unwrap() - 0.884).abs() < 1e-12, "{finding:?}");
+        assert!((finding.limit.unwrap() - 0.4506).abs() < 1e-12, "{finding:?}");
+
+        // 3.000 mm control stays on the t <= 3.0 branch: Level C 0.65, Level D 0.95 -> Notice.
+        let control = WeldNotice::Groove(WeldNote::high_low(rounded_text, HighLow { by: 0.884, thickness: 3.000, tube: false }));
+        let control_finding = control.finding(&s).unwrap();
+        assert_eq!(control.grade(&s), Grade::Notice);
+        assert_eq!(control_finding.grade, Grade::Notice);
+        assert!((control_finding.value.unwrap() - 0.884).abs() < 1e-12, "{control_finding:?}");
+        assert!((control_finding.limit.unwrap() - 0.65).abs() < 1e-12, "{control_finding:?}");
+
+        // Legacy text-only saved note without `high_low` still parses `text` via `out_of_line`.
+        let legacy = WeldNotice::Groove(WeldNote::plain(rounded_text));
+        let legacy_finding = legacy.finding(&s).unwrap();
+        assert_eq!(legacy.grade(&s), Grade::Notice);
+        assert_eq!(legacy_finding.rule, "misalignment");
+        assert!((legacy_finding.value.unwrap() - 0.88).abs() < 1e-12, "{legacy_finding:?}");
+        assert!((legacy_finding.limit.unwrap() - 0.65).abs() < 1e-12, "{legacy_finding:?}");
+    }
+
+    /// Grading and finding numbers of a structured misalignment note never depend on English wording.
+    #[test]
+    fn butt_misalignment_grade_is_independent_of_words() {
+        use crate::weld_groove::HighLow;
+        let s = weld("iso2553_2019_a", Some("ISO 5817-C"));
+        let hl = HighLow { by: 0.884, thickness: 3.004, tube: false };
+        let baseline = WeldNotice::Groove(WeldNote::high_low(
+            "the plates are offset by 0.88 mm on the arrow side: linear misalignment (ISO 6520-1 no. 507) \
+             past ISO 5817:2023 Table 1 row 3.1, level C, 0.45 mm for plates 3.00 mm thick",
+            hl,
+        ));
+        let base = baseline.finding(&s).unwrap();
+        for prose in [
+            "unrelated note text",
+            "die Bleche sind um 0.88 mm versetzt",
+            "the depth changes along the joint: 6.00 mm at 20.00 mm",
+            "the walls are offset by 0.01 mm on the arrow side: linear misalignment for walls 50.00 mm thick",
+        ] {
+            let other = WeldNotice::Groove(WeldNote::high_low(prose, hl));
+            let f = other.finding(&s).unwrap();
+            assert_eq!(other.grade(&s), baseline.grade(&s), "{prose}");
+            assert_eq!(
+                (f.rule, f.grade, f.value, f.limit, f.unit, f.source),
+                (base.rule, base.grade, base.value, base.limit, base.unit, base.source),
+                "{prose}"
+            );
+        }
+    }
+
+    /// Grader outside allowance (`outside + 0.005`) is preserved, tested immediately below, at and
+    /// above the boundary. (The builder's `band.silent + GAP_SLACK` boundary is tested directly via
+    /// `high_low::told` in `weld_build_tests`.)
+    #[test]
+    fn butt_misalignment_keeps_its_outside_allowance() {
+        use crate::weld_groove::HighLow;
+        let s = weld("iso2553_2019_a", Some("ISO 5817-C"));
+        // t = 3.004 mm -> Level C silent = 0.4506, Level D outside = 0.7510.
+        // Outside boundary: 0.7510 + 0.005 = 0.7560.
+        for (by, want) in [(0.7559, Grade::Notice), (0.7560, Grade::Notice), (0.7561, Grade::Fault)] {
+            let n = WeldNotice::Groove(WeldNote::high_low("offset", HighLow { by, thickness: 3.004, tube: false }));
+            assert_eq!(n.grade(&s), want, "outside boundary by={by}");
+        }
+    }
+
+    /// Steel, aluminium, beam, AWS metric/inch, plate/wall and explicit user override all resolve
+    /// their own band, override source and unchanged outside fault threshold from structured numbers.
+    #[test]
+    fn butt_misalignment_uses_its_own_band() {
+        use crate::weld_groove::HighLow;
+        let check = |s: &WeldSettings, hl: HighLow| {
+            let n = WeldNotice::Groove(WeldNote::high_low("offset", hl));
+            let f = n.finding(s).unwrap();
+            (f.grade, f.value.unwrap(), f.limit.unwrap(), f.source.unwrap())
+        };
+        // t = 10 mm, by = 2.2 mm:
+        // ISO 5817-C plate: silent 1.5, outside 2.5 -> Notice.
+        let iso_c = weld("iso2553_2019_a", Some("ISO 5817-C"));
+        let (g, v, lim, src) = check(&iso_c, HighLow { by: 2.2, thickness: 10.0, tube: false });
+        assert_eq!((g, v, lim, src), (Grade::Notice, 2.2, 1.5, "ISO 5817:2023 Table 1 row 3.1"));
+
+        // ISO 10042-C aluminium plate (t = 10, by = 3.5): silent 3.0, outside 4.0 -> Notice.
+        let alu_c = weld("iso2553_2019_a", Some("ISO 10042-C"));
+        let (g, _, lim, src) = check(&alu_c, HighLow { by: 3.5, thickness: 10.0, tube: false });
+        assert_eq!((g, lim, src), (Grade::Notice, 3.0, "ISO 10042:2018 Table 1 row 3.1 (507)"));
+
+        // ISO 13919-1-C beam plate (t = 16, by = 3.1): silent min(2.4, 2.0)=2.0, outside min(4.0, 3.0)=3.0 -> Fault.
+        let beam_c = weld("iso2553_2019_a", Some("ISO 13919-1-C"));
+        let (g, _, lim, src) = check(&beam_c, HighLow { by: 3.1, thickness: 16.0, tube: false });
+        assert_eq!((g, lim, src), (Grade::Fault, 2.0, "ISO 13919-1:2019 Table 1 row 3.1 (507)"));
+
+        // AWS metric plate (t = 40 -> cap 3.0 mm) vs AWS inch plate (t = 40 -> cap 1/8 in = 3.175 mm).
+        let aws_mm = weld("aws_a2_4_2020", None);
+        let aws_in = WeldSettings { inches: true, ..aws_mm.clone() };
+        let (g_mm, _, lim_mm, src_mm) = check(&aws_mm, HighLow { by: 3.1, thickness: 40.0, tube: false });
+        let (g_in, _, lim_in, src_in) = check(&aws_in, HighLow { by: 3.1, thickness: 40.0, tube: false });
+        assert_eq!((g_mm, lim_mm, src_mm), (Grade::Fault, 3.0, "AWS D1.1:2025 7.21.3 (2000: 5.22.3)"));
+        assert_eq!(g_in, Grade::Notice);
+        assert!((lim_in - 25.4 / 8.0).abs() < 1e-12, "{lim_in}");
+        assert_eq!(src_in, "AWS D1.1:2025 7.21.3 (2000: 5.22.3)");
+
+        // Hollow section wall (`tube: true`): ISO 5817-C t = 8 mm -> silent min(4, 3)=3, outside 4 -> Notice at 3.5, Fault at 4.1.
+        let (g_wall, _, lim_wall, _) = check(&iso_c, HighLow { by: 3.5, thickness: 8.0, tube: true });
+        assert_eq!((g_wall, lim_wall), (Grade::Notice, 3.0));
+        let (g_wall_fault, _, _, _) = check(&iso_c, HighLow { by: 4.1, thickness: 8.0, tube: true });
+        assert_eq!(g_wall_fault, Grade::Fault);
+
+        // User override replaces silent limit and source, while standard's outside limit stays unchanged (t = 10 -> outside 2.5).
+        let mut own = iso_c.clone();
+        own.tolerances.insert("misalignment".into(), 0.5);
+        let (g_n, _, lim_n, src_n) = check(&own, HighLow { by: 2.2, thickness: 10.0, tube: false });
+        let (g_f, _, lim_f, src_f) = check(&own, HighLow { by: 2.6, thickness: 10.0, tube: false });
+        assert_eq!((g_n, lim_n, src_n), (Grade::Notice, 0.5, OWN));
+        assert_eq!((g_f, lim_f, src_f), (Grade::Fault, 0.5, OWN));
+    }
+
+    /// Plain notes omit `high_low` when serialized; malformed `high_low` values are rejected on
+    /// deserialization and never invent a zero or a passing grade in memory.
+    #[test]
+    fn butt_misalignment_rejects_malformed_high_low_and_omits_when_absent() {
+        use crate::weld_groove::HighLow;
+        let plain = WeldNotice::Groove(WeldNote::plain("the root is filled through"));
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(json, serde_json::json!({"Groove": {"text": "the root is filled through", "warning": false}}));
+
+        for bad_json in [
+            r#"{"Groove":{"text":"offset","warning":false,"high_low":{"by":0.0,"thickness":3.0}}}"#,
+            r#"{"Groove":{"text":"offset","warning":false,"high_low":{"by":-0.5,"thickness":3.0}}}"#,
+            r#"{"Groove":{"text":"offset","warning":false,"high_low":{"by":0.5,"thickness":0.0}}}"#,
+            r#"{"Groove":{"text":"offset","warning":false,"high_low":{"by":0.5,"thickness":-3.0}}}"#,
+        ] {
+            assert!(serde_json::from_str::<WeldNotice>(bad_json).is_err(), "{bad_json}");
+        }
+
+        let s = weld("iso2553_2019_a", Some("ISO 5817-C"));
+        for bad in [
+            HighLow { by: f64::NAN, thickness: 3.0, tube: false },
+            HighLow { by: f64::INFINITY, thickness: 3.0, tube: false },
+            HighLow { by: -1.0, thickness: 3.0, tube: false },
+            HighLow { by: 0.0, thickness: 3.0, tube: false },
+            HighLow { by: 1.0, thickness: 0.0, tube: false },
+            HighLow { by: 1.0, thickness: -3.0, tube: false },
+        ] {
+            let notice = WeldNotice::Groove(WeldNote::high_low("the plates are offset", bad));
+            let finding = notice.finding(&s).unwrap();
+            assert_eq!(notice.grade(&s), Grade::Notice, "{bad:?}");
+            assert_eq!((finding.rule, finding.value, finding.limit), ("groove", None, None), "{bad:?}");
+        }
     }
 }

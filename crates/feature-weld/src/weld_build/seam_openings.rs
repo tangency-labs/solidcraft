@@ -382,6 +382,6 @@ impl Stops {
             self.length
         );
         let laid = WeldNotice::BeadsLaid { beads: self.beads, length: self.length };
-        Ok(vec![WeldNotice::Groove(WeldNote { text, warning: false }), laid])
+        Ok(vec![WeldNotice::Groove(WeldNote::plain(text)), laid])
     }
 }

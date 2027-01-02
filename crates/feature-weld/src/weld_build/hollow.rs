@@ -360,6 +360,7 @@ impl Joint {
                 }
             }
         }
+        super::high_low::dedup(s, &mut built.notices);
         Ok(built)
     }
 

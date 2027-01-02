@@ -78,5 +78,5 @@ pub(crate) fn off_flat_note(s: &WeldSettings, picks: [&GroovePick<'_>; 2]) -> Op
     }
     let limit = if band.user { format!("the {:.2}° set for this weld", band.silent) } else { format!("{}, {:.2}°", band.source, band.silent) };
     let text = format!("the plates lie {degrees:.2}° off flat to each other, past {limit}: the weld joins them as they lie");
-    Some(WeldNote { text, warning: false })
+    Some(WeldNote::plain(text))
 }

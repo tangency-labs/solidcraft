@@ -54,7 +54,7 @@ pub(super) fn flare_toes(s: &WeldSettings, sections: &[FloatSection], options: &
         Some(o) => Some(toes_less(o, asked)),
         None => Some(TOES_PLAIN.to_owned()),
     };
-    notices.extend(text.map(|text| WeldNotice::Groove(WeldNote { text, warning: false })));
+    notices.extend(text.map(|text| WeldNotice::Groove(WeldNote::plain(text))));
     options.run_out = run_out;
 }
 

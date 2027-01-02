@@ -56,7 +56,7 @@ pub(super) fn told(s: &WeldSettings) -> Option<WeldNotice> {
     } else {
         format!("the depth changes along the joint: {}", places.join(", "))
     };
-    (!places.is_empty()).then_some(WeldNotice::Groove(WeldNote { text, warning: false }))
+    (!places.is_empty()).then_some(WeldNotice::Groove(WeldNote::plain(text)))
 }
 
 /// `built`, refused where the depths of `s` were not laid: by a builder of another joint than a straight one

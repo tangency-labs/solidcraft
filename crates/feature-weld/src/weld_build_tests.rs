@@ -40477,10 +40477,7 @@ fn notices_say_what_they_build_with_in_the_builders_words() {
         "the parts stand up to 3.50 mm apart, past the 2.00 mm ISO 5817 allows: the legs grow from 4.00 to 5.20 mm"
     );
     // a groove's note: its text as it is
-    assert_eq!(
-        said(&WeldNotice::Groove(crate::weld_groove::WeldNote { text: "the root is filled through".into(), warning: false })),
-        "the root is filled through"
-    );
+    assert_eq!(said(&WeldNotice::Groove(crate::weld_groove::WeldNote::plain("the root is filled through"))), "the root is filled through");
     // a seam's sharp corner: radians said in degrees
     assert_eq!(
         said(&WeldNotice::Seam(crate::weld_seam::SeamNotice::Corner { joint: 1, angle: 0.5 })),
@@ -46062,7 +46059,7 @@ fn fit_up_notices_have_words_fitwords() {
     let gap = words(WeldNotice::FilletApart(FilletNotice::Gap { smallest: 0.0, largest: 2.0, band: 0.5, standard: "ISO", asked: 7.07, legs: 9.07 }));
     assert!(gap.contains("0.00 to 2.00 mm apart") && gap.contains("9.07"), "{gap}");
     assert!(words(WeldNotice::FilletApart(FilletNotice::Overlap { by: 0.5 })).contains("0.50 mm into the other"));
-    let note = words(WeldNotice::Groove(crate::weld_groove::WeldNote { text: "the plates are offset by 2.00 mm".into(), warning: false }));
+    let note = words(WeldNotice::Groove(crate::weld_groove::WeldNote::plain("the plates are offset by 2.00 mm")));
     assert_eq!(note, "The plates are offset by 2.00 mm.");
     assert!(words(WeldNotice::Edge(EdgeNotice::Drift { by: 3.0 })).contains("wider or narrower along the weld, by up to 3.00 mm"));
     assert!(words(WeldNotice::Stud(StudNotice::Tilted { degrees: 5.0 })).contains("leans 5.0°"));
@@ -48842,4 +48839,113 @@ fn a_fillet_along_a_long_row_of_holes_stops_at_each_and_goes_on() {
     assert_eq!((got.bodies.len(), got.bodies[0].lumps().unwrap().len()), (1, 41));
     let told = |n: &WeldNotice| matches!(n, WeldNotice::Fillet(StopsAtGap { stretches: 41, length, .. }) if (length - laid).abs() < 1.0);
     assert!(got.notices.iter().any(told), "{:?}", got.notices);
+}
+
+/// #46543: butt-weld linear misalignment keeps its unrounded offset, thickness and tube flag through
+/// fresh builds (touching square ends, filled grooves, both offset directions, hollow sections),
+/// JSON round-trips and repeated-run deduplication, without changing visible wording.
+#[test]
+fn butt_offset_survives_build_and_notice_round_trip() {
+    use crate::weld_grade::Grade;
+    use crate::weld_groove::{HighLow, WeldNote};
+
+    let build_plates = |t: f64, dy: f64, gap: f64| {
+        let left = block([-40.0, -t, 0.0], [0.0, 0.0, 120.0]);
+        let right = block([gap, -t + dy, 0.0], [40.0 + gap, dy, 120.0]);
+        let wl = [0.0, -t / 2.0, 60.0];
+        let wr = [gap, -t / 2.0 + dy, 60.0];
+        let s = saved(
+            "butt",
+            &[("h", 1.0)],
+            vec![("groove", vec![face("left", face_at(&left, [1.0, 0.0, 0.0], wl), wl), face("right", face_at(&right, [-1.0, 0.0, 0.0], wr), wr)])],
+            |s| {
+                s.face = "flat".into();
+                s.symbol_standard = "iso2553_2019_a".into();
+                s.quality = Some("ISO 5817-C".into());
+            },
+        );
+        let got = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("t={t} dy={dy} gap={gap}: {e}"));
+        (s, got)
+    };
+
+    // 3.004 mm plates offset by +0.884 mm and -0.884 mm, both touching (gap 0) and filled (gap 1 mm).
+    let expected_words = "the plates are offset by 0.88 mm on the arrow side: linear misalignment (ISO 6520-1 no. 507) \
+                          past ISO 5817:2023 Table 1 row 3.1, level C, 0.45 mm for plates 3.00 mm thick";
+    for (dy, gap) in [(0.884, 0.0), (-0.884, 0.0), (0.884, 1.0), (-0.884, 1.0)] {
+        let (s, got) = build_plates(3.004, dy, gap);
+        let notes: Vec<&WeldNote> = got
+            .notices
+            .iter()
+            .filter_map(|n| match n {
+                WeldNotice::Groove(note) if note.high_low.is_some() => Some(note),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 1, "dy={dy} gap={gap}: {:?}", got.notices);
+        let note = notes[0];
+        assert_eq!(note.text, expected_words, "dy={dy} gap={gap}");
+        let hl = note.high_low.unwrap();
+        assert!((hl.by - 0.884).abs() < 1e-6 && (hl.thickness - 3.004).abs() < 1e-6 && !hl.tube, "{hl:?}");
+        let notice = WeldNotice::Groove(note.clone());
+        let finding = notice.finding(&s).unwrap();
+        assert_eq!(finding.grade, Grade::Fault, "dy={dy} gap={gap}: {finding:?}");
+        assert!((finding.value.unwrap() - 0.884).abs() < 1e-6 && (finding.limit.unwrap() - 0.4506).abs() < 1e-6, "{finding:?}");
+        // Round-trip through JSON keeps exact numbers and grade.
+        let round: WeldNotice = serde_json::from_str(&serde_json::to_string(&notice).unwrap()).unwrap();
+        assert_eq!(round, notice);
+        assert_eq!(round.grade(&s), Grade::Fault);
+    }
+
+    // 3.000 mm control stays Notice.
+    let (s_ctrl, got_ctrl) = build_plates(3.000, 0.884, 0.0);
+    let ctrl_note = got_ctrl.notices.iter().find(|n| matches!(n, WeldNotice::Groove(note) if note.high_low.is_some())).unwrap();
+    let ctrl_finding = ctrl_note.finding(&s_ctrl).unwrap();
+    assert_eq!(ctrl_finding.grade, Grade::Notice);
+    assert!((ctrl_finding.limit.unwrap() - 0.65).abs() < 1e-6, "{ctrl_finding:?}");
+
+    // Hollow sections set `tube: true` and keep exact wall thickness and offset.
+    let lift = solidcraft_kernel::affine::translation([0.0, 0.0, 1.2]).unwrap();
+    let a = box_section([0.0, 80.0], 5.0, 0.0, false);
+    let b = solidcraft_kernel::transform_matrix(&box_section([82.0, 162.0], 5.0, 0.0, false), lift).unwrap();
+    let groove = vec![face_pick_at(&a, "a", [40.0, 30.0, 60.0]), face_pick_at(&b, "b", [122.0, 30.0, 61.2])];
+    let s_tube = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| (s.face, s.symbol_standard) = ("flat".into(), "aws_a2_4_2020".into()));
+    let got_tube = build_weld(&s_tube, &[("a", &a), ("b", &b)]).unwrap();
+    let tube_notes: Vec<&WeldNote> = got_tube
+        .notices
+        .iter()
+        .filter_map(|n| match n {
+            WeldNotice::Groove(note) if note.high_low.is_some() => Some(note),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tube_notes.len(), 1, "{:?}", got_tube.notices);
+    let hl_tube = tube_notes[0].high_low.unwrap();
+    assert!(hl_tube.tube && (hl_tube.by - 1.2).abs() < 1e-6 && (hl_tube.thickness - 5.0).abs() < 1e-6, "{hl_tube:?}");
+    assert!(tube_notes[0].text.contains("for walls 5.00 mm thick"), "{}", tube_notes[0].text);
+
+    // Deduplication collapses equivalent repeated misalignment notices to one while keeping the governing measurement.
+    let s_iso = WeldSettings { symbol_standard: "iso2553_2019_a".into(), quality: Some("ISO 5817-C".into()), ..WeldSettings::default() };
+    let mut dupes = vec![
+        WeldNotice::Groove(WeldNote::high_low(expected_words, HighLow { by: 0.884, thickness: 3.000, tube: false })),
+        WeldNotice::Groove(WeldNote::high_low(expected_words, HighLow { by: 0.884, thickness: 3.004, tube: false })),
+    ];
+    super::high_low::dedup(&s_iso, &mut dupes);
+    assert_eq!(dupes.len(), 1);
+    assert_eq!(dupes[0].grade(&s_iso), Grade::Fault);
+}
+
+/// #46543: builder silent allowance (`band.silent + GAP_SLACK`, 0.01 mm) is preserved in `high_low::told`,
+/// tested immediately below, at, and above the boundary.
+#[test]
+fn butt_misalignment_keeps_its_silent_allowance() {
+    use crate::weld_groove::HighLow;
+    let s = WeldSettings { symbol_standard: "iso2553_2019_a".into(), quality: Some("ISO 5817-C".into()), ..WeldSettings::default() };
+    // t = 3.004 mm -> ISO 5817-C silent = 0.15 * 3.004 = 0.4506 mm; silent + GAP_SLACK = 0.4606 mm.
+    for by in [0.4605, 0.4606] {
+        let got = super::high_low::told(&s, Some(HighLow { by, thickness: 3.004, tube: false }));
+        assert!(got.is_none(), "by={by}: {got:?}");
+    }
+    let hl = HighLow { by: 0.4607, thickness: 3.004, tube: false };
+    let got = super::high_low::told(&s, Some(hl));
+    assert!(matches!(&got, Some(WeldNotice::Groove(note)) if note.high_low == Some(hl)), "{got:?}");
 }

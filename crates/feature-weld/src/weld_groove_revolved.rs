@@ -928,7 +928,7 @@ pub(crate) fn strays(weld: &RevolvedFill, picks: [&GroovePick<'_>; 2]) -> Result
             let text = format!(
                 "the {part:?} part's edge is no circle round the joint, and the weld has one section all round: up to {off:.2} mm off that edge"
             );
-            told.push(WeldNote { text, warning: false });
+            told.push(WeldNote::plain(text));
         }
     }
     Ok(told)

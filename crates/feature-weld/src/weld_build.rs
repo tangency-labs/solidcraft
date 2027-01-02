@@ -1954,6 +1954,7 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     ends_untold(asked, &mut built.notices);
     pulled::told(asked, parts, &mut built.notices);
     least_throat_told(asked, &mut built.notices);
+    high_low::dedup(asked, &mut built.notices);
     if built.bodies.is_empty() { Err(NO_METAL) } else { Ok((built, start)) }
 }
 
@@ -2667,7 +2668,7 @@ fn flare_less_blended(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Built
     }
     let asked = s.overlap.unwrap_or(BLEND_OVERLAP);
     let told = |mut built: BuiltWeld, text: String| {
-        built.notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
+        built.notices.push(WeldNotice::Groove(WeldNote::plain(text)));
         built
     };
     for o in [asked / 2.0, asked / 4.0] {
@@ -5948,7 +5949,7 @@ fn flare_between(s: &WeldSettings, parts: &[(&str, &Body)], [p, q]: [Picked; 2])
                     "the rounds stand {:.2} mm apart, past {:.2} mm{past}: filled to where they come nearest and closed flat across the gap",
                     v.gap, band.silent
                 );
-                notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
+                notices.push(WeldNotice::Groove(WeldNote::plain(text)));
             }
             rounds.extend([(bp, v.radii[0]), (bq, v.radii[1])]);
             v.bead
@@ -5976,7 +5977,7 @@ fn flare_between(s: &WeldSettings, parts: &[(&str, &Body)], [p, q]: [Picked; 2])
                 "the bead lies under the straight part of the wall; {:.1} mm of its end, at its rounded corners, is not welded: it turns away from the round there",
                 end.bare
             );
-            notices.push(WeldNotice::Groove(WeldNote { text, warning: false }));
+            notices.push(WeldNotice::Groove(WeldNote::plain(text)));
         }
         let deep = std::iter::once(&bead).chain(&bead.more).map(|b| b.depth).fold(f64::INFINITY, f64::min);
         notices.push(WeldNotice::FlareDepth { asked: options.depth, built: deep });
@@ -6007,11 +6008,11 @@ fn flare_between(s: &WeldSettings, parts: &[(&str, &Body)], [p, q]: [Picked; 2])
     let mut built = BuiltWeld { bodies, notices };
     if s.all_around {
         let text = "All around: a flare weld fills the channel on each side of the round. The ends have no channel and stay open: weld them with a fillet if they need one.";
-        built.notices.push(WeldNotice::Groove(WeldNote { text: text.to_owned(), warning: false }));
+        built.notices.push(WeldNotice::Groove(WeldNote::plain(text)));
     }
     if matches!(s.root.as_str(), "melt_through" | "backing_run") {
         let text = "A flare weld has no root side to melt through or to back: past its root lies the channel on the far side of the round. Choose Both to weld that one too.";
-        built.notices.push(WeldNotice::Groove(WeldNote { text: text.to_owned(), warning: false }));
+        built.notices.push(WeldNotice::Groove(WeldNote::plain(text)));
     }
     // both sides (a double flare-V or flare-bevel): the channel across too, cut back where the
     // two meet under a gap; its gap notice is this side's again
@@ -14070,7 +14071,7 @@ fn square_past_the_table(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<We
         let text = format!(
             "square edges {gap:.2} mm apart on plates {thick:.1} mm thick: ISO 9692-1:2004 Table 1 gives square edges welded from one side a gap only up to {up_to:.0} mm thick (ref. 1.2.2). Bevel the edges for thicker plates"
         );
-        WeldNotice::Groove(WeldNote { text, warning: false })
+        WeldNotice::Groove(WeldNote::plain(text))
     })
 }
 
@@ -14473,7 +14474,7 @@ fn butt_faces(
     };
     let plain = WeldSettings { blend_toes: false, face: "convex".to_owned(), ..s.clone() };
     let Ok(mut built) = butt_faces_as_set(&plain, through, hung, back, filled) else { return Err(refused) };
-    built.notices.push(WeldNotice::Groove(WeldNote { text: TOES_PLAIN.to_owned(), warning: false }));
+    built.notices.push(WeldNotice::Groove(WeldNote::plain(TOES_PLAIN)));
     Ok(built)
 }
 
@@ -14812,8 +14813,8 @@ fn butt_bead(
             if past[0].len() > fa.len() || past[1].len() > fb.len() {
                 picks = [&read[0], &read[1]];
                 swept = bent_groove_weld_as_asked(picks, options, s.root_gap, strip, double.one_side());
-                let text = "a step or a notch in a flange's end interrupts the groove: the weld stops there".to_owned();
-                stops.push(WeldNote { text, warning: false });
+                let text = "a step or a notch in a flange's end interrupts the groove: the weld stops there";
+                stops.push(WeldNote::plain(text));
             }
         }
         let g = match swept {

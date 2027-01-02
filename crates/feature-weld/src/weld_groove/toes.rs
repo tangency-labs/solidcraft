@@ -92,7 +92,7 @@ pub(super) fn run_out(
         && toe_runs::laid_over(&mut fill.region, toes, [Vec2::new(toes[0].x - up, toes[0].y), on_plate], tol).is_some()
     {
         let told = toe_runs::told(asked, [Some(up), Some(out.min(asked))]).and_then(|told| told.text());
-        return Ok(told.map(|text| WeldNote { text, warning: false }));
+        return Ok(told.map(WeldNote::plain));
     }
     let runs = toe_runs::fitted(asked, whole, [&up_the_stem, &over_the_plate]).ok_or(NO_ROOM)?;
     let blended = toe_runs::section(toes, runs, whole).ok_or(NO_ROOM)?.outer.segs;
@@ -111,5 +111,5 @@ pub(super) fn run_out(
     let at = segs.iter().position(|s| start(s) && end(s)).ok_or(NO_ROOM)?;
     segs.splice(at..=at, over);
     let told = toe_runs::told(asked, runs).and_then(|told| told.text());
-    Ok(told.map(|text| WeldNote { text, warning: false }))
+    Ok(told.map(WeldNote::plain))
 }
