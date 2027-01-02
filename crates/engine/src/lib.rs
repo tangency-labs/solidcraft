@@ -2418,6 +2418,8 @@ pub struct Session {
     /// Whether each pattern and mirror makes its copies, for the welds that go along with them (W59).
     copies_made: cmd::weld_along::CopiesMade,
     occurrence_visibility_cache: std::sync::Mutex<Option<occurrences::VisibilityCache>>,
+    /// Extrude asks for the same visible targets several times per frame.
+    shown_scope_cache: std::sync::Mutex<Option<Box<cmd::ShownScope>>>,
     /// How opaque each body is drawn ([`Session::display_opacity`]): asked of every body several
     /// times a frame.
     opacity_cache: std::sync::Mutex<Option<occurrences::OpacityCache>>,
@@ -3890,6 +3892,7 @@ impl Session {
             names_in_file: None,
             noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
+            shown_scope_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
@@ -4538,6 +4541,9 @@ impl Session {
     fn forget_document_caches(&mut self) {
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.carried_layout = None;
+        if let Ok(scope) = self.shown_scope_cache.get_mut() {
+            *scope = None;
+        }
         if let Ok(mut index) = self.placement_index_cache.lock() {
             *index = None;
         }
@@ -9377,6 +9383,7 @@ impl Session {
             names_in_file: None,
             noted_patterns: self.noted_patterns.clone(),
             occurrence_visibility_cache: Default::default(),
+            shown_scope_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: self.visibility.opacity.clone(),
             disabled_cache: Default::default(),
@@ -9706,6 +9713,7 @@ impl Session {
             names_in_file: None,
             noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
+            shown_scope_cache: Default::default(),
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
