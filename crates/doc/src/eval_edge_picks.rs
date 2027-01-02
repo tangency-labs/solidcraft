@@ -9,6 +9,9 @@
 //! way its edge ran and its body's box. Name and place agreeing is an edge found again; where they
 //! disagree the edge the name gives is used, as it always was, and the feature says it may be
 //! another edge.
+//!
+//! A wall Thicken makes on a free edge is named after it, number and all (`F6:blend(F2:face:0~2)`), so a
+//! round or chamfer on such a wall can move to another side with it ([`moved_walls`], #46034).
 
 use std::cell::OnceCell;
 
@@ -16,7 +19,7 @@ use solidcraft_geom::Aabb3;
 
 use super::surface::seam_point;
 use super::*;
-use crate::name_lookup::{EdgeHit, clear_of_ends, locate_edge, lookup_stopped, off_corners, pick_reach};
+use crate::name_lookup::{EdgeHit, clear_of_ends, locate_edge, lookup_stopped, off_corners, pick_reach, without_wall_numbers};
 use crate::naming::{edge_name_index, edge_names_at, legacy_rim_edge};
 use crate::piece_names::{strip_edge_number, strip_edge_place};
 use crate::{BodyName, Position};
@@ -151,6 +154,18 @@ fn listed(mut items: Vec<String>) -> String {
     if more > 0 { format!("{said} and {more} more") } else { said }
 }
 
+/// What the place of an edge says of whether it is the one picked.
+enum ByPlace {
+    Picked,
+    Another,
+    /// It runs as the picked one did, `off` from `carried`, where the change of the body's box
+    /// puts the pick.
+    Beside {
+        carried: Vec3,
+        off: f64,
+    },
+}
+
 /// A body picks are looked for on, its exact box measured once, when a pick first needs it.
 struct PickBody<'a> {
     b: &'a ModelBody,
@@ -186,32 +201,13 @@ impl<'a> PickBody<'a> {
         let Some(numbered) = all.names.get(hit.edge) else { return true };
         let shared = strip_edge_number(numbered);
         let counted = || all.names.iter().enumerate().filter(move |(_, n)| strip_edge_number(n) == shared).map(|(edge, _)| edge);
-        // Of those, the ones that run as the picked one did. Where none does the face was turned,
-        // and the way they run tells nothing.
-        let runs = |edge: usize| runs_like(&self.b.body, edge, held);
-        let turned = OnceCell::new();
-        let like = |edge: usize| runs(edge) || *turned.get_or_init(|| !counted().any(runs));
-        if !like(hit.edge) {
-            return false;
-        }
-        // Away from its ends, the pick is on this edge and no other.
-        if hit.on_point && away_from_ends(self.b, hit.edge, p) {
-            return true;
-        }
-        // A body moved or stretched as a whole carries the pick with it, onto its edge. What can't
-        // be measured raises no doubt.
-        let Some(now) = self.bounds() else { return true };
-        let carried = carried_in_box(held, &now, p);
-        let distance = |edge: usize| kernel::edge_distance(&self.b.body, edge, carried).ok().flatten();
-        let Some(off) = distance(hit.edge) else { return true };
-        if off <= pick_reach(self.b) {
-            return true;
-        }
-        // Else its outline changed. The pick may still lie where it was, on another of them.
-        if edge_through(self.b, p).is_some_and(|there| there != hit.edge && counted().any(|edge| edge == there) && like(there)) {
-            return false;
-        }
-        let nearer = counted().any(|edge| edge != hit.edge && like(edge) && distance(edge).is_some_and(|d| d < off));
+        let like = self.like(held, &counted);
+        let (carried, off) = match self.by_place(hit, p, held, &counted, &like) {
+            ByPlace::Picked => return true,
+            ByPlace::Another => return false,
+            ByPlace::Beside { carried, off } => (carried, off),
+        };
+        let nearer = counted().any(|edge| edge != hit.edge && like(edge) && self.distance(edge, carried).is_some_and(|d| d < off));
         // Found by its place around the rim, no number has moved to it. But one side gone and another
         // added keep the count of sides, and then an edge like it may lie nearer.
         if all.rim_name(hit.edge).is_some_and(|rim| rim == name) {
@@ -219,7 +215,52 @@ impl<'a> PickBody<'a> {
         }
         // The number is the picked edge's while no edge like it lies nearer and it counts along the
         // same axis. Edges that all run one way are counted across it, whatever the body's box.
-        shared.len() != numbered.len() && !nearer && (widest(held.max - held.min) == widest(now.size()) || counted().all(like))
+        let same_axis = || self.bounds().is_none_or(|now| widest(held.max - held.min) == widest(now.size()));
+        shared.len() != numbered.len() && !nearer && (same_axis() || counted().all(like))
+    }
+
+    /// Which of the edges `counted`, those that share a name, run as the one picked did (`held`).
+    /// Where none does the face was turned, and the way they run tells nothing: then all do.
+    fn like<I: Iterator<Item = usize>>(&self, held: &EdgeRef, counted: &impl Fn() -> I) -> impl Fn(usize) -> bool {
+        let runs = move |edge: usize| runs_like(&self.b.body, edge, held);
+        let turned = OnceCell::new();
+        move |edge: usize| runs(edge) || *turned.get_or_init(|| !counted().any(runs))
+    }
+
+    fn distance(&self, edge: usize, p: Vec3) -> Option<f64> {
+        kernel::edge_distance(&self.b.body, edge, p).ok().flatten()
+    }
+
+    /// What the place alone says of `hit`, one of the edges `counted` that share the name of the edge
+    /// picked at `p`. `held` is that edge's place and `like` tells the edges that run as it did.
+    fn by_place<I: Iterator<Item = usize>>(
+        &self,
+        hit: &EdgeHit,
+        p: Vec3,
+        held: &EdgeRef,
+        counted: &impl Fn() -> I,
+        like: &impl Fn(usize) -> bool,
+    ) -> ByPlace {
+        if !like(hit.edge) {
+            return ByPlace::Another;
+        }
+        // Away from its ends, the pick is on this edge and no other.
+        if hit.on_point && away_from_ends(self.b, hit.edge, p) {
+            return ByPlace::Picked;
+        }
+        // A body moved or stretched as a whole carries the pick with it, onto its edge. What can't
+        // be measured raises no doubt.
+        let Some(now) = self.bounds() else { return ByPlace::Picked };
+        let carried = carried_in_box(held, &now, p);
+        let Some(off) = self.distance(hit.edge, carried) else { return ByPlace::Picked };
+        if off <= pick_reach(self.b) {
+            return ByPlace::Picked;
+        }
+        // Else its outline changed. The pick may still lie where it was, on another of them.
+        if edge_through(self.b, p).is_some_and(|there| there != hit.edge && counted().any(|edge| edge == there) && like(there)) {
+            return ByPlace::Another;
+        }
+        ByPlace::Beside { carried, off }
     }
 
     /// Whether the body's box is the one it had when an edge was picked, as `held` says.
@@ -323,6 +364,47 @@ pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[Position])
     // The places only tell what to warn of, which the feature's result says.
     let found = followed(&[sheet], Held { names, refs: &[], between_faces: false }, picks, &mut Doubts::default());
     found.map_or_else(|_| picks.to_vec(), |now| now.into_iter().map(Position).collect())
+}
+
+/// The picks of a blend on `b` whose saved name may give another edge than the one picked, because the
+/// name of a wall Thicken made on a sheet's free edge holds that edge's number (#46034): said in the
+/// blend's result, which keeps the edge its name gives. Each of `picks` is where the edge was picked,
+/// what its name finds and the place kept of it. Less is said than of a pick on the sheet itself: only
+/// where the edge runs another way than the picked one did, or the pick still lies on another of those
+/// edges. `in_order`: each pick has something of its own, such as a radius. Else a blend of all the
+/// edges that can trade their numbers is the same whichever has which; `by_face` says of an edge that
+/// the blend takes it with a face picked whole.
+///
+/// # Errors
+/// A lookup that was stopped.
+pub(super) fn moved_walls(
+    b: &ModelBody,
+    picks: &[(Vec3, EdgeHit, Option<&EdgeRef>)],
+    in_order: bool,
+    by_face: &dyn Fn(usize) -> bool,
+) -> Result<Doubts> {
+    let mut doubts = Doubts::default();
+    if b.body.is_mesh() {
+        return Ok(doubts);
+    }
+    let on = PickBody { b, bounds: OnceCell::new() };
+    let all = edge_name_index(b);
+    for (p, hit, held) in picks {
+        let Some(held) = held.filter(|r| r.is_kept() && in_ref_box(r, *p)) else { continue };
+        let Some(shared) = all.names.get(hit.edge).and_then(|n| without_wall_numbers(n)) else { continue };
+        let counted = || {
+            let shared = &shared;
+            all.names.iter().enumerate().filter(move |(_, n)| without_wall_numbers(n).as_ref() == Some(shared)).map(|(edge, _)| edge)
+        };
+        if !matches!(on.by_place(hit, *p, held, &counted, &on.like(held, &counted)), ByPlace::Another) {
+            continue;
+        }
+        if in_order || !counted().all(|edge| picks.iter().any(|(_, taken, _)| taken.edge == edge) || by_face(edge)) {
+            go_on()?;
+            doubts.may_be_another(*p, hit);
+        }
+    }
+    Ok(doubts)
 }
 
 /// `Err` when the evaluation is being stopped.

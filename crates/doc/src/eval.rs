@@ -24539,6 +24539,7 @@ pub(crate) fn blend_edges_on(
     // Each named pick that finds one edge: the edge its name finds, and the edge taken. They differ
     // where the pick decided against the name's number.
     let mut named_and_taken: Vec<(usize, usize)> = Vec::new();
+    let mut taken: Vec<(Vec3, crate::name_lookup::EdgeHit, Option<&EdgeRef>)> = Vec::new();
     let mut only_by_place = 0usize;
     let picked_alone = matches!(&f.kind, FeatureKind::Fillet { tangent_chain: false, .. } | FeatureKind::Chamfer { tangent_chain: false, .. });
     for &i in idx {
@@ -24659,6 +24660,7 @@ pub(crate) fn blend_edges_on(
             _ => hit,
         };
         named_and_taken.push((by_name, hit.edge));
+        taken.push((p, hit, f.edge_refs.get(i)));
         if let Some(note) = hit.note(stored) {
             notes.push(note);
         }
@@ -24677,7 +24679,12 @@ pub(crate) fn blend_edges_on(
         let why = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
         return Err(DocError::Invalid(format!("none of the selected edges exist any more{why}")));
     }
-    let warning = (!notes.is_empty()).then(|| notes.join("; "));
+    let mut warning = (!notes.is_empty()).then(|| notes.join("; "));
+    // A body an earlier step turned or moved whole takes its edges along, and their picks stay behind.
+    if !placed {
+        let by_face = |edge: usize| on_picked_face(mb, f, edge);
+        edge_picks::moved_walls(mb, &taken, has_own_per_pick(&f.kind), &by_face)?.say(&mut warning);
+    }
     let lost = if collect_lost { lost } else { Vec::new() };
     Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity })
 }
@@ -24690,10 +24697,28 @@ fn other_edges_by_name(kind: &FeatureKind, picks: &[(usize, usize)]) -> bool {
     if picks.iter().all(|(named, taken)| named == taken) {
         return false;
     }
-    let per_pick = matches!(kind, FeatureKind::Fillet { edge_radii, setbacks, .. } if !edge_radii.is_empty() || !setbacks.is_empty());
     let named: std::collections::BTreeSet<usize> = picks.iter().map(|p| p.0).collect();
     let taken: std::collections::BTreeSet<usize> = picks.iter().map(|p| p.1).collect();
-    per_pick || named != taken
+    has_own_per_pick(kind) || named != taken
+}
+
+/// Whether `edge` of `mb` bounds a face that fillet `f` picks whole, so that it is rounded whether it is
+/// picked itself or not.
+fn on_picked_face(mb: &ModelBody, f: &Feature, edge: usize) -> bool {
+    let FeatureKind::Fillet { faces, .. } = &f.kind else { return false };
+    let bounded = mb.body.topology().edge_faces(edge);
+    faces.iter().enumerate().any(|(slot, pick)| {
+        let face = match f.face_names.get(slot).filter(|name| !name.is_empty()) {
+            Some(name) => crate::name_lookup::face_called(mb, name),
+            None => mb.body.face_at_point(pick.0).ok().flatten(),
+        };
+        face.is_some_and(|face| bounded.contains(&face))
+    })
+}
+
+/// Whether something of blend `kind` belongs to one pick: a radius of its own, or a corner set back.
+fn has_own_per_pick(kind: &FeatureKind) -> bool {
+    matches!(kind, FeatureKind::Fillet { edge_radii, setbacks, .. } if !edge_radii.is_empty() || !setbacks.is_empty())
 }
 
 /// What blend `kind` is called in its own messages.
