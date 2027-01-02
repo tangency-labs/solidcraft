@@ -59,7 +59,8 @@ pub struct Draft {
     pub author_path: Option<Vec<u64>>,
     pub flip: Flip,
     /// `sketch.redefine`'s `offset` as typed: a length or expression along the new plane's
-    /// normal; empty puts the sketch on the plane itself (#28821).
+    /// normal; empty puts the sketch on the plane itself (#28821). With no new plane chosen it
+    /// moves the sketch along the plane it is on, and empty leaves the sketch where it is (#30297).
     pub offset: String,
     /// The plane or face picked in the view that the Plane field last took (#12540): a new pick
     /// fills the field, one that was already selected when the panel opened does not.
@@ -115,7 +116,17 @@ impl Draft {
         self.error = None;
     }
 
+    /// Whether the sketch will be on a face: on the plane picked, else on the one it is on now. A
+    /// face already faces outward, so Flip is not offered there and not sent.
+    fn on_face(&self, doc: &Document) -> bool {
+        match &self.candidate {
+            Some(plane) => is_face(plane),
+            None => current_ref(doc, self.sketch).is_some_and(|plane| plane_face_anchor(plane).is_some()),
+        }
+    }
+
     pub fn commands(&self, doc: &Document) -> Option<Vec<(String, Value)>> {
+        let offset = self.offset.trim();
         let mut params = json!({"sketch":self.sketch});
         if self.local != self.saved {
             params["attachment"] = match &self.local {
@@ -132,18 +143,21 @@ impl Draft {
         if let Some(path) = &self.author_path {
             params["author_path"] = json!(path);
         }
-        let Some(plane) = self.candidate.as_ref() else {
-            // A local edit keeps the exact support. Flip and offset describe a new plane only.
-            return (self.local != self.saved && self.flip == Flip::Auto && self.offset.trim().is_empty())
-                .then(|| vec![("sketch.redefine".into(), params)]);
-        };
-        params["plane"] = plane.clone();
-        if !is_face(plane)
+        match &self.candidate {
+            Some(plane) => params["plane"] = plane.clone(),
+            // A local edit keeps the exact support: flip and offset don't go with it.
+            None if self.local != self.saved => {
+                return (self.flip == Flip::Auto && offset.is_empty()).then(|| vec![("sketch.redefine".into(), params)]);
+            }
+            // Only the offset is new: the sketch stays on its plane or face.
+            None if offset.is_empty() => return None,
+            None => {}
+        }
+        if !self.on_face(doc)
             && let Some(flip) = self.flip.param()
         {
             params["flip"] = flip;
         }
-        let offset = self.offset.trim();
         if !offset.is_empty() {
             // A bare number is in the design's unit; the command reads bare lengths as mm.
             params["offset"] = json!(crate::length_input::expression(doc, offset, Kind::Length));
@@ -211,6 +225,27 @@ impl Draft {
 /// The Offset field's hint while it is empty: zero in the design's unit, "0 mm" or "0 in".
 pub(crate) fn offset_hint(doc: &Document) -> String {
     crate::length_input::default(doc, "0")
+}
+
+/// The plane sketch `sketch` is on, as the design keeps it.
+fn current_ref(doc: &Document, sketch: u64) -> Option<&PlaneRef> {
+    match &doc.feature(sketch)?.kind {
+        FeatureKind::Sketch { plane, .. } => Some(plane),
+        _ => None,
+    }
+}
+
+/// The offset sketch `sketch` has from the plane it is on, as the Offset field shows it while no
+/// new plane is chosen; `None` on the plane itself.
+fn current_offset(doc: &Document, sketch: u64) -> Option<String> {
+    let plane = match current_ref(doc, sketch)?.support() {
+        PlaneRef::Flipped { base, .. } => base.as_ref(),
+        plane => plane,
+    };
+    match plane {
+        PlaneRef::Offset { distance, .. } => Some(crate::length_input::stored(doc, distance.as_str())),
+        _ => None,
+    }
 }
 
 /// What the view lights while the panel is open (#30297): the face or plane the sketch is built
@@ -468,14 +503,8 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let panel = ui_kit::Panel::new(&title, egui::Id::unique("sc_redefine"), anchor, card_room, side, frame);
     use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
     let header = ToolHeader { icon: spec.as_ref().map_or("", |s| s.icon), title: &title };
-    let host = ToolHost::new(
-        panel,
-        header,
-        ToolActions::confirm(draft.commands(&app.session.doc).is_some() && app.preview.error.is_none()),
-        "sc_redefine",
-        moved,
-        docked,
-    );
+    let ready = draft.commands(&app.session.doc).is_some() && app.preview.error.is_none();
+    let host = ToolHost::new(panel, header, ToolActions::confirm(ready), "sc_redefine", moved, docked);
     let mut painted = false;
     let response = host.panel.window(ctx).show(ctx, |ui| {
         painted = ui.is_visible() && !ui.is_sizing_pass();
@@ -638,16 +667,17 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
     }
     let before = draft.offset.clone();
     // Empty is no offset; the hint says so in the design's unit, as other offset fields read
-    // (#30098), without changing what the field holds.
-    let no_offset = offset_hint(&app.session.doc);
-    host.show([Field::expr("redefine_offset", tr!("constrain.offset"), &mut draft.offset, &no_offset)]);
-    // The field is the new offset, not the sketch's current one, which the Current plane row
-    // gives: its "0 mm" read as where the sketch is now (#30297).
-    render(host, [Field::hint("offset_from_new", tr!("sketch_panel.offset_from_new"))]);
+    // (#30098), without changing what the field holds. Until a new plane is chosen, empty is the
+    // offset the sketch has, and another one moves it along the plane it is on (#30297).
+    let current = if draft.candidate.is_none() { current_offset(&app.session.doc, sketch) } else { None };
+    let empty = current.unwrap_or_else(|| offset_hint(&app.session.doc));
+    host.show([Field::expr("redefine_offset", tr!("constrain.offset"), &mut draft.offset, &empty)]);
+    let from = if draft.candidate.is_some() { tr!("sketch_panel.offset_from_new") } else { tr!("sketch_panel.offset_from_current") };
+    render(host, [Field::hint("offset_from_new", from)]);
     if draft.offset != before {
         draft.error = None;
     }
-    let on_face = draft.candidate.as_ref().is_some_and(is_face);
+    let on_face = draft.on_face(&app.session.doc);
     let options =
         [tr!("sketch_panel.flip_auto"), tr!("sketch_panel.flip_vertical"), tr!("sketch_panel.flip_horizontal"), tr!("sketch_panel.flip_off")];
     let mut chosen = Flip::ALL.iter().position(|flip| *flip == draft.flip).unwrap_or(0);

@@ -1787,13 +1787,16 @@ fn camera_required(schema: &mut Schema) {
     require(schema, &["camera"]);
 }
 
+/// A sketch, and the plane, the offset or the attachment it is given. Alone, the offset can't be
+/// null: null is no offset, and with a plane that is 0.
 fn sketch_and_support_or_attachment_required(schema: &mut Schema) {
     require(schema, &["sketch"]);
     schema.insert(
         "anyOf".into(),
-        serde_json::json!([
-            {"required":["plane"]},
-            {"required":["attachment"],"not":{"anyOf":[{"required":["offset"]},{"required":["flip"]},{"required":["frame"]}]}}
+        json!([
+            {"required": ["plane"]},
+            {"required": ["offset"], "properties": {"offset": {"type": ["number", "string"]}}, "not": {"required": ["attachment"]}},
+            {"required": ["attachment"], "not": {"anyOf": [{"required": ["offset"]}, {"required": ["flip"]}, {"required": ["frame"]}]}}
         ]),
     );
 }
@@ -2383,11 +2386,15 @@ pub struct RedefineSketchParams {
     #[serde(default, deserialize_with = "some_sketch", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchKey")]
     pub sketch: Option<SketchKey>,
-    /// The new plane, as `sketch.create` takes it. Omit to edit just the attachment on the current support.
+    /// The new plane, as `sketch.create` takes it. A picked face is read as it reads one. Left
+    /// out, with an `offset` alone, the sketch stays on the plane or face it is on, at that offset
+    /// instead of the one it has; with an `attachment` alone, just that is edited on the current
+    /// support. One of the three is needed.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CanvasPlane")]
     pub plane: Option<CanvasPlane>,
-    /// Move the plane this far along its normal (mm or a length expression). Default: 0.
+    /// How far the sketch is from the plane, along the plane's normal (mm or a length
+    /// expression). Default with a `plane`: 0.
     #[serde(default)]
     pub offset: Option<LengthExpr>,
     /// The placement the sketch is authored in, as occurrence ids from the outermost down. Default: the

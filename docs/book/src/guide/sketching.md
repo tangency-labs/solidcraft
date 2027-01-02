@@ -87,6 +87,14 @@ An explicit plane's `origin` takes numbers or length expressions over the design
 `sketch.create {"plane": {"origin": [0, "station + 2 mm", 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}`.
 An origin whose expressions name parameters is kept, so the sketch moves when they change.
 
+To move a finished sketch, right-click it in the browser and choose **Redefine Sketch Plane**.
+**Current plane** says where it is; for a sketch attached to a face by an older version, a note about
+that attachment stands there instead. The view lights the face, construction plane or design origin
+plane the sketch is on. A plane given by its coordinates and a component's own origin planes are not
+lit. Pick another plane or face to put the sketch there. To change only the distance, type a new
+**Offset** and pick nothing: the sketch stays on its plane or face, and the view previews it at the
+new offset. In scripts that is `sketch.redefine {"sketch": "Sketch1", "offset": "-50 mm"}`.
+
 **Positioning a sketch or construction plane from references**
 
 Scripts can pass an optional `attachment` to `sketch.create`, `sketch.redefine` and
