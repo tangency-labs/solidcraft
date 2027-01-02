@@ -65,6 +65,7 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if !matches!(workspace, "design" | "render" | "drawing") {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
     }
+    crate::plugin_workspaces::clear_pending_restore(app);
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
     // the user away from the built-in workspaces.
     if let Some(reason) = crate::plugin_workspaces::leave_best_effort(app) {
@@ -182,6 +183,9 @@ pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_vi
     } else {
         "MODEL"
     };
+    if current_workspace != home {
+        crate::plugin_workspaces::clear_pending_restore(app);
+    }
     let remembered = app.view_ribbons.get(&(app.session.uid, view.id)).cloned();
     if let Some((tab, context, back)) = remembered.filter(|(tab, _, _)| match view.kind {
         ViewKind::Sheet => drawing_tab(tab),
@@ -1251,6 +1255,213 @@ mod tests {
         let layout = reopened.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
         assert!(layout.instances.iter().any(|instance| instance.id.0 == key));
         assert!(layout.containing(&solidcraft_engine::panels::InstanceId::new(&key).unwrap()).unwrap().collapsed);
+    }
+
+    #[test]
+    fn active_plugin_workspace_reopens_after_quit_and_restart() {
+        let write_disk_plugin = |dir: &std::path::Path, applies_to: &str| {
+            let folder = dir.join("manufacture");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("cam.wasm"), b"\0asm\x01\0\0\0").unwrap();
+            std::fs::write(
+                folder.join("plugin.json"),
+                serde_json::to_vec(&json!({
+                    "id":"manufacture", "name":"Manufacture", "version":"1",
+                    "capabilities":["commands@0.2", "ui@0.1"],
+                    "runtime":{"module":"cam.wasm", "commands":[], "entries":[
+                        {"name":"pocket", "effect":"edit"}
+                    ], "ui":{"ui_version":1, "panels":[{
+                        "id":"operations", "title":"Operations", "zones":["left", "right", "bottom"],
+                        "layout":{"root":0, "nodes":[{"widget":{"text":"Ready"}}]}
+                    }], "workspaces":[{
+                        "id":"cam", "name":"Machining", "icon":"ws_design", "applies_to":[applies_to],
+                        "ribbon":[{"name":"Machining", "groups":[{"name":"Operations", "entries":["pocket"]}]}],
+                        "panels":[["right", ["operations"]]], "builtin_panels":["browser"]
+                    }]}}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+
+        let mut h = crate::scenario::Harness::new();
+        let plugins_dir = h.dir.join("disk-plugins");
+        write_disk_plugin(&plugins_dir, "part");
+        h.use_plugins_dir(plugins_dir.clone());
+        crate::plugin_slots::refresh(&mut h.app);
+        crate::plugin_slots::wait_for_discovery(&mut h.app);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        let key = crate::plugin_workspaces::panel_instance(&workspace_plugin(), "operations").unwrap().0;
+        let section = solidcraft_engine::panels::SectionId::new(&key).unwrap();
+        h.app
+            .dispatch_panel_layout(solidcraft_engine::panels::LayoutAction::Apply {
+                expected_revision: None,
+                mutations: vec![solidcraft_engine::panels::Mutation::Collapse { section, collapsed: true }],
+            })
+            .unwrap();
+
+        // Quitting saves the built-in workspace as `panel_layout.selected` and records the active
+        // plugin workspace separately so host startup restores cleanly before plugin discovery.
+        let saved_str = h.app.prefs();
+        let saved_json: serde_json::Value = serde_json::from_str(&saved_str).unwrap();
+        assert_eq!(saved_json["panel_layout"]["selected"], "solidcraft.classic");
+        assert_eq!(saved_json["plugin_workspace"], "plugin:manufacture/cam");
+
+        // 1. Restart with real on-disk async plugin discovery: reopens automatically with its
+        //    saved collapsed panel layout and without a layout-reset error banner.
+        let mut reopened = crate::scenario::Harness::new();
+        reopened.use_plugins_dir(plugins_dir.clone());
+        reopened.app.disable_panel_runtime().unwrap();
+        reopened.app.load_prefs(&saved_str);
+        crate::panel_runtime::ensure_production(&mut reopened.app).unwrap();
+        reopened.frames(1);
+        assert!(!reopened.app.status.as_ref().is_some_and(|s| s.2), "host startup must not report a layout reset: {:?}", reopened.app.status);
+        crate::plugin_slots::wait_for_discovery(&mut reopened.app);
+        reopened.frames(2);
+        assert_eq!(crate::plugin_workspaces::active_id(&reopened.app), Some("plugin:manufacture/cam"));
+        assert_eq!(reopened.app.ui.tab, "PLUGIN");
+        let layout = reopened.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        assert!(layout.containing(&solidcraft_engine::panels::InstanceId::new(&key).unwrap()).unwrap().collapsed);
+
+        // 2. Restart where discovery finishes while Home is still open: stays pending, preserves
+        //    `plugin_workspace` on an early save, and reopens once the user leaves Home.
+        let mut on_home = crate::scenario::Harness::new();
+        on_home.app.home.open = true;
+        on_home.use_plugins_dir(plugins_dir.clone());
+        on_home.app.disable_panel_runtime().unwrap();
+        on_home.app.load_prefs(&saved_str);
+        on_home.frames(1);
+        crate::plugin_slots::wait_for_discovery(&mut on_home.app);
+        on_home.frames(1);
+        assert!(crate::plugin_workspaces::active_id(&on_home.app).is_none());
+        let early_save: serde_json::Value = serde_json::from_str(&on_home.app.prefs()).unwrap();
+        assert_eq!(early_save["plugin_workspace"], "plugin:manufacture/cam");
+        on_home.app.home.open = false;
+        on_home.frames(3);
+        assert_eq!(crate::plugin_workspaces::active_id(&on_home.app), Some("plugin:manufacture/cam"));
+        let layout = on_home.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        assert!(layout.containing(&solidcraft_engine::panels::InstanceId::new(&key).unwrap()).unwrap().collapsed);
+
+        // 3. If the user switches workspace before discovery completes, discovery does not override it.
+        let mut switched = crate::scenario::Harness::new();
+        switched.use_plugins_dir(plugins_dir.clone());
+        switched.app.disable_panel_runtime().unwrap();
+        switched.app.load_prefs(&saved_str);
+        crate::panel_runtime::ensure_production(&mut switched.app).unwrap();
+        enter(&mut switched.app, "render").unwrap();
+        crate::plugin_slots::refresh(&mut switched.app);
+        crate::plugin_slots::wait_for_discovery(&mut switched.app);
+        switched.frames(2);
+        assert!(crate::plugin_workspaces::active_id(&switched.app).is_none());
+        assert_eq!(current_workspace(&switched.app), "render");
+
+        // 4. Missing plugin stays in Design, and a later rescan does not hijack the workspace.
+        let mut missing = crate::scenario::Harness::new();
+        missing.app.disable_panel_runtime().unwrap();
+        missing.app.load_prefs(&saved_str);
+        crate::panel_runtime::ensure_production(&mut missing.app).unwrap();
+        missing.frames(2);
+        assert!(crate::plugin_workspaces::active_id(&missing.app).is_none());
+        assert_eq!(current_workspace(&missing.app), "design");
+        missing.use_plugins_dir(plugins_dir.clone());
+        crate::plugin_slots::refresh(&mut missing.app);
+        crate::plugin_slots::wait_for_discovery(&mut missing.app);
+        missing.frames(2);
+        assert!(crate::plugin_workspaces::active_id(&missing.app).is_none(), "a later discovery does not re-enter after the first missed");
+
+        // 5. Disabled plugin stays in Design.
+        let mut disabled = crate::scenario::Harness::new();
+        disabled.use_plugins_dir(plugins_dir.clone());
+        disabled.app.disable_panel_runtime().unwrap();
+        disabled.app.load_prefs(&saved_str);
+        disabled.app.preferences.disabled_plugins.insert("manufacture".into());
+        crate::panel_runtime::ensure_production(&mut disabled.app).unwrap();
+        disabled.frames(1);
+        crate::plugin_slots::wait_for_discovery(&mut disabled.app);
+        disabled.frames(2);
+        assert!(crate::plugin_workspaces::active_id(&disabled.app).is_none());
+        assert_eq!(current_workspace(&disabled.app), "design");
+
+        // 6. Plugin workspace that does not apply to the open design (Assembly only on a Part) stays in Design.
+        let asm_dir = h.dir.join("asm-plugins");
+        write_disk_plugin(&asm_dir, "assembly");
+        let mut inapplicable = crate::scenario::Harness::new();
+        inapplicable.use_plugins_dir(asm_dir);
+        inapplicable.app.disable_panel_runtime().unwrap();
+        inapplicable.app.load_prefs(&saved_str);
+        crate::panel_runtime::ensure_production(&mut inapplicable.app).unwrap();
+        inapplicable.frames(1);
+        crate::plugin_slots::wait_for_discovery(&mut inapplicable.app);
+        inapplicable.frames(2);
+        assert!(crate::plugin_workspaces::active_id(&inapplicable.app).is_none());
+        assert_eq!(current_workspace(&inapplicable.app), "design");
+
+        // 7. Upgrade from 0.79.0/0.80.0 prefs where `panel_layout.selected` held the plugin id without
+        //    a separate `plugin_workspace` key still reopens the plugin workspace.
+        let mut legacy_json = saved_json.clone();
+        legacy_json.as_object_mut().unwrap().remove("plugin_workspace");
+        legacy_json["panel_layout"]["selected"] = json!("plugin:manufacture/cam");
+        let mut upgraded = crate::scenario::Harness::new();
+        upgraded.use_plugins_dir(plugins_dir.clone());
+        upgraded.app.disable_panel_runtime().unwrap();
+        upgraded.app.load_prefs(&legacy_json.to_string());
+        crate::panel_runtime::ensure_production(&mut upgraded.app).unwrap();
+        upgraded.frames(1);
+        crate::plugin_slots::wait_for_discovery(&mut upgraded.app);
+        upgraded.frames(2);
+        assert_eq!(crate::plugin_workspaces::active_id(&upgraded.app), Some("plugin:manufacture/cam"));
+
+        // 8. A transient command dialog open when discovery finishes defers restoration until it closes.
+        let mut blocked = crate::scenario::Harness::new();
+        blocked.use_plugins_dir(plugins_dir.clone());
+        blocked.app.disable_panel_runtime().unwrap();
+        blocked.app.load_prefs(&saved_str);
+        crate::panel_runtime::ensure_production(&mut blocked.app).unwrap();
+        blocked.app.start("solid.box");
+        assert!(blocked.app.dialog.is_some());
+        blocked.frames(1);
+        crate::plugin_slots::wait_for_discovery(&mut blocked.app);
+        blocked.frames(2);
+        assert!(crate::plugin_workspaces::active_id(&blocked.app).is_none());
+        let pending_save: serde_json::Value = serde_json::from_str(&blocked.app.prefs()).unwrap();
+        assert_eq!(pending_save["plugin_workspace"], "plugin:manufacture/cam");
+        blocked.app.dialog = None;
+        blocked.frames(2);
+        assert_eq!(crate::plugin_workspaces::active_id(&blocked.app), Some("plugin:manufacture/cam"));
+
+        // 9. Activating a Render view under `workspace_follows_view` before discovery completes
+        //    cancels pending restoration so discovery does not override the chosen workspace.
+        let mut view_switched = crate::scenario::Harness::new();
+        view_switched.use_plugins_dir(plugins_dir);
+        view_switched.app.disable_panel_runtime().unwrap();
+        view_switched.app.load_prefs(&saved_str);
+        view_switched.app.preferences.workspace_follows_view = true;
+        crate::panel_runtime::ensure_production(&mut view_switched.app).unwrap();
+        let mut render_view = view_switched.app.docs.views.active().clone();
+        render_view.id = 99;
+        render_view.kind = solidcraft_views::ViewKind::Render;
+        apply_focused_view(&mut view_switched.app, &render_view).unwrap();
+        assert_eq!(view_switched.app.ui.tab, "RENDER");
+        crate::plugin_slots::refresh(&mut view_switched.app);
+        crate::plugin_slots::wait_for_discovery(&mut view_switched.app);
+        view_switched.frames(2);
+        assert!(crate::plugin_workspaces::active_id(&view_switched.app).is_none());
+        assert_eq!(view_switched.app.ui.tab, "RENDER");
+
+        // 10. Leaving the plugin workspace before quitting clears `plugin_workspace` on disk.
+        enter(&mut h.app, "design").unwrap();
+        let after_leave: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+        assert!(after_leave.get("plugin_workspace").is_none());
+
+        // 11. Hostile `plugin_workspace` values are ignored and not preserved on disk.
+        for bad in [json!(123), json!(""), json!("design"), json!(format!("plugin:{}", "a".repeat(300)))] {
+            let mut hostile = crate::scenario::Harness::new();
+            hostile.app.load_prefs(&json!({"plugin_workspace": bad}).to_string());
+            crate::plugin_workspaces::discovered(&mut hostile.app, &[workspace_plugin()]);
+            assert!(crate::plugin_workspaces::active_id(&hostile.app).is_none());
+            let out: serde_json::Value = serde_json::from_str(&hostile.app.prefs()).unwrap();
+            assert!(out.get("plugin_workspace").is_none());
+        }
     }
 
     #[test]

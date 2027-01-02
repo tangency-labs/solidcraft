@@ -171,6 +171,7 @@ pub(crate) fn invalidate(app: &mut SolveApp) {
     app.plugin_slots.items.clear();
     app.plugin_slots.scanned = None;
     app.plugin_slots.inventory = None;
+    crate::plugin_workspaces::invalidate(app);
     // The Plugins menu and the Model tab's Plugins group read the installed plugins again.
     app.plugin_menu.loaded = false;
 }

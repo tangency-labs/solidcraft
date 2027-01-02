@@ -2348,18 +2348,21 @@ impl SolveApp {
 
     /// Portable preferences for storage. On refusal the host retains its stored panel record.
     pub fn try_prefs(&self) -> Result<String, String> {
-        let layout = prefs::held_panel_layout(self).unwrap_or_else(|| panel_runtime::preferences_value(self));
+        let held = prefs::held_panel_layout(self);
+        let remember_current = held.is_none();
+        let layout = held.unwrap_or_else(|| panel_runtime::preferences_value(self));
         // Rebuilding decodes every retained command record in the layout, which is expensive and
         // only necessary when the layout changed: an auto-save with the same layout reuses it.
-        // Keyed on every input of the conversion (recovery can keep a saved record, and panels
-        // can register), so a reused build is the one a fresh conversion would make.
+        // Keyed on every input of the conversion (recovery can keep a saved record, panels can
+        // register, and an active plugin workspace remembers its live layout under the host
+        // workspace selection), so a reused build is the one a fresh conversion would make.
         let inputs = panel_runtime::portable_inputs(self);
         let mut cache = self.portable_prefs.lock().unwrap_or_else(|e| e.into_inner());
         let portable = match cache.as_ref().filter(|c| c.layout == layout && c.inputs == inputs) {
             Some(c) => c.portable.clone(),
             None => {
-                let portable =
-                    panel_runtime::portable_preferences_value(self, layout.clone()).map_err(solidcraft_engine::panels::commands::error_text)?;
+                let portable = panel_runtime::persistent_preferences_from_value(self, layout.clone(), remember_current)
+                    .map_err(solidcraft_engine::panels::commands::error_text)?;
                 let builds = cache.as_ref().map_or(0, |c| c.builds) + 1;
                 *cache = Some(PortablePrefs { layout, inputs, portable: portable.clone(), builds });
                 portable
@@ -2420,6 +2423,11 @@ impl SolveApp {
             && let Some(obj) = v.as_object_mut()
         {
             obj.insert(panel_runtime::PREFERENCES_KEY.into(), layout);
+        }
+        if let Some(workspace) = plugin_workspaces::saved_id(self)
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.insert(plugin_workspaces::PREFERENCES_KEY.into(), json!(workspace));
         }
         // While the Preferences dialog is open the file holds what Cancel would restore: a change
         // that was never applied must not reach disk through the periodic save, a quit or a
@@ -2596,6 +2604,7 @@ impl SolveApp {
             .map(|a| a.iter().filter_map(|c| serde_json::from_value::<[u8; 3]>(c.clone()).ok()).take(recent_colors::MAX_RECENT_COLORS).collect())
             .unwrap_or_default();
         panel_runtime::load_preferences(self, &v);
+        plugin_workspaces::load_prefs(self, &v);
         // Loaded preferences are the person's own; the organization's policy still sets its
         // settings. A load without preferences leaves the kept choices as they were.
         if replaced {
@@ -2621,7 +2630,12 @@ impl SolveApp {
                 if self.unknown_top_prefs.len() >= MAX_UNKNOWN_PREFS {
                     break;
                 }
-                if k == panel_runtime::PREFERENCES_KEY || k == "pick_bodies" || k == "theme_default" || k == "document_library" {
+                if k == panel_runtime::PREFERENCES_KEY
+                    || k == plugin_workspaces::PREFERENCES_KEY
+                    || k == "pick_bodies"
+                    || k == "theme_default"
+                    || k == "document_library"
+                {
                     continue;
                 }
                 if known_top_obj.is_some_and(|o| o.contains_key(k)) {

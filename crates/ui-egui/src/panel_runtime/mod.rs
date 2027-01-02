@@ -16,6 +16,8 @@ pub(crate) use plugin::{draw_with_images as draw_plugin_panel_with_images, resol
 pub(crate) use preferences::PanelLayoutSnapshot;
 pub(crate) use preferences::panel_layout_matches;
 pub(crate) use preferences::panel_layout_snapshot;
+pub(crate) use preferences::persistent_preferences_from_value;
+pub(crate) use preferences::preferences_pending;
 pub use preferences::*;
 pub(crate) use production::PanelVisibilitySnapshot;
 pub(crate) use production::SizedPanel;

@@ -11,6 +11,8 @@ use solidcraft_engine::plugin::ui::{DesignKind, DockZone, WorkspaceSpec};
 
 use crate::{SolveApp, plugins};
 
+pub(crate) const PREFERENCES_KEY: &str = "plugin_workspace";
+
 type HookReply = Result<solidcraft_engine::plugin::PanelUpdates, String>;
 type CommandQueue = Rc<RefCell<VecDeque<(String, String)>>>;
 
@@ -50,6 +52,8 @@ struct RunningHook {
 #[derive(Default)]
 pub(crate) struct State {
     items: Vec<Workspace>,
+    discovered: bool,
+    restore: Option<String>,
     active: Option<Workspace>,
     previous: Option<(String, WorkspaceId)>,
     base_layout: Option<Layout>,
@@ -75,6 +79,59 @@ pub(crate) fn active_plugin(app: &SolveApp) -> Option<&str> {
 
 pub(crate) fn active_id(app: &SolveApp) -> Option<&str> {
     app.plugin_workspaces.active.as_ref().map(|workspace| workspace.id.as_str())
+}
+
+/// The plugin workspace id to persist across restarts: the active one, or the one still waiting
+/// for initial plugin discovery to reopen it.
+pub(crate) fn saved_id(app: &SolveApp) -> Option<&str> {
+    active_id(app).or(app.plugin_workspaces.restore.as_deref())
+}
+
+fn valid_workspace_id(id: &str) -> bool {
+    id.starts_with("plugin:") && id.len() <= 256 && WorkspaceId::new(id).is_ok()
+}
+
+pub(crate) fn load_prefs(app: &mut SolveApp, saved: &serde_json::Value) {
+    let from_key =
+        saved.get(PREFERENCES_KEY).and_then(serde_json::Value::as_str).map(str::trim).filter(|id| valid_workspace_id(id)).map(str::to_owned);
+    // Earlier builds saved the active plugin workspace in `panel_layout.selected` without a
+    // separate key; pick it up on upgrade when `plugin_workspace` is absent.
+    let from_layout = saved
+        .get(PREFERENCES_KEY)
+        .is_none()
+        .then(|| {
+            saved
+                .get(crate::panel_runtime::PREFERENCES_KEY)
+                .and_then(|layout| layout.get("selected"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| valid_workspace_id(id))
+                .map(str::to_owned)
+        })
+        .flatten();
+    app.plugin_workspaces.restore = from_key.or(from_layout);
+}
+
+pub(crate) fn clear_pending_restore(app: &mut SolveApp) {
+    app.plugin_workspaces.restore = None;
+}
+
+pub(crate) fn invalidate(app: &mut SolveApp) {
+    app.plugin_workspaces.discovered = false;
+}
+
+fn try_restore(app: &mut SolveApp) {
+    if !app.plugin_workspaces.discovered
+        || app.plugin_workspaces.restore.is_none()
+        || app.home.open
+        || app.file_load.busy()
+        || crate::panel_runtime::preferences_pending(app)
+        || !switchable(app)
+    {
+        return;
+    }
+    let Some(id) = app.plugin_workspaces.restore.take() else { return };
+    let _ = enter(app, &id);
 }
 
 /// The name of the tab its own ribbon shows, while a plugin workspace is shown.
@@ -136,6 +193,8 @@ pub(crate) fn discovered(app: &mut SolveApp, plugins: &[plugins::Plugin]) {
         })
         .take(64)
         .collect();
+    app.plugin_workspaces.discovered = true;
+    try_restore(app);
 }
 
 fn applicable(app: &SolveApp, workspace: &Workspace) -> bool {
@@ -202,6 +261,7 @@ fn switch_layout(app: &mut SolveApp, workspace: &WorkspaceId) -> Result<(), Stri
 }
 
 pub(crate) fn enter(app: &mut SolveApp, id: &str) -> Result<(), String> {
+    app.plugin_workspaces.restore = None;
     if active_id(app) == Some(id) {
         return Ok(());
     }
@@ -367,6 +427,11 @@ pub(crate) fn hook_running(app: &SolveApp) -> bool {
 
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     poll_hook(app);
+    try_restore(app);
+    if app.plugin_workspaces.discovered && app.plugin_workspaces.restore.is_some() && !app.home.open && crate::panel_runtime::preferences_pending(app)
+    {
+        ctx.request_repaint();
+    }
     if app.plugin_workspaces.active.as_ref().is_some_and(|workspace| {
         !plugins::enabled(app, &workspace.plugin.id)
             || !app.plugin_workspaces.items.iter().any(|item| item.id == workspace.id && item.plugin.approval == workspace.plugin.approval)
