@@ -1,0 +1,50 @@
+{
+  "en": {
+    "help.surface.split_at_knot": "Splits a spline face in two along one of its own lines: where its U or its V has a value you choose, such as a knot. The line is exact and the shape stays as it is. Click the face where it should be split.",
+    "select the face to split first": "select the face to split first",
+    "ui.split_at_knot_direction_tip": "Which way the position counts: along U or along V. The line the face is split along shows in the view.",
+    "ui.split_at_knot_position_tip": "Where the face is split. Empty: where you clicked the face, or the knot next to it. A number you type takes its place. The number is on the face's own scale, shown below; it is not a length."
+  },
+  "de": {
+    "help.surface.split_at_knot": "Teilt eine Spline-Fläche entlang einer ihrer eigenen Linien in zwei: dort, wo ihr U oder ihr V einen gewählten Wert hat, zum Beispiel an einem Knoten. Die Linie ist exakt, und die Form bleibt, wie sie ist. Klicken Sie auf der Fläche dorthin, wo sie geteilt werden soll.",
+    "select the face to split first": "zuerst die zu teilende Fläche auswählen",
+    "ui.split_at_knot_direction_tip": "In welcher Richtung die Position zählt: entlang U oder entlang V. Die Linie, an der die Fläche geteilt wird, ist in der Ansicht zu sehen.",
+    "ui.split_at_knot_position_tip": "Wo die Fläche geteilt wird. Leer: dort, wo Sie auf die Fläche geklickt haben, oder am Knoten daneben. Eine eingegebene Zahl tritt an diese Stelle. Die Zahl liegt auf der eigenen Skala der Fläche, die darunter steht; sie ist keine Länge."
+  },
+  "ar": {
+    "help.surface.split_at_knot": "يقسم وجه سبلاين إلى قسمين على أحد خطوطه: حيث يكون لـ U أو V قيمة تختارها، مثل عقدة. الخط دقيق والشكل يبقى كما هو. انقر على الوجه حيث تريد تقسيمه.",
+    "select the face to split first": "حدد الوجه المراد تقسيمه أولًا",
+    "ui.split_at_knot_direction_tip": "الاتجاه الذي يُحسب فيه الموضع: على U أو على V. يظهر الخط الذي يُقسم عليه الوجه في العرض.",
+    "ui.split_at_knot_position_tip": "موضع تقسيم الوجه. فارغ: حيث نقرت على الوجه، أو العقدة المجاورة له. الرقم الذي تكتبه يحل محله. الرقم على مقياس الوجه نفسه الظاهر أدناه، وليس طولًا."
+  },
+  "he": {
+    "help.surface.split_at_knot": "מפצל פאת ספליין לשתיים לאורך אחד הקווים שלה: במקום שבו ל-U או ל-V שלה יש ערך שבחרת, למשל בקשר. הקו מדויק והצורה נשארת כפי שהיא. יש ללחוץ על הפאה במקום שבו היא צריכה להתפצל.",
+    "select the face to split first": "יש לבחור תחילה את הפאה לפיצול",
+    "ui.split_at_knot_direction_tip": "הכיוון שבו המיקום נספר: לאורך U או לאורך V. הקו שלאורכו הפאה מתפצלת מוצג בתצוגה.",
+    "ui.split_at_knot_position_tip": "היכן הפאה מתפצלת. ריק: המקום שבו לחצת על הפאה, או הקשר הסמוך לו. מספר שתקליד יבוא במקומו. המספר הוא בסולם של הפאה עצמה, המוצג למטה, ואינו אורך."
+  },
+  "ja": {
+    "help.surface.split_at_knot": "スプライン面を、その面自身の線に沿って 2 つに分割します。U または V が選んだ値(ノットなど)になる位置の線です。線は正確で、形状は変わりません。面の分割したい位置をクリックします。",
+    "select the face to split first": "まず分割する面を選択してください",
+    "ui.split_at_knot_direction_tip": "位置をどちらの方向で数えるか: U に沿うか V に沿うか。面を分割する線がビューに表示されます。",
+    "ui.split_at_knot_position_tip": "面を分割する位置。空の場合: 面をクリックした位置、またはそのすぐ近くのノット。入力した数値が優先されます。数値は下に表示される面自身の目盛り上の値で、長さではありません。"
+  },
+  "ko": {
+    "help.surface.split_at_knot": "스플라인 면을 면 자체의 선을 따라 둘로 나눕니다. U 또는 V가 선택한 값(예: 노트)이 되는 위치의 선입니다. 선은 정확하며 형상은 그대로 유지됩니다. 면에서 나눌 위치를 클릭하세요.",
+    "select the face to split first": "먼저 분할할 면을 선택하세요",
+    "ui.split_at_knot_direction_tip": "위치를 세는 방향: U를 따라 또는 V를 따라. 면을 나누는 선이 뷰에 표시됩니다.",
+    "ui.split_at_knot_position_tip": "면을 나누는 위치. 비어 있으면 면을 클릭한 위치 또는 바로 옆의 노트입니다. 입력한 숫자가 이를 대신합니다. 숫자는 아래에 표시된 면 자체의 눈금 값이며 길이가 아닙니다."
+  },
+  "vi": {
+    "help.surface.split_at_knot": "Tách một mặt spline làm hai theo một đường của chính nó: nơi U hoặc V của mặt có giá trị bạn chọn, ví dụ một nút. Đường này chính xác và hình dạng giữ nguyên. Nhấp vào mặt tại nơi cần tách.",
+    "select the face to split first": "trước tiên hãy chọn mặt cần tách",
+    "ui.split_at_knot_direction_tip": "Vị trí được tính theo hướng nào: theo U hoặc theo V. Đường tách mặt hiển thị trong khung nhìn.",
+    "ui.split_at_knot_position_tip": "Nơi mặt được tách. Để trống: nơi bạn nhấp vào mặt, hoặc nút ngay cạnh đó. Số bạn nhập sẽ thay thế. Số này theo thang đo riêng của mặt, hiển thị bên dưới; nó không phải là độ dài."
+  },
+  "zh": {
+    "help.surface.split_at_knot": "沿样条面自身的一条线将其分成两个面：该线位于 U 或 V 等于所选值（例如某个节点）的位置。这条线是精确的，形状保持不变。在面上单击要分割的位置。",
+    "select the face to split first": "请先选择要分割的面",
+    "ui.split_at_knot_direction_tip": "位置按哪个方向计算：沿 U 或沿 V。分割面的线会显示在视图中。",
+    "ui.split_at_knot_position_tip": "分割面的位置。留空：单击面的位置，或紧邻的节点。输入的数字会取而代之。该数字使用面自身的刻度（显示在下方），不是长度。"
+  }
+}

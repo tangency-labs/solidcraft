@@ -421,6 +421,7 @@ surface_patch	false
 surface_reverse_normal	false
 surface_revolve	false
 surface_ruled	false
+surface_split_at_knot	false
 surface_stitch	false
 surface_sweep	false
 surface_thicken	false

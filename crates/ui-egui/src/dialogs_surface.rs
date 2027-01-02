@@ -1,6 +1,6 @@
 //! Dialogs for the surface tools and face splitting (#19): Surface Extrude, Revolve, Sweep and
 //! Loft, Offset and Ruled Surface, Blend and Boundary Surface, Patch, Stitch, Thicken, Extend, Trim, Untrim,
-//! Fair Surface, Match Surface and Split Face. Each has a live preview and Edit Feature.
+//! Fair Surface, Match Surface, Split at Knot and Split Face. Each has a live preview and Edit Feature.
 
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
-    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode,
+    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FeatureKind, KnotDirection, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode,
     SurfaceFilletType,
 };
 use solidcraft_engine::geom::prelude::*;
@@ -87,6 +87,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::SurfaceMatch { order, .. }) {
             order: Continuity = Continuity::G2 => *order,
         } => json!({"order": order.as_str()});
+        // `direction`: an index into [`crate::face_knots::DIRECTIONS`]; `position`: the value to split
+        // at as typed, empty for where the face was clicked ([`crate::dialogs_split_at_knot`] draws
+        // the rows, and [`commands`] sends the value).
+        SplitAtKnot("surface.split_at_knot", "cmd.surface_split_at_knot", [("Face", FACES, false)],
+            FeatureKind::SurfaceSplitAtKnot { direction, value, .. }) {
+            direction: usize = 0 => usize::from(matches!(direction, KnotDirection::V)),
+            position: String = String::new() => value.to_string(),
+        } => json!({"direction": crate::face_knots::DIRECTIONS.get(*direction).map_or("u", |(_, word)| *word)});
         Morph("surface.morph", "ui.morph_surface_title", [("Surface or faces", BODIES | FACES, true), ("ui.morph_base_surface", BODIES | FACES, false), ("ui.morph_target_surface", BODIES | FACES, false)],
             FeatureKind::SurfaceMorph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original, .. }) {
             map_mode: usize = 0 => usize::from(matches!(map_mode, solidcraft_engine::doc::MorphMapMode::Translate)),
@@ -1037,6 +1045,8 @@ pub(crate) fn rows(
                 }
             }
         }
+        // Its rows read the picked face's knots: drawn by the dense dialog ([`crate::dialogs_split_at_knot`]).
+        Surf::SplitAtKnot { .. } => {}
         Surf::Untrim { holes, outer, in_place, .. } => {
             enter |= render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
             render(
@@ -1365,6 +1375,17 @@ fn body_and_faces(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
     }
     let faces = picks.face_points().into_iter().map(pt).collect();
     Ok((body, faces))
+}
+
+/// A face saved in a feature that edits single faces, on its own body: the face its saved name
+/// finds, at the saved point while that still picks it, so OK on an unchanged window sends what was
+/// saved. Only a face saved without a name is found by its point: where a named face is gone, the
+/// face at its point is another one.
+fn saved_single_face(s: &solidcraft_engine::Session, body: &str, name: Option<&String>, saved: Vec3) -> Option<Sel> {
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => crate::dialogs::named_face_pick(s, body, name, saved),
+        None => crate::dialogs::face_sel_on(s, Some(body), saved),
+    }
 }
 
 /// The body of picked edges (all of one body) and a point on each edge.
@@ -2137,6 +2158,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.trim", Value::Object(p))
         }
+        Surf::SplitAtKnot { direction, position } => {
+            need(0, "the face to split")?;
+            let (body, faces) = body_and_faces(items(inputs, 0))?;
+            let value = crate::dialogs_split_at_knot::position(&app.session, inputs, *direction, position)?;
+            ("surface.split_at_knot", json!({"body": body, "face": faces.first(), "value": value}))
+        }
         Surf::Untrim { holes, outer, in_place, full } => {
             need(0, "the face to untrim")?;
             let (body, point) = items(inputs, 0)
@@ -2695,6 +2722,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(frame, d.0)));
             }
             return Some((Kind::Surface(k), ins, extra));
+        }
+        FeatureKind::SurfaceSplitAtKnot { body, face, made_on, .. } => {
+            let name = face_names.first();
+            let sel = saved_single_face(s, body.as_ref(), name, face.0)?;
+            let mut k = Surf::simple_restore(kind)?;
+            if let Surf::SplitAtKnot { direction, .. } = &mut k
+                && crate::face_knots::swapped(s, body.as_ref(), name, face.0, made_on)
+            {
+                *direction = 1 - *direction;
+            }
+            (k, vec![vec![sel]])
         }
         FeatureKind::SurfaceFair { body, faces, .. } | FeatureKind::SurfaceMatch { body, faces, .. } => {
             let source = if faces.is_empty() {

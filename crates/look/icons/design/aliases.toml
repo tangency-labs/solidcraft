@@ -12,6 +12,7 @@ surface_loft = { master = "loft", accent = "surface" }
 surface_fillet = { master = "fillet", accent = "surface" }
 surface_patch = { master = "patch", accent = "surface" }
 surface_stitch = { master = "stitch", accent = "surface" }
+surface_split_at_knot = { master = "split_at_knot", accent = "surface" }
 surface_unstitch = { master = "unstitch", accent = "surface" }
 surface_thicken = { master = "thicken", accent = "surface" }
 surface_extend = { master = "extend", accent = "surface" }

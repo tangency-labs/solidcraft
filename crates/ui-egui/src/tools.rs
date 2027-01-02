@@ -27,12 +27,7 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes both parts and the decision as parameters",
         })
     },
-    || {
-        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-            command: "surface.split_at_knot",
-            reason: "it has no window: its face, direction and value come with the call",
-        })
-    },
+    crate::split_at_knot_definition::window,
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",

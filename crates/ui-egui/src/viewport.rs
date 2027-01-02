@@ -17254,6 +17254,8 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
     }
     // The Frame Member being made: its centrelines, for Remove Tube (#15705).
     crate::dialogs_frame::draw_tubes(app, painter, proj);
+    // The knots of the face an open Split at Knot works on, and the line it splits along.
+    crate::dialogs_split_at_knot::draw_lines(app, painter, proj);
     // The names of a Boundary Surface's curves while their list is open (#24168).
     crate::boundary_curves::draw_tags(app, painter, proj);
     // The centreline ends of the members Frame Member ghosts, to pick as points (#15705).

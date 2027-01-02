@@ -2584,6 +2584,15 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
+#[test]
+fn surface_split_at_knot() {
+    // The fixture's faces have no knots to read a click on, so Position is typed.
+    check_form_with("surface.split_at_knot", &["Direction", "Position"], &[], |d| {
+        if let Kind::Surface(crate::dialogs_surface::Surf::SplitAtKnot { position, .. }) = &mut d.kind {
+            *position = "0.5".into();
+        }
+    });
+}
 /// Surface Fillet with no hold line picked: the type is chosen and the radius typed.
 #[test]
 fn surface_fillet() {

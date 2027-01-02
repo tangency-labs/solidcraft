@@ -22,7 +22,8 @@ const CONTRACT: TypedContract<SplitAtKnotParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] =
     &[CommandSpec::new("surface.split_at_knot", "Split at Knot", crate::checked!("surface.split_at_knot", split_at_knot))
         .begins_edit()
-        .icon("split_face")
+        .at("SURFACE", "MODIFY")
+        .icon("surface_split_at_knot")
         .contract(&CONTRACT)
         .output(output_schema_for::<SplitAtKnotResult>)
         .params(concat!(

@@ -118,6 +118,7 @@ pub mod dialogs_scan_align;
 pub mod dialogs_sdf;
 pub mod dialogs_shaft_spline;
 pub mod dialogs_sheet;
+mod dialogs_split_at_knot;
 pub mod dialogs_surface;
 pub mod dialogs_sweep;
 pub mod dialogs_tab_slot;
@@ -145,6 +146,7 @@ mod end_plate_geom;
 mod environment;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod export_held_tests;
+mod face_knots;
 pub(crate) mod feature_dims;
 mod feature_edit;
 mod finish_field;
@@ -349,6 +351,9 @@ mod joint_drive_ahead_tests;
 mod module_host;
 mod modules;
 pub mod mouse_gesture;
+mod split_at_knot_definition;
+#[cfg(test)]
+mod split_at_knot_dialog_tests;
 #[cfg(test)]
 mod split_face_dialog_tests;
 use solidcraft_ui_kit::nav_bar;

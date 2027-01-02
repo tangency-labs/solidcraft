@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Split at knot</title>
+  <path d="M3.12 34.8L5.07 31.79L7.03 28.99L8.99 26.39L10.94 23.99L12.89 21.79L14.85 19.79L16.81 17.99L18.76 16.4L40.84 35.72L38.89 37.31L36.93 39.11L34.97 41.11L33.02 43.31L31.07 45.71L29.11 48.31L27.15 51.11L25.2 53.2Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M23.16 12.6L25.11 11.2L27.07 10.01L29.03 9.02L30.98 8.23L32.93 7.64L34.89 7.25L36.85 7.06L38.8 7.08L60.88 26.4L58.93 26.38L56.97 26.57L55.01 26.96L53.06 27.55L51.11 28.34L49.15 29.33L47.19 30.52L45.24 31.92Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M18.76 16.4L40.84 35.72" fill="none" stroke="#236ead" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M23.16 12.6L45.24 31.92" fill="none" stroke="#236ead" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

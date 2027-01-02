@@ -6979,6 +6979,18 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
             }),
         ),
         (
+            "surface.split_at_knot",
+            Box::new(move |h| {
+                // One spline face, its V from 0 to 40 up it.
+                h.app.run("sketch.create", json!({"plane": "XY", "name": "Wave"})).unwrap();
+                let made = h.app.run("sketch.spline.fit_point", json!({"points": [[0, 0], [20, 10], [40, 0], [60, 10]]})).unwrap();
+                h.app.run("sketch.finish", json!({})).unwrap();
+                let curve = made["created"]["curves"][0].clone();
+                h.app.run("surface.extrude", json!({"sketch": "Wave", "curves": [curve], "distance": 40, "body_name": "Sheet"})).unwrap();
+                run("surface.split_at_knot", json!({"body": "Sheet", "face": [30, 5, 20], "direction": "v", "value": 12.5}))(h)
+            }),
+        ),
+        (
             "surface.fair",
             Box::new(move |h| {
                 h.app.run("solid.box", json!({"length": 28, "width": 28, "height": 20, "corner": [-14, -14, 0], "body_name": "Saddle"})).unwrap();

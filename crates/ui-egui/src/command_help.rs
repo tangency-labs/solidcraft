@@ -408,6 +408,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.reverse_normal",
     "surface.revolve",
     "surface.ruled",
+    "surface.split_at_knot",
     "surface.stitch",
     "surface.sweep",
     "surface.thicken",

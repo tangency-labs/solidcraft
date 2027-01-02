@@ -9935,6 +9935,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         // curve, so a new Offset Curve adds one of its own.
         (Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(o)), _) => o.link = None,
         (Kind::Surface(crate::dialogs_surface::Surf::Helix(o)), _) => o.link = None,
+        // Direction comes back; a position belonged to that face, so the next one is where its own
+        // face is clicked.
+        (Kind::Surface(crate::dialogs_surface::Surf::SplitAtKnot { position, .. }), _) => position.clear(),
         // The Continuity row and Join come back; each curve's own continuity and strength were
         // kept on that dialog's picks, so a new one starts with its own (#24168 review).
         (
@@ -15035,6 +15038,15 @@ pub(crate) fn named_refill(s: &Session, body: Option<&str>, name: &str, point: V
 /// A saved face pick names its body independently; never fall back to another body.
 pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: Vec3) -> Option<Sel> {
     named_refill_in(s, Some(body), name, point, false, true)
+}
+
+/// The face `name` on `body` for a window that sends its pick back: at the `saved` point while the
+/// engine still reads that as this face alone, else at a point that picks it where it is now.
+pub(crate) fn named_face_pick(s: &Session, body: &str, name: &str, saved: Vec3) -> Option<Sel> {
+    let st = s.model.state();
+    let source = st.body(body)?;
+    let (index, point) = solidcraft_engine::doc::naming::sole_face_pick_on_body(&st, body, name, saved)?;
+    world_sel(s, &st, source, index, point, false)
 }
 
 /// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),
