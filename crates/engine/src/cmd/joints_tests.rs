@@ -11015,6 +11015,51 @@ fn a_design_opens_with_a_part_saved_off_its_joint_back_on_it() {
     }
 }
 
+/// The same where the joint names a part inside a linked subassembly, by the way down from the subassembly or by
+/// the part alone: the captured move and the joint are of the whole subassembly.
+#[test]
+fn a_design_opens_with_a_subassembly_saved_off_the_joint_on_a_part_inside_it_back_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let unit = dir.path().join("unit.sc");
+    let mut source = Session::default();
+    boxed_component(&mut source, "P", "root", false, 40.0);
+    run(&mut source, "file.save_as", json!({"path": unit}));
+    let design = |s: &Session| solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    for (kind, grounded) in HELD {
+        for alone in [false, true] {
+            let what = format!("{kind}, A grounded {grounded}, the part named alone {alone}");
+            let mut s = cubes(grounded);
+            let sub = run(&mut s, "component.insert_design", json!({"path": unit, "structure": true}))["component"].as_u64().unwrap();
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let top = s.doc.occurrence_of(sub).unwrap().id;
+            let part = s.doc.occurrences.iter().find(|o| o.parent == sub).unwrap().id;
+            let at = json!({"occurrence": "A:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+            run(&mut s, "joint.as_built", json!({"type": kind, "a": "A:1", "b": part, "at": at, "name": "Hold"}));
+            let mut doc = design(&s);
+            let side = &mut doc.assembly.joints[0].b;
+            assert_eq!((side.occurrence, side.inside.as_slice()), (top, &[part][..]), "{what}");
+            if alone {
+                (side.occurrence, side.inside) = (part, Vec::new());
+            }
+            let mut s = Session::new(doc);
+            let opens_solving = |doc: solidcraft_doc::Document| {
+                super::solve_counts::take();
+                let opened = Session::new(doc);
+                (solidcraft_doc::joints::occurrence_world(&opened.doc, part)[3][2], super::solve_counts::take().0)
+            };
+            assert_eq!(opens_solving(design(&s)), (0.0, 0), "{what}: no captured move");
+            let reply = run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": top, "translate": [0, 0, 3]}]}));
+            assert_eq!(reply["reverted"], json!(["unit:1"]), "{what}: {reply}");
+            opens_as_shown(&mut s, &what);
+            let mut off = design(&s);
+            let placed = off.occurrences.iter_mut().find(|o| o.id == top).unwrap();
+            placed.transform = solidcraft_doc::rigid(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0);
+            let (z, solves) = opens_solving(off);
+            assert!(z.abs() < 1e-6 && solves == 1, "{what}: saved off its joint, the part opens at z {z} with {solves} solves");
+        }
+    }
+}
+
 /// The parts a joint puts back take along what is joined to them or placed in them.
 #[test]
 fn a_design_opens_with_the_parts_on_a_held_part_where_they_were() {

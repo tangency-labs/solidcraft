@@ -6833,18 +6833,32 @@ pub fn placement_moved(a: &Mat, b: &Mat) -> bool {
 
 /// Whether a joint on a part that a Capture Position moves does not hold it where `doc` has it, so that a
 /// solve puts the part back. Finds the origins of those joints only, and solves nothing. A joint without one
-/// of its origins is left out: a solve places nothing by it.
+/// of its origins is left out: a solve places nothing by it. A joint on a part inside a linked subassembly is
+/// on the subassembly's occurrence, as a solve takes it ([`Document::sides_inside`]): that is what it puts
+/// back, and the part is off the joint by as much.
 pub fn puts_a_captured_move_back(doc: &Document, st: &ModelState) -> bool {
     let moved = doc.moved_by_captures();
-    let on_moved = |j: &Joint| !j.suppressed && (moved.contains(&j.a.occurrence) || moved.contains(&j.b.occurrence));
-    if !doc.assembly.joints.iter().any(on_moved) {
+    if moved.is_empty() {
         return false;
     }
     let active = doc.active_assembly();
     let doc = &*active;
+    let joints: Vec<&Joint> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
+    let sides: Vec<&JointOrigin> = joints.iter().flat_map(|j| [&j.a, &j.b]).collect();
+    let on_moved: Vec<bool> = sides
+        .iter()
+        .zip(doc.sides_inside(&sides))
+        .map(|(side, inside)| match inside {
+            Inside::With { top } | Inside::Moved { top, .. } => moved.contains(&top),
+            Inside::Outside | Inside::Elsewhere { .. } => moved.contains(&side.occurrence),
+        })
+        .collect();
+    if !on_moved.contains(&true) {
+        return false;
+    }
     let (origins, values, worlds) = (OriginResolver::new(doc, st), joint_values(&doc.assembly), worlds_by_id(doc));
     let world = |occ: u64| worlds.get(&occ).copied().unwrap_or(IDENTITY);
-    doc.assembly.joints.iter().filter(|j| on_moved(j)).any(|j| {
+    joints.iter().zip(on_moved.as_chunks::<2>().0).filter(|(_, sides)| sides.contains(&true)).any(|(j, _)| {
         let (Ok(a), Ok(b)) = (origins.resolve(&j.a), origins.resolve(&j.b)) else { return false };
         let q = values.get(&j.id).unwrap_or(&j.values);
         through(j, &(j.offset_frame_a(a), b), q, true, &world(j.a.occurrence)).is_some_and(|held| placement_moved(&world(j.b.occurrence), &held))
