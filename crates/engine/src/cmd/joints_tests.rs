@@ -2430,6 +2430,27 @@ fn a_drive_refuses_to_keep_what_it_cannot() {
     }
 }
 
+#[test]
+fn drive_hold_other_actuators_keeps_keyed_sibling_fixed() {
+    let (mut s, _) = five_bar();
+    run(
+        &mut s,
+        "motion.study",
+        json!({
+            "name": "Actuators",
+            "steps": 10,
+            "keys": [
+                {"joint": "Left", "points": [[0, 0], [10, 15]]},
+                {"joint": "Right", "points": [[0, 0], [10, -15]]}
+            ]
+        }),
+    );
+    let r = run(&mut s, "joint.drive", json!({"joint": "Left", "value": 10, "hold_other_actuators": true}));
+    assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
+    assert!(degrees_of(&mut s, "Right").abs() < 1e-9, "Right should stay held at 0°: {r}");
+    assert!((degrees_of(&mut s, "Left") - 10.0).abs() < 1e-9, "{r}");
+}
+
 /// The rocker swings between its toggle positions, where crank and coupler line up (|Q| = 70
 /// and |Q| = 30, about 69.3° and 139.2° from the ground line); driving it further stops where
 /// the loop still closes.
