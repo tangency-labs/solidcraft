@@ -1480,6 +1480,7 @@ pub(super) fn same_beside_features(a: &Document, b: &Document) -> bool {
         // Read only where mass is worked out: no feature's geometry depends on it.
         massless_bodies: _,
         body_masses: _,
+        body_mass_caveats: _,
         user_materials,
         material_contacts: _,
         appearances,

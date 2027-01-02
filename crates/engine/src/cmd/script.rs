@@ -705,7 +705,7 @@ script_fields! {
         browser_groups, browser_order, placement_orders, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         body_visual_styles,
-        edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
+        edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, body_mass_caveats, plane_extents, view_frame, plugin_data, render,
         bend_notes, plugin_screens, file_materials, measurements, placed_after,
     ],
     other: [

@@ -195,6 +195,7 @@ impl Document {
     /// them. The caller leaves out the names a remaining body still holds.
     pub fn forget_bodies(&mut self, gone: &BTreeSet<String>) {
         self.body_offsets.retain(|name, _| !gone.contains(name));
+        crate::body_mass_caveats::forget_bodies(&mut self.body_mass_caveats, gone);
         self.drop_body_records(gone);
         self.remove_configuration_bodies(gone);
         let gone_item = |e: &crate::BrowserEntry| e.as_item().is_some_and(|k| gone.contains(k));

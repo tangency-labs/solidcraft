@@ -73,6 +73,7 @@ pub mod assembly_stability;
 mod bend_notes;
 mod board_import;
 mod board_layers;
+pub(crate) mod body_mass_caveats;
 mod bom;
 pub(crate) mod browser;
 pub use browser::bodies_hidden_in;

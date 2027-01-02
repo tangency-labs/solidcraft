@@ -2283,6 +2283,10 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
     let picks = if existing { Vec::new() } else { edge_picks(s, id) };
     let warning = [warning, off_edge_warning(&picks)].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
+    let warning = [warning, super::body_mass_caveats::refresh(s, id, before, existing, failure.as_deref())]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a}; {b}"));
     let picks = picks
         .into_iter()
         .map(|p| crate::schema::features::PickedEdge {

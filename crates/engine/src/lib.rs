@@ -11607,6 +11607,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         triangle_edge_bodies,
         massless_bodies,
         body_masses,
+        body_mass_caveats,
         user_materials,
         material_contacts,
         appearances,
@@ -11700,6 +11701,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *triangle_edge_bodies == b.triangle_edge_bodies
         && *massless_bodies == b.massless_bodies
         && *body_masses == b.body_masses
+        && *body_mass_caveats == b.body_mass_caveats
         && *user_materials == b.user_materials
         && *material_contacts == b.material_contacts
         && *appearances == b.appearances

@@ -632,6 +632,12 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
             inertia_omitted_bodies: omitted,
         });
     }
+    for caveat in &doc.body_mass_caveats {
+        let note = caveat.warning();
+        if warnings.iter().all(|w| w != &note) {
+            warnings.push(note);
+        }
+    }
     Ok(AssemblyMassResult { occurrences, groups: out_groups, warnings, param_warnings: Vec::new() })
 }
 
