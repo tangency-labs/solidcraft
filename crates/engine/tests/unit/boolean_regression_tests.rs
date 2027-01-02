@@ -10446,6 +10446,28 @@ fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
     }
 }
 
+/// #20537: a notch of radius 0.06 in a half torus 500 / 0.5, 1e-5 from the seam on the -Y side.
+/// The kernel's first way builds a body whose trim crosses the seam, which the app's check of a
+/// feature's result refuses. The half torus has pi² · 500 · 0.5² = 1233.700550 mm³. At radius
+/// rho about its axis it is h = sqrt(0.5² - (rho - 500)²) high, and the notch, centred 500.5
+/// from the axis, takes the angle 2 acos((rho² + 500.5² - 0.06²) / (2 · 500.5 · rho)): the
+/// integral of h · rho · angle over rho from 500.44 to 500.5 is 0.000832 mm³.
+#[test]
+fn a_notch_beside_a_half_torus_seam_is_cut_by_the_app() {
+    let s = replay(
+        r#"{"commands": [
+            {"command": "solid.torus", "params": {"center": [0, 0, 0], "major": 500, "minor": 0.5, "operation": "new", "body_name": "P"}},
+            {"command": "solid.box", "params": {"corner": [-1001, -1001, -1001], "length": 2002, "width": 2002, "height": 1001, "operation": "cut", "targets": ["P"]}},
+            {"command": "solid.cylinder", "params": {"base": [500.4999964023975, -0.0600099998562157, 0], "radius": 0.06, "height": 0.25, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}}
+        ]}"#,
+    );
+    let state = s.model.state();
+    let body = &state.body("P").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let got = volume(&s, "P");
+    assert!((got - 1233.699718).abs() < 1e-4, "{got}");
+}
+
 /// #29854: `half-ball-0.70.0.sc` is a ball of radius 250 cut in half 0.00005 mm past its axis,
 /// saved by the 0.70.0 release's code: half the ball and a slab of that thickness. 0.70.0 put the
 /// cut's ends on the poles and saved 0.4047 mm³ too much. The app shows the body as it was saved,

@@ -1,0 +1,1 @@
+blend: rebuild intersections after torus seam span enclosure and ellipse clearance changes (#20537)

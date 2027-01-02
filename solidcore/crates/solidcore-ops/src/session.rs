@@ -51,7 +51,7 @@ use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
     Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
-    PoleReading, PoleReadings, UpstreamFixes,
+    PoleReading, PoleReadings, SeamRules, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -1695,8 +1695,9 @@ fn take() -> Kernel {
 /// same after any history and on any kernel of the pool, so calls side by side on several threads
 /// give what they give one after another. (The kernel's other caches never change a result, only
 /// its speed, and stay.)
-fn start_clean(k: &mut Kernel) {
+pub(crate) fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = StationMemo::default();
+    k.set_seam_rules(SeamRules::default());
     k.context.set_doing_boolean(false);
     k.trying_size = false;
 }
@@ -1779,6 +1780,7 @@ where
         let at_vertex = k.trims_meet_at_vertex();
         let sunk_apart = k.sunk_cylinders_apart();
         let contacts = k.contact_readings().clone();
+        let seams = k.seam_rules().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
         let on_own_memos = memos_of_its_own().is_some();
@@ -1816,6 +1818,7 @@ where
                 let memos = &memos;
                 let cancel = cancel.clone();
                 let contacts = contacts.clone();
+                let seams = seams.clone();
                 handles.push(scope.spawn(move || {
                     CURRENT.with(|c| c.set(call));
                     IN_CALL.with(|d| d.set(1));
@@ -1831,6 +1834,7 @@ where
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_sunk_cylinders_apart(sunk_apart);
                     wk.set_contact_readings(contacts);
+                    wk.set_seam_rules(seams);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
                     run_loop(&mut wk);

@@ -16,7 +16,7 @@ use crate::curve::ellipse::{Ellipse, RadialSupport};
 use crate::geom::axis2_placement::axes_are_orthonormal;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::interval_vector::{cross, dot, norm, unit};
-use crate::geom::tol::coincidence_reach_3d;
+use crate::geom::tol::{coincidence_reach_3d, contact_reach};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::surface::implicit::AnalyticSupport;
@@ -151,11 +151,32 @@ impl<'a> NativeSupport<'a> {
         if !surface_zone.is_finite() || surface_zone < 0.0 {
             return false;
         }
+        let Some((distance, size)) = self.surface_clearance(support, false) else {
+            return false;
+        };
+        distance.mig() > coincidence_reach_3d(k, zone, surface_zone, size)
+    }
+
+    /// A native analytic chart edge cannot intersect a defining surface when its
+    /// complete analytic curve is separated from it by more than rounding
+    /// ([`contact_reach`] with no tolerance): a seam that lies on the surface or
+    /// touches it can read a last digit off it, and still meets it. Model contact
+    /// bands do not widen an arbitrary parameter seam into a boundary of material.
+    pub(crate) fn outside_definition(&self, support: &AnalyticSupport) -> bool {
+        matches!(self.geometry, Geometry::Ellipse(..))
+            && self
+                .surface_clearance(support, true)
+                .is_some_and(|(distance, size)| distance.mig() > contact_reach(0.0, size))
+    }
+
+    /// The enclosed distance from the whole curve to `support`, and the size it is read at.
+    /// `boxed` narrows an ellipse's radial bound by a coordinate box too.
+    fn surface_clearance(&self, support: &AnalyticSupport, boxed: bool) -> Option<(Ivl, f64)> {
         let (placement, radius) = match support {
             AnalyticSupport::Plane { placement, .. } => (placement, 0.0),
             AnalyticSupport::Sphere { placement, radius }
             | AnalyticSupport::Cylinder { placement, radius } => (placement, *radius),
-            _ => return false,
+            _ => return None,
         };
         let origin = placement.origin();
         let (x_axis, y_axis) = (placement.x_axis(), placement.y_axis());
@@ -164,16 +185,11 @@ impl<'a> NativeSupport<'a> {
             || radius < 0.0
             || ![origin.x, origin.y, origin.z].iter().all(|v| v.is_finite())
         {
-            return false;
+            return None;
         }
-        let Some(axis) = unit(cross(xyz(x_axis), xyz(y_axis))) else {
-            return false;
-        };
+        let axis = unit(cross(xyz(x_axis), xyz(y_axis)))?;
         let distance = if matches!(support, AnalyticSupport::Plane { .. }) {
-            let Some(projected) = self.project(origin, axis) else {
-                return false;
-            };
-            projected
+            self.project(origin, axis)?
         } else {
             let radial = |vector: [Ivl; 3]| {
                 if matches!(support, AnalyticSupport::Cylinder { .. }) {
@@ -210,16 +226,28 @@ impl<'a> NativeSupport<'a> {
                     ]);
                     let second = norm([(aa - bb) * half, dot(a, b), Ivl::from(0.0)]);
                     let variation = first + second;
-                    (mean + Ivl::new(-variation.hi, variation.hi)).sqrt()
+                    let harmonic = (mean + Ivl::new(-variation.hi, variation.hi)).sqrt();
+                    if boxed {
+                        // Each radial coordinate is enclosed independently too. This
+                        // retains a constant coordinate normal to the ellipse's plane,
+                        // which the harmonic bound can lose through cancellation.
+                        let mut bounds = center;
+                        for ((bound, ai), bi) in bounds.iter_mut().zip(a.iter()).zip(b.iter()) {
+                            let extent = (Ivl::from(ai.mag()) + Ivl::from(bi.mag())).hi;
+                            *bound = *bound + Ivl::new(-extent, extent);
+                        }
+                        let each = norm(bounds);
+                        Ivl::new(harmonic.lo.max(each.lo), harmonic.hi.min(each.hi))
+                    } else {
+                        harmonic
+                    }
                 }
-                Geometry::Hull(_) => return false,
+                Geometry::Hull(_) => return None,
             };
             radial_distance - Ivl::from(radius)
         };
         let size = self.size().max(origin.max_dimension()) + radius;
-        distance.is_finite()
-            && size.is_finite()
-            && distance.mig() > coincidence_reach_3d(k, zone, surface_zone, size)
+        (distance.is_finite() && size.is_finite()).then_some((distance, size))
     }
 
     /// Includes the actual owning curve's zone, abstaining on unknown numeric bounds.
@@ -341,6 +369,10 @@ fn xyz(point: Point3) -> [Ivl; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::ellipse::EllipseOptions;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::geom::extent2d::Extent2d;
+    use crate::math::Vec2;
 
     /// The projection test as it read before the hull stopped early: both whole
     /// projections, then the gap.
@@ -372,6 +404,40 @@ mod tests {
         let gap = pa - pb;
         let size = a.size().max(b.size());
         gap.is_finite() && size.is_finite() && gap.mig() > coincidence_reach_3d(k, 0.0, 0.0, size)
+    }
+
+    /// A circle in a plane, or a last digit off it, meets it; one clear of it by far less than
+    /// any tolerance does not.
+    #[test]
+    fn a_seam_is_outside_a_surface_only_past_rounding() {
+        let k = Kernel::default();
+        let whole = Extent1d::from_min_max(0.0, 360.0);
+        let at = |height: f64| {
+            let circle = Ellipse::new_circle(
+                &k,
+                Vec3::new(0.0, 0.0, height),
+                Vec3::X,
+                Vec3::Y,
+                whole,
+                2.0,
+                &EllipseOptions::default(),
+            );
+            let circle = Curve::from(circle.unwrap());
+            let plane = AnalyticSupport::Plane {
+                placement: Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+                uv_scale: Vec2::new(1.0, 1.0),
+                domain: Extent2d::from_bounds(-3.0, -3.0, 3.0, 3.0),
+            };
+            NativeSupport::curve(&circle, &whole)
+                .unwrap()
+                .outside_definition(&plane)
+        };
+        for height in [0.0, 1e-15, -5e-15] {
+            assert!(!at(height), "{height:e}");
+        }
+        for height in [1e-13, -7e-8] {
+            assert!(at(height), "{height:e}");
+        }
     }
 
     #[allow(clippy::cast_precision_loss)]
