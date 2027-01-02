@@ -174,12 +174,13 @@ impl DependencyGraph {
                 FeatureKind::Sketch { plane, sketch } => {
                     collect_plane_prereqs(plane, &mut prereqs, &name_to_id, &body_producers);
                     for link in &sketch.links {
-                        if let Some(face) = &link.face_name
-                            && let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(face)
-                            && creator != f.id
-                            && id_to_index.contains_key(&creator)
-                        {
-                            prereqs.insert(creator);
+                        for face in link.face_name.iter().chain(link.side_faces.names()) {
+                            if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(face)
+                                && creator != f.id
+                                && id_to_index.contains_key(&creator)
+                            {
+                                prereqs.insert(creator);
+                            }
                         }
                         if let Some(edge) = &link.edge_name {
                             prereqs.extend(edge_creators(edge));

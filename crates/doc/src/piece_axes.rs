@@ -178,7 +178,7 @@ pub fn numbered_pieces_of(f: &Feature) -> Vec<NumberedPieces<'_>> {
     });
     if let crate::FeatureKind::Sketch { sketch, .. } = &f.kind {
         for link in &sketch.links {
-            for name in [&link.face_name, &link.edge_name, &link.vertex_name].into_iter().flatten() {
+            for name in [&link.face_name, &link.edge_name, &link.vertex_name].into_iter().flatten().chain(link.side_faces.names()) {
                 numbered_in(name, &mut out);
             }
         }

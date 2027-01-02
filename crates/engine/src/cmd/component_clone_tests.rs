@@ -3989,6 +3989,35 @@ fn set_bar_height(s: &mut Session, bar: &str, height: f64) {
     run(s, "timeline.redefine", json!({"feature": bar, "command": "solid.cylinder", "params": {"radius": 10, "height": height, "base": [0, 0, 0]}}));
 }
 
+/// #41226: an intersection curve with one side on the copied part and one on a placement outside the copy: in the copy
+/// the first is on the copy's face and the second stays on the face it was picked on, by its name.
+#[test]
+fn an_intersection_curve_with_one_side_outside_the_copy_keeps_that_side() {
+    let mut s = Session::default();
+    let (asm, ..) = assembly_of_two_bars(&mut s);
+    // A third bar lies across the top of the first, along Y with its axis at z = 35.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "parent": 0, "translate": [0, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:3", "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:3", "translate": [0, 20, 35]}));
+    let sides = json!({"a": {"face": [0, 3, 40], "body": "Body1"}, "b": {"face": [0, 15, 45], "body": "Body1 (Part:3)"}});
+    draw_in_assembly(&mut s, asm, &("sketch.intersection_curve", sides, 40.0, true));
+    let copy = run(&mut s, "component.paste_new", json!({"component": asm, "translate": [0, 2, 0]}))["component"].as_u64().unwrap();
+    let names = |s: &Session, component: u64| {
+        let sketch = |f: &&solidcraft_doc::Feature| f.component == component && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. });
+        let id = s.doc.features.iter().find(sketch).unwrap().id;
+        s.doc.sketch(id).unwrap().links[0].kept_sides().map(|name| name.unwrap().to_string())
+    };
+    let ([a, b], [copy_a, copy_b]) = (names(&s, asm), names(&s, copy));
+    assert_ne!(copy_a, a, "the copy's own face");
+    assert_eq!(copy_b, b, "the face outside the copy");
+    for (bar, height, first, second) in [("Bar (2)", 42.0, 40.0, 42.0), ("Bar", 43.0, 43.0, 42.0)] {
+        set_bar_height(&mut s, bar, height);
+        near(curves_end_at(&mut s, asm), first);
+        near(curves_end_at(&mut s, copy), second);
+    }
+}
+
 /// #45516: a curve linked to a further placement of a part in the copied assembly is linked to the same placement in
 /// the copy: it follows the copy's part and not the original's. The copy lost it before.
 #[test]
