@@ -157,3 +157,176 @@ fn marked_turns_hold_the_o_grids_split_points() {
         "{five:?}"
     );
 }
+
+/// Four marked turns on a loop with no corner hold its four split points wherever they lie. Loops
+/// of 360 whose four vertices are all marked, by the arcs between them: those the mark nearest the
+/// loop's half leaves unfit on one side (136, 90, 90, 44: the half is 180, the second mark 44 off
+/// and the third 46; 60, 60, 60, 180: the last mark is on the half; 200, 40, 60, 60: the second
+/// is the nearest), and one it does not.
+#[test]
+fn four_marked_turns_hold_the_o_grids_split_points_wherever_they_lie() {
+    for lengths in [
+        [136.0, 90.0, 90.0, 44.0],
+        [60.0, 60.0, 60.0, 180.0],
+        [200.0, 40.0, 60.0, 60.0],
+        [130.0, 90.0, 90.0, 50.0],
+    ] {
+        let rim = lengths.map(|length| LoopVertex {
+            class: Class::Turn,
+            turn: 180.0,
+            length,
+        });
+        let layout =
+            quad_layout(&rim, 8, &mut inside()).unwrap_or_else(|e| panic!("{lengths:?}: {e:?}"));
+        let on: Vec<Option<usize>> = layout.splits.iter().map(|s| s.vertex).collect();
+        assert_eq!(on, [Some(0), Some(1), Some(2), Some(3)], "{lengths:?}");
+    }
+}
+
+/// The split points `ids` between the arcs `lo` and `hi`, each in the order made on the one of
+/// `marks` nearest its interval's middle and nothing else asked, into `on`; whether every mark got
+/// one. The lowest id was made first, the others in its two halves.
+fn on_the_nearest(
+    ids: &[usize],
+    [lo, hi]: [f64; 2],
+    marks: &[usize],
+    arcs: &[f64],
+    on: &mut [Option<usize>],
+) -> bool {
+    if marks.is_empty() {
+        return true;
+    }
+    let Some(first) = (0..ids.len()).min_by_key(|&i| ids[i]) else {
+        return false;
+    };
+    let off = |k: usize| (arcs[marks[k]] - f64::midpoint(lo, hi)).abs();
+    let nearest = (1..marks.len()).fold(0, |b, k| if off(k) < off(b) { k } else { b });
+    let at = arcs[marks[nearest]];
+    let (left, right) = on.split_at_mut(first);
+    right[0] = Some(marks[nearest]);
+    on_the_nearest(&ids[..first], [lo, at], &marks[..nearest], arcs, left)
+        && on_the_nearest(
+            &ids[first + 1..],
+            [at, hi],
+            &marks[nearest + 1..],
+            arcs,
+            &mut right[1..],
+        )
+}
+
+/// A closed run from vertex 0 round to it, cut by one split point in the gap `gaps` names for each,
+/// in that order, each at its interval's middle; and the split points' ids along it.
+fn halved(gaps: &[usize]) -> (Build, Vec<usize>) {
+    let s0 = Point::Split(0);
+    let mut b = Build {
+        made: vec![Made {
+            left: s0,
+            right: s0,
+            rule: Rule::Middle,
+        }],
+        anchors: BTreeMap::from([(0, 0)]),
+        inner: 0,
+        regions: Vec::new(),
+        runs: vec![Run {
+            points: vec![s0, s0],
+            closed: true,
+        }],
+    };
+    for &gap in gaps {
+        let (left, right) = (b.runs[0].points[gap], b.runs[0].points[gap + 1]);
+        b.split(left, right, Rule::Middle).unwrap();
+    }
+    let ids = b.runs[0].points[1..=gaps.len()]
+        .iter()
+        .map(|p| match p {
+            Point::Split(id) => *id,
+            other => panic!("{other:?} on a run with no corner"),
+        })
+        .collect();
+    (b, ids)
+}
+
+/// The vertex each split point of `b`'s run takes on a loop of edges `lengths`, its first vertex and
+/// `marks` marked as turns: the marked one it is on, or none.
+fn marks_taken(b: &Build, lengths: &[f64; 9], marks: &[usize]) -> Vec<Option<usize>> {
+    let vertices: Vec<LoopVertex> = (0..9)
+        .map(|v| LoopVertex {
+            class: if v == 0 || marks.contains(&v) {
+                Class::Turn
+            } else {
+                Class::Straight
+            },
+            turn: 180.0,
+            length: lengths[v],
+        })
+        .collect();
+    let loops = Loops::new(&vertices, &[[0, 9]]);
+    let placed = place_run(&loops, &b.runs[0], 0, &b.made, &b.anchors, &mut inside())
+        .unwrap_or_else(|e| panic!("{lengths:?}, marks {marks:?}: {e:?}"));
+    assert!(
+        placed.windows(2).all(|w| w[0].0 < w[1].0),
+        "{lengths:?}, marks {marks:?}: {placed:?}"
+    );
+    placed[1..placed.len() - 1]
+        .iter()
+        .map(|p| p.1.filter(|v| marks.contains(v)))
+        .collect()
+}
+
+/// Of the marked turns that fit, the nearest: edges of 10, turns marked at 10, 20 and 30 of 90, and
+/// four split points, the first made with one before it and two after. Its middle is 45. On 30, the
+/// nearest, it would leave two marks for the one before it; 10 and 20 fit, and 20 is the nearer.
+#[test]
+fn a_split_point_takes_the_nearest_marked_turn_that_fits() {
+    let (b, ids) = halved(&[0, 1, 1, 0]);
+    assert_eq!(ids, [4, 1, 3, 2]);
+    assert_eq!(
+        marks_taken(&b, &[10.0; 9], &[1, 2, 3]),
+        [Some(1), Some(2), None, Some(3)]
+    );
+}
+
+/// Every small case of marked turns on a closed run (module notes, Marked turns): one to five split
+/// points made in every order of halving, every set of marks among the eight vertices past the
+/// anchor, the edges equal (ties, exact in these arcs) and unequal. Every mark holds a split point,
+/// in order along the run, exactly where the marks are no more than the split points. And where each
+/// split point on the mark nearest its interval's middle holds every mark, that is the placement.
+#[test]
+fn marked_turns_are_placed_wherever_a_placement_exists() {
+    let (mut found, mut nearest_too) = (0usize, 0usize);
+    for lengths in [[10.0; 9], [3.0, 14.0, 5.0, 9.0, 2.0, 21.0, 8.0, 4.0, 11.0]] {
+        let arcs: Vec<f64> = (0..=9).map(|v| lengths[..v].iter().sum()).collect();
+        for count in 1..=5usize {
+            for order in 0..(1..=count).product::<usize>() {
+                // the k-th split point in one of the k gaps before it
+                let mut rest = order;
+                let gaps: Vec<usize> = (1..=count)
+                    .map(|k| {
+                        let gap = rest % k;
+                        rest /= k;
+                        gap
+                    })
+                    .collect();
+                let (b, ids) = halved(&gaps);
+                for set in 0..1usize << 8 {
+                    let marks: Vec<usize> = (1..9).filter(|v| set >> (v - 1) & 1 == 1).collect();
+                    let case = format!("{lengths:?}, split points {ids:?}, marks {marks:?}");
+                    let on = marks_taken(&b, &lengths, &marks);
+                    let held = on.iter().flatten().eq(&marks);
+                    assert_eq!(held, marks.len() <= count, "{case}: {on:?}");
+                    found += usize::from(held);
+                    let mut nearest = vec![None; count];
+                    if on_the_nearest(&ids, [0.0, arcs[9]], &marks, &arcs, &mut nearest) {
+                        nearest_too += 1;
+                        assert_eq!(on, nearest, "{case}");
+                    }
+                }
+            }
+        }
+    }
+    // the nearest alone leaves many of them out: the two rules are told apart here
+    assert!(
+        0 < nearest_too && nearest_too < found,
+        "{nearest_too} of {found}"
+    );
+}
