@@ -1250,6 +1250,78 @@ mod tests {
         }
     }
 
+    /// The same edge picked at another point while the history marker stands before the match keeps the
+    /// result 0.80.0 saved: with the marker at the start, or after the target's step but before the sheet's.
+    /// So it does while the target's step is suppressed, when nothing can tell which edge a point is on.
+    /// Both ways of editing do the same; `timeline.redefine` needs the target. Rows and areas are those of
+    /// [`matches_to_uneven_edges_saved_by_0_80_0_keep_the_face_they_went_on_from`]. (14.025, 4.95) is on the
+    /// edge of `T` at s = 0.55 (x = 20 s + 10 s², y = 20 s (1 - s)), and (96, -13) is a fit point of `R`'s rim.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_match_saved_by_0_80_0_keeps_its_face_when_edited_behind_the_history_marker() {
+        let to = |s: &mut Session, position: Value| {
+            run(s, "timeline.rollback", json!({"position": position}));
+        };
+        let edit = |s: &mut Session, name: &str, at: [f64; 3], redefine: bool| {
+            if redefine {
+                let mut params = stored(s, name);
+                params["edges"] = json!([at]);
+                run(s, "timeline.redefine", json!({"feature": name, "command": "surface.match", "params": params}));
+            } else {
+                run(s, "timeline.edit", json!({"feature": name, "set": {"edges": [at]}}));
+            }
+        };
+        let holds = |s: &mut Session, body: &str, area: f64, when: &str| {
+            assert_eq!(failing(s), Vec::<String>::new(), "{when}");
+            assert_eq!(flat_rows(s, body), 2, "{when}");
+            let (got, _) = area_and_edges_of(s, body);
+            assert!((got - area).abs() < 1e-3, "{when}: {got} mm² for {area}");
+        };
+        // The steps: S, Extrude1 (T), NetSurface1 (P), Match P, Rs, Extrude2 (R), Bs, SurfaceExtrude1 (B), Match B.
+        for (name, body, maker, after_target, at, area) in
+            [("Match P", "P", "Extrude1", 2, [14.025, 4.95, 0.0], 997.925_827), ("Match B", "B", "Extrude2", 6, [96.0, -13.0, 0.0], 3_301.556_450)]
+        {
+            for (position, redefine) in [(0, false), (0, true), (after_target, false), (after_target, true)] {
+                let mut s = opened("match-uneven-edges-flat-0.80.0.sc");
+                to(&mut s, json!(position));
+                edit(&mut s, name, at, redefine);
+                to(&mut s, json!("end"));
+                holds(&mut s, body, area, &format!("{name}, marker at {position}, redefine {redefine}"));
+            }
+            let mut s = opened("match-uneven-edges-flat-0.80.0.sc");
+            to(&mut s, json!(0));
+            run(&mut s, "timeline.suppress", json!({"feature": maker, "suppressed": true}));
+            edit(&mut s, name, at, false);
+            run(&mut s, "timeline.suppress", json!({"feature": maker, "suppressed": false}));
+            to(&mut s, json!("end"));
+            holds(&mut s, body, area, &format!("{name}, its target suppressed"));
+        }
+    }
+
+    /// Another edge given while the history marker stands before the target is still told from the one
+    /// the match had: it goes on from the wall.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_saved_match_given_another_edge_behind_the_history_marker_goes_on_from_the_wall() {
+        let new = sheet_over_two_uneven_walls();
+        for redefine in [true, false] {
+            let mut s = as_saved_before(&new, Continuity::G1);
+            assert_eq!(flat_rows(&mut s, "P"), 2, "saved");
+            run(&mut s, "timeline.rollback", json!({"position": 0}));
+            let other = json!([[9.6, -10.8, 0]]);
+            if redefine {
+                let mut params = stored(&s, "Matched");
+                params["edges"] = other;
+                run(&mut s, "timeline.redefine", json!({"feature": "Matched", "command": "surface.match", "params": params}));
+            } else {
+                run(&mut s, "timeline.edit", json!({"feature": "Matched", "set": {"edges": other}}));
+            }
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            assert_eq!(failing(&s), Vec::<String>::new(), "{redefine}");
+            assert_eq!(flat_rows(&mut s, "P"), 1, "{redefine}");
+        }
+    }
+
     /// `timeline.edit` with `edge_middle` gives a match saved before the result of a new one, to the bit,
     /// and keeps what was made on it: here a Reverse Normal.
     #[cfg(feature = "solidcore")]
