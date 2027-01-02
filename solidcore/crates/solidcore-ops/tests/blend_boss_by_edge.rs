@@ -273,17 +273,16 @@ fn lower_band(kind: Blend, length: f64, wall: f64) -> f64 {
     let r = 6.0_f64;
     // over the wall the blend stands h up: the strip between the face and the blend there
     let h = (r - wall).max(0.0);
-    let (section, strip, moment) = match kind {
-        Blend::Chamfer => (r * r / 2.0, h * h / 2.0, h * h * h / 6.0),
-        _ => {
-            // the strip is r - sqrt(r^2 - u^2) deep, u from 0 to h
-            let root = h * (r * r - h * h).sqrt() + r * r * det::asin(h / r);
-            (
-                r * r * (1.0 - std::f64::consts::FRAC_PI_4),
-                r * h - 0.5 * root,
-                0.5 * (2.0 * r * r * h - h * h * h / 3.0 - r * root),
-            )
-        }
+    let (section, strip, moment) = if kind == Blend::Chamfer {
+        (r * r / 2.0, h * h / 2.0, h * h * h / 6.0)
+    } else {
+        // the strip is r - sqrt(r^2 - u^2) deep, u from 0 to h
+        let root = h * (r * r - h * h).sqrt() + r * r * det::asin(h / r);
+        (
+            r * r * (1.0 - std::f64::consts::FRAC_PI_4),
+            r * h - 0.5 * root,
+            0.5 * (2.0 * r * r * h - h * h * h / 3.0 - r * root),
+        )
     };
     length * section - (length - 60.0) * strip - LEAN * moment
 }
