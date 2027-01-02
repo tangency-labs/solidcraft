@@ -242,6 +242,37 @@ mod tests {
         assert_eq!(drag(true), Some(apart), "let go in the frame of the last move");
     }
 
+    /// Escape while a plane's handle is held gives the drag up: the plane keeps its size and
+    /// the release adds nothing.
+    #[test]
+    fn escape_gives_up_a_held_plane_handle() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Lid"})).unwrap();
+        h.app.session.selection = vec![Sel::Plane { name: "Lid".into(), feature: None }];
+        h.frames(3);
+        let at = h.at(&json!({"handle": "plane_size_1_0"})).unwrap();
+        let pos = |dx: f64| egui::pos2((at[0] + dx) as f32, at[1] as f32);
+        let button = |dx: f64, pressed: bool| egui::Event::PointerButton {
+            pos: pos(dx),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let undo = h.app.session.undo.len();
+        h.frame_with(vec![egui::Event::PointerMoved(pos(0.0))]);
+        h.frame_with(vec![button(0.0, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(pos(30.0))]);
+        h.frame_with(vec![egui::Event::PointerMoved(pos(60.0))]);
+        assert!(dragging(), "the handle is held");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(!dragging(), "Escape gives the drag up");
+        h.frame_with(vec![button(60.0, false)]);
+        h.frames(2);
+        let id = h.app.session.doc.find_feature("Lid").unwrap().id;
+        assert_eq!(h.app.session.doc.plane_extents.get(&id), None, "the plane keeps its size");
+        assert_eq!(h.app.session.undo.len(), undo, "and gets no undo step");
+    }
+
     #[test]
     fn another_tab_gives_up_a_held_plane_handle() {
         let mut h = crate::scenario::Harness::new();

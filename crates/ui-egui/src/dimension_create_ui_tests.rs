@@ -4449,6 +4449,34 @@ fn edit_dimensions_shows_an_extrudes_distance_to_drag_or_type() {
     assert_eq!(h.app.viewport.edit_feature, None);
 }
 
+/// Escape while the Distance's arrowhead is held gives the drag up: the plate keeps its height
+/// and the release adds nothing.
+#[test]
+fn escape_gives_up_a_held_feature_value_drag() {
+    let (mut h, distance) = plate_values_shown();
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).unwrap();
+    let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    let undo = h.app.session.undo.len();
+    h.frame_with(vec![egui::Event::PointerMoved(grip)]);
+    h.frame_with(vec![button(grip, true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 10.0 * k as f32))]);
+    }
+    assert!(crate::feature_dims::dragging(), "the arrowhead is held");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(!crate::feature_dims::dragging(), "Escape gives the drag up");
+    h.frame_with(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 60.0))]);
+    h.frame_with(vec![button(grip - egui::vec2(0.0, 60.0), false)]);
+    h.settle();
+    assert_eq!(plate_height(&h), 5.0, "the plate keeps its height");
+    assert_eq!(h.app.session.undo.len(), undo, "and gets no undo step");
+}
+
 /// #42084: Ctrl+S in the box of a value shown on the model, and in a sketch dimension's box,
 /// takes what is typed and saves it, where leaving the box by Tab drops it.
 #[test]
