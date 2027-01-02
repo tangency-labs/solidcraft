@@ -267,8 +267,8 @@ swapped opens as it was saved. Test:
 
 Blends on a numbered piece when an earlier cut leaves one more or less (#45115): builds before kept the
 saved number alone, so the next size change moved the Fillet or Chamfer to another piece or failed it.
-It now keeps how many pieces there were at the pick, and the piece's number among other numbers of
-pieces (`edge_numbers` in the file). A design saved before has none: where the saved name finds the
+It now keeps how many pieces there are, and the piece's number among the numbers of pieces where it
+has another than the saved one (`edge_numbers` in the file). A design saved before has none: where the saved name finds the
 edge at its pick as the design opens, the count is read then. Where it finds another edge, the design
 opens as it was saved and the blend keeps its warning, until its edge is picked again. Tests:
 `a_blend_on_a_numbered_piece_stays_on_it_as_pieces_come_and_go`,

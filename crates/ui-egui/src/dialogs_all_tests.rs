@@ -3650,6 +3650,12 @@ fn blend_editor_shows_the_numbered_piece_the_blend_is_on() {
         let d = h.app.dialog.as_ref().unwrap();
         let [Sel::Edge { point, .. }] = d.inputs[0].items.as_slice() else { panic!("{:?}", d.inputs[0].items) };
         assert!((point.x - 70.0).abs() < 10.0, "{command}: {point:?}");
+        if command == "solid.extrude" {
+            // Cancelled: the fillet keeps the number it was saved with.
+            h.app.dialog = None;
+            crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+            continue;
+        }
         let commands = apply_commands(&h.app, d).unwrap();
         crate::dialogs::roll_marker(&mut h.app, None).unwrap();
         for (command, params) in commands {

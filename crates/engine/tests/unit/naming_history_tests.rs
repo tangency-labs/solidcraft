@@ -5603,21 +5603,25 @@ fn wavy_pocket(before: &[i64], after: &[i64], blend: (&str, Value), picked: &[i6
 /// The plate cut by the pocket of `before`, and its blend, with sketches `others` to cut it by instead.
 fn wavy_pocket_before(before: &[i64], others: &[(&str, &[i64])], blend: (&str, Value), picked: &[i64]) -> Session {
     let mut s = crate::session();
-    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 40, "height": 10, "body_name": "Part", "name": "Plate"}));
-    wavy_sketch(&mut s, "Before", before);
+    wavy_plate(&mut s, before, others, blend, picked);
+    s
+}
+
+fn wavy_plate(s: &mut Session, before: &[i64], others: &[(&str, &[i64])], blend: (&str, Value), picked: &[i64]) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 120, "width": 40, "height": 10, "body_name": "Part", "name": "Plate"}));
+    wavy_sketch(s, "Before", before);
     for (name, humps) in others {
-        wavy_sketch(&mut s, name, humps);
+        wavy_sketch(s, name, humps);
     }
     let mut first = wavy_cut("Before");
     first["name"] = json!("Pocket");
-    run(&mut s, "solid.extrude", first);
+    run(s, "solid.extrude", first);
     let mut params = blend.1;
     params["edges"] = json!(picked.iter().map(|x| [*x, 0, 10]).collect::<Vec<_>>());
     params["body"] = json!("Part");
     params["name"] = json!("Blend");
-    run(&mut s, blend.0, params);
-    assert_eq!((error(&s, "Blend"), warning(&s, "Blend")), (None, None));
-    s
+    run(s, blend.0, params);
+    assert_eq!((error(s, "Blend"), warning(s, "Blend")), (None, None));
 }
 
 fn wavy_cut(sketch: &str) -> Value {
@@ -5672,6 +5676,7 @@ fn a_blend_on_a_numbered_piece_stays_on_it_as_pieces_come_and_go() {
             assert_eq!(state(&s, after), stays, "{what}, opened");
             plate_thicker(&mut s, 2);
             assert_eq!(state(&s, after), stays, "{what}, thicker");
+            same_as_drawn(&s, "Part", after, (command, json!({size: by})), picked);
             pocket_by(&mut s, "Before");
             assert_eq!(state(&s, before), stays, "{what}, thicker with the old humps");
             plate_thicker(&mut s, 0);
@@ -5680,18 +5685,66 @@ fn a_blend_on_a_numbered_piece_stays_on_it_as_pieces_come_and_go() {
     }
 }
 
-/// The same with one hump after another: the numbers go by the humps there are now, not by those of
-/// an earlier edit that left as many.
+/// The same with one hump after another: the numbers go by the humps there are now, not by those of an
+/// earlier edit that left as many. The picked hump is the second again in the first case, and another
+/// one than both times before in the second.
 #[test]
 fn a_blend_on_a_numbered_piece_goes_by_the_pieces_there_are_now() {
+    let cases: [[&[i64]; 3]; 2] = [[&[40, 70], &[10, 40, 70], &[40, 70, 100]], [&[70, 100], &[40, 70, 100], &[10, 40, 70]]];
     for (command, size, by) in WAVY_BLENDS {
-        let others: [(&str, &[i64]); 2] = [("Left", &[10, 40, 70]), ("Right", &[40, 70, 100])];
-        let mut s = wavy_pocket_before(&[40, 70], &others, (command, json!({size: by})), &[70]);
-        for sketch in ["Left", "Before", "Right"] {
-            pocket_by(&mut s, sketch);
+        for [before, one, other] in cases {
+            let mut s = wavy_pocket_before(before, &[("One", one), ("Other", other)], (command, json!({size: by})), &[70]);
+            for sketch in ["One", "Before", "Other"] {
+                pocket_by(&mut s, sketch);
+            }
+            plate_thicker(&mut s, 2);
+            assert_eq!((error(&s, "Blend"), warning(&s, "Blend"), blended_humps(&s, other)), (None, None, vec![70]), "{command} {other:?}");
         }
-        plate_thicker(&mut s, 2);
-        assert_eq!((error(&s, "Blend"), warning(&s, "Blend"), blended_humps(&s, &[40, 70, 100])), (None, None, vec![70]), "{command}");
+    }
+}
+
+/// Body `body` of `s` is the part drawn with the humps `humps` at once and made 2 mm thicker: it has as
+/// many faces, edges and vertices, and the same volume.
+fn same_as_drawn(s: &Session, body: &str, humps: &[i64], blend: (&str, Value), picked: &[i64]) {
+    let mut drawn = wavy_pocket_before(humps, &[], blend, picked);
+    plate_thicker(&mut drawn, 2);
+    let (now, drawn) = (s.model.state(), drawn.model.state());
+    let (now, drawn) = (&now.body(body).unwrap().body, &drawn.body("Part").unwrap().body);
+    let counts = |b: &solidcraft_kernel::Body| (b.face_count(), b.edge_count(), b.vertex_count());
+    assert_eq!(counts(now), counts(drawn), "{body}");
+    let volume = |b: &solidcraft_kernel::Body| solidcraft_kernel::measure(b).unwrap().volume;
+    assert!((volume(now) - volume(drawn)).abs() < 1e-9 * volume(drawn), "{body}: {} mm³, drawn at once {}", volume(now), volume(drawn));
+}
+
+/// A copy of the part made after a hump more came and the plate got thicker has its blend on the same
+/// hump as the original: pasted in the timeline, and as a component of its own.
+#[test]
+fn a_copy_of_a_blend_on_a_numbered_piece_is_on_the_same_piece() {
+    let humps = [10, 40, 70, 100];
+    for (command, size, by) in WAVY_BLENDS {
+        let blend = || (command, json!({size: by}));
+        let changed = |s: &mut Session| {
+            pocket_by(s, "After");
+            plate_thicker(s, 2);
+            same_as_drawn(s, "Part", &humps, blend(), &[70]);
+        };
+        let mut s = wavy_pocket_before(&[40, 70, 100], &[("After", &humps)], blend(), &[70]);
+        changed(&mut s);
+        run(&mut s, "timeline.copy", json!({"features": ["Plate", "Before", "After", "Pocket", "Blend"]}));
+        run(&mut s, "timeline.paste", json!({"translate": [0, 100, 0]}));
+        let copies = |s: &Session| s.model.state().bodies.iter().filter(|b| b.name != "Part").map(|b| b.name.clone()).collect::<Vec<_>>();
+        let [copy] = copies(&s).try_into().unwrap();
+        same_as_drawn(&s, &copy, &humps, blend(), &[70]);
+
+        let mut s = crate::session();
+        let unit = run(&mut s, "component.create", json!({"name": "Unit", "parent": 0, "grounded": false}))["component"].clone();
+        run(&mut s, "component.activate", json!({"component": unit}));
+        wavy_plate(&mut s, &[40, 70, 100], &[("After", &humps)], blend(), &[70]);
+        changed(&mut s);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.paste_new", json!({"component": unit, "translate": [0, 100, 0]}));
+        let [copy] = copies(&s).try_into().unwrap();
+        same_as_drawn(&s, &copy, &humps, blend(), &[70]);
     }
 }
 
@@ -5748,6 +5801,7 @@ fn a_blend_a_release_saved_on_a_numbered_piece_opens_where_it_was() {
             pocket_by(&mut s, "After");
             plate_thicker(&mut s, 2);
             assert_eq!((error(&s, "Blend"), warning(&s, "Blend"), blended_humps(&s, &[10, 40, 70, 100])), (None, None, vec![70]), "{fixture}");
+            same_as_drawn(&s, "Part", &[10, 40, 70, 100], ("solid.fillet", json!({"radius": 1})), &[70]);
         }
     }
 }

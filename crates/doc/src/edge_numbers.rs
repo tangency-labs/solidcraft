@@ -9,9 +9,9 @@
 //!
 //! The saved name and point stay as they are. Nothing is kept where the numbers go by what the
 //! pieces came from, as those of a stitched Patch do (#45098): such a number goes with its piece. Nor
-//! where there are as many pieces as at the pick: none came or went, so they moved, and the blend
-//! says that name and place disagree. A design saved before this has no count of its pieces at the
-//! pick; it gets one as it opens, where name and place agree.
+//! where there are as many pieces as when the point was last looked at: none came or went, so they
+//! moved, and the blend says that name and place disagree. A design saved before this has no count of
+//! its pieces; it gets one as it opens, where name and place agree.
 
 use cad_values::Vec3;
 
@@ -25,9 +25,9 @@ pub struct EdgeNumbers {
     /// The pick these are for: its point and its saved name. Picked anew, it has others.
     pub at: Vec3,
     pub name: String,
-    /// How many pieces each face of the edge was in when it had the saved name.
+    /// How many pieces each face of the edge was in when the point last said which one it is on.
     pub pieces: Vec<u32>,
-    /// Its name among other numbers of pieces.
+    /// Its name among numbers of pieces where it isn't the saved one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<NumberedAmong>,
 }
@@ -37,6 +37,16 @@ pub struct EdgeNumbers {
 pub struct NumberedAmong {
     pub pieces: Vec<u32>,
     pub name: String,
+}
+
+impl EdgeNumbers {
+    /// The numbers with each name as `named` gives it, as on a copy of the blend; `None` where it
+    /// gives none.
+    pub(crate) fn renamed(self, named: impl Fn(&str) -> Option<String>) -> Option<EdgeNumbers> {
+        let name = named(&self.name)?;
+        let others = self.others.into_iter().filter_map(|other| Some(NumberedAmong { name: named(&other.name)?, ..other })).collect();
+        Some(EdgeNumbers { name, others, ..self })
+    }
 }
 
 /// The picked edges of a blend that keeps such numbers.
@@ -81,7 +91,7 @@ fn kept(f: &Feature, i: usize, p: Vec3) -> Option<&EdgeNumbers> {
 
 /// The names the edges of blend `f` have among the pieces there are in `st`, the model before it: an
 /// edit dialog finds the edges by them, as evaluating the blend does. `None` where those are the saved
-/// ones.
+/// ones. A name no edge has any more stands for nothing: the saved one is looked up then, as ever.
 pub fn blend_names_now(st: &ModelState, f: &Feature) -> Option<Vec<String>> {
     if f.edge_numbers.is_empty() {
         return None;
@@ -91,6 +101,9 @@ pub fn blend_names_now(st: &ModelState, f: &Feature) -> Option<Vec<String>> {
         let Some(kept) = kept(f, i, p.0).filter(|kept| !kept.others.is_empty()) else { continue };
         let pieces = pieces_now(st, &kept.name);
         let Some(other) = kept.others.iter().find(|other| other.pieces == pieces) else { continue };
+        if !st.bodies.iter().any(|b| !b.body.is_mesh() && naming::edge_name_index(b).by_name.contains_key(&other.name)) {
+            continue;
+        }
         if let Some(name) = now.get_or_insert_with(|| f.edge_names.clone()).get_mut(i) {
             name.clone_from(&other.name);
         }
@@ -138,15 +151,16 @@ pub fn edge_numbers_to_keep(doc: &Document, st: &ModelState, f: &Feature) -> Opt
         if let Some(now) = name_at_pick(doc, st, f, i, p.0, saved) {
             let pieces = pieces_now(st, saved);
             match &mut numbers {
-                // The place and the saved name agree: whatever was kept for as many pieces is over.
-                Some(numbers) if now == saved => numbers.others.retain(|other| other.pieces != pieces),
-                Some(numbers) => {
-                    if numbers.pieces != pieces && !numbers.others.iter().any(|other| other.pieces == pieces) {
-                        numbers.others.push(NumberedAmong { pieces, name: now });
+                // Pieces came or went: what was kept for as many as there are now is over.
+                Some(numbers) if numbers.pieces != pieces => {
+                    numbers.others.retain(|other| other.pieces != pieces);
+                    if now != saved {
+                        numbers.others.push(NumberedAmong { pieces: pieces.clone(), name: now });
                     }
+                    numbers.pieces = pieces;
                 }
                 None if now == saved => numbers = Some(EdgeNumbers { at: p.0, name: saved.to_string(), pieces, others: Vec::new() }),
-                None => {}
+                _ => {}
             }
         }
         keep.extend(numbers.filter(|numbers| !keep.contains(numbers)));

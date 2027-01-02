@@ -186,9 +186,9 @@ there were at the pick (`edge_numbers`, `crates/doc/src/edge_numbers.rs`). When 
 one more or one less, the numbers after it shift. While the body still fills the box it had at the
 pick, the picked point says which piece is meant, and the blend then also keeps the number that piece
 has among the pieces there are now. After a size change, when names decide, it goes by the number for
-the pieces there are. The saved name and point don't change. Nothing is kept where there are as many
-pieces as at the pick but the point lies on another one: the pieces moved, and the blend warns that
-its name and its place disagree, as it does in a design saved after such a change without the count.
+the pieces there are. The saved name and point don't change. Nothing is kept where the point comes to
+lie on another piece while there are as many as before: the pieces moved, and the blend warns that its
+name and its place disagree, as it does in a design saved after such a change without the count.
 
 A sketch's link to a projected edge (`sketch.project {ref: {edge: [x, y, z]}}`, and Intersect and
 Include 3D Geometry of an edge) keeps the edge's name beside its point. The link is that edge

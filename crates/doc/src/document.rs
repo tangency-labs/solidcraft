@@ -8329,8 +8329,8 @@ pub struct Feature {
     /// furthest along ([`crate::PieceAxis`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub piece_axes: Vec<crate::PieceAxis>,
-    /// Of a Fillet or Chamfer: how many pieces the faces of an edge whose name holds a number were in
-    /// at the pick, and its names among other numbers of pieces (#45115). `edge_names` and the picks
+    /// Of a Fillet or Chamfer: how many pieces the faces of an edge whose name holds a number are in,
+    /// and its names among the numbers of pieces where it has another (#45115). `edge_names` and the picks
     /// stay as they were saved. Kept by the command that pins body names, from the edge the pick lies
     /// on, so storing them moves nothing ([`crate::EdgeNumbers`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

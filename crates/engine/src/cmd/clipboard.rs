@@ -114,7 +114,13 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let keys = copy_keys(p)?;
     let ids = keys.iter().map(|key| super::edit::feature_id(s, Some(key), cmd)).collect::<Result<Vec<_>>>()?;
     // Keep timeline order so sketches come before the features that use them.
-    let copied: Vec<solidcraft_doc::Feature> = s.doc.features.iter().filter(|f| ids.contains(&f.id)).cloned().collect();
+    let mut copied: Vec<solidcraft_doc::Feature> = s.doc.features.iter().filter(|f| ids.contains(&f.id)).cloned().collect();
+    // A copy is picked where the original is now, among the pieces there are now (#45115).
+    for f in &mut copied {
+        if let Some(names) = solidcraft_doc::blend_names_now(&s.model.state_before(f.id), f) {
+            f.edge_names = names;
+        }
+    }
     let names: Vec<String> = copied.iter().map(|f| f.name.clone()).collect();
     s.copied_profiles = copied_profiles(s, &copied);
     (s.clipboard_ups, s.clipboard_picks) = body_frames(s, &copied);
