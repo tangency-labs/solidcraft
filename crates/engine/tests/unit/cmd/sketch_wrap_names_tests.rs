@@ -156,6 +156,43 @@ fn a_wrap_saved_as_lost_keeps_its_curves() {
     assert!(is_where_it_was(&s) && !link(&s).lost);
 }
 
+/// A cone made lower, so that a wrapped line 10 long up its side from z = 20 would run over the tip: the
+/// sketch fails with the reason, and nothing is built from the curve it had. Shown, it still has that one.
+/// The cone as it was gives the first curve again. A wrap saved as lost keeps its curve and says so.
+#[test]
+fn a_wrap_that_is_refused_on_a_rebuild_fails_its_sketch() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cone", json!({"radius": 10, "height": 40, "name": "Tip", "body_name": "T"}));
+    flat(&mut s, |s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [0, 10]]}));
+    });
+    let w = wires(&run(&mut s, WRAP, json!({"source": "Flat", "face": [7.5, 0, 10]})))[0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let first = along(&s, &w, 10);
+    // The side is √(10² + 40²) long for its 40 of height: the line ends 10 · 40 / √1700 higher.
+    assert!((first.last().unwrap().z - (20.0 + 400.0 / 1700_f64.sqrt())).abs() < NEAR, "{first:?}");
+    let is_where_it_was = |s: &Session| along(s, &w, 10).iter().zip(&first).all(|(a, b)| a.dist(*b) < 1e-9);
+
+    // The tip is now 2 above the line's start, along the side √(10² + 22²) / 11 = 2.2.
+    edit(&mut s, "Tip", json!({"height": 22}));
+    let reason = why(&s).expect("the sketch fails");
+    assert!(reason.contains("reaches the cone's tip"), "{reason}");
+    let id = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+    let shown = s.model.failed_sketch_shown(&s.doc, id).expect("it is still shown");
+    let end = shown.sketch.wires[0].pts.last().copied().unwrap();
+    assert!(shown.sketch.links[0].lost && end.dist(first[10]) < 1e-9, "{end:?}");
+    edit(&mut s, "Tip", json!({"height": 40}));
+    assert_eq!(why(&s), None);
+    assert!(is_where_it_was(&s) && !link(&s).lost);
+
+    s.doc_mut().sketch_mut(id).unwrap().links[0].lost = true;
+    edit(&mut s, "Tip", json!({"height": 22}));
+    assert_eq!(why(&s), None);
+    assert!(is_where_it_was(&s) && link(&s).lost);
+    let said = s.model.results.iter().find(|r| r.id == id).unwrap().warning.clone().expect("it says so");
+    assert!(said.contains("was lost already when the design was saved; last geometry retained"), "{said}");
+}
+
 /// Placed by the rim of its face, the sketch goes up and down with it, and round the face it is still
 /// where it faces. The rim cut in two gives the same height.
 #[test]

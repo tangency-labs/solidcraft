@@ -702,7 +702,7 @@ pub struct LostProjection {
     /// `name` gives them, each once: where to look for the edit that lost it (#5048).
     pub from: Vec<String>,
     /// For a wrapped sketch, which of its picks is gone and what to do, the whole sentence: it has
-    /// several, and isn't mended by projecting again. None: a projection, in its usual words.
+    /// several, and isn't mended by projecting again. Or why it is refused now. None: a projection, in its usual words.
     pub asks: Option<String>,
 }
 
