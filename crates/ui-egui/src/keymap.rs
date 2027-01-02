@@ -932,7 +932,9 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             crate::snap_cycle::press(app, key, repeat);
             return;
         }
-        if repeat && matches!(id, "sketch.line.segment_kind" | "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
+        if repeat
+            && matches!(id, "sketch.line.segment_kind" | "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe" | "browser.toggle_notes")
+        {
             return;
         }
         if id == DRAG_ZOOM {
