@@ -621,3 +621,36 @@ fn tangent_where_a_held_spline_ends_beside_the_line_start() {
         assert!(at.dist(v(0.0, 12.0)) < 1e-8, "{at:?} from {end}");
     }
 }
+
+/// Two splines whose held ends meet at two places, as separate points: the tangency is read at one
+/// of them, the same one whichever curve is named first.
+#[test]
+fn tangent_between_splines_meeting_at_two_held_places_ignores_the_order() {
+    let solved = [true, false].map(|first| {
+        let mut sk = Sketch::new();
+        let mut spline = |at: [Vec2; 4], name: &str| {
+            let pts = at.map(|at| sk.add_point(at, None).unwrap()).to_vec();
+            let kind = CurveKind::Spline { pts: pts.clone(), control: true, degree: 3, periodic: false, handles: Vec::new(), nurbs: None };
+            (sk.add_curve(kind, Some(name)).unwrap(), pts)
+        };
+        let (s, s_pts) = spline([v(0.0, 0.0), v(3.0, 4.0), v(7.0, 4.0), v(10.0, 0.0)], "s");
+        // Runs the other way, so its first end is the second place.
+        let (t, t_pts) = spline([v(10.0 + 3e-13, 0.0), v(8.0, 3.0), v(2.0, 2.0), v(-3e-13, 5e-13)], "t");
+        let free = s_pts[1];
+        for p in s_pts.iter().chain(&t_pts).copied().filter(|p| *p != free) {
+            sk.points[p].fixed = true;
+        }
+        let (a, b) = if first { (s, t) } else { (t, s) };
+        sk.add_constraint(ConstraintKind::Tangent { a, b }, None).unwrap();
+
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{rep:?}");
+        assert!(rep.redundant.is_empty(), "{rep:?}");
+        (rep.dof, sk.points[free].pos)
+    });
+    assert_eq!(solved[0].0, 1, "{solved:?}");
+    assert_eq!(solved[1].0, 1, "{solved:?}");
+    assert!(solved[0].1.dist(solved[1].1) < 1e-9, "{solved:?}");
+    // Along the other spline's end direction at the first place.
+    assert!((solved[0].1.x - solved[0].1.y).abs() < 1e-8, "{solved:?}");
+}
