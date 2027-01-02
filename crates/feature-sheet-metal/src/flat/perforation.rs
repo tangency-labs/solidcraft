@@ -185,10 +185,11 @@ pub fn hole_masses(
 /// developed flat, each with its
 /// field and whether that field is cut into the solid. A hole of such a field goes through its
 /// panel when it lies in a flat panel's material clear of every bend's zone, as [`hole_masses`]
-/// places it. One a bend reaches, one on a tab, on a roll or on no panel stays out of the solid,
-/// and its mass is [`hole_masses`]'s. Linear in the holes for each size of hole among them (radii
-/// within a factor of two): a hole is compared only with the holes of its size and wider ones
-/// near it, so a few wide holes never widen the search among many narrow ones.
+/// places it, and does not touch one. One a bend reaches or touches, one on a tab, on a roll or on
+/// no panel stays out of the solid, and its mass is [`hole_masses`]'s. Linear in the holes for
+/// each size of hole among them (radii within a factor of two): a hole is compared only with the
+/// holes of its size and wider ones near it, so a few wide holes never widen the search among many
+/// narrow ones.
 ///
 /// # Errors
 /// [`HoleRefusal::Hole`] for a hole that is not one; [`HoleRefusal::Meet`] when holes of two
@@ -208,7 +209,9 @@ pub fn cut_holes(
     let zones: Vec<BendZone> = bends.iter().filter_map(BendZone::new).collect();
     let mut out = Vec::new();
     for &((c, r), field, cut) in holes {
-        let on = match place(&zones, material, c, r) {
+        // A hole that only touches a zone still lies on its panel for its mass, but cut into the
+        // solid it would share a point with the panel's edge there.
+        let on = match place(&zones, material, c, r + TOUCH) {
             Ok(Place::Panel(i)) if cut && panels.get(i).is_some_and(|p| p.planar) => Some(i),
             _ => None,
         };
@@ -263,8 +266,8 @@ fn cut_out(c: Vec2, r: f64) -> Loop2 {
     Loop2 { segs: vec![half(2.0 * PI), half(PI)] }
 }
 
-/// How near a hole in the solid may come to another hole or a keep-out region and still be clear
-/// of it (mm): nearer, the two would share a point, which the solid cannot have.
+/// How near a hole in the solid may come to a bend's zone, another hole or a keep-out region and
+/// still be clear of it (mm): nearer, the two would share a point, which the solid cannot have.
 const TOUCH: f64 = 1e-6;
 
 /// One size of hole's grid in [`cut_holes`]: its cells' width, and the holes in each cell by their

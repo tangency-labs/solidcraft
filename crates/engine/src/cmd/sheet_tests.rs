@@ -13576,6 +13576,50 @@ fn a_bend_through_a_perforation_cut_into_the_solid_keeps_its_holes_out_of_the_b_
     assert!(rel(v, volume(&mut annotated)) < 1e-9, "{v} against {}", volume(&mut annotated));
 }
 
+/// #46563: a bend that starts right at the edge of some holes of a perforation cut into the solid leaves
+/// those holes out of the solid, as the ones it runs through: the body is sound, and the volume is that of
+/// every hole.
+///
+/// A 100 x 60 x 2 plate, Ø4 holes on an 8 mm staggered grid from (6, 6) (the margin of 4 and the radius):
+/// seven rows 4√3 apart, the four even ones at x 6, 14 ... and the three odd ones at x 10, 18 ... The bend
+/// radius is 2 and K 0.5, so the neutral radius is 3: 90° takes 3π/2 = 4.71 of the flat, the hem's 180° 3π.
+/// - Flange 25 high: bends from x 96, 21 flat after it, to 121.71. Even rows 6 ... 110: 94 touches, 102 is
+///   reached. Odd rows 10 ... 114: 98 is reached.
+/// - Hem 10 long, 4 open: bends from x 100, 6 flat after it, to 115.42. Even rows 6 ... 102: 102 is reached.
+///   Odd rows 10 ... 106: 98 touches, 106 is reached.
+/// - Fold from x 48, to 52.71, the flat as it was. Even rows 6 ... 94: 46 touches, 54 is reached. Odd rows
+///   10 ... 90: 50 is reached.
+/// - Jog of 20, face to face, from x 48: as the fold, then a wall of 20 - 6 = 14 and a second bend from 66.71
+///   to 71.42, which reaches 70 in the even rows and 66 in the odd ones.
+#[test]
+fn a_bend_that_starts_at_the_edge_of_cut_perforation_holes_makes_a_sound_body() {
+    let line = json!([[48, 0, 2], [48, 60, 2]]);
+    for (command, params, length, [even, odd], [even_cut, odd_cut], bends) in [
+        ("sheet.flange", json!({"edges": [[100, 30, 2]], "height": 25}), 96.0 + 1.5 * PI + 21.0, [14, 14], [12, 13], 1),
+        ("sheet.hem", json!({"edges": [[100, 30, 2]], "length": 10, "gap": 4}), 100.0 + 3.0 * PI + 6.0, [13, 13], [12, 11], 1),
+        ("sheet.fold", json!({"points": line, "fixed": [20, 30, 2], "position": "start"}), 100.0, [12, 11], [10, 10], 1),
+        ("sheet.jog", json!({"points": line, "fixed": [20, 30, 2], "offset": 20, "measure": "faces"}), 100.0, [12, 11], [9, 9], 2),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 2, "bend_radius": 2, "k_factor": 0.5, "active": true}));
+        base(&mut s, 100.0, 60.0);
+        run(&mut s, "sheet.perforate", json!({"diameter": 4, "pitch": 8, "cut": "model"}));
+        run(&mut s, command, params);
+        let checked = run(&mut s, "inspect.check_body", json!({}));
+        assert_eq!(checked["verdict"], "sound", "{command}: {checked}");
+        let (holes, walls) = (4 * even + 3 * odd, 4 * even_cut + 3 * odd_cut);
+        assert_eq!(flat(&mut s)["perforations"][0]["count"].as_u64(), Some(holes), "{command}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let round = m["bodies"][0]["face_types"]["cylinder"].as_u64();
+        assert_eq!(round, Some(walls + 2 * bends), "{command}: a wall a hole, and two faces a bend");
+        let (sheet, hole) = (2.0 * 60.0 * length, PI * 4.0 * 2.0);
+        let (v, want) = (m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN), sheet - holes as f64 * hole);
+        assert!(rel(v, want) < 1e-9, "{command}: {v} mm³, not {want}");
+        let (v, want) = (exact_volume(&s), sheet - walls as f64 * hole);
+        assert!(rel(v, want) < 1e-9, "{command}, the solid's own volume: {v} mm³, not {want}");
+    }
+}
+
 /// #732: a perforation cut into the solid needs a margin, so no hole touches an edge there, and two such fields
 /// whose holes meet are refused; a field left in the flat pattern only may overlap one.
 #[test]

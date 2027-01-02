@@ -1,0 +1,1 @@
+make: a hole of a perforation cut into a sheet's solid that only touches a bend's line stays out of the solid, as one the bend runs through does (#46563)

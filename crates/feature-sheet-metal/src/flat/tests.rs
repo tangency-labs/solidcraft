@@ -1938,6 +1938,30 @@ fn perforation_holes_cut_into_the_solid_are_those_on_a_flat_panel() {
     assert!(cut_holes(&panels, &material, &bends, &one, &[footprint(52.5)]).is_ok());
 }
 
+/// A perforation hole whose edge touches a bend's zone, on either panel, stays out of the solid
+/// ([`cut_holes`]): its outline would meet the panel's edge there. No bend runs through it, so what
+/// it takes off the measure ([`hole_masses`]) is still the whole cylinder through its panel,
+/// π r² t. One a hundredth of a millimetre clear of the zone goes into the solid.
+#[test]
+fn a_perforation_hole_that_touches_a_bend_stays_out_of_the_solid() {
+    let (panels, material, bends, zone) = perforated_bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    let [n0, n1] = zone.near;
+    let [f0, f1] = zone.far;
+    let across = (f0 - n0) * (1.0 / f0.dist(n0));
+    let r = 2.0;
+    for (panel, line, away) in [(0, (n0 + n1) * 0.5, across * -1.0), (1, (f0 + f1) * 0.5, across)] {
+        for (gap, on) in [(0.0, None), (5e-7, None), (0.01, Some(panel))] {
+            let hole = (line + away * (r + gap), r);
+            let cut = cut_holes(&panels, &material, &bends, &[(hole, 7, true)], &[]).unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(cut.iter().map(|h| h.as_ref().map(|h| h.0)).collect::<Vec<_>>(), [on], "panel {panel}, {gap} clear");
+            let masses = hole_masses(&panels, &material, &bends, &[hole], T).unwrap_or_else(|e| panic!("{e:?}"));
+            let [mass] = masses.as_slice() else { panic!("one hole") };
+            let v = PI * r * r * T;
+            assert!((mass.volume - v).abs() <= 1e-9 * v, "panel {panel}, {gap} clear: {} against {v}", mass.volume);
+        }
+    }
+}
+
 /// #34871: a slanted panel edge that widens into a bend's band past the bend's end, with nothing
 /// supporting it past the bend relief's width on the kept side of the tangent line, must be
 /// trimmed off by the band trim with no relief slot; cutting a relief slot through an unsupported
