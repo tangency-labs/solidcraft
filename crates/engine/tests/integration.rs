@@ -51,7 +51,7 @@ mod tests {
     pub(crate) use helpers::*;
     pub(crate) mod mesh_convert {
         #[allow(unused_imports)]
-        pub(crate) use super::helpers::{imported_box, subdivided_box};
+        pub(crate) use super::helpers::{CHOSEN_PROGRAMS, imported_box, subdivided_box};
     }
 }
 #[allow(unused_imports)]

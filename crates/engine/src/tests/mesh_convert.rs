@@ -4,7 +4,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, MeshData};
 
 // In src/test_helpers.rs, shared with tests/unit/; other modules' tests name them here.
-pub(crate) use super::{imported_box, subdivided_box};
+pub(crate) use super::{CHOSEN_PROGRAMS, imported_box, subdivided_box};
 
 #[test]
 fn reduction_persists_a_separate_mesh_for_conversion_and_undo() {
@@ -1610,10 +1610,6 @@ fn send_to_slicer_needs_a_slicer_and_bodies() {
     // Nothing selected and nothing named.
     assert!(s.execute("file.send_to_slicer", &json!({"slicer":"no such slicer anywhere"})).is_err());
 }
-
-/// The chosen-programs list and the made-up slicers are process-wide: tests that set them take
-/// turns.
-pub(crate) static CHOSEN_PROGRAMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `file.save_mesh` with a `slicer` writes where the caller said and hands that file over, by the
 /// same steps as `file.send_to_slicer`.

@@ -12,6 +12,10 @@ use solidcraft_doc::{Document, FeatureKind, MeshData};
 
 use crate::Session;
 
+/// The chosen-programs list and the made-up slicers are process-wide: tests that set them take
+/// turns.
+pub(crate) static CHOSEN_PROGRAMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A folder of the test's own, removed when dropped.
 pub(crate) struct Folder(pub std::path::PathBuf);
 

@@ -68,20 +68,20 @@ ADAPTER = "solidcraft-kernel-solidcore"
 RESULT_NOTES = "crates/kernel/src/result_versions/pending/"
 KERNEL_CODE = ("solidcore/crates/", "crates/kernel/", "crates/kernel-api/", "crates/kernel-solidcore/")
 _BOOLEAN = {
-    ENGINE: "test(/^tests::.*(join|cut|combine|boolean|split|intersect|leaning)/)"
+    ENGINE: "test(/^(unit::)?tests::.*(join|cut|combine|boolean|split|intersect|leaning)/)"
             " | test(/^unit::boolean_regression_tests::/)",
     ADAPTER: "(test(/^modify_history_tests::/) & not test(/^modify_history_tests::smlib::/)) | test(/^boolean_/)",
 }
 KERNEL_KINDS = {
-    "blend": (("blend", "fillet", "chamfer"), {ENGINE: "test(/^tests::.*(blend|fillet|chamfer|round|setback|bevel)/)"}),
+    "blend": (("blend", "fillet", "chamfer"), {ENGINE: "test(/^(unit::)?tests::.*(blend|fillet|chamfer|round|setback|bevel)/)"}),
     "boolean": (("boolean", "/merge/"), _BOOLEAN),
     "split": (("/split",), _BOOLEAN),
     "offset": (("offset", "shell", "thicken", "inset"), {
-        ENGINE: "test(/^tests::.*(offset|shell|thicken|hollow)/) | test(/^cmd::surface::tests::.*thicken/)"
+        ENGINE: "test(/^(unit::)?tests::.*(offset|shell|thicken|hollow)/) | test(/^cmd::surface::tests::.*thicken/)"
                 " | test(/^shell_(opening_)?regressions::/)"}),
-    "make": (("sweep", "/loft"), {ENGINE: "test(/^tests::.*(sweep|loft|coil|extrude|extend)/) | test(/^thread_tests::/)"}),
-    "surface": (("surface", "sheet", "patch", "stitch", "/trim"), {ENGINE: "test(/^tests::.*(patch|surface|stitch|trim)/)"}),
-    "exchange": (("/step_in", "solidcore-step/"), {ENGINE: "test(/^tests::.*(import|step_)/) | test(/^cmd::drawing_gdt::/)"}),
+    "make": (("sweep", "/loft"), {ENGINE: "test(/^(unit::)?tests::.*(sweep|loft|coil|extrude|extend)/) | test(/^unit::thread_tests::/)"}),
+    "surface": (("surface", "sheet", "patch", "stitch", "/trim"), {ENGINE: "test(/^(unit::)?tests::.*(patch|surface|stitch|trim)/)"}),
+    "exchange": (("/step_in", "solidcore-step/"), {ENGINE: "test(/^(unit::)?tests::.*(import|step_)/) | test(/^cmd::drawing_gdt::/)"}),
 }
 # Files that a test of another package reads or depends on, and that test, by name: the pull request runs it
 # too. Each one turned a merge batch red after the pull request had passed without it.
