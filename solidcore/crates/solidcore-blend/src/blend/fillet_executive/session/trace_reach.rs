@@ -506,7 +506,8 @@ fn largest_law_radius(vr: &mut VariableRadiusFs, stretch: &Extent1d, radius: f64
 }
 
 /// How far past the edge's ends the trace has to reach along the edge so that its rails meet the
-/// side edges that lean or bend back there ([`oblique_end_reach`], [`curved_concave_end_reach`]).
+/// side edges that lean or bend back there ([`oblique_end_reach`], [`curved_concave_end_reach`]) or
+/// the other side of a notch ([`reflex_end_reach`]).
 ///
 /// How far back a side comes depends on how far off the edge the rail runs, so on the radius.
 /// For a round of one radius that is `whole`. A variable round's law runs on past the ends, and
@@ -519,7 +520,8 @@ fn largest_law_radius(vr: &mut VariableRadiusFs, stretch: &Extent1d, radius: f64
 ///
 /// `middle` is the radius the solver's offsets have, `half_tan` the tangent of half the faces'
 /// angle, `length` the distance between the edge's ends and `run_on` how far past them, in the
-/// edge's parameter, the trace can run at all.
+/// edge's parameter, the trace can run at all. The trace runs `default_run` past the ends by
+/// itself; only a notch's other side farther on than that counts ([`reflex_end_reach`]).
 ///
 /// # Errors
 ///
@@ -531,23 +533,37 @@ fn along_edge_reach(
     solver: &mut SolverObject,
     edge_id: EdgeId,
     curve: &Curve,
+    edgeuses: [Option<EdgeuseId>; 2],
     edge_faces: [Option<FaceId>; 2],
     half_tan: f64,
     middle: f64,
     whole: f64,
     length: f64,
     run_on: f64,
+    default_run: f64,
 ) -> Result<f64> {
     // Each step grows the stretch by a quarter more than it lacks, so a law that has one is
     // through in a few; one that is not by then takes the whole run-on's radius.
     const STEPS: usize = 32;
     const GROWTH: f64 = 1.25;
-    let mut reach_for = |radius: f64| -> Result<f64> {
+    // the reach the sides ask for, and how far on the other side of a notch is met
+    let mut reaches_for = |radius: f64| -> Result<(f64, f64)> {
         let d_rail = radius / half_tan;
-        Ok(smos_max(
+        let sides = smos_max(
             oblique_end_reach(k, target, edge_id, edge_faces, d_rail, radius)?,
             curved_concave_end_reach(k, target, edge_id, curve, edge_faces, d_rail, radius)?,
-        ))
+        );
+        let past_notch = reflex_end_reach(k, target, edge_id, edgeuses, d_rail)?;
+        Ok((sides, past_notch))
+    };
+    // A notch's end face may lie farther on than the default extension takes the trace along a
+    // short edge (#25071). One it does reach leaves the trace as it is.
+    let with_notch = |sides: f64, past_notch: f64, radius: f64| {
+        if past_notch > default_run {
+            smos_max(sides, 2.0 * past_notch + radius)
+        } else {
+            sides
+        }
     };
     if let SolverObject::VariableRadius(vr) = solver {
         let law_ivl = vr.fillet_law_interval();
@@ -560,12 +576,12 @@ fn along_edge_reach(
             if !grows_on {
                 break;
             }
-            let reach = reach_for(radius)?;
-            // both reaches are twice what the side comes back, and the radius more; 0 for none
-            let back = 0.5 * (reach - radius);
+            let (sides, past_notch) = reaches_for(radius)?;
+            // the sides' reaches are twice what the side comes back, and the radius more; 0 for none
+            let back = smos_max(0.5 * (sides - radius), past_notch);
             let needed = back * law_ivl.length() / length;
             if needed <= past {
-                return Ok(reach);
+                return Ok(with_notch(sides, past_notch, radius));
             }
             past = GROWTH * needed;
             let traced = past < run_on;
@@ -574,7 +590,8 @@ fn along_edge_reach(
             }
         }
     }
-    reach_for(whole)
+    let (sides, past_notch) = reaches_for(whole)?;
+    Ok(with_notch(sides, past_notch, whole))
 }
 
 /// `sm_ExtendTraceToItsRails(pFS)` (fork, WR-609/WR-610): sets the solver's trace reach
@@ -701,23 +718,15 @@ pub(crate) fn extend_trace_to_its_rails(
         solver,
         edge_id,
         &curve,
+        edgeuses,
         edge_faces,
         det::tan(angle / 2.0),
         middle,
         radius,
         length,
         run_on,
+        factor * length,
     )?;
-
-    // A notch's end face may lie farther on than the extension factor takes the trace along a
-    // short edge (#25071). One it does reach leaves the trace as it is.
-    let past_notch =
-        reflex_end_reach(k, target, edge_id, edgeuses, radius / det::tan(angle / 2.0))?;
-    let along_reach = if past_notch > factor * length {
-        smos_max(along_reach, 2.0 * past_notch + radius)
-    } else {
-        along_reach
-    };
 
     // Each base surface's parameter directions that run across or along the edge (by the
     // edge's direction on it in 3D proportions), and whether the default reaches.
@@ -1111,7 +1120,18 @@ mod tests {
             Point3::new(40.0, 0.0, 0.0),
             Point3::new(70.0, 10.0, 0.0),
         ];
-        let mut reach_of = |r0: f64, r1: f64| -> f64 {
+        // A notch 10 wide at the foot of the same edge, its tip at the edge's far end: its other
+        // side runs back 4 for every 1 off the edge.
+        let notched = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(40.0, 0.0, 0.0),
+            Point3::new(0.0, -10.0, 0.0),
+            Point3::new(0.0, -30.0, 0.0),
+            Point3::new(80.0, -30.0, 0.0),
+            Point3::new(80.0, 30.0, 0.0),
+            Point3::new(0.0, 30.0, 0.0),
+        ];
+        let mut reach_of = |pts: &[Point3], r0: f64, r1: f64| -> f64 {
             let segs: Vec<Curve> = (0..pts.len())
                 .map(|i| {
                     Curve::from(
@@ -1157,7 +1177,7 @@ mod tests {
         // the radius 3 / 0.85. The reach is twice 3 radii and one more, of that radius or a
         // little over; the run-on's largest radius, 8 at 100 past the end, gives 56.
         let meets = 7.0 * 3.0 / 0.85;
-        let got = reach_of(1.0, 3.0);
+        let got = reach_of(&pts, 1.0, 3.0);
         assert!(
             got >= meets && got < 1.1 * meets,
             "got {got}, meets {meets}"
@@ -1165,8 +1185,21 @@ mod tests {
 
         // 1 to 15 grows 0.35 a unit, faster than the side comes back (3 * 0.35 > 1): the rail
         // never meets it, and the run-on's largest radius, 15 + 0.35 * 100 = 50, stays.
-        let got = reach_of(1.0, 15.0);
+        let got = reach_of(&pts, 1.0, 15.0);
         assert!((got - 350.0).abs() < 1e-6, "got {got}, want 350");
+
+        // Beside the notch the rail of a round of radius `r` meets the other side `4 r` past the
+        // tip: with 1 to 5, growing 0.1 a unit, 20 / 0.6 = 33.3 past it, more than the 20 the trace
+        // runs on by itself, at the radius 5 / 0.6. The reach is twice 4 radii and one more; the
+        // run-on's largest radius, 15, gives 135.
+        let meets = 9.0 * 5.0 / 0.6;
+        let got = reach_of(&notched, 1.0, 5.0);
+        assert!(
+            got >= meets && got < 1.1 * meets,
+            "got {got}, meets {meets}"
+        );
+        // 1 to 2 meets it 8 / 0.9 past the tip, which the trace reaches by itself.
+        assert_eq!(reach_of(&notched, 1.0, 2.0), 0.0);
     }
 
     #[test]
