@@ -1134,6 +1134,21 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
             assert!(parsed.is_err(), "default_height {hostile} is refused");
         }
     }
+    let mut form_manifest = valid.clone();
+    for kind in ["text", "number", "length", "angle"] {
+        form_manifest["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({
+            "form": {"bind": "/filter", "fields": [{"key": "q", "label": "Filter", "kind": kind, "choices": [], "on_change": "make", "commit_only": true}]}
+        });
+        let parsed = parse(&form_manifest).unwrap().runtime.unwrap().ui.unwrap();
+        let ui::Widget::Form(form) = &parsed.panels[0].layout.nodes[0].widget else { panic!("expected form") };
+        assert!(form.fields[0].commit_only, "commit_only accepted for {kind}");
+    }
+    for kind in ["toggle", "choice", "selection"] {
+        form_manifest["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({
+            "form": {"bind": "/filter", "fields": [{"key": "q", "label": "Filter", "kind": kind, "choices": ["A"], "on_change": "make", "commit_only": true}]}
+        });
+        assert!(parse(&form_manifest).is_err(), "commit_only refused for {kind}");
+    }
     let mut importing = importer();
     importing["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
     importing["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[]});
