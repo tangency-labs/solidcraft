@@ -685,7 +685,7 @@ pub(crate) fn told_since(s: &Session, before: &Document, was: Option<&ModelState
                 told.push(format!("{} is kept without beads there, as {} is not in the design now.", weld.name(), gone.join(", ")));
             }
         }
-        let more = before.weld_parts.contains_key(comp) && count(&s.doc, *comp) > count(before, *comp);
+        let more = before.weld_parts.contains_key(comp) && kept_count(&s.doc, *comp) > kept_count(before, *comp);
         if !(more && record.weld.is_some_and(there)) {
             continue;
         }
