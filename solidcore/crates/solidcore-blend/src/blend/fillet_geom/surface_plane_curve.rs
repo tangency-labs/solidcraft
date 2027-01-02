@@ -46,7 +46,10 @@
 //! the span, and its middle put back on the plane lies outside the span: every pass split the
 //! same spans again until the passes ran out. A span with no such point is left as it is; a pass
 //! that splits no span while one still misses ends the fit as one past its cap
-//! ([`BlendFailure::PlaneCurveFitCap`]), as every later pass would repeat it. Not the
+//! ([`BlendFailure::PlaneCurveFitCap`]), as every later pass would repeat it. So does a pass where
+//! such a span comes back as the pass before left it, whatever else was split: it misses in every
+//! later pass too, while the other spans went on to the cap of stations, for minutes (#46597: a rib
+//! 0.001 long where a round's surface nearly touches the end face). Not the
 //! fork's (tangency-labs/solidcore#3441): the plane's frame is read at the point of its domain
 //! nearest uv (0, 0), where the fork read it at (0, 0) itself, and the curve's uv on the plane
 //! is counted from that point. A plane is evaluated with its uv clamped to its domain, so on
@@ -388,7 +391,7 @@ impl Tracer<'_> {
 }
 
 /// One station of the trace.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Station {
     uv: Point2,
     x: Point3,
@@ -595,6 +598,7 @@ pub fn surface_plane_curve(
     let mut st = vec![last];
     let mut h = 0.0625 * start.distance(end);
     for _ in 0..MAX_STATIONS {
+        k.check_cancelled(OP)?;
         if last.x.distance(end) <= 1.5 * h {
             // the last step: onto the end itself; tangent already orients te to last.t,
             // so its dot with last.t cannot be negative (nor can a NaN compare less than 0)
@@ -681,6 +685,8 @@ pub fn surface_plane_curve(
 
     // the Hermite spans, by arc length estimated by the chords, split until their quarter
     // points are on the exact curve
+    // the first span of the pass before that misses with no point to split it at
+    let mut stuck: Option<[Station; 2]> = None;
     for pass in 0..20 {
         // each station's tangent along the one before it (the march's last step takes no
         // turn test; a split station takes the one before it, which may lie across a bend)
@@ -747,14 +753,17 @@ pub fn surface_plane_curve(
         // each span at its quarters against the exact curve there, to a tenth of the tolerance;
         // a span off is split at the crossing's point between its stations
         let mut off: Vec<(usize, Point2)> = Vec::new();
-        // a span that misses with no point to split at stays as it is
-        let mut missed = false;
+        // a span that misses with no point to split at stays as it is: the first one, and whether
+        // the one of the pass before is still there. That one would miss in every later pass too
+        let mut missed: Option<[Station; 2]> = None;
+        let mut repeats = false;
         for (j, ((&sa, &sb), (a, b))) in s
             .iter()
             .zip(s.iter().skip(1))
             .zip(st.iter().zip(st.iter().skip(1)))
             .enumerate()
         {
+            k.check_cancelled(OP)?;
             let mut span_ok = true;
             for q in 1..=3 {
                 let at = sa + 0.25 * f64::from(q) * (sb - sa);
@@ -782,15 +791,18 @@ pub fn surface_plane_curve(
                 }
             }
             if !span_ok {
-                match tr.between_in_domain(a, b, ang_tol, &on_domain)? {
-                    Some(mid_uv) => off.push((j, mid_uv)),
-                    None => missed = true,
+                if let Some(mid_uv) = tr.between_in_domain(a, b, ang_tol, &on_domain)? {
+                    off.push((j, mid_uv));
+                } else {
+                    let span = [*a, *b];
+                    repeats = repeats || stuck == Some(span);
+                    missed = missed.or(Some(span));
                 }
             }
         }
-        if off.is_empty() {
-            if missed {
-                // nothing to split: the next pass would repeat this one exactly
+        if off.is_empty() || repeats {
+            if missed.is_some() {
+                // the next pass would repeat this one, or the span it can't mend
                 return Err(SolidError::blend(
                     OP,
                     BlendFailure::PlaneCurveFitCap {
@@ -805,6 +817,7 @@ pub fn surface_plane_curve(
                 uv_plane,
             });
         }
+        stuck = missed;
         // insert those middles as stations
         if st.len() + off.len() > MAX_STATIONS {
             return Err(SolidError::blend(
@@ -1734,5 +1747,35 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// A curve that is traced can be stopped (tangency-labs/solidcraft#46597): on the parabola of
+    /// [`a_crossing_whose_last_step_turns_past_a_right_angle_ends_on_its_way`] a cancelled kernel
+    /// gives no curve, and one that is not cancelled does.
+    #[test]
+    fn a_traced_crossing_stops_when_it_is_cancelled() {
+        let surf = graph(
+            2,
+            1,
+            [-0.4, 0.4, -0.5, 16.0],
+            &[(1.0, 0, 1), (-100.0, 2, 0)],
+        );
+        let floor = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-50.0, -50.0, 50.0, 50.0),
+        ));
+        let on = |u: f64| Point3::new(u, 100.0 * u * u, 0.0);
+        let traced = |k: &Kernel| {
+            surface_plane_curve(k, &surf, &floor, on(-0.3), on(0.02), None, 1.0e-4, 1.2).map(|_| ())
+        };
+        let mut k = Kernel::new(&KernelOptions::default());
+        traced(&k).unwrap();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        assert!(matches!(traced(&k), Err(SolidError::Cancelled { .. })));
     }
 }

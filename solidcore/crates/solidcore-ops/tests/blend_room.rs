@@ -8330,3 +8330,92 @@ fn a_corner_keeps_its_ball_when_a_round_runs_past_a_narrow_wall_at_its_other_end
         );
     }
 }
+
+/// SolidCraft #46597: an oval post, 12.1 by 10 and 26 high with 0.5 degrees of draft, cut from the side
+/// by a profile that follows its outline to 3 decimals and rounds its top. At the end of a round on the
+/// edge over the top, the round's surface nearly touches the cut's face, and the rib between them is
+/// about 0.001 long. Tracing that rib split its spans up to the cap of 100,000, for many minutes, though
+/// one of them could never fit. Whether the round builds is not the point here: it answers, in a bounded
+/// number of steps (each span that is checked polls the cancel token once).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own part, not ops computing geometry
+fn a_round_whose_end_nearly_touches_a_face_answers_in_few_polls() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let (a, b) = (12.1, 10.0);
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let oval = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [a, 0.0, 0.0, 1.0],
+            [a, b, 0.0, w],
+            [0.0, b, 0.0, 1.0],
+            [-a, b, 0.0, w],
+            [-a, 0.0, 0.0, 1.0],
+            [-a, -b, 0.0, w],
+            [0.0, -b, 0.0, 1.0],
+            [a, -b, 0.0, w],
+            [a, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+    };
+    let up = [0.0, 0.0, 1.0];
+    let post = extrude(&[oval], up, 26.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let (_, order) = post.to_record().unwrap();
+    let side = pick::faces(&post, &[[a, 0.0, 13.0]], 0.1).unwrap().unwrap();
+    let down = [0.0, 0.0, -1.0];
+    let lean = 0.5_f64.to_radians();
+    draft(&post, &order, &side, [0.0; 3], up, down, lean).unwrap();
+
+    // the profile on x = -50, as (y, z): a square round the post, and its outline to 3 decimals
+    let at = |(y, z): (f64, f64)| [-50.0, y, z];
+    let loop_of = |p: &[(f64, f64)]| -> Vec<Curve> {
+        p.iter()
+            .zip(p.iter().cycle().skip(1))
+            .map(|(&s, &e)| Curve::Line {
+                start: at(s),
+                end: at(e),
+            })
+            .collect()
+    };
+    let mut profile = loop_of(&[(-60.0, -60.0), (60.0, -60.0), (60.0, 60.0), (-60.0, 60.0)]);
+    // about -x, from the left end of the top's arc to its right end
+    let (y, below) = (10.13, 0.088_f64);
+    let angle = det::atan(below / y);
+    profile.push(Curve::Arc {
+        center: at((0.0, 15.0)),
+        axis: [-1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: det::sqrt(y * y + below * below),
+        start: -std::f64::consts::PI - angle,
+        end: angle,
+    });
+    let open = [(y, 14.912), (9.956, -5.0), (-9.956, -5.0), (-y, 14.912)];
+    profile.extend(loop_of(&open).into_iter().take(3));
+    let along = [1.0, 0.0, 0.0];
+    let cut = extrude(&profile, along, 100.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let post = boolean(post, cut, BooleanOp::Subtract).unwrap().unwrap();
+
+    // the edge over the top, on either side of its middle
+    let near = [-8.3417, 8.3417].map(|y| [7.0422, y, 20.748]);
+    let top = pick::edges(&post, &near, 0.01).unwrap().unwrap();
+    // 88,334 and 30,677 polls when this was written
+    for r in [0.75, 1.0] {
+        let few = cancel::CancelToken::after_polls(200_000);
+        let made = cancel::within(&few, || {
+            blend(
+                &post.copy().unwrap(),
+                Blend::Round,
+                &top,
+                &[r, r],
+                &[],
+                Corners::Filled,
+            )
+        });
+        assert!(
+            !matches!(made, Err(Error::Cancelled)),
+            "r {r}: no answer in 200,000 polls"
+        );
+    }
+}
