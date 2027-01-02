@@ -825,6 +825,10 @@ fn into_planned_walls(
     let Some((columns, spheres, picked, mids, order, closed, ends, expect)) = planned else {
         return Ok(None);
     };
+    // where one of those sets alone is refused, all the edges are tried in the order below for the
+    // refusal that gives, which may name an edge: no body built so is taken, as a wall may have
+    // given back what another edge's blend took off
+    let mut for_refusal_only = false;
     if let Some(sets) = apart {
         let sets: Vec<Vec<usize>> = sets
             .iter()
@@ -833,18 +837,20 @@ fn into_planned_walls(
         let made = crate::attempts::run_opt("ops.blend.sets_apart", || {
             super::taken_whole::sets_apart(snapshot, copied_order, kind, &sets, size, options)
         })?;
-        let Some((out, made)) = made else {
-            return Ok(None);
-        };
-        return if body.take_from_unchanged(&out, seen) {
-            Ok(Some(IntoWalls::Made(made)))
-        } else {
-            Err(Error::ChangedMeanwhile)
-        };
+        if let Some((out, made)) = made {
+            return if body.take_from_unchanged(&out, seen) {
+                Ok(Some(IntoWalls::Made(made)))
+            } else {
+                Err(Error::ChangedMeanwhile)
+            };
+        }
+        for_refusal_only = true;
     }
     let ends = ends.as_deref();
     let take = |out: &Body, made: Vec<usize>| {
-        if body.take_from_unchanged(out, seen) {
+        if for_refusal_only {
+            Ok(None)
+        } else if body.take_from_unchanged(out, seen) {
             Ok(Some(IntoWalls::Made(made)))
         } else {
             Err(Error::ChangedMeanwhile)
