@@ -1130,7 +1130,6 @@ fn layer_of(
     }
     Ok(Layer {
         curves,
-        fields,
         ts,
         gaps,
         degree,
@@ -1139,6 +1138,7 @@ fn layer_of(
         rows,
         steps,
         maps,
+        fields,
     })
 }
 
