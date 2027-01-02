@@ -23,8 +23,10 @@ pub(super) struct Seen {
     /// 1.0 for the part that faces up, -1.0 for the part that faces down. A box has no facing
     /// of its own and keeps the side it was asked for.
     pub(super) side: f64,
-    /// The surface, its directions made of length one.
+    /// The surface, its directions made of length one. For a piece, the plane it lies in.
     pub(super) shape: Shape,
+    /// It is one of the many pieces of a curved face.
+    pub(super) piece: bool,
     pub(super) edges: Vec<Edge>,
     /// How high the two ends of each edge lie; none for a box.
     pub(super) rises: Vec<[f64; 2]>,
@@ -60,7 +62,21 @@ impl Seen {
             let edges = patch.rings.iter().flat_map(|ring| around(ring));
             edges.map(|(a, b)| [*a, *b]).collect()
         };
+        if let Shape::Piece { normal, faces } = shape {
+            // Its corners all lie in its plane, so any of them names it.
+            let on = patch.rings.iter().flatten().next().ok_or(Unusable)?;
+            let faces = faces.normalized().ok_or(Unusable)?.dot(view.up) * side;
+            let normal = normal.normalized().ok_or(Unusable)?;
+            // Edge on to the view it is a line there, and has no height.
+            if faces <= EPS || normal.dot(view.up).abs() <= EPS {
+                return Ok(None);
+            }
+            shape = Shape::Plane { normal, on: *on };
+        }
+        let piece = matches!(patch.shape, Shape::Piece { .. });
         let outline: Vec<[Vec3; 2]> = match &mut shape {
+            // Its own normals say which way it faces, not the plane.
+            Shape::Plane { .. } if piece => edges_as_given(),
             Shape::Plane { normal, .. } => {
                 *normal = normal.normalized().ok_or(Unusable)?;
                 if normal.dot(view.up) * side <= EPS {
@@ -89,7 +105,7 @@ impl Seen {
                 let Some(part) = part else { return Ok(None) };
                 part
             }
-            Shape::Box => edges_as_given(),
+            Shape::Piece { .. } | Shape::Box => edges_as_given(),
         };
         let see = |p: Vec3| [p.dot(view.x), p.dot(view.y)];
         let (edges, rises): (Vec<Edge>, Vec<[f64; 2]>) = if matches!(shape, Shape::Box) {
@@ -124,13 +140,14 @@ impl Seen {
             }
             // A round face can bulge past its outline, by less than its radius.
             Shape::Cylinder { radius, .. } => (low, high) = (low - radius, high + radius),
-            Shape::Box => {}
+            Shape::Piece { .. } | Shape::Box => {}
         }
         Ok((!edges.is_empty()).then_some(Seen {
             face: patch.face,
             solid: patch.solid,
             side,
             shape,
+            piece,
             edges,
             rises,
             min,
@@ -163,7 +180,8 @@ impl Seen {
                 let root = det::sqrt((a * (radius * radius - nearest.len2())).max(0.0));
                 (root * outward * self.side - b) / a
             }
-            Shape::Box => {
+            // A piece is kept as its plane, so this is a box.
+            Shape::Piece { .. } | Shape::Box => {
                 if self.side > 0.0 {
                     self.high
                 } else {

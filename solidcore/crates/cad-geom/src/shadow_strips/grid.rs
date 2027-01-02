@@ -31,8 +31,18 @@ pub(super) struct Grid {
 }
 
 impl Grid {
-    /// A grid of `side` cells a side over `rects`.
-    pub(super) fn new(rects: Vec<Rect>, side: usize) -> Grid {
+    /// A grid of `side` cells a side over `rects`. To list a rectangle in a cell counts as `step`
+    /// steps.
+    ///
+    /// # Errors
+    ///
+    /// [`Halt`] when the poll says so.
+    pub(super) fn new(
+        rects: Vec<Rect>,
+        side: usize,
+        step: u32,
+        poll: &mut Poll<'_>,
+    ) -> Result<Grid, Halt> {
         let side = side.max(1);
         let mut low = [f64::INFINITY; 2];
         let mut high = [f64::NEG_INFINITY; 2];
@@ -57,10 +67,13 @@ impl Grid {
         };
         for (i, rect) in rects.iter().enumerate() {
             let [columns, rows] = grid.span(rect);
-            if count(columns, rows) > MOST_CELLS {
+            let listed = count(columns, rows);
+            if listed > MOST_CELLS {
+                poll.tick(step)?;
                 grid.wide.push(i);
                 continue;
             }
+            poll.tick(step.saturating_mul(u32::try_from(listed).unwrap_or(u32::MAX)))?;
             for row in rows.0..=rows.1 {
                 for column in columns.0..=columns.1 {
                     if let Some(cell) = grid.cells.get_mut(row * side + column) {
@@ -70,7 +83,7 @@ impl Grid {
             }
         }
         grid.rects = rects;
-        grid
+        Ok(grid)
     }
 
     /// The first and last column, and the first and last row, a rectangle reaches.
@@ -141,6 +154,11 @@ mod tests {
     use super::super::Poll;
     use super::{Grid, MOST_CELLS, Rect};
 
+    fn grid(rects: Vec<Rect>, side: usize) -> Grid {
+        let stopped = || false;
+        Grid::new(rects, side, 1, &mut Poll::new(&stopped, None)).unwrap()
+    }
+
     fn near(grid: &Grid, query: Rect) -> Vec<usize> {
         let stopped = || false;
         grid.near(&query, &mut Poll::new(&stopped, None)).unwrap()
@@ -161,8 +179,8 @@ mod tests {
     #[test]
     fn it_finds_what_a_look_at_every_rectangle_finds() {
         let rects = scattered(300);
-        let one = Grid::new(rects.clone(), 1);
-        let fine = Grid::new(rects.clone(), 40);
+        let one = grid(rects.clone(), 1);
+        let fine = grid(rects.clone(), 40);
         let mut queries = rects;
         queries.push([[-500.0, -500.0], [500.0, 500.0]]);
         queries.push([[-9.0, -9.0], [-8.0, -8.0]]);
@@ -185,20 +203,20 @@ mod tests {
     #[test]
     fn rectangles_over_the_whole_picture_are_listed_once() {
         let rects = vec![[[0.0, 0.0], [10.0, 10.0]]; 1000];
-        let grid = Grid::new(rects, 32);
-        assert_eq!(grid.wide.len(), 1000);
-        assert!(grid.cells.iter().all(Vec::is_empty));
-        assert_eq!(near(&grid, [[1.0, 1.0], [2.0, 2.0]]).len(), 1000);
+        let listed = grid(rects, 32);
+        assert_eq!(listed.wide.len(), 1000);
+        assert!(listed.cells.iter().all(Vec::is_empty));
+        assert_eq!(near(&listed, [[1.0, 1.0], [2.0, 2.0]]).len(), 1000);
 
-        let grid = Grid::new(scattered(300), 40);
-        let listed: usize = grid.cells.iter().map(Vec::len).sum();
+        let listed = grid(scattered(300), 40);
+        let listed: usize = listed.cells.iter().map(Vec::len).sum();
         assert!(listed <= MOST_CELLS * 300);
     }
 
     #[test]
     fn no_rectangles_and_one_point_are_no_trouble() {
-        assert!(near(&Grid::new(Vec::new(), 8), [[0.0, 0.0], [1.0, 1.0]]).is_empty());
+        assert!(near(&grid(Vec::new(), 8), [[0.0, 0.0], [1.0, 1.0]]).is_empty());
         let point = [[2.0, 2.0], [2.0, 2.0]];
-        assert_eq!(near(&Grid::new(vec![point], 0), point), [0]);
+        assert_eq!(near(&grid(vec![point], 0), point), [0]);
     }
 }

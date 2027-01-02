@@ -51,6 +51,14 @@ fn tilted() -> Session {
     s
 }
 
+/// A box of 40 × 40 × 20 with a ball of radius 10 cut out of its middle, open at the top.
+fn round_cavity() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [20, 20, 14], "operation": "cut"}));
+    s
+}
+
 /// A box with a closed hollow in it.
 fn hollow() -> Session {
     let mut s = plain();
@@ -96,9 +104,32 @@ fn a_tilted_hole_is_partly_undercut() {
     assert!(hole["error_estimate_mm2"].as_f64().is_some_and(|e| e > 0.0), "{r}");
 }
 
+/// The mouth has radius 8, at 6 over the ball's middle. Stuck are the zone of the ball from its middle
+/// up to the mouth, 2π × 10 × 6 = 376.99, and as seen from above what lies under it: of the lower half, 2π × 10²,
+/// the part outside the mouth, which is the zone from 6 under the middle up to it, as large again.
+#[test]
+fn a_round_cavity_is_stuck_beside_its_mouth() {
+    let r = check(&mut round_cavity(), json!({}));
+    // The ball is cut from its lowest point to the mouth, 126.87°, in rows that turn by 10° at most: 16 of
+    // 7.93°. It turns over within the row from 2.78° under its middle to 5.15° above, H = 1.382 high, which
+    // begins h = 0.485 under it. Its flat piece meets the middle h (H - h) / 2R inside the ball, so of the
+    // next row that much less h² / 2R finds nothing across from it. That row leans (2h + H) / 2R, so it loses
+    // a height of h (H - 2h) / (2h + H) = 0.0852, or 0.0852 × 2π × 10 = 5.35.
+    // What the mouth leaves free of the lower half ends 36.87° under the middle, in the row from 42.43° to
+    // 34.50°. There, 5.56° and 2.37° from its ends, the piece lies 10 / 2 × 0.0970 × 0.0414 = 0.0201 beside
+    // the ball, on a slope where that is 0.0201 / 0.6 of height: 2.10 more.
+    // A cover up to 0.002 wide doesn't count, along both lines, 2π × 10 and 2π × 8: 0.23.
+    let stuck = r["areas_mm2"]["undercut"].as_f64().unwrap_or_default();
+    assert!((753.98 - 7.68..=753.98 + 1.0).contains(&stuck), "{r}");
+    assert_eq!((r["complete"].clone(), r["clear"].clone()), (json!(true), json!(false)), "{r}");
+    let entry = &r["undercuts"][0];
+    assert_eq!((entry["approximate"].clone(), entry["blocked_by"].clone()), (json!(true), json!([entry["face"]])), "{r}");
+    assert_eq!(entry["error_estimate_mm2"], Value::Null, "{r}");
+}
+
 #[test]
 fn at_is_a_point_on_the_undercut_face() {
-    for mut s in [block(), tilted()] {
+    for mut s in [block(), tilted(), round_cavity()] {
         let r = check(&mut s, json!({}));
         let entry = r["undercuts"][0].clone();
         let at: [f64; 3] = serde_json::from_value(entry["at"].clone()).unwrap_or_else(|e| panic!("{e}: {r}"));
@@ -215,13 +246,53 @@ fn a_stopped_command_leaves_the_design_alone() {
 }
 
 #[test]
-fn a_curved_part_is_never_clear() {
+fn a_ball_is_clear() {
     let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"radius": 8, "center": [0, 0, 0], "body_name": "Ball"}));
     let r = check(&mut s, json!({}));
-    assert_eq!((r["complete"].clone(), r["clear"].clone()), (json!(false), json!(false)), "{r}");
-    assert_eq!(r["unchecked"][0]["reason"], json!("curved_face"), "{r}");
-    near(&r["unchecked"][0]["area_mm2"], 804.25, 0.3);
+    assert_eq!((r["complete"].clone(), r["clear"].clone()), (json!(true), json!(true)), "{r}");
+    // 2π × 8² each way.
+    near(&r["areas_mm2"]["side_a"], 402.12, 4.02);
+    near(&r["areas_mm2"]["side_b"], 402.12, 4.02);
+    assert_eq!(r["areas_mm2"]["approximate"], json!(true), "{r}");
+    assert_eq!(r["free_tolerance_mm"], json!(0.004), "{r}");
+    let coarser = r["coarser_faces"].as_array().cloned().unwrap_or_default();
+    let [ball] = &coarser[..] else { panic!("{r}") };
+    assert_eq!(ball["face"], json!(0), "{r}");
+    near(&ball["free_tolerance_mm"], 0.2, 1e-9);
+}
+
+/// A ball of radius 10 with a post of radius 1 out of its top, and a cap of radius 2 on that.
+#[test]
+fn a_tiny_undercut_on_a_ball_is_a_possible_one() {
+    let mut s = crate::session();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 5], "axis": "Z", "radius": 1, "height": 10.5, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 15], "axis": "Z", "radius": 2, "height": 1, "operation": "join"}));
+    let r = check(&mut s, json!({}));
+    let list = |r: &Value, key: &str| r[key].as_array().cloned().unwrap_or_default();
+    // Of the ball the zone between the radii 1 and 2 is under the cap: 2π × 10 (√99 - √96) = 9.545, which
+    // is 0.76% of it.
+    let [ball] = &list(&r, "possible_undercuts")[..] else { panic!("{r}") };
+    near(&ball["area_mm2"], 9.545, 0.1);
+    assert!(ball["face_area_mm2"].as_f64().is_some_and(|a| a > 1200.0) && ball["error_estimate_mm2"].is_null(), "{r}");
+    // Stuck for sure are the cap's underside, π (2² - 1²), and the post, 2π × (15 - √99) = 31.73.
+    let stuck = list(&r, "undercuts");
+    assert!(stuck.len() == 2 && stuck.iter().all(|f| f["face"] != ball["face"]), "{r}");
+    near(&r["areas_mm2"]["undercut"], 41.16, 0.41);
+    assert_eq!((r["complete"].clone(), r["clear"].clone()), (json!(true), json!(false)), "{r}");
+
+    // One step short of all, the limit ends the work on the errors: what was found stays.
+    let steps = r["steps"].as_u64().unwrap_or_default();
+    let short = check(&mut s, json!({"max_steps": steps - 1}));
+    assert_eq!(
+        (short["limit_reached"].clone(), short["complete"].clone(), short["clear"].clone()),
+        (json!(true), json!(false), json!(false)),
+        "{short}"
+    );
+    assert_eq!((short["unchecked"].clone(), short["areas_mm2"].clone()), (json!([]), r["areas_mm2"].clone()), "{short}");
+    let found = [list(&short, "undercuts"), list(&short, "possible_undercuts")].concat();
+    assert!(found.len() == 3 && found.iter().all(|f| f["approximate"] == json!(false) || f["error_estimate_mm2"].is_null()), "{short}");
 }
 
 #[test]
@@ -241,5 +312,6 @@ fn the_totals_say_when_they_are_approximate() {
 
 #[test]
 fn the_reply_says_how_fine_free_is() {
-    assert_eq!(check(&mut block(), json!({}))["free_tolerance_mm"], json!(0.004));
+    let r = check(&mut block(), json!({}));
+    assert_eq!((r["free_tolerance_mm"].clone(), r["coarser_faces"].clone()), (json!(0.004), json!([])), "{r}");
 }

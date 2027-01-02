@@ -12,9 +12,13 @@
 //! comparison each. No grid of samples, so nothing is too narrow to be found. A wall is walked
 //! from end to end just off its surface instead.
 //!
+//! Planes and cylinders are measured as they are. [`triangles`] and [`patches`] turn any other
+//! surface into flat pieces first.
+//!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
 mod grid;
+mod pieces;
 mod seen;
 mod strips;
 mod walls;
@@ -25,9 +29,10 @@ use std::ops::Range;
 use cad_values::Vec3;
 
 use self::grid::{Grid, Rect};
+pub use self::pieces::{Corner, Reading, Triangle, Trimmed, patches, triangles};
 use self::seen::Seen;
 use self::strips::{Covered, covered};
-use self::walls::{footprint, is_wall, stuck};
+use self::walls::{footprint, is_wall, side_of, stuck};
 use crate::vec_geom::{EPS, Vec3Geom as _, line_point_distance};
 
 /// The steps between two questions whether to stop.
@@ -96,6 +101,14 @@ pub enum Shape {
         /// where it points towards it (a hole).
         outward: f64,
     },
+    /// A flat piece of a curved face, all its corners in one plane.
+    Piece {
+        /// The normal of the piece itself, out of the material.
+        normal: Vec3,
+        /// The side the curved face's own normals are on. Where the face turns over, the piece
+        /// itself may lean the other way.
+        faces: Vec3,
+    },
     /// A face that could not be read: only its bounds are known.
     Box,
 }
@@ -132,6 +145,7 @@ impl Patch {
                 radius,
                 outward,
             } => finite(origin) && finite(axis) && radius.is_finite() && outward.is_finite(),
+            Shape::Piece { normal, faces } => finite(normal) && finite(faces),
             Shape::Box => true,
         };
         shape && self.error.is_finite() && self.rings.iter().flatten().all(|p| finite(*p))
@@ -143,6 +157,10 @@ impl Patch {
 pub enum Part {
     /// A face read from its surface and outline: it is measured, and covers others.
     Exact(Patch),
+    /// A curved face as the flat pieces that [`patches`] gives. It is measured as one face, and
+    /// its pieces may cover each other. With no piece at all, or one that can't be used, all of
+    /// it is unread.
+    Pieces(Vec<Patch>),
     /// A face that could not be read: it is not measured, and may cover others anywhere in
     /// the box from `low` to `high`. A box that is not finite, or whose `low` lies above its
     /// `high`, stands for one as large as the whole scene.
@@ -186,6 +204,12 @@ pub struct Shaded {
     pub at: Option<Vec3>,
     /// The faces that block some of it, in order.
     pub blocked_by: Vec<usize>,
+    /// The faces near enough to be asked whether they cover it, in order, itself among them where
+    /// it may cover itself. Without these it would measure the same.
+    pub near: Vec<usize>,
+    /// The largest [`Patch::error`] among the face itself and those near enough to be asked
+    /// whether they cover it: what is narrower than a few times this may be missed.
+    pub error: f64,
 }
 
 /// What became of one part.
@@ -236,7 +260,12 @@ pub fn shade(
     tol: &Tolerances,
     poll: &mut Poll<'_>,
 ) -> Result<Shades, Halt> {
-    let cells = parts.len().isqrt().clamp(1, MOST_CELLS_A_SIDE);
+    let patches = parts.iter().map(|part| match part {
+        Part::Pieces(pieces) => pieces.len(),
+        Part::Exact(_) | Part::Unread { .. } => 1,
+    });
+    let patches = patches.fold(0_usize, usize::saturating_add);
+    let cells = patches.isqrt().clamp(1, MOST_CELLS_A_SIDE);
     shade_on(parts, up, tol, poll, cells)
 }
 
@@ -248,10 +277,7 @@ fn shade_on(
     poll: &mut Poll<'_>,
     cells: usize,
 ) -> Result<Shades, Halt> {
-    let usable = [tol.angle, tol.height, tol.overlap]
-        .iter()
-        .all(|t| t.is_finite());
-    let Some(view) = View::along(up).filter(|view| usable && view.is_finite()) else {
+    let Some(view) = View::along(up).filter(|view| tol.is_finite() && view.is_finite()) else {
         return Ok(Shades {
             parts: vec![Shade::Unread; parts.len()],
             spent: false,
@@ -260,78 +286,50 @@ fn shade_on(
 
     // Every patch by itself, so that no face is judged against a shadow that later proves
     // wrong.
-    let mut alone: Vec<Alone<'_>> = Vec::with_capacity(parts.len());
+    let mut alone: OfParts<Alone<'_>> = Vec::with_capacity(parts.len());
     for part in parts {
-        let found = match part {
-            Part::Exact(patch) => Alone::of(patch, &view, tol, poll),
-            Part::Unread { .. } => poll.tick(1).map(|()| Alone::Unread),
-        };
-        match found {
+        match read_alone(part, &view, tol, poll) {
             Ok(found) => alone.push(found),
             Err(Halt::Stopped) => return Err(Halt::Stopped),
             Err(Halt::Spent) => break,
         }
     }
-    if alone.len() < parts.len() {
-        let parts = parts.iter().enumerate().map(|(i, part)| {
-            let unread =
-                matches!(part, Part::Unread { .. }) || matches!(alone.get(i), Some(Alone::Unread));
+    let none_judged: Vec<Shade> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let unread = matches!(part, Part::Unread { .. }) || matches!(alone.get(i), Some(None));
             if unread {
                 Shade::Unread
             } else {
                 Shade::NotReached
             }
-        });
-        return Ok(Shades {
-            parts: parts.collect(),
-            spent: true,
-        });
+        })
+        .collect();
+    let spent = |parts: Vec<Shade>| Shades { parts, spent: true };
+    if alone.len() < parts.len() {
+        return Ok(spent(none_judged));
     }
 
     let scene = Scene::of(parts);
     let boxes: Vec<Option<Patch>> = parts
         .iter()
         .zip(&alone)
-        .map(|(part, found)| matches!(found, Alone::Unread).then(|| scene.boxed(part)))
+        .map(|(part, found)| found.is_none().then(|| scene.boxed(part)))
         .collect();
-
-    // What may cover anything, and for each part its own regions among them.
-    let mut blockers: Vec<Blocker<'_>> = Vec::new();
-    let mut judged: Vec<Judged<'_>> = Vec::with_capacity(parts.len());
-    for (found, boxed) in alone.into_iter().zip(&boxes) {
-        judged.push(match found {
-            Alone::Wall(wall) => Judged::Wall(wall),
-            Alone::Faces(patch, regions) => {
-                let from = blockers.len();
-                blockers.extend(regions.into_iter().map(|seen| Blocker { patch, seen }));
-                Judged::Faces(from..blockers.len())
-            }
-            Alone::Unread => {
-                // A box that is a line in the picture casts no shadow.
-                if let Some(patch) = boxed
-                    && let Ok(Some(seen)) = Seen::new(patch, &view, 1.0)
-                {
-                    blockers.push(Blocker { patch, seen });
-                }
-                Judged::Unread
-            }
-        });
-    }
-    let rects = blockers.iter().map(Blocker::rect).collect();
-    let scene = Cover {
-        grid: Grid::new(rects, cells),
-        blockers,
-        view,
-        tol: *tol,
+    let (scene, judged) = match Cover::of(alone, &boxes, view, tol, cells, poll) {
+        Ok(ready) => ready,
+        Err(Halt::Stopped) => return Err(Halt::Stopped),
+        Err(Halt::Spent) => return Ok(spent(none_judged)),
     };
 
     let mut spent = false;
     let mut shades = Vec::with_capacity(parts.len());
     for part in &judged {
-        if matches!(part, Judged::Unread) {
+        let Some(part) = part else {
             shades.push(Shade::Unread);
             continue;
-        }
+        };
         if spent {
             shades.push(Shade::NotReached);
             continue;
@@ -352,56 +350,104 @@ fn shade_on(
     })
 }
 
+/// The patches of a part, each read by itself; `None` when the part or one of them can't be used.
+fn read_alone<'a>(
+    part: &'a Part,
+    view: &View,
+    tol: &Tolerances,
+    poll: &mut Poll<'_>,
+) -> Result<Option<Vec<Alone<'a>>>, Halt> {
+    let patches = match part {
+        Part::Exact(patch) => std::slice::from_ref(patch),
+        Part::Pieces(pieces) => pieces.as_slice(),
+        Part::Unread { .. } => &[],
+    };
+    if patches.is_empty() {
+        poll.tick(1)?;
+        return Ok(None);
+    }
+    let mut found = Vec::with_capacity(patches.len());
+    for patch in patches {
+        let Some(one) = Alone::of(patch, view, tol, poll)? else {
+            return Ok(None);
+        };
+        found.push(one);
+    }
+    Ok(Some(found))
+}
+
+/// Of each part its patches as something, in order; `None` for a part that can't be used.
+type OfParts<T> = Vec<Option<Vec<T>>>;
+
 /// A patch as it reads without anything over it.
 enum Alone<'a> {
     Wall(&'a Patch),
+    /// A piece that leans back from the [side](side_of) its face is on: looked at as a wall, but it
+    /// may cover others with the region it has on that side.
+    Leaning(&'a Patch, Seen),
     /// The regions that face up and down, seen along `up`.
     Faces(&'a Patch, Vec<Seen>),
-    /// It can't be used.
-    Unread,
 }
 
 impl<'a> Alone<'a> {
+    /// Whether it is a piece of a curved face.
+    fn is_piece(&self) -> bool {
+        let (Alone::Wall(patch) | Alone::Leaning(patch, _) | Alone::Faces(patch, _)) = self;
+        matches!(patch.shape, Shape::Piece { .. })
+    }
+
+    /// `None` when it can't be used.
     fn of(
         patch: &'a Patch,
         view: &View,
         tol: &Tolerances,
         poll: &mut Poll<'_>,
-    ) -> Result<Alone<'a>, Halt> {
+    ) -> Result<Option<Alone<'a>>, Halt> {
         poll.tick(steps_to_read(patch))?;
         if matches!(patch.shape, Shape::Box) {
-            return Ok(Alone::Unread);
+            return Ok(None);
         }
         if is_wall(&patch.shape, view.up, tol.angle) {
             let found = stuck(patch, view, &[], &[], tol, poll)?;
-            return Ok(if readable(&found) {
-                Alone::Wall(patch)
-            } else {
-                Alone::Unread
+            if !readable(&found) {
+                return Ok(None);
+            }
+            let (Some(side), Shape::Piece { normal, .. }) =
+                (side_of(&patch.shape, view.up, tol.angle), patch.shape)
+            else {
+                return Ok(Some(Alone::Wall(patch)));
+            };
+            // One whose own plane runs along the view is a line in the picture, and one whose face
+            // does covers nothing.
+            let leans = normal
+                .normalized()
+                .is_some_and(|n| n.dot(view.up).abs() > tol.angle);
+            if side == 0.0 || !leans {
+                return Ok(Some(Alone::Wall(patch)));
+            }
+            return Ok(match Seen::new(patch, view, side) {
+                Ok(Some(seen)) => Some(Alone::Leaning(patch, seen)),
+                _ => None,
             });
         }
         let Some(own) = own_view(patch, view) else {
-            return Ok(Alone::Unread);
+            return Ok(None);
         };
         let mut regions = Vec::new();
         for side in [1.0, -1.0] {
             let (Ok(shared), Ok(turned)) =
                 (Seen::new(patch, view, side), Seen::new(patch, &own, side))
             else {
-                return Ok(Alone::Unread);
+                return Ok(None);
             };
             if let Some(region) = turned
                 && !readable(&covered(&region, &[], &own, tol, poll)?)
             {
-                return Ok(Alone::Unread);
+                return Ok(None);
             }
             regions.extend(shared);
         }
-        Ok(if regions.is_empty() {
-            Alone::Unread
-        } else {
-            Alone::Faces(patch, regions)
-        })
+        Ok((!regions.is_empty()).then_some(Alone::Faces(patch, regions)))
     }
 }
 
@@ -417,7 +463,7 @@ fn readable(found: &Covered) -> bool {
 fn own_view(patch: &Patch, shared: &View) -> Option<View> {
     match patch.shape {
         Shape::Cylinder { axis, .. } => View::across(shared.up, axis.normalized()?),
-        Shape::Plane { .. } | Shape::Box => Some(*shared),
+        Shape::Plane { .. } | Shape::Piece { .. } | Shape::Box => Some(*shared),
     }
 }
 
@@ -441,12 +487,11 @@ impl Blocker<'_> {
     }
 }
 
-/// A part as it is to be judged.
+/// A patch of a part as it is to be judged.
 enum Judged<'a> {
     Wall(&'a Patch),
     /// The places of its regions among the blockers.
     Faces(Range<usize>),
-    Unread,
 }
 
 /// Everything that may cover a face, and how it is looked at.
@@ -457,15 +502,76 @@ struct Cover<'a> {
     tol: Tolerances,
 }
 
-impl Cover<'_> {
-    /// `None` when the part turns out not to be usable.
-    fn judge(&self, part: &Judged<'_>, poll: &mut Poll<'_>) -> Result<Option<Shaded>, Halt> {
-        poll.tick(1)?;
-        match part {
-            Judged::Wall(wall) => self.wall(wall, poll),
-            Judged::Faces(own) => self.faces(own.clone(), poll),
-            Judged::Unread => Ok(None),
+impl<'a> Cover<'a> {
+    /// What may cover anything, on a grid of `cells` a side, and each part as it is to be judged:
+    /// `None` for one that `boxes` holds a box for. Where a curved face makes it long, it counts
+    /// its steps.
+    fn of(
+        alone: OfParts<Alone<'a>>,
+        boxes: &'a [Option<Patch>],
+        view: View,
+        tol: &Tolerances,
+        cells: usize,
+        poll: &mut Poll<'_>,
+    ) -> Result<(Cover<'a>, OfParts<Judged<'a>>), Halt> {
+        let mut pieces = alone.iter().flatten().flatten();
+        let step = u32::from(pieces.any(Alone::is_piece));
+        let mut blockers: Vec<Blocker<'a>> = Vec::new();
+        let mut judged = Vec::with_capacity(alone.len());
+        for (found, boxed) in alone.into_iter().zip(boxes) {
+            // A box that is a line in the picture casts no shadow.
+            if let Some(patch) = boxed
+                && let Ok(Some(seen)) = Seen::new(patch, &view, 1.0)
+            {
+                blockers.push(Blocker { patch, seen });
+            }
+            let Some(patches) = found else {
+                judged.push(None);
+                continue;
+            };
+            let mut placed = Vec::with_capacity(patches.len());
+            for one in patches {
+                poll.tick(step)?;
+                placed.push(match one {
+                    Alone::Wall(wall) => Judged::Wall(wall),
+                    Alone::Leaning(patch, seen) => {
+                        blockers.push(Blocker { patch, seen });
+                        Judged::Wall(patch)
+                    }
+                    Alone::Faces(patch, regions) => {
+                        let from = blockers.len();
+                        blockers.extend(regions.into_iter().map(|seen| Blocker { patch, seen }));
+                        Judged::Faces(from..blockers.len())
+                    }
+                });
+            }
+            judged.push(Some(placed));
         }
+        let rects = blockers.iter().map(Blocker::rect).collect();
+        let cover = Cover {
+            grid: Grid::new(rects, cells, step, poll)?,
+            blockers,
+            view,
+            tol: *tol,
+        };
+        Ok((cover, judged))
+    }
+
+    /// The areas of a part, of all its patches together. `None` when one of them turns out not
+    /// to be usable.
+    fn judge(&self, part: &[Judged<'_>], poll: &mut Poll<'_>) -> Result<Option<Shaded>, Halt> {
+        let mut sum = Sum::default();
+        for patch in part {
+            poll.tick(1)?;
+            let read = match patch {
+                Judged::Wall(wall) => self.wall(wall, &mut sum, poll)?,
+                Judged::Faces(own) => self.faces(own.clone(), &mut sum, poll)?,
+            };
+            if !read {
+                return Ok(None);
+            }
+        }
+        Ok(Some(sum.shaded()))
     }
 
     /// The blockers whose rectangle meets `rect`, in the order of the parts.
@@ -477,11 +583,12 @@ impl Cover<'_> {
             .collect())
     }
 
-    fn wall(&self, wall: &Patch, poll: &mut Poll<'_>) -> Result<Option<Shaded>, Halt> {
+    /// Adds a wall to `sum`; `false` when it can't be used.
+    fn wall(&self, wall: &Patch, sum: &mut Sum, poll: &mut Poll<'_>) -> Result<bool, Halt> {
         let Some([min, max]) = footprint(wall, &self.view, &self.tol) else {
-            return Ok(None);
+            return Ok(false);
         };
-        // A box is looked up by the wall's own error.
+        // A blocker is looked up by the wall's own error where that is the larger.
         let by = walls::OFF * wall.error.max(0.0);
         let rect = [[min[0] - by, min[1] - by], [max[0] + by, max[1] + by]];
         let near = self.near(&rect, poll)?;
@@ -492,38 +599,106 @@ impl Cover<'_> {
                 .map(|b| &b.seen)
                 .collect()
         };
-        let found = stuck(wall, &self.view, &over(-1.0), &over(1.0), &self.tol, poll)?;
-        if !readable(&found) {
-            return Ok(None);
+        sum.rough(wall.error, &near);
+        // A piece may stand on edge, or lean back, where the face itself looks up or down: only
+        // what lies on that side covers it.
+        let Some(side) = side_of(&wall.shape, self.view.up, self.tol.angle) else {
+            return Ok(false);
+        };
+        if side == 0.0 {
+            let found = stuck(wall, &self.view, &over(-1.0), &over(1.0), &self.tol, poll)?;
+            if !readable(&found) {
+                return Ok(false);
+            }
+            sum.edge_on += sum.add(found);
+            return Ok(true);
         }
-        let mut sum = Sum::default();
-        sum.edge_on = sum.add(found);
-        Ok(Some(sum.shaded()))
+        let Some(found) = self.one_way(wall, side, &over(-side), &rect, poll)? else {
+            return Ok(false);
+        };
+        let free = sum.add(found);
+        *(if side > 0.0 {
+            &mut sum.up
+        } else {
+            &mut sum.down
+        }) += free;
+        Ok(true)
     }
 
-    fn faces(&self, own: Range<usize>, poll: &mut Poll<'_>) -> Result<Option<Shaded>, Halt> {
-        let mut sum = Sum::default();
+    /// What `ahead` covers of a wall on the way to `side`, 1.0 or -1.0, whatever lies the other
+    /// way. `rect` holds the place in the picture that it is looked up from. `None` when it can't
+    /// be used.
+    fn one_way(
+        &self,
+        wall: &Patch,
+        side: f64,
+        ahead: &[&Seen],
+        rect: &Rect,
+        poll: &mut Poll<'_>,
+    ) -> Result<Option<Covered>, Halt> {
+        // With all of it covered from behind, what is stuck is what is covered ahead.
+        let View { up, x, y } = self.view;
+        let heights = wall.rings.iter().flatten().map(|p| p.dot(up) * side);
+        let height = (heights.fold(f64::INFINITY, f64::min) - 1.0) * side;
+        let [low, high] = *rect;
+        let at = |a: f64, b: f64| x * a + y * b + up * height;
+        let ring = vec![
+            at(low[0] - 1.0, low[1] - 1.0),
+            at(high[0] + 1.0, low[1] - 1.0),
+            at(high[0] + 1.0, high[1] + 1.0),
+            at(low[0] - 1.0, high[1] + 1.0),
+        ];
+        let behind = Patch {
+            face: usize::MAX,
+            shape: Shape::Plane {
+                normal: up * side,
+                on: at(low[0], low[1]),
+            },
+            rings: vec![ring],
+            ..wall.clone()
+        };
+        let Ok(Some(behind)) = Seen::new(&behind, &self.view, side) else {
+            return Ok(None);
+        };
+        let behind = [&behind];
+        let (above, below) = if side > 0.0 {
+            (ahead, behind.as_slice())
+        } else {
+            (behind.as_slice(), ahead)
+        };
+        let mut found = stuck(wall, &self.view, above, below, &self.tol, poll)?;
+        // It is no face of the scene.
+        found.by.remove(&usize::MAX);
+        Ok(readable(&found).then_some(found))
+    }
+
+    /// Adds the regions of a patch to `sum`; `false` when one can't be used.
+    fn faces(&self, own: Range<usize>, sum: &mut Sum, poll: &mut Poll<'_>) -> Result<bool, Halt> {
         for region in self.blockers.get(own).into_iter().flatten() {
             let side = region.seen.side;
-            let height = self.tol.height;
             let near = self.near(&[region.seen.min, region.seen.max], poll)?;
-            let near = near.into_iter().filter(|b| {
-                let may = b.boxed() || b.seen.solid != region.seen.solid || b.seen.side != side;
-                let further = if side > 0.0 {
+            let may = |b: &&Blocker<'_>| {
+                b.boxed() || b.seen.solid != region.seen.solid || b.seen.side != side
+            };
+            let mut near: Vec<&Blocker<'_>> = near.into_iter().filter(may).collect();
+            // Also what is left out next: it may lie its own error further.
+            sum.rough(region.seen.error, &near);
+            near.retain(|b| {
+                let height = self.tol.height_of(&region.seen, &b.seen);
+                if side > 0.0 {
                     b.seen.high > region.seen.low + height
                 } else {
                     b.seen.low < region.seen.high - height
-                };
-                may && further
+                }
             });
 
             let found = if matches!(region.seen.shape, Shape::Cylinder { .. }) {
                 // Seen again across the axis, with what may cover it.
                 let Some(view) = own_view(region.patch, &self.view) else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 let Ok(Some(turned)) = Seen::new(region.patch, &view, side) else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 let mut blockers = Vec::new();
                 for b in near {
@@ -534,17 +709,17 @@ impl Cover<'_> {
                         // No outline on that side in this view: it casts no shadow here.
                         Ok(None) => {}
                         // It may cover the face, and where is not known.
-                        Err(_) => return Ok(None),
+                        Err(_) => return Ok(false),
                     }
                 }
                 let blockers: Vec<&Seen> = blockers.iter().collect();
                 covered(&turned, &blockers, &view, &self.tol, poll)?
             } else {
-                let blockers: Vec<&Seen> = near.map(|b| &b.seen).collect();
+                let blockers: Vec<&Seen> = near.iter().map(|b| &b.seen).collect();
                 covered(&region.seen, &blockers, &self.view, &self.tol, poll)?
             };
             if !readable(&found) {
-                return Ok(None);
+                return Ok(false);
             }
             let free = sum.add(found);
             if side > 0.0 {
@@ -553,11 +728,11 @@ impl Cover<'_> {
                 sum.down += free;
             }
         }
-        Ok(Some(sum.shaded()))
+        Ok(true)
     }
 }
 
-/// The areas of one part, from its sides.
+/// The areas of one part, from its patches and their sides.
 #[derive(Default)]
 struct Sum {
     total: f64,
@@ -570,9 +745,21 @@ struct Sum {
     lean: f64,
     widest: Option<(f64, Vec3)>,
     by: BTreeSet<usize>,
+    near: BTreeSet<usize>,
+    error: f64,
 }
 
 impl Sum {
+    /// Takes in what may cover a patch, and how far off its outline and theirs are.
+    fn rough(&mut self, own: f64, near: &[&Blocker<'_>]) {
+        let errors = near.iter().map(|b| b.seen.error);
+        self.error = errors.fold(self.error.max(own), f64::max);
+        // Those of one face come one after the other.
+        let runs = near.chunk_by(|a, b| a.seen.face == b.seen.face);
+        self.near
+            .extend(runs.filter_map(|run| run.first()).map(|b| b.seen.face));
+    }
+
     /// Adds what covers one side of a face, or a wall, and returns the free area of it.
     fn add(&mut self, found: Covered) -> f64 {
         self.total += found.total;
@@ -602,6 +789,8 @@ impl Sum {
             whole: self.blocked > 0.0 && free + self.unsure <= 1e-9 * self.total,
             at: self.widest.map(|(_, at)| at),
             blocked_by: self.by.into_iter().collect(),
+            near: self.near.into_iter().collect(),
+            error: self.error,
         }
     }
 }
@@ -620,11 +809,13 @@ impl Scene {
         let mut high = [f64::NEG_INFINITY; 3];
         let mut error: f64 = 0.0;
         for part in parts {
-            if let Part::Exact(patch) = part
-                && patch.error.is_finite()
-            {
-                error = error.max(patch.error);
-            }
+            let patches = match part {
+                Part::Exact(patch) => std::slice::from_ref(patch),
+                Part::Pieces(pieces) => pieces.as_slice(),
+                Part::Unread { .. } => &[],
+            };
+            let errors = patches.iter().map(|patch| patch.error);
+            error = errors.filter(|e| e.is_finite()).fold(error, f64::max);
             if let Some([from, to]) = bounds(part) {
                 for ((low, high), (from, to)) in
                     low.iter_mut().zip(&mut high).zip(from.iter().zip(to))
@@ -646,6 +837,10 @@ impl Scene {
     fn boxed(&self, part: &Part) -> Patch {
         let (face, solid) = match part {
             Part::Exact(patch) => (patch.face, patch.solid),
+            // Without a piece its solid isn't known: one of its own, which covers everything.
+            Part::Pieces(pieces) => pieces
+                .first()
+                .map_or((usize::MAX, usize::MAX), |patch| (patch.face, patch.solid)),
             &Part::Unread { face, solid, .. } => (face, solid),
         };
         let [low, high] = bounds(part).unwrap_or_else(|| {
@@ -670,7 +865,7 @@ impl Scene {
 
 /// The least and the greatest coordinates of a part; `None` where they are not known.
 fn bounds(part: &Part) -> Option<[[f64; 3]; 2]> {
-    let patch = match part {
+    let pieces = match part {
         &Part::Unread { low, high, .. } => {
             let known = finite(low)
                 && finite(high)
@@ -679,8 +874,23 @@ fn bounds(part: &Part) -> Option<[[f64; 3]; 2]> {
                 && low.z <= high.z;
             return known.then_some([[low.x, low.y, low.z], [high.x, high.y, high.z]]);
         }
-        Part::Exact(patch) => patch,
+        Part::Exact(patch) => return patch_bounds(patch),
+        Part::Pieces(pieces) => pieces,
     };
+    let mut all = pieces.iter().map(patch_bounds);
+    let first = all.next()??;
+    all.try_fold(first, |[low, high], next| {
+        let [from, to] = next?;
+        let ([x0, y0, z0], [x1, y1, z1]) = (from, to);
+        Some([
+            [low[0].min(x0), low[1].min(y0), low[2].min(z0)],
+            [high[0].max(x1), high[1].max(y1), high[2].max(z1)],
+        ])
+    })
+}
+
+/// [`bounds`] of one patch.
+fn patch_bounds(patch: &Patch) -> Option<[[f64; 3]; 2]> {
     // A loop of fewer than two corners is an outline that was not read.
     if patch.rings.is_empty() || patch.rings.iter().any(|ring| ring.len() < 2) {
         return None;
@@ -689,7 +899,7 @@ fn bounds(part: &Part) -> Option<[[f64; 3]; 2]> {
     // twice its radius.
     let grow = match patch.shape {
         Shape::Cylinder { radius, .. } => 2.0 * radius.abs(),
-        Shape::Plane { .. } | Shape::Box => 0.0,
+        Shape::Plane { .. } | Shape::Piece { .. } | Shape::Box => 0.0,
     };
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
@@ -705,18 +915,27 @@ fn bounds(part: &Part) -> Option<[[f64; 3]; 2]> {
     Some([low, high])
 }
 
-/// A plane's or cylinder's own area inside its outline, whatever the direction it is seen
-/// from; holes count off. `Ok(None)` when the patch can't be used or holds no area.
+/// The own area of a plane, a cylinder or a piece inside its outline, whatever the direction it
+/// is seen from; holes count off. `Ok(None)` when the patch can't be used or holds no area.
 ///
 /// # Errors
 ///
 /// [`Halt`] when the poll says so.
 pub fn outline_area(patch: &Patch, poll: &mut Poll<'_>) -> Result<Option<f64>, Halt> {
     poll.tick(steps_to_read(patch))?;
+    // The side a piece faces says nothing here: it is measured as the plane it lies in.
+    let plane = match (patch.shape, patch.rings.iter().flatten().next()) {
+        (Shape::Piece { normal, .. }, Some(&on)) => Some(Patch {
+            shape: Shape::Plane { normal, on },
+            ..patch.clone()
+        }),
+        _ => None,
+    };
+    let patch = plane.as_ref().unwrap_or(patch);
     let along = match patch.shape {
         Shape::Plane { normal, .. } => normal,
         Shape::Cylinder { axis, .. } => axis,
-        Shape::Box => return Ok(None),
+        Shape::Piece { .. } | Shape::Box => return Ok(None),
     };
     let Some(view) = View::along(along) else {
         return Ok(None);
@@ -725,6 +944,7 @@ pub fn outline_area(patch: &Patch, poll: &mut Poll<'_>) -> Result<Option<f64>, H
     let tol = Tolerances {
         angle: EPS,
         height: 0.0,
+        piece_height: 0.0,
         overlap: 0.0,
         steps: 1,
     };
@@ -747,7 +967,8 @@ fn steps_to_read(patch: &Patch) -> u32 {
 
 /// How far the corners of a plane's or cylinder's outline lie off its surface: the least and
 /// the greatest, positive out of the material. [`outline_area`] can't tell an outline that lies
-/// beside its surface. `None` when there is no corner, or a number that can't be used.
+/// beside its surface. `None` when there is no corner, or a number that can't be used, and for a
+/// piece, whose corners are all there is of its surface.
 #[must_use]
 pub fn outline_offset(patch: &Patch) -> Option<[f64; 2]> {
     if !patch.is_finite() {
@@ -774,7 +995,7 @@ pub fn outline_offset(patch: &Patch) -> Option<[f64; 2]> {
             axis.normalized()?;
             reach(&|p| (line_point_distance(origin, axis, p) - radius) * outward)
         }
-        Shape::Box => return None,
+        Shape::Piece { .. } | Shape::Box => return None,
     };
     (low <= high).then_some([low, high])
 }
@@ -807,10 +1028,35 @@ pub struct Tolerances {
     pub angle: f64,
     /// How much further a face must lie to cover another.
     pub height: f64,
+    /// The same where one of the two is a [`Shape::Piece`]: it lies a little beside the curved
+    /// face it stands for.
+    pub piece_height: f64,
     /// How wide an overlap must be to count.
     pub overlap: f64,
     /// The parts a stretch of wall is divided into where a height over it is no straight line.
     pub steps: usize,
+}
+
+impl Tolerances {
+    fn is_finite(&self) -> bool {
+        [self.angle, self.height, self.piece_height, self.overlap]
+            .iter()
+            .all(|t| t.is_finite())
+    }
+
+    /// How much further one of these must lie to cover the other.
+    fn height_of(&self, a: &Seen, b: &Seen) -> f64 {
+        self.height_if(a.piece || b.piece)
+    }
+
+    /// The height for a pair with or without a piece among them.
+    fn height_if(&self, piece: bool) -> f64 {
+        if piece {
+            self.piece_height
+        } else {
+            self.height
+        }
+    }
 }
 
 /// Why a sum ended early.
@@ -888,7 +1134,7 @@ mod tests {
     use super::walls::tests::{circle, read, shelf, upright_wall, wall};
     use super::{
         Blocker, Cover, Halt, Judged, Part, Patch, Poll, Shade, Shaded, Shades, Shape, Tolerances,
-        View, faces_away, outline_area, outline_offset, shade, shade_on,
+        View, faces_away, outline_area, outline_offset, read_alone, shade, shade_on,
     };
     use crate::det;
     use crate::vec_geom::Vec3Geom as _;
@@ -1675,6 +1921,10 @@ mod tests {
                 ..good
             },
             Tolerances {
+                piece_height: f64::NAN,
+                ..good
+            },
+            Tolerances {
                 overlap: f64::NAN,
                 ..good
             },
@@ -1838,13 +2088,343 @@ mod tests {
         ];
         let rects = blockers.iter().map(Blocker::rect).collect();
         let cover = Cover {
-            grid: Grid::new(rects, 1),
+            grid: Grid::new(rects, 1, 0, &mut Poll::new(&|| false, None)).unwrap(),
             blockers,
             view,
             tol: tolerances(),
         };
         let stopped = || false;
-        let got = cover.judge(&Judged::Faces(0..1), &mut Poll::new(&stopped, None));
+        let got = cover.judge(&[Judged::Faces(0..1)], &mut Poll::new(&stopped, None));
         assert_eq!(got, Ok(None));
+    }
+
+    /// A flat patch as a piece of a curved face, 0.05 beside it, whose own normals are on the
+    /// side `faces`.
+    fn piece(patch: Patch, faces: Vec3) -> Patch {
+        let Shape::Plane { normal, .. } = patch.shape else {
+            panic!("no plane: {patch:?}")
+        };
+        Patch {
+            shape: Shape::Piece { normal, faces },
+            error: 0.05,
+            ..patch
+        }
+    }
+
+    /// The level 10 × 10 from x = `from`, `height` up, as a piece.
+    fn tile(from: f64, height: f64, up: bool) -> Patch {
+        let faces = v(0.0, 0.0, if up { 1.0 } else { -1.0 });
+        piece(rect(height, from, from + 10.0, 0.0, 10.0, up), faces)
+    }
+
+    #[test]
+    fn the_pieces_of_a_face_are_measured_as_one() {
+        // Two pieces side by side, one on edge beside them, and a lid over half of one.
+        let edge = piece(upright_wall(0.0, 10.0, 0.0, 3.0), v(1.0, 0.0, 0.0));
+        let parts = [
+            Part::Pieces(vec![tile(0.0, 0.0, true), tile(10.0, 0.0, true), edge]),
+            exact(1, rect(5.0, 15.0, 20.0, 0.0, 10.0, false)),
+        ];
+        let got = run(&parts, z());
+        areas(&got, 0, [150.0, 0.0, 30.0, 50.0, 0.0], 1e-9);
+        let face = measured(&got, 0);
+        assert_eq!((face.blocked_by.as_slice(), face.whole), (&[1][..], false));
+        assert!(face.at.unwrap().dist(v(17.5, 5.0, 0.0)) < 1e-9);
+        areas(&got, 1, [0.0, 0.0, 0.0, 50.0, 0.0], 1e-9);
+
+        // It is kept as a whole or not at all.
+        let stopped = || false;
+        let mut poll = Poll::new(&stopped, None);
+        let full = shade(&parts, z(), &tolerances(), &mut poll).unwrap();
+        for limit in 0..poll.used() {
+            let mut poll = Poll::new(&stopped, Some(limit));
+            let got = shade(&parts, z(), &tolerances(), &mut poll).unwrap();
+            assert!(got.spent);
+            assert!(got.parts[0] == full.parts[0] || got.parts[0] == Shade::NotReached);
+        }
+    }
+
+    #[test]
+    fn a_face_with_a_piece_that_cannot_be_used_is_unread() {
+        let mut bad = tile(10.0, 10.0, false);
+        bad.shape = Shape::Box;
+        let floor = || exact(1, rect(0.0, 0.0, 40.0, 0.0, 10.0, true));
+        let got = run(
+            &[Part::Pieces(vec![tile(0.0, 10.0, false), bad]), floor()],
+            z(),
+        );
+        assert_eq!(got.parts[0], Shade::Unread);
+        // All of it may lie anywhere in the box around both.
+        areas(&got, 1, [200.0, 0.0, 0.0, 0.0, 200.0], 1e-9);
+
+        // Without any piece nothing is known of it.
+        let got = run(&[Part::Pieces(Vec::new()), floor()], z());
+        assert_eq!(got.parts[0], Shade::Unread);
+        areas(&got, 1, [0.0, 0.0, 0.0, 0.0, 400.0], 1e-9);
+    }
+
+    /// Listing what may cover the faces takes long where there are many pieces, so it counts too:
+    /// one step for a piece, and one at least for its place in the grid.
+    #[test]
+    fn getting_many_pieces_ready_counts() {
+        let small = |i: u32| {
+            let from = 20.0 + 2.0 * f64::from(i);
+            piece(rect(0.0, from, from + 1.0, 0.0, 1.0, true), z())
+        };
+        let parts = [
+            exact(0, rect(0.0, 0.0, 10.0, 0.0, 10.0, true)),
+            Part::Pieces((0..2000).map(small).collect()),
+        ];
+        let (view, running) = (View::along(z()).unwrap(), || false);
+        let mut poll = Poll::new(&running, None);
+        for part in &parts {
+            assert!(
+                read_alone(part, &view, &tolerances(), &mut poll)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let read = poll.used();
+        let first = |limit: u64| {
+            let mut poll = Poll::new(&running, Some(limit));
+            let got = shade(&parts, z(), &tolerances(), &mut poll).unwrap();
+            assert!(got.spent);
+            got.parts
+        };
+        assert_eq!(
+            first(read + 2 * 2000),
+            [Shade::NotReached, Shade::NotReached]
+        );
+        assert!(matches!(first(read + 20 * 2000)[0], Shade::Measured(_)));
+    }
+
+    /// A piece lies a little beside its face, so what is only that much further doesn't cover it.
+    #[test]
+    fn a_piece_is_given_more_height_than_a_flat_face() {
+        let floor = |curved: bool| {
+            if curved {
+                Part::Pieces(vec![tile(0.0, 0.0, true)])
+            } else {
+                exact(0, rect(0.0, 0.0, 10.0, 0.0, 10.0, true))
+            }
+        };
+        for (gap, floor_curved, lid_curved, covers) in [
+            (0.004, false, false, true),
+            (0.004, true, false, false),
+            (0.004, false, true, false),
+            (0.006, true, false, true),
+            (0.006, false, true, true),
+        ] {
+            let lid = if lid_curved {
+                Part::Pieces(vec![tile(0.0, gap, false)])
+            } else {
+                exact(1, rect(gap, 0.0, 10.0, 0.0, 10.0, false))
+            };
+            let got = run(&[floor(floor_curved), lid], z());
+            let want = if covers { 100.0 } else { 0.0 };
+            for i in 0..2 {
+                near(measured(&got, i).blocked, want, 1e-9);
+            }
+        }
+    }
+
+    /// A curved face so close over a flat one that it isn't taken to cover it still makes "free"
+    /// coarser there.
+    #[test]
+    fn a_piece_within_its_height_still_tells_its_error() {
+        let parts = [
+            exact(0, rect(0.0, 0.0, 10.0, 0.0, 10.0, true)),
+            Part::Pieces(vec![tile(0.0, 0.004, false)]),
+        ];
+        let got = run(&parts, z());
+        let floor = measured(&got, 0);
+        assert_eq!((floor.blocked, floor.error), (0.0, 0.05));
+    }
+
+    /// The pieces of a round wall cut its corners: just off one of them is inside the post still.
+    #[test]
+    fn a_wall_in_pieces_is_looked_up_clear_of_its_own_error() {
+        // The face lies 0.04 out of the piece, and so begins what is over and under it.
+        let wall = piece(upright_wall(0.0, 30.0, 10.0, 20.0), v(1.0, 0.0, 0.0));
+        let parts = [
+            Part::Pieces(vec![wall]),
+            exact(1, rect(20.0, 10.04, 40.0, 0.0, 30.0, false)),
+            exact(2, rect(10.0, 10.04, 40.0, 0.0, 30.0, true)),
+        ];
+        areas(&run(&parts, z()), 0, [0.0, 0.0, 0.0, 300.0, 0.0], 1e-9);
+    }
+
+    #[test]
+    fn each_part_tells_the_largest_error_near_it() {
+        let parts = [
+            exact(0, rect(0.0, 0.0, 10.0, 0.0, 10.0, true)),
+            // Over the first, and nowhere near the second.
+            Part::Pieces(vec![Patch {
+                face: 2,
+                ..tile(0.0, 5.0, false)
+            }]),
+            exact(1, rect(0.0, 30.0, 40.0, 0.0, 10.0, true)),
+            // A wall beside the pieces, and one that isn't.
+            exact(3, upright_wall(0.0, 10.0, 0.0, 10.0)),
+            exact(4, upright_wall(20.0, 30.0, 0.0, 10.0)),
+        ];
+        let got = run(&parts, z());
+        let errors: Vec<f64> = (0..5).map(|i| measured(&got, i).error).collect();
+        assert_eq!(errors, [0.05, 0.05, SAG, 0.05, SAG]);
+        // The lid and the wall beside it lie by the pieces; the last wall by the second floor.
+        let near = [0, 1, 3].map(|i| measured(&got, i).near.as_slice());
+        assert_eq!(near, [&[2][..], &[0], &[0, 2]]);
+        assert!([2, 4].iter().all(|&i| !measured(&got, i).near.contains(&2)));
+    }
+
+    /// A piece on edge whose face looks up, under a lid over 4 of its 10 and with nothing below: it
+    /// is covered from the side its face is on, whatever is free the other way.
+    #[test]
+    fn a_piece_on_edge_is_judged_from_the_side_its_face_is_on() {
+        for side in [1.0, -1.0] {
+            let wall = piece(upright_wall(0.0, 10.0, 0.0, 3.0), z() * side);
+            let lid = |to: f64| {
+                let height = if side > 0.0 { 5.0 } else { -2.0 };
+                exact(1, rect(height, 5.0, 20.0, -1.0, to, side < 0.0))
+            };
+            let sides = |free: f64, blocked: f64| {
+                if side > 0.0 {
+                    [free, 0.0, 0.0, blocked, 0.0]
+                } else {
+                    [0.0, free, 0.0, blocked, 0.0]
+                }
+            };
+            for (to, want) in [(11.0, sides(0.0, 30.0)), (4.0, sides(18.0, 12.0))] {
+                let got = run(&[Part::Pieces(vec![wall.clone()]), lid(to)], z());
+                areas(&got, 0, want, 1e-9);
+                assert_eq!(measured(&got, 0).blocked_by, [1]);
+            }
+            // A floor on the other side is behind its face.
+            let height = if side > 0.0 { -2.0 } else { 5.0 };
+            let floor = exact(1, rect(height, 5.0, 20.0, -1.0, 11.0, side > 0.0));
+            let got = run(&[Part::Pieces(vec![wall.clone()]), floor], z());
+            areas(&got, 0, sides(30.0, 0.0), 1e-9);
+        }
+    }
+
+    /// A slender piece that leans by 5e-5 is no wall: its own face looks up, and what lies right
+    /// over it covers it, though that reaches less far out than a wall is looked up.
+    #[test]
+    fn a_steep_piece_is_no_wall() {
+        // 10 long and 100 high, leaning in by 0.005 upwards, under a lid that ends 0.01 beyond.
+        let corners = [
+            v(10.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(9.995, 10.0, 100.0),
+            v(9.995, 0.0, 100.0),
+        ];
+        let steep = piece(flat(v(100.0, 0.0, 0.005), &corners), z());
+        let lid = exact(1, rect(101.0, 0.0, 10.01, -1.0, 11.0, false));
+        let got = run(&[Part::Pieces(vec![steep]), lid], z());
+        areas(&got, 0, [0.0, 0.0, 0.0, 1000.0, 0.0], 1e-3);
+    }
+
+    /// The side of a piece is told by one rule: a face that is level within the angle has none, and
+    /// one without a direction can't be told.
+    #[test]
+    fn a_piece_whose_face_has_no_direction_is_unread() {
+        let lean = v(3.0, 0.0, 1.5);
+        let at = |normal: Vec3, faces: Vec3| {
+            let wall = upright_wall(0.0, 10.0, 0.0, 3.0);
+            let shape = Shape::Piece { normal, faces };
+            run(&[Part::Pieces(vec![Patch { shape, ..wall }])], z())
+        };
+        for normal in [lean, v(1.0, 0.0, 0.0)] {
+            for faces in [v(0.0, 0.0, 0.0), z() * 1e-300] {
+                assert_eq!(at(normal, faces).parts, [Shade::Unread], "{normal:?}");
+            }
+        }
+        for normal in [lean, v(1.0, 0.0, 0.0)] {
+            for (faces, want) in [
+                (v(1.0, 0.0, 0.5e-6), [0.0, 0.0, 30.0]),
+                (v(-1.0, 0.0, 0.0), [0.0, 0.0, 30.0]),
+            ] {
+                let [a, b, c] = want;
+                areas(&at(normal, faces), 0, [a, b, c, 0.0, 0.0], 1e-9);
+            }
+        }
+    }
+
+    /// So far off that its place in the picture is no finite number, a piece has an area still, but
+    /// what lies on the side its face is on can't be told.
+    #[test]
+    fn a_piece_that_cannot_be_looked_up_one_way_is_unread() {
+        let far = v(1.3e308, 1.3e308, 0.0);
+        let out = v(1.0, 1.0, 0.0) * det::sqrt(0.5);
+        let (along, high) = (v(-1.0, 1.0, 0.0) * 1e295, z() * 1e-290);
+        let corners = [far, far + along, far + along + high, far + high];
+        let on = |faces: Vec3| {
+            let wall = piece(flat(out, &corners), faces);
+            run(&[Part::Pieces(vec![wall])], z())
+        };
+        // √2 × 1e295 × 1e-290: a wall that is free both ways, or one that can't be told.
+        let area = 1e5 * det::sqrt(2.0);
+        areas(&on(out), 0, [0.0, 0.0, area, 0.0, 0.0], 0.01 * area);
+        assert_eq!(on(z()).parts, [Shade::Unread]);
+    }
+
+    /// Where a curved face turns over, a piece may lean back from the side its face is on. What
+    /// covers it there covers it, whatever is free the other way.
+    #[test]
+    fn a_piece_that_leans_back_is_judged_from_the_side_its_face_is_on() {
+        // 10 long and 3 high, leaning out by 0.01 upwards, so its own plane faces down.
+        let corners = [
+            v(10.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(10.01, 10.0, 3.0),
+            v(10.01, 0.0, 3.0),
+        ];
+        let leaning = piece(flat(v(3.0, 0.0, -0.01), &corners), z());
+        let lid = |to: f64| exact(1, rect(5.0, 5.0, 20.0, -1.0, to, false));
+        let on = |lid: Part| run(&[Part::Pieces(vec![leaning.clone()]), lid], z());
+        let got = on(lid(4.0));
+        areas(&got, 0, [18.0, 0.0, 0.0, 12.0, 0.0], 1e-9);
+        assert_eq!(measured(&got, 0).blocked_by, [1]);
+        areas(&on(lid(11.0)), 0, [0.0, 0.0, 0.0, 30.0, 0.0], 1e-9);
+        // What is only under it is behind its face.
+        let floor = exact(1, rect(-1.0, 5.0, 20.0, -1.0, 11.0, true));
+        areas(&on(floor), 0, [30.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
+    }
+
+    /// A piece that leans back is looked at as a wall, but in the picture it is no line: it covers
+    /// what lies under it.
+    #[test]
+    fn a_piece_that_leans_back_casts_its_shadow() {
+        let corners = [
+            v(10.5, 0.0, 5.0),
+            v(10.5, 10.0, 5.0),
+            v(10.0, 10.0, 8.0),
+            v(10.0, 0.0, 8.0),
+        ];
+        let leaning = Patch {
+            face: 1,
+            ..piece(flat(v(3.0, 0.0, 0.5), &corners), z() * -1.0)
+        };
+        let parts = [
+            exact(0, rect(0.0, 5.0, 15.0, 0.0, 10.0, true)),
+            Part::Pieces(vec![leaning]),
+        ];
+        let got = run(&parts, z());
+        // 0.5 × 10 of 10 × 10; and the piece, 10 × √(0.5² + 3²) but seen as a wall 3 high, over it.
+        areas(&got, 0, [95.0, 0.0, 0.0, 5.0, 0.0], 1e-9);
+        assert_eq!(measured(&got, 0).blocked_by, [1]);
+        areas(&got, 1, [0.0, 0.0, 0.0, 30.0, 0.0], 1e-9);
+    }
+
+    /// Where a curved face turns over, a piece may stand on edge while its face still looks up.
+    #[test]
+    fn a_free_piece_on_edge_goes_to_the_side_its_face_is_on() {
+        let on = |faces: Vec3| {
+            let wall = piece(upright_wall(0.0, 10.0, 0.0, 3.0), faces);
+            run(&[Part::Pieces(vec![wall])], z())
+        };
+        areas(&on(z()), 0, [30.0, 0.0, 0.0, 0.0, 0.0], 1e-9);
+        areas(&on(z() * -1.0), 0, [0.0, 30.0, 0.0, 0.0, 0.0], 1e-9);
+        areas(&on(v(1.0, 0.0, 0.0)), 0, [0.0, 0.0, 30.0, 0.0, 0.0], 1e-9);
     }
 }

@@ -1,5 +1,6 @@
 //! The area of a region that faces up or down which lies under its blockers, by strips.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use cad_values::Vec3;
@@ -43,6 +44,10 @@ pub(super) struct Covered {
 /// cylindrical region needs the view [`View::across`] its axis. Where a blocker's outline
 /// doesn't close, all it spans counts as `unsure`.
 ///
+/// A cover no wider than `tol.overlap` doesn't count: the outlines of two faces side by side may
+/// overlap by that much. A curved face made of pieces is not held to it piece by piece: see
+/// [`counted`].
+///
 /// # Errors
 ///
 /// [`Halt`] when the poll says so.
@@ -54,7 +59,7 @@ pub(super) fn covered(
     poll: &mut Poll<'_>,
 ) -> Result<Covered, Halt> {
     let mut out = Covered::default();
-    if !(view.is_finite() && tol.height.is_finite() && tol.overlap.is_finite()) {
+    if !(view.is_finite() && tol.is_finite()) {
         out.open = true;
         return Ok(out);
     }
@@ -64,7 +69,7 @@ pub(super) fn covered(
     let mut near: Vec<&Seen> = blockers
         .iter()
         .copied()
-        .filter(|b| may_cover(b, region, tol.height))
+        .filter(|b| may_cover(b, region, tol.height_of(region, b)))
         .collect();
     near.sort_by(|a, b| a.min[0].total_cmp(&b.min[0]));
     let limits = limits(region, &near, poll)?;
@@ -112,7 +117,7 @@ pub(super) fn covered(
                 for (held, shared) in theirs.iter().filter_map(|t| Some((t, piece.overlap(*t)?))) {
                     // Reaching further than the region at all, it may lie over any of it.
                     if *open {
-                        any.push((shared, blocker.face));
+                        any.push(Shared::new(shared, blocker));
                         continue;
                     }
                     if matches!(blocker.shape, Shape::Box) {
@@ -125,25 +130,25 @@ pub(super) fn covered(
                             blocker.low
                         };
                         let nearest = nearest(region, piece, shared, view, tol, strip);
-                        if region.side * end - nearest > tol.height {
-                            any.push((shared, blocker.face));
+                        if region.side * end - nearest > tol.height_of(region, blocker) {
+                            any.push(Shared::new(shared, blocker));
                         }
                         continue;
                     }
                     if reaches_further([region, *blocker], [piece, *held], shared, view, tol, strip)
                     {
-                        any.push((shared, blocker.face));
-                        known.push((shared, blocker.face));
+                        any.push(Shared::new(shared, blocker));
+                        known.push(Shared::new(shared, blocker));
                     }
                 }
             }
             let mut under_known = 0.0;
-            // The width is asked of the joined pieces, or narrow faces side by side would
-            // cover nothing; and on the surface, as a steep face looks thin.
-            let wide =
-                |(joined, _): &(Piece, Vec<usize>)| joined.width() * measure.along() > tol.overlap;
-            for (joined, faces) in union(known).into_iter().filter(wide) {
-                out.by.extend(faces);
+            // The width is asked on the surface, as a steep face looks thin.
+            let least = [tol.overlap, measure.along()];
+            let own = region.piece.then_some(piece);
+            for joined in counted(union(known), least, own) {
+                out.by.extend(joined.faces);
+                let joined = joined.held;
                 let area = measure.area(joined, strip);
                 under_known += area;
                 if out.widest.is_none_or(|(widest, _)| area > widest) {
@@ -153,10 +158,9 @@ pub(super) fn covered(
                     out.widest = Some((area, lifted));
                 }
             }
-            let under_any: f64 = union(any)
-                .into_iter()
-                .filter(wide)
-                .map(|(joined, _)| measure.area(joined, strip))
+            let under_any: f64 = counted(union(any), least, own)
+                .iter()
+                .map(|joined| measure.area(joined.held, strip))
                 .sum();
             out.blocked += under_known;
             out.unsure += (under_any - under_known).max(0.0);
@@ -176,6 +180,7 @@ fn reaches_further(
     tol: &Tolerances,
     strip: Strip,
 ) -> bool {
+    let least = tol.height_of(region, blocker);
     let middle = [strip.middle, shared.middle()];
     let on_surfaces =
         |at: [f64; 2]| region.side * (blocker.height(view, at) - region.height(view, at));
@@ -186,17 +191,17 @@ fn reaches_further(
         // lie the wrong way round.
         return std::iter::once(middle)
             .chain(shared.beside(strip, 0.0))
-            .any(|at| on_surfaces(at) > tol.height);
+            .any(|at| on_surfaces(at) > least);
     }
     let there = region.side
         * (height(blocker, held, view, tol, middle) - height(region, piece, view, tol, middle));
     // A height told by an outline goes with the middle of the strip only.
-    there > tol.height
+    there > least
         || told == [false; 2]
-            && there >= -tol.height
+            && there >= -least
             && shared
                 .beside(strip, 4.0 * region.error.max(blocker.error))
-                .any(|at| on_surfaces(at) > tol.height)
+                .any(|at| on_surfaces(at) > least)
 }
 
 /// Whether two faces are cylinders whose axes run the same way.
@@ -255,7 +260,7 @@ fn nearest(
     };
     match region.shape {
         // Lowest at a corner.
-        Shape::Plane { .. } | Shape::Box => least(
+        Shape::Plane { .. } | Shape::Piece { .. } | Shape::Box => least(
             &mut ends
                 .iter()
                 .flat_map(|&(x, low, high)| [[x, low], [x, high]]),
@@ -316,7 +321,13 @@ fn limits(region: &Seen, near: &[&Seen], poll: &mut Poll<'_>) -> Result<Vec<f64>
             }
         }
         poll.tick(count(all.len()))?;
-        all.sort_by(|a, b| a.0[0][0].total_cmp(&b.0[0][0]));
+        if region.piece || near.iter().any(|b| b.piece) {
+            // Curved faces that repeat along the view have the same lines over each other, as many as
+            // there are faces. They cross any other at the same place.
+            all = without_repeats(all);
+        } else {
+            all.sort_by(|a, b| a.0[0][0].total_cmp(&b.0[0][0]));
+        }
         for (i, &(first, owner)) in all.iter().enumerate() {
             for &(second, other) in all.iter().skip(i + 1) {
                 if second[0][0] > first[1][0] {
@@ -324,7 +335,7 @@ fn limits(region: &Seen, near: &[&Seen], poll: &mut Poll<'_>) -> Result<Vec<f64>
                 }
                 poll.tick(1)?;
                 // An outline does not cross itself.
-                if owner != other
+                if (owner != other || owner == SHARED)
                     && let Some(x) = crossing(first, second).filter(inside)
                 {
                     poll.tick(CROSSING)?;
@@ -337,6 +348,31 @@ fn limits(region: &Seen, near: &[&Seen], poll: &mut Poll<'_>) -> Result<Vec<f64>
     limits.sort_by(f64::total_cmp);
     limits.dedup_by(|a, b| (*a - *b).abs() < SAME_LIMIT);
     Ok(limits)
+}
+
+/// The owner of an edge that several outlines have: none of them, so that it is asked for its
+/// crossings with the edges of each.
+const SHARED: usize = usize::MAX;
+
+/// Each of some edges once, by the x of their lower ends, those of more than one outline as
+/// [`SHARED`]. Two that are shared may have the same owners and no others: to ask for their crossing
+/// then finds no more than a corner that they have in common.
+fn without_repeats(mut edges: Vec<(Edge, usize)>) -> Vec<(Edge, usize)> {
+    let order = |a: &Edge, b: &Edge| {
+        let pairs = a.as_flattened().iter().zip(b.as_flattened());
+        pairs.fold(Ordering::Equal, |so_far, (a, b)| {
+            so_far.then(a.total_cmp(b))
+        })
+    };
+    edges.sort_by(|(a, _), (b, _)| order(a, b));
+    edges.dedup_by(|(next, other), (kept, owner)| {
+        let same = order(next, kept).is_eq();
+        if same && owner != other {
+            *owner = SHARED;
+        }
+        same
+    });
+    edges
 }
 
 /// A number of things looked at, as steps.
@@ -468,23 +504,82 @@ impl Piece {
     }
 }
 
+/// What a blocker covers of a piece of a strip.
+struct Shared {
+    held: Piece,
+    face: usize,
+    /// The blocker is a piece of a curved face.
+    of_curved: bool,
+}
+
+impl Shared {
+    fn new(held: Piece, blocker: &Seen) -> Shared {
+        Shared {
+            held,
+            face: blocker.face,
+            of_curved: blocker.piece,
+        }
+    }
+}
+
+/// What several blockers cover of a piece of a strip without a break.
+struct Joined {
+    held: Piece,
+    faces: Vec<usize>,
+    /// A piece of a curved face is among them.
+    of_curved: bool,
+}
+
 /// The pieces of one strip joined where they overlap or touch, so that nothing counts twice,
 /// each with the faces its parts are of.
-fn union(mut pieces: Vec<(Piece, usize)>) -> Vec<(Piece, Vec<usize>)> {
-    pieces.sort_by(|a, b| a.0.low.middle.total_cmp(&b.0.low.middle));
-    let mut joined: Vec<(Piece, Vec<usize>)> = Vec::new();
-    for (piece, face) in pieces {
+fn union(mut pieces: Vec<Shared>) -> Vec<Joined> {
+    pieces.sort_by(|a, b| a.held.low.middle.total_cmp(&b.held.low.middle));
+    let mut joined: Vec<Joined> = Vec::new();
+    for next in pieces {
         match joined.last_mut() {
-            Some((last, faces)) if piece.low.middle <= last.high.middle + SAME_LIMIT => {
-                if piece.high.middle > last.high.middle {
-                    last.high = piece.high;
+            Some(last) if next.held.low.middle <= last.held.high.middle + SAME_LIMIT => {
+                if next.held.high.middle > last.held.high.middle {
+                    last.held.high = next.held.high;
                 }
-                faces.push(face);
+                last.faces.push(next.face);
+                last.of_curved |= next.of_curved;
             }
-            _ => joined.push((piece, vec![face])),
+            _ => joined.push(Joined {
+                held: next.held,
+                faces: vec![next.face],
+                of_curved: next.of_curved,
+            }),
         }
     }
     joined
+}
+
+/// Of what is joined, that which is wider than `overlap` on the surface, where one unit of y
+/// measures `along`: asked before joining, narrow faces side by side would cover nothing.
+///
+/// Two limits are for whole faces only, as their pieces would lose all there is. In a run with no
+/// gap wider than that, whatever its faces are, those that are pieces of curved faces are asked for
+/// their width together; the gaps themselves stay uncovered. And `own`, the region's piece of the
+/// strip where the region is itself a piece of a curved face, may be narrower: a run that covers it
+/// from side to side counts, all of it.
+fn counted(joined: Vec<Joined>, [overlap, along]: [f64; 2], own: Option<Piece>) -> Vec<Joined> {
+    let wide = |width: f64| width * along > overlap;
+    let near = |a: &Joined, b: &Joined| !wide(b.held.low.middle - a.held.high.middle);
+    let counts = |run: &[Joined]| -> Vec<bool> {
+        let curved = run.iter().filter(|j| j.of_curved);
+        let curved_wide = wide(curved.map(|j| j.held.width()).sum());
+        let whole = own.is_some_and(|own| {
+            let from = run.first().map(|j| j.held.low.middle);
+            let to = run.last().map(|j| j.held.high.middle);
+            from.is_some_and(|y| y <= own.low.middle + SAME_LIMIT)
+                && to.is_some_and(|y| y >= own.high.middle - SAME_LIMIT)
+        });
+        let one = |j: &Joined| whole || j.of_curved && curved_wide || wide(j.held.width());
+        run.iter().map(one).collect()
+    };
+    let kept: Vec<bool> = joined.chunk_by(near).flat_map(counts).collect();
+    let kept = joined.into_iter().zip(kept);
+    kept.filter_map(|(j, keep)| keep.then_some(j)).collect()
 }
 
 /// Walks an outline's edges from left to right: an edge joins once its left end is passed and
@@ -569,7 +664,7 @@ enum Measure {
 }
 
 impl Measure {
-    /// `None` for a box, which has no surface to measure.
+    /// `None` for a box, which has no surface to measure. A piece is seen as its plane.
     fn of(region: &Seen, view: &View) -> Option<Measure> {
         match region.shape {
             Shape::Plane { normal, .. } => {
@@ -591,7 +686,7 @@ impl Measure {
                 stretch: radius / axis.dot(view.y).abs(),
                 along: 1.0 / axis.dot(view.y).abs(),
             }),
-            Shape::Box => None,
+            Shape::Piece { .. } | Shape::Box => None,
         }
     }
 
@@ -667,6 +762,7 @@ pub(super) mod tests {
         Tolerances {
             angle: 1e-6,
             height: 1e-6,
+            piece_height: 5e-3,
             overlap: 2e-3,
             steps: 16,
         }
@@ -1343,6 +1439,176 @@ pub(super) mod tests {
                     assert_eq!(got.by, (0..1000).collect());
                 }
             }
+        }
+    }
+
+    /// A level piece of a curved face over these x and y, 10 long.
+    fn piece(z: f64, along_x: bool, [from, to]: [f64; 2], up: bool) -> Patch {
+        let flat = if along_x {
+            rect(z, from, to, 0.0, 10.0, up)
+        } else {
+            rect(z, 0.0, 10.0, from, to, up)
+        };
+        let side = v(0.0, 0.0, if up { 1.0 } else { -1.0 });
+        Patch {
+            shape: Shape::Piece {
+                normal: side,
+                faces: side,
+            },
+            ..flat
+        }
+    }
+
+    #[test]
+    fn narrow_pieces_under_one_lid_are_covered() {
+        let wide = 0.0015;
+        for along_x in [true, false] {
+            for boxed in [false, true] {
+                let mut lid = rect(5.0, -1.0, 11.0, -1.0, 11.0, false);
+                if boxed {
+                    lid.shape = Shape::Box;
+                }
+                let (mut total, mut covered) = (0.0, 0.0);
+                for i in 0..1000 {
+                    let from = f64::from(i) * wide;
+                    let region = piece(0.0, along_x, [from, from + wide], true);
+                    let got = under(&region, std::slice::from_ref(&lid), &square_on(), 1.0);
+                    total += got.total;
+                    covered += if boxed { got.unsure } else { got.blocked };
+                }
+                // 1,000 × 0.0015 × 10.
+                near(total, 15.0, 1e-9);
+                near(covered, 15.0, 1e-9);
+            }
+        }
+    }
+
+    /// The grooves of a shaft lie over each other like this, each of the same pieces.
+    #[test]
+    fn pieces_that_repeat_along_the_view_are_crossed_once() {
+        let down = v(0.0, 0.0, -1.0);
+        // Two halves of the square that overlap: under both together lies all of it but the corner
+        // between their slanted sides, 10 × 5 / 2.
+        let halves = [
+            [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]],
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+        ];
+        let lids: Vec<Patch> = (0..200)
+            .map(|face| {
+                let corners = halves[face % 2].map(|[x, y]| v(x, y, 1.0 + face as f64));
+                Patch {
+                    face,
+                    shape: Shape::Piece {
+                        normal: down,
+                        faces: down,
+                    },
+                    ..flat(down, &corners)
+                }
+            })
+            .collect();
+        let view = square_on();
+        let region = seen(&piece(0.0, true, [0.0, 10.0], true), &view, 1.0);
+        let lids: Vec<Seen> = lids.iter().map(|lid| seen(lid, &view, -1.0)).collect();
+        let lids: Vec<&Seen> = lids.iter().collect();
+        let running = || false;
+        let mut poll = Poll::new(&running, None);
+        let got = covered(&region, &lids, &view, &tolerances(), &mut poll).unwrap();
+        near(got.blocked, 75.0, 1e-9);
+        assert_eq!(got.by, (0..200).collect());
+        // Their 600 sides, each with every other, would be 179,700.
+        assert!(poll.used() < 10_000, "{}", poll.used());
+    }
+
+    #[test]
+    fn a_narrow_piece_covered_from_side_to_side_is_covered() {
+        let region = piece(0.0, false, [3.0, 3.001], true);
+        let under = |from: f64, to: f64| {
+            let lid = rect(5.0, 0.0, 10.0, from, to, false);
+            under(&region, &[lid], &square_on(), 1.0).blocked
+        };
+        // 0.001 × 10, under a lid no wider than itself. One over half of it is a sliver.
+        near(under(3.0, 3.001), 0.01, 1e-9);
+        near(under(3.0, 3.0005), 0.0, 0.0);
+    }
+
+    #[test]
+    fn narrow_pieces_a_hair_apart_cover_together() {
+        let region = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        let (wide, gap) = (0.0015, 1e-6);
+        for along_x in [true, false] {
+            let lids: Vec<Patch> = (0..1000)
+                .map(|i| {
+                    let from = f64::from(i) * wide;
+                    piece(5.0, along_x, [from, from + wide - gap], false)
+                })
+                .collect();
+            // 1,000 × (0.0015 - 0.000001) × 10: the gaps are not covered.
+            near(
+                under(&region, &lids, &square_on(), 1.0).blocked,
+                14.99,
+                1e-9,
+            );
+        }
+        // One alone is as narrow as ever.
+        let alone = piece(5.0, false, [3.0, 3.0 + wide], false);
+        near(
+            under(&region, &[alone], &square_on(), 1.0).blocked,
+            0.0,
+            0.0,
+        );
+    }
+
+    /// A flat face among the pieces over a narrow region doesn't break them up: all of it is covered
+    /// but for the gaps, as with a third piece there.
+    #[test]
+    fn a_flat_face_between_two_pieces_covers_with_them() {
+        for along_x in [true, false] {
+            let region = piece(0.0, along_x, [0.0, 0.003], true);
+            for flat in [false, true] {
+                let lids: Vec<Patch> = [[0.0, 0.0009], [0.001, 0.0019], [0.0021, 0.003]]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, [from, to])| {
+                        if !flat || i != 1 {
+                            piece(1.0, along_x, [from, to], false)
+                        } else if along_x {
+                            rect(1.0, from, to, 0.0, 10.0, false)
+                        } else {
+                            rect(1.0, 0.0, 10.0, from, to, false)
+                        }
+                    })
+                    .collect();
+                // 3 × 0.0009 × 10.
+                let got = under(&region, &lids, &square_on(), 1.0).blocked;
+                near(got, 0.027, 1e-9);
+            }
+        }
+        // Over a whole flat face narrow flat ones stay slivers, however many lie side by side.
+        let floor = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        let flat = |from: f64| rect(1.0, 0.0, 10.0, from, from + 0.0015, false);
+        let lids: Vec<Patch> = (0..5).map(|i| flat(f64::from(i) * 0.0016)).collect();
+        near(under(&floor, &lids, &square_on(), 1.0).blocked, 0.0, 0.0);
+        // Nor does one count because it lies beside pieces that do.
+        let mut lids: Vec<Patch> = (0..2)
+            .map(|i| f64::from(i) * 0.0016)
+            .map(|from| piece(1.0, false, [from, from + 0.0015], false))
+            .collect();
+        lids.push(flat(0.0032));
+        near(under(&floor, &lids, &square_on(), 1.0).blocked, 0.03, 1e-9);
+    }
+
+    /// The outline of a round face may reach over its neighbour by the line error.
+    #[test]
+    fn a_flat_face_beside_a_round_one_gains_no_slivers() {
+        let round = [lower_half(0.0)];
+        // Seen with x along the strips, the round face ends at x = 4.
+        let view = turned(FRAC_PI_2);
+        for to in [4.0, 10.0] {
+            let floor = rect(-10.0, 4.0 - 0.0009, to, 0.0, 30.0, true);
+            let got = under(&floor, &round, &view, 1.0);
+            near(got.total, (to - 4.0 + 0.0009) * 30.0, 1e-9);
+            near(got.blocked, 0.0, 0.0);
+            near(got.unsure, 0.0, 0.0);
         }
     }
 

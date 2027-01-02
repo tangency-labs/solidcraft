@@ -16,16 +16,19 @@ use super::{Halt, Patch, Poll, Shape, Tolerances, View, around};
 use crate::det;
 use crate::vec_geom::{EPS, Vec3Geom as _};
 
-/// How many of a blocker's outline errors off the wall it is looked up. Closer, a blocker that
-/// ends at the wall could be missed.
+/// How many outline errors off the wall a blocker is looked up: its own, or the wall's where that
+/// is the larger. Closer, a blocker that ends at the wall could be missed, or the place could lie
+/// inside a round wall that is made of flat pieces.
 pub(super) const OFF: f64 = 3.0;
 
 /// A box is looked up here as well, in the wall's own outline errors. Its bounds are exact, and
 /// one that reaches less far than [`OFF`] off a wall with a corner further out would be missed.
 const BOX_OFF: f64 = 2.0;
 
-/// Whether a face of this shape runs along `up`, within `angle` radians: a plane whose normal
-/// is square to it, or a cylinder whose axis runs along it.
+/// Whether a face of this shape is looked at as a wall along `up`, within `angle` radians: a plane
+/// whose normal is square to it, or a cylinder whose axis runs along it. A piece is where the
+/// curved face itself runs along `up`, and also where its own plane does, or leans back from the
+/// [side](side_of) its face is on: then it is looked at from that side only.
 pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
     let Some(up) = up.normalized() else {
         return false;
@@ -37,8 +40,29 @@ pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
         Shape::Cylinder { axis, .. } => axis
             .normalized()
             .is_some_and(|a| a.cross(up).len() <= angle),
+        Shape::Piece { normal, .. } => match (side_of(shape, up, angle), normal.normalized()) {
+            (Some(side), Some(n)) => side == 0.0 || n.dot(up) * side <= angle,
+            _ => false,
+        },
         Shape::Box => false,
     }
+}
+
+/// The side of a wall that it is judged from: 1.0 or -1.0 for a piece whose curved face looks up
+/// or down along `up`, a direction of length one, by more than `angle` radians, and 0.0 for any
+/// other wall, which is judged both ways. A curved face that turns over has pieces that run along
+/// `up` or lean back from the side their face is on, but what lies on that side covers them all the
+/// same. `None` for a piece whose face has no direction.
+pub(super) fn side_of(shape: &Shape, up: Vec3, angle: f64) -> Option<f64> {
+    let Shape::Piece { faces, .. } = shape else {
+        return Some(0.0);
+    };
+    let share = faces.normalized()?.dot(up);
+    Some(if share.abs() <= angle {
+        0.0
+    } else {
+        share.signum()
+    })
 }
 
 /// The area of `wall` that is stuck: under one of `above` and over one of `below`. `above` holds
@@ -72,12 +96,21 @@ fn stuck_by(
     keep: fn(&Band, &Edge) -> bool,
 ) -> Result<Covered, Halt> {
     let mut out = Covered::default();
+    let piece = matches!(wall.shape, Shape::Piece { .. });
     let Some(wall) = Wall::of(wall, view, tol) else {
         out.open = true;
         return Ok(out);
     };
+    // A piece of a curved wall may be narrower than what counts: stuck from end to end it does,
+    // or many of them side by side would never be.
+    let overlap = if piece {
+        let long = (wall.to - wall.from) * wall.course.scale();
+        tol.overlap.min(long - 2.0 * SAME_LIMIT)
+    } else {
+        tol.overlap
+    };
     out.lean = wall.lean;
-    let mut near = wall.near(view.up, above, below, tol.height);
+    let mut near = wall.near(view.up, above, below, tol, piece);
     for blocker in &mut near {
         let edges = &blocker.seen.edges;
         poll.tick(count(edges.len()))?;
@@ -176,7 +209,7 @@ fn stuck_by(
                 run: [from, to],
                 scale: wall.course.scale(),
                 spans: &spans,
-                height: tol.height,
+                height: tol.height_if(piece || over.iter().any(|b| b.seen.piece)),
                 sure: stepped && long > tol.overlap,
             };
             known.add(&part, &read, poll)?;
@@ -186,7 +219,7 @@ fn stuck_by(
     }
 
     out.open |= out.total.is_nan() || out.total <= 0.0;
-    for run in known.counted(&wall.course, tol.overlap) {
+    for run in known.counted(&wall.course, overlap) {
         out.blocked += run.area;
         out.by.extend(run.by);
         if let Some((area, at, height)) = run.widest
@@ -196,7 +229,7 @@ fn stuck_by(
         }
     }
     let any: f64 = any
-        .counted(&wall.course, tol.overlap)
+        .counted(&wall.course, overlap)
         .iter()
         .map(|run| run.area)
         .sum();
@@ -225,6 +258,8 @@ enum Course {
         out: Vec3,
         /// How far along `out` the outermost corner lies.
         offset: f64,
+        /// Of a piece, which may lean far more than a flat wall: the plane that its corners lie in.
+        own: Option<Plane>,
         up: Vec3,
         /// `along` and `out` in the picture.
         seen: [[f64; 2]; 2],
@@ -239,6 +274,31 @@ enum Course {
         outward: f64,
         view: View,
     },
+}
+
+/// The plane that a piece's corners lie in.
+#[derive(Clone, Copy)]
+struct Plane {
+    /// Square to it, of any length.
+    normal: Vec3,
+    on: Vec3,
+    /// How far along the wall's `out` the innermost corner lies.
+    inner: f64,
+}
+
+impl Plane {
+    /// `None` for a ring that holds no area. `out` is the wall's.
+    fn of(ring: &[Vec3], out: Vec3) -> Option<Plane> {
+        let &on = ring.first()?;
+        let normal = around(ring).fold(Vec3::default(), |sum, (p, q)| {
+            sum + (*p - on).cross(*q - on)
+        });
+        let inner = ring
+            .iter()
+            .map(|p| p.dot(out))
+            .fold(f64::INFINITY, f64::min);
+        (normal.len2() > 0.0).then_some(Plane { normal, on, inner })
+    }
 }
 
 impl Course {
@@ -273,9 +333,18 @@ impl Course {
                 along,
                 out,
                 offset,
+                own,
                 up,
                 ..
-            } => along * at + out * offset + up * height,
+            } => {
+                let level = along * at + up * height;
+                let far = own.map_or(offset, |Plane { normal, on, inner }| {
+                    let far = normal.dot(on - level) / normal.dot(out);
+                    // No further than its corners, which also settles a plane square to `out`.
+                    far.max(inner).min(offset)
+                });
+                level + out * far
+            }
             Course::Round {
                 foot, radius, view, ..
             } => {
@@ -380,11 +449,7 @@ struct Wall {
 impl Wall {
     /// `None` when the wall, the view or a tolerance can't be used.
     fn of(patch: &Patch, view: &View, tol: &Tolerances) -> Option<Wall> {
-        let finite = view.is_finite()
-            && patch.is_finite()
-            && [tol.angle, tol.height, tol.overlap]
-                .iter()
-                .all(|t| t.is_finite());
+        let finite = view.is_finite() && patch.is_finite() && tol.is_finite();
         let short = patch.rings.is_empty() || patch.rings.iter().any(|ring| ring.len() < 2);
         if !finite || short || patch.error < 0.0 || !is_wall(&patch.shape, view.up, tol.angle) {
             return None;
@@ -400,7 +465,7 @@ impl Wall {
         let ends = || patch.rings.iter().flat_map(|ring| around(ring));
 
         let (course, edges, from, to, lean) = match patch.shape {
-            Shape::Plane { normal, .. } => {
+            Shape::Plane { normal, .. } | Shape::Piece { normal, .. } => {
                 let out = (normal - up * normal.dot(up)).normalized()?;
                 let along = up.cross(out);
                 // From the outermost corner, so that no corner is beyond the line off the wall.
@@ -419,10 +484,23 @@ impl Wall {
                     along,
                     out,
                     offset,
+                    own: match (&patch.shape, patch.rings.as_slice()) {
+                        (Shape::Piece { .. }, [ring]) => Plane::of(ring, out),
+                        _ => None,
+                    },
                     up,
                     seen: [see(along), see(out)],
                 };
-                let lean = normal.normalized()?.dot(up).abs() * (high - low);
+                let normal = normal.normalized()?;
+                let mut lean = normal.dot(up).abs() * (high - low);
+                // A flat wall leans by next to nothing, a piece by any angle: it goes by the slope.
+                if matches!(patch.shape, Shape::Piece { .. }) {
+                    let level = normal.cross(up).len();
+                    if !(level.is_finite() && level > 0.0) {
+                        return None;
+                    }
+                    lean /= level;
+                }
                 (course, edges, from, to, lean)
             }
             Shape::Cylinder {
@@ -490,7 +568,8 @@ impl Wall {
         up: Vec3,
         above: &[&'a Seen],
         below: &[&'a Seen],
-        height: f64,
+        tol: &Tolerances,
+        piece: bool,
     ) -> Vec<Near<'a>> {
         let blockers = above
             .iter()
@@ -498,15 +577,16 @@ impl Wall {
             .chain(below.iter().map(|&seen| (seen, false)));
         blockers
             .flat_map(|(seen, above)| {
+                let error = self.error.max(0.0);
                 if matches!(seen.shape, Shape::Box) {
-                    let error = self.error.max(0.0);
                     [Some(OFF * error), Some(BOX_OFF * error)].map(|off| (seen, above, off))
                 } else {
-                    [Some(OFF * seen.error.max(0.0)), None].map(|off| (seen, above, off))
+                    [Some(OFF * seen.error.max(error)), None].map(|off| (seen, above, off))
                 }
             })
             .filter_map(|(seen, above, off)| {
                 let off = off?;
+                let height = tol.height_if(piece || seen.piece);
                 let reaches = if above {
                     seen.high > self.low + height
                 } else {
@@ -520,7 +600,7 @@ impl Wall {
                 let rise = match seen.shape {
                     Shape::Plane { normal, .. } => self.rise(normal, up, off),
                     Shape::Cylinder { .. } => Rise::Curved,
-                    Shape::Box => Rise::Straight,
+                    Shape::Piece { .. } | Shape::Box => Rise::Straight,
                 };
                 (reaches && close).then_some(Near {
                     seen,
@@ -915,7 +995,7 @@ pub(super) mod tests {
         SAG, arc, arc_within, cylinder, flat, near, rect, tolerances, v,
     };
     use super::super::{Halt, Patch, Poll, Shape, Tolerances, View};
-    use super::{Band, Course, is_wall, stuck, stuck_by};
+    use super::{Band, Course, is_wall, side_of, stuck, stuck_by};
     use crate::det;
     use crate::random_shapes::Rng;
     use crate::vec_geom::Vec3Geom as _;
@@ -1448,6 +1528,7 @@ pub(super) mod tests {
                 Shape::Cylinder { origin, axis, .. } => {
                     (*origin, *axis) = (turn(*origin), turn(*axis));
                 }
+                Shape::Piece { normal, faces } => (*normal, *faces) = (turn(*normal), turn(*faces)),
                 Shape::Box => {}
             }
             patch
@@ -1504,6 +1585,57 @@ pub(super) mod tests {
                 assert_eq!(got.by, (0..1000).chain([6000]).collect());
             }
         }
+    }
+
+    #[test]
+    fn narrow_wall_pieces_under_one_lid_are_stuck() {
+        let patches = [
+            shelf(1, 10.0, -1.0, 11.0, false),
+            shelf(2, 0.0, -1.0, 11.0, true),
+        ];
+        let out = v(1.0, 0.0, 0.0);
+        let shape = Shape::Piece {
+            normal: out,
+            faces: out,
+        };
+        let stuck: f64 = (0..1000)
+            .map(|i| {
+                let from = f64::from(i) * 0.0015;
+                let strip = upright_wall(from, from + 0.0015, 0.0, 10.0);
+                measure(&Patch { shape, ..strip }, &patches).blocked
+            })
+            .sum();
+        // 1,000 × 0.0015 × 10.
+        near(stuck, 15.0, 1e-6);
+    }
+
+    /// The angle asked for is the same as for a whole face.
+    #[test]
+    fn a_piece_is_a_wall_where_it_or_its_face_runs_along_the_view() {
+        let up = v(0.0, 0.0, 1.0);
+        let at = |lean: f64, faces: Vec3| {
+            let normal = v(2.0, 0.0, 2.0 * lean);
+            let shape = Shape::Piece { normal, faces };
+            (is_wall(&shape, up, 1e-6), side_of(&shape, up, 1e-6))
+        };
+        // Its face looks up: it leans back below, runs along the view, or is no wall.
+        for (lean, wanted) in [
+            (-0.1, true),
+            (-2e-6, true),
+            (0.0, true),
+            (0.9e-6, true),
+            (2e-6, false),
+            (0.5e-4, false),
+        ] {
+            assert_eq!(at(lean, up * 5.0), (wanted, Some(1.0)), "{lean}");
+            assert_eq!(at(-lean, -up), (wanted, Some(-1.0)), "{lean}");
+            // Its face is level, whatever its own plane does.
+            for share in [0.0, 0.9e-6, -0.9e-6] {
+                assert_eq!(at(lean, v(1.0, 0.0, share)), (true, Some(0.0)), "{lean}");
+            }
+            assert_eq!(at(lean, v(0.0, 0.0, 0.0)), (false, None), "{lean}");
+        }
+        assert_eq!(at(0.0, v(1.0, 0.0, 2e-6)).1, Some(1.0));
     }
 
     #[test]
@@ -1650,6 +1782,61 @@ pub(super) mod tests {
         // One that is upright but for rounding has none.
         let upright = upright_wall(0.0, 10.0, 0.0, 10.0);
         assert_eq!(measure(&upright, &[]).lean, 0.0);
+    }
+
+    /// A piece that leans back from the side its face is on, out by 0.5 over its height of 100.
+    #[test]
+    fn a_leaning_piece_tells_its_lean_and_a_point_of_its_own() {
+        let corners = [
+            v(0.0, 0.0, 0.0),
+            v(0.0, 10.0, 0.0),
+            v(0.5, 10.0, 100.0),
+            v(0.5, 0.0, 100.0),
+        ];
+        let normal = v(1000.0, 0.0, -5.0).normalized().unwrap();
+        let (up, level) = (v(0.0, 0.0, 1.0), v(1.0, 0.0, 0.0));
+        let patches = [
+            read(rect(100.0, 0.0, 40.0, 0.0, 10.0, false)),
+            read(rect(0.0, 0.0, 40.0, 0.0, 10.0, true)),
+        ];
+        // The curved face may be level where the piece is not, and the piece then keeps a level normal.
+        for (normal, faces) in [(normal, up), (level, level)] {
+            let piece = Patch {
+                shape: Shape::Piece { normal, faces },
+                error: 0.05,
+                ..flat(normal, &corners)
+            };
+            let got = measure(&piece, &patches);
+            near(got.blocked, 1000.0, 1e-6);
+            // Half way up, on the piece: 0.25 out.
+            let (_, at) = got.widest.unwrap();
+            assert!(at.dist(v(0.25, 5.0, 50.0)) < 1e-9, "{at:?}");
+            // All of its lean. The corners are on the curved face, but between them it may still lie as far
+            // in as its error, so none of the lean is taken off for that.
+            if faces == up {
+                near(got.lean, 0.5, 1e-9);
+            }
+        }
+    }
+
+    /// The lean goes by the slope: a plane with the normal (1, 0, -0.5) moves out by 0.5 for each 1 up, so
+    /// by 50 over 100. By the sine of its angle it would be 0.5 / √1.25 × 100 = 44.72.
+    #[test]
+    fn a_steeply_leaning_piece_tells_how_far_it_moves_out() {
+        let corners = [
+            v(0.0, 0.0, 0.0),
+            v(0.0, 10.0, 0.0),
+            v(50.0, 10.0, 100.0),
+            v(50.0, 0.0, 100.0),
+        ];
+        let normal = v(1.0, 0.0, -0.5).normalized().unwrap();
+        let faces = v(0.0, 0.0, 1.0);
+        let piece = Patch {
+            shape: Shape::Piece { normal, faces },
+            error: 0.05,
+            ..flat(normal, &corners)
+        };
+        near(measure(&piece, &[]).lean, 50.0, 1e-9);
     }
 
     #[test]
@@ -1853,7 +2040,7 @@ pub(super) mod tests {
         match &mut patch.shape {
             Shape::Plane { on, .. } => *on += by,
             Shape::Cylinder { origin, .. } => *origin += by,
-            Shape::Box => {}
+            Shape::Piece { .. } | Shape::Box => {}
         }
         patch
     }
