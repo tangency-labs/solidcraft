@@ -24,12 +24,8 @@ pub(super) fn new_identity() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn accepted(form: &Form) -> &Form {
-    form.tool_original.as_deref().unwrap_or(form)
-}
-
 pub(crate) fn revision(form: &Form) -> [u64; 3] {
-    let form = accepted(form);
+    let form = form.before_tool();
     [form.draft_identity, form.revision, form.finish_revision]
 }
 
@@ -77,7 +73,7 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Re
 
 impl Draft {
     pub(crate) fn capture(form: &Form, base_dirty: bool) -> Self {
-        let form = accepted(form);
+        let form = form.before_tool();
         let history = |stack: &[Arc<Snapshot>]| {
             stack.iter().skip(stack.len().saturating_sub(MAX_HISTORY)).map(|snapshot| State::from_snapshot(snapshot)).collect()
         };
@@ -86,7 +82,7 @@ impl Draft {
 
     /// The accepted Form without Undo history, for computing one isolated preview.
     pub(crate) fn capture_source(form: &Form, base_dirty: bool) -> Self {
-        let form = accepted(form);
+        let form = form.before_tool();
         Self {
             version: VERSION,
             editing_feature: form.editing_feature,

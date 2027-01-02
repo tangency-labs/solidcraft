@@ -300,6 +300,7 @@ pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
 pub use file::{becomes_a_new_design, runs_plugin_importer};
 pub use file::{use_step_import_store, wait_for_kept_designs};
+pub use forms_prototype::deform_stretch as form_deform_stretch;
 pub use frame::member_section_view;
 pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
 pub use frame_gusset::gusset_largest_sizes;

@@ -2,11 +2,11 @@
 //! moves them so that the cage is mirrored about a plane or repeats around an axis. Plain maths on
 //! the controls and their faces (moved from solidcore-forms' `form_symmetry`, which re-exports it),
 //! so an application takes it here with no kernel.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
 use crate::symmetry::{CircularAxis, MAX_SECTORS, MirrorPlane, SymmetryMap};
-use crate::vec_geom::Vec3Geom;
+use crate::vec_geom::{EPS, Vec3Geom};
 use cad_values::Vec3;
 use pairing::{ON_FIXED, Pairing, Unpaired, Work, pair};
 use settling::{Unsettled, folded, group, groups, settled};
@@ -206,6 +206,105 @@ pub fn partners(cage: Cage<'_>, plane: &MirrorPlane) -> Result<Vec<usize>, Unsym
         .map_err(unsymmetric)
 }
 
+/// Why controls that move cannot keep the symmetry of their cage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Torn {
+    /// Two copies move to places that are not each other's images.
+    Copies,
+    /// A control on the plane or axis leaves it.
+    Fixed,
+}
+
+/// New `places` of some controls of a symmetric cage, by control, with those of their copies: a
+/// control that ends farther than [`EPS`] from where it is in `points` takes its copies along, also
+/// one that `places` leaves there. `partners` is the control each is carried onto by `map`, as
+/// [`Symmetric::partners`]; `partners` must lead every control back to itself.
+///
+/// # Errors
+/// [`Torn`] where a mean would have to stand in for places that contradict each other by more than
+/// `tolerance`.
+pub fn with_images(
+    points: &[Vec3],
+    partners: &[usize],
+    map: &SymmetryMap,
+    places: &BTreeMap<usize, Vec3>,
+    tolerance: f64,
+) -> Result<BTreeMap<usize, Vec3>, Torn> {
+    let mut out = places.clone();
+    for copies in groups(partners) {
+        if let &[fixed] = copies.as_slice() {
+            if let Some(place) = out.get_mut(&fixed) {
+                if map.distance(*place) > tolerance {
+                    return Err(Torn::Fixed);
+                }
+                *place = map.project(*place);
+            }
+            continue;
+        }
+        // Where each moved copy puts the first one.
+        let mut moved = copies.iter().enumerate().filter_map(|(k, v)| {
+            let (from, &to) = (points.get(*v)?, places.get(v)?);
+            (from.dist(to) > EPS).then(|| map.mean([(k, to)]))?
+        });
+        let Some(lead) = moved.next() else { continue };
+        if moved.any(|other| other.dist(lead) > tolerance) {
+            return Err(Torn::Copies);
+        }
+        let images = copies.iter().enumerate();
+        out.extend(images.map(|(k, &v)| (v, map.point(lead, k))));
+    }
+    Ok(out)
+}
+
+/// Where a control goes along: the control that leads it, the steps of the symmetry from there, and
+/// its turn, about its direction by its length. One that leads itself takes no step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Led {
+    pub lead: usize,
+    pub steps: usize,
+    pub turn: Vec3,
+}
+
+/// The `turns` of some controls with those of their copies: as in [`with_images`] the first copy that
+/// turns takes along those that do not. A mirror turns the other way about the direction's image.
+pub(crate) fn turns_with_images(
+    symmetry: Option<(&[usize], &SymmetryMap)>,
+    turns: &BTreeMap<usize, Vec3>,
+) -> BTreeMap<usize, Led> {
+    let alone = |(&lead, &turn)| {
+        (
+            lead,
+            Led {
+                lead,
+                steps: 0,
+                turn,
+            },
+        )
+    };
+    let mut out: BTreeMap<_, _> = turns.iter().map(alone).collect();
+    let Some((partners, map)) = symmetry else {
+        return out;
+    };
+    for copies in groups(partners).filter(|copies| copies.len() > 1) {
+        // Rounding may leave a copy at the start of the stretch a trace of a turn.
+        let turns_itself = |v: &usize| turns.get(v).is_some_and(|turn| turn.len() > EPS);
+        let turning =
+            |(k, v): (usize, &usize)| Some((k, *v, *turns.get(v).filter(|_| turns_itself(v))?));
+        let Some((first, lead, turn)) = copies.iter().enumerate().find_map(turning) else {
+            continue;
+        };
+        let led = copies.iter().enumerate().filter(|(_, v)| !turns_itself(v));
+        out.extend(led.map(|(k, &v)| {
+            let steps = (k + map.order() - first) % map.order();
+            let image = map.vector(turn, steps);
+            let mirrored = matches!(map, SymmetryMap::Mirror(_)) && steps == 1;
+            let turn = if mirrored { -image } else { image };
+            (v, Led { lead, steps, turn })
+        }));
+    }
+    out
+}
+
 /// Why no pairing was found, as [`mirrored`] reports it.
 fn unsymmetric(why: Unpaired) -> Unsymmetric {
     match why {
@@ -338,5 +437,59 @@ fn symmetric(
         partners,
         kept,
         report,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn led(
+        points: &[Vec3],
+        partners: &[usize],
+        map: &SymmetryMap,
+        places: &[(usize, Vec3)],
+    ) -> Result<Vec<(usize, Vec3)>, Torn> {
+        let places = places.iter().copied().collect();
+        with_images(points, partners, map, &places, 2e-6).map(|out| out.into_iter().collect())
+    }
+
+    /// Mirrored about x = 0: 0 and 1 are partners at x = 5 and -5, 2 lies on the plane.
+    #[test]
+    fn a_moved_control_takes_its_mirror_image_along() {
+        let map = SymmetryMap::Mirror(MirrorPlane::new(Vec3::X, 0.0).unwrap());
+        let [a, b, c] = [5.0, -5.0, 0.0].map(|x| Vec3::new(x, 1.0, 0.0));
+        let led = |places: &[(usize, Vec3)]| led(&[a, b, c], &[1, 0, 2], &map, places);
+        let (up, image) = (Vec3::new(6.0, 1.0, 3.0), Vec3::new(-6.0, 1.0, 3.0));
+        // Whether the copy is none of the controls or one that stays, and whichever moves.
+        assert_eq!(led(&[(0, up)]), Ok(vec![(0, up), (1, image)]));
+        assert_eq!(led(&[(0, up), (1, b)]), Ok(vec![(0, up), (1, image)]));
+        assert_eq!(led(&[(0, a), (1, image)]), Ok(vec![(0, up), (1, image)]));
+        assert_eq!(led(&[(0, up), (1, image)]), Ok(vec![(0, up), (1, image)]));
+        assert_eq!(led(&[(0, a)]), Ok(vec![(0, a)]));
+        // Both rise, but by 3 and 2.
+        let other = Vec3::new(-6.0, 1.0, 2.0);
+        assert_eq!(led(&[(0, up), (1, other)]), Err(Torn::Copies));
+        let along = Vec3::new(0.0, 4.0, 4.0);
+        assert_eq!(led(&[(2, along)]), Ok(vec![(2, along)]));
+        assert_eq!(led(&[(2, Vec3::new(0.1, 1.0, 0.0))]), Err(Torn::Fixed));
+    }
+
+    /// Three sectors about z, the copies at 0, 120 and 240 degrees: the second one moved out to
+    /// twice its distance and up by 1 takes the others there, each at its own angle.
+    #[test]
+    fn a_moved_control_takes_its_turned_copies_along() {
+        let axis = CircularAxis::new(Vec3::ZERO, Vec3::Z, 3).unwrap();
+        let map = SymmetryMap::Circular(axis);
+        let side = 3.0_f64.sqrt() / 2.0;
+        let ring = [[1.0, 0.0], [-0.5, side], [-0.5, -side]].map(|[x, y]| Vec3::new(x, y, 0.0));
+        let out = ring.map(|p| p * 2.0 + Vec3::Z);
+        let got = led(&ring, &[1, 2, 0], &map, &[(1, out[1])]).unwrap();
+        assert_eq!(got.len(), 3);
+        for (v, p) in got {
+            assert!(p.dist(out[v]) < 1e-12, "{v} went to {p:?}");
+        }
+        let places = [(0, out[0]), (1, out[0])];
+        assert_eq!(led(&ring, &[1, 2, 0], &map, &places), Err(Torn::Copies));
     }
 }

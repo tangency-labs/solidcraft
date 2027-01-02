@@ -4,6 +4,7 @@ use super::*;
 mod bridge_panel;
 mod circular_panel;
 mod curve_panel;
+mod deform_panel;
 mod face_points_panel;
 mod inset_panel;
 mod interpolate_panel;
@@ -25,6 +26,7 @@ pub(super) enum Mode {
     Bevel,
     Bridge,
     Collapse,
+    Deform,
     EditCurve,
     EraseFill,
     Extrude,
@@ -54,6 +56,7 @@ impl Mode {
             Self::Bevel => "forms.bevel.bevel",
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
+            Self::Deform => "forms.deform.deform",
             Self::EditCurve => "forms.edit_curve.title",
             Self::EraseFill => "forms.prototype.erase_and_fill",
             Self::Extrude => "cmd.form.extrude",
@@ -135,6 +138,7 @@ pub(super) struct State {
     pull: Option<pull_panel::Inputs>,
     slide: Option<slide_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
+    deform: Option<deform_panel::Inputs>,
     curve: Option<curve_panel::Inputs>,
     /// Add face's picked points, in order around the new face.
     face_points: Vec<usize>,
@@ -231,6 +235,10 @@ pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
 }
 fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode: Option<Mode>) -> Option<&'static str> {
     let reattachment = (form.profile.is_some() && mode == Some(Mode::Surface)) || (form.matching.is_some() && mode == Some(Mode::Match));
+    // Of the states below only a repair and Match stop Deform.
+    if mode == Some(Mode::Deform) && form.repair.is_none() {
+        return form.matching.is_some().then_some("forms.symmetry.detach_match");
+    }
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
@@ -331,7 +339,7 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::EditCurve | Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull)
+    if matches!(mode, Mode::Deform | Mode::EditCurve | Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull)
         && surface::cap_selected(app)
     {
         return Some("forms.fill.cap_rim_editing");
@@ -612,6 +620,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         slide,
         smooth,
+        deform: (mode == Mode::Deform).then(|| deform_panel::Inputs::new(app, &vertices)),
         curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
         bridge: (mode == Mode::Bridge).then(|| bridge_panel::Inputs::new(&first_openings, &edges, local_bridge)),
@@ -650,8 +659,8 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         distance,
         sharp: true,
         direction,
-        // Smooth starts with control points, whatever the section has.
-        controls: controls || mode == Mode::Smooth,
+        // Smooth and Deform start with control points, whatever the section has.
+        controls: controls || matches!(mode, Mode::Smooth | Mode::Deform),
         fill: 0,
         // Preview installs candidates in the live editor. Keep the choices
         // qualified against the original Form for the entire Apply/Cancel tool.
@@ -712,6 +721,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Interpolate {
         return Ok(interpolate_panel::params(state));
+    }
+    if state.mode == Mode::Deform {
+        return deform_panel::params(app, state);
     }
     if state.mode == Mode::EditCurve {
         return curve_panel::params(app, state);
@@ -1026,6 +1038,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Interpolate {
         interpolate_panel::show(app, ui, state);
     }
+    if state.mode == Mode::Deform {
+        deform_panel::show(app, ui, state);
+    }
     if state.mode == Mode::EditCurve {
         curve_panel::show(app, ui, state);
     }
@@ -1301,6 +1316,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if let Some(error) = errors.into_iter().flatten().find(|error| !error.is_empty()) {
         ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).wrap());
     }
+    if state.mode == Mode::Deform {
+        deform_panel::show_help(app, ui, state);
+    }
 }
 fn opening_choices(openings: &[Vec<usize>]) -> Vec<String> {
     openings
@@ -1468,9 +1486,9 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
     }
 }
 /// What a preview's reply tells about the tool's result, for the tools that show it: Pull,
-/// Interpolate, Merge Edge and Weld's result, the curve of Edit by Curve.
+/// Interpolate, Deform, Merge Edge and Weld's result, the curve of Edit by Curve.
 fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
-    ["pull", "interpolate", "merge_edge", "weld", "edit_curve"].into_iter().find_map(|key| reply.get(key).cloned())
+    ["pull", "interpolate", "deform", "merge_edge", "weld", "edit_curve"].into_iter().find_map(|key| reply.get(key).cloned())
 }
 /// The report of the preview on screen; none while its inputs are not the panel's.
 fn shown_report(state: &State) -> Option<&serde_json::Value> {
@@ -2126,6 +2144,7 @@ mod tests {
         app.session
             .execute("form.prototype.match", &json!({"body":"Support","face":top,"edge":[ring[0],ring[1]],"order":0,"tolerance":0.01}))
             .unwrap();
+        assert_eq!(unavailable(&app, Mode::Deform), Some("forms.symmetry.detach_match"));
         let feature = app.session.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
         let solidcraft_engine::doc::FeatureKind::Form { definition, .. } = &mut app.session.doc_mut().feature_mut(feature).unwrap().kind else {
             panic!("Form")
@@ -2138,6 +2157,7 @@ mod tests {
         let source = app.session.forms_prototype.as_ref().unwrap().definition();
         assert!(unavailable(&app, Mode::Match).is_none());
         assert_eq!(unavailable(&app, Mode::Surface), Some("forms.prototype.reattach_before_tool"));
+        assert_eq!(unavailable(&app, Mode::Deform), Some("forms.prototype.reattach_before_tool"));
         assert_eq!(topology_unavailable(&app, "extrude_faces"), Some("forms.prototype.reattach_before_tool"));
         start(&mut app, Mode::Thicken);
         assert!(!active(&app));
@@ -2161,6 +2181,7 @@ mod tests {
         assert!(unavailable(&app, Mode::Straighten).is_none());
         assert_eq!(unavailable(&app, Mode::Match), Some("forms.prototype.surface_fixed_grid"));
         assert_eq!(topology_unavailable(&app, "extrude_faces"), Some("forms.prototype.surface_fixed_grid"));
+        assert!(unavailable(&app, Mode::Deform).is_none());
         let feature = app.session.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
         let solidcraft_engine::doc::FeatureKind::Form { definition, .. } = &mut app.session.doc_mut().feature_mut(feature).unwrap().kind else {
             panic!("Form")

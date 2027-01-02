@@ -28,10 +28,10 @@ use std::collections::BTreeSet;
 /// A chain has moved when one of its points ends farther than this (mm) from where it was.
 const MOVED: f64 = 1e-9;
 
-/// How many points an edit of `ids` places: these and their symmetry partners, each once.
-fn with_partners(form: &crate::forms_prototype::Form, ids: &[usize]) -> usize {
-    let Some(symmetry) = &form.symmetry else { return ids.len() };
-    ids.iter().flat_map(|&id| symmetry.orbit(id).unwrap_or_else(|_| vec![id])).collect::<BTreeSet<_>>().len()
+/// The points an edit of `ids` places: these and their symmetry partners.
+pub(super) fn with_partners<'a>(form: &crate::forms_prototype::Form, ids: impl IntoIterator<Item = &'a usize>) -> BTreeSet<usize> {
+    let orbit = |&id| form.symmetry.as_ref().and_then(|symmetry| symmetry.orbit(id).ok()).unwrap_or_else(|| vec![id]);
+    ids.into_iter().flat_map(orbit).collect()
 }
 
 pub(super) fn edit_curve(s: &mut Session, p: &Value) -> Result<Value> {
@@ -93,7 +93,7 @@ pub(super) fn edit_curve(s: &mut Session, p: &Value) -> Result<Value> {
         // Surface points, and all points of a refined Form, are solved for, and that edit limits
         // how many points it takes, the symmetry partners among them.
         let solved = surface || form.hierarchy.is_some();
-        let placed = with_partners(form, &ids);
+        let placed = with_partners(form, &ids).len();
         let count = if placed > ids.len() {
             format!("the chain has {} points to move, {placed} with their symmetry partners", ids.len())
         } else {
