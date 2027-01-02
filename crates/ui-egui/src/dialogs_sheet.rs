@@ -3358,6 +3358,78 @@ pub fn hem_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     Some((start, -end))
 }
 
+/// The face of a sheet a jog's line lies on.
+#[derive(Clone, Copy)]
+struct JogFace {
+    /// Its unit normal, out of the sheet.
+    normal: Vec3,
+    /// The sheet's top, which a jog steps up from unless it is flipped, and not its other face.
+    top: bool,
+    /// How thick the sheet is.
+    thickness: f64,
+}
+
+/// What a [`JogFace`] was looked up for: the model, the body picked if any, and the point.
+type JogFaceKey = (std::sync::Weak<ModelState>, Option<String>, Vec3);
+
+thread_local! {
+    static JOG_FACE: std::cell::RefCell<Option<(JogFaceKey, Option<JogFace>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The sheet metal face `at` lies on, of `body` where one is picked. Kept until the model, the
+/// body or the point changes, as it is asked for several times in every frame.
+fn sheet_face_at(app: &SolveApp, body: Option<&str>, at: Vec3) -> Option<JogFace> {
+    let world = crate::open_meshing::session_world(&app.session);
+    let model = std::sync::Arc::downgrade(&world);
+    JOG_FACE.with(|slot| {
+        if let Some(((known, picked, point), face)) = slot.borrow().as_ref()
+            && std::sync::Weak::ptr_eq(known, &model)
+            && picked.as_deref() == body
+            && *point == at
+        {
+            return *face;
+        }
+        let state = app.session.model.state();
+        let face = world.bodies.iter().filter(|b| body.is_none_or(|name| b.name == name)).find_map(|b| {
+            let name = b.source_name.as_deref().unwrap_or(&b.name);
+            let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == name)?;
+            let thickness = sheet.sheet.thickness;
+            let (index, normal) = (0..b.body.face_count()).find_map(|i| Some((i, b.body.face_normal_at(i, at).ok().flatten()?)))?;
+            // The sheet is where its component has it: the same face there says which side it is.
+            let there = state.body(name)?.body.planar_face(index)?;
+            let top = sheet.is_top_face(there.origin, there.normal())?;
+            (thickness.is_finite() && thickness > 0.0).then_some(JogFace { normal, top, thickness })
+        });
+        *slot.borrow_mut() = Some(((model, body.map(str::to_string), at), face));
+        face
+    })
+}
+
+/// Where a jog's handle starts and where it points (#41265), with `at` the middle of the jog line:
+/// square to the sheet, to the side the jog steps to, up from the sheet's top or, flipped, the
+/// other way, whichever face the line lies on. It starts on the face of the side that stays from
+/// which the Offset is measured, so the handle's tip lies on the face it is measured to.
+pub fn jog_handle(app: &SolveApp, d: &Dialog, at: Vec3) -> Option<(Vec3, Vec3)> {
+    let Kind::Sheet(Sm::Jog { measure, flip, .. }) = &d.kind else { return None };
+    // The Stationary Side says which sheet, where several have a face there.
+    let picked = match items(&d.inputs, 1).first() {
+        Some(Sel::Face { body, .. }) if !body.is_empty() => Some(body.as_str()),
+        _ => None,
+    };
+    let JogFace { normal, top, thickness } = sheet_face_at(app, picked, at)?;
+    let dir = if top == *flip { -normal } else { normal };
+    // Whether the line's face is the one the jog steps away from the sheet on. Outside is measured
+    // from the sheet's face behind that one, Inside from that one, and Faces from the line's own.
+    let ahead = top != *flip;
+    let start = match JOG_MEASURES.get(*measure) {
+        Some(&"inside") if !ahead => at + dir * thickness,
+        Some(&"inside" | &"faces") => at,
+        _ if ahead => at - dir * thickness,
+        _ => at,
+    };
+    Some((start, dir))
+}
+
 /// Bend line colours: up and down (theme tokens, legible on either theme and in every colour
 /// vision mode).
 fn bend_colors() -> (Color32, Color32) {
