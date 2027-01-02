@@ -41,6 +41,8 @@ use crate::{KernelError, Result};
 pub(super) const MAX_PLACEMENTS: usize = 16;
 /// How far a pcurve's ends may be from its edge's, of the interval's size, and be the edge's own.
 const SAME_INTERVAL: f64 = 1e-9;
+/// The least sine of the turn at a spline's joint that makes it a corner.
+const CORNER: f64 = 1e-6;
 /// How far a net may be from the line, circle or ellipse it says it is, mm, in a model that states
 /// no wider tolerance: the design's own. One that does is taken at its word up to [`RECEIVED`].
 const FORM: f64 = 1e-6;
@@ -192,6 +194,66 @@ fn left_out(faces: &[model::Face], read: &HashSet<usize>, originals: &HashMap<us
 fn no_edge(id: u64) -> NotKept {
     let why = "solidcore has no edge known to be it: it has no length, is one with another within the tolerance, or was made again";
     NotKept { item: Item::Edge(id), kind: DefinitionKind::Whole, reason: NotKeptReason::Other(why.into()) }
+}
+
+/// A spline cut to its piece between the corners next to `[a, b]`, in the same parameter: the kernel makes an
+/// edge again whose curve has a corner anywhere, past the edge's own ends too, and the edge read is then known to
+/// be none of the original's.
+fn between_corners(curve: Curve, [a, b]: [f64; 2]) -> Curve {
+    match curve {
+        Curve::Spline { knots, points } => {
+            let (knots, points) = piece(knots, points, |p| *p, [a, b]);
+            Curve::Spline { knots, points }
+        }
+        Curve::RationalSpline { knots, homogeneous } => {
+            let (knots, homogeneous) = piece(knots, homogeneous, |h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]], [a, b]);
+            Curve::RationalSpline { knots, homogeneous }
+        }
+        other => other,
+    }
+}
+
+/// [`between_corners`] on a net of control points, each at the place `at` gives. At a knot of the degree's
+/// multiplicity the curve runs through a control point, and the net on either side is a curve of its own.
+fn piece<T: Copy>(knots: Vec<f64>, points: Vec<T>, at: impl Fn(&T) -> P3, [a, b]: [f64; 2]) -> (Vec<f64>, Vec<T>) {
+    let Some(degree) = knots.len().checked_sub(points.len() + 1).filter(|d| *d > 0) else { return (knots, points) };
+    // The knot and its point, of the last corner before the edge and of the first after it.
+    let (mut before, mut after) = (None, None);
+    let mut i = degree + 1;
+    while let Some(&k) = knots.get(i).filter(|_| i < points.len()) {
+        let many = knots.iter().skip(i).take_while(|x| **x == k).count();
+        if many == degree && (k <= a || k >= b) && turns(points.get(i - 2..=i).unwrap_or_default(), &at) {
+            if k <= a {
+                before = Some((k, i - 1));
+            } else {
+                after = after.or(Some((k, i - 1)));
+            }
+        }
+        i += many;
+    }
+    if before.is_none() && after.is_none() {
+        return (knots, points);
+    }
+    let ends = |k: f64| std::iter::repeat_n(k, degree + 1);
+    // Point `j` at a full knot has that knot at the places `j + 1` to `j + degree`.
+    let (from, skipped) = before.map_or((0, 0), |(_, j)| (j, j + degree + 1));
+    let (to, left) = after.map_or((points.len() - 1, knots.len()), |(_, j)| (j, j + 1));
+    let inner = knots.get(skipped..left).unwrap_or_default().iter().copied();
+    let cut = before.into_iter().flat_map(|(k, _)| ends(k)).chain(inner).chain(after.into_iter().flat_map(|(k, _)| ends(k)));
+    (cut.collect(), points.get(from..=to).unwrap_or_default().to_vec())
+}
+
+/// Whether the way from the first of three control points to the second turns on to the third.
+fn turns<T>(points: &[T], at: &impl Fn(&T) -> P3) -> bool {
+    let [p, q, r] = points else { return false };
+    let (p, q, r) = (at(p), at(q), at(r));
+    match (unit(super::sub(q, p)), unit(super::sub(r, q))) {
+        (Some(into), Some(out)) => {
+            let side = cross(into, out);
+            dot(into, out) < 0.0 || dot(side, side).sqrt() > CORNER
+        }
+        _ => false,
+    }
 }
 
 fn in_body(id: &str, e: KernelError) -> KernelError {
@@ -866,7 +928,7 @@ impl<'m> Reader<'m> {
             }
             Carried::Curve { curve, periodic: false } => {
                 let conic = matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. });
-                (curve, i, if conic { None } else { same })
+                (between_corners(curve, i), i, if conic { None } else { same })
             }
             Carried::Parabola { vertex, axis, x, focal } => (parabola_curve(vertex, axis, x, focal, i), i, same),
             Carried::Hyperbola { centre, axis, x, radii } => (hyperbola_curve(centre, axis, x, radii, i), i, None),

@@ -4325,3 +4325,109 @@ fn a_foot_that_leaves_its_support_between_two_sections_costs_the_round() {
         }
     }
 }
+
+/// A pipe of radius 5 along 10 and, turned by 60 degrees, 10 more, its walls nets that meet in the mitre, as scx
+/// lofts it along a rail: the two seams are halves of one spline with the corner in its middle.
+fn bent_pipe() -> NeutralBody {
+    use model::{Boundary, Coedge, CurveCarrier, EdgeCarrier, FaceLoops, NurbsCurve, NurbsSurface, Pcurve, Sense, SurfaceCarrier};
+    let (sin, cos) = (PI / 3.0).det_sin_cos();
+    // The middle of each ring, and the way out across it.
+    let rings = [
+        ([0.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+        ([0.0, 10.0, 0.0], [5.0, -5.0 * (PI / 6.0).det_tan(), 0.0]),
+        ([10.0 * sin, 10.0 + 10.0 * cos, 0.0], [5.0 * cos, -5.0 * sin, 0.0]),
+    ];
+    let half = 0.5_f64.sqrt();
+    let square = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [1.0, -1.0], [0.0, -1.0], [-1.0, -1.0], [-1.0, 0.0], [-1.0, 1.0], [0.0, 1.0]];
+    let weights: Vec<f64> = (0..9).map(|k| if k % 2 == 1 { half } else { 1.0 }).collect();
+    let round = vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0];
+    let ring = |r: usize| -> Vec<[f64; 3]> {
+        let (middle, out) = rings[r];
+        square.iter().map(|[x, z]| [middle[0] + out[0] * x, middle[1] + out[1] * x, 5.0 * z]).collect()
+    };
+    let nets = [ring(0), ring(1), ring(2)];
+    let mut m = to_neutral(&cube(1.0)).unwrap().model;
+    let curve = |id: &str, net| model::Curve { id: id.into(), carrier: CurveCarrier::Nurbs(net) };
+    m.curves = (0..3)
+        .map(|r| {
+            let net = NurbsCurve { degree: 2, knots: round.clone(), points: nets[r].clone(), weights: Some(weights.clone()), periodic: false };
+            curve(&format!("ring{r}"), net)
+        })
+        .collect();
+    let along = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0].map(|k: f64| {
+        let (r, part) = if k < 3.0 { (0, k / 3.0) } else { (1, k / 3.0 - 1.0) };
+        std::array::from_fn(|c| nets[r][0][c] + (nets[r + 1][0][c] - nets[r][0][c]) * part)
+    });
+    let knots = [vec![0.0; 4], vec![0.5; 3], vec![1.0; 4]].concat();
+    m.curves.push(curve("seam", NurbsCurve { degree: 3, knots, points: along.to_vec(), weights: None, periodic: false }));
+    m.vertices = (0..3).map(|r| model::Vertex { id: format!("v{r}"), point: nets[r][0], tolerance: None }).collect();
+    let edge = |id: String, curve: String, interval, start: usize, end: usize| model::Edge {
+        id,
+        carrier: EdgeCarrier::Bounded { curve, interval },
+        start: format!("v{start}"),
+        end: format!("v{end}"),
+        tolerance: None,
+    };
+    m.edges = (0..3).map(|r| edge(format!("ring{r}"), format!("ring{r}"), [0.0, 1.0], r, r)).collect();
+    m.edges.extend((0..2).map(|w| edge(format!("seam{w}"), "seam".into(), [0.5 * w as f64, 0.5 * (w + 1) as f64], w, w + 1)));
+    (m.surfaces, m.faces, m.loops, m.coedges) = Default::default();
+    let mut face = |surface: SurfaceCarrier, uses: Vec<(String, Sense, Option<Pcurve>)>| {
+        let (f, l) = (format!("f{}", m.faces.len()), format!("l{}", m.faces.len()));
+        m.surfaces.push(model::Surface { id: f.clone(), carrier: surface });
+        let first = m.coedges.len();
+        m.coedges.extend(uses.into_iter().enumerate().map(|(k, (edge, sense, pcurve))| Coedge {
+            id: format!("c{}", first + k),
+            owner_loop: l.clone(),
+            edge,
+            sense,
+            pcurve,
+        }));
+        let ring = m.coedges[first..].iter().map(|c| c.id.clone()).collect();
+        m.loops.push(model::Loop { id: l.clone(), face: f.clone(), boundary: Boundary::Ring(ring) });
+        let (shell, loops) = (m.shells[0].id.clone(), FaceLoops::Classified { outer: l, inner: Vec::new() });
+        m.faces.push(model::Face { id: f.clone(), shell, surface: f, sense: Sense::Forward, loops, tolerance: None });
+    };
+    let on = |origin: [f64; 2], direction: [f64; 2]| Some(Pcurve::Line { origin, direction });
+    for w in 0..2 {
+        let (from, to) = (0.5 * w as f64, 0.5 * (w + 1) as f64);
+        let wall = NurbsSurface {
+            u_degree: 2,
+            v_degree: 1,
+            u_knots: round.clone(),
+            v_knots: vec![from, from, to, to],
+            points: nets[w].iter().zip(&nets[w + 1]).map(|(a, b)| vec![*a, *b]).collect(),
+            weights: Some(weights.iter().map(|w| vec![*w; 2]).collect()),
+            u_periodic: false,
+            v_periodic: false,
+        };
+        let uses = vec![
+            (format!("ring{w}"), Sense::Forward, on([0.0, from], [1.0, 0.0])),
+            (format!("seam{w}"), Sense::Forward, on([1.0, 0.0], [0.0, 1.0])),
+            (format!("ring{}", w + 1), Sense::Reversed, on([0.0, to], [1.0, 0.0])),
+            (format!("seam{w}"), Sense::Reversed, on([0.0, 0.0], [0.0, 1.0])),
+        ];
+        face(SurfaceCarrier::Nurbs(wall), uses);
+    }
+    let cap = |origin, axis| SurfaceCarrier::Plane { frame: model::Frame { origin, axis, x: [0.0, 0.0, 1.0] } };
+    face(cap(rings[0].0, [0.0, -1.0, 0.0]), vec![("ring0".into(), Sense::Reversed, None)]);
+    face(cap(rings[2].0, [sin, cos, 0.0]), vec![("ring2".into(), Sense::Forward, None)]);
+    m.shells[0].faces = m.faces.iter().map(|f| f.id.clone()).collect();
+    let named = |ids: Vec<String>| (0..).zip(ids).collect();
+    let (faces, edges) = (m.faces.iter().map(|f| f.id.clone()).collect(), m.edges.iter().map(|e| e.id.clone()).collect());
+    NeutralBody { faces: named(faces), edges: named(edges), model: m, not_kept: Vec::new() }
+}
+
+/// A seam on half of a curve with a corner in its middle is that edge when it is read: the corner is at its end.
+#[test]
+fn a_seam_that_ends_at_its_curves_corner_is_the_same_edge_when_read() {
+    let back = from_neutral(&bent_pipe()).unwrap();
+    let mut read: Vec<u64> = back.edges.iter().map(|(from, _)| *from).collect();
+    read.sort_unstable();
+    assert_eq!(read, [0, 1, 2, 3, 4], "{:?}", back.not_kept);
+    assert!(back.body.validity().is_empty(), "{:?}", back.body.validity());
+    // Cut at the mitre and turned, the pipe is one cylinder along its middle.
+    let (area, volume) = (2.0 * PI * 5.0 * 20.0 + 50.0 * PI, 25.0 * PI * 20.0);
+    let mass = measure_mass(&back.body).unwrap();
+    close("the pipe's area", mass.area, area, 1.0 + area);
+    close("the pipe's volume", mass.volume, volume, 1.0 + area);
+}
