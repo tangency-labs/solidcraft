@@ -536,7 +536,8 @@ out of the Model tab's **Plugins** group and the **Plugins** menu:
  "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}}}
 ```
 
-The entry stays an ordinary `<plugin>.<entry>` command: MCP lists it as a tool, and scripts,
+The entry stays an ordinary `<plugin>.<entry>` command: MCP lists it as the tool
+`<plugin>__<entry>`, and scripts,
 `find_commands`, `call_command` and the plugin's own panels run it. **Preferences › Plugins** still
 lists it on the plugin's card, and `plugin.check` reports the entry with `host_ui` as declared.
 Because the entry has no host item, it declares no `slots` and is not in a
@@ -1978,10 +1979,15 @@ Every installed, enabled plugin's entries are tools for the assistant chat and f
 beside the built-in tools, so an agent can find and use what a plugin offers without opening it
 ([RFC 0002](rfcs/0002-plugins.md) section 6c).
 
-- **Named tools.** A command entry is the tool `<plugin>.<entry>`, with its input schema as the
-  tool's arguments. An importer entry is the tool `<plugin>.<entry>` titled "Open .ext files with
+- **Named tools.** A command entry is the tool `<plugin>__<entry>`, with its input schema as the
+  tool's arguments. An importer entry is the tool `<plugin>__<entry>` titled "Open .ext files with
   Plugin name", taking `path` and the importer's `options`; it opens the file as a new design through
   `file.import`. Export slots get their tools when exporters land.
+- **Names every client takes.** Some MCP clients accept only letters, digits, `_` and `-` in a tool
+  name, at most 64 characters with the client's own prefix, and leave out any other tool without
+  saying so. The listed name therefore has `__` where the command id has a dot; keep plugin and
+  entry ids short. `tools/call` takes the command id `<plugin>.<entry>` as well. Everywhere else
+  (`call_command`, `execute`, `batch`, scripts, `format`) the id is `<plugin>.<entry>`.
 - **Fresh every listing.** `tools/list` asks `plugin.tools` each time, so a plugin turned off or
   removed is gone from the next listing, and calling its tool is an unknown tool.
 - **Strict arguments.** MCP tool arguments are checked against the entry's declared schema:

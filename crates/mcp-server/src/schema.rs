@@ -165,6 +165,12 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
         {
             return format!("unknown tool `{name}` (did you mean `{closest}`?)");
         }
+        // A plugin's tool is listed as `<plugin>__<entry>`; no built-in tool or command has `__`.
+        if name.split_once("__").is_some_and(|(plugin, entry)| !plugin.is_empty() && !entry.is_empty()) {
+            return format!(
+                "unknown tool `{name}`: no installed, enabled plugin has this entry (it may have been turned off or removed); tools/list shows the plugin tools there are"
+            );
+        }
         let has_execute = defs.iter().any(|d| d["name"] == "execute");
         let has_call_command = defs.iter().any(|d| d["name"] == "call_command");
         if name.contains('.') || name.contains(':') || name.contains('_') {

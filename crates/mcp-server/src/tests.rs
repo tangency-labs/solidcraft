@@ -670,6 +670,10 @@ fn check_arguments_gives_strict_suggestions_for_common_mismatches() {
     let e = check_arguments(&defs, "timeline_export_script", &json!({})).unwrap_err();
     assert!(e.contains("\"command\": \"timeline.export_script\""), "{e}");
 
+    // The tool of a plugin turned off or removed says so, and names no command id made up from it.
+    let e = check_arguments(&defs, "gears__make", &json!({})).unwrap_err();
+    assert!(e.contains("unknown tool `gears__make`") && e.contains("turned off or removed") && !e.contains("gears._make"), "{e}");
+
     // Misspelled real MCP tools suggest the closest tool (case-insensitively) instead of turning `_` into a fake command id.
     let e = check_arguments(&defs, "list_command", &json!({})).unwrap_err();
     assert!(e.contains("did you mean `list_commands`") && !e.contains("list.command"), "{e}");
