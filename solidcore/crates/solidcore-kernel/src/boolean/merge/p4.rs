@@ -1145,7 +1145,7 @@ pub(crate) fn points_in_face(
 ) -> Result<bool> {
     use crate::intersect::point_class::PointClassification;
     use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
-    let mut scratch = b.clone_sharing_surface_caches();
+    let mut scratch = b.clone_for_query();
     for &point in points {
         let mut pc = PointClassification::new(tol);
         match point_3d_classify(
@@ -1232,7 +1232,7 @@ fn covered_by_coincident_partner_faces(
         return Ok(false);
     }
     let sf_tol = face::tolerance(sb, sf)?;
-    let mut scratch = pb.clone_sharing_surface_caches();
+    let mut scratch = pb.clone_for_query();
     for &point in &points {
         let mut covered = false;
         for &cand in &cands {
@@ -3511,7 +3511,7 @@ fn touches_tangentially(
         ok_to_make_uv_trim_curve: false,
         ..StepOffOptions::default()
     };
-    let mut scratch = source.clone_sharing_surface_caches();
+    let mut scratch = source.clone_for_query();
     for &e in &edges {
         let Some(edgeuse) = edge::edgeuse_of_face(source, e, Some(f))? else {
             return Ok(false);
@@ -3680,7 +3680,7 @@ fn on_boundary_pair_deleted(
         return Ok(false);
     }
     let tau = source.face(f)?.tolerance;
-    let mut scratch = source.clone_sharing_surface_caches();
+    let mut scratch = source.clone_for_query();
     // the samples: surface parameters on the face, inside its trims
     let mut samples: Vec<Point2> = Vec::new();
     let inside = |scratch: &mut Brep, point: Point3| -> Result<Option<bool>> {

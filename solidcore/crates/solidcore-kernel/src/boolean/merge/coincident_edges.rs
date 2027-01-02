@@ -166,7 +166,7 @@ fn faces_share_area(
     if edges_cross(k, b, fa, fb, tol)? {
         return Ok(true);
     }
-    let scratch = scratch.get_or_insert_with(|| b.clone_sharing_surface_caches());
+    let scratch = scratch.get_or_insert_with(|| b.clone_for_query());
     let mut read = false;
     for (of, on) in [(fa, fb), (fb, fa)] {
         let mut points = Vec::new();
