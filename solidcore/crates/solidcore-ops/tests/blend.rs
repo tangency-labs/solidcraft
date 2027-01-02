@@ -15999,13 +15999,13 @@ fn a_round_ending_where_a_slanted_wall_overhangs_its_plate_ends_on_the_wall() {
     }
 }
 
-/// A block 110 x 40 x 20 whose top falls away at 30 degrees behind y = 10, right of x = 78; a
-/// slanted plane ends that slope, through its triangle's side at x = 78 and (51, 45, 20). The
+/// A block 110 x 40 x 20 whose top falls away behind y = 10, right of x = 78, by `down` per mm;
+/// a slanted plane ends that slope, through its triangle's side at x = 78 and (51, 45, 20). The
 /// slope's top and back edges are rounded to `foot`. Returns it with the slanted plane's outward
 /// normal and a point on each of that face's two convex edges, on the top and on the back.
-fn slope_with_a_slanted_end(foot: f64) -> (Body, Vec3, [[f64; 3]; 2]) {
+fn slope_with_a_slanted_end(down: f64, foot: f64) -> (Body, Vec3, [[f64; 3]; 2]) {
     use solidcore_ops::{boolean::boolean, BooleanOp};
-    let fall = |y: f64| 20.0 - (y - 10.0) / 3.0_f64.sqrt();
+    let fall = |y: f64| 20.0 - (y - 10.0) * down;
     let corners = [[10.0, 20.0], [45.0, fall(45.0)], [45.0, 20.0]];
     let triangle: Vec<Curve> = (0..3)
         .map(|i| {
@@ -16111,7 +16111,9 @@ fn under_a_rounded_slope_edge(
 /// the slope's material, taken away in a box round the slope's foot on the slanted face. That
 /// box ended partway along the arc the earlier round adds to the foot, or a strip thinner than
 /// the round before the block's bottom, and what was left there refused sizes between others
-/// that build.
+/// that build. On a slope shallower than 30 degrees its side also ran a sliver inside the block's
+/// back, which refused most sizes, and it ended short of where the slope, carried on under the
+/// slanted face, comes out of the round, so the round took up to a percent too much.
 ///
 /// The round ends on the slope and on the earlier round that runs smoothly into it, both carried
 /// on, so what it takes is known. Up to the slope's plane alone each
@@ -16121,7 +16123,7 @@ fn under_a_rounded_slope_edge(
 /// start, the prisms overlap: at depth r (1 - cos q) under the slanted face each reaches
 /// r (1 - cos(phi - q)) under its own other face, a parallelogram, integrated over the depth.
 /// Behind that plane each takes the corner the earlier round cut off the slope as well
-/// ([`under_a_rounded_slope_edge`]): up to 3.1 percent at the sizes here. Two bands of sizes can
+/// ([`under_a_rounded_slope_edge`]): up to 10 percent at the sizes here. Two bands of sizes can
 /// still stop on the slope's plane and leave that corner: just past the size whose contact line
 /// reaches the slope (about half the earlier round's radius here), where the end's part on the slope is
 /// thinner than the tolerance, and below 1.56 times that radius, `1 / cos^2` of the angle between the
@@ -16132,18 +16134,25 @@ fn a_slanted_end_of_a_rounded_slope_rounds_at_every_size() {
 
     all_fixes();
     let [top, back] = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0)];
-    let slope = Vec3::new(0.0, 0.5, 0.75_f64.sqrt());
+    let steep = 1.0 / 3.0_f64.sqrt();
     let at = Vec3::new(78.0, 10.0, 20.0); // on the top, the slope and the slanted plane
     let on_back = Vec3::new(0.0, 40.0, 0.0);
-    // (foot's radius, the sizes, whether both ends lie on the earlier round and the slope)
-    for (foot, sizes, on_both) in [
-        (0.5, vec![0.3, 0.4, 0.7, 1.0, 1.2, 1.5, 2.0], true),
-        (1.0, vec![0.7, 0.8, 1.0, 1.2, 1.8], true),
-        (2.0, vec![0.7, 1.2, 1.5, 1.8, 2.0], true),
-        (1.0, vec![0.5, 1.5], false),
-        (2.0, vec![1.0], false),
+    // (the slope's fall per mm, foot's radius, the sizes, whether both ends lie on the earlier round
+    // and the slope); the falls are those of 30, 22, 16.7, 11.3 and 8.5 degrees
+    for (down, foot, sizes, on_both) in [
+        (steep, 0.5, vec![0.3, 0.4, 0.7, 1.0, 1.2, 1.5, 2.0], true),
+        (steep, 1.0, vec![0.7, 0.8, 1.0, 1.2, 1.8], true),
+        (steep, 2.0, vec![0.7, 1.2, 1.5, 1.8, 2.0], true),
+        (steep, 1.0, vec![0.5, 1.5], false),
+        (steep, 2.0, vec![1.0], false),
+        (0.4, 0.5, vec![0.4, 0.54, 1.0, 1.5], true),
+        (0.3, 0.5, vec![0.4, 0.8, 1.3], true),
+        (0.3, 1.0, vec![0.72, 1.6], true),
+        (0.2, 0.5, vec![0.4, 1.0, 1.6], true),
+        (0.15, 1.0, vec![0.6, 2.0], true),
     ] {
-        let (part, n, edges) = slope_with_a_slanted_end(foot);
+        let (part, n, edges) = slope_with_a_slanted_end(down, foot);
+        let slope = Vec3::new(0.0, down, 1.0).unitize().unwrap();
         let before = volume(&part);
         // what a round of 1 takes along the edge of the slanted plane and `m` (through `p`),
         // from `start` to the slope, as a multiple of r^2 and of r^3
@@ -16202,7 +16211,7 @@ fn a_slanted_end_of_a_rounded_slope_rounds_at_every_size() {
             ]
             .map(|x| (r, x))
         }) {
-            let what = format!("foot {foot}, r {r}, {what}");
+            let what = format!("fall {down}, foot {foot}, r {r}, {what}");
             let b = rounded_together(part, &[(edges, r)], &what);
             let taken = before - volume(&b);
             let to_plane =
