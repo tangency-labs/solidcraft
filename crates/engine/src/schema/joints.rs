@@ -1223,6 +1223,11 @@ pub struct DriveJointParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointKeyList")]
     pub keep: Option<JointKeyList>,
+    /// Hold every other actuated joint (one with a motor drive in `dynamics` or keyed in a motion
+    /// study, excluding the driven joint and motion-link followers) at its current value while the
+    /// rest of a closed loop follows. Default: false.
+    #[serde(default)]
+    pub hold_other_actuators: Option<bool>,
 }
 
 fn drive_required(schema: &mut Schema) {
@@ -1263,6 +1268,7 @@ impl<'de> Deserialize<'de> for DriveJointParams {
             continuous: flag(&m, "continuous")?,
             stop_at_budget: flag(&m, "stop_at_budget")?,
             keep: listed(&m, "keep", |v| JointKeyList::read(v).map_err(|e| e.replace("`joints`", "`keep`")))?,
+            hold_other_actuators: flag(&m, "hold_other_actuators")?,
         })
     }
 }

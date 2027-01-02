@@ -4233,29 +4233,54 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
 /// The most values `joint.drive` lists in `followed`.
 const MAX_FOLLOWED: usize = 100;
 
-/// The values of the joints `joint.drive`'s `keep` names, each where it is now: the solve of a
-/// closed loop leaves them there. The driven joint `id`, and a value a motion link sets, cannot be
-/// kept.
+/// The values of the joints `joint.drive`'s `keep` names (and, with `hold_other_actuators: true`,
+/// every other actuated joint — one with a motor drive in `dynamics` or keyed in a motion study),
+/// each where it is now: the solve of a closed loop leaves them there. The driven joint `id`, and
+/// a value a motion link sets, cannot be kept.
 fn kept_values(s: &Session, p: &Value, id: u64, cmd: &str) -> Result<joints::Held> {
     let mut kept = joints::Held::new();
-    let Some(list) = p.get("keep").filter(|v| !v.is_null()) else { return Ok(kept) };
-    let list = list
-        .as_array()
-        .filter(|list| list.len() <= MAX_REACH_JOINTS)
-        .ok_or_else(|| bad(cmd, format!("`keep` must be a list of joints (ids or names), at most {MAX_REACH_JOINTS}")))?;
+    let hold_others = bool_(p, "hold_other_actuators").unwrap_or(false);
+    let list_opt = p.get("keep").filter(|v| !v.is_null());
+    if list_opt.is_none() && !hold_others {
+        return Ok(kept);
+    }
     let vals = active_joint_values(&s.doc);
-    for key in list {
-        let other = joint_id(s, Some(key), cmd)?;
-        let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == other) else { continue };
-        if other == id {
-            return Err(bad(cmd, format!("`{}` is the joint driven: `keep` names other joints of its loop", j.name)));
-        }
-        for i in 0..j.kind.dofs().len() {
-            if let Some((why, _)) = link_sets(s, j, i) {
-                return Err(bad(cmd, format!("`{}` cannot be kept where it is: its {why}", j.name)));
+    if let Some(list) = list_opt {
+        let list = list
+            .as_array()
+            .filter(|list| list.len() <= MAX_REACH_JOINTS)
+            .ok_or_else(|| bad(cmd, format!("`keep` must be a list of joints (ids or names), at most {MAX_REACH_JOINTS}")))?;
+        for key in list {
+            let other = joint_id(s, Some(key), cmd)?;
+            let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == other) else { continue };
+            if other == id {
+                return Err(bad(cmd, format!("`{}` is the joint driven: `keep` names other joints of its loop", j.name)));
             }
-            let at = vals.get(&other).and_then(|q| q.get(i)).copied().unwrap_or(0.0);
-            kept.insert((other, i), at);
+            for i in 0..j.kind.dofs().len() {
+                if let Some((why, _)) = link_sets(s, j, i) {
+                    return Err(bad(cmd, format!("`{}` cannot be kept where it is: its {why}", j.name)));
+                }
+                let at = vals.get(&other).and_then(|q| q.get(i)).copied().unwrap_or(0.0);
+                kept.insert((other, i), at);
+            }
+        }
+    }
+    if hold_others {
+        for j in &s.doc.assembly.joints {
+            if j.id == id || j.suppressed {
+                continue;
+            }
+            for i in 0..j.kind.dofs().len() {
+                if link_sets(s, j, i).is_some() {
+                    continue;
+                }
+                let has_drive = j.dynamics.get(i).and_then(Option::as_ref).is_some_and(|d| d.drive.is_some());
+                let in_study = s.doc.assembly.studies.iter().any(|st| st.keys.iter().any(|k| k.joint == j.id && k.index == i));
+                if has_drive || in_study {
+                    let at = vals.get(&j.id).and_then(|q| q.get(i)).copied().unwrap_or(0.0);
+                    kept.entry((j.id, i)).or_insert(at);
+                }
+            }
         }
     }
     Ok(kept)
