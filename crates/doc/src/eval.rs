@@ -8237,9 +8237,35 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
         if let FeatureKind::Sketch { sketch, .. } = &mut g.kind {
             fingerprint_sketch(sketch);
         }
-        return serde_json::to_string(&g).unwrap_or_default();
+        return positive_zeros(serde_json::to_string(&g).unwrap_or_default());
     }
-    serde_json::to_string(f).unwrap_or_default()
+    positive_zeros(serde_json::to_string(f).unwrap_or_default())
+}
+
+/// `json` with every number `-0.0` written `0.0`. The two are equal, so features that differ only
+/// there are equal, and the text kept for one stands for the other ([`hash_feature_json`]): both
+/// must be written alike, or a feature's fingerprint depends on which was written last.
+fn positive_zeros(json: String) -> String {
+    if !json.contains("-0.0") {
+        return json;
+    }
+    let mut out = String::with_capacity(json.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for (i, c) in json.char_indices() {
+        if in_string {
+            in_string = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+        } else if c == '"' {
+            in_string = true;
+        } else if c == '-'
+            && json.get(i..).is_some_and(|rest| rest.starts_with("-0.0"))
+            && !matches!(json.as_bytes().get(i + 4), Some(b'0'..=b'9' | b'e' | b'E'))
+        {
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Store in `stored` the solution `solved` holds for it: the positions, the circle and ellipse
