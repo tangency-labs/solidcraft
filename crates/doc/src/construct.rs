@@ -2395,6 +2395,20 @@ fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     Ok(touched_face(b, f))
 }
 
+/// The point of the line along which the tangent plane at `on` touches the cylinder or cone `s`
+/// that is level, along the axis, with the middle of `face` (its area centroid). `None` for
+/// another surface, which the plane touches at one point or round a circle, and where the face
+/// can't be measured.
+fn contact_middle(ctx: &Ctx, face: &GeoRef, s: FaceSurface, on: Vec3) -> Option<Vec3> {
+    let GeoRef::Face { at, name, body } = face else { return None };
+    if !matches!(s, FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }) {
+        return None;
+    }
+    let (b, f) = tangent_face(ctx.st, *at, name, body).ok()?;
+    let middle = crate::face_anchor::face_centroid(b, &[f])?;
+    kernel::datum::contact_point_level(s, on, middle).ok()
+}
+
 /// The cylinder a tangent plane's reference lies on and where it was picked, found as the plane's
 /// own face is; `None` for any other reference, a flat face among them.
 fn reference_cylinder(ctx: &Ctx, g: &GeoRef) -> Option<(FaceSurface, Vec3)> {
@@ -2888,7 +2902,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             Err(bad("a point places the plane where it touches, and a reference turns it: give one or the other"))
         }
         PlaneRef::Tangent { face, point: Some(at), .. } => tangent_at_point(ctx, face, at),
-        PlaneRef::Tangent { face, at, reference, angle, point: None, sides } => {
+        PlaneRef::Tangent { face, at, reference, angle, point: None, sides, centred } => {
             let s = match touched_surface(ctx, face)? {
                 Touched::Surface(s) => s,
                 // Any other curved face: where it is nearest the point, with its normal there.
@@ -2924,7 +2938,9 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
                 None => *at,
             };
             let (on, n) = kernel::datum::surface_foot_and_normal(s, at).map_err(|e| worded(Asked::Tangent, e))?;
-            Plane::from_normal(on, facing_as_saved(ctx, face, on, n)).ok_or_else(degenerate)
+            let n = facing_as_saved(ctx, face, on, n);
+            let origin = if *centred { contact_middle(ctx, face, s, on).unwrap_or(on) } else { on };
+            Plane::from_normal(origin, n).ok_or_else(degenerate)
         }
         PlaneRef::Perpendicular { plane: base, line: l } => {
             let pl = plane(ctx, base)?;

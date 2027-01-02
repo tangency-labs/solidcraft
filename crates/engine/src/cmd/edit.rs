@@ -7283,6 +7283,21 @@ fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
 /// `named` is the feature before its bodies were renamed for the edit, `None` where none were.
+fn keep_tangent_origin(before: &solidcraft_doc::PlaneRef, after: &mut solidcraft_doc::PlaneRef) {
+    use solidcraft_doc::PlaneRef;
+    let mut before = before;
+    while let PlaneRef::Flipped { base, .. } | PlaneRef::Attached { base, .. } = before {
+        before = base;
+    }
+    let mut after = after;
+    while let PlaneRef::Flipped { base, .. } | PlaneRef::Attached { base, .. } = after {
+        after = base;
+    }
+    if let (PlaneRef::Tangent { centred: false, point: None, .. }, PlaneRef::Tangent { centred, .. }) = (before, after) {
+        *centred = false;
+    }
+}
+
 fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -8268,6 +8283,11 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     // So does a scale by different factors: they stay along the directions it was made with.
     if let (FeatureKind::Scale { turn: before, .. }, FeatureKind::Scale { factors: Some(_), turn: after, .. }) = (&old.kind, &mut new.kind) {
         *after = *before;
+    }
+    // A tangent plane saved with its origin at the picked point keeps it there through an edit,
+    // so what is sketched on it does not move (#44446).
+    if let (FeatureKind::ConstructionPlane { plane: before }, FeatureKind::ConstructionPlane { plane: after }) = (&old.kind, &mut new.kind) {
+        keep_tangent_origin(before, after);
     }
     // A reversed plane stays turned over the way it was saved (#30164): one seen from behind
     // about its y axis (written by hand or by a script) keeps that, so its x axis does not swing.

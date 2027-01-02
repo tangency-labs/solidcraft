@@ -802,6 +802,31 @@ pub fn surface_axis(s: &Analytic) -> Result<Line> {
     })
 }
 
+/// The point of the line along which the tangent plane at `on` touches a cylinder or cone, level
+/// along the axis with `level`: where that line meets the plane square to the axis through `level`.
+///
+/// # Errors
+/// [`Error::Argument`] for another kind of surface or a number not finite; those of the kernel's
+/// plane constructions.
+pub fn contact_point_level(s: &Analytic, on: Point, level: Point) -> Result<Point> {
+    analytic_finite(s)?;
+    finite(&[on, level])?;
+    if !matches!(s, Analytic::Cylinder { .. } | Analytic::Cone { .. }) {
+        return Err(Error::Argument);
+    }
+    run("datum::contact_point_level", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        let surface = kanalytic(s)?;
+        let (foot, normal) = kd::surface::foot_and_normal(&surface, v(on), &tol)?;
+        let axis = kd::surface::axis_of(&surface)?;
+        // The line of contact is where the tangent plane meets the plane of the axis and `on`.
+        let along_axis = kd::plane_through_line_and_point(&axis, foot, &tol)?;
+        let contact = kd::planes_meet(&kd::Plane::from_normal(foot, normal)?, &along_axis, &tol)?;
+        let square = kd::Plane::from_normal(v(level), axis.direction)?;
+        Ok(arr(kd::line_meets_plane(&contact, &square, &tol)?))
+    })
+}
+
 /// The centre of a sphere or torus.
 ///
 /// # Errors

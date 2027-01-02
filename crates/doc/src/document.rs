@@ -273,6 +273,10 @@ pub enum PlaneRef {
         /// (#12563). None: the one nearest the two picks.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sides: Option<TangentSides>,
+        /// On a cylinder or cone, the plane's origin is on the line where it touches, level with
+        /// the middle of the face (its area centroid), not at the picked point (#44446).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        centred: bool,
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
     /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along
