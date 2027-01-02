@@ -443,6 +443,29 @@ fn measuring_a_body_its_feature_failed_to_build_names_the_failure_in_every_place
     assert!(e.contains("unknown body name"), "{e}");
 }
 
+/// A body named twice in `bodies` is measured once, as `inspect.center_of_mass` and
+/// `inspect.clearance` take it; it is not refused as an unknown name. A name no body has is
+/// refused and named.
+#[test]
+fn measuring_a_body_named_twice_measures_it_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "B"}));
+    let once = run(&mut s, "inspect.measure", json!({"bodies": ["A"]}));
+    let twice = run(&mut s, "inspect.measure", json!({"bodies": ["A", "A"]}));
+    assert_eq!(twice, once);
+    assert_eq!(twice["bodies"].as_array().map(Vec::len), Some(1), "{twice}");
+    assert_eq!(num(&twice["total"]["volume_mm3"]), 6000.0, "{twice}");
+    let mixed = run(&mut s, "inspect.measure", json!({"bodies": ["B", "A", "B"], "count_only": true}));
+    assert_eq!(mixed["body_count"], 2, "{mixed}");
+    let e = s.execute("inspect.measure", &json!({"bodies": ["A", "A", "Nope"]})).unwrap_err().to_string();
+    assert!(e.contains("unknown body name `Nope`"), "{e}");
+    // Picked as items, a body that is not there is named too, not called an item that can't be measured.
+    let e =
+        s.execute("inspect.measure", &json!({"items": [{"type": "body", "name": "A"}, {"type": "body", "name": "Nope"}]})).unwrap_err().to_string();
+    assert!(e.contains("no body named 'Nope'"), "{e}");
+}
+
 #[test]
 fn nested_repeated_subassembly_reports_canonical_paths_warnings_and_mass() {
     let mut s = Session::default();

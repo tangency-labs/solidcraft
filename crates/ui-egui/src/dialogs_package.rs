@@ -66,23 +66,28 @@ pub fn run(app: &mut SolveApp, f: &Package) -> Result<(), String> {
     Ok(())
 }
 
-/// The status once packaged: the links that could not come in are said, each one in the log.
+/// The status once packaged: the links that could not come in, or else what a package without
+/// history leaves out, are said, each one in the log.
 pub(crate) fn report(app: &mut SolveApp, path: &str, r: &Value) {
     let shown = crate::display_user_path(path).to_string();
-    let missing: Vec<&str> = r["not_included"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    match missing.first() {
-        None => app.set_localized_status(solidcraft_ui_text::format("package.done", &[("path", &shown)]), false),
-        Some(first) => {
-            for m in &missing {
-                app.session.echo(format!("Package: {m}"));
-            }
-            let count = missing.len().to_string();
-            let first = crate::i18n::tr_diagnostic(first);
-            app.set_localized_status(
-                solidcraft_ui_text::format("package.done_missing", &[("path", &shown), ("count", &count), ("first", &first)]),
-                true,
-            );
-        }
+    let listed = |key: &str| -> Vec<&str> { r[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect() };
+    let (missing, left_out) = (listed("not_included"), listed("left_out"));
+    for m in missing.iter().chain(&left_out) {
+        app.session.echo(format!("Package: {m}"));
+    }
+    if let Some(first) = missing.first() {
+        let count = missing.len().to_string();
+        let first = crate::i18n::tr_diagnostic(first);
+        app.set_localized_status(solidcraft_ui_text::format("package.done_missing", &[("path", &shown), ("count", &count), ("first", &first)]), true);
+    } else if let Some(first) = left_out.first() {
+        let count = left_out.len().to_string();
+        let first = crate::i18n::tr_diagnostic(first);
+        app.set_localized_status(
+            solidcraft_ui_text::format("package.done_left_out", &[("path", &shown), ("count", &count), ("first", &first)]),
+            true,
+        );
+    } else {
+        app.set_localized_status(solidcraft_ui_text::format("package.done", &[("path", &shown)]), false);
     }
 }
 
@@ -127,5 +132,23 @@ mod tests {
             app.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
         );
         assert!(app.session.log.iter().any(|l| l.contains("plate")));
+    }
+
+    #[test]
+    fn a_package_without_history_says_what_it_leaves_out() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"})).unwrap();
+        h.app.run("drawing.create", json!({"name": "Cube sheet"})).unwrap();
+        let dir = h.dir.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("flat.sc").to_string_lossy().into_owned())))));
+        run(&mut h.app, &Package { keep_history: false, bodies: vec![("Cube".into(), false)] }).unwrap();
+        h.settle();
+        assert!(h.dir.join("flat.sc").exists());
+        assert!(
+            h.app.messages.iter().any(|m| m.text.contains("flat.sc") && m.text.contains("Cube sheet")),
+            "{:?}",
+            h.app.messages.iter().map(|m| &m.text).collect::<Vec<_>>()
+        );
+        assert!(h.app.session.log.iter().any(|l| l.contains("Cube sheet")), "{:?}", h.app.session.log);
     }
 }

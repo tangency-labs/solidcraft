@@ -2055,6 +2055,7 @@ pub(crate) fn global_surface_intersect_into<O: SolutionObject + Copy + PartialEq
                 PlaneOwner::of(this)?,
                 uv_domain,
                 approx_tol_3d,
+                &mut Vec::new(),
             )?;
             core::mem::swap(&mut x.surface1_uv_curves, &mut x.surface2_uv_curves);
             need_nurb_intersection = x.needs_more_intersections;

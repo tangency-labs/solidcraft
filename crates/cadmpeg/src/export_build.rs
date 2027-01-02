@@ -64,7 +64,7 @@ use cadmpeg_ir::math::{Point3, Vector3};
 use cadmpeg_ir::products::{ExternalDocument, Occurrence, ProductDefinition, ProductDefinitionKind, Storage};
 use cadmpeg_ir::references::InstanceTarget;
 use cadmpeg_ir::scalar::{FiniteReal, PositiveLength};
-use cadmpeg_ir::tessellation::{Meshed, Tessellation, TessellationMesh, TessellationTriangleGroup};
+use cadmpeg_ir::tessellation::{Meshed, Tessellation, TessellationId, TessellationMesh, TessellationTriangleGroup};
 use cadmpeg_ir::topology::{Body, BodyKind, Color};
 use cadmpeg_ir::transform::Transform;
 use solidcraft_doc::Mat;
@@ -116,6 +116,10 @@ pub(crate) struct Writes {
     /// Each pcurve states its own parameter range (its coedge's), and each use whether it is
     /// declared isoparametric (never, as that is only a hint), for a writer that must have both.
     pub stated_pcurves: bool,
+    /// A body with no exact shape is written as a mesh of the component that holds it, with the
+    /// body's name, colour and looks: the writer takes a body's mesh only as a stand-in beside
+    /// the body's exact shape, and leaves it out where there is none.
+    pub own_meshes: bool,
     /// The writer names each solid after its body; else a warning says the names are not written.
     pub solid_names: bool,
     /// Whether the writer takes a body's exact shape (the body alone in a model, planned by the
@@ -135,6 +139,7 @@ impl Writes {
         planar_pcurves: true,
         named_bodies: true,
         stated_pcurves: false,
+        own_meshes: true,
         solid_names: true,
         admit: None,
     };
@@ -159,7 +164,7 @@ pub(crate) fn design_for(
     writes: Writes,
 ) -> Result<Built, BuildError> {
     let _span = solidcraft_profile::span("cadmpeg", "export_build.design");
-    let root = clean(&model.name).or_else(|| clean(name)).unwrap_or_else(|| "Design".into());
+    let root = options.root_name.as_deref().and_then(clean).or_else(|| clean(&model.name)).or_else(|| clean(name)).unwrap_or_else(|| "Design".into());
     let mut b = Builder::new(model, options, writes);
     let structure = model.structure.as_ref();
     if structure.is_some() && !writes.products {
@@ -269,6 +274,11 @@ struct Builder<'a> {
     optics: &'a [crate::OpticsPlan],
     /// Each body as its mesh alone ([`crate::ExportOptions::meshes_only`]).
     meshes_only: bool,
+    /// How the physics is written ([`crate::ExportOptions::simulation`]).
+    simulation: crate::Simulation,
+    /// Each placement of a component placed once named after the component
+    /// ([`crate::ExportOptions::component_names`]).
+    component_names: bool,
     /// The stage has Y up ([`crate::ExportOptions::y_up`]).
     y_up: bool,
     /// The colour of a body with none ([`crate::ExportOptions::default_colour`]).
@@ -314,6 +324,8 @@ impl<'a> Builder<'a> {
             decal_count: 0,
             optics: &[],
             meshes_only: options.meshes_only,
+            simulation: options.simulation.clone(),
+            component_names: options.component_names,
             y_up: options.y_up,
             default_colour: options.default_colour,
             optical: HashMap::new(),
@@ -346,6 +358,9 @@ impl<'a> Builder<'a> {
         // Then, while every body still is one: a later step can make a mesh of its component of it.
         if self.writes.named_bodies {
             self.keep_body_names()?;
+        }
+        if self.writes.own_meshes {
+            self.own_meshes();
         }
         if !self.writes.planar_pcurves {
             without_planar_pcurves(&mut self.ir);
@@ -393,6 +408,77 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Each body with no exact shape becomes the mesh of the definition that holds it, which
+    /// takes the body's name, colour, visibility and look ([`Writes::own_meshes`]). A look bound
+    /// to the mesh itself (a render setup's textures) stays before the body's.
+    fn own_meshes(&mut self) {
+        let exact: HashSet<&BodyId> = self.ir.geometry.regions.iter().map(|r| &r.body).collect();
+        let shapeless: HashMap<BodyId, Body> =
+            self.ir.geometry.bodies.iter().filter(|b| !exact.contains(&b.id)).map(|b| (b.id.clone(), b.clone())).collect();
+        let owners: HashMap<BodyId, ProductDefinitionId> =
+            self.ir.model.product_definitions.iter().flat_map(|d| d.bodies.iter().map(|b| (b.clone(), d.id.clone()))).collect();
+        let mut meshes: HashMap<BodyId, TessellationId> = HashMap::new();
+        for t in &mut self.ir.model.tessellations {
+            let Some((body, definition)) = t.of.body().and_then(|b| Some((shapeless.get(b)?, owners.get(b)?))) else { continue };
+            meshes.insert(body.id.clone(), t.id.clone());
+            t.of = Meshed::Definition {
+                definition: definition.clone(),
+                name: body.name.as_deref().and_then(NonBlankString::new),
+                color: body.color,
+                visible: body.visible,
+            };
+        }
+        let model = &mut self.ir.model;
+        let own: HashSet<TessellationId> = model
+            .appearance_bindings
+            .iter()
+            .filter_map(|b| match &b.target.entity {
+                AppearanceTarget::Tessellation(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        model.appearance_bindings.retain_mut(|b| {
+            let AppearanceTarget::Body(body) = &b.target.entity else { return true };
+            let Some(mesh) = meshes.get(body) else { return true };
+            if own.contains(mesh) {
+                return false;
+            }
+            b.target.entity = AppearanceTarget::Tessellation(mesh.clone());
+            true
+        });
+        for d in &mut model.product_definitions {
+            d.bodies.retain(|b| !meshes.contains_key(b));
+        }
+        for s in &mut self.ir.design.scopes {
+            s.unproduced.retain(|b| !meshes.contains_key(b));
+        }
+        self.ir.geometry.bodies.retain(|b| !meshes.contains_key(&b.id));
+        // The writer writes a placement of one mesh alone, both of one name, as that mesh, hidden
+        // where the placement is: a hidden mesh that is all its definition holds hides the
+        // definition's placements too.
+        let model = &mut self.ir.model;
+        let mut held: HashMap<&ProductDefinitionId, (usize, bool)> = HashMap::new();
+        for t in &model.tessellations {
+            if let Meshed::Definition { definition, visible, .. } = &t.of {
+                let (count, hidden) = held.entry(definition).or_insert((0, true));
+                *count += 1;
+                *hidden &= *visible == Some(false);
+            }
+        }
+        let hidden: HashSet<&ProductDefinitionId> = model
+            .product_definitions
+            .iter()
+            .filter(|d| d.bodies.is_empty() && d.occurrences.is_empty() && held.get(&d.id) == Some(&(1, true)))
+            .map(|d| &d.id)
+            .collect();
+        for o in model.occurrences.iter_mut().filter(|o| hidden.contains(&o.prototype)) {
+            o.visible = Some(false);
+        }
+    }
+
+    /// Each definition placed once, holding one body and placing nothing, whose body is named
+    /// other than the placement: the body moves to a definition of its own named as this one,
+    /// placed in that placement with no offset and named after the body.
     /// The bodies whose names would not reach the file each get a definition of their own, placed
     /// where they are and named after the body: the writer keeps the whole name of a placement
     /// (`My Part` as the display name of the prim `My_Part`), of a body only its prim's. Such a
@@ -859,7 +945,12 @@ impl<'a> Builder<'a> {
                 } else {
                     definition.clone()
                 };
-                let id = self.occurrence(made, &target, &owner, placement, clean(&o.name))?;
+                // A component placed once may give its placement its own name.
+                let name = match keys.get(&o.component).and_then(|k| names.get(*k)) {
+                    Some(component) if self.component_names && paths.get(&o.component).copied().unwrap_or(0) == 1 => Some(component.clone()),
+                    _ => clean(&o.name),
+                };
+                let id = self.occurrence(made, &target, &owner, placement, name)?;
                 made += 1;
                 if structure.hidden_placements.contains(&placed)
                     && let Some(occurrence) = self.ir.model.occurrences.last_mut()
@@ -885,13 +976,14 @@ impl<'a> Builder<'a> {
         if self.physics
             && let Some(design_physics) = &self.model.physics
         {
-            let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &design, &self.masses)?;
+            let physics = crate::export_physics::build(design_physics, &structure.placements, &placed_ids, &design, &self.masses, &self.simulation)?;
             self.warnings.extend(physics.warnings);
             self.joints(&design, physics.joints)?;
             self.ir.model.mass_properties.extend(physics.masses);
             self.ir.model.rigid_bodies.extend(physics.rigid_bodies);
             self.ir.model.articulations.extend(physics.articulations);
             self.ir.model.physics_scenes.extend(physics.scenes);
+            self.ir.model.solver_settings.extend(physics.settings);
         }
         Ok(())
     }

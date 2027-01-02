@@ -412,3 +412,333 @@ fn a_linked_drawing_source_cannot_measure_the_hosts_similarly_named_body() {
     let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
     assert!(error.contains("Housing span") && error.contains("linked design"), "{error}");
 }
+
+// Whole replies of today's command, pinned so that moving the calculation out of the engine cannot
+// change a result (#36586).
+//
+// Numbers are compared to the last bit. That holds on every platform: the command's `ln`, `cos` and
+// `exp` are `cad_geom::det`'s, which give the same bits everywhere (cad-geom's `tests/det_bits.rs`),
+// and everything else is `+ - * /` and `sqrt`, which IEEE 754 rounds one way only.
+//
+// No expected number was copied from the command. Most inputs are sums of powers of two, so the
+// worst case and RSS come out exact by hand. The sampled numbers and `p_bind_analytical` were worked
+// out by a separate script from the published methods, in doubles and in the command's order of
+// operations: SplitMix64 (checked against its published test vector), u = (top 53 bits + 0.5) / 2^53,
+// Box-Muller `sqrt(-2 ln u1) cos(2 pi u2)`, Abramowitz & Stegun 7.1.26, and the `log`, `cos` and
+// `exp` of FreeBSD's msun, which `det` uses. A trial draws each contributor's dimension, then its
+// coating, and draws nothing for a zero band.
+
+/// Checks every field of `got` against `want`, with no field missing or extra, and that no zero is
+/// written `-0.0` (which compares equal to `0.0`).
+fn assert_whole_reply(got: &Value, want: &Value) {
+    assert_eq!(got, want, "got {got:#}\nwant {want:#}");
+    let mut found = Vec::new();
+    negative_zeros(got, "reply", &mut found);
+    assert!(found.is_empty(), "negative zero at {found:?} in {got}");
+}
+
+/// Three contributors with fixed numbers: unequal limits (the tab's both below nominal), signs -1 and
+/// -2, both coating effects, a coating with and without its own tolerance, and ±4 sigma scatter.
+///
+/// | | midpoint | half band | coating shift | coating half band | sigma, in 1/64 mm |
+/// |---|---|---|---|---|---|
+/// | Slot, +1 | 20.5 + (0.375 - 0.125)/2 = 20.625 | 0.25 | -2 x 0.0625 = -0.125 | 2 x 0.03125 = 0.0625 | 4 and 1 |
+/// | Tab, -1 | 20 + (-0.125 - 0.375)/2 = 19.75 | 0.125 | 0 | 0 | 2 |
+/// | Shim, -2 | 0.125 | 0.0625, doubled | -2 x 0.03125 = -0.0625 | 0 | 2 |
+#[test]
+fn a_stack_of_plain_numbers_gives_this_whole_reply() {
+    let mut s = crate::session();
+    let r = run(
+        &mut s,
+        "inspect.tolerance_stack",
+        json!({
+            "contributors": [
+                {
+                    "name": "Slot", "nominal": 20.5, "plus": 0.375, "minus": -0.125, "sigma_level": 4,
+                    "coating_thickness": 0.0625, "coating_tolerance": 0.03125, "coating_surfaces": 2
+                },
+                {"name": "Tab", "nominal": 20, "plus": -0.125, "minus": -0.375, "sign": -1, "sigma_level": 4},
+                {
+                    "name": "Shim", "nominal": 0.125, "tolerance": 0.0625, "sign": -2, "sigma_level": 4,
+                    "coating_thickness": 0.03125, "coating_effect": "add_to_dimension"
+                }
+            ],
+            "min_clearance": 0.28125,
+            "rss_sigma": 2,
+            "trials": 4,
+            "seed": 7
+        }),
+    );
+    let want = json!({
+        // 20.5 - 20 - 2 x 0.125 = 0.25, less the coatings' 0.125 + 0.0625.
+        "nominal": 0.0625,
+        "nominal_uncoated": 0.25,
+        "coating_shift_total": -0.1875,
+        "min_clearance": 0.28125,
+        // Mean 20.625 - 19.75 - 0.25 - 0.1875 = 0.4375; half band 0.25 + 0.0625 + 0.125 + 0.125 = 0.5625.
+        "worst_case": {"min": -0.125, "max": 1.0, "half_band": 0.5625, "binds": true},
+        // sqrt(4^2 + 1^2 + 2^2 + 2^2) / 64 = 5/64. The lower bound 0.4375 - 2 x 5/64 is exactly
+        // `min_clearance`, and touching it does not bind. z = -2: the approximation gives the exact
+        // 0.0227501319 to within its 7.5e-8.
+        "rss": {
+            "mean": 0.4375, "std_dev": 0.078125, "sigma_multiplier": 2.0, "min": 0.28125, "max": 0.59375,
+            "p_bind_analytical": 0.02275006288725641, "binds": false
+        },
+        // The four trials: 0.5346199105121796, 0.3698659016409792, 0.4423546611274428, 0.44048796411322677.
+        "monte_carlo": {
+            "trials": 4, "seed": 7, "mean": 0.4468321093484571, "std_dev": 0.0675544000130499,
+            "min": 0.3698659016409792, "max": 0.5346199105121796,
+            "p01": 0.37198456351514664, "p05": 0.38045921101181635, "p50": 0.4414213126203348,
+            "p95": 0.5207801231044691, "p99": 0.5318519530306375, "bind_count": 0, "p_bind": 0.0
+        },
+        // Variance shares 17/25, 4/25 and 4/25; the slot's sigma is sqrt(17)/64.
+        "contributors": [
+            {
+                "name": "Slot", "nominal": 20.5, "plus": 0.375, "minus": -0.125, "sign": 1.0, "effective_mean": 20.5,
+                "worst_case_half_band": 0.3125, "coating_shift": -0.125, "std_dev": 0.06442352540027595,
+                "variance_share_pct": 68.0, "distribution": "normal"
+            },
+            {
+                "name": "Tab", "nominal": 20.0, "plus": -0.125, "minus": -0.375, "sign": -1.0, "effective_mean": -19.75,
+                "worst_case_half_band": 0.125, "coating_shift": 0.0, "std_dev": 0.03125,
+                "variance_share_pct": 16.0, "distribution": "normal"
+            },
+            {
+                "name": "Shim", "nominal": 0.125, "plus": 0.0625, "minus": -0.0625, "sign": -2.0, "effective_mean": -0.3125,
+                "worst_case_half_band": 0.125, "coating_shift": -0.0625, "std_dev": 0.03125,
+                "variance_share_pct": 16.0, "distribution": "normal"
+            }
+        ]
+    });
+    assert_whole_reply(&r, &want);
+}
+
+/// Two length parameters, one in centimetres and one without a unit (read as mm), with uniform and
+/// triangular scatter.
+#[test]
+fn a_stack_of_length_parameters_gives_this_whole_reply() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "bore_depth", "expression": "2 cm"}));
+    run(&mut s, "parameters.add", json!({"name": "spacer", "expression": "19.5"}));
+    let r = run(
+        &mut s,
+        "inspect.tolerance_stack",
+        json!({
+            "contributors": [
+                {"name": "Bore depth", "parameter": "bore_depth", "tolerance": 0.125, "distribution": "uniform"},
+                {"parameter": "spacer", "tolerance": 0.25, "sign": -1, "distribution": "triangular"}
+            ],
+            "min_clearance": 0.46875,
+            "trials": 4,
+            "seed": 7
+        }),
+    );
+    let want = json!({
+        "nominal": 0.5,
+        "nominal_uncoated": 0.5,
+        "coating_shift_total": 0.0,
+        "min_clearance": 0.46875,
+        // 20 - 19.5 = 0.5, half band 0.125 + 0.25.
+        "worst_case": {"min": 0.125, "max": 0.875, "half_band": 0.375, "binds": true},
+        // Variance 0.125^2/3 (uniform) + 0.25^2/6 (triangular) = 0.125^2. z = -0.03125/0.125 = -0.25,
+        // where the exact probability is 0.4012936743.
+        "rss": {
+            "mean": 0.5, "std_dev": 0.125, "sigma_multiplier": 3.0, "min": 0.125, "max": 0.875,
+            "p_bind_analytical": 0.4012937293158863, "binds": true
+        },
+        // The four trials: 0.493070193314058, 0.5952642189334667, 0.6264044915654805, 0.46242684337491896.
+        // Only the last is under 0.46875, by 0.006 mm.
+        "monte_carlo": {
+            "trials": 4, "seed": 7, "mean": 0.544291436796981, "std_dev": 0.07888008984580042,
+            "min": 0.46242684337491896, "max": 0.6264044915654805,
+            "p01": 0.46334614387309314, "p05": 0.4670233458657898, "p50": 0.5441672061237623,
+            "p95": 0.6217334506706784, "p99": 0.6254702833865201, "bind_count": 1, "p_bind": 0.25
+        },
+        // 0.125/sqrt(3) and 0.25/sqrt(6): one third and two thirds of the variance.
+        "contributors": [
+            {
+                "name": "Bore depth", "parameter": "bore_depth", "nominal": 20.0, "plus": 0.125, "minus": -0.125, "sign": 1.0,
+                "effective_mean": 20.0, "worst_case_half_band": 0.125, "coating_shift": 0.0, "std_dev": 0.07216878364870323,
+                "variance_share_pct": 33.333333333333336, "distribution": "uniform"
+            },
+            {
+                "name": "item_2", "parameter": "spacer", "nominal": 19.5, "plus": 0.25, "minus": -0.25, "sign": -1.0,
+                "effective_mean": -19.5, "worst_case_half_band": 0.25, "coating_shift": 0.0, "std_dev": 0.10206207261596577,
+                "variance_share_pct": 66.66666666666667, "distribution": "triangular"
+            }
+        ]
+    });
+    assert_whole_reply(&r, &want);
+}
+
+/// An 80 mm drawing dimension against a 79 mm insert, with every optional value but the trials left
+/// at its default.
+#[test]
+fn a_stack_on_a_drawing_dimension_gives_this_whole_reply() {
+    let (mut s, request) = drawing_stack();
+    let r = run(&mut s, "inspect.tolerance_stack", request.clone());
+    let want = json!({
+        "nominal": 1.0,
+        "nominal_uncoated": 1.0,
+        "coating_shift_total": 0.0,
+        "min_clearance": 0.0,
+        // 0.1 + 0.2 is 0.30000000000000004 in doubles.
+        "worst_case": {"min": 0.7, "max": 1.3, "half_band": 0.30000000000000004, "binds": false},
+        // sqrt(0.1^2 + 0.2^2)/3 = sqrt(5)/30; the bounds are 1 -+ sqrt(5)/10. z = -13.4, where the
+        // approximation only says "0 to within 7.5e-8".
+        "rss": {
+            "mean": 1.0, "std_dev": 0.07453559924999299, "sigma_multiplier": 3.0, "min": 0.7763932022500211, "max": 1.223606797749979,
+            "p_bind_analytical": 2.519081958564258e-41, "binds": false
+        },
+        "monte_carlo": {
+            "trials": 16, "seed": 42, "mean": 0.9897385576911112, "std_dev": 0.058112834170223414,
+            "min": 0.8932969863349531, "max": 1.0825761075711544,
+            "p01": 0.893455737443178, "p05": 0.8940907418760775, "p50": 0.9865504607049661,
+            "p95": 1.0756063313349646, "p99": 1.0811821523239165, "bind_count": 0, "p_bind": 0.0
+        },
+        // One fifth and four fifths of the variance, each one rounding below.
+        "contributors": [
+            {
+                "name": "Housing span", "drawing_dimension": request["contributors"][0]["drawing_dimension"],
+                "nominal": 80.0, "plus": 0.1, "minus": -0.1, "sign": 1.0, "effective_mean": 80.0, "worst_case_half_band": 0.1,
+                "coating_shift": 0.0, "std_dev": 0.03333333333333333, "variance_share_pct": 19.999999999999996, "distribution": "normal"
+            },
+            {
+                "name": "Insert", "nominal": 79.0, "plus": 0.2, "minus": -0.2, "sign": -1.0, "effective_mean": -79.0,
+                "worst_case_half_band": 0.2, "coating_shift": 0.0, "std_dev": 0.06666666666666667,
+                "variance_share_pct": 79.99999999999999, "distribution": "normal"
+            }
+        ]
+    });
+    assert_whole_reply(&r, &want);
+}
+
+/// The simulation with all three distributions and a coating's own scatter: 10,000 trials from seed 42
+/// when the request names neither, and other samples from another seed. The largest seed a request can
+/// hold comes back with every digit.
+///
+/// No trial is closer than 4e-5 mm to `min_clearance`, so no rounding can move a count.
+#[test]
+fn seeded_runs_repeat_and_another_seed_gives_other_samples() {
+    let mut s = crate::session();
+    let mut request = json!({
+        "contributors": [
+            {
+                "name": "Slot", "nominal": 20.5, "plus": 0.375, "minus": -0.125, "sigma_level": 4,
+                "coating_thickness": 0.0625, "coating_tolerance": 0.03125, "coating_surfaces": 2
+            },
+            {"name": "Tab", "nominal": 20, "plus": -0.125, "minus": -0.375, "sign": -1, "distribution": "uniform"},
+            {
+                "name": "Shim", "nominal": 0.125, "tolerance": 0.0625, "sign": -2, "distribution": "triangular",
+                "coating_thickness": 0.03125, "coating_effect": "add_to_dimension"
+            }
+        ],
+        "min_clearance": 0.28125
+    });
+    let by_default = run(&mut s, "inspect.tolerance_stack", request.clone());
+    // The exact values the samples approach: mean 0.4375, variance (17/64^2) + 0.125^2/3 + 0.125^2/6 =
+    // (7/64)^2, so sigma 0.109375, and z = -10/7 gives 0.0766 on the normal approximation.
+    assert_eq!(
+        by_default["monte_carlo"],
+        json!({
+            "trials": 10000, "seed": 42, "mean": 0.4368934448732155, "std_dev": 0.10964004180373564,
+            "min": 0.05233369751593381, "max": 0.8805175524563079,
+            "p01": 0.18924946035507023, "p05": 0.2557690108212417, "p50": 0.43610425687105736,
+            "p95": 0.6185879302214108, "p99": 0.6789824583524168, "bind_count": 820, "p_bind": 0.082
+        }),
+        "{by_default:#}"
+    );
+    assert_eq!(run(&mut s, "inspect.tolerance_stack", request.clone()), by_default, "the same request again");
+    request["trials"] = json!(10000);
+    request["seed"] = json!(42);
+    assert_eq!(run(&mut s, "inspect.tolerance_stack", request.clone()), by_default, "the defaults written out");
+
+    request["seed"] = json!(u64::MAX);
+    let mut other = run(&mut s, "inspect.tolerance_stack", request.clone());
+    assert_eq!(
+        other["monte_carlo"],
+        json!({
+            "trials": 10000, "seed": 18446744073709551615, "mean": 0.4373439425992167, "std_dev": 0.10830882578185852,
+            "min": 0.023601668408610638, "max": 0.8476436723537537,
+            "p01": 0.19246343785611167, "p05": 0.26015930897137796, "p50": 0.43757812154486403,
+            "p95": 0.6130734156763193, "p99": 0.6835992522601892, "bind_count": 733, "p_bind": 0.0733
+        }),
+        "{other:#}"
+    );
+    assert_eq!(run(&mut s, "inspect.tolerance_stack", request), other, "the other seed again");
+    // The seed changes the simulation and nothing else.
+    other["monte_carlo"] = by_default["monte_carlo"].clone();
+    assert_eq!(other, by_default);
+}
+
+/// What the command says about a bad row: its number, its name and what is wrong with it.
+#[test]
+fn a_refused_stack_names_the_row_and_the_reason() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "30 deg"}));
+    for (row, why) in [
+        (json!({"name": "Pin", "parameter": "pin_od"}), " (`Pin`): parameter `pin_od` not found in design; restore it or relink this contributor"),
+        (json!({"name": "Pin", "parameter": "tilt"}), " (`Pin`): parameter `tilt` must be a length: expression: expected a length, got an angle"),
+        (json!({"name": "Pin", "parameter": " "}), " (`Pin`): `parameter` must not be empty"),
+        (json!({"name": "Pin"}), " (`Pin`): give exactly one of `nominal`, `parameter` or `drawing_dimension`"),
+        (json!({"name": "Pin", "nominal": 1, "parameter": "tilt"}), " (`Pin`): give exactly one of `nominal`, `parameter` or `drawing_dimension`"),
+        (json!({"name": " ", "nominal": 1}), ": `name` must not be empty"),
+        // A row without a name goes by its place, counted from 1.
+        (json!({"nominal": 1, "tolerance": -0.1}), " (`item_2`): `tolerance` must be finite and >= 0"),
+        (json!({"nominal": 1, "tolerance": 0.1, "plus": 0.1}), " (`item_2`): give `tolerance` or `plus`/`minus`, not both"),
+        (json!({"nominal": 1, "plus": -0.05, "minus": 0.05}), " (`item_2`): `minus` (0.05) must be <= `plus` (-0.05)"),
+        (json!({"nominal": 1, "sign": 0}), " (`item_2`): `sign` must be finite and non-zero"),
+        (json!({"nominal": 1, "coating_thickness": -0.01}), " (`item_2`): `coating_thickness` must be finite and >= 0"),
+        (json!({"nominal": 1, "coating_thickness": 0.01, "coating_tolerance": -0.01}), " (`item_2`): `coating_tolerance` must be finite and >= 0"),
+        (
+            json!({"nominal": 1, "coating_thickness": 0.01, "coating_tolerance": 0.02}),
+            " (`item_2`): `coating_tolerance` (0.02) cannot exceed `coating_thickness` (0.01)",
+        ),
+        (json!({"nominal": 1, "coating_surfaces": 17}), " (`item_2`): `coating_surfaces` must be <= 16"),
+        (json!({"nominal": 1, "sigma_level": 12.5}), " (`item_2`): `sigma_level` must be in (0, 12]"),
+    ] {
+        let request = json!({"contributors": [{"nominal": 2}, row], "trials": 1});
+        let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
+        assert_eq!(error, format!("invalid parameters for `inspect.tolerance_stack`: contributors[1]{why}"), "{request}");
+    }
+}
+
+/// What the command says about a request as a whole, and about a value of the wrong kind: that names
+/// the value, and its row where it stands in one.
+#[test]
+fn a_refused_stack_request_gives_the_reason() {
+    let mut s = crate::session();
+    let rows = |n: usize| vec![json!({"nominal": 1}); n];
+    for (request, why) in [
+        (json!({"contributors": []}), "`contributors` must contain at least 1 contributor"),
+        (json!({"contributors": rows(257)}), "`contributors` accepts at most 256 items"),
+        (json!({"contributors": rows(1), "rss_sigma": 12.5}), "`rss_sigma` must be in (0, 12]"),
+        (json!({"contributors": rows(1), "trials": 0}), "`trials` must be between 1 and 500000"),
+        (json!({"contributors": rows(1), "trials": 500001}), "`trials` must be between 1 and 500000"),
+        (json!({"contributors": [{"nominal": 1e308}, {"nominal": 1e308}]}), "stackup values overflowed finite double precision"),
+        (json!({"contributors": [{"nominal": 1}, {"nominal": "ten"}]}), "`contributors[1].nominal` must be a number"),
+        (json!({"contributors": rows(1), "seed": -1}), "`seed` must be a whole number, 0 or more (got -1)"),
+    ] {
+        let error = s.execute("inspect.tolerance_stack", &request).unwrap_err().to_string();
+        assert_eq!(error, format!("invalid parameters for `inspect.tolerance_stack`: {why}"), "{request}");
+    }
+    // 256 rows are not too many.
+    let full = run(&mut s, "inspect.tolerance_stack", json!({"contributors": rows(256), "trials": 1}));
+    assert_eq!(full["nominal"], 256.0);
+    assert_eq!(full["contributors"].as_array().unwrap().len(), 256);
+}
+
+/// Today's behaviour, kept on purpose for this command (#36586): two parts that can just touch are
+/// reported as a failure. On paper 30 ± 0.2 less 29.6 ± 0.2 leaves 0 at worst, which does not bind.
+/// In doubles 29.6 and 0.4 are both stored slightly high, and the reply is short of 0 by both:
+/// 1.4210854715202004e-15 + 2.220446049250313e-17 = 13 x 2^-53.
+#[test]
+fn today_parts_that_just_touch_are_reported_as_binding() {
+    let mut s = crate::session();
+    let r = run(
+        &mut s,
+        "inspect.tolerance_stack",
+        json!({"contributors": [{"nominal": 30, "tolerance": 0.2}, {"nominal": 29.6, "tolerance": 0.2, "sign": -1}], "trials": 1}),
+    );
+    assert_eq!(r["worst_case"], json!({"min": -1.4432899320127035e-15, "max": 0.7999999999999986, "half_band": 0.4, "binds": true}), "{r:#}");
+}

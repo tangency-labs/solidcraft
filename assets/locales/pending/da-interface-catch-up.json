@@ -2210,7 +2210,7 @@
     "prefs.browser_hover_shows_origin_help": "Hold markøren over et nulpunktplan, en nulpunktakse eller et nulpunkt i modeltræet for at vise det i visningen, også når det er skjult. Når indstillingen er slået fra, fremhæves kun nulpunktplaner, der allerede er vist.",
     "prefs.browser_rows_start_closed": "Rækker i modeltræet starter sammenfoldet",
     "prefs.browser_rows_start_closed_note": "Placeringer og mapper starter sammenfoldet i modeltræet, så du ser de øverste rækker i et design med mange komponenter. Fold en række ud med pilen, Fold alle ud eller Find i modeltræ. Find i modeltræ åbner kun rækkerne ned til det relevante emne og lukker de rækker, den seneste søgning åbnede. Valg af et emne i 3D-visningen ændrer ikke modeltræet. Slå indstillingen fra for at åbne mapper fra start og lade placeringer følge Komponenter starter udfoldet. Valg i 3D-visningen åbner så igen modeltræet ned til emnet.",
-    "prefs.browser_scroll_wheel": "Musehjul i modeltræet",
+    "prefs.browser_scroll_wheel": "Musehjul",
     "prefs.browser_scroll_wheel.always_pan": "Panorér altid",
     "prefs.browser_scroll_wheel.always_zoom": "Zoom altid",
     "prefs.browser_scroll_wheel.automatic": "Automatisk",

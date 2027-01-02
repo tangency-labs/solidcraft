@@ -29,6 +29,11 @@ use crate::Session;
 /// saved. The record is no unsaved change and no undo step.
 pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
     super::cap_names::settle(s);
+    settle_pieces(s, saved)
+}
+
+/// [`settle`] after the names of the caps have already been settled.
+pub(super) fn settle_pieces(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
     if !s.doc.pieces_named_before {
         return Vec::new();
     }

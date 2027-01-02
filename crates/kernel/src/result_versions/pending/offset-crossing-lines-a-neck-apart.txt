@@ -1,0 +1,1 @@
+offset: a crossing line through a point where two faces touch no longer jumps to the crossing beside it (#38652)

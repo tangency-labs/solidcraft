@@ -183,6 +183,21 @@ impl ImportChecks {
         ImportCheckWait::Finished(self.wait().unwrap_or_default())
     }
 
+    /// Make this thread's import checks wait to be run: the stub starts none, so nothing waits.
+    pub fn defer_on_this_thread(_defer: bool) -> bool {
+        false
+    }
+
+    /// Run the checks that wait on this thread: the stub has none, so none are left.
+    pub fn run_deferred(_more: impl FnMut() -> bool) -> bool {
+        false
+    }
+
+    /// Keep the checks that wait on this thread waiting: the stub has none, so none are left.
+    pub fn hold_deferred() -> bool {
+        false
+    }
+
     fn wait_on(run: &Run) -> Ended {
         let mut g = run.ended.lock().unwrap_or_else(PoisonError::into_inner);
         loop {

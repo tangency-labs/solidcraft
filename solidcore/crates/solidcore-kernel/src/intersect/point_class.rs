@@ -109,9 +109,11 @@
 //!   [`PointClassification::set_src_on_seam`]) keeps a vertex it makes by splitting an edge
 //!   at that position and grows its tolerance over the gap to the split point, where
 //!   upstream puts the vertex between the two. A vertex the object already had is merged as
-//!   upstream merges it. An existing spline edge on a sphere that a second body shares is split
-//!   about 1e-8 from the seam point, and the vertex between them was up to that far beside
-//!   the seam: the face's seam test refused it as an edge near the seam (test 36). Where
+//!   upstream merges it, and so is, where a boolean was refused without that, a split
+//!   point whose own tolerance covers the seam point's neighbourhood, or that lies more than a
+//!   tenth of its tolerance from it (`ContactReadings::on_loose_edges`). An existing spline edge on a sphere that a second body shares
+//!   is split about 1e-8 from the seam point, and the vertex between them was up to that far
+//!   beside the seam: the face's seam test refused it as an edge near the seam (test 36). Where
 //!   the split point and the seam point are one point but for rounding
 //!   ([`is_one_point_on_seam`]), the split point is on the seam already: the vertex stays
 //!   there, on the edge it splits, as upstream leaves it (solidcraft#38173).
@@ -1953,6 +1955,7 @@ impl<O: ClassObject> PointClassification<O> {
         } else if self.src_on_seam
             && !matches!(target, EntityRef::Vertex(_))
             && !is_one_point_on_seam(point, src_point)
+            && goes_to_seam(k, v_tol, self.src_zone_tol_3d(), point.distance(src_point))
         {
             // Not upstream: the source point is the vertex definition's position, which its
             // resolution put on a seam edge of the other object (`onto_seam`). A vertex this
@@ -1960,9 +1963,13 @@ impl<O: ClassObject> PointClassification<O> {
             // cover the neighbourhood of the split point. The neighbourhood midpoint would
             // leave the seam by half the gap's part across it, and the vertex of the result
             // would be a near miss of the seam (`SmFace::Test #36`) once that part reaches
-            // 1e-9. A vertex the object already had is merged as upstream merges it: it
-            // ends edges at its own point and keeps its place when its tolerance covers the
-            // source point.
+            // 1e-9. Where the split point's own tolerance covers the source's neighbourhood (an
+            // edge read from a file up to 0.04 beside its face), the vertex moved to the seam
+            // no longer lies on its edge. Neither place is right for every part, so a boolean
+            // refused with this one is done again with the vertex left on the edge, as one the
+            // object already had is (`ContactReadings::on_loose_edges`). A vertex the object already had is merged as
+            // upstream merges it: it ends edges at its own point and keeps its place when its
+            // tolerance covers the source point.
             let gap = point.distance(src_point);
             MergedVertex {
                 position: src_point,
@@ -2289,7 +2296,7 @@ fn merge_vertex_neighborhood(
     } else if src_zone_tol_3d >= v_zone_tol_3d + gap_size {
         // use SrcPt location and ZoneTol3d
         (src_point, src_zone_tol_3d)
-    } else if v_zone_tol_3d >= src_zone_tol_3d + gap_size {
+    } else if covers(v_zone_tol_3d, src_zone_tol_3d, gap_size) {
         // use VertexPt location and ZoneTol3d
         (v_point, v_zone_tol_3d)
     } else {
@@ -2306,6 +2313,30 @@ fn merge_vertex_neighborhood(
         zone_tol_3d,
         exact,
     }
+}
+
+/// The share of its own tolerance a split point is moved to a seam with nothing in doubt
+/// ([`goes_to_seam`]). A spline edge on a face it was cut in lies far nearer (about 1e-8 at a
+/// tolerance of 1e-5). Where the two bodies' walls run a hair apart, as a screwed groove's and a
+/// disc's a little narrower than it, the way is as long as the tolerance.
+const SEAM_MOVE_SHARE: f64 = 0.1;
+
+/// Whether a split point at `zone_tol_3d`, `gap` away from a seam point at `src_zone_tol_3d`, is
+/// moved to the seam: always, except where one of two holds and the operation merges such points
+/// as without the seam (`ContactReadings::on_loose_edges`):
+/// - its own tolerance covers the seam point's neighbourhood: the edge is loose, and the vertex
+///   then stays on it;
+/// - the way is more than [`SEAM_MOVE_SHARE`] of its own tolerance: the vertex then goes between
+///   the two points, as upstream puts it, and its tolerance grows by less.
+fn goes_to_seam(k: &Kernel, zone_tol_3d: f64, src_zone_tol_3d: f64, gap: f64) -> bool {
+    let doubtful = covers(zone_tol_3d, src_zone_tol_3d, gap) || gap > SEAM_MOVE_SHARE * zone_tol_3d;
+    !doubtful || !k.contact_readings().keeps_on_loose_edge()
+}
+
+/// Whether a neighbourhood of radius `zone_tol_3d` holds one of radius `other_zone_tol_3d` whose
+/// centre is `gap` away.
+fn covers(zone_tol_3d: f64, other_zone_tol_3d: f64, gap: f64) -> bool {
+    zone_tol_3d >= other_zone_tol_3d + gap
 }
 
 /// Not upstream (solidcraft#38173): whether a vertex at `point`, where a merge split an edge,

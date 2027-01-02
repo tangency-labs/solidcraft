@@ -713,3 +713,56 @@ fn esc_cancels_the_browser_delete_confirmation_and_the_arrow_keys_work_after() {
     }
     assert_ne!(h.app.session.selection, before, "the arrow keys move the Browser's selection again");
 }
+
+/// A 3D mouse's or a pen's button runs no command behind a card that asks a question, as no key
+/// does: Undo behind "Save changes?" changed the design that Save then wrote. A button that types
+/// Escape still answers the card.
+#[test]
+fn device_buttons_run_no_command_behind_a_question_card() {
+    use crate::pen_buttons::{PenButton, PenJob};
+    use crate::space_mouse::{ButtonJob, ButtonKey, ButtonSet, Buttons, buttons_hook};
+    let device = "hid 046d:c62b".to_string();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.space_mouse.device = Some(device.clone());
+    h.app.preferences.space_mouse_enabled = true;
+    let jobs = [(1, ButtonJob::Command("edit.undo".into())), (2, ButtonJob::Settings), (3, ButtonJob::Key(ButtonKey::Esc))];
+    h.app.preferences.space_mouse_buttons.insert(device.clone(), jobs.into());
+    h.app.preferences.pen_buttons.insert(PenButton::Barrel, PenJob::Run(ButtonJob::Command("edit.undo".into())));
+    let pen_press = |h: &mut Harness| {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        let at = egui::pos2(400.0, 300.0);
+        for (phase, buttons) in [(Phase::Down, 2), (Phase::Up, 0)] {
+            let mut frame = PointerFrame::default();
+            frame.push(PointerEvent { buttons, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, phase, at, 0.0) });
+            let mut raw = egui::RawInput::default();
+            h.app.raw_input_hook_with_input(&h.ctx, &mut raw, frame);
+            h.frame_with(raw.events);
+            h.frames(2);
+        }
+    };
+    let press = |h: &mut Harness, mask: u32| {
+        let buttons = ButtonSet::from_mask(mask);
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        let seen = Buttons { device: Some(device.clone()), down: buttons, taps: buttons, ..Default::default() };
+        buttons_hook(&mut h.app, &h.ctx, seen, &mut raw);
+        h.frame_with(raw.events);
+        h.frames(2);
+        buttons_hook(&mut h.app, &h.ctx, Buttons { device: Some(device.clone()), ..Default::default() }, &mut egui::RawInput::default());
+    };
+    h.app.docs.closing = Some(h.app.docs.active);
+    h.frames(3);
+    card_is_drawn(&mut h);
+    let undo = h.app.session.undo.len();
+    press(&mut h, 0b01);
+    assert_eq!(h.app.session.undo.len(), undo, "the 3D mouse's Undo did not run");
+    press(&mut h, 0b10);
+    assert!(!h.app.prefs_window.shell.open, "Preferences did not open over the card");
+    pen_press(&mut h);
+    assert_eq!(h.app.session.undo.len(), undo, "the pen's Undo did not run");
+    press(&mut h, 0b100);
+    assert!(h.app.docs.closing.is_none(), "Escape answered the card");
+    press(&mut h, 0b01);
+    assert_eq!(h.app.session.undo.len(), undo - 1, "with the card gone the button works");
+}

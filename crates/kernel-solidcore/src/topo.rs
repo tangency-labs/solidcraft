@@ -384,6 +384,26 @@ pub fn seam_flags(b: &Body, _mesh: &Mesh) -> Vec<bool> {
     (0..faces.edge_count()).map(|e| is_seam(&faces, e, &faces.edge_faces(e))).collect()
 }
 
+/// Pairs of distinct faces `(x, y)` that meet along a seam of one curved surface and not along an
+/// authored Split Face line ([`Body::split_keep`]): e.g. the two pieces of a split cylinder half
+/// that crosses the cylinder's own periodic seam. Reads exact geometry only.
+pub fn seam_face_pairs(b: &Body) -> Vec<(usize, usize)> {
+    let faces = Faces::of(b, surface_tol(b));
+    let keep = b.split_keep();
+    let mut pairs = Vec::new();
+    for e in 0..faces.edge_count() {
+        let fs = faces.edge_faces(e);
+        if let [x, y] = fs.as_slice()
+            && *x != *y
+            && is_seam(&faces, e, &fs)
+            && (keep.is_empty() || !on_split_line(&faces.edge_points(e), keep))
+        {
+            pairs.push((*x, *y));
+        }
+    }
+    pairs
+}
+
 /// Most record edges [`whole_edge`] gathers into one edge.
 pub(crate) const MAX_PIECES: usize = 4096;
 

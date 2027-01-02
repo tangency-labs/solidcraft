@@ -51,12 +51,6 @@ impl FeatureKind {
     /// The points that pick faces (shell, draft, offset and replace faces, a hole's placement and
     /// `to`, an extrude's `to` and `from`…), in the order of the feature's persistent face names.
     pub fn face_points_mut(&mut self) -> Vec<&mut Vec3> {
-        // Decide first, then borrow: a borrow returned from one match arm would stay live in the
-        // fall-through arm too (E0505).
-        if matches!(self, FeatureKind::SplitFace { face_bodies, tool: Some(_), .. } if !face_bodies.is_empty()) {
-            let FeatureKind::SplitFace { faces, tool: Some(tool), .. } = self else { return Vec::new() };
-            return faces.iter_mut().map(|face| &mut face.0).chain(std::iter::once(&mut tool.point.0)).collect();
-        }
         let mut v = Vec::new();
         self.walk_geometry_mut(&mut |g| {
             if let Geo::Pick(p) | Geo::Pinned(p) = g {
@@ -74,11 +68,6 @@ impl FeatureKind {
                 v.push(*p);
             }
         });
-        if let FeatureKind::SplitFace { face_bodies, tool: Some(tool), .. } = self
-            && !face_bodies.is_empty()
-        {
-            v.push(tool.point.0);
-        }
         v
     }
 
@@ -185,8 +174,8 @@ impl FeatureKind {
     }
 
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
-    /// target faces, Split Face across bodies, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
-    /// named, and found again, on that body only.
+    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, and the
+    /// tool face of Split Face, Surface Trim and Surface Extend. The point is named, and found again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => match slot {
@@ -194,12 +183,17 @@ impl FeatureKind {
                 1 => Some(b.body.0.as_str()),
                 _ => None,
             },
-            FeatureKind::SplitFace { face_bodies, tool, .. } if !face_bodies.is_empty() => {
-                if slot == face_bodies.len() {
+            FeatureKind::SplitFace { faces, face_bodies, tool, .. } => {
+                if slot == faces.len() {
                     tool.as_ref().map(|tool| tool.body.as_ref())
                 } else {
                     face_bodies.get(slot).map(AsRef::as_ref)
                 }
+            }
+            FeatureKind::SurfaceTrim { tool: Some(face), .. } | FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Face(face)), .. }
+                if slot == 0 =>
+            {
+                Some(face.body.as_ref())
             }
             _ => self.thread_target_body(slot),
         }

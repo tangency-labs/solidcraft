@@ -76,7 +76,8 @@ commands:
                   `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
                   and no app crate names a kernel module inside an open maths crate
-                  (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs)
+                  (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs);
+                  and every app that has the window turns on all default features of solidcraft-ui-egui
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -450,7 +451,19 @@ fn cmd_plugin_ui() -> Result<(), String> {
 pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
+    drop_package_env(&mut c, std::env::vars_os().map(|(name, _)| name));
     c
+}
+
+/// Keep xtask's own `CARGO_PKG_*` and `CARGO_MANIFEST_*` from the cargo it starts. `cargo xtask` runs with them set, and
+/// `ring`'s build script asks to run again when they change: cargo started from xtask and cargo started from a shell,
+/// sharing a target directory, each found the other's `ring` stale and rebuilt it and everything above it.
+fn drop_package_env(c: &mut Command, names: impl Iterator<Item = OsString>) {
+    for name in names {
+        if name.to_str().is_some_and(|n| n.starts_with("CARGO_PKG_") || n.starts_with("CARGO_MANIFEST_")) {
+            c.env_remove(name);
+        }
+    }
 }
 
 /// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as CI runs it, in a target
@@ -540,7 +553,9 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
     let cadmpeg = std::fs::read_to_string(root().join(layers::CADMPEG_LIST)).map_err(|e| format!("{}: {e}", layers::CADMPEG_LIST))?;
-    violations.extend(layers::cadmpeg_check(&layers::read_all_manifests(&root())?, &cadmpeg));
+    let manifests = layers::read_all_manifests(&root())?;
+    violations.extend(layers::cadmpeg_check(&manifests, &cadmpeg));
+    violations.extend(layers::window_features_check(&manifests));
     // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
     // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
@@ -852,6 +867,15 @@ mod tests {
         ] {
             assert!(package_includes::scan(package, file, source).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn cargo_does_not_inherit_xtasks_package_variables() {
+        let mut c = Command::new("cargo");
+        let names = ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "CARGO_TARGET_DIR", "CARGO", "PATH"];
+        drop_package_env(&mut c, names.into_iter().map(OsString::from));
+        let removed: Vec<_> = c.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name.to_owned()).collect();
+        assert_eq!(removed, ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"]);
     }
 
     #[test]

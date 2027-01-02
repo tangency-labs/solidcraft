@@ -21,6 +21,8 @@ macro_rules! navigation_preferences {
             browser_scroll_wheel: BrowserScrollWheel = BrowserScrollWheel::Automatic, PAGE_NAVIGATION;
             /// The browser's one-time question to make a smooth mouse wheel zoom was answered "don't ask again".
             browser_wheel_hint_dismissed: bool = false, PAGE_NAVIGATION;
+            /// In a CATIA two-button drag, roll at the edge until the pointer enters the center circle.
+            catia_edge_roll: bool = false, PAGE_NAVIGATION => check_tr("nav.catia_edge_roll.label");
             /// Opt in to rotation through both poles with roll, without the Shift axis-snap spring.
             /// Independent of mouse bindings; false also preserves existing saved presets' behavior.
             free_orbit: bool = false, PAGE_NAVIGATION;
@@ -136,6 +138,9 @@ macro_rules! navigation_preferences {
             roll_key: String = "none".into(), PAGE_NAVIGATION;
             /// Spread discrete wheel input across frames (off: apply each event immediately).
             smooth_wheel_zoom: bool = true, PAGE_NAVIGATION => check("Smooth wheel zoom", "Turn off to apply each wheel event immediately, without a smoothing tail");
+            /// A touchpad scroll or pinch borrows the Touchpad preset; a mouse wheel notch or middle
+            /// press gives the chosen one back (#22442). Off by default: the preset never changes.
+            touchpad_auto_preset: bool = false, PAGE_NAVIGATION => check_tr("nav.touchpad_auto.label");
             /// Two-finger trackpad scroll pans (off: it zooms like the wheel); pinch always zooms.
             trackpad_pan: bool = true, PAGE_NAVIGATION;
             /// With the two-finger twist on, it rolls the view about the line of sight through the

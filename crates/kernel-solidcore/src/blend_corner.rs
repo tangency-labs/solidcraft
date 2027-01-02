@@ -29,6 +29,155 @@ pub(crate) struct Rounds {
     pub(crate) before: Body,
     pub(crate) edges: Vec<(usize, f64)>,
     pub(crate) turn: crate::FilletTurn,
+    /// The body's history over `before`, where it is not the body's own: a moved copy's own
+    /// history is over the body it was moved from (what its faces are named by).
+    pub(crate) step: Option<std::sync::Arc<History>>,
+}
+
+/// A body's record of its rounds: the rounds that made it, or those of a body it is a copy of,
+/// moved or mirrored ([`moved_rounds`]).
+#[derive(Debug)]
+pub(crate) enum RoundsOf {
+    Made(Box<Rounds>),
+    Moved(Box<MovedRounds>),
+}
+
+/// The rounds of a body moved or mirrored by a matrix that keeps lengths, made when a later round
+/// first asks for them: the body before them moved the same way (with its own rounds), the
+/// rounded edges and the rounds' history renumbered to the moved bodies' faces and edges.
+#[derive(Debug)]
+pub(crate) struct MovedRounds {
+    /// The body that was moved, with its rounds and its own history (over the body before its
+    /// rounds, unless those carry a step). A saved model keeps it, with `matrix`, and moves its
+    /// rounds again when read ([`Body::with_rounds_moved_from`]).
+    from: Body,
+    /// The move's history: the moved body over the body that was moved.
+    moved: std::sync::Arc<History>,
+    matrix: [[f64; 4]; 4],
+    made: std::sync::OnceLock<Option<Rounds>>,
+}
+
+impl RoundsOf {
+    /// The rounds: made, or moved now if they were not yet; `None` where the move could not
+    /// carry them (the body before them did not move, or its faces and edges are not its own).
+    pub(crate) fn get(&self) -> Option<&Rounds> {
+        match self {
+            RoundsOf::Made(r) => Some(r.as_ref()),
+            RoundsOf::Moved(m) => m.made.get_or_init(|| m.make()).as_ref(),
+        }
+    }
+
+    /// The rounds that made the body itself (over its own history), not ones a move carried.
+    pub(crate) fn made(&self) -> Option<&Rounds> {
+        match self {
+            RoundsOf::Made(r) => Some(r.as_ref()),
+            RoundsOf::Moved(_) => None,
+        }
+    }
+
+    /// The body a move carried these rounds from, and the move's matrix; `None` for rounds made.
+    pub(crate) fn moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
+        match self {
+            RoundsOf::Made(_) => None,
+            RoundsOf::Moved(m) => Some((&m.from, m.matrix)),
+        }
+    }
+}
+
+/// Each result item's one operand item, for a history that keeps every face and edge of its one
+/// operand (`counts`) as one of its own (a move), with the inverse: `None` for any other.
+pub(crate) type Renumbering = [(Vec<usize>, Vec<usize>); 2];
+pub(crate) fn renumbering(h: &History, counts: (usize, usize)) -> Option<Renumbering> {
+    let faces = h.faces.iter().map(|f| match f.origins.as_slice() {
+        [FaceOrigin::Face { operand: 0, face }] => Some(*face),
+        _ => None,
+    });
+    let edges = h.edges.iter().map(|e| match e.origins.as_slice() {
+        [EdgeOrigin::Edge { operand: 0, edge }] => Some(*edge),
+        _ => None,
+    });
+    let one = |from: Vec<Option<usize>>, n: usize| -> Option<(Vec<usize>, Vec<usize>)> {
+        let from: Vec<usize> = from.into_iter().collect::<Option<_>>()?;
+        let mut to = vec![usize::MAX; n];
+        if from.len() != n {
+            return None;
+        }
+        for (i, j) in from.iter().enumerate() {
+            let slot = to.get_mut(*j)?;
+            if *slot != usize::MAX {
+                return None;
+            }
+            *slot = i;
+        }
+        Some((from, to))
+    };
+    if h.operands != 1 {
+        return None;
+    }
+    Some([one(faces.collect(), counts.0)?, one(edges.collect(), counts.1)?])
+}
+
+impl MovedRounds {
+    fn make(&self) -> Option<Rounds> {
+        let r = self.from.rounds.as_deref()?.get()?;
+        let step = r.step.as_deref().or(self.from.history()).filter(|h| h.operands == 1)?;
+        let before = match crate::ops::transform_matrix(&r.before, self.matrix) {
+            Ok(b) => b,
+            Err(e) => {
+                log::debug!("rounds not carried by a move: {e}");
+                return None;
+            }
+        };
+        let [(_, face_a), (_, edge_a)] = renumbering(before.history()?, (r.before.face_count(), r.before.edge_count()))?;
+        let [(face_b, face_b_to), (edge_b, _)] = renumbering(&self.moved, (step.faces.len(), step.edges.len()))?;
+        let to = |map: &[usize], i: usize| map.get(i).copied();
+        let face = |o: FaceOrigin| -> Option<FaceOrigin> {
+            Some(match o {
+                FaceOrigin::Face { operand: 0, face } => FaceOrigin::Face { operand: 0, face: to(&face_a, face)? },
+                FaceOrigin::Offset { operand: 0, face } => FaceOrigin::Offset { operand: 0, face: to(&face_a, face)? },
+                FaceOrigin::Edge { operand: 0, edge } => FaceOrigin::Edge { operand: 0, edge: to(&edge_a, edge)? },
+                o @ (FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. }) => o,
+                _ => return None,
+            })
+        };
+        let mut faces = Vec::with_capacity(face_b.len());
+        for f in &face_b {
+            let p = step.faces.get(*f)?;
+            let origins: BTreeSet<FaceOrigin> = p.origins.iter().map(|o| face(*o)).collect::<Option<_>>()?;
+            faces.push(FaceProv { origins: origins.into_iter().collect(), change: p.change });
+        }
+        let mut edges = Vec::with_capacity(edge_b.len());
+        for e in &edge_b {
+            let p = step.edges.get(*e)?;
+            let mut origins: BTreeSet<EdgeOrigin> = BTreeSet::new();
+            for o in &p.origins {
+                origins.insert(match o {
+                    EdgeOrigin::Edge { operand: 0, edge } => EdgeOrigin::Edge { operand: 0, edge: to(&edge_a, *edge)? },
+                    EdgeOrigin::Meet { a, b } => EdgeOrigin::meet(a.try_map(|o| face(o).ok_or(())).ok()?, b.try_map(|o| face(o).ok_or(())).ok()?),
+                    EdgeOrigin::Edge { .. } => return None,
+                });
+            }
+            let faces = p.faces.iter().map(|f| to(&face_b_to, *f)).collect::<Option<_>>()?;
+            edges.push(EdgeProv { faces, origins: origins.into_iter().collect() });
+        }
+        let step = History { operands: 1, faces, edges };
+        step.check_counts((face_b.len(), edge_b.len()), &[(before.face_count(), before.edge_count())]).ok()?;
+        let edges = r.edges.iter().map(|(e, radius)| Some((to(&edge_a, *e)?, *radius))).collect::<Option<_>>()?;
+        Some(Rounds { before, edges, turn: r.turn, step: Some(std::sync::Arc::new(step)) })
+    }
+}
+
+/// `moved`, `body` moved by `matrix`, with `body`'s rounds carried when the matrix keeps lengths
+/// (a rigid motion or a reflection: the rounds are the same rounds there), so a later round at a
+/// corner where they meet blends them again as on `body`. They are moved when first asked for.
+pub(crate) fn moved_rounds(body: &Body, mut moved: Body, matrix: [[f64; 4]; 4]) -> Body {
+    let (Some(_), Some(history)) = (body.rounds.as_ref(), moved.history.clone()) else { return moved };
+    if !crate::placement::keeps_lengths(&matrix) {
+        return moved;
+    }
+    let carried = MovedRounds { from: body.clone(), moved: history, matrix, made: std::sync::OnceLock::new() };
+    moved.rounds = Some(std::sync::Arc::new(RoundsOf::Moved(Box::new(carried))));
+    moved
 }
 
 /// A later round at corners where earlier rounds meet ([`later_corners`]): what is blended in
@@ -46,6 +195,20 @@ pub(crate) struct Later {
     new: Vec<(usize, usize)>,
     /// The body's mitre seams at the new edges' corners, which the corner patches replace.
     seams: Vec<usize>,
+    /// Whether rounds a move or a mirror carried to the body ([`RoundsOf::Moved`]) are among those
+    /// blended again: the blend may then fail where the body's own rounds alone build
+    /// ([`own_rounds_differ`]).
+    pub(crate) carried: bool,
+}
+
+/// Which of the rounds on record [`later_corners`] blends again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnRecord {
+    /// Every one, also those a move or a mirror carried to the body.
+    All,
+    /// The rounds made on the body itself, down to the first record a move carried: what a copy
+    /// had on record before its rounds were carried (#34473).
+    Own,
 }
 
 impl Later {
@@ -155,8 +318,8 @@ fn down(body: &Body, levels: usize) -> Option<History> {
     let mut at = body.clone();
     let mut composed: Option<History> = None;
     for _ in 0..levels {
-        let rounds = at.rounds.clone()?;
-        let step = at.history().filter(|h| h.operands == 1)?.clone();
+        let rounds = at.rounds.as_deref().and_then(RoundsOf::get)?.clone();
+        let step = rounds.step.as_deref().or(at.history()).filter(|h| h.operands == 1)?.clone();
         composed = Some(match composed {
             None => step,
             Some(h) => compose_rounds(&h, &step)?,
@@ -178,8 +341,8 @@ thread_local! {
 fn round_levels(body: &Body) -> Vec<(Rounds, History)> {
     let mut levels: Vec<(Rounds, History)> = Vec::new();
     let mut at = body.clone();
-    while let Some(rounds) = at.rounds.clone() {
-        let Some(step) = at.history().filter(|h| h.operands == 1) else { break };
+    while let Some(rounds) = at.rounds.as_deref().and_then(RoundsOf::get).cloned() {
+        let Some(step) = rounds.step.as_deref().or(at.history()).filter(|h| h.operands == 1) else { break };
         let composed = match levels.last() {
             None => step.clone(),
             Some((_, above)) => match compose_rounds(above, step) {
@@ -187,8 +350,9 @@ fn round_levels(body: &Body) -> Vec<(Rounds, History)> {
                 None => break,
             },
         };
-        levels.push(((*rounds).clone(), composed));
-        at = rounds.before.clone();
+        let before = rounds.before.clone();
+        levels.push((rounds, composed));
+        at = before;
     }
     levels
 }
@@ -229,10 +393,81 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
 /// body's record of rounds takes. `Ok(None)` when none does, or when the rounds are not on record
 /// down to that corner. A picked seam between earlier rounds is refused unless a new edge of
 /// the same radius meets it: it has no round of its own.
-pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<Option<(Later, Vec<(usize, f64)>)>> {
+///
+/// The refusal holds for rounds the body was made by ([`RoundsOf::Made`], down from the body),
+/// not for rounds a move or a mirror carried ([`RoundsOf::Moved`]): a copy had no rounds on
+/// record before #34473, so such a seam on it was rounded as an edge of its own, and saved
+/// designs that do that must keep building. Where only the carried rounds make a pick such a
+/// seam, the pick is taken as before: with the rounds made on the body alone. So is a round that
+/// all the rounds on record give no blend for (one of them, made on the copy, rounded an edge the
+/// body before the carried rounds does not have): its corner with the copy's own rounds is blended
+/// again as before. `on_record` says whether the carried rounds are looked at at all.
+pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn, on_record: OnRecord) -> Result<Found> {
     // The rounds on record, latest first: each one's body before it and the body over that.
     let levels = round_levels(body);
-    let Some((_, deepest)) = levels.last() else { return Ok(None) };
+    let made = levels.get(..own_levels(body)).unwrap_or(&levels);
+    let looked_at = match on_record {
+        OnRecord::All => levels.as_slice(),
+        OnRecord::Own => made,
+    };
+    let found = later_over(looked_at, made.len(), body, picked, sizes, turn)?;
+    if !matches!(found, Some(Some(_)))
+        && made.len() < looked_at.len()
+        && let Some(own) = later_over(made, made.len(), body, picked, sizes, turn)?
+    {
+        return Ok(own);
+    }
+    // `None`: a seam picked alone.
+    found.ok_or_else(|| {
+        KernelError::Invalid(
+            "fillet: a picked edge is where earlier rounds meet (a mitre), which has no round of its own: pick the edge that runs \
+             into that corner, at its radius, and the corner is rounded again with it"
+                .into(),
+        )
+    })
+}
+
+/// How many of the rounds on record, latest first, were made on the body itself: down to the first
+/// record a move or a mirror carried.
+fn own_levels(body: &Body) -> usize {
+    let mut own = 0;
+    let mut at = body.rounds.as_deref().and_then(RoundsOf::made);
+    while let Some(r) = at {
+        own += 1;
+        at = r.before.rounds.as_deref().and_then(RoundsOf::made);
+    }
+    own
+}
+
+/// Whether [`later_corners`] finds another blend for these picks with the body's own rounds alone
+/// ([`OnRecord::Own`]) than with the carried ones too: what is left to try where the latter fails.
+/// `false` for a body no move carried rounds to, where no carried round is blended again (the
+/// blend is then already the own rounds' one), and where the body's own rounds refuse the picks.
+pub(crate) fn own_rounds_differ(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<bool> {
+    let levels = round_levels(body);
+    let made = levels.get(..own_levels(body)).unwrap_or(&levels);
+    if made.len() == levels.len() {
+        return Ok(false);
+    }
+    let Some(Some((later, _))) = later_over(&levels, made.len(), body, picked, sizes, turn)? else { return Ok(false) };
+    Ok(later.carried && later_over(made, made.len(), body, picked, sizes, turn)?.is_some())
+}
+
+/// What [`later_corners`] finds: the blend to make and the new edges, if a later round is one.
+pub(crate) type Found = Option<(Later, Vec<(usize, f64)>)>;
+
+/// [`later_corners`] over the rounds `levels` (latest first, from [`round_levels`]), the first
+/// `own` of them made on the body itself ([`own_levels`]): `None` when a picked seam between those
+/// rounds meets no new edge of its radius.
+fn later_over(
+    levels: &[(Rounds, History)],
+    own: usize,
+    body: &Body,
+    picked: &[usize],
+    sizes: &[f64],
+    turn: crate::FilletTurn,
+) -> Result<Option<Found>> {
+    let Some((_, deepest)) = levels.last() else { return Ok(Some(None)) };
     let rounds = rounds_of(deepest);
     let topology = body.topology();
     let ends = |e: usize| topology.edge_vertices(e).unwrap_or([u32::MAX; 2]);
@@ -244,24 +479,20 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: 
     for (seam, size) in &seam_picks {
         let meets = new.iter().any(|(e, r)| r.to_bits() == size.to_bits() && ends(*e).iter().any(|v| ends(*seam).contains(v)));
         if !meets {
-            return Err(KernelError::Invalid(
-                "fillet: a picked edge is where earlier rounds meet (a mitre), which has no round of its own: pick the edge that runs \
-                 into that corner, at its radius, and the corner is rounded again with it"
-                    .into(),
-            ));
+            return Ok(None);
         }
     }
     if seams.is_empty() {
-        return Ok(None);
+        return Ok(Some(None));
     }
     // The latest round from which on every seam is between rounds on record.
     let Some(level) = levels.iter().position(|(_, h)| {
         let rounds = rounds_of(h);
         seams.iter().all(|s| between_rounds(h, &rounds, *s))
     }) else {
-        return Ok(None);
+        return Ok(Some(None));
     };
-    let Some((base, chain)) = levels.get(level).map(|(r, h)| (r.before.clone(), h.clone())) else { return Ok(None) };
+    let Some((base, chain)) = levels.get(level).map(|(r, h)| (r.before.clone(), h.clone())) else { return Ok(Some(None)) };
     // Every round's edges from that level on, in `base`'s edge order, with each feature's turn
     // choice and chronological group (`0` for the earliest round at `levels[level]`, up to
     // `level` for the latest earlier round at `levels[0]`, and `level + 1` for the new edges).
@@ -274,18 +505,18 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: 
                 None => Some(*e),
                 Some(h) => edge_origin(h, *e),
             };
-            let Some(at) = at else { return Ok(None) };
+            let Some(at) = at else { return Ok(Some(None)) };
             edges.push((at, *radius, r.turn, group));
         }
     }
     let new_group = u32::try_from(level + 1).unwrap_or(u32::MAX);
     let mut mapped = Vec::with_capacity(new.len());
     for (e, radius) in &new {
-        let Some(at) = edge_origin(&chain, *e) else { return Ok(None) };
+        let Some(at) = edge_origin(&chain, *e) else { return Ok(Some(None)) };
         mapped.push((*e, at));
         edges.push((at, *radius, turn, new_group));
     }
-    Ok(Some((Later { base, edges, chain, new: mapped, seams }, new)))
+    Ok(Some(Some((Later { base, edges, chain, new: mapped, seams, carried: level >= own }, new))))
 }
 
 /// Undirected face-adjacency lists built from `edges` (excluding self-pairs), sorted and
@@ -775,14 +1006,24 @@ mod tests {
         // Not a size: errors, no panic. Large but fitting is fine.
         assert!(fillet_radii(&bx, &[(a, 15.0), (b, 2.0)]).is_ok_and(|r| r.unmeshed_faces() == 0));
         // R25 on a overflows both its faces and goes first: its circle about (x, z) = (-5, -5)
-        // takes all of the top, and with it b, which is gone. What is left is R25's alone: the
-        // square [0, 20]² inside that circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5),
-        // along 20.
+        // takes all of the top, and with it b. R25's alone leaves the square [0, 20]² inside that
+        // circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5), along 20. b's own R2 takes
+        // off more, and is built too (#33887): at a height z = 18 + 2 sin s it goes 2 (1 − cos s)
+        // deep from b's side, over the √(625 − (z + 5)²) − 5 the circle leaves there, up to the
+        // circle's top z = √600 − 5.
         let g = |t: f64| 0.5 * (t * (625.0 - t * t).sqrt() + 625.0 * (t / 25.0).det_asin());
         let w = 600f64.sqrt();
-        let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0));
+        let last = ((w - 23.0) / 2.0).det_asin();
+        let strip = |s: f64| {
+            let z = 23.0 + 2.0 * s.det_sin();
+            2.0 * (1.0 - s.det_cos()) * ((625.0 - z * z).max(0.0).sqrt() - 5.0) * 2.0 * s.det_cos()
+        };
+        let h = last / 4000.0;
+        let inner: f64 = (1..4000).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * strip(f64::from(i) * h)).sum();
+        let own = (strip(0.0) + inner + strip(last)) * h / 3.0;
+        let want = 20.0 * (g(w) - g(5.0) - 5.0 * (w - 5.0)) - own;
         let r = fillet_radii(&bx, &[(a, 25.0), (b, 2.0)]).unwrap();
-        assert!((vol(&r) - want).abs() < 1e-9 * want, "{} vs {want}", vol(&r));
+        assert!((vol(&r) - want).abs() < 1e-7 * want, "{} vs {want}", vol(&r));
         assert!(fillet_radii(&bx, &[(a, f64::NAN)]).is_err());
         assert!(fillet_radii(&bx, &[(a, 0.0)]).is_err());
         assert!(fillet_radii(&bx, &[]).is_err());
@@ -1051,8 +1292,8 @@ mod tests {
             let mut levels: Vec<(Rounds, History)> = Vec::new();
             while let Some(h) = down(body, levels.len() + 1) {
                 let Some(r) = (match levels.last() {
-                    None => body.rounds.as_deref().cloned(),
-                    Some((r, _)) => r.before.rounds.as_deref().cloned(),
+                    None => body.rounds.as_deref().and_then(RoundsOf::get).cloned(),
+                    Some((r, _)) => r.before.rounds.as_deref().and_then(RoundsOf::get).cloned(),
                 }) else {
                     break;
                 };

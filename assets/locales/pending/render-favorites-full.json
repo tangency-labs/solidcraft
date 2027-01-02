@@ -1,0 +1,29 @@
+{
+  "en": {
+    "render.library_favorites_full": "The Render library keeps at most {limit} favorites. Remove one first."
+  },
+  "en-GB": {
+    "render.library_favorites_full": "The Render library keeps at most {limit} favourites. Remove one first."
+  },
+  "ar": {
+    "render.library_favorites_full": "تحتفظ مكتبة العرض بما لا يزيد على {limit} من العناصر المفضلة. أزل واحدًا أولًا."
+  },
+  "de": {
+    "render.library_favorites_full": "Die Renderbibliothek behält höchstens {limit} Favoriten. Entfernen Sie zuerst einen."
+  },
+  "he": {
+    "render.library_favorites_full": "ספריית הרינדור שומרת לכל היותר {limit} מועדפים. יש להסיר אחד תחילה."
+  },
+  "ja": {
+    "render.library_favorites_full": "レンダーライブラリのお気に入りは最大 {limit} 件です。先に 1 件削除してください。"
+  },
+  "ko": {
+    "render.library_favorites_full": "렌더 라이브러리의 즐겨찾기는 최대 {limit}개입니다. 먼저 하나를 제거하세요."
+  },
+  "vi": {
+    "render.library_favorites_full": "Thư viện kết xuất giữ tối đa {limit} mục yêu thích. Hãy bỏ một mục trước."
+  },
+  "zh": {
+    "render.library_favorites_full": "渲染库最多保留 {limit} 个收藏。请先移除一个。"
+  }
+}

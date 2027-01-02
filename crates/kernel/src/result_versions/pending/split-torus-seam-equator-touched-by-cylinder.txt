@@ -1,1 +1,0 @@
-split: a split's intersection that leaves a torus's seam point along its branch is turned within a bound on the curve, not on its control point (#30928)

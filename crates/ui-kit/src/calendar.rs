@@ -1,7 +1,8 @@
 //! A month calendar for picking a date, in a popup under the field it fills: it opens when the
 //! field is clicked, shows the month of the field's date (or this month), steps a month at a time
-//! with the arrows either side of its title, and closes on a pick or a click outside. The field
-//! stays a text field, so a date can still be typed.
+//! with the arrows either side of its title, and closes on a pick or a click outside. Today, under the
+//! days, picks today's date from any month. The field stays a text field, so a date can still be
+//! typed.
 //!
 //! Weeks start on Monday. Days are counted with the proleptic Gregorian calendar.
 
@@ -79,6 +80,8 @@ fn open_frame_id() -> egui::Id {
     egui::Id::unique("ui_kit::calendar::open_frame")
 }
 
+/// The button under the days that picks today.
+const TODAY: &str = "ui.calendar.today";
 /// The arrows' names: the month before and the month after.
 const PREVIOUS: &str = "ui.calendar.previous";
 const NEXT: &str = "ui.calendar.next";
@@ -116,7 +119,8 @@ pub enum Picked {
 
 /// The calendar under `field` while its popup is open, opened by a click on `field`: the month of
 /// `selected`, or of `today` when there is none. Returns the day picked this frame, which closes it.
-/// Handles: `calendar:{key}:day:{n}`, `calendar:{key}:previous` and `calendar:{key}:next`.
+/// Handles: `calendar:{key}:day:{n}`, `calendar:{key}:previous`, `calendar:{key}:next` and
+/// `calendar:{key}:today`.
 pub fn popup(ui: &mut Ui, field: &Response, key: &str, selected: Option<Day>, today: Day) -> Option<Day> {
     match open(ui, field, key, selected, today, None) {
         Some(Picked::Day(day)) => Some(day),
@@ -200,7 +204,8 @@ fn open(ui: &mut Ui, field: &Response, key: &str, selected: Option<Day>, today: 
     picked
 }
 
-/// One month's grid, its title between the arrows that step to the month before and after.
+/// One month's grid, its title between the arrows that step to the month before and after, and Today
+/// under its days.
 fn month(ui: &mut Ui, key: &str, month_id: egui::Id, (year, month): (i64, i64), selected: Option<Day>, today: Day) -> Option<Day> {
     let t = Tokens::get();
     let cell = (t.font_label * 2.2).round();
@@ -268,6 +273,12 @@ fn month(ui: &mut Ui, key: &str, month_id: egui::Id, (year, month): (i64, i64), 
         if response.clicked() {
             picked = Some(this);
         }
+    }
+    let (foot, _) = ui.allocate_exact_size(vec2(width, t.control_height), Sense::hover());
+    let now = crate::button_at(ui, "today", foot, solidcraft_ui_text::tr_by_id(TODAY), crate::Button::Small);
+    solidcraft_ui_registry::publish_handle(&format!("calendar:{key}:today"), foot.center());
+    if now.clicked() {
+        picked = Some(today);
     }
     picked
 }

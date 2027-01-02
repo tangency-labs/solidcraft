@@ -121,6 +121,12 @@ feature builds from it. A link saved without a name, by a build that kept only t
 found by the edge nearest its point, as it always was, and takes that edge's name when its
 sketch is next edited.
 
+A Sweep, Surface Sweep or Pipe along the edges of a body (`path_body`, `path_edges`) keeps the name
+of each edge in the feature's `edge_names`, as a blend does, and finds the edge by it
+(`name_lookup::locate_projected_edge`) before it reads the point: an edge an earlier feature moved by
+more than a pick reaches is still the edge the path follows (#35212). A name that finds no edge
+leaves the point to find it, and a path saved without names reads its points as it always did.
+
 A command that takes a face as a point can be given a name `model.faces` lists instead
 (`face.delete`, `solid.shell`, `solid.draft`, `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces`
 of `solid.replace_face`, the `face` of `sheet.convert`). It is found with the same lookup

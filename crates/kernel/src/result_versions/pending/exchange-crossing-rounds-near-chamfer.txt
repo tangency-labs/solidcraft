@@ -1,0 +1,1 @@
+exchange: delete_edge preserves multi-edge face surfaces and unions shared split-face UV domains (#37090)

@@ -1,0 +1,1 @@
+boolean: a ray that dips through a wall beside the border of one of its patches meets it twice, so its start is not taken for outside the body (#38786)

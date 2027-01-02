@@ -98,7 +98,8 @@ pub fn plot_params(s: &Session, what: Plotted, study: &Value, duration: &str, in
     }
     let d = duration.trim();
     if !d.is_empty() {
-        let seconds = d.parse::<f64>().ok().filter(|x| (1e-3..=1e9).contains(x)).ok_or("the duration must be a number of seconds, 0.001 or more")?;
+        let seconds =
+            crate::ui_kit::parse_number(d).filter(|x| (1e-3..=1e9).contains(x)).ok_or("the duration must be a number of seconds, 0.001 or more")?;
         p["duration"] = json!(seconds);
     }
     Ok(p)
@@ -443,6 +444,7 @@ mod tests {
         let study = json!({"name": "S", "steps": 10});
         let p = |d: &str| plot_params(&s, Plotted::Joint(7, 0), &study, d, &[]);
         assert_eq!(p("2").unwrap()["duration"], json!(2.0));
+        assert_eq!(p("2,5").unwrap()["duration"], json!(2.5));
         assert!(p("").unwrap().get("duration").is_none());
         for bad in ["1e400", "nan", "-1", "0", "soon"] {
             assert!(p(bad).is_err(), "{bad}");

@@ -14,6 +14,9 @@ const SIDES: [[f64; 2]; 2] = [[4.177784, 19.558786], [-7.951541, 1.69846]];
 /// A four-sided prism 19.1981 mm high, four of its edges bowed up to 0.0035 mm off their faces.
 const FOUR_SIDED: &str = include_str!("fixtures/four-sided-prism-edges-off-their-faces.step");
 
+/// A block, eight of its edges bowed up to 0.00415 mm off their faces.
+const BLOCK: &str = include_str!("fixtures/block-edges-bowed-off-their-faces.step");
+
 /// `tool` combined with the part of `text` as a feature of a design does it, at `rigor`: the
 /// result's volume, its tolerance, and the widest tolerance of its edges and vertices.
 fn combined(text: &str, tool: &Body, op: BoolOp, rigor: Rigor, measured: bool) -> [f64; 3] {
@@ -63,4 +66,39 @@ fn a_join_is_the_same_whether_or_not_the_part_was_measured_before() {
     // The prism's volume and the part of it in the box, from its outline clipped by the box's.
     let (prism, shared) = (4880.153008, 908.635817);
     same_either_way(FOUR_SIDED, &tool, BoolOp::Union, size.x * size.y * size.z + prism - shared);
+}
+
+/// The part first, as a Combine's target: cut by the box, joined with it and kept inside it, the
+/// same whether the part was measured before, the box, or neither. Unmeasured, the part's bowed
+/// edges have no trims yet, and the raise those bring was past the result's own tolerance.
+#[test]
+fn a_part_with_bowed_edges_combines_whether_or_not_it_was_measured_before() {
+    // The block's base and its two ends; the box ends at 40 between them.
+    let base = (20.0239821399 - 12.0432623537) * (27.0980971413 - 16.2619271332);
+    let (low, high) = (29.7273617938, 48.0441132107);
+    let side = base * (high - 40.0);
+    for (op, expected) in [(BoolOp::Cut, side), (BoolOp::Intersect, base * (40.0 - low)), (BoolOp::Union, 64_000.0 + side)] {
+        for rigor in [Rigor::Certified, Rigor::Fast] {
+            for (released, part_measured, box_measured) in
+                [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (true, false, true)]
+            {
+                let what = format!("{op:?} {rigor:?}, released {released}, part measured {part_measured}, box measured {box_measured}");
+                let part = step_import(BLOCK).unwrap().bodies.into_iter().next().unwrap().body;
+                if released {
+                    part.release_kernel_form();
+                }
+                let tool = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 40.0)).unwrap();
+                for (body, measured) in [(&part, part_measured), (&tool, box_measured)] {
+                    if measured {
+                        measure_mass(body).unwrap();
+                    }
+                }
+                let (made, _) = with_rigor(rigor, || validating(Validation::EachFeature, || boolean(&part, &tool, op)));
+                let made = made.unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+                check_kept(&made).unwrap();
+                let volume = measure_mass(&made).unwrap().volume;
+                assert!((volume - expected).abs() < 1e-5 * expected, "{what}: {volume} for {expected}");
+            }
+        }
+    }
 }

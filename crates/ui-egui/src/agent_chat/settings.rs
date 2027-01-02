@@ -515,7 +515,7 @@ fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
     }
 }
 
-/// An endpoint's request timeout field: seconds, 30 s to an hour.
+/// An endpoint's request timeout field: seconds, 30 s to a day.
 fn timeout_field(ui: &mut egui::Ui, secs: &mut u64, handle: &str) -> bool {
     let r = ui_kit::number_field(ui, secs, agents::MIN_REQUEST_TIMEOUT_S..=agents::MAX_REQUEST_TIMEOUT_S, 5.0, "")
         .backing_on_hover_text(tr!("ui.ai_request_timeout_hint"));

@@ -2502,8 +2502,16 @@ fn expand_boundary_span(
         SurfaceKind::Torus(s) => s.base_mut().base_mut(),
         SurfaceKind::SurfOfExtrusion(s) => s.base_mut(),
         // (the fork's SmProceduralBlend is an SmBSplineSurface: its net's span, the
-        // definition and its map untouched, as ExpandBoundarySpan is not overridden)
-        SurfaceKind::ProceduralBlend(pb) => pb.net_mut(),
+        // definition and its map untouched, as ExpandBoundarySpan is not overridden; a net
+        // that grew is longer than the one proved, so its reader proves it again)
+        SurfaceKind::ProceduralBlend(pb) => {
+            let proved = pb.net_mut().natural_uv_domain();
+            let grown = pb.net_mut().expand_boundary_span(param, dir);
+            if pb.net_mut().natural_uv_domain() != proved {
+                pb.def.proved_with_room = false;
+            }
+            return grown;
+        }
         // (the fork's SmBallPatch is an SmBSplineSurface too: its net)
         SurfaceKind::BallPatch(pb) => pb.net_mut(),
         _ => {
@@ -3068,6 +3076,28 @@ mod tests {
             .unwrap();
         let end = longer.ends().unwrap().end;
         assert!(end.distance(Point3::new(2.0, 0.0, 0.0)) <= 1e-12, "{end:?}");
+    }
+
+    /// #38239: a blend proved with room whose net a removal grows is longer than the net
+    /// proved, so its reader proves it again; one whose net already reaches keeps its proof.
+    #[test]
+    fn a_grown_blend_net_is_not_proved_with_room() {
+        let face = FaceId::from_index(0);
+        for (param, dir, kept) in [
+            (0.5, SurfParamType::U, true),
+            (1.0, SurfParamType::V, true),
+            (1.25, SurfParamType::U, false),
+            (-0.25, SurfParamType::V, false),
+        ] {
+            let (k, mut pb) = crate::surface::extend::test_support::round_blend(1, true);
+            pb.def.proved_with_room = true;
+            let mut s = Surface::from(pb);
+            expand_boundary_span(&k, face, &mut s, param, dir).unwrap();
+            let SurfaceKind::ProceduralBlend(pb) = s.kind() else {
+                panic!("not a blend: {:?}", s.kind());
+            };
+            assert_eq!(pb.def.proved_with_room, kept, "{param} {dir:?}");
+        }
     }
 
     /// #13790: removing a face while editing is off fails with the topology's typed

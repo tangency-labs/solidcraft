@@ -52,6 +52,7 @@ pub mod paired_riser;
 pub mod past_opening;
 pub mod pinched_wall;
 pub mod rim_cone;
+pub mod rim_round;
 pub mod rim_run_out;
 pub mod round_chain;
 pub mod round_into_wall;

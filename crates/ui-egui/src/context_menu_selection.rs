@@ -101,6 +101,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::sketch_dims::toggle_radial(t);
             }
         }
+        // As Esc: the shape goes, the tool stays for the next one.
+        "ui.cancelShape" => {
+            if app.tool.as_ref().is_some_and(|t| crate::sketch_dims::radial_shape_is_arc(t).is_some()) {
+                crate::tools::finish(app);
+            }
+        }
         "ui.horizontalConstraint" | "ui.verticalConstraint" => {
             let selection = app.session.selection.clone();
             let keep_midpoints = selection.iter().any(|s| matches!(s, Sel::SketchMidpoint { .. }));

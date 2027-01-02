@@ -13,8 +13,9 @@ use serde_json::Value;
 use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
+use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::line::LineKind;
-use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, Pictures, Prepared, Scene};
+use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, ObjectKind, Pictures, Prepared, Scene};
 use solidcraft_io::MAX_DRAWING_BYTES;
 use solidcraft_io::paper::{DPI, Lines, MAX_PICTURE_DPI, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
 
@@ -449,9 +450,16 @@ fn stamp_sheets(
     stamp.drawing = Some(d.name.clone()).filter(|name| !name.is_empty());
     stamp.revision = sheets.first().and_then(|sheet| super::export_stamp::sheet_revision(d, *sheet));
     let mut lines = Vec::with_capacity(sheets.len());
-    for &sheet in sheets {
+    for (&sheet, built) in sheets.iter().zip(drawn.iter()) {
         let line = stamp.line(super::export_stamp::sheet_revision(d, sheet).as_deref());
-        let (group, fonts) = super::export_stamp::sheet_line(d, sheet, &line)?;
+        // The line keeps clear of the tables as the sheet drew them, rows read and columns fitted.
+        let tables: Vec<Aabb2> = built
+            .objects
+            .iter()
+            .filter(|object| matches!(object.kind, ObjectKind::RevisionTable | ObjectKind::PartsList))
+            .map(|object| object.bounds_mm)
+            .collect();
+        let (group, fonts) = super::export_stamp::sheet_line(d, sheet, &line, &tables)?;
         lines.push((line, group, fonts));
     }
     // A sheet drawn up to the paper scene's record limit has no room for the line: every sheet is

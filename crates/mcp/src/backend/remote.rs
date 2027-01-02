@@ -762,6 +762,10 @@ impl Auto {
 }
 
 impl Backend for Auto {
+    /// The session of its own, if it has one, holds the design until the app takes over.
+    fn holds_work(&self) -> bool {
+        self.headless.as_ref().is_some_and(Backend::holds_work)
+    }
     fn batch_backend(&mut self) -> Option<&mut dyn Backend> {
         if self.remote.is_none() {
             self.look_for_app();

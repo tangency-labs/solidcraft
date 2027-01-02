@@ -239,17 +239,22 @@ pub(crate) fn still_checked(path: &Path, checked: &Seen) -> bool {
 /// temporary folder, readable only by this user (0700 on unix). It is made with one `mkdir`
 /// that fails when the name exists, so nobody can have prepared it or a link in its place.
 pub(crate) fn download_dir() -> Result<PathBuf, Refusal> {
+    fresh_dir(&std::env::temp_dir(), "solidcraft-workshop-").map_err(|e| Refusal::Download(e.to_string()))
+}
+
+/// A new folder in `base`, named `prefix` and a random number, readable only by this user (0700
+/// on unix). Never one that was there before.
+pub(crate) fn fresh_dir(base: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     use std::hash::{BuildHasher, Hasher};
-    let base = std::env::temp_dir();
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let mut last = String::new();
+    let mut last = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
     for attempt in 0..16u32 {
         // RandomState's keys come from the operating system's random source.
         let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
         hasher.write_u128(nanos);
         hasher.write_u32(std::process::id());
         hasher.write_u32(attempt);
-        let dir = base.join(std::format!("solidcraft-workshop-{:016x}", hasher.finish()));
+        let dir = base.join(std::format!("{prefix}{:016x}", hasher.finish()));
         let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         let mut builder = builder;
@@ -257,11 +262,11 @@ pub(crate) fn download_dir() -> Result<PathBuf, Refusal> {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         match builder.create(&dir) {
             Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e.to_string(),
-            Err(e) => return Err(Refusal::Download(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
         }
     }
-    Err(Refusal::Download(last))
+    Err(last)
 }
 
 /// The question's text: what is asked, in plain lines, so it can be checked without a window.

@@ -46,8 +46,62 @@ pub struct Reconstruction {
     pub brep: brep::Brep,
     /// The tolerance the surfaces were fitted to (mm), after the limits [`reconstruct`] states.
     pub tolerance: f64,
-    /// Places read as two bands of cylinders or cones whose corners are on one sphere or torus too.
+    /// Places read as one or two bands of cylinders or cones whose corners are on one sphere or torus too.
     pub also_round: usize,
+    /// Tori read as one round face whose two rows of facets may as well be two bands of cylinders or cones.
+    pub also_bands: usize,
+    /// How far the middles of the sides of those tori's facets are from them, at most (mm).
+    pub also_bands_off: f64,
+    mesh: mesh::Mesh,
+    /// The next painting to try ([`Reconstruction::or_else`]).
+    or_else: Option<Box<paint::Painted>>,
+}
+
+impl Reconstruction {
+    /// The same mesh in the next choice of faces, for a caller whose kernel does not build [`Reconstruction::brep`]:
+    /// with no round read by the rows of facets beside it ([`refine::round_beside_bands`]), then with single rows of
+    /// facets left on the spheres they were fitted ([`refine::single_rows`]), last with the rows beside flat ends as facets
+    /// ([`refine::flat_ends`]). None when there is no other.
+    ///
+    /// A choice may stand further off the mesh than the ones before it, so its volume may differ from the mesh's by no
+    /// more than theirs may.
+    ///
+    /// # Errors
+    /// As [`reconstruct_watched`].
+    pub fn or_else(self, watch: &watch::Watch) -> Result<Option<Self>, watch::Error> {
+        let gap = self.brep.volume_gap;
+        let next = self.or_else.map(|painted| joined(self.mesh, *painted, watch)).transpose()?;
+        Ok(next.map(|mut next| {
+            next.brep.volume_gap = next.brep.volume_gap.min(gap);
+            next
+        }))
+    }
+}
+
+/// `painted`, a painting of `mesh`, as one closed solid.
+fn joined(mesh: mesh::Mesh, mut painted: paint::Painted, watch: &watch::Watch) -> Result<Reconstruction, watch::Error> {
+    let brep = brep::build_watched(&mesh, &painted, watch)?;
+    if brep.bodies != 1 {
+        return Err(format!("the mesh is {} separate bodies: reconstruct rebuilds one", brep.bodies).into());
+    }
+    // two groups a place, or one
+    let typed = |by: &str| painted.groups.iter().filter(|g| g.typed_by == by).count();
+    let also_round = typed(refine::ALSO_ROUND) / 2 + typed(refine::ALSO_ONE_ROUND);
+    let also_bands: Vec<f64> = painted
+        .groups
+        .iter()
+        .filter(|g| g.typed_by == refine::ALSO_BANDS)
+        .filter_map(|g| g.fit.map(|f| refine::middle_off(&g.tris, &mesh, &f.surface)))
+        .collect();
+    Ok(Reconstruction {
+        brep,
+        tolerance: mesh.exact(),
+        also_round,
+        also_bands: also_bands.len(),
+        also_bands_off: also_bands.into_iter().fold(0.0, f64::max),
+        or_else: painted.or_else.take(),
+        mesh,
+    })
 }
 
 /// `triangles` over `positions` (mm) painted into face groups, each fitted a plane, cylinder,
@@ -102,13 +156,7 @@ pub fn reconstruct_watched(
     mesh.set_tolerance(tolerance.min(deviation::MAX_TOL * mesh.diagonal))?;
     mesh.freeform = freeform::FreeformKinds::NONE;
     let painted = paint::auto_paint_watched(&mesh, watch)?;
-    let brep = brep::build_watched(&mesh, &painted, watch)?;
-    if brep.bodies != 1 {
-        return Err(format!("the mesh is {} separate bodies: reconstruct rebuilds one", brep.bodies).into());
-    }
-    // two groups a place
-    let also_round = painted.groups.iter().filter(|g| g.typed_by == refine::ALSO_ROUND).count() / 2;
-    Ok(Reconstruction { brep, tolerance: mesh.exact(), also_round })
+    joined(mesh, painted, watch)
 }
 
 #[cfg(test)]

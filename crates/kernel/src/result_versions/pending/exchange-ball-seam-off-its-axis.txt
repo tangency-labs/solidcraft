@@ -1,0 +1,1 @@
+exchange: a STEP ball with holes whose sphere has its axis off the line between its seam's ends comes in whole, instead of as the walls of its holes (#39482)

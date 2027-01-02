@@ -1,0 +1,20 @@
+[
+  {"note": "Display → Cage only is an option of Edit: Cage, in the real panel: on a box of 40 mm with Edit on Cage it is ticked and the cage stays up with no error; set back to Surface, the cage is gone. What it draws is checked by the unit tests on the Form's scene."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 1400}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "box", "dimensions": [40, 40, 40], "segments": [2, 2, 2]}}},
+  {"until": {"not_shown": "No current CAD fit report."}},
+  {"until": {"not_shown": "The CAD fit report is updating…"}},
+  {"until": {"shown_handles": ["forms_card:more"]}},
+  {"click": {"handle": "forms_edit_cage"}},
+  {"until": {"shown_handles": ["forms_cage:point:0", "forms_cage:square:0"]}},
+  {"click": {"handle": "forms_card:more"}},
+  {"until": {"shown_handles": ["forms.prototype.display_section"]}},
+  {"click": {"handle": "forms.prototype.display_section"}},
+  {"until": {"shown_handles": ["forms_cage_only"]}},
+  {"click": {"handle": "forms_cage_only"}},
+  {"frames": 5},
+  {"expect": {"shown_handles": ["forms_cage:point:0", "forms_cage:square:0"], "errors": 0}},
+  {"click": {"handle": "forms_edit_surface"}},
+  {"frames": 5},
+  {"expect": {"hidden_handles": ["forms_cage:point:0"], "errors": 0}}
+]

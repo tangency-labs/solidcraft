@@ -208,8 +208,8 @@ fn with_points(cage: &TSpline, points: &[solidcore_record::Vec3]) -> TSpline {
 }
 
 /// The start's promises (module notes of the test file): planar (below), every kink's first inner
-/// point `e + λ b` with `|b| = 1` in the plane, and no free point able to lower the energy. Returns
-/// the kinks' λ.
+/// point `e + λ b` with `|b| = 1` in the plane, and no free point able to lower the energy, or a start
+/// opened where that one folds. Returns the kinks' λ.
 ///
 /// **Planar.** Every step of the start keeps z = 0 exactly when its data has it: the G0 fit and
 /// the start's solve work coordinate by coordinate (λ fixed), the bisectors lie in the plane of
@@ -244,6 +244,20 @@ fn assert_start(s: &FillStart) -> Vec<f64> {
             k.lambda
         );
         lambdas.push(k.lambda);
+    }
+    // a start that was opened is no longer the energy's least, and has no fold instead: only where
+    // the solved one folds, itself or in the sheet it makes
+    let solved = cage.start_solve(&s.roles).unwrap();
+    let folds = |cage: &TSpline| {
+        cage.folds_flat(1e-6).unwrap()
+            || side_sheet(cage, &s.record, &s.sides, Told::Fill)
+                .is_ok_and(|sheet| sheet.turned_over.is_some())
+    };
+    let moved = |(a, b): (&PlainVec3, &PlainVec3)| (a.x - b.x).hypot(a.y - b.y) > 1e-6;
+    if points.iter().zip(&solved.points()).any(moved) {
+        assert!(folds(&solved), "a start without folds was moved");
+        assert!(!cage.folds_flat(1e-6).unwrap(), "opened and still folded");
+        return lambdas;
     }
     // the energy is a minimum: E is quadratic, so it may not drop under ±δ on any free point
     let e0 = cage.start_energy();
@@ -2246,7 +2260,7 @@ fn assert_closes(made: &FillBody, body: &Body, picked: &[usize], want: f64) {
 /// and a fold can stay below it). Its faces meet the rims exactly (G0), so in exact
 /// arithmetic the two areas are equal; the kernel's area is asked to a relative accuracy of 1e-9,
 /// and the bound allows ten times that for the sum over the faces.
-fn assert_covers(made: &FillBody, tolerance: f64, opening: f64) {
+pub(crate) fn assert_covers(made: &FillBody, tolerance: f64, opening: f64) {
     let record = sheet_record(&made.filled.sheet.faces, tolerance).unwrap();
     let (sheet, _) = Body::from_record(&record, true).unwrap();
     let area = sheet.area(1e-9).unwrap();
@@ -2434,11 +2448,9 @@ fn two_posts_on_one_side_of_a_pocket_are_refused_in_plain_words() {
 /// at a seam end on a vertex. Joined, the pocket round the islands becomes material: a valid closed
 /// solid of the whole box's volume, 60 · 60 · 20 = 72000.
 ///
-/// Not asserted (a known limit, `atlas_layout` notes): the sheet's area against the opening's. A
-/// ten-sided piece's cut lands on a small island, whose first cells there are about 1:10, and the
-/// start shears them: the sheet overlaps itself by 0.26% here, though the result passes the solid
-/// proof and the B-rep check. Fans up to 10 for pieces, so none is cut, or `λ` at the fans' middles
-/// from the plan's column speed (which changes the plain fans too) would end it.
+/// The sheet covers its opening once, 625π − 4 · 9π = 589π. A ten-sided piece's cut lands on a small
+/// island, whose first cells there are about 1:10, and the smooth start shears them until they
+/// overlap: opened, it no longer does.
 #[test]
 fn four_islands_in_a_round_pocket_fill_as_two_pieces() {
     crate::test_corpus::rig_fixes();
@@ -2484,6 +2496,7 @@ fn four_islands_in_a_round_pocket_fill_as_two_pieces() {
     assert_start(s);
     assert_attaches(&made.filled);
     assert_closes(&made, &body, &picked, 72000.0);
+    assert_covers(&made, body.tolerance().unwrap(), 589.0 * PI);
 }
 
 /// Loops picked together are an opening with holes only where the
@@ -2957,5 +2970,118 @@ fn marks_on_a_rim_are_loop_vertices_of_their_class() {
         for &r in list {
             assert_eq!(made.history.edges[r], [*e]);
         }
+    }
+}
+
+/// A flat opening: its name, its outline, its island and its area.
+type Opening = (&'static str, Vec<Profile>, Option<Vec<Profile>>, f64);
+
+/// Flat openings whose smooth start folds, each with its area: two L's, the second with arms about
+/// eight times as long as wide, a round opening with a round island near its side, and a hexagon
+/// with one off its middle. Lines at z = 20, islands from there down.
+fn folding_openings() -> Vec<Opening> {
+    let l = |w: f64, h: f64, x: f64, y: f64| {
+        let rim = [[5.0, 5.0], [w, 5.0], [w, y], [x, y], [x, h], [5.0, h]];
+        let area = (w - 5.0) * (y - 5.0) + (x - 5.0) * (h - y);
+        (polygon_at(&rim, 20.0), None, area)
+    };
+    let hexagon: Vec<[f64; 2]> = (0..6)
+        .map(|k| {
+            let (s, c) = det::sin_cos(PI * f64::from(k) / 3.0);
+            [30.0 + 24.0 * c, 30.0 + 24.0 * s]
+        })
+        .collect();
+    let island = |x: f64, y: f64, r: f64| Some(circle([x, y], 20.0, r, 0.0));
+    let wide = l(45.0, 43.0, 17.0, 15.0);
+    let slim = l(53.0, 29.0, 13.0, 11.0);
+    vec![
+        ("an L", wide.0, wide.1, wide.2),
+        ("a slim L", slim.0, slim.1, slim.2),
+        (
+            "round an island near the side",
+            circle([30.0, 30.0], 20.0, 25.0, 0.0),
+            island(46.0, 34.0, 4.0),
+            PI * (625.0 - 16.0),
+        ),
+        (
+            "a hexagon round an island",
+            polygon_at(&hexagon, 20.0),
+            island(38.0, 34.0, 5.0),
+            864.0 * 3f64.sqrt() - 25.0 * PI,
+        ),
+    ]
+}
+
+/// A flat fill lies in its opening once, at Touch and at Tangent: its area is the opening's. The
+/// smooth start alone runs back over itself in each of these ([`folding_openings`]), which leaves
+/// the rim, the seams and the solid's volume right, so only the area shows it. The L's take the
+/// rim's own inner corner too: the cage rounds it, and the attachment puts the sharp one back.
+#[test]
+fn a_flat_fill_covers_its_opening_once() {
+    crate::test_corpus::rig_fixes();
+    for (name, outline, island, area) in folding_openings() {
+        let block = make_box([0.0; 3], [60.0, 60.0, 20.0]).unwrap();
+        let mut body = boolean(block, prism(&outline, 10.0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        if let Some(i) = &island {
+            body = boolean(body, prism(i, 15.0), BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        let rec = body.to_record().unwrap().0;
+        let inside = |x: f64| (1.0..59.0).contains(&x);
+        let picked = edges_where(&rec, |p| {
+            (p[2] - 20.0).abs() < 1e-9 && inside(p[0]) && inside(p[1])
+        });
+        let loops = rim_loops(&rec, &picked).unwrap();
+        for order in [0, 1] {
+            let opening = FillRim {
+                holes: loops.holes.clone(),
+                spans: 3,
+                order,
+                ..rim(&body, &loops.rim)
+            };
+            let made = fill(&opening, true).unwrap_or_else(|e| panic!("{name}, G{order}: {e:?}"));
+            println!("{name}, G{order}");
+            assert_covers(&made, body.tolerance().unwrap(), area);
+            assert_attaches(&made.filled);
+            assert!(made.filled.sheet.turned_over.is_none());
+        }
+    }
+}
+
+/// A flat face with a hole, or an L, replaced: the new sheet covers it once, as a fill of the same
+/// opening does, and lies on it.
+#[test]
+fn a_flat_face_replaced_is_covered_once() {
+    crate::test_corpus::rig_fixes();
+    for (name, outline, hole, area) in folding_openings() {
+        let mut body = prism(&outline, 10.0);
+        if let Some(h) = &hole {
+            body = boolean(body, prism(h, 15.0), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let rec = body.to_record().unwrap().0;
+        let on_top = |f: usize| {
+            face_vertices(&rec, f)
+                .iter()
+                .all(|&v| (rec.vertices[v as usize].point[2] - 20.0).abs() < 1e-9)
+        };
+        let face = (0..rec.faces.len()).find(|&f| on_top(f)).unwrap();
+        let made = replace(&ReplaceFace {
+            body: &body,
+            face,
+            order: Some(0),
+            orders: Vec::new(),
+            spans: 3,
+            degree: 3,
+        })
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        println!("{name}");
+        assert_covers(&made.fill, body.tolerance().unwrap(), area);
+        assert!(made.fit.worst < 1e-9, "{name}: {:?}", made.fit);
+        assert_eq!(made.fit.folded, 0, "{name}");
     }
 }

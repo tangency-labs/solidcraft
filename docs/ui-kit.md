@@ -665,7 +665,12 @@ The `form_ink`, `form_dim`, `form_primary`, `form_error` and `form_error_fill`
 colour keys match the approved light cards. Dark values follow existing text,
 accent and error palette roles; every role is exported by theme files and measured
 by the colour-vision checks. Invalid fields include both error text and a tinted
-surface. Long variable-height lists can use `Window::placed` with a top-left pivot to
+surface. Text on that surface takes `Tokens::error_ink()`, which moves a theme's
+`form_error` toward its text colour where the red alone reads below 4.5:1.
+Error reports and values without a box use `error_report_ink()` on the dialog body.
+Expanded cell editors are painted on `control_fill` composited over the dialog body, and
+pass that colour to `error_ink_over` for their text and `error_report_ink_over` for the note.
+Long variable-height lists can use `Window::placed` with a top-left pivot to
 keep their painted controls and scenario targets aligned as they grow.
 Completion lists use the approved 230 pt minimum width (derived from card and
 spacing tokens), show kind labels on the right, selected details beneath

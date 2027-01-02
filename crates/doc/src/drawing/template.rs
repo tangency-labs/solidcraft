@@ -98,6 +98,7 @@ pub fn check(template: &Drawing) -> Result<()> {
         (!template.centre_circles.is_empty(), "centre circles"),
         (!template.feature_frames.is_empty(), "feature control frames"),
         (!template.datum_features.is_empty(), "datum features"),
+        (!template.weld_annotations.is_empty(), "weld annotations"),
         (template.revisions.ids().next().is_some(), "revision rows"),
         (template.sheets.iter().any(|sheet| sheet.documents.is_some()), "a sheet that documents a component"),
         (!template.sheet_images.is_empty(), "images placed on its sheets"),

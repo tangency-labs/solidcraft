@@ -1217,13 +1217,13 @@ impl Curve {
         let extent = p.iter().map(|&q| norm(sub(q, mean))).fold(1000.0 * tol, f64::max);
         let parallel = |u: V3, v: V3| norm(cross(u, v)) * extent <= tol;
         let square = |u: V3, v: V3| dot(u, v).abs() * extent <= tol;
-        let curve = Self::revolved(a, b, mean, tol, &parallel).or_else(|| Self::extruded(a, b, mean, tol, &parallel, &square))?;
+        let curve = Self::revolved(a, b, p, mean, tol, &parallel).or_else(|| Self::extruded(a, b, mean, tol, &parallel, &square))?;
         // it must be this edge: through its points
         p.iter().all(|&q| norm(sub(curve.project(q), q)) <= 100.0 * tol).then_some(curve)
     }
 
     /// Coaxial surfaces of revolution: a circle about the axis, where their profiles (height, radius) meet.
-    fn revolved(a: &Surface, b: &Surface, mean: V3, tol: f64, parallel: &dyn Fn(V3, V3) -> bool) -> Option<Curve> {
+    fn revolved(a: &Surface, b: &Surface, p: &[V3], mean: V3, tol: f64, parallel: &dyn Fn(V3, V3) -> bool) -> Option<Curve> {
         use Surface::*;
         // the axis: a cylinder's, cone's or torus's, else a plane's normal through a sphere's centre, or two spheres'
         let axis_of = |s: &Surface| match *s {
@@ -1263,7 +1263,10 @@ impl Curve {
         };
         let (pa, pb) = (profile(a)?, profile(b)?);
         let z = height(mean);
-        let near = [z, norm(sub(sub(mean, o), scale(ax, z)))];
+        // Two profiles can meet twice, and the edge is on the circle its points are on. How far out that is, each point
+        // tells: the middle of points all round a circle is on the axis, nearest the smaller circle whichever is meant.
+        let out = |q: V3| norm(sub(sub(q, o), scale(ax, height(q))));
+        let near = [z, p.iter().map(|&q| out(q)).sum::<f64>() / p.len() as f64];
         let [z, r] = meet(pa, pb, near, tol)?;
         (r > tol).then(|| Curve::Circle { centre: add(o, scale(ax, z)), axis: ax, radius: r })
     }
@@ -1336,6 +1339,37 @@ fn meet(a: Section, b: Section, near: [f64; 2], tol: f64) -> Option<[f64; 2]> {
             let h = if touching { 0.0 } else { (r1 * r1 - a * a).max(0.0).sqrt() };
             let m = [c1[0] + a * dx / d, c1[1] + a * dy / d];
             Some(nearer([m[0] - h * dy / d, m[1] + h * dx / d], [m[0] + h * dy / d, m[1] - h * dx / d]))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ball and a ring round one axis meet in two circles, and an edge all the way round is on the one its points are
+    /// on, whichever of the two surfaces comes first. The larger of two circles was taken for the smaller.
+    #[test]
+    fn an_edge_all_round_is_on_the_circle_its_points_are_on() {
+        let axis = [0.0, 0.0, 1.0];
+        // a ball of radius 5 round the origin, and a ring of radius 4 at height 3 with a tube of radius 1: their profiles,
+        // in (height, radius), are circles round (0, 0) and (3, 4), 5 apart
+        let (ball, ring) =
+            (Surface::Sphere { center: [0.0; 3], radius: 5.0 }, Surface::Torus { axis, center: [0.0, 0.0, 3.0], major: 4.0, minor: 1.0 });
+        // so they meet 4.9 along the line between the two, for (25 - 1 + 25) / 10 = 4.9, and sqrt(25 - 4.9²) = 0.994987 off it
+        let off = (25.0_f64 - 4.9 * 4.9).sqrt();
+        for side in [1.0, -1.0] {
+            let (height, radius) = (4.9 * 0.6 + side * off * 0.8, 4.9 * 0.8 - side * off * 0.6);
+            let points: Vec<V3> = (0..48)
+                .map(|i| {
+                    let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / 48.0).det_sin_cos();
+                    [radius * cos, radius * sin, height]
+                })
+                .collect();
+            for (a, b) in [(&ball, &ring), (&ring, &ball)] {
+                let Some(Curve::Circle { centre, radius: got, .. }) = Curve::meeting(a, b, &points, 0.05) else { panic!("no circle") };
+                assert!((got - radius).abs() < 1e-9 && (centre[2] - height).abs() < 1e-9, "{got} at {centre:?}, not {radius} at {height}");
+            }
         }
     }
 }

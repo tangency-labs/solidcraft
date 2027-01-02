@@ -695,6 +695,52 @@ fn edge_index_blends_match_point_picks_and_reject_bad_indices() {
     assert_eq!(c.fillet_variable_chain_edges(&[999], [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
 }
 
+/// #29854: a box taken out of a 10 m sphere, its near face 2e-5 short of the sphere's axis,
+/// survives the record a design keeps. The meridian ends on the sphere's pole and the circle
+/// starts 2e-5 beside it, half a turn round: the loop was written clockwise, and the body read
+/// back failed "Test #3 Loop Orientation". The volume is three quarters of the sphere less half
+/// the slab of thickness 2e-5.
+#[test]
+fn a_box_cut_beside_a_spheres_poles_survives_its_record() {
+    let (r, h) = (10_000.0, 2e-5);
+    let l = 2.0 * r;
+    let sphere = Brep::make_sphere([0.0; 3], r).unwrap();
+    let tool = Brep::make_box([0.0, -h, -l], [l, l + h, 2.0 * l]).unwrap();
+    let cut = sphere.boolean(&tool, BooleanOp::Subtract).unwrap().unwrap();
+    let pi = std::f64::consts::PI;
+    let want = pi * r * r * r - pi / 2.0 * (r * r * h - h * h * h / 3.0);
+    let record = cut.to_native().unwrap();
+    for trusted in [true, false] {
+        let back = Brep::from_record(&record, trusted).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "trusted {trusted}: {}", report.text);
+        assert_close(volume(&back), want, 1e-10, "volume read back");
+        assert_eq!(back.counts().unwrap(), cut.counts().unwrap());
+    }
+}
+
+/// #29854, the box turned a quarter and 2e-5 past the axis, as the app builds it (an extruded
+/// outline, both bodies kept as records): the slit of the seam left beside each pole is written
+/// with its two uses on the two sides of the seam. This built before the junctions beside a
+/// pole were read as free, and must go on building.
+#[test]
+fn a_slit_beside_a_spheres_pole_survives_its_record() {
+    let (r, h) = (10_000.0, 2e-5);
+    let l = 2.0 * r;
+    let kept = |b: Brep| Brep::from_record(&b.to_native().unwrap(), true).unwrap();
+    let corners = [[h, 0.0, -l], [l, 0.0, -l], [l, l, -l], [h, l, -l]];
+    let sides: Vec<_> = (0..4).map(|i| crate::sweeps::Curve::Line { start: corners[i], end: corners[(i + 1) % 4] }).collect();
+    let tool = Brep::extrude(&sides, [0.0, 0.0, 1.0], 2.0 * l, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    let sphere = kept(Brep::make_sphere([0.0; 3], r).unwrap());
+    let cut = sphere.boolean(&kept(tool), BooleanOp::Subtract).unwrap().unwrap();
+    let back = kept(cut);
+    let report = back.check(CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    let pi = std::f64::consts::PI;
+    let want = pi * r * r * r + pi / 2.0 * (r * r * h - h * h * h / 3.0);
+    assert_close(volume(&back), want, 1e-10, "volume read back");
+}
+
 /// Two closed 5 x 10 x 6 cavities in a 30 x 20 x 20 block that share the edge along y at
 /// x = 10, z = 8: the material keeps one boundary round both, and the record gives each cavity
 /// its own shell and void, with its own copy of the edge. 12000 - 2 * 300 = 11400. A boolean on

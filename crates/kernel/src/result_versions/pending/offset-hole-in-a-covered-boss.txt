@@ -1,0 +1,1 @@
+offset: a round put back by a face move, as in the fillet: the blind hole in a boss it covers goes on up through it (#38840)

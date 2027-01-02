@@ -189,9 +189,24 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     None
 }
 
+/// Keeps `expr` under `field` when it names a parameter, so the weld follows it (#24180 W35).
+fn keep(expressions: &mut serde_json::Map<String, Value>, field: String, expr: &solidcraft_doc::Expr) {
+    if !solidcraft_doc::expr::references(expr.as_str()).is_empty() {
+        expressions.insert(field, Value::String(expr.as_str().trim().to_owned()));
+    }
+}
+
 /// The sizes of the weld `raw` (weld.create's parameters, or its `other_side`) evaluated, and its
 /// face: omitted sizes are just its type's basic fields, never the fillet default.
-fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_mode: Option<&str>) -> Result<()> {
+/// `expressions` keeps those that name a parameter, each under `prefix` and `size.<key>`.
+fn sized(
+    s: &Session,
+    cmd: &str,
+    raw: &mut serde_json::Map<String, Value>,
+    tack_mode: Option<&str>,
+    expressions: &mut serde_json::Map<String, Value>,
+    prefix: &str,
+) -> Result<()> {
     // the defaults in millimetres whatever the design's unit (a bare size is in the design's)
     if !raw.contains_key("size") {
         let sizes = match raw.get("weld_type").and_then(Value::as_str) {
@@ -230,6 +245,7 @@ fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_
                 length(s, cmd, &expr)?
             };
             evaluated.insert(key.clone(), serde_json::json!(value));
+            keep(expressions, format!("{prefix}size.{key}"), &expr);
         }
         raw.insert("size".into(), Value::Object(evaluated));
     }
@@ -276,7 +292,7 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
             }
         }
     }
-    let (built, notes) = built_to_place(s, CMD, &mut settings)?;
+    let (built, notes) = built_to_place(s, CMD, &mut settings, replace)?;
     // a throat still here in an AWS design has no leg that keeps it, so no callout either (W42)
     if s.doc.weld_standard.as_deref() == Some(AWS) {
         by_leg(s, &mut settings)
@@ -301,6 +317,8 @@ enum BuiltToPlace {
     Placed(std::sync::Arc<solidcraft_doc::ModelState>, Vec<solidcraft_doc::kernel::Body>, std::sync::Arc<[solidcraft_doc::weld_build::WeldNotice]>),
     /// Still being worked out by the weld tool.
     Early(Vec<solidcraft_doc::kernel::Body>),
+    /// None built: the weld edited keeps the beads it has, as its look alone changed.
+    Stands,
 }
 impl BuiltToPlace {
     /// Kept for weld `id`, now saved, so they are not built a second time.
@@ -308,12 +326,14 @@ impl BuiltToPlace {
         match self {
             Self::Placed(world, beads, notices) => s.keep_weld_beads(id, &world, beads, notices),
             Self::Early(beads) => s.keep_early_weld(id, beads),
+            Self::Stands => s.restyle_weld(id),
         }
     }
 }
 /// The checks a weld passes before weld.create or weld.copy (`cmd`) saves it: it has a place and
 /// its bead builds. Its picks get their names. Gives the beads and what the builder tells of them.
-fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings) -> Result<(BuiltToPlace, Vec<String>)> {
+/// `replace` is the weld an edit replaces.
+fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, replace: Option<u64>) -> Result<(BuiltToPlace, Vec<String>)> {
     // A weld with neither picks nor a path (a floating weld's, T79) would only be an annotation:
     // refused, never saved as a symbol only (ruling of 18 Dec).
     if !has_place(settings) {
@@ -331,6 +351,14 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings) -> Re
     solidcraft_doc::weld_path::chain_edge_picks(settings, &state);
     // a seam clicked at the ends of a guide sketch's curves follows them (SE16)
     solidcraft_doc::weld_path::seam_clicks_on_sketch(settings, &state);
+    // an edited weld whose look alone changed keeps its beads and all else as saved: nothing is
+    // built or measured (W120). Asked with every edge its chain brings: with the chain just turned
+    // on it is another weld.
+    let stands = replace.filter(|&old| s.weld_stands(old, settings, &state));
+    if let Some(saved) = stands.and_then(|old| s.doc.welds.iter().find(|w| w.id == old)) {
+        *settings = crate::weld_beads::look_of(&saved.settings, settings);
+        return Ok((BuiltToPlace::Stands, notes));
+    }
     // the bead the weld tool previewed for exactly this weld on this model is placed as it
     // is: building it again here would hold the window for as long as the preview took
     // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)
@@ -401,7 +429,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
     let mut settings = copied(&settings, &params.parts, placing, &state).map_err(|e| bad(CMD, e))?;
-    let (built, notes) = built_to_place(s, CMD, &mut settings)?;
+    let (built, notes) = built_to_place(s, CMD, &mut settings, None)?;
     let (id, number) = add(s, CMD, settings, symbol)?;
     built.keep(s, id);
     serde_json::to_value(WeldCopied { id, number: format!("W{number}"), notes, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
@@ -539,6 +567,13 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                 WeldStatus::Failed(why) => (entry.status, entry.why) = (WeldStatusKind::Failed, Some(why)),
                 WeldStatus::Suppressed(why) => (entry.status, entry.why) = (WeldStatusKind::Suppressed, Some(why)),
             }
+            // sized by parameters whose values it cannot take (#24180 W35): it stands at its last
+            // numbers, so it is not built as asked
+            if let (WeldStatusKind::Built, Some(why)) = (entry.status, s.weld_not_following(w.id)) {
+                (entry.status, entry.why) = (WeldStatusKind::Failed, Some(why));
+                entry.notices.clear();
+                entry.notes.clear();
+            }
             // suppressed itself (weld.suppress, W87): found as it would build, but not built
             if suppressed {
                 (entry.status, entry.why) = (WeldStatusKind::Suppressed, Some(format!("W{number} is suppressed")));
@@ -601,6 +636,10 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
             }
         }
     }
+    // An expression that names a parameter is kept with the weld, which follows it (#24180 W35);
+    // what the caller sends as `expressions` is not read.
+    raw.remove("expressions");
+    let mut expressions = serde_json::Map::new();
     // A weld that names no standard takes the design's; one that names another is refused: a
     // design has one weld standard and every weld follows it (W42, AlexanderMech's review).
     if let Some(standard) = &s.doc.weld_standard {
@@ -618,12 +657,12 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         }
     }
     let tack_mode = raw.get("tack_mode").and_then(Value::as_str).map(str::to_owned);
-    sized(s, cmd, &mut raw, tack_mode.as_deref())?;
+    sized(s, cmd, &mut raw, tack_mode.as_deref(), &mut expressions, "")?;
     // the other side's own weld: its sizes and face the same way (the tack mode is the weld's)
     if let Some(other) = raw.get_mut("other_side") {
         let other = other.as_object_mut().ok_or_else(|| bad(cmd, "other_side must be an object"))?;
         other.retain(|_, v| !v.is_null());
-        sized(s, cmd, other, tack_mode.as_deref())?;
+        sized(s, cmd, other, tack_mode.as_deref(), &mut expressions, "other_side.")?;
     }
     // spans' keys say millimetres: a bare number there is mm in any design (a unit may be typed)
     if let Some(spans) = raw.get_mut("spans") {
@@ -631,6 +670,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
             let expr = req_expr(cmd, spans, key)?;
             let value = super::features::typed_value(&s.doc, &expr, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?;
             spans[key] = serde_json::json!(value);
+            keep(&mut expressions, format!("spans.{key}"), &expr);
         }
     }
     if let Some(extent) = raw.get_mut("extent") {
@@ -656,16 +696,24 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         let expr = req_expr(cmd, p, "density")?;
         let value = super::features::typed_value(&s.doc, &expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?;
         raw.insert("density".into(), serde_json::json!(value));
+        keep(&mut expressions, "density".into(), &expr);
     }
     if raw.contains_key("overlap") {
-        let value = length(s, cmd, &req_expr(cmd, p, "overlap")?)?;
+        let expr = req_expr(cmd, p, "overlap")?;
+        let value = length(s, cmd, &expr)?;
         raw.insert("overlap".into(), serde_json::json!(value));
+        keep(&mut expressions, "overlap".into(), &expr);
     }
     for key in ["root_gap", "root_face", "root_radius", "pass_height"] {
         if raw.contains_key(key) {
-            let value = length(s, cmd, &req_expr(cmd, p, key)?)?;
+            let expr = req_expr(cmd, p, key)?;
+            let value = length(s, cmd, &expr)?;
             raw.insert(key.into(), serde_json::json!(value));
+            keep(&mut expressions, key.into(), &expr);
         }
+    }
+    if !expressions.is_empty() {
+        raw.insert("expressions".into(), Value::Object(expressions));
     }
     if let Some(path) = raw.get_mut("path").and_then(Value::as_object_mut) {
         contours_by_curves(s, cmd, path)?;
@@ -897,7 +945,34 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
 fn by_leg(s: &Session, settings: &mut WeldSettings) -> std::result::Result<(), String> {
     let state = s.world_state().map_err(|e| e.to_string())?;
     let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::size_by_leg(settings, &parts).map_err(|why| s.weld_text(&why))
+    let throat = settings.size.get("a").copied();
+    let other_throat = settings.other_side.as_ref().and_then(|o| o.size.get("a").copied());
+    solidcraft_doc::weld_build::size_by_leg(settings, &parts).map_err(|why| s.weld_text(&why))?;
+    leg_expression(&mut settings.expressions, &settings.size, "", throat);
+    if let Some(other) = &settings.other_side {
+        leg_expression(&mut settings.expressions, &other.size, "other_side.", other_throat);
+    }
+    Ok(())
+}
+/// The expression of a throat that became a leg is the leg's now (#24180 W35 and W42): the throat's
+/// times what the leg is to it, so the weld goes on following its parameters. (Only a concave face
+/// of a set depth changes that ratio with the size.) One too long to keep is left out: the weld then
+/// stays at its leg. `size` and `prefix` are the side's.
+fn leg_expression(
+    expressions: &mut std::collections::BTreeMap<String, String>,
+    size: &std::collections::BTreeMap<String, f64>,
+    prefix: &str,
+    throat: Option<f64>,
+) {
+    if size.contains_key("a") {
+        return;
+    }
+    let Some(text) = expressions.remove(&format!("{prefix}size.a")) else { return };
+    let (Some(leg), Some(throat)) = (size.get("z"), throat) else { return };
+    let text = format!("({text}) * {}", leg / throat);
+    if throat > 0.0 && text.len() <= solidcraft_doc::weld::MAX_EXPRESSION_LEN {
+        expressions.insert(format!("{prefix}size.z"), text);
+    }
 }
 /// The first weld of `welds` whose symbol has no callout under the standard `name`, in words:
 /// its number and the drawing's reason. `None` when every weld can be drawn under it.
@@ -953,6 +1028,64 @@ fn sequence(s: &mut Session, p: &Value) -> Result<Value> {
 }
 /// The manufacturing data fields [`edit`] sets or clears on several welds at once.
 const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
+impl Session {
+    /// Welds whose fields keep expressions follow the parameters they name (#24180 W35): each
+    /// expressed field is evaluated again and the weld takes the new numbers when they make valid
+    /// settings; a symbol built from the weld's settings is built again. A weld that cannot take
+    /// them keeps the numbers it had and says why ([`Session::weld_not_following`]). The document
+    /// is touched only when a weld changes, so a design without such welds stays the same document.
+    pub(crate) fn follow_weld_expressions(&mut self) {
+        if self.doc.welds.iter().all(|w| w.settings.expressions.is_empty()) {
+            self.keep_welds_not_following(std::collections::BTreeMap::new());
+            return;
+        }
+        let mut refused = std::collections::BTreeMap::new();
+        let doc = &self.doc;
+        let followed: Vec<(usize, WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> = doc
+            .welds
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| {
+                let settings = record.settings.followed(|text, kind| {
+                    let kind = match kind {
+                        solidcraft_doc::weld::ExpressedKind::Length => Kind::Length,
+                        solidcraft_doc::weld::ExpressedKind::Number => Kind::Unitless,
+                    };
+                    doc.eval(text, kind).map_err(|e| e.to_string())
+                });
+                let settings = match settings {
+                    Ok(settings) => settings?,
+                    Err(why) => {
+                        refused.insert(record.id, format!("it cannot take its parameters' values and keeps its last ones: {why}"));
+                        return None;
+                    }
+                };
+                let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
+                let symbol = match settings.symbol() {
+                    Ok(symbol) if built => Some(symbol),
+                    // Sizes no symbol can be made from are not taken either: the weld would lose
+                    // its symbol for good.
+                    Err(why) if built => {
+                        refused
+                            .insert(record.id, format!("it cannot take its parameters' values and keeps its last ones: no symbol shows them: {why}"));
+                        return None;
+                    }
+                    _ => record.symbol.clone(),
+                };
+                Some((index, settings, symbol))
+            })
+            .collect();
+        self.keep_welds_not_following(refused);
+        if followed.is_empty() {
+            return;
+        }
+        let doc = self.doc_mut();
+        for (index, settings, symbol) in followed {
+            doc.welds[index].settings = settings;
+            doc.welds[index].symbol = symbol;
+        }
+    }
+}
 /// Edit the manufacturing data of several welds at once (#24180 W65): every weld or none, in one
 /// undo step. Each weld's settings are checked as weld.create checks them. A symbol that was built
 /// from the weld's settings is built again from the new ones; one the weld was given stays.

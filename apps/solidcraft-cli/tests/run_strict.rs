@@ -64,7 +64,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 /// Paths for a complete and a partial import, and the exact warning for the missing box.
@@ -581,6 +581,55 @@ fn run_update_links_saves_design_when_chamfer_loses_reference_but_refuses_step_e
     let expected_volume = std::f64::consts::PI * 100.0 * 30.0 + (1000.0 - std::f64::consts::PI * 4.0 * 10.0);
     let actual_volume = report["total"]["volume_mm3"].as_f64().unwrap();
     assert!((actual_volume - expected_volume).abs() < 1.0, "expected {expected_volume}, got {actual_volume}");
+}
+
+/// `component.update_links` goes on past a linked design it cannot read: the step succeeds, and that
+/// component keeps its old bodies. (With no link readable the step fails instead.) `run` and `eval` name it on stderr, `--quiet` included.
+#[test]
+fn a_link_update_links_could_not_update_is_named_on_stderr() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.sc");
+    let other = dir.0.join("other.sc");
+    let design = dir.0.join("asm.sc");
+    let script = |name: &str, commands: Value| {
+        let path = dir.0.join(name);
+        std::fs::write(&path, json!({ "commands": commands }).to_string()).unwrap();
+        path
+    };
+
+    let make_part = script("part.json", json!([{"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4}}]));
+    for path in [&part, &other] {
+        let output = cli().arg("run").arg(&make_part).arg("--save").arg(path).arg("--quiet").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let insert = script(
+        "asm.json",
+        json!([
+            {"command": "component.insert_design", "params": {"path": &part, "name": "Pin"}},
+            {"command": "component.insert_design", "params": {"path": &other, "name": "Cap"}},
+        ]),
+    );
+    let output = cli().arg("run").arg(&insert).arg("--save").arg(&design).arg("--quiet").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let update = script("update.json", json!([{"command": "component.update_links", "params": {}}]));
+    let note = "warning: component.update_links: Pin keeps its bodies: ";
+    let run = |extra: &[&str]| cli().arg("run").arg(&update).arg("--in").arg(&design).args(extra).output().unwrap();
+    let readable = run(&["--quiet"]);
+    assert!(readable.status.success(), "{}", String::from_utf8_lossy(&readable.stderr));
+    assert!(!String::from_utf8_lossy(&readable.stderr).contains("keeps its bodies"));
+
+    std::fs::remove_file(&part).unwrap();
+    for extra in [&["--quiet"][..], &["--results"][..]] {
+        let output = run(extra);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        assert!(stderr.contains(note), "{extra:?}: {stderr}");
+    }
+    let output = cli().arg("eval").arg(&update).arg("--in").arg(&design).arg("--quiet").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(note), "{stderr}");
 }
 
 /// #25680: a body the kernel cannot measure is left out of every total, so the measurement reads as

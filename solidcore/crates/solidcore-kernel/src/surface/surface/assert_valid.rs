@@ -927,6 +927,18 @@ pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
     net_doubles_back(k, s, &part, tol)
 }
 
+/// [`fails_net_fold_test`] on a B-spline surface.
+fn spline_fails_net_fold_test(k: &Kernel, s: &BSplineSurface) -> Result<bool> {
+    fails_net_fold_test(k, &Surface::from(s.clone()))
+}
+
+/// (not upstream) The readings of a net that doubles back which a curve network, a layer below,
+/// is handed ([`crate::nurbs::network::network_surface_noted`]).
+pub const NET_FOLD_TESTS: crate::nurbs::network::FoldTests = crate::nurbs::network::FoldTests {
+    net: spline_fails_net_fold_test,
+    lines: grid_has_non_monotonic_points_to_rounding,
+};
+
 /// With positive weights a control line whose successive points advance along
 /// its chord has a monotone projection. Require a margin for the Euclidean
 /// conversion, the two differences and their dot product.

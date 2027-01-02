@@ -3733,7 +3733,7 @@
   "prefs.browser_hover_shows_origin": "Zvýraznit v prohlížeči položku Počátek pod ukazatelem",
   "prefs.browser_hover_shows_origin_help": "Najetí na rovinu, osu nebo bod počátku v prohlížeči ji ukáže v pohledu, i když je skrytá. Vypnuto: rozsvítí se jen rovina počátku, která už je zobrazená.",
   "prefs.browser_reveal_on_hover": "Odkrýt při najetí myší",
-  "prefs.browser_scroll_wheel": "Kolečko myši v prohlížeči",
+  "prefs.browser_scroll_wheel": "Kolečko myši",
   "prefs.browser_scroll_wheel.always_pan": "Vždy posouvat",
   "prefs.browser_scroll_wheel.always_zoom": "Vždy přibližovat",
   "prefs.browser_scroll_wheel.automatic": "Automaticky",

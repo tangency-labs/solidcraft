@@ -16,6 +16,45 @@ use super::check::whole;
 use super::types::{Point3, StringList};
 use crate::params;
 
+/// Assign an identification colour to exactly one target in the modelling view.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = identification_target)]
+pub struct IdentificationColorParams {
+    /// Body name. Placements share the definition's colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub body: Option<String>,
+    /// Feature whose surviving faces to mark, by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    pub feature: Option<u64>,
+    /// Component id, or 0 for the design root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    pub component: Option<u64>,
+    /// Omit or pass null to clear this assignment.
+    #[serde(default)]
+    pub color: Option<ColorParam>,
+    /// Cover local colours without removing them. Only for a body or component with a colour.
+    #[serde(default)]
+    pub uniform: bool,
+}
+
+fn identification_target(schema: &mut Schema) {
+    schema.insert("oneOf".into(), json!([{"required":["body"]},{"required":["feature"]},{"required":["component"]}]));
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IdentificationColorResult {
+    /// The saved colour, or null when cleared.
+    pub color: Option<[u8; 3]>,
+    pub uniform: bool,
+    /// Whether Component Colors is now on.
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Give bodies, faces or components a look, or clear theirs: a library appearance or a starter
 /// recipe by `appearance`, or a `color`. With neither (or `color: null`) the targets' own looks
 /// are cleared, so a face follows its body, a body its component and a component its material.
@@ -190,7 +229,7 @@ impl JsonSchema for PbrParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "An opaque PBR response.",
+            "description": "An opaque PBR response. All three values are required.",
             "type": "object",
             "properties": {
                 "metallic": {"type": "number", "minimum": 0, "maximum": 1},

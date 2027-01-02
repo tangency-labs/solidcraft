@@ -532,7 +532,8 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
             sk.remove_curves(&[ci]);
             return Ok(json!({"deleted": true}));
         }
-        return Err(bad(cmd, "nothing to break at there"));
+        // An empty `points` says nothing about what crosses the curve or is on it.
+        return Err(if points.is_some() { bad(cmd, "nothing to break at there") } else { super::sketch_modify::no_break_place(cmd, closed) });
     }
     let curve = sk.curves.get(ci).ok_or_else(|| bad(cmd, "curve"))?;
     let ends = curve.kind.ends();

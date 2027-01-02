@@ -55,6 +55,12 @@ const TOOL_IMAGE_FALLBACK_TEXT: &str = "[a picture of the view]";
 /// work and the user's answer, never a wait for the model, so a longer request timeout does not
 /// need a longer tool timeout.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(330);
+/// How long a tool call that was told to stop may take to undo what it did and answer. The message
+/// goes on until then: once it has ended, the app refuses the undo too. A step already computing
+/// finishes first; past this time the message ends without it.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// What a call stopped by the user says when nothing better is known.
+const CANCELLED: &str = "cancelled by the user";
 /// How often a waiting request or tool call looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(40);
 /// The Anthropic Messages API requires `max_tokens`; it caps one answer, which is plenty for a
@@ -962,10 +968,14 @@ enum Cmd {
     SetInstructions(String),
 }
 
+type LeftBehind = Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>;
+
 pub struct ApiBackend {
     cmds: Option<Sender<Cmd>>,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    calls: Arc<AtomicU64>,
+    left_behind: LeftBehind,
     live_note: Arc<std::sync::Mutex<Option<String>>>,
     mcp: Option<ProcessHandle>,
 }
@@ -986,6 +996,10 @@ impl ApiBackend {
             None => None,
         };
         let handle = mcp.as_ref().map(AgentProcess::handle);
+        let calls = Arc::new(AtomicU64::new(0));
+        let worker_calls = calls.clone();
+        let left_behind = LeftBehind::default();
+        let worker_left_behind = left_behind.clone();
         let (cmd_tx, cmd_rx) = channel::<Cmd>();
         let (ev_tx, events) = channel::<Event>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1008,6 +1022,8 @@ impl ApiBackend {
                 events: ev_tx,
                 wake,
                 cancel: stop,
+                calls: worker_calls,
+                left_behind: worker_left_behind,
                 no_reasoning: Default::default(),
                 no_stream_options: Default::default(),
                 no_cache_control: Default::default(),
@@ -1018,7 +1034,7 @@ impl ApiBackend {
         // No thread for the conversation (#26214): the start fails with the system's reason. The
         // refused work is dropped with the MCP server it was given, which ends that server.
         conversation.map_err(|e| e.to_string())?;
-        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, live_note, mcp: handle })
+        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, calls, left_behind, live_note, mcp: handle })
     }
 }
 
@@ -1072,6 +1088,12 @@ impl ChatBackend for ApiBackend {
     }
     fn answer_permission(&mut self, _key: u64, _option: Option<&str>) {}
     fn authenticate(&mut self, _method: &str) {}
+    fn tool_call(&self) -> Option<u64> {
+        Some(self.calls.load(Ordering::SeqCst))
+    }
+    fn call_left_behind(&self, call: u64) -> bool {
+        self.left_behind.lock().unwrap_or_else(|e| e.into_inner()).contains(&call)
+    }
     fn pid(&self) -> Option<u32> {
         self.mcp.as_ref().and_then(ProcessHandle::pid)
     }
@@ -1118,6 +1140,10 @@ struct Worker {
     events: Sender<Event>,
     wake: Arc<dyn Fn() + Send + Sync>,
     cancel: Arc<AtomicBool>,
+    /// The tool calls sent so far ([`ChatBackend::tool_call`]).
+    calls: Arc<AtomicU64>,
+    /// The calls given up on ([`ChatBackend::call_left_behind`]).
+    left_behind: LeftBehind,
     /// Set once the endpoint refused tools together with a reasoning effort: later requests ask for none.
     no_reasoning: std::cell::Cell<bool>,
     /// Set once an OpenAI-compatible endpoint refused `stream_options`: later requests omit it.
@@ -1211,16 +1237,43 @@ impl Worker {
 
     /// One MCP request to the server; its `result`.
     fn mcp_call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.mcp_call_within(method, params, TOOL_TIMEOUT, STOP_TIMEOUT)
+    }
+
+    /// [`Worker::mcp_call`] answered within `limit`. A tool call given up on, by Stop or by the
+    /// limit, is cancelled in the server too, which would otherwise run it to its end (#39579);
+    /// what it answers within `stop_limit` (its steps undone, or done after all) is the result.
+    fn mcp_call_within(&mut self, method: &str, params: Value, limit: Duration, stop_limit: Duration) -> Result<Value, String> {
         let Some(m) = self.mcp.as_ref() else { return Err("no SolidCraft tools in this session".into()) };
         self.next += 1;
         let id = self.next;
+        if method == "tools/call" {
+            // Before the call goes out: what it asks of the app comes later.
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
         m.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        let deadline = std::time::Instant::now() + TOOL_TIMEOUT;
+        let mut deadline = std::time::Instant::now() + limit;
+        let mut given_up = None;
         loop {
-            // Wait in short slices so Stop and Send now do not wait for a slow tool: its late
-            // answer is skipped later (its id no longer matches).
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err("cancelled by the user".into());
+            // Wait in short slices so Stop and Send now are seen at once.
+            let why = if given_up.is_none() && self.cancel.load(Ordering::Relaxed) {
+                Some(CANCELLED)
+            } else if std::time::Instant::now() >= deadline {
+                Some("the SolidCraft tools did not answer")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                // Its late answer is skipped later (its id no longer matches).
+                if given_up.is_some() || method != "tools/call" {
+                    if given_up.is_some() {
+                        self.left_behind.lock().unwrap_or_else(|e| e.into_inner()).insert(self.calls.load(Ordering::SeqCst));
+                    }
+                    return Err(given_up.unwrap_or(why).into());
+                }
+                m.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id, "reason": why}}));
+                given_up = Some(why);
+                deadline = std::time::Instant::now() + stop_limit;
             }
             let left = deadline.saturating_duration_since(std::time::Instant::now()).min(CANCEL_POLL);
             match m.from_agent.recv_timeout(left) {
@@ -1235,8 +1288,8 @@ impl Worker {
                     return Ok(v.get("result").cloned().unwrap_or(Value::Null));
                 }
                 Ok(FromAgent::Exited(_)) => return Err("the SolidCraft tools stopped".into()),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}
-                Err(_) => return Err("the SolidCraft tools did not answer".into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the SolidCraft tools did not answer".into()),
             }
         }
     }
@@ -1384,7 +1437,7 @@ impl Worker {
                     output: None,
                 });
                 let output = if self.cancel.load(Ordering::Relaxed) {
-                    ToolOutput::plain("cancelled by the user".to_string(), true)
+                    ToolOutput::plain(CANCELLED.to_string(), true)
                 } else if let Err(e) = &c.arguments {
                     // A call whose arguments do not parse is answered, never run with `{}`.
                     ToolOutput::plain(format!("Not run: {e}"), true)
@@ -4685,12 +4738,69 @@ mod tests {
             events,
             wake: Arc::new(|| {}),
             cancel: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicU64::new(0)),
+            left_behind: Default::default(),
             no_reasoning: Default::default(),
             no_stream_options: Default::default(),
             no_cache_control: Default::default(),
             service_tier: ServiceTier::Default,
         };
         (w, seen)
+    }
+
+    /// A tools server that answers a call only once that call is cancelled, as `run_script` does
+    /// with a script that never ends; the first call has the id 1. `silent`: it never answers.
+    #[cfg(unix)]
+    fn worker_with_an_endless_tool(silent: bool) -> Worker {
+        let answer = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"rolled back"}],"isError":true}}"#;
+        let answer = if silent { ":".to_string() } else { format!("printf '%s\\n' '{answer}'") };
+        let script = format!(
+            r#"while read -r line; do case "$line" in *'"requestId":1'[,}}]*) case "$line" in *notifications/cancelled*) {answer};; esac;; esac; done"#
+        );
+        let argv = ["sh".to_string(), "-c".to_string(), script];
+        let (mut worker, _) = scripted_worker(Vec::new());
+        worker.mcp = Some(AgentProcess::spawn(&argv, &std::env::temp_dir(), &[], || {}).unwrap());
+        worker
+    }
+
+    /// #39579: Stop cancels the running call in the tools server, and the call's own answer (its
+    /// steps undone) comes back before the message ends. It used to stop waiting and tell nobody.
+    #[cfg(unix)]
+    #[test]
+    fn stop_cancels_the_running_tool_call_and_waits_for_it_to_go_back() {
+        let mut worker = worker_with_an_endless_tool(false);
+        worker.cancel.store(true, Ordering::Relaxed);
+        let answer = worker.mcp_call("tools/call", json!({"name": "run_script", "arguments": {"source": "while (true) {}"}})).unwrap();
+        assert_eq!(answer["content"][0]["text"], "rolled back", "{answer}");
+        assert_eq!(answer["isError"], true, "{answer}");
+        assert!(worker.left_behind.lock().unwrap().is_empty(), "it answered");
+    }
+
+    /// #39579: a call whose time is over is cancelled in the server as well.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_call_past_its_time_is_cancelled_too() {
+        let mut worker = worker_with_an_endless_tool(false);
+        let answer = worker.mcp_call_within("tools/call", json!({"name": "run_script"}), Duration::from_millis(50), STOP_TIMEOUT).unwrap();
+        assert_eq!(answer["content"][0]["text"], "rolled back", "{answer}");
+    }
+
+    /// A server that doesn't answer the cancel holds the message up only for the time it is given,
+    /// and a request that is not a tool call ends at once.
+    #[cfg(unix)]
+    #[test]
+    fn stop_does_not_wait_for_ever_for_a_silent_server() {
+        let mut worker = worker_with_an_endless_tool(true);
+        worker.cancel.store(true, Ordering::Relaxed);
+        let short = Duration::from_millis(50);
+        assert_eq!(worker.mcp_call_within("tools/call", json!({"name": "run_script"}), TOOL_TIMEOUT, short).unwrap_err(), CANCELLED);
+        assert!(worker.left_behind.lock().unwrap().contains(&1), "the app hears that the server may still be in it");
+        let start = std::time::Instant::now();
+        assert_eq!(worker.mcp_call("tools/list", json!({})).unwrap_err(), CANCELLED);
+        assert!(start.elapsed() < STOP_TIMEOUT / 2, "listing the tools has nothing to undo");
+        worker.cancel.store(false, Ordering::Relaxed);
+        let late = worker.mcp_call_within("tools/call", json!({"name": "run_script"}), short, short).unwrap_err();
+        assert_eq!(late, "the SolidCraft tools did not answer");
     }
 
     /// #26214: a model request the operating system has no thread for fails with that reason, plain

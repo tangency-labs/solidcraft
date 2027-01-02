@@ -111,6 +111,47 @@ pub struct RouteWallParam {
     pub radius: Option<f64>,
 }
 
+/// A support face meeting a perpendicular face at a rounded edge. The guide extends
+/// indefinitely along the edge (`along` × `normal`), not just across the part's width.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = guide_occurrence_and_pick)]
+pub struct RouteGuideParam {
+    // Required in the schema, optional here so the handler can explain missing inputs.
+    #[serde(default, deserialize_with = "some_occurrence", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "occurrence_schema")]
+    pub occurrence: Option<Value>,
+    /// A world point in mm on the edge where the faces would meet before rounding.
+    #[serde(default, deserialize_with = "some_point", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "point_schema")]
+    pub point: Option<Value>,
+    /// A nonzero world direction `[x, y, z]` in the support face, perpendicular to `normal`.
+    /// Points across the edge from the support towards the far side, not along the edge.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[f64; 3]")]
+    pub along: Option<[f64; 3]>,
+    /// The support face's outward normal towards the cable, a nonzero world direction `[x, y, z]`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[f64; 3]")]
+    pub normal: Option<[f64; 3]>,
+    /// The guide's fillet radius in mm, not a minimum bend radius for the cable. At contact
+    /// on the round, the centreline is this radius plus half the cable's `od` from its axis.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "guide_radius_schema")]
+    pub radius: Option<f64>,
+}
+
+fn guide_radius_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"type": "number", "exclusiveMinimum": 0, "maximum": 1e6})
+}
+
+fn guide_occurrence_and_pick(schema: &mut Schema) {
+    occurrence_and_point_required(schema);
+    require(schema, "along");
+    require(schema, "normal");
+    require(schema, "radius");
+}
+
 fn wall_occurrence_and_plane(schema: &mut Schema) {
     require(schema, "occurrence");
     require(schema, "point");
@@ -139,8 +180,8 @@ pub struct RouteCheckParams {
     /// The smallest bend radius every anchor without its own allows, in mm (above 0).
     #[serde(default)]
     pub radius: Option<f64>,
-    /// The cable's outside diameter, in mm (above 0). The wall holds the cable's centreline
-    /// half this distance from its surface. Defaults to the saved route's diameter.
+    /// The cable's outside diameter, in mm (above 0). A `wall` or `guide` holds the cable's
+    /// centreline half this distance from its surface. Defaults to the saved route's diameter.
     #[serde(default)]
     pub od: Option<f64>,
     /// Check clearance against these parts and their descendants. Give `od` or use the saved
@@ -157,6 +198,12 @@ pub struct RouteCheckParams {
     /// the bends, self-contact and `solved_against` all read the leaned shape.
     #[serde(default)]
     pub wall: Option<RouteWallParam>,
+    /// A support with a rounded right-angle corner, infinite along the edge. It moves with
+    /// `occurrence` for this check only: it changes neither the saved route nor its Cable body.
+    /// The bends, self-contact and `solved_against` read the shape solved against the guide;
+    /// `shape.wall` reports contact or failure. Needs `lengths` and an `od`. Not with `wall`.
+    #[serde(default)]
+    pub guide: Option<RouteGuideParam>,
     /// Check the solved cable's body for overlap against these parts and their descendants, at
     /// each pose the motion reaches: the same shape `shape` reports, swept into a solid. Needs
     /// the route's `lengths` and an `od`, and cannot be given with `against` (call twice to
@@ -168,8 +215,8 @@ pub struct RouteCheckParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub solved_against: Option<Vec<PartRef>>,
-    /// The length the cable is cut to, in mm (above 0). With it, the spare length at every pose
-    /// is reported, and the deepest slack loop a span forms with it.
+    /// The length the cable is cut to, in mm (above 0). Reports spare length and the deepest
+    /// slack loop relative to the anchor polyline. Does not set the solver's `lengths`.
     #[serde(default)]
     pub cut_length: Option<f64>,
     /// With `against`: seconds the clearance check runs for, at most a day. Past them it stops with
@@ -191,6 +238,8 @@ pub struct RouteCheckParams {
 }
 
 fn route_and_sampling(schema: &mut Schema) {
+    // A null optional support counts as omitted, just as it does in the handler.
+    schema.insert("not".into(), json!({"required": ["wall", "guide"], "properties": {"wall": {"type": "object"}, "guide": {"type": "object"}}}));
     // `anchors: null` is treated as omitted for compatibility with existing callers.
     schema.insert(
         "oneOf".into(),
@@ -417,8 +466,8 @@ pub struct RouteChecked {
     pub stopped_by_loop: Option<LoopStop>,
     /// Where contact stopped the joints, or `null`.
     pub stopped_by_contact: Option<ContactStop>,
-    /// With `cut_length`: the spare length at every sample, in mm (negative: the cable cannot
-    /// reach that far).
+    /// With `cut_length`: the cut minus the anchor polyline length in mm. A positive value
+    /// does not mean the cable can reach around a guide: see `shape.samples`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excess_mm: Option<Vec<f64>>,
     /// With `cut_length`: the deepest slack loop any span forms at any pose, every span checked
@@ -435,7 +484,7 @@ pub struct RouteChecked {
     pub clearance: Option<RouteClearance>,
     /// With lengths (the call's or the saved route's): the shape the cable takes at every pose
     /// — the curve of least bending through the anchors that holds the lengths — and its bends.
-    /// With a `wall`: the shape leans on it, and `shape.wall` says what the cable did.
+    /// With a `wall` or `guide`, `shape.wall` says what the cable did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<RouteShape>,
     /// With `solved_against`: the solved cable's body against the parts listed, at every pose
@@ -553,12 +602,12 @@ pub struct RouteShape {
     /// it), so the solve started cold. Omitted when there is no accepted installation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub followed_accepted: Option<bool>,
-    /// With a `wall`: what the cable did at every pose the motion reached.
+    /// With a `wall` or `guide`: what the cable did at every pose the motion reached.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wall: Option<Vec<RouteWallSample>>,
 }
 
-/// One pose's wall, when `route.check` was given one.
+/// One pose's support, when `route.check` was given a `wall` or `guide`.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum RouteWallSample {
@@ -568,7 +617,9 @@ pub enum RouteWallSample {
     /// where the cable first takes the wall to where it leaves it, the cable's centreline, a
     /// cable radius off the wall's own surface. A touch is a stretch whose ends meet.
     /// `bend_mm` gives the tightest bend radius along the stretch, including its ends.
-    /// Omitted when the cable is straight there.
+    /// Omitted when the cable is straight there. One contact is reported — the loaded one
+    /// when the solve holds the wall, else the longest landing: the cable can also touch
+    /// elsewhere without a reaction.
     Contact {
         sample: usize,
         /// The touch itself, or the point halfway along the cable's contact with the wall.
@@ -578,8 +629,8 @@ pub enum RouteWallSample {
         #[serde(skip_serializing_if = "Option::is_none")]
         bend_mm: Option<f64>,
     },
-    /// The wall cannot be held as asked: the reason. The pose has no solved shape, and is
-    /// never passed off as clear.
+    /// The support cannot be held as asked: the reason. A proven guide shortfall also
+    /// reports `too_short` with `deficit_mm` in `shape.samples`. There is no solved shape.
     Unsupported { sample: usize, reason: String },
     /// The pose's shape itself did not solve (too short, unsettled, straightened): read it in
     /// `shape.samples`.
@@ -592,8 +643,8 @@ pub enum RouteWallSample {
 pub enum RouteShapeSample {
     /// Solved: the tightest bend's radius, in mm (`null`: straight).
     Solved { sample: usize, tightest_mm: Option<f64> },
-    /// A span (or a run of spans joined by sliding anchors, `first` to `last`) is shorter than
-    /// its anchors are apart: the cable cannot reach, by `deficit_mm`.
+    /// A span (or a run joined by sliding anchors, `first` to `last`) falls short of
+    /// reaching its anchors or wrapping the guide by `deficit_mm`.
     TooShort { sample: usize, first: usize, last: usize, deficit_mm: f64 },
     /// The solve did not settle; `residual_mm` is how far a span's end still missed its anchor.
     Unsettled { sample: usize, residual_mm: f64 },

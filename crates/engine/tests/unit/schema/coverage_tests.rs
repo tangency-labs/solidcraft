@@ -23,6 +23,33 @@ fn unconverted() -> Vec<&'static str> {
     UNCONVERTED.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
 }
 
+/// `form.prototype.make_circular` takes 2 to 64 sectors (its notes say so) and refuses every other
+/// value, so its input schema says so too: it had `minimum` 0 and no `maximum`. The probes send
+/// one step beyond either end and values that are not a count at all.
+#[test]
+fn make_circular_publishes_the_sector_count_its_handler_takes() {
+    let contract = command_specs()
+        .iter()
+        .find(|c| c.id == "form.prototype.make_circular")
+        .and_then(|c| c.contract)
+        .unwrap_or_else(|| panic!("`form.prototype.make_circular` has no contract"));
+    let schema = contract.input_schema().to_value();
+    let sectors = &schema["properties"]["sectors"];
+    assert_eq!((sectors["minimum"].as_f64(), sectors["maximum"].as_f64()), (Some(2.0), Some(64.0)), "{sectors}");
+
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    s.execute("form.prototype.create", &json!({"primitive": "box", "dimensions": [40, 40, 40], "segments": [2, 2, 2], "levels": 0})).unwrap();
+    let before = s.execute("form.prototype.inspect", &json!({})).unwrap();
+    for sectors in [json!(0), json!(1), json!(65), json!(1_000_000_000), json!(-2), json!(4.5), json!(1e9), json!("4"), json!(null)] {
+        let e = s.execute("form.prototype.make_circular", &json!({"axis": 2, "sectors": sectors})).unwrap_err().to_string();
+        // None of these gets as far as the layout check that 64 (inside the range) does.
+        assert!(!e.contains("does not repeat"), "sectors {sectors}: {e}");
+    }
+    let e = s.execute("form.prototype.make_circular", &json!({"axis": 2, "sectors": 64})).unwrap_err().to_string();
+    assert!(e.contains("does not repeat 64 times"), "{e}");
+    assert_eq!(s.execute("form.prototype.inspect", &json!({})).unwrap(), before);
+}
+
 #[test]
 fn every_command_has_input_and_output_schemas() {
     let listed: BTreeSet<&str> = unconverted().into_iter().collect();

@@ -865,6 +865,17 @@ impl<'a> BrepFaceServices<'a> {
         f(&brep)
     }
 
+    /// [`BrepFaceServices::with_brep`] for an `f` that may make lazy edits on the B-rep (a
+    /// classification's trim curves). A face cache they outdate is dropped before its next read.
+    ///
+    /// # Errors
+    ///
+    /// As [`BrepFaceServices::with_brep`]; those of [`BrepEdit::edit`].
+    pub(crate) fn with_brep_mut<T>(&self, f: impl FnOnce(&mut Brep) -> Result<T>) -> Result<T> {
+        let mut brep = self.brep.try_borrow_mut().map_err(borrow_conflict)?;
+        f(brep.edit()?)
+    }
+
     fn cache(&self, k: &Kernel, face: FaceId) -> Result<SurfaceCache<CacheObject>> {
         self.cache_mapped(k, face, Ok)
     }

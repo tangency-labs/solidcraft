@@ -2,6 +2,7 @@
 
 use cad_values::{Vec2, Vec3};
 use serde_json::Value;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Expr, FeatureId, PatternAddress, PatternMemberIdentity, PatternMemberKey, PatternStep};
 
 use crate::{EngineError, Result, kernel};
@@ -12,16 +13,39 @@ pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
 
 /// Resolve a reference only when one item matches. Callers retain their own name/id precedence;
 /// a repeated name reports every matching id instead of choosing an arbitrary item.
-pub(crate) fn unique_reference<T>(cmd: &str, kind: &str, key: &str, mut matches: impl Iterator<Item = (u64, T)>) -> Result<Option<T>> {
+pub(crate) fn unique_reference<I: Ord + ToString, T>(
+    cmd: &str,
+    kind: &str,
+    key: &str,
+    mut matches: impl Iterator<Item = (I, T)>,
+) -> Result<Option<T>> {
     let Some((first_id, first)) = matches.next() else { return Ok(None) };
     if let Some((second_id, _)) = matches.next() {
         let mut ids = vec![first_id, second_id];
         ids.extend(matches.map(|(id, _)| id));
         ids.sort_unstable();
-        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        let ids = ids.iter().map(I::to_string).collect::<Vec<_>>().join(", ");
         return Err(bad(cmd, format!("ambiguous {kind} `{key}`; matching IDs: {ids}; use a numeric {kind} ID")));
     }
     Ok(Some(first))
+}
+
+/// The index of the item `key` names, among `items` given as (id, name). A number is an id first
+/// and a name only when no item has that id; a text is a name first and an id only when no item
+/// has that name. A name several items share is refused, naming their ids. `None` when no item
+/// matches, or when `key` is neither a number nor a text.
+pub(crate) fn item_index<'a>(cmd: &str, kind: &str, key: &Value, items: impl Iterator<Item = (ObjectId, &'a str)> + Clone) -> Result<Option<usize>> {
+    let (key, id_first) = match key {
+        Value::Number(n) => (n.to_string(), true),
+        Value::String(x) => (x.clone(), false),
+        _ => return Ok(None),
+    };
+    let by_id = items.clone().position(|(id, _)| id.to_string() == key);
+    if id_first && by_id.is_some() {
+        return Ok(by_id);
+    }
+    let named = items.enumerate().filter(|(_, (_, name))| *name == key).map(|(i, (id, _))| (id, i));
+    Ok(unique_reference(cmd, kind, &key, named)?.or(by_id))
 }
 
 pub fn finite(x: f64) -> Option<f64> {

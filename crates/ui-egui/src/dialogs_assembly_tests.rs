@@ -4968,6 +4968,30 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
     assert!((a.to_degrees() - lo).abs() < 1e-9 && (b.to_degrees() - hi).abs() < 1e-9, "{a} {b}");
 }
 
+/// A side whose search ran out of work says how far it was checked and leaves its field as it was:
+/// the last value checked clear is no limit.
+#[test]
+fn an_unfinished_limit_is_named_and_not_filled_in() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run("joint.create", json!({"type": "slider", "a": {"occurrence": a, "face": [20, 10, 5]}, "b": {"occurrence": b, "face": [30, 10, 5]}}))
+        .unwrap();
+    let doc = app.session.doc.clone();
+    app.dialog = edit_joint(&app, doc.assembly.joints[0].id);
+    let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the joint's dialog") };
+    let before = f.limits.clone();
+    let unfinished = json!({"values": [{"index": 0, "value": 0, "min": -3, "max": 4, "min_by": "budget", "max_by": "budget"}]});
+    fill_limits(&doc, f, Ok(unfinished));
+    assert_eq!(f.limits, before, "the last checked values are not joint limits");
+    let lines: Vec<&str> = f.found[0].lines().collect();
+    assert!(lines.len() == 2 && lines[0].contains("-3") && lines[1].contains('4'), "{:?}", f.found);
+    // The side that was found is filled in beside one that was not; the row is not ticked.
+    let half = json!({"values": [{"index": 0, "value": 0, "min": -3, "max": 4, "min_by": "budget", "max_by": {"a": "A:1", "b": "B:1"}}]});
+    fill_limits(&doc, f, Ok(half));
+    let (on, lo, hi) = &f.limits[0];
+    assert!(on == &before[0].0 && lo == &before[0].1 && hi.starts_with('4'), "{:?}", f.limits);
+}
+
 /// The search runs on the joint as the dialog has it, not as saved: a door edited to swing the
 /// other way (flipped) before Find Limits gets that door's limits, which OK then applies with it.
 /// A slider whose way out is free leaves that side's field as it was and the row unticked.
@@ -5986,7 +6010,8 @@ fn the_edit_dialog_sets_and_shows_a_joints_dynamics() {
     let mut d = edit_joint(&app, id).unwrap();
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
         f.dynamics[0][0] = "12.5".into();
-        f.dynamics[0][2] = "0.1".into();
+        // A decimal comma is a number too, as in the length fields (#1347).
+        f.dynamics[0][2] = "0,1".into();
     }
     for (id, p) in apply_commands(&app, &d).unwrap() {
         app.run(&id, p).unwrap();
@@ -6698,6 +6723,7 @@ fn interference_window_copies_its_results() {
 /// points as their picks. Ruled, Match, Fair, Morph and Surface Sweep went the same way, and
 /// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
 /// align points, a Patch's point off the faces and an Extend's up-to point off its target.
+/// Surface Loft and Boundary Surface on edges were refused, or went to another edge (#40102).
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
@@ -6828,6 +6854,22 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
                     .unwrap()["feature"]
                     .as_u64()
                     .unwrap()
+            }),
+        ),
+        (
+            "surface.loft",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.loft", json!({"sections": [side(20), side(0)]}))(h)
+            }),
+        ),
+        (
+            "surface.boundary",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.boundary", json!({"u": [side(20), side(0)]}))(h)
             }),
         ),
         (
@@ -7577,4 +7619,20 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
     h.frames(2);
     assert!(h.app.session.occurrence_hidden(&[occ_a]), "V must hide A:1 after selecting it in Browser with both components picked");
     assert_eq!(angle_text(&h), "0 deg", "Angle must stay 0 deg when toggling visibility for Alignments");
+}
+
+#[test]
+fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.torus", &json!({"center": [10, 20, 30], "major": 8, "minor": 2, "body_name": "T"})).unwrap();
+    let st = s.world_state().unwrap();
+    let b = st.body("T").unwrap();
+    let index = (0..b.body.face_count())
+        .find(|&i| matches!(solidcraft_engine::kernel::face_surface(&b.body, i), Some(solidcraft_engine::kernel::FaceSurface::Torus { .. })))
+        .unwrap();
+    let snap = crate::dialogs_assembly::snap_of(&s, &Sel::Face { body: "T".into(), index, point: Vec3::new(20.0, 20.0, 30.0) }).unwrap();
+    assert_eq!(snap.kind, SnapKind::CircleCenter);
+    assert!(snap.at.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-6, "at={:?}", snap.at);
+    assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
+    assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
 }

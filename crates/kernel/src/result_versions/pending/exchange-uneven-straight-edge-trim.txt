@@ -1,0 +1,1 @@
+exchange: a straight edge that runs unevenly in its own parameter is trimmed on a flat face at the edge's own parameter, where the trim was up to 0.057 mm off along it, so a loft with such an edge, or its shell, no longer fails to export as a fine mesh (#38068)

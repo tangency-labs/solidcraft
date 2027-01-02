@@ -365,7 +365,7 @@ fn judge(name: &str, who: &str, expect: &Expect, got: Got) -> Got {
     match (expect, &got) {
         (Expect::Corner(why), Err(g)) => {
             assert!(
-                matches!(g, Error::Corner { why: w, at } if w == why && at.iter().all(|x| x.is_finite())),
+                matches!(g, Error::Corner { why: w, at, .. } if w == why && at.iter().all(|x| x.is_finite())),
                 "{name}: {who} failed otherwise: {g:?}"
             )
         }
@@ -764,4 +764,90 @@ fn routed_curve_sweeps_are_solidcore_ops() {
         }
     }
     assert!(swept >= 24, "{swept} sweeps compared");
+}
+
+/// The sides of a tab `long` along +X from `foot`, the middle of its base, `radius` wide either way
+/// with a half-round end. A draft that uses that end up is refused: a smaller round goes on as a
+/// sharp corner (#38114).
+fn half_round_tab([x, y]: [f64; 2], long: f64, radius: f64) -> [Curve; 3] {
+    let (end, low, high) = (x + long, y - radius, y + radius);
+    [
+        line([x, low, 0.0], [end, low, 0.0]),
+        Curve::Arc { center: [end, y, 0.0], axis: Z, reference: [1.0, 0.0, 0.0], radius, start: -FRAC_PI_2, end: FRAC_PI_2 },
+        line([end, high, 0.0], [x, high, 0.0]),
+    ]
+}
+
+/// solidcraft#36572: a wall that closes before the far end is refused with the size of what
+/// closes, how far from the start, and a distance and a draft that build. Leaning in 45° over 5
+/// each part closes as far on as its half width or its radius: the half-round end, of radius 1, of a
+/// tab on a square at 1. With a strip 0.2 wide on that square too, the strip closes first, at 0.1,
+/// and is the one named, though the kernel refuses the round before it looks at the strip.
+#[test]
+fn a_wall_that_closes_says_the_lowest_closing_and_what_builds() {
+    use crate::sweeps::{ClosingPart, WallClosing};
+    let sides = |rest: &[[f64; 3]]| {
+        let mut c = vec![line([0.0; 3], [20.0, 0.0, 0.0]), line([20.0, 0.0, 0.0], [20.0, 9.0, 0.0])];
+        c.extend(half_round_tab([20.0, 10.0], 5.0, 1.0));
+        let ends = std::iter::once([20.0, 11.0, 0.0]).chain(rest.iter().copied()).collect::<Vec<_>>();
+        c.extend(ends.windows(2).map(|w| line(w[0], w[1])));
+        c
+    };
+    let square = sides(&[[20.0, 20.0, 0.0], [0.0, 20.0, 0.0], [0.0; 3]]);
+    let with_strip = sides(&[[20.0, 20.0, 0.0], [0.2, 20.0, 0.0], [0.2, 40.0, 0.0], [0.0, 40.0, 0.0], [0.0; 3]]);
+    let slope = 0.25 * PI;
+    for (profile, part, size, depth) in [(square, ClosingPart::Arc, 1.0, 1.0), (with_strip, ClosingPart::Strip, 0.2, 0.1)] {
+        let build = |distance: f64, draft: f64| extrude(&profile, Z, distance, draft, DraftCorner::Curvature, true);
+        let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = build(5.0, slope) else { panic!("{part:?}") };
+        let WallClosing { distance: Some(distance), draft: Some(draft), .. } = c else { panic!("{c:?}") };
+        assert_eq!(c.part, part);
+        assert!((c.depth - depth).abs() < 1e-6 && c.size.is_some_and(|s| (s - size).abs() < 1e-6), "{c:?}");
+        let gentlest = (depth / 5.0).det_atan() * 180.0 / PI;
+        assert!(distance < depth && distance > 0.99 * depth && draft < gentlest && draft > 0.99 * gentlest, "{c:?}");
+        assert!(build(distance, slope).is_ok() && build(5.0, draft / 180.0 * PI).is_ok(), "{c:?}");
+    }
+}
+
+/// solidcraft#36572: at the height a strip closes, its end wall closes and the corner at its foot
+/// reaches its other side. Whichever the kernel takes first, for any width beside the strip and any
+/// curve the outline starts at, it is the strip that closes: 0.2 wide and leaning in 45°, at 0.1.
+#[test]
+fn a_strip_is_named_wherever_its_outline_starts() {
+    for wide in [2.0, 10.0] {
+        for x in [0.0, 20.0] {
+            let corners = [[0.0, 0.0], [wide, 0.0], [wide, 20.0], [0.2, 20.0], [0.2, 40.0], [0.0, 40.0]].map(|[u, v]| [x + u, v, 0.0]);
+            for first in 0..corners.len() {
+                let mut outline: Vec<Curve> = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| line(*a, *b)).collect();
+                outline.rotate_left(first);
+                for lean in [0.25 * PI, 0.05] {
+                    let refused = extrude(&outline, Z, 10.0, lean, DraftCorner::Curvature, true);
+                    let at = format!("{wide} wide at {x} from curve {first}, leaning {lean}: {:?}", refused.as_ref().err());
+                    let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = refused else { panic!("{at}") };
+                    assert_eq!(c.part, crate::sweeps::ClosingPart::Strip, "{at}");
+                    assert!((c.depth * lean.det_tan() - 0.1).abs() < 1e-6 && c.distance.is_some() && c.draft.is_some(), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// solidcraft#36572: of the half-round ends of eight tabs, of radii 8 to 1 in the profile's order,
+/// the one of radius 1 closes first, though the kernel looks at it last: leaning in 45°, at 1.
+#[test]
+fn a_draft_that_closes_many_rounds_names_the_smallest() {
+    let mut comb = vec![line([0.0; 3], [40.0, 0.0, 0.0])];
+    let mut foot = [40.0, 0.0, 0.0];
+    for (tab, radius) in (0..8).zip((1..=8).rev()) {
+        let (radius, middle) = (f64::from(radius), 10.0 + 20.0 * f64::from(tab));
+        comb.push(line(foot, [40.0, middle - radius, 0.0]));
+        comb.extend(half_round_tab([40.0, middle], 10.0, radius));
+        foot = [40.0, middle + radius, 0.0];
+    }
+    let top = [40.0, 160.0, 0.0];
+    comb.extend([line(foot, top), line(top, [0.0, 160.0, 0.0]), line([0.0, 160.0, 0.0], [0.0; 3])]);
+    let build = |distance: f64| extrude(&comb, Z, distance, 0.25 * PI, DraftCorner::Curvature, true);
+    let Err(Error::Corner { why: CornerRefusal::WallCloses, closing: Some(c), .. }) = build(20.0) else { panic!("built") };
+    assert_eq!(c.part, crate::sweeps::ClosingPart::Arc);
+    assert!((c.depth - 1.0).abs() < 1e-6 && c.size.is_some_and(|r| (r - 1.0).abs() < 1e-6), "{c:?}");
+    assert!(c.distance.is_some_and(|d| d < 1.0 && build(d).is_ok()), "{c:?}");
 }

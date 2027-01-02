@@ -782,7 +782,7 @@ fn ids_by_piece(held: &[&Wire], wires: &[Vec<Vec3>], sources: &[WireSource], pie
             pieces.clear();
         }
     }
-    go_on_by_piece(&left, &others, &mut found);
+    go_on_by_piece(&left, &others, &mut found, |_, was, is| goes_on_alone(was, is));
     found.into_iter().map(|at| held.get(at?).map(|w| w.id.clone())).collect()
 }
 
@@ -791,29 +791,107 @@ fn open_places(found: &[Option<usize>]) -> Vec<usize> {
     found.iter().enumerate().filter(|(_, at)| at.is_none()).map(|(j, _)| j).collect()
 }
 
+/// The parts `spans` as those of a curve of one piece, whichever it is.
+fn of_one_piece(spans: &[[f64; 3]]) -> WirePieces {
+    WirePieces::from([(String::new(), spans.to_vec())])
+}
+
+/// Some of a list of curves, by their place in it, each with its parts of one piece ([`on_piece`]).
+type OnPiece<'a> = [(usize, &'a [[f64; 3]])];
+
 /// Which of the curves `was`, each of one piece or of none, those of `now` still open in `found` go on
-/// from: of each piece, where they were along it; not known where, the one of it that was is the one
-/// that is.
-fn go_on_by_piece(was: &[WirePieces], now: &[WirePieces], found: &mut [Option<usize>]) {
-    for piece in was.iter().flat_map(BTreeMap::keys).collect::<BTreeSet<_>>() {
-        let was = on_piece(was, piece);
-        let mut is = on_piece(now, piece);
-        let open = open_places(found);
-        is.retain(|(j, _)| open.contains(j));
-        let alone = |on: &[(usize, &[[f64; 3]])]| on.iter().map(|(_, spans)| WirePieces::from([(piece.clone(), spans.to_vec())])).collect::<Vec<_>>();
-        let on = if was.iter().chain(&is).all(|(_, spans)| !spans.is_empty()) {
-            goes_on_along(&alone(&was), &alone(&is))
-        } else if was.len() == 1 && is.len() == 1 {
-            vec![Some(0)]
-        } else {
-            continue;
-        };
-        for ((j, _), i) in is.iter().zip(on) {
-            if let (Some(at), Some((i, _))) = (found.get_mut(*j), i.and_then(|i| was.get(i))) {
-                *at = Some(*i);
+/// from: of each piece, the ones `goes` says of those left (for each new one the place in the list of
+/// the old). A new one joined from several pieces can be the one after a curve of each: it is the
+/// longest's, by the length they share, and of two as long the first's by name; the others are then
+/// looked for among what is still open.
+fn go_on_by_piece(
+    was: &[WirePieces],
+    now: &[WirePieces],
+    found: &mut [Option<usize>],
+    goes: impl Fn(&str, &OnPiece<'_>, &OnPiece<'_>) -> Vec<Option<usize>>,
+) {
+    let pieces: BTreeSet<&String> = was.iter().flat_map(BTreeMap::keys).collect();
+    loop {
+        // of each new curve the length shared with the one it goes on from, and which that is
+        let mut longest: BTreeMap<usize, (u64, usize)> = BTreeMap::new();
+        for piece in &pieces {
+            let mut was = on_piece(was, piece);
+            was.retain(|(i, _)| !found.contains(&Some(*i)));
+            let mut is = on_piece(now, piece);
+            let open = open_places(found);
+            is.retain(|(j, _)| open.contains(j));
+            for ((j, new), i) in is.iter().zip(goes(piece, &was, &is)) {
+                let Some((i, old)) = i.and_then(|i| was.get(i)) else { continue };
+                let (old, new) = (of_one_piece(old), of_one_piece(new));
+                let long = READINGS.into_iter().filter_map(|read| same_place(&old, &new, read)).map(|on| on.length).max().unwrap_or(0);
+                if longest.get(j).is_none_or(|(most, _)| long > *most) {
+                    longest.insert(*j, (long, *i));
+                }
+            }
+        }
+        if longest.is_empty() {
+            return;
+        }
+        for (j, (_, i)) in longest {
+            if let Some(at) = found.get_mut(j) {
+                *at = Some(i);
             }
         }
     }
+}
+
+/// For [`go_on_by_piece`]: where they were along the piece; not known where, the one of it that was is
+/// the one that is.
+fn goes_on_alone(was: &OnPiece<'_>, is: &OnPiece<'_>) -> Vec<Option<usize>> {
+    let alone = |on: &OnPiece<'_>| on.iter().map(|(_, spans)| of_one_piece(spans)).collect::<Vec<_>>();
+    if was.iter().chain(is).all(|(_, spans)| !spans.is_empty()) {
+        goes_on_along(&alone(was), &alone(is))
+    } else if was.len() == 1 && is.len() == 1 {
+        vec![Some(0)]
+    } else {
+        vec![None; is.len()]
+    }
+}
+
+/// For [`go_on_by_piece`]: which of the curves `left` of a piece those `open` are where they were, told
+/// by the curves of the piece already `found` ([`Sketch::regain_link_wires`]). `before` and `after` are
+/// all the curves of the piece the link had and has.
+///
+/// The piece may be longer or shorter than when the link was stored. Those found say how a place along
+/// it is told since: by the reading that has them share the most. Where several do as well, a curve is
+/// the one only if they all say so; where none has any of them share, nothing is known. Where one of
+/// the curves doesn't say where it lies, they go by their order, while there are as many as there were
+/// and each of those found is at its own place in it.
+fn goes_back_to(before: &OnPiece<'_>, after: &OnPiece<'_>, found: &[Option<usize>], left: &OnPiece<'_>, open: &OnPiece<'_>) -> Vec<Option<usize>> {
+    let from = |j: usize| found.get(j).copied().flatten();
+    if before.iter().chain(after).any(|(_, spans)| spans.is_empty()) {
+        let known: Vec<_> = after.iter().zip(before).filter_map(|((j, _), (i, _))| Some(from(*j)? == *i)).collect();
+        let in_order = before.len() == after.len() && !known.is_empty() && known.into_iter().all(|own| own);
+        let was = |j: usize| {
+            let (_, (i, _)) = after.iter().zip(before).find(|((k, _), _)| *k == j)?;
+            left.iter().position(|(k, _)| k == i)
+        };
+        return open.iter().map(|(j, _)| was(*j).filter(|_| in_order)).collect();
+    }
+    let mut pairs = Vec::new();
+    for (j, new) in after {
+        if let Some((_, old)) = before.iter().find(|(i, _)| from(*j) == Some(*i)) {
+            pairs.push((of_one_piece(old), of_one_piece(new)));
+        }
+    }
+    let shared = READINGS.map(|read| pairs.iter().filter_map(|(old, new)| same_place(old, new, read)).map(|on| on.part).sum::<u64>());
+    let most = shared.into_iter().max().unwrap_or_default();
+    if most == 0 && !pairs.is_empty() {
+        return vec![None; open.len()];
+    }
+    let by = |read| goes_on_where(left.len(), open.len(), |i, j| same_place(&of_one_piece(left.get(i)?.1), &of_one_piece(open.get(j)?.1), read));
+    let told: Vec<_> = READINGS.into_iter().zip(shared).filter(|(_, on)| *on == most).map(|(read, _)| by(read)).collect();
+    let agreed = |j: usize| {
+        let mut said = told.iter().map(|at| at.get(j).copied().flatten());
+        let first = said.next().flatten();
+        first.filter(|_| said.all(|at| at == first))
+    };
+    (0..open.len()).map(agreed).collect()
 }
 
 /// [`ids_by_piece`] where the source is picked anew and what the wires held come from can't be read,
@@ -826,7 +904,7 @@ fn ids_of_unread(held: &[&Wire], wires: &[Vec<Vec3>], now: &[WirePieces], gone: 
     let now = told_as_before(held, &said, wires, now);
     let mut found: Vec<Option<usize>> = vec![None; wires.len()];
     // of a piece they say, where they were along it
-    go_on_by_piece(&said, &now, &mut found);
+    go_on_by_piece(&said, &now, &mut found, |_, was, is| goes_on_alone(was, is));
     // the others where they were
     let left: Vec<usize> = (0..held.len()).filter(|i| !found.contains(&Some(*i))).collect();
     let open = open_places(&found);
@@ -1015,9 +1093,10 @@ impl Sketch {
     /// the shorter of the two; the others go, and a wire that keeps none gets a new one. One made of
     /// several keeps the id of the longest. A wire joined from several pieces names one of them only:
     /// an id that no wire naming its piece keeps goes on, by the same rule, to one that has the piece
-    /// among all it is joined from (`pieces`, one each; an empty list: not known). Where the link's
-    /// wires do not say where they lie, those of a piece keep theirs in order alone, or, where there
-    /// are fewer than it had, by where their points are. Refused, the link's wires are as they were.
+    /// among all it is joined from (`pieces`, one each; an empty list: not known), and of several such
+    /// ids it takes the longest's. Where the link's wires do not say where they lie, those of a piece
+    /// keep theirs in order alone, or, where there are fewer than it had, by where their points are.
+    /// Refused, the link's wires are as they were.
     pub fn set_link_wires_from(&mut self, id: &str, wires: &[Vec<Vec3>], sources: &[WireSource], pieces: &[WirePieces]) -> Result<()> {
         self.replace_link_wires(id, wires, sources, |held, ws, sources| ids_by_piece(held, ws, sources, pieces))
     }
@@ -1089,6 +1168,37 @@ impl Sketch {
         }
         self.replace_link_wires(id, wires, sources, |_, _, _| kept)?;
         Ok(how)
+    }
+
+    /// After link `id` got its new wires: the ids that went on the way to them, though the new wires
+    /// have the curve again. `held` are the link's wires as they were stored, `was` the piece each says
+    /// it is of and where along it, and `now` all the pieces of each wire the link has, the pick's own by
+    /// the same name in both. What the link gave just before the change, `read` by their ids, can lack a
+    /// curve that the new values give again (a cut above it that a smaller distance passes below): it
+    /// only shows where the others are, and takes no id from what was stored. So an id the link has no
+    /// more goes back to a wire that is where the id's was, unless that wire was there before the change
+    /// too, where it was told to be another.
+    pub fn regain_link_wires(&mut self, id: &str, held: &[Wire], was: &[WirePieces], now: &[WirePieces], read: &[String]) {
+        let at = self.link_wires(id);
+        if at.len() != now.len() || held.len() != was.len() {
+            return;
+        }
+        let wires: Vec<&Wire> = at.iter().filter_map(|k| self.wires.get(*k)).collect();
+        let lines: Vec<Vec<Vec3>> = wires.iter().map(|w| w.pts.clone()).collect();
+        let known: Vec<Option<usize>> = wires.iter().map(|w| held.iter().position(|h| h.id == w.id)).collect();
+        if (0..held.len()).all(|i| known.contains(&Some(i))) {
+            return;
+        }
+        let now = told_as_before(&held.iter().collect::<Vec<_>>(), was, &lines, now);
+        let new = |(w, pieces): (&&Wire, &WirePieces)| if read.contains(&w.id) { WirePieces::new() } else { pieces.clone() };
+        let open: Vec<WirePieces> = wires.iter().zip(&now).map(new).collect();
+        let mut found = known.clone();
+        go_on_by_piece(was, &open, &mut found, |piece, left, open| goes_back_to(&on_piece(was, piece), &on_piece(&now, piece), &known, left, open));
+        for ((k, i), known) in at.into_iter().zip(found).zip(known) {
+            if let (Some(w), Some(old), None) = (self.wires.get_mut(k), i.and_then(|i| held.get(i)), known) {
+                w.id.clone_from(&old.id);
+            }
+        }
     }
 
     /// Replace a link's wires, `keep` saying the id each new one has of those it held.
@@ -1948,6 +2058,92 @@ mod tests {
         assert_eq!(read(&was, &[c.clone(), one("B", [0.6, 1.0])], &[first, on(&[("B", [0.6, 1.0])])]).unwrap(), "w1 w2");
         assert!(read(&was, &[c.clone(), d.clone()], &[on(&[("C", [0.0, 1.0])]), on(&[("D", [0.0, 1.0])])]).is_err());
         assert!(read(&was, &[c, d], &[]).is_err());
+    }
+
+    /// Curves of the pick (w1), of B, 10 long (w2), and of C, 100 long (w3). Read again, those of B and C
+    /// are one with one of a piece none of them named, A, which comes first by name: it has 10 mm of
+    /// w2 and 100 of w3, and is w3. The same with B the longer, w2, and of two as long the first's.
+    /// With a further curve of D and B, w2 of B, lost to w3 at the first, is looked for there: it is at
+    /// its own place along B, or, at another, new.
+    #[test]
+    fn a_curve_joined_from_several_goes_on_as_the_longest_of_them() {
+        let on = |piece: &str, at: [f64; 2], whole: f64| (piece.to_string(), vec![[at[0], at[1], whole]]);
+        let read = |b: f64, c: f64, more: &[WirePieces]| {
+            let (mut sk, link) = link_of_pieces(&["", "B", "C"]);
+            let source = |(piece, spans): (String, Vec<[f64; 3]>)| WireSource { piece, spans };
+            let was = [on("", [0.0, 50.0], 50.0), on("B", [0.0, b], b), on("C", [0.0, c], c)].map(source);
+            sk.set_link_wire_sources(&link, &was).unwrap();
+            let mut pieces = vec![
+                WirePieces::from([on("", [0.0, 50.0], 50.0)]),
+                WirePieces::from([on("A", [0.0, 5.0], 5.0), on("B", [0.0, b], b), on("C", [0.0, c], c)]),
+            ];
+            pieces.extend_from_slice(more);
+            let now: Vec<_> = pieces.iter().filter_map(|on| on.iter().next()).map(|(piece, spans)| source((piece.clone(), spans.clone()))).collect();
+            sk.refresh_link_wires(&link, &at_xs(now.len()), &now, &vec![Vec::new(); now.len()], &pieces).unwrap();
+            ids(&sk).join(" ")
+        };
+        assert_eq!(read(10.0, 100.0, &[]), "w1 w3");
+        assert_eq!(read(100.0, 10.0, &[]), "w1 w2");
+        assert_eq!(read(10.0, 10.0, &[]), "w1 w2");
+        let further = |at: [f64; 2]| [WirePieces::from([on("AD", [0.0, 5.0], 5.0), on("B", at, 10.0)])];
+        assert_eq!(read(10.0, 100.0, &further([0.0, 9.0])), "w1 w3 w2");
+        let (mut sk, link) = link_of_pieces(&["", "B", "C"]);
+        let of_b = WireSource { piece: "B".into(), spans: vec![[0.0, 2.0, 10.0]] };
+        let of_c = WireSource { piece: "C".into(), spans: vec![[0.0, 100.0, 100.0]] };
+        sk.set_link_wire_sources(&link, &[WireSource::default(), of_b, of_c]).unwrap();
+        let pieces = [
+            WirePieces::from([(String::new(), Vec::new())]),
+            WirePieces::from([on("A", [0.0, 5.0], 5.0), on("B", [0.0, 2.0], 10.0), on("C", [0.0, 100.0], 100.0)]),
+            WirePieces::from([on("AD", [0.0, 5.0], 5.0), on("B", [6.0, 9.0], 10.0)]),
+        ];
+        let now = names(&["", "A", "AD"]);
+        sk.refresh_link_wires(&link, &at_xs(3), &now, &vec![Vec::new(); 3], &pieces).unwrap();
+        assert_eq!(ids(&sk), ["w1", "w3", "w4"]);
+    }
+
+    /// The offset of an edge along x, from x = 0 to 60, is stored in three curves, w1 from 0 to 8, w2 from 12
+    /// to 30 and w3 from 34 to 60. The first is cut away where it was, so what is read before an edit is
+    /// the other two, w2 and w3; the edit makes the offset at another distance.
+    /// - The first is there again: it is w1. The same where the edge has since been cut back to x = -10
+    ///   at its start or to 70 at its end, longer by 10: w2 and w3 say how the places are told now.
+    /// - The new curve is where none was, from 9 to 11: it is new. So where the edge now starts at
+    ///   x = 10 and it runs from 10 to 11.5, though its share of the edge is within w1's.
+    /// - The curve was there before the edit too, told to be another then: it stays that one.
+    /// - Where the stored curves don't say where along the edge they are (a design saved before): by
+    ///   their order, w1, where all three are there again; one that comes after w2 and w3 is new.
+    #[test]
+    fn an_edit_gives_an_id_back_to_the_curve_that_is_there_again() {
+        let stored = [[0.0, 8.0], [12.0, 30.0], [34.0, 60.0]];
+        let rest = [[12.0, 30.0], [34.0, 60.0]];
+        let with = |more: [f64; 2]| vec![more, rest[0], rest[1]];
+        let cases: [(bool, [f64; 2], Vec<[f64; 2]>, Vec<[f64; 2]>, &str); 8] = [
+            (true, [0.0, 60.0], rest.to_vec(), with([0.0, 8.0]), "w1 w2 w3"),
+            (true, [-10.0, 60.0], rest.to_vec(), with([0.0, 8.0]), "w1 w2 w3"),
+            (true, [0.0, 70.0], rest.to_vec(), with([0.0, 8.0]), "w1 w2 w3"),
+            (true, [0.0, 60.0], rest.to_vec(), with([9.0, 11.0]), "w4 w2 w3"),
+            (true, [10.0, 60.0], rest.to_vec(), with([10.0, 11.5]), "w4 w2 w3"),
+            (true, [0.0, 60.0], vec![[12.0, 30.0], [34.0, 44.0], [48.0, 60.0]], vec![[12.0, 30.0], [34.0, 44.0], [48.0, 60.0]], "w2 w4 w3"),
+            (false, [0.0, 60.0], rest.to_vec(), with([0.0, 8.0]), "w1 w2 w3"),
+            (false, [0.0, 60.0], rest.to_vec(), vec![rest[0], rest[1], [62.0, 70.0]], "w2 w3 w4"),
+        ];
+        for (says, [start, end], before, after, kept) in cases {
+            let place = |[from, to]: [f64; 2]| vec![[from - start, to - start, end - start]];
+            let source = |at: &[[f64; 2]]| at.iter().map(|at| WireSource { piece: String::new(), spans: place(*at) }).collect::<Vec<_>>();
+            let pieces = |at: &[[f64; 2]]| at.iter().map(|at| WirePieces::from([("E".to_string(), place(*at))])).collect::<Vec<_>>();
+            let mut sk = Sketch::new();
+            let edge = LinkSource::Edge { body: "B".into(), at: Vec3::ZERO };
+            let link = sk.add_link_with_wires(LinkKind::Include, edge, &[], &on_x(&stored)).unwrap();
+            sk.set_link_wire_sources(&link, &if says { of_60(&stored) } else { names(&["", "", ""]) }).unwrap();
+            let held = sk.wires.clone();
+            let was: Vec<_> = held.iter().map(|w| WirePieces::from([("E".to_string(), w.source.spans.clone())])).collect();
+            assert_eq!(sk.reread_link_wires(&link, &on_x(&before), &source(&before), &pieces(&before)).unwrap(), Reread::There);
+            let read: Vec<String> = ids(&sk).into_iter().map(String::from).collect();
+            let moved: Vec<Vec<Vec3>> = on_x(&after).into_iter().map(|w| w.into_iter().map(|p| p + Vec3::Y * 4.0).collect()).collect();
+            sk.set_link_wires_from(&link, &moved, &source(&after), &pieces(&after)).unwrap();
+            sk.regain_link_wires(&link, &held, &was, &pieces(&after), &read);
+            assert_eq!(ids(&sk).join(" "), kept, "{says} {start} {end} {after:?}");
+            sk.validate_wires().unwrap();
+        }
     }
 
     /// A pick made anew gives a curve joined from two pieces the id of the longer one, in mm, not of

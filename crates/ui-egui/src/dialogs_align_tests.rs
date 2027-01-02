@@ -7,6 +7,382 @@ use crate::dialogs::{Kind, Vec3, apply_commands, edge_sel};
 use crate::scenario::Harness;
 use crate::viewport::Hit;
 
+fn align_click(h: &mut Harness, name: &str) {
+    h.frames(3);
+    h.step(&json!({"click":{"handle":format!("dialog:{name}")}})).unwrap();
+    h.frames(3);
+}
+
+#[test]
+fn cumulative_snap_keeps_the_axis_and_seat_refuses_a_bad_pair_and_places_once() {
+    let mut h = plate_and_peg();
+    let before = bounds_of(&h, "Peg");
+    let undo = h.app.session.undo.len();
+    align_click(&mut h, "Cumulative snap");
+    click_edge(&mut h, Vec3::new(104.0, 20.0, 0.0));
+    click_edge(&mut h, Vec3::new(49.0, 20.0, 10.0));
+    align_click(&mut h, "action:keep_match");
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
+    let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+    let first = commands(&h).unwrap();
+    assert_eq!(first[0].0, "solid.move");
+    assert_eq!(first[0].1["matrix"][3], json!(-55.0));
+    assert_eq!(first[0].1["matrix"][11], json!(0.0));
+    pick_face(&mut h, 1, Vec3::new(100., 20., 0.));
+    pick_face(&mut h, 2, Vec3::new(20., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    let seated = commands(&h).unwrap();
+    assert_eq!(seated[0].1["matrix"][11], json!(10.0));
+    let d = h.app.dialog.as_mut().unwrap();
+    // A pick on the original pin centre would move it ten units off the bore.
+    d.inputs[1].items = vec![Sel::Vertex { body: "Peg".into(), point: Vec3::new(100., 20., 0.) }];
+    d.inputs[2].items = vec![Sel::Vertex { body: "Plate".into(), point: Vec3::new(55., 20., 10.) }];
+    assert!(commands(&h).unwrap_err().contains("match 1"));
+    assert_eq!(crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), seated);
+    assert_eq!(h.app.session.undo.len(), undo);
+    align_click(&mut h, "action:undo_match");
+    assert_eq!(commands(&h).unwrap(), first);
+    pick_face(&mut h, 1, Vec3::new(100., 20., 0.));
+    pick_face(&mut h, 2, Vec3::new(20., 20., 10.));
+    align_click(&mut h, "ok");
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_on_hole_axis(bounds_of(&h, "Peg"), [10., 16.], "retained placement");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(bounds_of(&h, "Peg"), before);
+}
+
+#[test]
+fn cumulative_snap_clears_the_preview_without_changing_the_design() {
+    let mut h = plate_and_peg();
+    let before = bounds_of(&h, "Peg");
+    let undo = h.app.session.undo.len();
+    align_click(&mut h, "Cumulative snap");
+    click_edge(&mut h, Vec3::new(104., 20., 0.));
+    click_edge(&mut h, Vec3::new(49., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    click_edge(&mut h, Vec3::new(104., 20., 0.));
+    click_edge(&mut h, Vec3::new(49., 20., 10.));
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err().contains("already"));
+    align_click(&mut h, "action:clear_matches");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(crate::dialogs::preview_commands(&h.app, d).is_err());
+    assert!(d.inputs[1].items.is_empty() && d.inputs[2].items.is_empty());
+    crate::dialogs::cancel(&mut h.app);
+    assert_eq!(bounds_of(&h, "Peg"), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// The Undo or Redo key while the dialog is open.
+fn undo_key(h: &mut Harness, key: &str) {
+    h.step(&json!({"key": key, "cmd": true})).unwrap();
+    h.frames(4);
+}
+
+/// Ctrl+Z after Keep match took the design's last step instead of the match. It goes back through
+/// the dialog's own steps first, picks included, and only then through the design.
+#[test]
+fn undo_takes_back_a_kept_match_before_the_design() {
+    let mut h = plate_and_peg();
+    crate::dialogs::cancel(&mut h.app);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 60, 0], "body_name": "Extra"})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("solid.align");
+    h.frames(2);
+    let depth = h.app.session.undo.len();
+    let state = |h: &Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        let matches = d.align_matches.as_deref().map(|m| format!("{m:?}"));
+        (matches, d.inputs[1].items.clone(), d.inputs[2].items.clone(), crate::dialogs::preview_commands(&h.app, d).ok())
+    };
+    align_click(&mut h, "Cumulative snap");
+    let empty = state(&h);
+    for rim in [[104., 20., 6.], [49., 20., 10.]] {
+        h.step(&json!({"click": {"world": rim}})).unwrap();
+        h.frames(3);
+    }
+    let picked = state(&h);
+    assert!(picked.1.len() == 1 && picked.2.len() == 1 && picked.3.is_some(), "both rims are picked: {picked:?}");
+    align_click(&mut h, "action:keep_match");
+    let kept = state(&h);
+    assert!(kept.1.is_empty() && kept.3 == picked.3, "the match is kept: {kept:?}");
+
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), picked, "Undo takes back Keep match and the pair is as it was");
+    undo_key(&mut h, "Y");
+    assert_eq!(state(&h), kept, "Redo keeps it again");
+
+    // Flip match, Undo last match and Clear matches are steps of their own.
+    for button in ["flip_kept", "undo_match", "clear_matches"] {
+        align_click(&mut h, &format!("action:{button}"));
+        let after = state(&h);
+        assert_ne!(after, kept, "{button}");
+        undo_key(&mut h, "Z");
+        assert_eq!(state(&h), kept, "{button} goes back");
+        undo_key(&mut h, "Y");
+        assert_eq!(state(&h), after, "{button} again");
+        undo_key(&mut h, "Z");
+    }
+
+    // A click on empty space, a key that types and a choice for the next pair leave the kept match
+    // within reach.
+    h.step(&json!({"click": {"world": [150., -120., 0.]}})).unwrap();
+    h.step(&json!({"text": "q"})).unwrap();
+    h.frames(3);
+    assert_eq!(state(&h), kept);
+    pick_face(&mut h, 1, Vec3::new(100., 20., 0.));
+    pick_face(&mut h, 2, Vec3::new(20., 20., 10.));
+    h.frames(3);
+    let seat = state(&h);
+    align_click(&mut h, "Flip");
+    assert_ne!(state(&h), seat);
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), seat, "the next pair's Flip goes back");
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), picked, "then Keep match");
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+
+    // The picks go back one by one, and the design only after the last of them.
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h).1.len() + state(&h).2.len(), 1);
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), empty);
+    assert_eq!(h.app.session.undo.len(), depth);
+    assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 3);
+    undo_key(&mut h, "Z");
+    assert_eq!(h.app.session.undo.len(), depth - 1, "nothing left in the dialog: the design's Undo, as before");
+    assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 2);
+}
+
+/// Undo last match and Clear matches leave nothing kept. A click on empty space or a key that types
+/// then forgot the steps, and Ctrl+Z could not bring the match back (review of #37748).
+#[test]
+fn undo_brings_removed_matches_back_after_a_click_on_empty_space() {
+    for button in ["undo_match", "clear_matches"] {
+        let mut h = plate_and_peg();
+        align_click(&mut h, "Cumulative snap");
+        click_edge(&mut h, Vec3::new(104., 20., 0.));
+        click_edge(&mut h, Vec3::new(49., 20., 10.));
+        align_click(&mut h, "action:keep_match");
+        let design = h.app.session.undo.len();
+        let matches = |h: &Harness| {
+            let draft = h.app.dialog.as_ref().unwrap().align_matches.as_deref().unwrap();
+            (draft.is_empty(), format!("{draft:?}"))
+        };
+        let harmless = |h: &mut Harness| {
+            h.step(&json!({"click": {"world": [150., -120., 0.]}})).unwrap();
+            h.step(&json!({"text": "q"})).unwrap();
+            h.frames(3);
+        };
+        let kept = matches(&h);
+        assert!(!kept.0);
+        align_click(&mut h, &format!("action:{button}"));
+        harmless(&mut h);
+        assert!(matches(&h).0, "{button} leaves nothing kept");
+        undo_key(&mut h, "Z");
+        assert_eq!(matches(&h), kept, "{button} goes back after the click");
+        // Keep match goes back too, and Redo reaches it past the same click.
+        undo_key(&mut h, "Z");
+        assert!(matches(&h).0);
+        harmless(&mut h);
+        undo_key(&mut h, "Y");
+        assert_eq!(matches(&h), kept, "Redo keeps it again after the click");
+        assert_eq!(h.app.session.undo.len(), design, "the design is left as it was");
+    }
+}
+
+/// Hiding a body or showing it again changes no model, so the matches picked on it stay good. A
+/// change to the model does make them stale, and OK is refused (review of #37748).
+#[test]
+fn kept_matches_outlast_hiding_a_body_but_not_a_change_to_the_model() {
+    let mut h = plate_and_peg();
+    align_click(&mut h, "Cumulative snap");
+    click_edge(&mut h, Vec3::new(104., 20., 0.));
+    click_edge(&mut h, Vec3::new(49., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+    let kept = commands(&h).unwrap();
+    let revision = h.app.session.revision;
+    for visible in [false, true] {
+        h.app.run("browser.visibility", json!({"items": ["Plate"], "visible": visible})).unwrap();
+        h.frames(3);
+        assert_eq!(commands(&h).unwrap(), kept, "Plate visible: {visible}");
+    }
+    assert!(h.app.session.revision > revision, "the view did change");
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 60, 0], "body_name": "Extra"})).unwrap();
+    assert!(commands(&h).unwrap_err().contains("model changed"));
+}
+
+#[test]
+fn cumulative_snap_flips_a_kept_origin_axis_without_losing_concentricity() {
+    let mut h = plate_and_peg();
+    align_click(&mut h, "Cumulative snap");
+    click_edge(&mut h, Vec3::new(104., 20., 0.));
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    align_click(&mut h, "action:keep_match");
+    let matrix = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["matrix"].clone();
+    assert_eq!(matrix(&h)[10], json!(1.0));
+    align_click(&mut h, "action:flip_kept");
+    assert_eq!(matrix(&h)[10], json!(-1.0));
+    align_click(&mut h, "ok");
+    h.settle();
+    let [min, max] = bounds_of(&h, "Peg");
+    assert!((min.x + max.x).abs() < 1e-6 && (min.y + max.y).abs() < 1e-6);
+    assert!((min.z + 6.).abs() < 1e-6 && max.z.abs() < 1e-6);
+}
+
+#[test]
+fn cumulative_snap_uses_browser_frames_and_flips_only_compatible_matches() {
+    use crate::test_support::click;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.cylinder", json!({"radius":8,"height":6,"base":[0,0,-6],"body_name":"Hub"})).unwrap();
+    let part = h.app.run("component.create", json!({"name":"Pin","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.cylinder", json!({"radius":4,"height":10,"body_name":"Shaft","operation":"new_body"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("joint.origin", json!({"name":"Index","occurrence":part,"frame":{"origin":[0,0,0],"z":[1,0,0],"x":[0,1,0]}})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[40,0,20]})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("occurrence.align");
+    align_click(&mut h, "Cumulative snap");
+    let row = format!("row:occurrence:{part}");
+    let matrix = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["matrix"].clone();
+    // The W axis of the component meets the hub axis. The pin can still slide and turn.
+    click(&mut h, &row);
+    pick_face(&mut h, 2, Vec3::new(0., -8., -3.));
+    align_click(&mut h, "Axis:U");
+    assert!((matrix(&h)[8].as_f64().unwrap() - 1.).abs() < 1e-7);
+    align_click(&mut h, "Axis:W");
+    align_click(&mut h, "action:keep_match");
+    let axis = matrix(&h);
+    assert!((axis[3].as_f64().unwrap() + 40.).abs() < 1e-7);
+    // The joint origin's UV plane is longitudinal. It fixes roll but leaves the slide.
+    click(&mut h, "row:Index");
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, Sel::Plane { name: "YZ".into(), feature: None });
+    align_click(&mut h, "action:keep_match");
+    let indexed = matrix(&h);
+    align_click(&mut h, "action:flip_kept");
+    assert_ne!(matrix(&h)[10], indexed[10]);
+    assert_eq!(matrix(&h)[0], indexed[0]);
+    align_click(&mut h, "action:flip_kept");
+    assert_eq!(matrix(&h), indexed);
+    // Seat the pin. The axis now cannot flip without breaking the seat.
+    click(&mut h, &row);
+    pick_face(&mut h, 2, Vec3::new(6., 0., 0.));
+    align_click(&mut h, "Flip");
+    align_click(&mut h, "action:keep_match");
+    let seated = matrix(&h);
+    assert!((seated[11].as_f64().unwrap() + 20.).abs() < 1e-7);
+    if crate::scenario::handle_at("dialog:action:flip_kept").is_some() {
+        align_click(&mut h, "action:flip_kept");
+        assert_eq!(matrix(&h), seated);
+    }
+    align_click(&mut h, "action:flip_kept_2");
+    assert_ne!(matrix(&h)[0], seated[0]);
+    assert_eq!(matrix(&h)[11], seated[11]);
+    align_click(&mut h, "action:undo_match");
+    assert_ne!(matrix(&h)[0], indexed[0]);
+    align_click(&mut h, "action:undo_match");
+    assert_eq!(matrix(&h), axis);
+}
+
+#[test]
+fn cumulative_snap_requires_a_fixed_frame_and_uses_its_placed_origin() {
+    use crate::test_support::{click, component_box};
+    let (mut h, comp, first) = component_box();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let copy = h.app.run("occurrence.copy", json!({"component":comp,"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("joint.origin", json!({"name":"Tip","occurrence":first,"frame":{"origin":[3,1,4],"z":[0,0,1],"x":[1,0,0]}})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("occurrence.align");
+    align_click(&mut h, "Cumulative snap");
+    click(&mut h, &format!("row:occurrence:{first}"));
+    click(&mut h, "row:Tip");
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err().contains("fixed target"));
+    let body = h.app.session.occurrence_bodies(&[first], true).unwrap()[0].clone();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = 1;
+    d.pick(&h.app.session, Sel::Vertex { body, point: Vec3::ZERO });
+    d.active = 2;
+    click(&mut h, &format!("row:occurrence:{copy}"));
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(command[0].1["path"], json!([first]));
+    assert_eq!(command[0].1["matrix"][3], json!(40.));
+}
+
+#[test]
+fn cumulative_snap_requires_a_stationary_construction_target() {
+    let mut h = Harness::new();
+    let comp = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":6,"body_name":"Body"})).unwrap();
+    let mark = h.app.run("construct.point.vertex", json!({"point":{"point":[9,0,0]},"name":"Mark"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component":comp,"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.session.selection.clear();
+    h.app.start("occurrence.align");
+    align_click(&mut h, "Cumulative snap");
+    let pair = |h: &mut Harness, x: f64, feature| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let body = st.bodies.iter().find(|b| (b.mesh().bounds().min.x - x).abs() < 1e-7).unwrap().name.clone();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[1].items = vec![Sel::Vertex { body, point: Vec3::new(x, 0., 0.) }];
+        d.inputs[2].items = vec![Sel::ConstructionPoint { name: "Mark".into(), feature }];
+        apply_commands(&h.app, h.app.dialog.as_ref().unwrap())
+    };
+    for feature in [Some(mark), None] {
+        assert!(pair(&mut h, 0., feature).unwrap_err().contains("fixed target"));
+        // The same marker on the first instance stays put when moving the copy.
+        let commands = pair(&mut h, 40., feature).unwrap();
+        assert_eq!(commands[0].1["path"], json!([copy]));
+        assert_eq!(commands[0].1["matrix"][3], json!(-31.0));
+    }
+}
+
+#[test]
+fn cumulative_snap_moves_only_the_picked_occurrences_in_one_undo_step() {
+    let mut h = Harness::new();
+    let comp = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":6,"body_name":"Body"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy =
+        |h: &mut Harness, x| h.app.run("occurrence.copy", json!({"component":comp,"translate":[x,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let (second, third) = (copy(&mut h, 40), copy(&mut h, 80));
+    let origins = |h: &Harness| {
+        let st = crate::open_meshing::session_world(&h.app.session);
+        let mut xs: Vec<_> = st.bodies.iter().map(|b| b.mesh().bounds().min.x).collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    };
+    assert_eq!(origins(&h), [0., 40., 80.]);
+    let undo = h.app.session.undo.len();
+    h.app.session.selection.clear();
+    h.app.start("occurrence.align");
+    align_click(&mut h, "Cumulative snap");
+    pick_face(&mut h, 1, Vec3::new(40., 4., 3.));
+    pick_face(&mut h, 2, Vec3::new(10., 4., 3.));
+    let first = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, "occurrence.move");
+    assert_eq!(first[0].1["path"], json!([second]));
+    assert_eq!(first[0].1["matrix"][3], json!(-30.0));
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Occurrence { path: vec![second] }, Sel::Occurrence { path: vec![third] }];
+    align_click(&mut h, "action:keep_match");
+    let d = h.app.dialog.as_ref().unwrap();
+    let preview = crate::dialogs::preview_commands(&h.app, d).unwrap();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].1["bodies"].as_array().unwrap().len(), 2);
+    assert_eq!(apply_commands(&h.app, d).unwrap().len(), 2);
+    align_click(&mut h, "ok");
+    h.settle();
+    assert_eq!(origins(&h), [0., 10., 50.]);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(origins(&h), [0., 40., 80.]);
+}
+
 /// A 60 x 40 x 10 plate with a hole of radius 4 through it at (45, 20), and a peg of the hole's
 /// size, 6 tall, standing on XY at (100, 20).
 fn plate_and_peg() -> Harness {
@@ -791,6 +1167,12 @@ fn align_frame_match_uses_a_named_frame_and_holds_the_preview_on_conflict() {
     h.settle();
     let initial = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(initial[0].1["to_frame"], "Seat");
+    // Settling doesn't wait for the preview's worker, which a busy machine starts late (#39931).
+    let began = std::time::Instant::now();
+    while (h.app.preview.busy || !h.app.preview.active) && h.app.preview.error.is_none() && began.elapsed().as_secs() < 120 {
+        h.frames(2);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(h.app.preview.active, "{:?}", h.app.preview.error);
     h.app.dialog.as_mut().unwrap().extra.insert("match_axes".into(), json!([false, false, false, false, false, false]));
     h.frames(3);

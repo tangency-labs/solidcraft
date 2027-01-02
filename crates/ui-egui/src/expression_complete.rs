@@ -317,8 +317,8 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         return false;
     }
     let mut pick = match pressed_row {
-        Some(row) => list.get(row).map(|s| s.text.clone()),
-        None if popup.accept && popup.armed => list.get(popup.selected).map(|s| s.text.clone()),
+        Some(row) => list.get(row).cloned(),
+        None if popup.accept && popup.armed => list.get(popup.selected).cloned(),
         None => None,
     };
     popup.accept = false;
@@ -371,12 +371,19 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     ) && pick.is_none()
         && !released_after_press
     {
-        pick = list.get(index).map(|suggestion| suggestion.text.clone());
+        pick = list.get(index).cloned();
     }
     popup.rows = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(list_id.with("rows"))).unwrap_or_default();
     ctx.data_mut(|d| d.insert_temp(popup_id(), popup));
-    let Some(pick) = pick else { return false };
+    let Some(crate::params_dialog::Suggestion { text: pick, kind, .. }) = pick else { return false };
     let chars: Vec<char> = text.chars().collect();
+    // A parameter takes the place of a plain value (`5 mm`) the caret is beside: joined to the
+    // number it would mean nothing (#36847). A leading `=` stays: sketch Text reads what follows
+    // it as an expression, and the name alone as words. The sketch dimension box does the same with a
+    // dimension clicked for its name.
+    let replaces_value = matches!(kind.as_str(), "parameter" | "group") && solidcraft_engine::doc::expr::is_literal(text);
+    let value_at = chars.iter().position(|c| !c.is_whitespace()).filter(|i| chars.get(*i) == Some(&'=')).map_or(0, |i| i + 1);
+    let (start, cursor) = if replaces_value { (value_at, chars.len()) } else { (start, cursor) };
     let before: String = chars.get(..start).map(|s| s.iter().collect()).unwrap_or_default();
     // Replace the rest of this same token too, including a stale path
     // suffix. Never consume a decimal operand (such as `.5`), the next
@@ -444,6 +451,8 @@ mod tests {
         id: egui::Id,
         accepted: bool,
         leaked: Vec<Key>,
+        /// A box of words, as sketch Text's: [`complete_text`].
+        words: bool,
     }
 
     impl Editor {
@@ -456,7 +465,7 @@ mod tests {
             params_dialog::publish(&mut app, &ctx);
             let id = egui::Id::unique("completion_test_editor");
             ctx.memory_mut(|m| m.request_focus(id));
-            let mut editor = Self { ctx, app, text: text.into(), id, accepted: false, leaked: Vec::new() };
+            let mut editor = Self { ctx, app, text: text.into(), id, accepted: false, leaked: Vec::new(), words: false };
             editor.frame(Vec::new());
             let mut state = egui::TextEdit::load_state(&editor.ctx, id).unwrap();
             state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(text.chars().count()))));
@@ -479,6 +488,7 @@ mod tests {
                     params_dialog::publish(&mut self.app, ui.ctx());
                     egui::CentralPanel::default().show(ui, |ui| {
                         let response = ui.add(egui::TextEdit::singleline(&mut self.text).id(self.id));
+                        let complete = if self.words { complete_text } else { complete };
                         self.accepted = complete(ui, &response, &mut self.text);
                         for key in [Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Tab, Key::Escape] {
                             if ui.input(|i| {
@@ -952,6 +962,60 @@ mod tests {
             assert!(e.accepted);
             assert!(!e.text.is_empty());
         }
+    }
+
+    /// #36847: a parameter picked while the box holds a plain value replaces that value, with the
+    /// caret before the number or after it, by key or by a press. A leading `=` stays, which makes
+    /// sketch Text an expression. A function there, and anything picked within an expression, still
+    /// goes in at the caret.
+    #[test]
+    fn a_picked_parameter_replaces_a_plain_value() {
+        let open = |text: &str, caret: usize, pick: &str| {
+            let mut e = Editor::new(text);
+            let mut state = egui::TextEdit::load_state(&e.ctx, e.id).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
+            state.store(&e.ctx, e.id);
+            e.frames(2);
+            e.frame(vec![egui::Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::CTRL }]);
+            let word = word_before(text, caret).1;
+            let row = suggestions_for(&e.ctx, &word, true).iter().position(|s| s.text == pick);
+            (e, row.unwrap_or_else(|| panic!("{pick} is offered in {text:?} at {caret}")))
+        };
+        for (text, caret, pick, want) in [
+            ("5 mm", 0, "width", "width"),
+            ("5 mm", 2, "width", "width"),
+            ("-2.5", 0, "width", "width"),
+            ("=5 mm", 3, "width", "=width"),
+            ("= 5 mm", 1, "width", "=width"),
+            ("5 mm + wi", 9, "width", "5 mm + width"),
+            ("5 wi", 4, "width", "5 width"),
+            ("5 m", 3, "min(", "5 min("),
+        ] {
+            let (mut e, row) = open(text, caret, pick);
+            for _ in 0..row {
+                e.key(Key::ArrowDown);
+            }
+            e.key(Key::Enter);
+            assert_eq!((e.text.as_str(), e.accepted), (want, true), "{text:?} at {caret}");
+            assert_eq!(e.cursor(), want.find(pick).unwrap() + pick.len(), "{text:?} at {caret}");
+        }
+        // Sketch Text's expression keeps its `=` too, and with it follows the parameter.
+        let (mut e, row) = open("=5 mm", 3, "width");
+        e.words = true;
+        for _ in 0..row {
+            e.key(Key::ArrowDown);
+        }
+        e.key(Key::Enter);
+        assert_eq!((e.text.as_str(), e.accepted), ("=width", true));
+
+        let (mut e, row) = open("5 mm", 2, "width");
+        e.frame(Vec::new());
+        let pos = e.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[row].center();
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            e.frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        assert_eq!(e.text, "width");
     }
 
     /// #9246: Down arrow in an empty box lists every named parameter, past the eight rows a

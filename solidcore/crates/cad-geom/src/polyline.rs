@@ -140,14 +140,88 @@ pub fn rail_end_levels(
     let tol = 1e-9 * (1.0 + d.dot(d).sqrt() + left.abs());
     let leans = back <= 0.25 * short;
     let between = (short.min(back) <= tol || leans) && short.max(back) >= -tol;
+    let near = rail_end_near(last, p, t, (end, t_end), left, step)?;
+    Some(back.is_finite() && between && near)
+}
+
+/// The part of [`rail_end_levels`] that doesn't read the path's start: the rail's end lies ahead
+/// of `p`, closer to the plane square to the path's end (`end`: the point and its heading) than to
+/// the path beside it, and the path left is about as long as the rail's shortfall. A rail's start
+/// is asked the same way with every heading turned round. `None` when the heading has no
+/// direction; any NaN refuses.
+pub fn rail_end_near(
+    last: Vec3,
+    p: Vec3,
+    t: Vec3,
+    end: (Vec3, Vec3),
+    left: f64,
+    step: f64,
+) -> Option<bool> {
+    let d = end.0 - last;
+    let short = d.dot(end.1.normalized()?);
     let beside = d.dot(d) - short * short;
     let near = 3.0 * short * short <= beside;
     let ahead = (last - p).dot(t) >= 0.0;
     let fits = left <= 2.0 * short.abs() + step;
-    let finite = [short, back, beside, left, step]
-        .iter()
-        .all(|v| v.is_finite());
-    Some(finite && ahead && between && near && fits)
+    let finite = [short, beside, left, step].iter().all(|v| v.is_finite());
+    Some(finite && ahead && near && fits)
+}
+
+/// Whether a rail starts where its sweep's profile does, and whether it ends as it starts:
+/// `(starts, ends)`. It starts there when its first point lies within `tol` of the plane through
+/// the path's first point parallel to the profile's (of normal `normal`), whichever way the path
+/// leaves the profile; it ends as it starts when it does, and its last point lies as far from the
+/// path's last point, and the same way, as its first from the path's first, as a copy of the path
+/// moved in the profile's plane does (#38330). `None` for an empty line or a normal of no length;
+/// a NaN is `false`.
+#[must_use]
+pub fn rail_beside_path(
+    rail: &[Vec3],
+    path: &[Vec3],
+    normal: Vec3,
+    tol: f64,
+) -> Option<(bool, bool)> {
+    let start = *rail.first()? - *path.first()?;
+    let end = *rail.last()? - *path.last()?;
+    let starts = start.dot(normal.normalized()?).abs() <= tol;
+    Some((starts, starts && end.dist(start) <= tol))
+}
+
+/// The first sample of a path (`line`, heading `tangents`) whose plane, square to the path there,
+/// `at` does not lie past.
+#[must_use]
+pub fn first_plane_ahead(line: &[Vec3], tangents: &[Vec3], at: Vec3) -> Option<usize> {
+    line.iter()
+        .zip(tangents)
+        .position(|(p, t)| (at - *p).dot(*t) <= 0.0)
+}
+
+/// Where the first `run.len()` samples of a path (`line`, heading `tangents`) take a rail that
+/// starts past their planes: its first piece `head`, up to the plane of the sample `left` along
+/// the path, shared out by length along the path (`run`, each sample's), each point brought
+/// straight onto its sample's plane. `None` when a heading has no direction.
+#[must_use]
+pub fn rail_head_points(
+    head: &[Vec3],
+    line: &[Vec3],
+    tangents: &[Vec3],
+    run: &[f64],
+    left: f64,
+) -> Option<Vec<Vec3>> {
+    let first = *head.first()?;
+    run.iter()
+        .zip(line.iter().zip(tangents))
+        .map(|(at, (p, t))| {
+            square_onto(polyline_point_at(head, at / left).unwrap_or(first), *p, *t)
+        })
+        .collect()
+}
+
+/// `q` moved along `t` onto the plane through `p` square to `t`; `None` when `t` has no direction.
+#[must_use]
+pub fn square_onto(q: Vec3, p: Vec3, t: Vec3) -> Option<Vec3> {
+    let t = t.normalized()?;
+    Some(q - t * (q - p).dot(t))
 }
 
 #[cfg(test)]
@@ -230,8 +304,9 @@ mod tests {
 
 #[cfg(test)]
 mod rail_end_tests {
-    use super::rail_end_levels;
+    use super::{first_plane_ahead, rail_beside_path, rail_end_levels, rail_head_points};
     use crate::det::DetMath;
+    use crate::vec_geom::Vec3Geom;
     use cad_values::Vec3;
 
     /// A guide rail beside a path (#34925): on a straight path a rail stopping short of the end
@@ -287,5 +362,47 @@ mod rail_end_tests {
                 "{lean}"
             );
         }
+    }
+
+    /// A rail beside a path (#38330): one starting in the profile's plane starts with the path
+    /// whichever way the path leaves it, one starting farther along does not, and only a moved
+    /// copy ends as it starts. Its head is shared out over the samples it starts past, each point
+    /// square to the path there.
+    #[test]
+    fn a_rail_starts_in_the_profiles_plane() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(-3.0, 0.0, 40.0)];
+        let moved = |dx: f64, dz: f64| path.map(|p| p + Vec3::new(dx, 0.0, dz));
+        let ask = |rail: &[Vec3]| rail_beside_path(rail, &path, z, 1e-3);
+        assert_eq!(ask(&moved(-10.0, 0.0)), Some((true, true)));
+        assert_eq!(ask(&moved(-10.0, 0.01)), Some((false, false)));
+        let [a, b] = moved(-10.0, 0.0);
+        assert_eq!(
+            ask(&[a, b - Vec3::new(0.0, 0.0, 0.01)]),
+            Some((true, false))
+        );
+        assert_eq!(
+            ask(&[Vec3::new(f64::NAN, 0.0, 0.0), b]),
+            Some((false, false))
+        );
+        assert_eq!(ask(&[]), None);
+        assert_eq!(rail_beside_path(&path, &path, path[0], 1e-3), None);
+
+        // Samples along +x at 0, 1, 2 and 3: a rail starting at x = 1.5 is past two planes, and
+        // its first piece, 1.5 long up to the plane x = 3, is shared out at x = 0, 1 and 2.
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let line: Vec<Vec3> = (0..4).map(|k| x * f64::from(k)).collect();
+        let first = Vec3::new(1.5, 5.0, 0.0);
+        assert_eq!(first_plane_ahead(&line, &[x; 4], first), Some(2));
+        assert_eq!(first_plane_ahead(&line, &[x; 4], first * 9.0), None);
+        let head = [first, Vec3::new(3.0, 8.0, 0.0)];
+        let got = rail_head_points(&head, &line, &[x; 4], &[0.0, 1.0, 2.0], 3.0).unwrap();
+        for (q, want) in got.iter().zip([(0.0, 5.0), (1.0, 6.0), (2.0, 7.0)]) {
+            assert!(
+                q.dist(Vec3::new(want.0, want.1, 0.0)) < 1e-12,
+                "{q:?} {want:?}"
+            );
+        }
+        assert_eq!(got.len(), 3);
     }
 }

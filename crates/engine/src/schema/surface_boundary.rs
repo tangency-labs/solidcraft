@@ -54,6 +54,10 @@ pub struct BoundaryParams {
     #[serde(default, deserialize_with = "samples")]
     #[schemars(schema_with = "samples_schema")]
     pub samples: Option<f64>,
+    /// Default true: a construction curve is not a side of the patch. False keeps one as a side,
+    /// as boundaries saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(default)]
     pub u: Option<UCurves>,
     #[serde(default)]
@@ -267,7 +271,7 @@ network_direction!(
 fn network_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = generator.subschema_for::<Point3>();
     let continuity = json!({"description": "g0 (the default), or on a body's edges g1 (tangent to the face beside a surface's open edge) or g2 (its curvature too).", "type": "string", "pattern": "^[gG][0-2]$"});
-    let strength = json!({"description": format!("With g1 or g2: the tangent strength, a factor on the length of the surface's tangent across the curve (default 1, the step to the next curve; less turns sooner after the edge, more follows the face further). A number from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH} or an expression."), "anyOf": [{"type": "number", "minimum": MIN_TANGENT_STRENGTH, "maximum": MAX_TANGENT_STRENGTH}, {"type": "string"}, {"type": "null"}]});
+    let strength = json!({"description": format!("With g1 or g2: the tangent strength, a factor on the length of the surface's tangent across the curve (default 1, the step to the next curve; less turns sooner after the edge, more follows the face further; left at 1, it is shortened where the surface would turn back over itself beside the edge, with a warning). A number from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH} or an expression."), "anyOf": [{"type": "number", "minimum": MIN_TANGENT_STRENGTH, "maximum": MAX_TANGENT_STRENGTH}, {"type": "string"}, {"type": "null"}]});
     // The handler takes a strength only on a body's edges with g1 or g2 (`network`): null or
     // absent elsewhere, and on the edges with a continuity of g1 or g2 beside it.
     let no_strength = json!({"description": "`strength` applies only to a body's edges with g1 or g2.", "type": "null"});

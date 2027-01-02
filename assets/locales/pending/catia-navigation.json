@@ -15,7 +15,7 @@
     "nav.preset.catia": "CATIA (تحريك بالزر الأوسط، تدوير بزرين)"
   },
   "de": {
-    "nav.catia.help": "Ziehen mit der mittleren Taste verschiebt; die mittlere Taste und dazu die linke oder rechte gedrückt halten dreht; diese Seitentaste bei gehaltener mittlerer Taste drücken und loslassen zoomt; Umschalt+Mitte dreht und Strg+Mitte zoomt; ein Doppelklick mit der mittleren Taste zeigt alles, ein Mittelklick zentriert die Ansicht",
+    "nav.catia.help": "Ziehen mit der mittleren Taste verschiebt; die mittlere Taste und dazu die linke oder rechte gedrückt halten dreht; diese linke oder rechte Taste bei gehaltener mittlerer Taste drücken und loslassen zoomt; Umschalt+Mitte dreht und Strg+Mitte zoomt; ein Doppelklick mit der mittleren Taste zeigt alles, ein Mittelklick zentriert die Ansicht",
     "nav.chord.side": "Links/Rechts",
     "nav.chord.tap": "antippen",
     "nav.preset.catia": "CATIA (Mitte verschieben, mit zwei Tasten drehen)"

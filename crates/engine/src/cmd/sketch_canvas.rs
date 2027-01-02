@@ -233,13 +233,19 @@ fn add_decal(s: &mut Session, p: &Value) -> Result<Value> {
     make(s, &q, cmd, true)
 }
 
+/// The index of the canvas `key` (an id or a name) stands for, `None` when there is none.
+pub(super) fn index_of(s: &Session, key: &Value, cmd: &str) -> Result<Option<usize>> {
+    crate::params::item_index(cmd, "canvas", key, s.doc.canvases.iter().map(|c| (c.id, c.name.as_str())))
+}
+
+/// The index of the canvas a command's `canvas` stands for.
 fn find(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    let key = match p.get("canvas") {
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(x)) => x.clone(),
+    let (key, text) = match p.get("canvas") {
+        Some(v @ Value::Number(n)) => (v, n.to_string()),
+        Some(v @ Value::String(x)) => (v, x.clone()),
         _ => return Err(bad(cmd, "`canvas` must be an id or a name")),
     };
-    s.doc.canvases.iter().position(|c| c.id.to_string() == key || c.name == key).ok_or_else(|| bad(cmd, format!("no canvas `{key}`")))
+    index_of(s, key, cmd)?.ok_or_else(|| bad(cmd, format!("no canvas `{text}`")))
 }
 
 /// A locked canvas (#12310) keeps its place and is not deleted: the refusal names it.
@@ -1211,6 +1217,45 @@ mod tests {
         let second = s.execute("canvas.insert", &params).unwrap()["canvas"].as_u64().unwrap();
         assert!(second > first, "deleted canvas {first} was reused as {second}");
         assert!(s.execute("canvas.edit", &json!({"canvas": first, "width": 500})).is_err());
+    }
+
+    /// A name two canvases share is refused with their ids by every command that takes a canvas,
+    /// and nothing changes; their ids and a name of one canvas alone still work (#9738).
+    #[test]
+    fn a_name_two_canvases_share_is_refused_and_an_id_is_never_read_as_a_name() {
+        let mut s = Session::default();
+        let path = png(10, 10);
+        let mut insert = |name: &str| s.execute("canvas.insert", &json!({"path": path, "name": name})).unwrap()["canvas"].as_u64().unwrap();
+        let (first, second, alone) = (insert("Plan"), insert("Plan"), insert("Alone"));
+        let before = s.doc.clone();
+        let ids = format!("matching IDs: {first}, {second};");
+        for (command, params) in [
+            ("canvas.edit", json!({"canvas": "Plan", "width": 50})),
+            ("canvas.frame_sketch", json!({"canvas": "Plan"})),
+            ("canvas.calibrate", json!({"canvas": "Plan", "a": [0, 0], "b": [10, 0], "distance": 20})),
+            ("canvas.straighten", json!({"canvas": "Plan", "a": [0, 0], "b": [10, 5]})),
+            ("canvas.to_sketch", json!({"canvas": "Plan"})),
+            ("canvas.delete", json!({"canvas": "Plan"})),
+            ("selection.delete", json!({"canvases": ["Plan"]})),
+            ("selection.delete", json!({"canvases": ["Alone", "Plan"]})),
+        ] {
+            let e = s.execute(command, &params).unwrap_err().to_string();
+            assert!(e.contains("ambiguous canvas `Plan`") && e.contains(&ids), "{command} {params}: {e}");
+            assert_eq!(s.doc, before, "{command} {params}");
+        }
+        // The first canvas, named like the second one's id, is not taken for it.
+        s.execute("canvas.edit", &json!({"canvas": first, "name": second.to_string()})).unwrap();
+        let left = |s: &Session| s.doc.canvases.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        for (command, params) in [("canvas.delete", json!({"canvas": second})), ("selection.delete", json!({"canvases": [second]}))] {
+            s.execute(command, &params).unwrap();
+            assert_eq!(left(&s), [first, alone], "{command}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        // The same id as a text is a name first.
+        s.execute("canvas.delete", &json!({"canvas": second.to_string()})).unwrap();
+        assert_eq!(left(&s), [second, alone]);
+        s.execute("selection.delete", &json!({"canvases": ["Alone", second.to_string()]})).unwrap();
+        assert!(s.doc.canvases.is_empty());
     }
 
     /// A locked canvas (#12310) refuses a move, a resize, a turn, a flip, Calibrate and Delete,

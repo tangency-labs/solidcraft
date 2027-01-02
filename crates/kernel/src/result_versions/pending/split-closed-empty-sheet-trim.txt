@@ -1,1 +1,0 @@
-split: a closed surface with nothing inside is trimmed by a cutting surface, and cuts one, where it was refused (#34050)

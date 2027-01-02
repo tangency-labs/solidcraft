@@ -1,0 +1,1 @@
+blend: a chamfer on a slanted round rim whose two ends run into each other under the next face goes on round with its set size, where it was made too small or refused (#38749)

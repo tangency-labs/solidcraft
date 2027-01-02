@@ -20,7 +20,7 @@
 //! face per piece, and lines and arcs still sweep into planes and cylinders. Curve sweeps
 //! along a path (`split_profiles` in `geometry`) keep upstream's split.
 //! Not upstream (#22184): the profile's split at its discontinuities also cuts a
-//! B-spline piece exactly where it turns too sharply at or beside an end for the result's check
+//! B-spline piece exactly where it turns too sharply at an end for the result's check
 //! (`BSplineCurve::split_sharp_ends`), so each edge passes it with the same geometry.
 //! Not upstream (WR-409, tangency-labs/solidcore#1113): a profile that bounds no planar
 //! face becomes wires joined where its curves meet (`join_profile_wire_ends`).

@@ -55,9 +55,11 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
     // 125 -> 126 because the Keep level key (level_key, #29141) is one more portable Navigation preference.
     // 126 -> 127 because radial_tools adds one portable Navigation preference (the radial menu tool lists).
+    // Count against the independent list below so adding two portable settings in separate
+    // changes cannot leave the same stale count in both tests.
     assert_eq!(
         keys.len(),
-        127,
+        expected_profile_keys().len(),
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -825,9 +827,8 @@ fn general_profile_row_rename_keeps_validation_and_unchanged_name_noop() {
     }
 }
 
-#[test]
-fn profile_keys_cover_the_current_portable_preferences() {
-    let expected = [
+fn expected_profile_keys() -> &'static [&'static str] {
+    &[
         "arcball_orbit",
         "arcball_sensitivity",
         "browser_bodies_folders",
@@ -835,6 +836,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "browser_eye_left",
         "browser_indent_guides",
         "browser_scroll_wheel",
+        "catia_edge_roll",
         "center_arc_follows_cursor",
         "color_vision",
         "command_search_centred",
@@ -955,7 +957,12 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "zoom_reverse",
         "zoom_stop_at_model",
         "zoom_to_cursor",
-    ];
+    ]
+}
+
+#[test]
+fn profile_keys_cover_the_current_portable_preferences() {
+    let expected = expected_profile_keys();
     let mut actual: Vec<_> = keys().collect();
     actual.sort_unstable();
     // Test change: one more portable key, show_design_view_switcher, the setting the owner asked for.
@@ -974,7 +981,9 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
     // Test change: one more portable key, level_key.
     // Test change: one more portable key, radial_tools.
-    assert_eq!(expected.len(), 127);
+    // Test change: the independent inventory also checks the count above. Require every key
+    // exactly once, in order, even if a duplicate were added to both lists.
+    assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(actual, expected);
 }
 

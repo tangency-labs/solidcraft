@@ -708,6 +708,35 @@ fn a_side_attached_to_a_3d_spline_follows_it_at_touch_only() {
     assert!(lost.is_some_and(|(feature, reference)| feature == "Sheet" && reference.starts_with("side t0's curve ")), "{error}");
 }
 
+/// Two sides with thin bands, half the first cell of 30 mm each (inner edge at y = 15 for t0): one
+/// detached, the other keeps its band. Opposite sides share no point, so the surface stays as it
+/// was too; beside each other they share a corner, where the freed side's points may ease by a
+/// little (within 1e-4 of the area).
+#[test]
+fn detaching_a_side_keeps_the_other_sides_thin_band() {
+    for (other, corner, edge, close) in [("t1", [0, 120, 0], [60, 120, 20], 1e-9), ("s1", [120, 0, 0], [120, 60, 20], 1e-4)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 120, "width": 120, "height": 20, "body_name": "Other"}));
+        let body = block_then_sheet(&mut s, 3);
+        for (side, at) in [("t0", [60, 0, 20]), (other, edge)] {
+            run(&mut s, "surface.tspline.attach", json!({"feature": "Sheet", "side": side, "edges": [at], "order": "g1"}));
+            run(&mut s, "surface.tspline.band", json!({"feature": "Sheet", "side": side, "band": 0.5}));
+        }
+        let read = |s: &mut Session| {
+            let net = run(s, "surface.tspline.net", json!({"feature": "Sheet"}));
+            let band = net["bands"].as_array().and_then(|b| b.iter().find(|b| b["side"] == json!("t0"))).cloned().unwrap_or_default();
+            (f(&band["width_mm"][1]), band, f(&run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["area_mm2"]))
+        };
+        let (width, _, area) = read(&mut s);
+        run(&mut s, "surface.tspline.detach", json!({"feature": "Sheet", "side": other}));
+        let (now, band, area_now) = read(&mut s);
+        assert_eq!(band["fraction"], json!(0.5), "{other}: {band}");
+        assert!(band["inner"].as_array().is_some_and(|p| p.len() >= 2 && p.iter().all(|q| (f(&q[1]) - 15.0).abs() < 1e-6)), "{other}: {band}");
+        assert!((now - width).abs() < 1e-3 * width, "{other}: {width} mm wide, then {now}");
+        assert!((area_now - area).abs() < close * area, "{other}: {area} mm², then {area_now}");
+    }
+}
+
 /// Weight 4 on the middle point (number 24) of the flat 4 × 4 bicubic sheet, lifted 9 mm first
 /// (editable weights, WT2). Its blending function is 4/9 at the sheet's middle and the others sum
 /// to 5/9 there, all at z = 0, so the rational sheet's middle is at 4 · (4/9) · 9 / (1 + 3 · 4/9) =

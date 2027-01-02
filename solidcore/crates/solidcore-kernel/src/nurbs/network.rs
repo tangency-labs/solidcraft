@@ -170,6 +170,11 @@
 //!   above do not stop: across two curves the part of the section's derivative along `D` at
 //!   `φ = 0` is `|D| (σ + 2 (1 − σ) v) ≥ σ |D|`, and two conditions stay inside Fritsch and
 //!   Carlson's square.
+//! - A surface whose control net doubles back on itself beside a conditioned side is a surface no
+//!   body can be stitched from, though it was built: the tangent is as long as the step across,
+//!   and the side may bend more tightly than that. A side at strength 1 is then built with a
+//!   shorter tangent, at which the net does not double back; the `turns` module has the condition
+//!   and its proof. A network whose net does not double back is not touched.
 //! - The three surfaces are brought into one space ([`embed`]: Bézier degree elevation and knot
 //!   insertion) and summed.
 //! - A side may collapse to a point ([`PointCurve`]: the apex of a three-sided patch, where the
@@ -242,6 +247,9 @@ use crate::offset::construction::bernstein::{
 use crate::query::api_queries::point_distance;
 
 pub mod sources;
+mod turns;
+
+pub use turns::{FoldTests, SideNote};
 
 const OP: &str = "nurbs::network";
 
@@ -2575,6 +2583,26 @@ pub fn network_surface(
     Ok(network_surface_with_sides(k, u, v, tol)?.map(|(s, _)| s))
 }
 
+/// [`network_surface_with_sides`] with what a caller may want to say of its conditioned sides
+/// ([`SideNote`]): a tangent that was shortened because the full one turned the surface back over
+/// itself, or a surface that turns back whatever its length, as `folds` reads its net. Without
+/// them ([`network_surface`]) every tangent keeps its length.
+///
+/// # Errors
+///
+/// As [`network_surface`].
+#[allow(clippy::type_complexity)] // the surface, its sides and its notes, or a refusal
+pub fn network_surface_noted(
+    k: &Kernel,
+    u: Vec<NetworkCurve>,
+    v: Vec<NetworkCurve>,
+    tol: Tolerances,
+    folds: &FoldTests,
+) -> Result<std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>>
+{
+    surface_told(k, u, v, tol, FOLD_EXTRA_CELLS, Some(folds))
+}
+
 /// [`network_surface`] with the curves at the surface's sides, as the network placed them
 /// ([`NetworkSides`]): which curves a caller proves the sides on, and whether the surface is
 /// closed round.
@@ -2588,7 +2616,7 @@ pub fn network_surface_with_sides(
     v: Vec<NetworkCurve>,
     tol: Tolerances,
 ) -> Result<std::result::Result<(BSplineSurface, NetworkSides), NetworkSurfaceRefusal>> {
-    surface_within(k, u, v, tol, FOLD_EXTRA_CELLS)
+    Ok(surface_within(k, u, v, tol, FOLD_EXTRA_CELLS)?.map(|(s, sides, _)| (s, sides)))
 }
 
 /// The curves at the sides of a network surface, after the network has ordered, oriented and
@@ -2618,14 +2646,30 @@ pub struct NetworkSides {
 }
 
 /// [`network_surface_with_sides`] with `extra` cells of the fold check's work ([`check_folds`]).
+#[allow(clippy::type_complexity)] // the surface, its sides and its notes, or a refusal
 fn surface_within(
     k: &Kernel,
     u: Vec<NetworkCurve>,
     v: Vec<NetworkCurve>,
     tol: Tolerances,
     extra: usize,
-) -> Result<std::result::Result<(BSplineSurface, NetworkSides), NetworkSurfaceRefusal>> {
-    match build(k, u, v, tol, extra).map_err(|e| fit_failed(e, None)) {
+) -> Result<std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>>
+{
+    surface_told(k, u, v, tol, extra, None)
+}
+
+/// [`surface_within`], with the notes where the caller hands in `folds`.
+#[allow(clippy::type_complexity)] // the surface, its sides and its notes, or a refusal
+fn surface_told(
+    k: &Kernel,
+    u: Vec<NetworkCurve>,
+    v: Vec<NetworkCurve>,
+    tol: Tolerances,
+    extra: usize,
+    folds: Option<&FoldTests>,
+) -> Result<std::result::Result<(BSplineSurface, NetworkSides, Vec<SideNote>), NetworkSurfaceRefusal>>
+{
+    match build(k, u, v, tol, extra, folds).map_err(|e| fit_failed(e, None)) {
         Ok(s) => Ok(Ok(s)),
         Err(Stop::Refused(r)) => Ok(Err(r)),
         Err(Stop::Failed(e)) => Err(e),
@@ -2638,7 +2682,8 @@ fn build(
     v: Vec<NetworkCurve>,
     tol: Tolerances,
     extra: usize,
-) -> Step<(BSplineSurface, NetworkSides)> {
+    folds: Option<&FoldTests>,
+) -> Step<(BSplineSurface, NetworkSides, Vec<SideNote>)> {
     if !(tol.cross > 0.0 && tol.cross.is_finite() && tol.fit > 0.0 && tol.fit.is_finite()) {
         return Err(Stop::Failed(bad("the tolerances must be positive")));
     }
@@ -3038,12 +3083,12 @@ fn build(
             }
         }
     }
-    if made.checks.is_empty() {
-        return Ok((surface(&made.su, &made.sv, &made.net)?, sides));
+    if !made.checks.is_empty() {
+        let mut at_one = || at_strengths(k, &mut us, &mut vs, &network, tol, &|_, _| 1.0);
+        check_folds(k, &made, &mut at_one, extra)?;
     }
-    let mut at_one = || at_strength_one(k, &mut us, &mut vs, &network, tol);
-    check_folds(k, &made, &mut at_one, extra)?;
-    Ok((surface(&made.su, &made.sv, &made.net)?, sides))
+    let (made, notes) = turns::settle(k, folds, &made, &mut us, &mut vs, &network, tol, extra)?;
+    Ok((made, sides, notes))
 }
 
 /// What [`build`] finds before the strengths enter: the crossings, the network parameters, the
@@ -3078,22 +3123,27 @@ pub struct Made {
     sv: Space,
     net: Vec<Vec<Vec3>>,
     checks: Vec<FoldCheck>,
+    /// The parts a loft of curves in one direction is skinned from ([`turns::settle`]).
+    loft: Option<turns::Loft>,
 }
 
-/// [`construct`] with every tangent strength set to 1, then put back: the surface the fold
-/// check compares with ([`check_folds`]).
-fn at_strength_one<'a>(
+/// [`construct`] with the tangent strength of every conditioned curve set to what `strength` says
+/// for it and its own, then put back: every one at 1 is the surface the fold check compares with
+/// ([`check_folds`]), others are the shorter tangents [`turns::settle`] tries.
+fn at_strengths<'a>(
     kernel: &Kernel,
     us: &mut [Track<'a>],
     vs: &mut [Track<'a>],
     network: &Network,
     tol: Tolerances,
+    strength: &dyn Fn(CurveId, f64) -> f64,
 ) -> Step<Made> {
     let mut given = Vec::new();
     for t in us.iter_mut().chain(vs.iter_mut()) {
+        let id = t.id;
         if let Some(c) = t.condition.as_mut() {
             given.push(c.strength);
-            c.strength = 1.0;
+            c.strength = strength(id, c.strength);
         }
     }
     let made = construct(kernel, us, vs, network, tol);
@@ -3422,6 +3472,12 @@ fn construct<'a>(
             sv: v_op_space,
             net: pu,
             checks: folds,
+            loft: Some(turns::Loft {
+                across_v,
+                u_ctrl,
+                der_index,
+                meet: *meet,
+            }),
         });
     };
 
@@ -3700,6 +3756,7 @@ fn construct<'a>(
             sv: v_space,
             net,
             checks: folds,
+            loft: None,
         });
     }
 
@@ -3810,6 +3867,7 @@ fn construct<'a>(
         sv: fv,
         net,
         checks: folds,
+        loft: None,
     })
 }
 
@@ -4593,6 +4651,7 @@ fn end_frame(us: &mut [Track], up: &[Placement], i: usize, x: f64) -> Step<Frame
 
 /// A conditioned end whose tangent strength is above 1, for the fold check on the built
 /// surface ([`check_folds`]).
+#[derive(Clone, Copy, Debug)]
 struct FoldCheck {
     curve: CurveId,
     strength: f64,
@@ -10202,5 +10261,147 @@ mod tests {
         );
         let r = compared_with(Err(Stop::Failed(bad("not the spline space"))), &first).err();
         assert!(matches!(r, Some(Stop::Failed(_))), "{r:?}");
+    }
+
+    /// A flat face square to z along a curve, on the side of it that `outward` points away from:
+    /// `side` 1 leaves it the way of +x, -1 the way of -x.
+    struct FlatBeside(f64);
+    impl CrossFace for FlatBeside {
+        fn frame(&mut self, _: Vec3, tangent: Vec3) -> Option<FaceFrame> {
+            let normal = v(0.0, 0.0, 1.0);
+            let across = tangent.cross(normal);
+            let way = if across.x > 0.0 { self.0 } else { -self.0 };
+            Some(FaceFrame {
+                normal,
+                outward: across * (way / across.length()),
+                form: [0.0; 3],
+            })
+        }
+    }
+
+    /// The bent edge of #37172's tests at height `z`: the cubic Bézier curve of (0, -80), (80, 0),
+    /// (80, 0), (0, 80), which with `t` from its middle is `x = 240 (1/4 - t²)`,
+    /// `y = 80 (2 t³ + 1.5 t)`. In the middle `y' = 120` and `x'' = -480`, so it bends with radius
+    /// `120² / 480 = 30`, its tightest, about (30, 0): towards -x.
+    fn bent_edge<'a>(z: f64, side: f64, g: Continuity, strength: f64) -> NetworkCurve<'a> {
+        let c = NetworkCurve {
+            curve: Box::new(F(move |s: f64| {
+                let t = s - 0.5;
+                v(
+                    240.0 * (0.25 - t * t),
+                    80.0 * (2.0 * t * t * t + 1.5 * t),
+                    z,
+                )
+            })),
+            condition: Some(Condition::new(
+                g,
+                Box::new(FlatBeside(side)) as Box<dyn CrossFace>,
+            )),
+        };
+        strong(c, strength)
+    }
+
+    fn noted(u: Vec<NetworkCurve>) -> (BSplineSurface, Vec<SideNote>) {
+        use crate::surface::surface::assert_valid::NET_FOLD_TESTS;
+        let (s, _, notes) =
+            network_surface_noted(&Kernel::default(), u, vec![], TOL, &NET_FOLD_TESTS)
+                .unwrap()
+                .unwrap();
+        (s, notes)
+    }
+
+    fn net_doubles_back(s: &BSplineSurface) -> bool {
+        use crate::surface::surface::assert_valid::fails_net_fold_test;
+        use crate::surface::surface::Surface as Whole;
+        fails_net_fold_test(&Kernel::default(), &Whole::from(s.clone())).unwrap()
+    }
+
+    /// #37172: two flat sheets 270 mm apart (z = 0 and z = 270) cut along the same bent edge
+    /// ([`bent_edge`]), the first left the way the edge bulges, the second towards the centre it
+    /// bends about. The step between them is square to both, so the natural tangent is 270 mm
+    /// long, straight out.
+    ///
+    /// G1: the surface is cubic across on one span, so the row beside the second edge is the edge
+    /// moved in by 270 / 3 = 90 mm. A curve moved by `d` towards the centre of a bend of radius
+    /// 30 runs at `1 - d / 30` of its speed there: -2, backwards, and forwards again at the ends,
+    /// so the row turns back twice, and Stitch refuses the surface. It runs forward for strengths
+    /// below 30 / 90 = 0.333: of 0.75, 0.5625, 0.4219, 0.3164 the last is the first.
+    ///
+    /// G2: cubic on three spans, knots 1/3 and 2/3: the first row is moved by `270 (1/3) / 3 = 30`
+    /// mm, the second by `270 (1/3 + 2/3) / 3 = 90` mm (the faces are flat, no second derivative),
+    /// as far as G1's row, so the same strength is the first.
+    ///
+    /// The first edge's rows move away from the centre, and are only longer: it keeps strength 1.
+    /// The surface still leaves both sheets in their planes, and with no curvature for G2.
+    #[test]
+    fn a_tangent_too_long_for_the_bend_of_its_side_is_shortened() {
+        let strength = 0.316_406_25;
+        for g in [Continuity::G1, Continuity::G2] {
+            let (s, notes) = noted(vec![
+                bent_edge(0.0, 1.0, g, 1.0),
+                bent_edge(270.0, -1.0, g, 1.0),
+            ]);
+            assert!(!net_doubles_back(&s), "{g:?}");
+            let curve = u_id(1);
+            assert_eq!(notes, vec![SideNote::Eased { curve, strength }], "{g:?}");
+            let s = s.nurb.as_ref().unwrap();
+            let (du, dv) = domain(s);
+            for k in 0..=20 {
+                let u = du[0] + (du[1] - du[0]) * f64::from(k) / 20.0;
+                for w in dv {
+                    let off = normal_off(s, u, w, v(0.0, 0.0, 1.0));
+                    assert!(off < 1e-6, "{g:?}: {off}° at {u}, {w}");
+                    let (_, _, second) = partials_v(s, u, w);
+                    if g == Continuity::G2 {
+                        assert!(second.z.abs() < 1e-6, "{second:?} at {u}, {w}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same sheets with the second tangent's strength chosen by the caller, the double just
+    /// below 1: it is kept, the net turns back as at 1, and the side is named.
+    #[test]
+    fn a_tangent_strength_the_caller_chose_is_kept_where_it_turns_back() {
+        for g in [Continuity::G1, Continuity::G2] {
+            let (s, notes) = noted(vec![
+                bent_edge(0.0, 1.0, g, 1.0),
+                bent_edge(270.0, -1.0, g, 1.0 - f64::EPSILON / 2.0),
+            ]);
+            assert!(net_doubles_back(&s), "{g:?}");
+            assert_eq!(notes, vec![SideNote::TurnsBack { curve: u_id(1) }], "{g:?}");
+        }
+    }
+
+    /// Sides that need no shorter tangent keep theirs: two lines 10 mm apart in one plane, facing
+    /// each other with G1. The tangents are the step, so the net's rows are at y = 0, 10/3, 20/3
+    /// and 10, and there is nothing to say.
+    #[test]
+    fn a_net_that_does_not_turn_back_keeps_its_tangents() {
+        let (s, notes) = noted(vec![plane_edge(0.0, 10.0, 1.0), plane_edge(10.0, 0.0, 1.0)]);
+        assert!(notes.is_empty(), "{notes:?}");
+        let s = s.nurb.as_ref().unwrap();
+        assert_eq!(s.m(), 3, "one cubic span across");
+        for i in 0..=s.n() {
+            for (j, y) in [0.0, 10.0 / 3.0, 20.0 / 3.0, 10.0].into_iter().enumerate() {
+                let c = s.cpt(i, j).unwrap();
+                assert!((c.y - y).abs() < 1e-9 && c.z.abs() < 1e-9, "{c:?}");
+            }
+        }
+    }
+
+    /// A side no length helps: it leaves its plane the way of +y, and the other curve is behind
+    /// it, at (y, z) = (-10, 1). The angle from +y to that step is `180° - atan(1 / 10)` = 174.3°,
+    /// and the turn of the net's columns is that at the least, more at every longer tangent. The
+    /// surface is built as asked, and the side named.
+    #[test]
+    fn a_side_no_tangent_length_cures_is_built_and_named() {
+        let (s, notes) = noted(vec![
+            plane_edge(0.0, 10.0, 1.0),
+            line(v(0.0, -10.0, 1.0), v(10.0, -10.0, 1.0)),
+        ]);
+        assert!(net_doubles_back(&s));
+        assert_eq!(notes, vec![SideNote::TurnsBack { curve: u_id(0) }]);
     }
 }

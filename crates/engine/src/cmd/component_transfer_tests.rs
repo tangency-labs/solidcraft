@@ -1030,6 +1030,72 @@ fn move_features_turns_a_moves_distance_into_a_turned_component() {
     assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]], "the cube is where it was in the world");
 }
 
+/// A revolve about Z moved into a turned component stays the ring it was: its axis was the first
+/// component's Z, not the new one's. A coil's fixed Z is the design's either way.
+#[test]
+fn move_features_keeps_a_revolve_about_a_fixed_axis_where_it_was() {
+    for (command, extra) in [("solid.revolve", json!({})), ("surface.revolve", json!({})), ("solid.coil", json!({"pitch": 15, "revolutions": 2}))] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = extra;
+        for (key, value) in [("sketch", json!("Profile")), ("axis", json!({"type": "world", "axis": "Z"})), ("name", json!("Turn"))] {
+            params[key] = value;
+        }
+        let turn = run(&mut s, command, params)["feature"].as_u64().unwrap();
+        let bounds = |s: &Session| {
+            let state = s.world_state().unwrap();
+            let b = state.bodies.iter().find(|b| b.feature == turn).unwrap().body.exact_bounds().unwrap();
+            [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+        };
+        let before = bounds(&s);
+        let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+        let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+        run(
+            &mut s,
+            "occurrence.move",
+            json!({"occurrence": placed, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}),
+        );
+        run(&mut s, "component.move_features", json!({"features": ["Profile", "Turn"], "component": part}));
+        let after = bounds(&s);
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-4), "{command}: {before:?} -> {after:?}");
+    }
+}
+
+/// A sketch on a face of a body moved with it does not stay where it was in the world, so the
+/// move would shift the ring it makes: it is refused, and the ring stays as it is.
+#[test]
+fn move_features_refuses_to_shift_a_revolve_on_a_moved_face() {
+    for axis in [json!("Y"), json!({"origin": [0, 0, 0], "dir": [0, 1, 0]})] {
+        for angle in ["0 deg", "90 deg"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "name": "Base", "body_name": "Plate"}));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [15, 5, 0]}, "name": "Profile"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [15, 5], "radius": 1}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "Profile", "operation": "new", "name": "Turn"});
+            params["axis"] = axis.clone();
+            let turn = run(&mut s, "solid.revolve", params)["feature"].as_u64().unwrap();
+            let bounds = |s: &Session| {
+                let state = s.world_state().unwrap();
+                let b = state.bodies.iter().find(|b| b.feature == turn).unwrap().body.exact_bounds().unwrap();
+                [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+            };
+            let before = bounds(&s);
+            let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+            let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+            let mut place = json!({"occurrence": placed, "translate": [100, 0, 0], "axis": [0, 0, 1], "capture": true, "move_grounded": true});
+            place["angle"] = json!(angle);
+            run(&mut s, "occurrence.move", place);
+            let moves = json!({"features": ["Base", "Profile", "Turn"], "component": part});
+            let error = s.execute("component.move_features", &moves).unwrap_err().to_string();
+            assert!(error.contains("moving would shift the body"), "{axis} at {angle}: {error}");
+            assert_eq!(before, bounds(&s), "{axis} at {angle}: the ring stays");
+        }
+    }
+}
+
 /// Every body in the world, by name: its component, volume and exact world bounds (rounded to µm).
 fn world_bodies(s: &Session) -> std::collections::BTreeMap<String, (u64, i64, [i64; 6])> {
     let um = |v: f64| (v * 1000.0).round() as i64;
@@ -1725,6 +1791,58 @@ fn a_new_box_in_a_turned_component_is_square_to_the_component() {
         (dx - 10.0).abs() < 1e-6 && (dy - span).abs() < 1e-6 && (dz - span).abs() < 1e-6,
         "world extent {dx} x {dy} x {dz}, expected 10 x {span} x {span}"
     );
+}
+
+/// A new primitive's point is a world point, but in a turned component the rest of it follows the
+/// component: a box's sizes (not at a quarter turn, where they follow the world axes), a wedge's,
+/// and the way a cylinder or cone stands with no `axis`. The reply says so, with the point in the
+/// component's coordinates. A component that is only moved, a primitive with no point given and
+/// one with a world `axis` say nothing.
+#[test]
+fn a_primitive_placed_by_a_world_point_in_a_turned_component_says_how_it_was_read() {
+    let reply = |angle: &str, command: &str, point: &Value| {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [0, 1, 0], "angle": angle, "translate": [100, 0, 30]}));
+        run(&mut s, "component.activate", json!({"component": part["component"]}));
+        let mut p = match command {
+            "solid.box" => json!({"length": 10, "width": 10, "height": 10}),
+            "solid.wedge" => {
+                json!({"length": 10, "width": 10, "height": 10, "top_x_min": 0, "top_x_max": 10, "top_z_min": 0, "top_z_max": 5})
+            }
+            _ => json!({"radius": 5, "height": 10}),
+        };
+        p.as_object_mut().unwrap().extend(point.as_object().unwrap().clone());
+        run(&mut s, command, p)
+    };
+    let at = json!([-20, 0, -5]);
+    // World [-20, 0, -5] less the move is [-120, 0, -35], turned back 30 or 90 degrees about Y.
+    for (angle, command, key, local) in [
+        ("30 deg", "solid.box", "corner", "[-86.423, 0, -90.311]"),
+        ("30 deg", "solid.box", "center", "[-86.423, 0, -90.311]"),
+        ("30 deg", "solid.wedge", "corner", "[-86.423, 0, -90.311]"),
+        ("90 deg", "solid.wedge", "corner", "[35, 0, -120]"),
+        ("30 deg", "solid.cylinder", "base", "[-86.423, 0, -90.311]"),
+        ("90 deg", "solid.cone", "base", "[35, 0, -120]"),
+    ] {
+        let reply = reply(angle, command, &json!({key: at}));
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        let told = format!("`{key}` was read as the world point [-20, 0, -5], which is {local} in the component");
+        assert!(warning.contains(&told), "{command} {angle}: {reply}");
+    }
+    for (angle, command, point) in [
+        ("90 deg", "solid.box", json!({"corner": at})),
+        ("30 deg", "solid.box", json!({})),
+        ("30 deg", "solid.wedge", json!({})),
+        ("30 deg", "solid.cylinder", json!({})),
+        ("30 deg", "solid.cylinder", json!({"base": at, "axis": [0, 0, 1]})),
+        ("0 deg", "solid.box", json!({"corner": at})),
+        ("0 deg", "solid.wedge", json!({"corner": at})),
+        ("0 deg", "solid.cylinder", json!({"base": at})),
+    ] {
+        let reply = reply(angle, command, &point);
+        assert!(reply["warning"].is_null(), "{command} {angle} {point}: {reply}");
+    }
 }
 
 /// Editing a box that was moved into a turned component keeps its turn: lengthening the plate

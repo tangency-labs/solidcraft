@@ -150,6 +150,10 @@ pub fn needs_cjk_font(language: &str) -> bool {
     CJK_LANGUAGES.contains(&language)
 }
 
+fn needs_downloaded_font(language: &str) -> bool {
+    needs_cjk_font(language) || language == "fa"
+}
+
 /// Whether `text` has characters only the CJK fallback draws: kana, CJK ideographs and their
 /// punctuation, and full-width forms. Hangul is left out: it needs the Korean face, not the
 /// Japanese one this check asks for.
@@ -214,7 +218,10 @@ fn shape_has_text(shape: &egui::Shape, test: &mut dyn FnMut(&str) -> bool) -> bo
 /// web: the shell does the fetch when [`CjkFontLoader::tick`] asks for it.
 #[derive(Debug, Default)]
 pub struct CjkFontLoader {
-    status: CjkFontStatus,
+    states: std::collections::BTreeMap<&'static str, CjkFontStatus>,
+    /// A cached language may become active during a fetch; it must not release this request.
+    in_flight: Option<&'static str>,
+    last_font: Option<&'static str>,
     /// The saved language while this session falls back to English after a failed load.
     saved_language: Option<String>,
 }
@@ -230,69 +237,85 @@ pub enum CjkFontStatus {
 
 impl CjkFontLoader {
     pub fn status(&self) -> CjkFontStatus {
-        self.status
+        self.in_flight.or(self.last_font).and_then(|kind| self.states.get(kind)).copied().unwrap_or_default()
+    }
+
+    fn start(&mut self, kind: &'static str) {
+        self.in_flight = Some(kind);
+        self.last_font = Some(kind);
+        self.states.insert(kind, CjkFontStatus::Loading);
     }
 
     /// Called every frame with the live language (a `system` preference resolves to its catalog
     /// via [`solidcraft_ui_text::effective_language`]). `ready` is true when the shell already has the
     /// on-demand face that language needs. Returns true when a fetch should start now. After a
-    /// failed load a CJK language falls back to English for this session; the saved preference is
-    /// kept (see [`Self::persisted_language`]). Switching to another CJK language that still needs
+    /// failed load a script language falls back to English for this session; the saved preference is
+    /// kept (see [`Self::persisted_language`]). Switching to another script language that still needs
     /// a face starts another fetch (#8894).
     pub fn tick(&mut self, language: &mut String, ready: bool) -> bool {
+        let kind = solidcraft_ui_text::effective_language(language);
         if self.saved_language.is_some() && language != "en" {
-            // The user picked a language themselves since the fallback: that is the preference now.
+            // The user picked a language themselves since the fallback: retry its failed face.
             self.saved_language = None;
-            if self.status == CjkFontStatus::Failed {
-                self.status = CjkFontStatus::Unloaded;
+            if self.states.get(kind) == Some(&CjkFontStatus::Failed) {
+                self.states.remove(kind);
             }
         }
-        if !needs_cjk_font(solidcraft_ui_text::effective_language(language)) {
+        if !needs_downloaded_font(kind) {
             return false;
         }
         if ready {
-            self.status = CjkFontStatus::Installed;
+            self.states.insert(kind, CjkFontStatus::Installed);
+            self.last_font = Some(kind);
             return false;
         }
-        match self.status {
-            CjkFontStatus::Unloaded | CjkFontStatus::Installed => {
-                self.status = CjkFontStatus::Loading;
-                true
-            }
-            CjkFontStatus::Failed => {
-                self.fall_back(language);
-                false
-            }
-            CjkFontStatus::Loading => false,
+        if self.in_flight.is_some() {
+            return false;
         }
+        if self.states.get(kind) == Some(&CjkFontStatus::Failed) {
+            self.fall_back(language);
+            return false;
+        }
+        self.start(kind);
+        true
     }
 
     /// CJK text is on screen (whatever the UI language). Returns true when the Japanese font fetch
     /// should start now: once, and never again after a failed load (the UI language stays as it is).
     pub fn text_needs_font(&mut self) -> bool {
-        if self.status == CjkFontStatus::Unloaded {
-            self.status = CjkFontStatus::Loading;
+        if self.watching_text() {
+            self.start("ja");
             true
         } else {
             false
         }
     }
 
-    /// Whether the session still watches painted text for CJK characters.
+    /// Watch for CJK text until a CJK face is installed or Japanese has already been requested.
+    /// Persian's Arabic-script face does not settle this watch.
     pub fn watching_text(&self) -> bool {
-        self.status == CjkFontStatus::Unloaded
+        self.in_flight.is_none()
+            && !self.states.contains_key("ja")
+            && !CJK_LANGUAGES.iter().any(|kind| self.states.get(kind) == Some(&CjkFontStatus::Installed))
     }
 
-    /// Record the outcome of the fetch and install. A `system` preference resolves to its
-    /// catalog first ([`Self::tick`]).
+    /// Record the outcome of the only in-flight fetch. Hosts with tagged completions use
+    /// [`Self::finished_for`] to reject a late or mismatched result.
     pub fn finished(&mut self, installed: bool, language: &mut String) {
-        if installed {
-            self.status = CjkFontStatus::Installed;
-        } else {
-            self.status = CjkFontStatus::Failed;
-            if needs_cjk_font(solidcraft_ui_text::effective_language(language)) {
-                self.fall_back(language);
-            }
+        if let Some(kind) = self.in_flight {
+            self.finished_for(kind, installed, language);
+        }
+    }
+
+    /// Settle this request only. A failed face changes the session's language only while that
+    /// face is still required; a newer language choice is preserved.
+    pub fn finished_for(&mut self, kind: &str, installed: bool, language: &mut String) {
+        let Some(requested) = self.in_flight.filter(|requested| *requested == kind) else { return };
+        self.in_flight = None;
+        self.last_font = Some(requested);
+        self.states.insert(requested, if installed { CjkFontStatus::Installed } else { CjkFontStatus::Failed });
+        if !installed && solidcraft_ui_text::effective_language(language) == requested {
+            self.fall_back(language);
         }
     }
 
@@ -314,7 +337,7 @@ impl CjkFontLoader {
 /// different height (Meiryo ≈ 2.0 em, Microsoft YaHei ≈ 1.4 em) sit at different heights
 /// inside one word. One face for the whole word keeps them on one baseline.
 /// Thai, Hebrew, Arabic and Georgian come last whatever the language: no other face draws them. Arabic
-/// goes first for `ar` instead: a CJK font such as Arial Unicode also has Arabic letters, without
+/// goes first for `ar` and `fa` instead: a CJK font such as Arial Unicode also has Arabic letters, without
 /// the shaping data that joins them.
 /// Japanese goes before Chinese for the other languages, until a window shows Chinese text (the
 /// host moves the two then).
@@ -342,7 +365,7 @@ pub fn fallback_order(language: &str) -> [&'static str; 9] {
             LAO_FALLBACK,
             DEVANAGARI_FALLBACK,
         ],
-        "ar" => [
+        "ar" | "fa" => [
             ARABIC_FALLBACK,
             CJK_FALLBACK,
             CHINESE_FALLBACK,
@@ -471,6 +494,38 @@ mod tests {
         let bound = with_weight_families(fonts);
         assert_eq!(bound.families[&semibold(1.0).family], ["host-semibold"]);
         assert_eq!(bound.families[&medium(1.0).family], bound.families[&egui::FontFamily::Proportional]);
+    }
+
+    #[test]
+    fn persian_web_font_is_loaded_once_and_failure_preserves_the_saved_choice() {
+        crate::test_support::install_catalog();
+        let mut loader = CjkFontLoader::default();
+        let mut language = "fa".to_owned();
+        assert!(loader.tick(&mut language, false));
+        assert!(!loader.tick(&mut language, false), "one fetch stays in flight");
+        loader.finished(false, &mut language);
+        assert_eq!(language, "en");
+        assert_eq!(loader.persisted_language(&language), "fa");
+        language = "fa".to_owned();
+        assert!(loader.tick(&mut language, false), "choosing Persian again retries");
+        loader.finished(true, &mut language);
+        assert!(!loader.tick(&mut language, true));
+        assert_eq!(language, "fa");
+        assert_eq!(loader.status(), CjkFontStatus::Installed);
+    }
+
+    #[test]
+    fn installed_cjk_faces_stop_text_downloads_but_persian_does_not() {
+        crate::test_support::install_catalog();
+        for kind in ["zh", "zh-TW", "ko", "fa"] {
+            let mut loader = CjkFontLoader::default();
+            let mut language = kind.to_owned();
+            assert!(loader.tick(&mut language, false), "{kind}");
+            loader.finished_for(kind, true, &mut language);
+            assert_eq!(loader.watching_text(), kind == "fa", "{kind}");
+            assert_eq!(loader.text_needs_font(), kind == "fa", "{kind}");
+            assert!(!loader.text_needs_font(), "no repeated Japanese request for {kind}");
+        }
     }
 
     #[test]

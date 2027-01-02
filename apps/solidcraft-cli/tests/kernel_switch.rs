@@ -47,7 +47,7 @@ fn a_design_rebuilds_on_the_kernel_switched_to_and_back_on_solidcore() {
     let _back = OnSolidcore::hold();
     asked::offer(vec![Arc::new(Elsewhere)]);
     assert!(held_kernel::offered().contains(&"elsewhere"));
-    let mut s = solidcraft_engine_app::session();
+    let mut s = crate::cli_support::session();
     s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     let faces = |s: &solidcraft_engine::Session| s.model.state().body("Plate").map(|b| b.body.face_count());
     assert_eq!(faces(&s), Some(6));
@@ -81,7 +81,7 @@ fn a_design_rebuilds_on_the_kernel_switched_to_and_back_on_solidcore() {
 fn a_design_rebuilt_on_the_loopback_is_its_and_back_on_solidcore_is_solidcores() {
     let _back = OnSolidcore::hold();
     asked::offer(vec![Arc::new(solidcraft_engine::kernel::loopback::LoopbackKernel)]);
-    let mut s = solidcraft_engine_app::session();
+    let mut s = crate::cli_support::session();
     s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     let held_by = |s: &solidcraft_engine::Session| s.model.state().body("Plate").and_then(|b| b.body.held_body().map(|h| h.backend().0));
     assert_eq!(held_by(&s), None);
@@ -101,11 +101,11 @@ fn a_design_saved_on_solidcore_is_built_again_when_opened_on_another_kernel() {
     let _back = OnSolidcore::hold();
     asked::offer(vec![Arc::new(Elsewhere)]);
     let path = std::env::temp_dir().join(format!("solidcraft-kernel-switch-{}.{}", std::process::id(), solidcraft_engine::io::DESIGN_EXT));
-    let mut s = solidcraft_engine_app::session();
+    let mut s = crate::cli_support::session();
     s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
     s.execute("file.save", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
     let open = || {
-        let mut t = solidcraft_engine_app::session();
+        let mut t = crate::cli_support::session();
         t.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(t.model.state().body("Plate").map(|b| b.body.face_count()), Some(6));
     };

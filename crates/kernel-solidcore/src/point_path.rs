@@ -234,7 +234,8 @@ const MAX_SPLINE_SPANS: usize = 1 << 14;
 /// intersection curve, which the record holds only as its surfaces and a leader near it, is
 /// refused.
 pub fn edge_path(body: &Body, edge: usize) -> Result<Vec<PathSeg>> {
-    let record = crate::native::brep_record(body)?;
+    crate::native::refuse_mesh(body)?;
+    let record = body.try_record()?;
     let e = record.edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("the body has no edge {edge}")))?;
     curve_path(e.parameters(), e.interval)
 }
@@ -288,6 +289,33 @@ pub fn projection_folds(curve: &brep::Curve, interval: [f64; 2], direction: Vec3
     let [a, b] = interval;
     eval.folds_along([a.min(b), a.max(b)], direction)
         .ok_or_else(|| KernelError::Invalid("projected curve: where it turns behind the face could not be found".into()))
+}
+
+/// A curve [`project_onto_face_with_turns`] made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turning {
+    pub curve: brep::Curve,
+    pub interval: [f64; 2],
+    /// The parameters inside `interval`, ascending, where the curve, seen along the projection,
+    /// turns back on itself: where it crosses the outline of the face's surface seen that way, from
+    /// the side the projection meets first to the side behind, or back.
+    pub turns: Vec<f64>,
+}
+
+/// [`project_onto_face`], each curve with its turns. They are told on the curve that was
+/// projected as well as on the fitted projection, which need not turn back exactly anywhere
+/// (solidcore's `sweep::past_face::turns`).
+pub fn project_onto_face_with_turns(
+    body: &Body,
+    face_at: Vec3,
+    plane: &Plane,
+    segs: &[solidcore_record::Seg2],
+    direction: Vec3,
+) -> Result<Vec<Turning>> {
+    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || segs.is_empty() || segs.len() > 4096 {
+        return Err(KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into()));
+    }
+    crate::smlib_sweeps::project_onto_face_with_turns(body, face_at, plane, segs, direction)
 }
 
 /// Whether `body` hides the middle of `piece` (a curve [`project_past_face`] made on face `face`)

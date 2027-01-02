@@ -872,6 +872,65 @@ fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
     }
 }
 
+/// Keep part between sections (#36116): the toggle shows the two section steppers, the command
+/// gets the 0-based pair, and an edit brings the pair back into the dialog and keeps it.
+#[test]
+fn a_surface_loft_kept_between_two_sections_keeps_them_through_an_edit() {
+    let mut h = Harness::new();
+    let mut circles = Vec::new();
+    for (name, z, r) in [("Base", 0, 10), ("Mid", 20, 14), ("Top", 40, 10)] {
+        h.app.run("sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": r})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        circles.push(h.app.session.doc.find_feature(name).unwrap().id);
+    }
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("From section").is_none());
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = circles.iter().map(|&sketch| Sel::Profile { sketch, index: 0 }).collect();
+    h.step(&json!({"widget":"Keep part between sections"})).unwrap();
+    h.frames(3);
+    assert!(h.widget("From section").is_some() && h.widget("To section").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Surface(Surf::Loft { keep_between, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(*keep_between, Some([0, 1]), "the toggle starts on the first two sections");
+    *keep_between = Some([1, 2]);
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let kept = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::SurfaceLoft { keep_between, .. } => *keep_between,
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(kept(&h), Some([1, 2]));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert!(h.widget("From section").is_some());
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { keep_between: Some([1, 2]), .. })), "{:?}", d.kind);
+    ok(&mut h);
+    assert_eq!(kept(&h), Some([1, 2]));
+    // A loft along a centerline is not cut at its sections: no rows while the rail type says one.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    for (centerline, shown) in [(1, false), (0, true)] {
+        let Kind::Surface(Surf::Loft { rail_type, .. }) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a surface loft") };
+        *rail_type = centerline;
+        h.frames(3);
+        assert_eq!(h.widget("Keep part between sections").is_some(), shown);
+        assert_eq!(h.widget("From section").is_some(), shown);
+    }
+    ok(&mut h);
+    assert_eq!(kept(&h), Some([1, 2]));
+    // Turning it off in an edit gives the whole loft back.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    h.step(&json!({"widget":"Keep part between sections"})).unwrap();
+    h.frames(3);
+    ok(&mut h);
+    assert_eq!(kept(&h), None);
+}
+
 /// A loft with a section on a flat 3D sketch loop (#32026) opens no Loft dialog, which would
 /// drop the section: the status line says so and names what edits it, and the design is as it
 /// was.
@@ -1283,5 +1342,26 @@ fn an_older_loft_moves_onto_its_rails_only_when_its_edit_changes_them_and_says_s
         assert_eq!(said, swap, "{:?}", h.app.status);
         let now = area(&mut h);
         assert!((now - want).abs() < 1e-6 * want, "swapped {swap}: {now}, wanted {want}");
+    }
+}
+
+/// #36983: every pick of the Surface Loft dialog says on hover what it expects, the rail rows it
+/// adds included; a Loft's and a sweep's rails, which follow other rules, have their own text.
+#[test]
+fn the_surface_loft_dialogs_picks_explain_themselves_on_hover() {
+    let mut h = Harness::new();
+    setup(&mut h);
+    let tips = |h: &Harness| -> Vec<Option<&'static str>> { h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.tip).collect() };
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    let (sections, rail) = (Some("ui.surface_loft_sections_tip"), Some("ui.surface_loft_rail_tip"));
+    assert_eq!(tips(&h), [sections, rail, rail]);
+    pick_rail(&mut h, 2);
+    assert_eq!(tips(&h), [sections, rail, rail, rail], "a row added for a third rail");
+    for (command, tip) in [("solid.loft", "ui.loft_rail_tip"), ("solid.sweep", "ui.sweep_rail_tip"), ("surface.sweep", "ui.sweep_rail_tip")] {
+        h.step(&json!({"call":"ui.start","params":{"command":command}})).unwrap();
+        h.frames(3);
+        let rails: Vec<_> = h.app.dialog.as_ref().unwrap().inputs.iter().filter(|i| i.label.contains("Rail")).map(|i| i.tip).collect();
+        assert_eq!(rails, [Some(tip), Some(tip)], "{command}");
     }
 }

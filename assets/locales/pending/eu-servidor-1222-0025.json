@@ -1,0 +1,25 @@
+{
+  "eu": {
+    "Relief": "Arintzea",
+    "Solder mask": "Soldadura-maskara",
+    "nav.level_key.help": "Eduki sakatuta tekla hau orbitatzen duzun bitartean ikuspegia horizontal mantentzeko. Alboetara mugitzean, eredua ardatz bertikalaren inguruan biratzen da. Gora eta behera mugitzean, oraindik goitik pasatzen da. Askatu tekla berriro askatasunez orbitatzeko. Tekla hau ezin da zure saguaren ezarpenek edo lasterbide batek dagoeneko erabiltzen dutena izan, ez eta «sakatuta edukitzean» beste tekla baten berdina ere.",
+    "nav.level_key.label": "Mantendu horizontal sakatuta edukitzean",
+    "nav.level_key.press": "Sakatu tekla bat…",
+    "nav.level_key.taken_holding": "{key} tekla dagoeneko «{setting}» ezarpenak erabiltzen du.",
+    "nav.level_key.taken_mouse": "{key} tekla dagoeneko zure saguaren ezarpenek erabiltzen dute honetarako: {action}.",
+    "nav.level_key.taken_shortcut": "{key} dagoeneko honen lasterbidea da: {command}.",
+    "nav.level_key.unusable": "{key} ezin da hemen erabili, SolidCraft-ek berak erabiltzen duelako. Sakatu beste tekla bat.",
+    "plugin_install.entry_details": "Xehetasunak",
+    "sketch.hint.project_to_surface": "Proiektatu gainazalera: egin klik beste bozeto batzuetako kurbetan, eta gero proiektatzeko aurpegian",
+    "sketch.hint.project_to_surface.curves_first": "Proiektatu gainazalera: egin klik lehenengo beste bozeto batzuetako kurbetan, eta gero aurpegian",
+    "sketch.hint.project_to_surface.face": "Proiektatu gainazalera: {count} kurba hautatu dira. Egin klik proiektatzeko aurpegian, edo kurba gehiagotan (egin klik hautatutako kurba batean kentzeko)",
+    "sketch.hint.project_to_surface.left_out": "{landed} kurba proiektatu dira; {count} kurbak ez dute aurpegira iristen eta kanpoan utzi dira: {curves}",
+    "ui.agent_tool.capture_views": "Kapturatu hainbat ikuspegi estandar",
+    "ui.agent_tool.conjure_mode": "Aldatu Conjure modura",
+    "ui.agent_tool.cross_section": "Aztertu sekzio-ikuspegi bat",
+    "ui.agent_tool.finalize_part": "Baliozkotu eta esportatu amaitutako pieza bat",
+    "ui.pattern_faces_tip": "Hautatu hutsarte, zulo edo irtengune baten aurpegiak: kopia bakoitza bere gorputzetik mozten da edo harekin elkartzen da.",
+    "ui.trim_face_normal": "Proiektatu gainazalaren normalaren norabidean",
+    "ui.trim_face_normal_tip": "Markatuta: bozetoaren kurbak gainazalera proiektatzen dira, puntu bakoitzean gainazalaren normalaren norabidean. Markatu gabe: bozetoaren normalaren norabidean"
+  }
+}

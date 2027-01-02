@@ -41,6 +41,18 @@ pub struct BodyDistance {
     pub exact: bool,
 }
 
+/// A bounded minimum distance between two solid bodies in their placements.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum BodyGap {
+    /// The gap is beyond the requested cutoff.
+    Apart,
+    /// Distance, its absolute error bound, and witness points on or in the two solids.
+    Within { distance: f64, error: f64, at: [Vec3; 2] },
+    /// The search did not decide the gap within its work allowance.
+    WorkLimit,
+}
+
 /// What a search for the deepest penetration of two bodies found.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]

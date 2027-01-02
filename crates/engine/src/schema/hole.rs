@@ -177,9 +177,14 @@ pub struct HoleParams {
     /// face, that body; else the bodies at `position` (the shown ones while some are hidden).
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically drilled alongside
+    /// `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// The body the position was picked on: the point is read in that body's frame (a moved
     /// component's). With no `targets` or `participants` it is the only body drilled; when either
-    /// is given it must be among them (or `["*"]`). A name that no body has is refused.
+    /// is given it must be among them (or `["*"]`). `target_features` count like `targets`: the
+    /// bodies they make are among those named. A name that no body has is refused.
     #[serde(default)]
     pub body: Option<String>,
     /// Sketch points: a point inside a body starts its hole at the body's surface whatever plane

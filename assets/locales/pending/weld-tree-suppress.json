@@ -28,5 +28,10 @@
     "cmd.weld.suppress": "抑制焊缝",
     "cmd.weld.symbol.delete": "删除焊接符号",
     "ui.weld.add_symbol": "添加符号"
+  },
+  "de": {
+    "cmd.weld.suppress": "Schweißnaht unterdrücken",
+    "cmd.weld.symbol.delete": "Schweißsymbol löschen",
+    "ui.weld.add_symbol": "Symbol hinzufügen"
   }
 }

@@ -3648,7 +3648,7 @@
   "prefs.browser_hover_shows_origin": "Показывать элемент «Начало координат» под указателем в браузере",
   "prefs.browser_hover_shows_origin_help": "При наведении на плоскость, ось или точку начала координат в браузере она показывается в виде, даже если скрыта. Выкл.: подсвечивается только уже показанная плоскость начала координат.",
   "prefs.browser_reveal_on_hover": "Появляется при наведении",
-  "prefs.browser_scroll_wheel": "Колесо прокрутки в веб-браузере",
+  "prefs.browser_scroll_wheel": "Колесо прокрутки",
   "prefs.browser_scroll_wheel.always_pan": "Всегда сдвигать вид",
   "prefs.browser_scroll_wheel.always_zoom": "Всегда менять масштаб",
   "prefs.browser_scroll_wheel.automatic": "Автоматически",

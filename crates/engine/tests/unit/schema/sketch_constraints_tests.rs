@@ -3,8 +3,8 @@ use solidcraft_derive::json;
 
 use super::{
     AutoConstrainDatumParams, AutoConstrainParams, AutoConstrainResult, ConstrainerParams, ConstrainerResult, ConstraintAdded, CurvatureParams,
-    FinishAutoConstrainParams, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, SnapParams, SnapResult, ToggleDiameterParams,
-    ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
+    FinishAutoConstrainParams, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, SnapParams, SnapResult, SnapStep, SnapStepParams,
+    ToggleDiameterParams, ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -426,4 +426,24 @@ fn replies_match_the_output_schema() {
     s.param_check = ParamCheck::Strict;
     let e = s.execute("sketch.snap", &json!({"at": [1, 1], "radious": 2})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("`radious`") && e.contains("`radius`"), "{e}");
+}
+
+/// Stepping the drawing snap is the window's to do: the engine says which way, in a sketch only,
+/// and leaves the design and its undo as they were.
+#[test]
+fn next_and_previous_snap_echo_their_step_without_editing_the_design() {
+    assert_keys(input_schema_for::<SnapStepParams>(), &[]);
+    let schema = output_schema_for::<SnapStep>();
+    let schema = schema.as_value();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    assert!(s.execute("sketch.snap.next", &json!({})).is_err(), "no sketch is open");
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("{e}"));
+    let (before, undo) = (s.doc.to_json(), s.undo.len());
+    for (id, step) in [("sketch.snap.next", 1), ("sketch.snap.previous", -1)] {
+        let r = s.execute(id, &json!({})).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(r, json!({"step": step}), "{id}");
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert!(s.execute(id, &json!({"step": 2})).is_err(), "{id} takes no parameters (strict check)");
+    }
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "nothing in the design changes");
 }

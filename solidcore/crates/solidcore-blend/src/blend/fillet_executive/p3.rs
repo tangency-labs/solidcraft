@@ -3783,6 +3783,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 && !concave
                 && !round_into_material)
         {
+            if !self.classify_only && concave_crash {
+                // Overlapping bands on a shared face take precedence over splitting a
+                // concave crash first: otherwise a boss on a low step's wall lets
+                // `overflow_first` bypass `BandsOverlap` and build the concave foot before
+                // the convex top edge.
+                self.refuse_overlapping_bands(k, access)?;
+            }
             self.overflow_edges = overflowing;
             self.overflow_end_pairs = overflow_end_pairs;
             // The fork's (tangency-labs/smlib@9ba2b12): two blends mitred at a face's

@@ -1,0 +1,1 @@
+exchange: Convert Mesh's Reconstruct puts the edge between a ball and a ring, which meet in two circles, on the one the mesh has it on, not always on the smaller (#35873)

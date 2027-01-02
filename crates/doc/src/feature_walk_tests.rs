@@ -190,8 +190,9 @@ fn a_face_picks_body_is_remapped_with_the_body() {
             body: body.map(|b| crate::BodyName(b.into())),
         })
     };
-    let mut kind =
-        FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a: face(Some("Body1 (1)")), b: face(None), old_frame: false } };
+    let mut kind = FeatureKind::ConstructionPlane {
+        plane: crate::PlaneRef::Midplane { a: face(Some("Body1 (1)")), b: face(None), old_frame: false, other_bisector: false },
+    };
     kind.remap_bodies(&BTreeMap::from([("Body1 (1)".into(), "Body1 (2)".into()), ("Other".into(), "Other (1)".into())]));
     let FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a, b, .. } } = &kind else { panic!("a midplane") };
     assert!(matches!(&**a, GeoRef::Face { body: Some(on), .. } if *on == "Body1 (2)"), "{a:?}");

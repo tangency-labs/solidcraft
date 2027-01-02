@@ -216,6 +216,28 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
+/// [`stitch`], the faces numbered by the `rank` of the body each came from
+/// ([`adapter::surfaces::stitch_ranked`]).
+///
+/// # Errors
+/// [`stitch`]'s.
+pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_ranked(bodies, tol, rank))
+}
+
+/// The body each face of `bodies` sewn as [`stitch`] sews them comes from, in face order
+/// ([`adapter::surfaces::stitch_order`]).
+///
+/// # Errors
+/// The kernel's refusal (no bodies, or ones it cannot sew).
+pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_order(bodies, tol))
+}
+
 /// Sew for the explicit Sew command at its requested gap limit.
 ///
 /// # Errors
@@ -286,6 +308,15 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &adapter::E
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Vec<crate::ExtendNote>)> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     adapter::extend_surface_noted(body, at, opts)
+}
+
+/// Where the sheet `out`, extended from `body`, now runs through another of its own faces
+/// ([`adapter::extension_crossings`]): a point for each pair of faces that did not cross before.
+///
+/// # Errors
+/// The work was stopped.
+pub fn extension_crossings(body: &Body, out: &Body) -> Result<Vec<Vec3>> {
+    adapter::extension_crossings(body, out)
 }
 
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the

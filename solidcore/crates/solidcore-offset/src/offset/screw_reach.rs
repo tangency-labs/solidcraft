@@ -6,6 +6,7 @@ mod radial_end;
 mod round_end;
 pub(in crate::offset) use round_end::cap_contact;
 pub(super) mod rounded_seam;
+pub(super) mod thread_core;
 mod thread_extent;
 
 use crate::error::{Result, SolidError};
@@ -419,6 +420,65 @@ impl CylinderWindow {
     }
 }
 
+/// The periodic band of two screw `walls` between the moving lands `radii`: each wall is its
+/// source line with its normal distance before and after the move. `away` is the radial
+/// reference direction and the enclosure of its unit vector. The winding is the integer turn
+/// that puts the second wall above the first at the inner land.
+///
+/// # Errors
+/// A singular section, or an inner land the walls are not proved to meet once.
+fn section_band(
+    k: &Kernel,
+    motion: &ScrewMotion,
+    walls: [([Vec3; 2], f64, f64); 2],
+    radii: [Affine; 2],
+    (radial, away): (Vec3, Box3),
+) -> Result<Band> {
+    let origin = motion.origin();
+    let flanks = walls.map(|([a, b], d0, d1)| -> Result<Flank> {
+        Ok(Flank {
+            section: ScrewOffsetSection::new(a, b, motion, d1)?,
+            radius: Affine {
+                origin: dot(
+                    subtract(boxed(a.to_array()), boxed(origin.to_array())),
+                    away,
+                ),
+                rate: dot(subtract(boxed(b.to_array()), boxed(a.to_array())), away),
+            },
+            distance: Affine {
+                origin: Ivl::from(d0),
+                rate: Ivl::from(d1) - Ivl::from(d0),
+            },
+            radial,
+            cancel: k.cancel_token().cloned(),
+        })
+    });
+    let [a, b] = flanks;
+    let mut band = Band {
+        flanks: [a?, b?],
+        radii,
+        pitch: motion.pitch().abs(),
+        winding: 0,
+        cancel: k.cancel_token().cloned(),
+    };
+    let family = Ivl::new(0.0, 1.0);
+    let pad = band.displacement();
+    let [lower, _] = radii;
+    let [a, b] = &band.flanks;
+    let x = a.domain(radii, family, pad)?;
+    let y = b.domain(radii, family, pad)?;
+    let ga = a.inverse(x, lower, Ivl::from(0.0))?.height;
+    let gb = b.inverse(y, lower, Ivl::from(0.0))?.height;
+    // This chooses an integer chart only; the complete interval ordering of the
+    // band proves that the chosen translate is the neighboring periodic branch.
+    let winding = -((gb - ga).mid() / band.pitch).floor();
+    if !winding.is_finite() || winding.abs() > 12_000.0 {
+        return Err(bad("thread neighbor winding exceeds its budget"));
+    }
+    band.winding = winding as i64;
+    Ok(band)
+}
+
 /// A common periodic thread operation supplies its geometric reach, rather than
 /// interpreting the body's bounding sphere as a displacement. The class consists
 /// of two retained affine screw sections, their cylindrical lands, and
@@ -696,50 +756,9 @@ pub fn thread_extension_reach(
             outside_faces.push(id);
         }
     }
-    let flanks = [first, second].map(|wall| -> Result<Flank> {
-        let ([a, b], _, d0) = wall.2;
-        let d1 = wall.3 .2;
-        Ok(Flank {
-            section: ScrewOffsetSection::new(a, b, motion, d1)?,
-            radius: Affine {
-                origin: dot(
-                    subtract(boxed(a.to_array()), boxed(origin.to_array())),
-                    transverse[0],
-                ),
-                rate: dot(
-                    subtract(boxed(b.to_array()), boxed(a.to_array())),
-                    transverse[0],
-                ),
-            },
-            distance: Affine {
-                origin: Ivl::from(d0),
-                rate: Ivl::from(d1) - Ivl::from(d0),
-            },
-            radial,
-            cancel: k.cancel_token().cloned(),
-        })
-    });
-    let [a, b] = flanks;
-    let mut band = Band {
-        flanks: [a?, b?],
-        radii,
-        pitch: motion.pitch().abs(),
-        winding: 0,
-        cancel: k.cancel_token().cloned(),
-    };
+    let walls = [first, second].map(|wall| (wall.2 .0, wall.2 .2, wall.3 .2));
+    let band = section_band(k, motion, walls, radii, (radial, transverse[0]))?;
     let pad = band.displacement();
-    let [a, b] = &band.flanks;
-    let x = a.domain(radii, family, pad)?;
-    let y = b.domain(radii, family, pad)?;
-    let ga = a.inverse(x, lower, Ivl::from(0.0))?.height;
-    let gb = b.inverse(y, lower, Ivl::from(0.0))?.height;
-    // This chooses an integer chart only; the complete interval ordering below
-    // proves that the chosen translate is the neighboring periodic branch.
-    let winding = -((gb - ga).mid() / band.pitch).floor();
-    if !winding.is_finite() || winding.abs() > 12_000.0 {
-        return Err(bad("thread neighbor winding exceeds its budget"));
-    }
-    band.winding = winding as i64;
     let radius_max = outside
         .iter()
         .filter(|(id, _)| !outside_faces.contains(id))

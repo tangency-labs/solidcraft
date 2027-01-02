@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/boss-on-cut-corner-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: two blocks with a boss on a corner that a chamfer and a round cut away, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

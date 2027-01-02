@@ -163,6 +163,32 @@ fn a_variable_round_on_an_arc_saved_by_0_67_1_says_it_came_out_differently() {
     assert!((volume(&mut opened) - now).abs() < 1e-9, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
+/// #29648: `cone-rim-variable-round-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a cone 50 high
+/// from radius 25 to 10, its top rim rounded 0.14, growing to 0.28 half way round and back. 0.69.0
+/// refused that round and saved the cone without it, `pi h (R² + R r + r²) / 3`.
+///
+/// The round takes something off, but reaches less than 1 down: its setback along the side is
+/// `0.28 cot(a / 2)`, under 0.38, with `tan a = 50 / 15`. So the rounded cone holds more than the
+/// lowest 49 of it, whose top radius is 10.3.
+///
+/// The design opens as saved, the note says Cone came out differently, and Undo shows the round.
+#[test]
+fn a_small_variable_round_on_a_cones_rim_refused_by_0_69_0_builds_when_opened() {
+    let frustum = |height: f64, top: f64| PI * height / 3.0 * (25.0 * 25.0 + 25.0 * top + top * top);
+    let (saved, lower) = (frustum(50.0, 10.0), frustum(49.0, 10.3));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cone-rim-variable-round-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Cone came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = volume(&mut s);
+    assert!(rebuilt > lower && rebuilt < saved - 1e-3, "rebuilt: {rebuilt}, between {lower} and {saved}");
+}
+
 /// #38536: `fillet-spline-end-knot-too-many-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 40 x 20
 /// x 10 box P with one 40 mm top edge rounded by a spline radius: control radii 3, 2, 2, 1 on the
 /// knots 0 0 0 1 1 1, so degree 1, which needs each end knot twice. With three of each, the 3 and

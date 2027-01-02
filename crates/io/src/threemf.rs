@@ -1084,7 +1084,8 @@ struct Object {
 #[derive(Default)]
 struct Model {
     objects: BTreeMap<u32, Object>,
-    materials: HashMap<u32, Vec<Option<[f32; 3]>>>,
+    /// Each base material's colour and alpha, as bytes.
+    materials: HashMap<u32, Vec<Option<[u8; 4]>>>,
     build: Vec<Ref>,
     /// The slice stacks of the slice extension, which are not read: their `vertex` elements are
     /// 2D points of a layer, not the vertices of a mesh.
@@ -1107,10 +1108,20 @@ impl Package {
     }
 }
 
-/// A `displaycolor` (`#RRGGBB` or `#RRGGBBAA`, sRGB) as 0–1 fractions; its alpha isn't read.
+/// A `displaycolor` (`#RRGGBB` or `#RRGGBBAA`, sRGB) as bytes, opaque without an alpha.
+fn rgba(s: &str) -> Option<[u8; 4]> {
+    let ([r, g, b], a) = solidcraft_color::hex::parse(s.trim())?;
+    Some([r, g, b, a.unwrap_or(u8::MAX)])
+}
+
+/// A colour channel byte as a 0–1 fraction.
+fn fraction(v: u8) -> f32 {
+    f32::from(v) / 255.0
+}
+
+#[cfg(test)]
 fn color(s: &str) -> Option<[f32; 3]> {
-    let (rgb, _) = solidcraft_color::hex::parse(s.trim())?;
-    Some(rgb.map(|v| f32::from(v) / 255.0))
+    rgba(s).map(|[r, g, b, _]| [r, g, b].map(fraction))
 }
 
 fn unit_mm(u: &str) -> Option<f64> {
@@ -1220,7 +1231,7 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
             b"base" => {
                 if let Some(g) = cur_mat.and_then(|g| m.materials.get_mut(&g)) {
                     let a = attrs(e);
-                    g.push(a.get("displaycolor").and_then(|c| color(c)));
+                    g.push(a.get("displaycolor").and_then(|c| rgba(c)));
                 }
             }
             b"object" => {
@@ -1439,8 +1450,11 @@ fn flatten<'a>(
         }
         out.triangles.push(if flip { [q[0], q[2], q[1]] } else { q });
     }
-    if out.color.is_none() {
-        out.color = o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten()));
+    if out.color.is_none()
+        && let Some([r, g, b, a]) = o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten()))
+    {
+        out.color = Some([r, g, b].map(fraction));
+        out.transparency = 1.0 - fraction(a);
     }
     stack.push((part, id));
     for c in &o.components {
@@ -1765,6 +1779,19 @@ pub(crate) mod tests {
         assert!(model.contains("displaycolor=\"#2040BF80\""), "{model}");
         assert!(model.contains("displaycolor=\"#FF0000\""), "{model}");
         assert_eq!(model.matches("p1=\"1\"").count(), 1, "{model}");
+    }
+
+    /// The alpha a see-through object is written with reads back as its transparency.
+    #[test]
+    fn a_see_through_colour_reads_back_see_through() {
+        let mut t = tetra("T");
+        t.color = Some([1.0, 0.0, 0.0]);
+        t.transparency = 0.5;
+        let mut solid = tetra("S");
+        solid.color = Some([0.0, 1.0, 0.0]);
+        let (read, _) = read_3mf(&write_3mf(&[t, solid]).unwrap()).unwrap();
+        assert!((read[0].transparency - 0.5).abs() < 0.01, "{}", read[0].transparency);
+        assert_eq!((read[0].color, read[1].color, read[1].transparency), (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), 0.0));
     }
 
     /// A display colour reads as `#RRGGBB` or `#RRGGBBAA` with spaces around it, and nothing

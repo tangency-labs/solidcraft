@@ -180,6 +180,38 @@ fn plate_with_side(points: &[[f64; 2]], degree: usize, thick: f64) -> Vec<(&'sta
     ]
 }
 
+/// #35484: three more sides that rise a little above a box's top and then dip through it, whose first
+/// result the check refuses with "Certify geometry" off. The certified second try gave a body without the
+/// thin gap under the rise: 0.113266 and 0.155836 mm³ of overlap, and 264.000000 mm³ left by a cut. Each is
+/// the integral of the side, or refused in the words of the first try.
+#[test]
+fn a_second_try_does_not_lose_the_gap_under_a_low_rise() {
+    let side = |ends: f64, count: usize, at: usize, rise: f64, dip: f64| {
+        let mut points: Vec<[f64; 2]> = (0..count).map(|x| [x as f64, 0.0]).collect();
+        (points[0][1], points[1][1], points[at][1], points[at + 1][1]) = (ends, ends, rise, dip);
+        points
+    };
+    let mut first = side(-0.015359586892169746, 16, 10, 0.010592747110862548, -0.04362597663769994);
+    first[2][1] = -0.0004246302294928772;
+    let second = side(-0.0017021832988646807, 13, 10, 0.011566482468777839, -0.030855737331215077);
+    let third = side(-0.008251418851187702, 12, 9, 0.01653503727569753, -0.052064670985232625);
+    for (points, degree, thick, operation, exact) in
+        [(first, 3, 2.0, "intersect", 0.120225), (second, 4, 8.0, "intersect", 0.181874), (third, 4, 8.0, "cut", 263.966369)]
+    {
+        let mut commands = plate_with_side(&points, degree, thick);
+        let length = points.len() + 1;
+        commands.push((
+            "solid.box",
+            json!({"corner": [-1, -5, -1], "length": length, "width": 5, "height": thick + 2.0, "operation": "new", "body_name": "Box"}),
+        ));
+        commands.push(("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": operation})));
+        match solidcraft_kernel::rigor::following_designs(|| combined(&commands)) {
+            Ok(volume) => assert!((volume - exact).abs() < 1e-4, "{operation}: {volume}, not {exact}"),
+            Err(why) => assert!(why.contains("SMLib's check refuses the result"), "{operation}: {why}"),
+        }
+    }
+}
+
 /// #36862: a side that starts 0.006 below a box's top, rises 0.0002 above it, dips 0.044 through it and
 /// then runs flush. With its crossings split, the piece with the second dip and the flush run was taken
 /// for flush all along: the overlap was 0.075346 mm³ and the cut 360.629870. Each is the integral,

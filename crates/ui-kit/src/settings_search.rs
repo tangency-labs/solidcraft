@@ -652,6 +652,18 @@ fn keywords(text: &str) -> &'static [&'static str] {
         return sketch;
     }
     match fold(text).as_str() {
+        "file size limits" => &["largest file to open"],
+        "file size limits: step and import" => &[
+            "largest file to open",
+            "largest file to open: step and import",
+            "import limit",
+            "import size",
+            "step limit",
+            "import memory limit",
+            "fcstd",
+            "freecad",
+        ],
+        "file size limits: design" => &["largest file to open", "largest file to open: design"],
         "design" => &["design defaults"],
         "step values with arrows and wheel" => &["step values with the arrow keys and the wheel"],
         "show values beside their handles" => &["show values beside their handles in the view"],
@@ -940,6 +952,19 @@ mod tests {
     /// Two pages of a host's settings window.
     const PAGE_LAYOUT: usize = 2;
     const PAGE_GRAPHICS: usize = 3;
+
+    #[test]
+    fn file_size_limits_keep_the_old_names_and_distinguish_the_import_field() {
+        let import = "File size limits: STEP and import";
+        let design = "File size limits: Design";
+        for query in ["size", "limit", "file", "largest file to open"] {
+            assert!(matches_text(query, &[import]) && matches_text(query, &[design]), "{query}");
+        }
+        for query in ["STEP", "import", "import limit", "memory limit", "largest file to open: step", "FCStd"] {
+            assert!(matches_text(query, &[import]) && !matches_text(query, &[design]), "{query}");
+        }
+        assert!(matches_text("largest file to open: design", &[design]));
+    }
 
     /// A renamed setting is still found by its old label in the user's language, not only in English.
     #[test]

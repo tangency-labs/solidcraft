@@ -172,6 +172,7 @@ use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::topology::DropStop;
 use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
+use crate::geom::assert_array::ObjectKey;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_point_distance;
@@ -182,7 +183,7 @@ use crate::geom::tol::{approx_tol3d, scaled_zero_of_curve, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_intersector::sphere_span;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, PoleReading};
 use crate::math::{max2, min2, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -190,7 +191,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::plane::PlaneDropCurve;
 use crate::surface::surface::p1::{map_to_2d_dir, zone_tol_3d, SurfaceSolveContext};
 use crate::surface::surface::p2::{
-    CreateUvTrimCurvePathType, DropCurveFailArgs, DropOutcome, SurfaceKind, UNSURE,
+    CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, DropOutcome, SurfaceKind, UNSURE,
 };
 use crate::surface::surface::p4::FaceTest;
 use crate::surface::surface::p5::within_a_pole;
@@ -1444,7 +1445,7 @@ fn add_copy<O: SolutionObject>(sols: &mut SolutionArray<O>, i: usize) -> Result<
 /// # Errors
 ///
 /// Those of the surface evaluation: [`SolidError::Unported`] and cancellation.
-fn start_at_a_pole(
+pub(super) fn start_at_a_pole(
     k: &Kernel,
     surface: &Surface,
     uv: Point2,
@@ -2139,8 +2140,98 @@ impl Surface {
 
     /// [`Surface::drop_curve_base`] whose start point drop's trim test is `face_test`
     /// (`None`: the surface's own, as [`Surface::global_point_solve`]).
+    ///
+    /// Not upstream (#29854): a point beside a pole keeps its place there
+    /// ([`PoleReading::ByDistance`]). A curve passing a large sphere's pole that closely turns
+    /// through up to half the period in the trim over a few times its distance from the pole,
+    /// and a cubic trim's rounding there can bend more sharply on the surface than a trim may.
+    /// Where such a trim fails the trim checks on this surface, the drop is the one with the
+    /// trim's end put at the pole's tangent longitude ([`PoleReading::ByDerivatives`], as
+    /// upstream), unless a trim of that one fails them as well. That drop may hold no trim (they
+    /// are out of tolerance) or fail: the callers then try the curve reversed, or a wider
+    /// tolerance.
     #[allow(clippy::too_many_arguments)]
     fn drop_curve_base_in<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        keep_all_drop_curves: bool,
+        mut record: Option<DropFailRecord<'_, O>>,
+        mut face_test: Option<FaceTest<'_>>,
+        mut context: Option<DropSolveContext<'_, O>>,
+        split_at_seams: bool,
+    ) -> Result<DropCurveOut> {
+        let reading = k.contact_readings().poles().reading();
+        let (out, beside_pole) = self.drop_curve_base_read(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            record.as_mut().map(|r| DropFailRecord {
+                fail: &mut *r.fail,
+                surface: r.surface,
+                curve: r.curve,
+            }),
+            face_test
+                .as_mut()
+                .map(|test| test.as_mut().map(|f| &mut **f as _)),
+            context.as_mut().map(|c| DropSolveContext {
+                solver: &mut *c.solver,
+                handle: c.handle,
+            }),
+            split_at_seams,
+            reading,
+        )?;
+        if beside_pole {
+            k.contact_readings().poles().note_beside();
+        }
+        if !beside_pole || trims_pass(k, self, &out.uv_curves)? {
+            return Ok(out);
+        }
+        // its own record: the caller's keeps the drop that is returned
+        let mut fail = DropCurveFail::default();
+        let (surface, curve_handle) = record
+            .as_ref()
+            .map_or((None, None), |r| (r.surface, r.curve));
+        let at_pole = self.drop_curve_base_read(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            Some(DropFailRecord {
+                fail: &mut fail,
+                surface,
+                curve: curve_handle,
+            }),
+            face_test,
+            context,
+            split_at_seams,
+            PoleReading::ByDerivatives,
+        );
+        if let Ok((at_pole, _)) = &at_pole {
+            if !trims_pass(k, self, &at_pole.uv_curves)? {
+                return Ok(out);
+            }
+        }
+        if let Some(r) = record {
+            // the B-rep is the caller's
+            fail.brep = r.fail.brep;
+            *r.fail = fail;
+        }
+        Ok(at_pole?.0)
+    }
+
+    /// [`Surface::drop_curve_base_in`] with the points near a pole read by `reading`, and
+    /// whether one the singularity test reads as singular was taken as off the pole.
+    #[allow(clippy::too_many_arguments)]
+    fn drop_curve_base_read<O: SolutionObject>(
         &self,
         k: &Kernel,
         uv_domain: &Extent2d,
@@ -2152,7 +2243,8 @@ impl Surface {
         face_test: Option<FaceTest<'_>>,
         context: Option<DropSolveContext<'_, O>>,
         split_at_seams: bool,
-    ) -> Result<DropCurveOut> {
+        reading: PoleReading,
+    ) -> Result<(DropCurveOut, bool)> {
         // `SmApproxTol3d sApproxTol3d`: the constructor maps SM_USE_DEFAULT to zone/2
         // and stores fabs (SmTol.cpp:109, SmTol.h:167-168), so upstream runs with |tol|.
         let approx_tol_3d = approx_tol3d(k, approx_tol_3d);
@@ -2273,6 +2365,7 @@ impl Surface {
 
         // to reduce tolerances - define an offset surface
         let mut offset = DropOffset::new(1.0, singularities);
+        offset.set_pole_reading(reading);
         // not upstream: the surface's C0 knot lines, which the spans below end on
         offset.set_knot_lines(KnotLines::of(this, &s_uv_domain)?);
 
@@ -2352,7 +2445,7 @@ impl Surface {
                 },
             );
             default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
-            return Ok(out);
+            return Ok((out, offset.passed_beside_pole()));
         }
 
         // set sStart's Curve Start Point, 1stDeriv, and 2nd Deriv
@@ -2433,7 +2526,7 @@ impl Surface {
                 CreateUvTrimCurvePathType::FirstDropUncontainedFail,
                 &early,
             );
-            return Ok(out);
+            return Ok((out, offset.passed_beside_pole()));
         }
 
         // remove duplicate solutions
@@ -2509,7 +2602,7 @@ impl Surface {
                 out.uv_curves.push(uv_trim_curve);
                 out.max_drop_to_surf = start.drop_to_surf;
                 out.max_approx_dev = start.approx_dev;
-                return Ok(out);
+                return Ok((out, offset.passed_beside_pole()));
             }
 
             // Drop NonDegen Curve to Pole
@@ -3251,6 +3344,8 @@ impl Surface {
                         end.uv_pd = saved_end.uv_pd;
                         // (not upstream: with the knot lines and seam-exit state of its UV point)
                         end.on_knot_line = saved_end.on_knot_line;
+                        // (not upstream: nor may a midpoint's reading beside a pole stay on it)
+                        end.beside_pole = saved_end.beside_pole;
                         if seam_wrap.any() {
                             end.on_boundary = saved_end.on_boundary;
                             end.on_seam = saved_end.on_seam;
@@ -4120,7 +4215,7 @@ impl Surface {
 
         // no curves (no record, as upstream)
         if out.uv_curves.is_empty() {
-            return Ok(out);
+            return Ok((out, offset.passed_beside_pole()));
         }
 
         // set output
@@ -4150,7 +4245,8 @@ impl Surface {
             let mut better = Vec::new();
             let mut drop_to_surf = 0.0;
             let mut approx_dev = 0.0;
-            for ((c, &dist), &dev) in out.uv_curves.drain(..).zip(&distances).zip(&deviations) {
+            let trims = std::mem::take(&mut out.uv_curves);
+            for ((c, &dist), &dev) in trims.into_iter().zip(&distances).zip(&deviations) {
                 if dist < approx_tol_3d {
                     better.push(c);
                     if drop_to_surf < dist {
@@ -4184,8 +4280,20 @@ impl Surface {
             },
         );
         default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
-        Ok(out)
+        Ok((out, offset.passed_beside_pole()))
     }
+}
+
+/// Not upstream (#29854): whether every one of a drop's UV trims passes the trim checks on
+/// `surface`, among them that it bends nowhere more sharply than a trim may.
+fn trims_pass(k: &Kernel, surface: &Surface, trims: &[BSplineCurve]) -> Result<bool> {
+    for trim in trims {
+        let checked = trim.assert_valid_on(k, None, true, ObjectKey(0), Some(surface));
+        if ignored(checked)? == Some(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

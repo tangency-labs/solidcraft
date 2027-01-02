@@ -194,6 +194,34 @@ impl Writer {
         Ok(())
     }
 
+    /// [`Writer::part`] for a part the caller compressed: `deflated` holds, one after another, the
+    /// raw Deflate stream of `bytes`. The entry is the one [`Writer::part`] writes but for how the
+    /// stream was cut into blocks. For parts of less than `u32::MAX` bytes (a plain entry's sizes).
+    pub fn deflated_part(&mut self, name: &str, bytes: &[u8], deflated: &[Vec<u8>]) -> Result<(), FormatError> {
+        if bytes.len() > (self.limits.part_limit)(name) {
+            return Err(invalid("part too large"));
+        }
+        if self.names.contains(name) {
+            return Ok(());
+        }
+        let expanded = self.expanded_with(bytes.len())?;
+        // Before each step of the copy, as for a part compressed here: a save the user cancelled ends.
+        let cancelled = self.limits.cancelled;
+        let go_on = || if cancelled.is_some_and(|cancelled| cancelled()) { Err(FormatError::Cancelled) } else { Ok(()) };
+        let entry = single_entry(name, bytes, deflated, go_on)?;
+        go_on()?;
+        let mut entry = zip::ZipArchive::new(Cursor::new(entry)).map_err(invalid)?;
+        self.zip.raw_copy_file(entry.by_index_raw(0).map_err(invalid)?).map_err(invalid)?;
+        self.names.insert(name.to_owned());
+        self.expanded = expanded;
+        if let Some((include, parts)) = &mut self.tracked
+            && include(name)
+        {
+            parts.push(PartDigest { name: name.to_owned(), len: bytes.len() as u64, digest: sha256(bytes) });
+        }
+        Ok(())
+    }
+
     /// Check the budget for a new part without changing the writer on refusal.
     fn expanded_with(&self, size: usize) -> Result<usize, FormatError> {
         let expanded = self.expanded.checked_add(size).ok_or_else(|| invalid("expanded size overflow"))?;
@@ -316,6 +344,61 @@ impl Writer {
         self.zip.raw_copy_file(file).map_err(invalid)?;
         Ok(true)
     }
+}
+
+/// A ZIP package of one Deflate entry whose stream is `deflated` ([`Writer::deflated_part`]): the
+/// ZIP writer takes compressed bytes only from another package. The layout is APPNOTE.TXT's: the
+/// entry's header and data, its directory record, the end record. It ends with the error of
+/// `go_on`, asked before each piece.
+fn single_entry(name: &str, bytes: &[u8], deflated: &[Vec<u8>], go_on: impl Fn() -> Result<(), FormatError>) -> Result<Vec<u8>, FormatError> {
+    let size = |n: usize| u32::try_from(n).ok().filter(|&n| n < u32::MAX).ok_or_else(|| invalid("part too large for a plain entry"));
+    let compressed = deflated.iter().fold(0usize, |n, piece| n.saturating_add(piece.len()));
+    let name_length = u16::try_from(name.len()).map_err(invalid)?;
+    let mut crc = crc32fast::Hasher::new();
+    for piece in bytes.chunks(4 << 20) {
+        go_on()?;
+        crc.update(piece);
+    }
+    // What both records say of the entry: version 2.0, UTF-8 name, Deflate, 1980-01-01 (what the
+    // writer dates every part), the CRC-32 and the sizes, the name's length and no extra field.
+    let mut facts = Vec::with_capacity(26);
+    for field in [20u16, 1 << 11, 8, 0, 1 << 5 | 1] {
+        facts.extend_from_slice(&field.to_le_bytes());
+    }
+    for field in [crc.finalize(), size(compressed)?, size(bytes.len())?] {
+        facts.extend_from_slice(&field.to_le_bytes());
+    }
+    for field in [name_length, 0] {
+        facts.extend_from_slice(&field.to_le_bytes());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(compressed.saturating_add(2 * name.len()).saturating_add(98)).map_err(|_| invalid("could not reserve required part"))?;
+    out.extend_from_slice(b"PK\x03\x04");
+    out.extend_from_slice(&facts);
+    out.extend_from_slice(name.as_bytes());
+    for piece in deflated {
+        go_on()?;
+        out.extend_from_slice(piece);
+    }
+    let directory = size(out.len())?;
+    out.extend_from_slice(b"PK\x01\x02");
+    // Made on Unix, so the attributes are a mode: the one the writer gives every part.
+    out.extend_from_slice(&(3u16 << 8 | 20).to_le_bytes());
+    out.extend_from_slice(&facts);
+    // No comment, disk 0, no internal attributes; a plain file, rw-r--r--; its header at the start.
+    out.extend_from_slice(&[0; 6]);
+    out.extend_from_slice(&(0o100_644u32 << 16).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    let directory_length = size(out.len())?.saturating_sub(directory);
+    out.extend_from_slice(b"PK\x05\x06");
+    for field in [0u16, 0, 1, 1] {
+        out.extend_from_slice(&field.to_le_bytes());
+    }
+    out.extend_from_slice(&directory_length.to_le_bytes());
+    out.extend_from_slice(&directory.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
 }
 
 /// Whether `part` reads back as exactly `bytes`, to its end, which is where its CRC-32 is checked:

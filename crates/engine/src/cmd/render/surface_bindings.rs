@@ -206,6 +206,7 @@ pub(super) fn unbind(s: &mut Session, params: &Value) -> Result<Value> {
     let input: SurfaceUnbindParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     input.target.validate().map_err(|e| bad(command, e.to_string()))?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
+    super::require_saved_setup(s, &input.name, command)?;
     setup.surfaces.remove(&input.target);
     publish(s, input.name, setup, command)
 }

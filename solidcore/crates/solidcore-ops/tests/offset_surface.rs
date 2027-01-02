@@ -11,6 +11,58 @@
 
 use std::f64::consts::PI;
 
+#[test]
+fn parabolic_sheet_opposite_offsets_cancel_the_curvature_term() {
+    use solidcore_ops::history::recorded;
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{loft_sheet, Curve};
+    let sections: Vec<_> = (0..50)
+        .map(|i| {
+            let z = 120.0 * f64::from(i) / 49.0;
+            vec![Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [-20.0, 0.0, z, 1.0],
+                    [0.0, 4.0, z, 1.0],
+                    [20.0, 0.0, z, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }]
+        })
+        .collect();
+    // y = 2 - x^2/200. The loft runs along +Z and the section along +X,
+    // so their cross product points toward +Y, away from the curvature centre.
+    // The tangent turns from atan(0.2) to -atan(0.2), so at signed distance d
+    // the section length is L + 2*d*atan(0.2).
+    let length = 20.0 * 1.04_f64.sqrt() + 100.0 * 0.2_f64.asinh();
+    let mut volume = 0.0;
+    for t in [-3.0, 3.0] {
+        let (rib, _) = loft_sheet(&sections, 3).unwrap();
+        let (_, order) = rib.to_record().unwrap();
+        let history = recorded(&rib, &order, Made::Offset, || thicken(&rib, t, false)).unwrap();
+        let mut origins: Vec<_> = history
+            .faces
+            .iter()
+            .flat_map(|face| face.origins.iter().copied())
+            .collect();
+        origins.sort_unstable();
+        let mut expected = vec![FaceOrigin::Face(0), FaceOrigin::OffsetOf(0)];
+        expected.extend((0..4).map(FaceOrigin::AlongEdge));
+        expected.sort_unstable();
+        assert_eq!(origins, expected);
+        assert_eq!(rib.counts().unwrap(), [6, 12, 8]);
+        let actual = rib.volume(1e-8).unwrap();
+        let expected = 120.0 * t.abs() * (length + t * 0.2_f64.atan());
+        assert!(
+            rel(actual, expected) < 1e-6,
+            "t={t}: {actual} vs {expected}"
+        );
+        volume += actual;
+    }
+    // Integrating over [-3,3] cancels the curvature term.
+    assert!(rel(volume, 6.0 * 120.0 * length) < 1e-6, "{volume}");
+}
+
 use solidcore_ops::history::{recorded_into, Change, FaceOrigin, Made};
 use solidcore_ops::{make_box, make_cylinder, make_sphere, offset_surface, session, Body, Order};
 use solidcore_record::brep::{
@@ -1466,7 +1518,7 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
             circle_section(origin, r0),
             circle_section([origin[0], origin[1], origin[2] + h], r1),
         ];
-        let runs = loft_runs(&given, true, true).unwrap();
+        let runs = loft_runs(&given, true, true, true).unwrap();
         let sections: Vec<Vec<Curve>> = runs
             .into_iter()
             .map(|sec| {

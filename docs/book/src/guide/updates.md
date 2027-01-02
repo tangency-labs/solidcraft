@@ -59,6 +59,33 @@ new copy without a warning.
 Update now needs write access to the installed file: an AppImage in a folder you can't write to
 fails with a message, and **Download** is the way to update it.
 
+### Programs that keep running after SolidCraft closes
+
+Some SolidCraft programs don't belong to the window: the MCP server an AI app keeps running
+(`solidcraft-cli mcp`), a command-line run (`solidcraft-cli run`, `exec`, ...) and, on macOS, the
+Quick Look extensions Finder uses for design icons and previews. While one of them runs from the
+installation, an updater can't replace it: SolidCraft's own, the ArtCraft Launcher, or a new app
+dragged from the disk image.
+
+So when you quit the last SolidCraft window:
+
+- the Quick Look extensions are ended. They hold nothing, and macOS starts them again the next
+  time Finder needs one;
+- when an update is waiting (SolidCraft has found a newer version, including for a copy the
+  ArtCraft Launcher manages, or one is ready to install), the MCP servers waiting for their next
+  call are asked to stop, and each one stops only if it still has nothing to lose. AI apps start
+  them again when they next need them. A program at work is never stopped without asking: an MCP
+  server answering a call, or holding a design it hasn't saved or a render still running; a
+  command-line run; or an MCP server serving over `--http`, which no AI app starts again. The
+  window asks whether to **End them and quit** or **Leave them running**;
+- without a known update, the MCP servers are left to the AI apps that use them.
+
+Nothing is ended while another SolidCraft window is open, when the system shuts down, or for a
+copy that its package manager or an AppImage updates. With **Check for updates automatically**
+turned off, SolidCraft doesn't know of an update until you check, so only the Quick Look
+extensions are ended. Before the update, the one-click update also closes these programs; one
+at work is listed in the Update window, and **Close them and update** ends it.
+
 ### Windows: the installer fails with error 1603
 
 Error 1603 is Windows Installer's general failure code, so it has several possible causes. One of

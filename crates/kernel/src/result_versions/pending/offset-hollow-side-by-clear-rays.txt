@@ -1,0 +1,1 @@
+offset: a shell whose hollow has a sliver on its surface takes the hollow off instead of adding it; most parts saved with the hollow added are shown rebuilt on opening, with a message, as their saved hollow faces the wrong way and is turned right when read back (#39525)

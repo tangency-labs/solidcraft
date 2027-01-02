@@ -310,9 +310,20 @@ pub fn stored_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
         return Some(format!("`{name}` is not a file name"));
     }
     if reserved.contains(&name) || crate::keep::parse_name(name).is_some() {
-        return Some(format!("`{name}` is a name SolidCraft keeps for its own files"));
+        return Some(own_name(name));
     }
     None
+}
+
+fn own_name(name: &str) -> String {
+    format!("`{name}` is a name SolidCraft keeps for its own files")
+}
+
+/// Why a command may not write `path`, if so: it is the recovered design or a kept copy in the
+/// browser's storage, and writing it would lose unsaved work (#35267).
+pub fn own_file_refusal(path: &str) -> Option<String> {
+    let name = path.strip_prefix(OPFS_PREFIX)?;
+    own_file(name).then(|| own_name(name))
 }
 
 /// The stored name of a design saved or brought in as `name`, one the browser's storage takes
@@ -892,6 +903,26 @@ mod tests {
         }
         for own in ["recovery.sc", "recovery.json", "recovery.solidcraft", kept.as_str()] {
             assert!(design_save_route(&format!("{OPFS_PREFIX}{own}")).is_err(), "a design is never saved over {own}");
+        }
+    }
+
+    /// #35267: an export to `/opfs/recovery.sc` replaced the recovered design.
+    #[test]
+    fn a_command_does_not_write_the_files_the_app_keeps_for_itself() {
+        let (kept, kept_meta) = (crate::keep::design_file("p1-a1"), crate::keep::meta_file("p1-a1"));
+        for name in ["recovery.sc", "recovery.json", "recovery.solidcraft", &kept, &kept_meta] {
+            assert!(own_file_refusal(&format!("{OPFS_PREFIX}{name}")).is_some_and(|why| why.contains(name)), "`{name}` is refused");
+        }
+        // Only those names, and only in the browser's storage.
+        for path in [
+            "/opfs/plate.sc",
+            "/opfs/recovery design.sc",
+            "/opfs/keep-notes.sc",
+            "/downloads/recovery.sc",
+            "/upload/recovery.sc",
+            "/disk/18f-2a/recovery.sc",
+        ] {
+            assert_eq!(own_file_refusal(path), None, "{path}");
         }
     }
 

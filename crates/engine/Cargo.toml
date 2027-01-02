@@ -152,8 +152,8 @@ solidcraft-profile = { workspace = true, features = ["enabled"] }
 solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "test-support", "trust-unknown-source"] }
 # Normal CI exercises profiling assertions without enabling the production feature.
 solidcraft-sketch = { workspace = true, features = ["solver-profiling", "test-font-gate"] }
-# Sheet metal tests read the joints of a sheet made from surfaces.
-solidcraft-feature-sheet-metal = { workspace = true }
+# Sheet metal tests read the joints of a sheet made from surfaces, and build parts with the flat switched off.
+solidcraft-feature-sheet-metal = { workspace = true, features = ["test-support"] }
 # Render-job tests that check exact native RAM-ledger totals own their ledger.
 solidcraft-render = { workspace = true, features = ["test-support"] }
 # The URDF tests read the written file back with a general XML reader.

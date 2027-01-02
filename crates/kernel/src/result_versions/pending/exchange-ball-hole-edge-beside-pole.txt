@@ -1,0 +1,1 @@
+exchange: a STEP ball with a hole whose edge runs just past its sphere's pole comes in whole, where it came in open or closed with a part of its volume (#38757)

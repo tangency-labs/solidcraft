@@ -246,9 +246,10 @@ pub struct SweepResult {
     /// The values tested, `from` excluded, before the bisection.
     pub samples: Vec<SweepSample>,
     pub refine_mm: f64,
-    /// `mesh`: distances between the parts' tessellations.
+    /// `brep`: solid gaps. `mesh`: at least one pair used contact triangles.
     pub gap_method: &'static str,
-    /// How far those can be off: 0 when every face is flat.
+    /// Largest gap error allowance in millimetres, including the tessellation
+    /// tolerances of each pair measured on contact triangles.
     pub gap_tolerance_mm: f64,
     /// How many pairs of parts were checked.
     pub pairs: usize,

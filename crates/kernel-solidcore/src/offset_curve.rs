@@ -618,9 +618,18 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
 
 /// [`offset_on_face`] on face `face` alone, whatever is joined to it: nothing runs on across a
 /// smooth edge, and an edge's offset is that edge's, not its tangent chain's. For a caller that
-/// lays something on the face picked (a row of spots along one edge of it).
-pub fn offset_on_face_alone(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
-    offset(body, face, from, distance, toward.into(), tolerance, false, OffsetMeasure::Surface, false)
+/// lays something on the face picked (a row of spots along one edge of it), and for an offset curve
+/// that a release cut at the face's edge. `toward` and `flip` are as in [`offset_on_face_to`].
+pub fn offset_on_face_alone(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: impl Into<OffsetToward>,
+    tolerance: f64,
+    flip: bool,
+) -> Result<FaceOffset> {
+    offset(body, face, from, distance, toward.into(), tolerance, flip, OffsetMeasure::Surface, false)
 }
 
 /// [`offset_on_face`], to the side of curves lying on the face that `toward` gives (the side a
@@ -639,7 +648,7 @@ pub fn offset_on_face_to(
     tolerance: f64,
     flip: bool,
 ) -> Result<FaceOffset> {
-    offset_on_face_measured(body, face, from, distance, toward, tolerance, flip, OffsetMeasure::Surface)
+    offset_on_face_measured(body, face, from, distance, toward, tolerance, flip, OffsetMeasure::Surface, true)
 }
 
 /// [`offset_on_face_to`] with the distance measured as `measure` says (#34047): along the face
@@ -647,7 +656,8 @@ pub fn offset_on_face_to(
 /// straight line (each point that far from the source in 3D, on the face: the kernel's
 /// `solidcore::curve::straight_offset`). The source, the side, the faces joined smoothly, the
 /// cut to the outline and the refusals are the same; a straight distance the face does not
-/// reach from the source is refused.
+/// reach from the source is refused. `runs_on`: over the faces joined smoothly, or on the face
+/// picked alone, as [`offset_on_face_alone`].
 #[allow(clippy::too_many_arguments)]
 pub fn offset_on_face_measured(
     body: &Body,
@@ -658,8 +668,9 @@ pub fn offset_on_face_measured(
     tolerance: f64,
     flip: bool,
     measure: OffsetMeasure,
+    runs_on: bool,
 ) -> Result<FaceOffset> {
-    offset(body, face, from, distance, toward.into(), tolerance, flip, measure, true)
+    offset(body, face, from, distance, toward.into(), tolerance, flip, measure, runs_on)
 }
 
 /// The offset of the edge `edge` of face `face` of `body` into the face by `distance` (mm, > 0)
@@ -698,7 +709,7 @@ pub(crate) fn parts_on_face(body: &Body, face: usize, curve: &brep::Curve, range
     Ok(cut(&|_| move |p: Vec3| on.inside_near(p, tolerance), curve, range)?.0)
 }
 
-/// [`offset_on_face_measured`], running on onto the faces joined smoothly where `runs_on`.
+/// [`offset_on_face_measured`], its side already said.
 #[allow(clippy::too_many_arguments)]
 fn offset(
     body: &Body,
@@ -1516,14 +1527,19 @@ fn part_joins(region: &Region<'_>, curves: &[(brep::Curve, [f64; 2])], parts: &[
     joins
 }
 
-/// How far `toward` is from `curve` over `range` (the kernel's closest point); none where the curve does
-/// not evaluate.
-fn distance_to(curve: &brep::Curve, range: [f64; 2], toward: Vec3, size: f64) -> Result<Option<f64>> {
+/// The point of `curve` over `range` nearest to `toward` (the kernel's closest point); none where the
+/// curve does not evaluate.
+fn nearest_to(curve: &brep::Curve, range: [f64; 2], toward: Vec3, size: f64) -> Result<Option<solidcore_ops::curve::CurvePoint>> {
     match solidcore_ops::curve::closest_point_over(curve, range, toward.into(), size * 1e-9) {
-        Ok(p) => Ok(p.map(|p| p.distance)),
+        Ok(p) => Ok(p),
         Err(e) if crate::body::ops_stopped(&e) => Err(refused(e)),
         Err(_) => Ok(None),
     }
+}
+
+/// How far `toward` is from `curve` over `range` ([`nearest_to`]).
+fn distance_to(curve: &brep::Curve, range: [f64; 2], toward: Vec3, size: f64) -> Result<Option<f64>> {
+    Ok(nearest_to(curve, range, toward, size)?.map(|p| p.distance))
 }
 
 /// The side of a curve on the face `toward` lies on: an offset by a small step to the left, and
@@ -1533,53 +1549,75 @@ fn distance_to(curve: &brep::Curve, range: [f64; 2], toward: Vec3, size: f64) ->
 ///
 /// A curve that slants from one side of the surface to another leaves it at one end on either side
 /// ((4, 0) to (3, 2) on a surface 4 x 2: below y = 0 to the left, past x = 4 to the right), and then
-/// neither step can be made of the whole of it: the side is told by the curve without its ends.
+/// neither step can be made of the whole of it. The side is then told by the curve with its ends
+/// pulled halfway to its point nearest `toward`, the foot. That can be an end, past which `toward`
+/// lies along the curve more than beside it, so there it is how far `toward` is from the foot the
+/// way the step goes that counts, not the two distances.
 fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<CurveSide> {
     let on_curve = || KernelError::Invalid("offset curve: the side point lies on the curve; pick a point on the side to offset to".into());
-    let [a, b] = range;
-    for less in [0.0, 0.01, 0.1, 0.25] {
-        let range = if less > 0.0 { [a + less * (b - a), b - less * (b - a)] } else { range };
-        let here = distance_to(curve, range, toward, size)?.ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
-        if here <= on {
-            return Err(on_curve());
-        }
-        match side_over(curve, range, sheet, toward, here, side_step(size, distance).min(0.5 * here), size)? {
-            Told::Side(side) => return Ok(side),
-            Told::Neither => return Err(on_curve()),
-            Told::NotMade => {}
-        }
+    let foot = nearest_to(curve, range, toward, size)?.ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
+    let here = foot.distance;
+    if here <= on {
+        return Err(on_curve());
     }
-    Err(KernelError::Invalid(
-        "offset curve: the side of the curve the point is on can't be told: no small offset of the curve can be made on either side".into(),
-    ))
+    let step = side_step(size, distance).min(0.5 * here);
+    let nearer_by = |offset: &brep::Curve, r: [f64; 2]| Ok(distance_to(offset, r, toward, size)?.map(|there| here - there));
+    let mut told = side_over(curve, range, sheet, step, nearer_by, step * 1e-3)?;
+    if matches!(told, Told::NotMade) {
+        let [a, b] = range;
+        let at = foot.parameter.clamp(a.min(b), a.max(b));
+        let beside = |offset: &brep::Curve, r: [f64; 2]| {
+            let Some(there) = nearest_to(offset, r, foot.point.into(), size)? else { return Ok(None) };
+            let way = cad_geom::vector::direction_between(foot.point, there.point);
+            Ok(way.map(|way| cad_geom::vector::distance_along(toward.into(), foot.point, way)))
+        };
+        told = side_over(curve, [a.midpoint(at), b.midpoint(at)], sheet, step, beside, on.max(step * 1e-3))?;
+    }
+    match told {
+        Told::Side(side) => Ok(side),
+        Told::Neither => Err(on_curve()),
+        Told::NotMade => Err(KernelError::Invalid(
+            "offset curve: the side of the curve the point is on can't be told: no small offset of the curve can be made on either side".into(),
+        )),
+    }
 }
 
 /// What small offsets of a curve say of the side of it a point is on ([`side_over`]).
 enum Told {
     Side(CurveSide),
-    /// The point is as far from the offset as from the curve.
+    /// The point is on neither side of the curve.
     Neither,
     /// The offset can be made to neither side.
     NotMade,
 }
 
-/// The side of `curve` over `range` that `toward`, `here` from it, is on, told by the first of its
-/// offsets by `step` to the left and to the right that can be made ([`curve_side`]).
-fn side_over(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: Vec3, here: f64, step: f64, size: f64) -> Result<Told> {
-    for (probe, toward_is) in [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])] {
+/// The side of `curve` over `range` a point is on, told by the first of its offsets by `step` to the
+/// left and to the right that can be made ([`curve_side`]): `toward` says how far the point is to an
+/// offset's side of the curve, less than nothing on the other side, and `least` is the least that
+/// tells.
+fn side_over(
+    curve: &brep::Curve,
+    range: [f64; 2],
+    sheet: &brep::Brep,
+    step: f64,
+    toward: impl Fn(&brep::Curve, [f64; 2]) -> Result<Option<f64>>,
+    least: f64,
+) -> Result<Told> {
+    for (probe, [nearer, farther]) in
+        [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])]
+    {
         let o = match solidcore_ops::curve::offset_on_surface_over(curve, range, sheet, step, probe, step * 1e-2) {
             Ok(o) => o,
-            // a stop is passed on, here and from the distances
+            // a stop is passed on, here and from the closest points
             Err(e) if crate::body::ops_stopped(&e) => return Err(refused(e)),
             Err(_) => continue,
         };
         let Some(r) = curve_range(&o.curve) else { continue };
-        let Some(there) = distance_to(&o.curve, r, toward, size)? else { continue };
-        if (there - here).abs() <= step * 1e-3 {
+        let Some(by) = toward(&o.curve, r)? else { continue };
+        if by.abs() <= least {
             return Ok(Told::Neither);
         }
-        let [nearer, farther] = toward_is;
-        return Ok(Told::Side(if there < here { nearer } else { farther }));
+        return Ok(Told::Side(if by > 0.0 { nearer } else { farther }));
     }
     Ok(Told::NotMade)
 }

@@ -678,6 +678,53 @@ fn a_patch_keeps_its_3d_loop_when_a_side_is_drawn_again() {
     assert_eq!(covers(&mut s), before, "still the middle cell");
 }
 
+/// A square's three or four sides deleted and drawn again leave the patch on it, as 0.72.0 did, also
+/// beside other squares and wherever it is in their list. It says that it took the one loop that
+/// fits, which may be another one. With all four drawn again and a second new loop, two fit and the
+/// patch asks for its boundary.
+#[test]
+fn a_patch_keeps_its_3d_loop_when_most_of_its_sides_are_drawn_again() {
+    let said = |s: &Session| s.model.results.last().unwrap().warning.clone();
+    let covers = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+    // The index of the loop with this curve.
+    let loop_with = |s: &mut Session, curve: &Value| {
+        let loops = run(s, "sketch.inspect", json!({ "sketch": "A" }))["profiles_3d"].clone();
+        loops.as_array().unwrap().iter().position(|p| p["curves"].as_array().unwrap().contains(curve)).unwrap()
+    };
+    for (sizes, at) in [(&[40.0][..], 0), (&[40.0, 10.0], 0), (&[10.0, 40.0], 1), (&[10.0, 40.0, 20.0], 1)] {
+        for (sides, another) in [(3, false), (3, true), (4, false), (4, true)] {
+            let what = format!("{sizes:?}, {sides} sides, another loop drawn: {another}");
+            let (mut s, wires) = squares(sizes);
+            let own = loop_with(&mut s, &wires[at][0]);
+            run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [own], "body_name": "P", "name": "Patch1" }));
+            let before = covers(&mut s);
+            assert!(!before.is_null(), "{what}");
+            let x = 100 * at;
+            let corners = [[x, 0, 0], [x + 40, 0, 0], [x + 40, 40, 0], [x, 40, 0], [x, 0, 0]];
+            run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+            run(&mut s, "sketch.delete", json!({ "entities": wires[at].as_array().unwrap()[..sides] }));
+            let drawn = run(&mut s, "sketch.line3d", json!({ "points": corners[..=sides] }))["created"]["wires"][0].clone();
+            if another {
+                run(&mut s, "sketch.line3d", json!({ "points": corners.map(|[x, y, z]| [x, y + 100, z]) }));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            if another && sides == 4 {
+                assert!(patch_error(&s).is_some_and(|e| e.contains("pick its boundary again")), "{what}");
+                continue;
+            }
+            assert_eq!(patch_error(&s), None, "{what}");
+            let (area, _) = patched(&mut s);
+            assert!((area - 1600.0).abs() < 1e-9, "{what}: {area}");
+            assert_eq!(covers(&mut s), before, "{what}: where it was");
+            assert!(said(&s).is_some_and(|w| w.contains("was drawn again in sketch `A`")), "{what}: {:?}", said(&s));
+            // Picked again, the loop is the patch's own.
+            let now = loop_with(&mut s, &drawn);
+            run(&mut s, "timeline.edit", json!({ "feature": "Patch1", "set": { "profiles_3d": [now] } }));
+            assert_eq!((patch_error(&s), said(&s)), (None, None), "{what}, picked again");
+        }
+    }
+}
+
 /// The sides of a pyramid share their legs: with one leg gone, a patch on a side that had it does
 /// not move to a neighbour, and the patch on a side that did not stays (#36913).
 #[test]

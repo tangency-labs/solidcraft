@@ -210,6 +210,8 @@ pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
         .map(|part| match (mac, part) {
             (true, "Ctrl") if !control => "Cmd",
             (true, "Alt") => "Option",
+            (_, "OpenBracket") => "[",
+            (_, "CloseBracket") => "]",
             _ => part,
         })
         .collect::<Vec<_>>()
@@ -238,6 +240,14 @@ mod tests {
         // #22641: the pill was a literal "Ctrl F" even on macOS, where the shortcut is Cmd+F.
         assert_eq!(pill_chord(true), "Cmd F");
         assert_eq!(pill_chord(false), "Ctrl F");
+    }
+
+    #[test]
+    fn a_bracket_key_reads_as_its_character() {
+        for mac in [false, true] {
+            assert_eq!([chord_label_for_platform("OpenBracket", mac), chord_label_for_platform("CloseBracket", mac)], ["[", "]"]);
+        }
+        assert_eq!(chord_label_for_platform("Shift+CloseBracket", false), "Shift+]");
     }
 
     #[test]

@@ -2250,3 +2250,35 @@ fn a_collapsed_saved_sizes_section_still_takes_a_size_changed_elsewhere() {
     h.frames(2);
     assert_eq!(params(&h)["thread"], "Custom 12x1.75x60");
 }
+
+/// #36317: the Series, Designation and Class rows of a thread had no tooltip, while the first rows
+/// of the hole dialog did. A host that records each row's help shows they all carry one now.
+#[test]
+fn the_thread_rows_of_the_hole_dialog_carry_a_tooltip() {
+    use crate::dialogs::tool_body::Picks;
+    use solidcraft_ui_intent::form::Field;
+
+    #[derive(Default)]
+    struct Host(Vec<(String, Option<String>)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {
+            panic!("these rows pick nothing")
+        }
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0.extend(fields.iter().map(|f| (f.id.to_string(), f.help.map(str::to_string))));
+        }
+    }
+
+    let mut host = Host::default();
+    let offered: Vec<ThreadItem> = catalogue().iter().map(|c| c.item).collect();
+    let mut series = offered[0];
+    series_row(&mut host, "thread_series", &offered, &mut series);
+    let mut designation = String::from("M8");
+    designation_text(&mut host, "thread_designation", &mut designation, "");
+    let mut class = None;
+    class_choice(&mut host, "thread_class", &["6H".to_string()], &mut class, false);
+    assert_eq!(host.0.len(), 3, "{:?}", host.0);
+    for (id, help) in &host.0 {
+        assert!(help.as_deref().is_some_and(|h| !h.is_empty()), "the {id} row has no tooltip");
+    }
+}

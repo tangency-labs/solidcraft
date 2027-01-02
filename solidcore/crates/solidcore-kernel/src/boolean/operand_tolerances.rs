@@ -29,7 +29,9 @@ use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::p2::{cover_widest_tolerance, widest_tolerance};
+use crate::topology::brep::p2::{
+    cover_widest_tolerance, create_missing_uv_trim_curves, widest_tolerance,
+};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
@@ -803,6 +805,12 @@ impl CoarserTolerance {
     /// which makes its trims (tangency-labs/solidcraft#38238).
     const HAIR: f64 = 1e-3;
 
+    /// The most an edge's trims raise its tolerance by, once it covers the edge's gaps: to twice
+    /// the gap, and a hair. An imported part's bowed edges, 0.00415 mm off their faces, came out
+    /// of a boolean at that, and the check's trims made it 0.0083, past the result's limit; a part
+    /// measured before had them at 0.0083 already and was covered (tangency-labs/solidcraft#38238).
+    const TRIMS_RAISE: f64 = 2.0 * (1.0 + Self::HAIR);
+
     /// That of `operands` as they go into the boolean, after [`matched_tolerances`].
     #[must_use]
     pub fn of(operands: [&Brep; 2]) -> Self {
@@ -816,10 +824,21 @@ impl CoarserTolerance {
     /// left for it to refuse, and a result the check takes as it is ([`tolerance_too_wide`]) keeps
     /// its tolerance.
     ///
+    /// An edge without trims is judged with them: they are made here where the raise they bring
+    /// can matter, else the check makes them, after this.
+    ///
     /// # Errors
-    /// Those of [`cover_widest_tolerance`] and [`tolerance_too_wide`].
+    /// Those of [`cover_widest_tolerance`] and [`tolerance_too_wide`]; a cancellation or an
+    /// unported step in making the trims. Trims that fail otherwise are left to the check.
     pub fn cover(self, k: &Kernel, r: &mut Brep) -> Result<()> {
-        let widest = widest_tolerance(r)?;
+        let mut widest = widest_tolerance(r)?;
+        let limit = LARGE_SMALL_SIZE_RATIO * r.tolerance();
+        if self.0 > r.tolerance() && widest < limit && Self::TRIMS_RAISE * widest >= limit {
+            match create_missing_uv_trim_curves(k, r) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(()) | Err(_) => widest = widest_tolerance(r)?,
+            }
+        }
         if widest >= LARGE_SMALL_SIZE_RATIO * r.tolerance()
             && widest < LARGE_SMALL_SIZE_RATIO * self.0 * (1.0 + Self::HAIR)
             && tolerance_too_wide(k, r)?

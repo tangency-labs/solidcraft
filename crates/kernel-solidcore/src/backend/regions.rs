@@ -4,7 +4,7 @@
 
 use solidcore_ops::prism;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
-use solidcraft_kernel_api::{BoolOp, PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+use solidcraft_kernel_api::{BoolOp, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 
 use super::Solidcore;
 use crate::{Body, Result};
@@ -40,6 +40,10 @@ impl Regions for Solidcore {
 
     fn plane_section_regions(&self, body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>> {
         crate::plane_section_regions(body, plane, tolerance)
+    }
+
+    fn section_measure(&self, body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<SectionRegion>> {
+        crate::section_measure(body, plane, tolerance)
     }
 
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool> {

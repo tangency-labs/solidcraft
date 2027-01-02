@@ -8,6 +8,7 @@
 use solidcore::geom::certified::Verdict;
 use solidcore::kernel::Kernel;
 use solidcore::query::contact::{self as c, Contact, Prepared};
+pub use solidcore::query::contact::{GapPlacement, PlacedGap};
 use solidcore::query::flush_contact;
 use solidcore::query::line_contact;
 use solidcore::topology::brep::p3::brep_copy;
@@ -23,15 +24,41 @@ impl Answer for Vec<Contact> {}
 impl Answer for Vec<Point3> {}
 impl Answer for Verdict {}
 
-/// The bracket of the distance between two bodies' boundaries, at most the width asked.
+/// A bracket of the distance between two bodies or between their boundaries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gap {
-    /// No point of either boundary is nearer the other than this.
+    /// No point of either operand is nearer the other than this.
     pub lower: f64,
     /// The distance of the witness points, rounded up.
     pub upper: f64,
-    /// A point on each body `upper` apart, when one is known (the first on this body).
+    /// A point on each operand at most `upper` apart, when known (the first on this body).
     pub witness: Option<[[f64; 3]; 2]>,
+}
+
+/// Run a contact search with the caller's remaining kernel polls. An explicit
+/// cancellation keeps its own error even if it arrives at the fuel limit.
+fn with_contact_fuel<T>(
+    op: &'static str,
+    remaining: &mut usize,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let token = if *remaining == usize::MAX {
+        crate::cancel::CancelToken::after_polls(u64::MAX)
+    } else {
+        crate::cancel::CancelToken::with_fuel(*remaining as u64)
+    };
+    let result = crate::cancel::within(&token, f);
+    *remaining =
+        remaining.saturating_sub(usize::try_from(token.polls().unwrap_or(0)).unwrap_or(usize::MAX));
+    if let Some((spent, limit)) = token.out_of_fuel() {
+        if matches!(result, Err(Error::Cancelled))
+            && crate::cancel::current().is_some_and(|caller| caller.is_explicitly_cancelled())
+        {
+            return result;
+        }
+        return Err(Error::OutOfFuel { op, spent, limit });
+    }
+    result
 }
 
 fn array(p: Point3) -> [f64; 3] {
@@ -93,12 +120,7 @@ impl Body {
         poisoned(&[self, other])?;
         // The kernel bounds its subdivisions. Charge each poll to the caller's
         // budget, or just count it when the caller uses a deadline instead.
-        let token = if *remaining == usize::MAX {
-            crate::cancel::CancelToken::after_polls(u64::MAX)
-        } else {
-            crate::cancel::CancelToken::with_fuel(*remaining as u64)
-        };
-        let depth = crate::cancel::within(&token, || {
+        with_contact_fuel(CALL, remaining, || {
             run_on(CALL, &[("a", self), ("b", other)], |k| {
                 let a = copy_of(k, self)?;
                 let b = copy_of(k, other)?;
@@ -110,23 +132,7 @@ impl Body {
                     depth => depth.map(Some),
                 }
             })
-        });
-        *remaining = remaining
-            .saturating_sub(usize::try_from(token.polls().unwrap_or(0)).unwrap_or(usize::MAX));
-        if let Some((spent, limit)) = token.out_of_fuel() {
-            // `within` has restored the caller's token, without the local tank.
-            if matches!(depth, Err(Error::Cancelled))
-                && crate::cancel::current().is_some_and(|caller| caller.is_explicitly_cancelled())
-            {
-                return depth;
-            }
-            return Err(Error::OutOfFuel {
-                op: CALL,
-                spent,
-                limit,
-            });
-        }
-        depth
+        })
     }
 
     /// Whether this body and `other` meet at `tol` (the caller's: ops invents none): share
@@ -201,6 +207,35 @@ impl Body {
             upper: contact.upper,
             witness: contact.witness.map(|[p, q]| [array(p), array(q)]),
         })
+    }
+
+    /// The minimum gap between two solids already moved into `placement`'s common frame.
+    /// Returns the measured distance and world witness, or `None` beyond the cutoff.
+    ///
+    /// # Errors
+    /// An undecided gap, exhausted caller fuel, or failures of the exact contact query.
+    pub fn solid_gap(
+        &self,
+        other: &Body,
+        placement: &GapPlacement,
+        remaining: &mut usize,
+    ) -> Result<Option<PlacedGap>> {
+        const CALL: &str = "contact::solid_gap";
+        poisoned(&[self, other])?;
+        let contact = with_contact_fuel(CALL, remaining, || {
+            run_on(CALL, &[("a", self), ("b", other)], |k| {
+                let mut a = copy_of(k, self)?;
+                let mut b = copy_of(k, other)?;
+                c::solid_gap(k, &mut a, &mut b, placement)
+            })
+        })?;
+        placement
+            .answer(contact)
+            .map_err(|[lower, upper]| Error::ContactUndecided {
+                other: 0,
+                lower,
+                upper,
+            })
     }
 
     /// Whether this body and `other` are certified to share no interior volume without

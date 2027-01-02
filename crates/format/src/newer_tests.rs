@@ -127,6 +127,7 @@ fn first_match(list: &[Value], anchor: &Anchor) -> Option<usize> {
         Anchor::Id(id) => list.iter().position(|x| x.get("id").and_then(Value::as_u64) == Some(*id)),
         Anchor::Name(name) => list.iter().position(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str())),
         Anchor::Index { at, of } => (list.len() == *of && *at < list.len()).then_some(*at),
+        Anchor::Curve(curve) => list.iter().position(|x| curve_of(x) == Some(curve.as_str())),
     }
 }
 
@@ -183,7 +184,7 @@ fn each_element_gets_the_partner_a_search_from_the_start_finds() {
                     (_, None) => 3,
                     (Anchor::Id(_), _) => 0,
                     (Anchor::Name(_), _) => 1,
-                    (Anchor::Index { .. }, _) => 2,
+                    (Anchor::Index { .. } | Anchor::Curve(_), _) => 2,
                 };
                 seen[kind] += 1;
             }
@@ -527,6 +528,21 @@ fn left_out_elements_go_back_as_a_search_of_the_list_did() {
     assert!(back > 0 && clashed > 0, "{back} {clashed}");
 }
 
+/// Records of a list told apart by id go back beside others of their name, and stay out, named,
+/// when their id is taken. Their places in the file say which records were read.
+#[test]
+fn left_out_records_go_back_by_their_id() {
+    let mut said = NewerFile::new("App", &newer());
+    said.keep_record("scans", 0, json!({"id": 1, "name": "Scan", "x": 1}), "scan 1".into());
+    said.keep_record("scans", 2, json!({"id": 3, "name": "Scan", "x": 3}), "scan 3".into());
+    assert_eq!(said.not_understood, ["scan 1", "scan 3"]);
+    assert_eq!(said.left_out("scans"), BTreeSet::from([0, 2]));
+    assert!(said.left_out("params").is_empty());
+    let mut saved = json!({"scans": [{"id": 2, "name": "Scan"}, {"id": 3, "name": "New"}]});
+    assert_eq!(said.restore_into(&mut saved), ["`scans` element Scan, replaced by what was made here"]);
+    assert_eq!(saved, json!({"scans": [{"id": 2, "name": "Scan"}, {"id": 3, "name": "New"}, {"id": 1, "name": "Scan", "x": 1}]}));
+}
+
 /// Each path is named whole, however long the names and keys in it, while the lines that name
 /// fields fit in [`NAMED_BYTES`] together. The rest are counted in one more line, when comparing
 /// and when saving, and so are elements that can't go back.
@@ -584,4 +600,11 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
     assert!(expected.iter().map(String::len).sum::<usize>() + expected[1].len() > NAMED_BYTES);
     expected.push("5 more fields or elements".into());
     assert_eq!(said.restore_into(&mut saved), expected);
+}
+
+#[test]
+fn an_equation_records_own_curve_comes_before_a_degrees_field() {
+    let flat = serde_json::json!({"curve": "w1", "degrees": {"curve": "w2"}});
+    assert_eq!(curve_of(&flat), Some("w1"));
+    assert_eq!(curve_of(&serde_json::json!({"degrees": {"curve": "w2"}})), Some("w2"));
 }

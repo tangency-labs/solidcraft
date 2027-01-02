@@ -340,6 +340,11 @@ impl PrefsWriter {
         true
     }
 
+    /// The settings changed without input: the next frame saves.
+    fn changed(&mut self) {
+        self.trailing = true;
+    }
+
     /// The browser's storage refused the settings: write them again at the next chance.
     fn refused(&mut self) {
         *self = Self { written: None, trailing: true };
@@ -592,8 +597,9 @@ mod web {
     const CHINESE_SC_FONT_PATH: &str = "./fonts/CraftUI-SC.otf";
     const CHINESE_TC_FONT_PATH: &str = "./fonts/CraftUI-TC.otf";
     const KOREAN_FONT_PATH: &str = "./fonts/CraftUI-KR.otf";
+    const PERSIAN_FONT_PATH: &str = "./fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf";
 
-    type FontLoadResult = Rc<std::cell::RefCell<Option<Result<(String, Vec<u8>), String>>>>;
+    type FontLoadResult = Rc<std::cell::RefCell<Vec<(&'static str, Result<(String, Vec<u8>), String>)>>>;
     /// The fetches of drawing fonts that have finished, for the next frame to hand on.
     type DrawingFontsDone = Rc<std::cell::RefCell<Vec<(solidcraft_engine::sketch::fallback::WebFont, Result<Vec<u8>, String>)>>>;
 
@@ -635,7 +641,7 @@ mod web {
         recents_synced: bool,
         /// The recent designs last checked for one file on the computer listed twice.
         recents_checked: Vec<String>,
-        /// On-demand script fonts: fetched only when a CJK language is selected.
+        /// On-demand interface fonts, including the Arabic-script face for Persian.
         font: solidcraft_ui_egui::ui_kit::type_face::CjkFontLoader,
         font_result: FontLoadResult,
         /// The fetched Japanese font's bytes: kept so a language change can re-order the fallbacks.
@@ -646,8 +652,8 @@ mod web {
         chinese_kind: Option<&'static str>,
         /// The fetched Korean font's bytes: kept so a language change can re-order the fallbacks.
         korean_bytes: Option<Vec<u8>>,
-        /// Kind requested by the in-flight fetch (`"ja"`, `"zh"`, `"zh-TW"` or `"ko"`).
-        font_fetch_kind: Option<&'static str>,
+        /// The existing Arabic-script face, fetched when Persian is selected.
+        persian_bytes: Option<Vec<u8>>,
         /// The language the fonts were last set up for (a CJK UI leads with the CJK face).
         font_language: String,
         /// The fonts a drawing's text asked for, other than Japanese, each fetched once a session.
@@ -663,6 +669,8 @@ mod web {
         pointer_stream: Rc<std::cell::RefCell<solidcraft_ui_egui::input_sources::PointerFrame>>,
         /// The settings this tab wrote or loaded last, and those another tab wrote since (#8644).
         prefs_writer: crate::PrefsWriter,
+        /// The recent designs as `store_prefs` last saw them.
+        recent_seen: Vec<String>,
         prefs_warning: Option<String>,
         other_tab_prefs: PrefsInbox,
         /// The open designs followed for their kept copy, by `Session::uid` (#10220).
@@ -713,6 +721,12 @@ mod web {
         /// changed save ([`crate::PrefsWriter::due`]): a setting recorded a frame late is saved in
         /// that frame. eframe's own save still catches anything else.
         fn store_prefs(&mut self, ctx: &egui::Context) {
+            // A save ends some frames after the click that started it: its Recent entry is stored
+            // then, not with the next input, which may never come before the page closes.
+            if self.recent_seen != self.app.home.recent {
+                self.recent_seen.clone_from(&self.app.home.recent);
+                self.prefs_writer.changed();
+            }
             let motion_only = ctx.input(|i| i.events.iter().all(crate::pointer_motion_only));
             if !self.launch.persists() || !self.prefs_writer.due(motion_only) {
                 return;
@@ -1207,6 +1221,13 @@ mod web {
                     self.app.session.path = path;
                     self.app.session.doc_mut().name = name;
                     self.app.session.mark_unsaved();
+                    self.app.home.recent.retain(|p| p.strip_prefix(files::OPFS) != Some(disk::RECOVERY));
+                    // Opening the backup may have pushed the design's own entry off a full list.
+                    if let Some(own) = self.app.session.path.as_deref()
+                        && (vfs::exists(own) || disk::parse(own).is_some())
+                    {
+                        self.app.home.add_recent(own);
+                    }
                     self.app.home.open = false;
                     *self.files.recovery.borrow_mut() = None;
                     self.autosave_exists = true;
@@ -1524,60 +1545,69 @@ mod web {
                 Some("zh-TW") => self.chinese_bytes.is_some() && self.chinese_kind == Some("zh-TW"),
                 Some("ja") => self.cjk_bytes.is_some(),
                 Some("ko") => self.korean_bytes.is_some(),
+                Some("fa") => self.persian_bytes.is_some(),
                 _ => true,
             }
         }
 
-        /// Fetch and install a script font when a CJK language is selected. If that fails, this
+        /// Fetch and install a script font when a language needs one. If that fails, this
         /// session falls back to English (no tofu); the saved language preference is kept.
         fn tick_font(&mut self, ctx: &egui::Context) {
-            let done = self.font_result.borrow_mut().take();
-            if let Some(res) = done {
-                let kind = self.font_fetch_kind.take();
+            let done = std::mem::take(&mut *self.font_result.borrow_mut());
+            for (kind, res) in done {
                 let installed = match res {
                     Ok((path, bytes)) => {
-                        match kind {
-                            Some("zh") => {
+                        let installed = match kind {
+                            "zh" | "zh-TW" => {
                                 self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh");
+                                self.chinese_kind = Some(kind);
+                                true
                             }
-                            Some("zh-TW") => {
-                                self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh-TW");
-                            }
-                            Some("ko") => {
+                            "ko" => {
                                 self.korean_bytes = Some(bytes);
+                                true
                             }
-                            _ => {
+                            "fa" => {
+                                let language = solidcraft_ui_text::effective_language(&self.app.preferences.language);
+                                if solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes.clone(), language) {
+                                    self.persian_bytes = Some(bytes);
+                                    true
+                                } else {
+                                    log::warn!("Persian interface font does not cover Persian letters: {path}");
+                                    false
+                                }
+                            }
+                            "ja" => {
                                 solidcraft_engine::sketch::fallback::provide_web_font(
                                     solidcraft_engine::sketch::fallback::WebFont::Japanese,
                                     bytes.clone(),
                                 );
                                 self.cjk_bytes = Some(bytes);
+                                true
                             }
+                            _ => {
+                                log::warn!("unrecognized script font kind: {kind}");
+                                false
+                            }
+                        };
+                        if installed {
+                            log::info!("loaded web script font from {path}");
                         }
-                        log::info!("loaded web script font from {path}");
-                        true
+                        installed
                     }
                     Err(err) => {
-                        let path = match kind {
-                            Some("zh") => CHINESE_SC_FONT_PATH,
-                            Some("zh-TW") => CHINESE_TC_FONT_PATH,
-                            Some("ko") => KOREAN_FONT_PATH,
-                            _ => JAPANESE_FONT_PATH,
-                        };
-                        log::warn!("failed to fetch script font from {path}: {err}");
-                        if !matches!(kind, Some("zh" | "zh-TW")) {
+                        log::warn!("failed to fetch script font {kind}: {err}");
+                        if kind == "ja" {
                             solidcraft_engine::sketch::fallback::web_font_failed(solidcraft_engine::sketch::fallback::WebFont::Japanese);
                         }
                         false
                     }
                 };
                 let effective = solidcraft_ui_text::effective_language(&self.app.preferences.language);
-                if !installed && solidcraft_ui_egui::ui_kit::type_face::needs_cjk_font(effective) {
+                if !installed && effective == kind {
                     log::warn!("script font unavailable; showing English for this session");
                 }
-                self.font.finished(installed, &mut self.app.preferences.language);
+                self.font.finished_for(kind, installed, &mut self.app.preferences.language);
                 self.apply_fonts(ctx);
                 ctx.request_repaint();
             }
@@ -1609,6 +1639,9 @@ mod web {
                     effective,
                 );
             }
+            if let Some(bytes) = self.persian_bytes.clone() {
+                solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes, effective);
+            }
             self.font_language = effective.to_owned();
         }
 
@@ -1627,15 +1660,15 @@ mod web {
                 "zh" => CHINESE_SC_FONT_PATH,
                 "zh-TW" => CHINESE_TC_FONT_PATH,
                 "ko" => KOREAN_FONT_PATH,
+                "fa" => PERSIAN_FONT_PATH,
                 _ => JAPANESE_FONT_PATH,
             };
-            self.font_fetch_kind = Some(kind);
             let slot = self.font_result.clone();
             let ctx = ctx.clone();
             let path = path.to_owned();
             wasm_bindgen_futures::spawn_local(async move {
                 let res = fetch_font_bytes(&path).await.map(|bytes| (path, bytes));
-                *slot.borrow_mut() = Some(res);
+                slot.borrow_mut().push((kind, res));
                 ctx.request_repaint();
             });
         }
@@ -2030,12 +2063,12 @@ mod web {
                             recents_synced: false,
                             recents_checked: Vec::new(),
                             font: Default::default(),
-                            font_result: Rc::new(std::cell::RefCell::new(None)),
+                            font_result: Default::default(),
                             cjk_bytes: None,
                             chinese_bytes: None,
                             chinese_kind: None,
                             korean_bytes: None,
-                            font_fetch_kind: None,
+                            persian_bytes: None,
                             font_language,
                             drawing_fonts_asked: Default::default(),
                             drawing_fonts_done: Default::default(),
@@ -2045,6 +2078,7 @@ mod web {
                             mouse_buttons,
                             pointer_stream,
                             prefs_writer: crate::PrefsWriter::default(),
+                            recent_seen: Vec::new(),
                             prefs_warning: None,
                             other_tab_prefs,
                             keep_track: Default::default(),
@@ -2091,6 +2125,10 @@ fn main() {
     if compute_worker::start() {
         return;
     }
+    // The page shows an import once its parts are read, as the desktop does, and the window runs
+    // SMLib's check of them and their heal between frames (the desktop runs them on a thread).
+    // Not in a worker: it has no frames to run them in.
+    solidcraft_engine::kernel::ImportChecks::defer_on_this_thread(true);
     web::start();
 }
 
@@ -2369,6 +2407,15 @@ mod tests {
             !autosave_given_up(&meta, b"abc", Some("a1"), None, suppress_recovery_after_leave(&prefs)),
             "turning recovery back on ignores a prior departure"
         );
+    }
+
+    #[test]
+    fn a_change_without_input_is_saved_on_the_next_frame() {
+        let mut writer = PrefsWriter::default();
+        assert!(!writer.due(true), "nothing changed");
+        writer.changed();
+        assert!(writer.due(true));
+        assert!(!writer.due(true), "once is enough");
     }
 
     #[test]

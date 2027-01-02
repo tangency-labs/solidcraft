@@ -24,7 +24,7 @@
 
 use std::collections::BTreeSet;
 
-use solidcore::blend::consume::{plan, Consume};
+use solidcore::blend::consume::{plan, take_slits_out, Consume};
 use solidcore::blend::past_opening::edges_through;
 use solidcore::blend::run_out::RunOut;
 use solidcore::topology::edge;
@@ -180,6 +180,23 @@ pub(super) fn blend_consuming_faces(
     if at.is_empty() {
         return Ok(None);
     }
+    // a line that split a neighbour of a swallowed face now ends within it, where a round
+    // trimmed there goes wrong (tangency-labs/solidcraft#39728)
+    let edges_at: Vec<_> = at
+        .iter()
+        .filter_map(|&i| healed_order.edges.get(i).copied())
+        .collect();
+    with_body("blend_consuming_faces", &healed, |k, b| {
+        Ok(Ok::<_, Error>(take_slits_out(k, b)?))
+    })??;
+    let (_, healed_order) = healed.to_record()?;
+    let at: Option<Vec<usize>> = edges_at
+        .iter()
+        .map(|e| healed_order.edges.iter().position(|x| x == e))
+        .collect();
+    let Some(at) = at else {
+        return Ok(None);
+    };
     let sizes = vec![size; at.len()];
     let made = match blend_impl_in(
         &healed,
@@ -242,7 +259,7 @@ pub(super) fn blend_consuming_faces(
 ///
 /// # Errors
 /// The kernel's errors from the booleans and the volume.
-fn left_of(before: &Body, after: &Body, own: &RunOut) -> Result<f64> {
+pub(super) fn left_of(before: &Body, after: &Body, own: &RunOut) -> Result<f64> {
     let bar = Prism::of(own).body(own)?;
     let Some(taken) = crate::boolean::boolean(before.copy()?, bar, BooleanOp::Intersect)? else {
         return Ok(0.0);

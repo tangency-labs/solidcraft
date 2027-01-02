@@ -1,1 +1,0 @@
-sketch: an offset curve on a face runs on across smooth edges onto the faces joined to it, and from an edge along the edges continuing it tangentially onto them (#34046)

@@ -175,6 +175,39 @@ mod tests {
     }
 
     #[test]
+    fn curve_pick_holes_are_bounded_and_never_refused_for_not_fitting() {
+        let read = |pick: &Value| {
+            crate::format::validate_profile_selection(&pick.to_string()).is_ok() && serde_json::from_value::<ProfileSel>(pick.clone()).is_ok()
+        };
+        let pick = |holes: Value| json!({"type":"curves","loops":[["l1","l2"],["c1"]],"holes":holes});
+        assert!(read(&pick(json!([[["c2"]], []]))));
+        // A release before `holes` keeps the list as it was beside other loops, or another kind.
+        assert!(read(&pick(json!([[["c2"]]]))));
+        assert!(read(&pick(json!([[], [], []]))));
+        for mut other in [
+            json!({"type":"all"}),
+            json!({"type":"drawn_material_filled"}),
+            json!({"type":"indices","indices":[0]}),
+            json!({"type":"offset_boundaries","associations":["o1"]}),
+            json!({"type":"text_regions","links":["t1"]}),
+            json!({"type":"linked_faces","links":["k1"]}),
+            json!({"type":"sided_curves","loops":[[{"curve":"c1","side":"inside"}]]}),
+            json!({"type":"whole_boundaries","profiles":[{"outer":["c1"],"holes":[]}]}),
+            json!({"type":"mixed","picks":[{"type":"indices","indices":[0]}]}),
+        ] {
+            other["holes"] = json!([[["c2"]]]);
+            assert!(read(&other), "refused {other}");
+        }
+        // The sizes are still bounded, and a hole has a curve.
+        let holes = |count: usize| (0..count).map(|k| vec![format!("h{k}")]).collect::<Vec<_>>();
+        assert!(read(&pick(json!([holes(1024), []]))));
+        assert!(!read(&pick(json!([holes(1025), []]))));
+        assert!(!read(&pick(json!([[(0..513).map(|k| format!("h{k}")).collect::<Vec<_>>()]]))));
+        assert!(!read(&pick(json!(vec![json!([]); 1025]))));
+        assert!(!read(&pick(json!([[[]], []]))));
+    }
+
+    #[test]
     fn sided_profile_picks_bound_nonempty_lists_and_total_curve_entries() {
         let valid = |pick: Value| validate_raw(&json!({"features":[{"type":"extrude","profiles":pick}]})).is_ok();
         // An empty curves pick had no side data and remains readable.

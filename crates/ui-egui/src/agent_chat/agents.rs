@@ -205,8 +205,8 @@ impl Default for AgentConfig {
 pub const DEFAULT_REQUEST_TIMEOUT_S: u64 = 300;
 /// The shortest request timeout an endpoint can have.
 pub const MIN_REQUEST_TIMEOUT_S: u64 = 30;
-/// The longest request timeout an endpoint can have (an hour).
-pub const MAX_REQUEST_TIMEOUT_S: u64 = 3600;
+/// The longest request timeout an endpoint can have (a day, for a slow local model run overnight).
+pub const MAX_REQUEST_TIMEOUT_S: u64 = 86_400;
 
 /// A request timeout in range: seconds from a preferences file, the dialog or the control
 /// channel, rounded and clamped; anything not a finite number is the default.
@@ -414,6 +414,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "Ollama", base_url: "http://localhost:11434/v1" },
     // AI/ML API lists image, video and speech models too; the picker keeps the chat ones (#20006).
     ApiPreset { name: "AI/ML API", base_url: "https://api.aimlapi.com/v1" },
+    ApiPreset { name: "AIGROW", base_url: "https://aigrow.gg/v1" },
     ApiPreset { name: "Atlara", base_url: "https://api.atlara.ai/v1" },
     ApiPreset { name: "Atlas Cloud", base_url: "https://api.atlascloud.ai/v1" },
     ApiPreset { name: "bf16.ai", base_url: "https://api.bf16.ai/v1" },
@@ -644,6 +645,7 @@ mod tests {
             presets(Protocol::OpenAi).iter().any(|p| p.name == "Verda" && p.base_url == "https://inference.verda.com/v1" && key_safe_for(p.base_url))
         );
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "Verda"));
+        assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "AIGROW" && p.base_url == "https://aigrow.gg/v1" && key_safe_for(p.base_url)));
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -684,19 +686,20 @@ mod tests {
     }
 
     #[test]
-    fn request_timeouts_default_to_300_s_and_stay_between_30_s_and_an_hour() {
+    fn request_timeouts_default_to_300_s_and_stay_between_30_s_and_a_day() {
         assert_eq!(AgentConfig::default().request_timeout_s, 300);
         assert_eq!(request_timeout_s(600.4), 600);
         assert_eq!(request_timeout_s(1.0), 30);
         assert_eq!(request_timeout_s(-5.0), 30);
-        assert_eq!(request_timeout_s(1e300), 3600);
+        assert_eq!(request_timeout_s(7200.0), 7200, "an overnight job on a slow local model");
+        assert_eq!(request_timeout_s(1e300), 86_400);
         assert_eq!(request_timeout_s(f64::NAN), 300);
         assert_eq!(request_timeout_s(f64::INFINITY), 300);
         // An older preferences file has no timeout: the default; a hand-edited one is clamped where used.
         let old: AgentConfig = serde_json::from_str(r#"{"id":"api-1","kind":"api","base_url":"http://localhost:11434/v1","model":"m"}"#).unwrap();
         assert_eq!(old.request_timeout_s, 300);
         let wild: AgentConfig = serde_json::from_str(r#"{"id":"api-2","kind":"api","request_timeout_s":99999}"#).unwrap();
-        assert_eq!(Entry::from_config(&wild).request_timeout_s, 3600);
+        assert_eq!(Entry::from_config(&wild).request_timeout_s, 86_400);
         let saved = AgentConfig { id: "api-3".into(), kind: Kind::Api, request_timeout_s: 1200, ..Default::default() };
         let back: AgentConfig = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
         assert_eq!(back, saved);

@@ -1,0 +1,1 @@
+exchange: a circle or ellipse edge read back keeps both axes it was written with, where the second was made again from the first and the normal, so the last digits of a part's circles no longer move with each feature (#29354)

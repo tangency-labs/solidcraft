@@ -1811,8 +1811,11 @@ pub(super) fn focus_library(app: &mut SolveApp) {
     switch_kind(view, "appearances");
 }
 
-pub(super) fn invalidate(app: &mut SolveApp) {
-    app.render_workspace.view.library.loaded = false;
+/// A command changed the favourites: the Render library of every open design lists them again.
+pub(crate) fn favorites_changed(app: &mut SolveApp) {
+    for view in crate::documents::render_views(app) {
+        view.library.loaded = false;
+    }
 }
 
 pub(super) fn poll_import(app: &mut SolveApp, ctx: &egui::Context) {

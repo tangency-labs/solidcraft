@@ -706,8 +706,9 @@ fn renumbered() -> Failure {
 /// The body SMLib makes of `record` as given, and the record's face each of its faces is.
 fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
-    let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
+    let brep = crate::native::import_record(record, enclosing_first).map_err(failed)?;
     let (mut canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    let smlib_order = crate::native::exported_numbering(record, &canonical, &body_order);
     // The kernel may answer with a tolerance past the most a record may carry, which would refuse the
     // whole part for one loose vertex.
     let raised = canonical.vertices.iter_mut().map(|v| &mut v.tolerance).chain(canonical.edges.iter_mut().map(|e| &mut e.tolerance));
@@ -948,7 +949,7 @@ fn stitched_part(pieces: &[(u64, Body)], file_faces: usize, refused: &str) -> cr
     }
     let tol = 10.0 * pieces.iter().map(|(_, b)| b.tolerance()).fold(0.0, f64::max);
     let bodies: Vec<&Body> = pieces.iter().map(|(_, b)| b).collect();
-    let body = crate::surfaces::stitch(&bodies, tol)?;
+    let body = crate::surfaces::stitch_imported(&bodies, tol)?;
     // Each stitched face is the one face of the piece it was sewn from.
     let history = body.history().ok_or_else(|| KernelError::Failed("the stitch kept no history".into()))?;
     let face_origin = history

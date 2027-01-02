@@ -57,6 +57,7 @@ fn schemas_and_the_key_check_agree() {
             "series",
             "single",
             "sketch",
+            "target_features",
             "targets",
             "thread",
             "thread_class",

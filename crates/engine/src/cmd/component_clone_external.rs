@@ -855,6 +855,7 @@ pub(super) fn prepare_brought_feature(
     ) && !info.affected_bodies.is_empty()
     {
         f.participants = info.affected_bodies.clone();
+        f.participant_features.retain(|id| cloned_ids.contains(&id.0));
     }
     if let Some(delta) = info.frame_delta
         && !solidcraft_doc::is_identity(&delta)

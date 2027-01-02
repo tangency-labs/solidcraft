@@ -722,6 +722,71 @@ fn a_fillet_and_a_sketch_on_rib_walls_saved_under_numbered_names_open() {
     );
 }
 
+/// #40981: the level tops of blocks a Combine joins are one face. 0.18.2 named it by its number
+/// among the Combine's faces (`F8:face:5`) or after another of the blocks than today. A design
+/// saved so opens: the face is the one the saved point lies on, and so is an edge of it. A face a
+/// later feature made is none of the Combine's.
+#[test]
+fn a_combines_merged_face_saved_under_its_old_name_opens() {
+    let block = |s: &mut Session, name: &str, points: Value| {
+        run(s, "sketch.create", json!({"plane": "XY"}));
+        run(s, "sketch.line", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"distance": 11, "operation": "new", "body_name": name, "name": name}));
+    };
+    let mut s = crate::session();
+    block(&mut s, "A", json!([[0, 0], [15, 0], [15, 8], [0, 8], [0, 0]]));
+    block(&mut s, "B", json!([[0, 8], [7.2, 8], [7.2, 21], [0, 14], [0, 8]]));
+    block(&mut s, "C", json!([[8.4, 8], [16.7, 8], [16.7, 21.7], [8.4, 14], [8.4, 8]]));
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [[15, 4, 11]], "radius": 1}));
+    run(&mut s, "solid.combine", json!({"target": "C", "tools": ["A", "B"], "operation": "join", "name": "Joined"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [7.5, 4], "radius": 0.2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"to": [7.5, 4, 11], "direction": "positive", "operation": "new", "body_name": "Pin", "name": "Pin"}));
+    run(&mut s, "solid.fillet", json!({"body": "C", "edges": [[7.5, 0, 11]], "radius": 0.5, "name": "Round"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [3, 11, 11], "face_body": "C"}}));
+    run(&mut s, "sketch.circle.center", json!({"center": [3, 11], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "join", "targets": ["C"], "name": "Boss"}));
+    no_errors(&s);
+    let volumes = |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().map(|b| b.volume().unwrap()).collect() };
+    let made = volumes(&s);
+    assert!(made.iter().any(|v| (v - std::f64::consts::PI * 0.04 * 11.).abs() < 1e-6), "the pin ends on the top: {made:?}");
+
+    let id = |name: &str| s.doc.find_feature(name).unwrap().id;
+    let (joined, boss, a, b) = (id("Joined"), id("Boss"), id("A"), id("B"));
+    let doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let at = |name: &str| doc["features"].as_array().unwrap().iter().position(|f| f["name"] == name).unwrap();
+    let today = doc["features"][at("Pin")]["face_names"][0].as_str().unwrap().to_string();
+    let edge = doc["features"][at("Round")]["edge_names"][0].as_str().unwrap().to_string();
+    assert!(edge.contains(&today), "the round's edge is on the top: {edge} {today}");
+    let others: Vec<String> = [a, b].iter().map(|f| format!("F{f}:top")).filter(|n| *n != today).collect();
+    assert!(!others.is_empty(), "{today}");
+    for old in others.into_iter().chain([format!("F{joined}:face:5")]) {
+        let mut doc = doc.clone();
+        doc["features"][at("Pin")]["face_names"][0] = json!(old);
+        if old.contains(":face:") {
+            doc["features"][at("Round")]["edge_names"][0] = json!(edge.replace(&today, &old));
+        }
+        let mut t = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+        t.refresh();
+        no_errors(&t);
+        for (now, was) in volumes(&t).iter().zip(&made) {
+            assert!((now - was).abs() < 1e-6, "{old}: {now} for {was}");
+        }
+    }
+    let state = s.model.state();
+    let find = |x: f64, y: f64, z: f64| {
+        let p = solidcraft_kernel::api::record::Vec3::new(x, y, z);
+        let hit = solidcraft_doc::naming::locate_face(&state, &format!("F{joined}:face:5"), p)?;
+        Some(solidcraft_doc::naming::face_names(&state.bodies[hit.body])[hit.face].clone())
+    };
+    assert!(find(12., 4., 11.).is_some_and(|n| !n.starts_with(&format!("F{boss}:"))), "a point of the top");
+    assert_eq!(find(3., 11., 13.), None, "the top of the boss joined later");
+    assert_eq!(find(12., 4., 10.), None, "a point on no face");
+}
+
 /// A plate with a boss patterned 3 times along x, `pitch` apart.
 fn patterned_bosses(sketch_on_seed_first: bool) -> Session {
     let mut s = crate::session();

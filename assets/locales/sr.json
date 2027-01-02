@@ -3303,7 +3303,7 @@
   "prefs.browser_hover_shows_origin": "Прикажи ставку Исходиште испод показивача у стаблу модела",
   "prefs.browser_hover_shows_origin_help": "Прелазак мишем преко равни, осе или тачке исходишта у стаблу модела приказује је у приказу, и када је сакривена. Искључено: истиче се само раван исходишта која је већ приказана.",
   "prefs.browser_reveal_on_hover": "Прикажи при преласку мишем",
-  "prefs.browser_scroll_wheel": "Точкић миша у стаблу модела",
+  "prefs.browser_scroll_wheel": "Точкић миша",
   "prefs.browser_scroll_wheel.always_pan": "Увек помери",
   "prefs.browser_scroll_wheel.always_zoom": "Увек зумирај",
   "prefs.browser_scroll_wheel.automatic": "Аутоматски",

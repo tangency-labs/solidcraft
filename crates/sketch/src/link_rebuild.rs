@@ -166,7 +166,7 @@ fn arc_about_same_centre(c: &LCurve, old: &[Vec2], map: &[Option<usize>], lay: &
 }
 
 /// The one item of `items`, if there is exactly one.
-fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+pub(super) fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
     match (items.next(), items.next()) {
         (Some(x), None) => Some(x),
         _ => None,
@@ -382,7 +382,7 @@ fn needs_whole_line(k: &ConstraintKind, c: usize) -> bool {
 
 /// Does `k` depend on where arc `c` ends, not only on the circle it lies on? It cannot move to
 /// that whole circle then.
-fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
+pub(super) fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
     use ConstraintKind::*;
     match *k {
         Midpoint { l, .. } => l == c,

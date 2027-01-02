@@ -77,12 +77,57 @@ pub(super) fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
 }
 
 pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
-    let names = solidcraft_doc::naming::face_names(body);
-    let component = s.doc.model_body_component(body);
     if let Some(payload) = try_freeze_native(body) {
-        let faces = (0..body.body.face_count()).map(Some).collect();
-        return Ok(Frozen { payload, faces, names, component });
+        return Ok(as_records(s, body, payload));
     }
+    freeze_step(s, body).map(|(frozen, _)| frozen)
+}
+
+/// [`freeze`] for a copy that must hold the body exactly (a package without history): a flawed
+/// body STEP does not bring back as it is (an imported open body, #37071), or whose shape the
+/// kernel cannot measure to tell, is kept as records that say what is wrong with it, as a linked
+/// design's is.
+pub(super) fn freeze_exact(s: &Session, body: &ModelBody) -> Result<Frozen> {
+    if let Some(payload) = try_freeze_native(body) {
+        return Ok(as_records(s, body, payload));
+    }
+    let step = freeze_step(s, body);
+    if let Ok((_, read)) = &step
+        && shape(body).and_then(|was| Ok(same_shape(was, shape_of(read)?))).unwrap_or(false)
+    {
+        return step.map(|(frozen, _)| frozen);
+    }
+    match flawed_records(s, body) {
+        Some(payload) => Ok(as_records(s, body, payload)),
+        None => step.map(|(frozen, _)| frozen),
+    }
+}
+
+/// `body` frozen as `records` of itself: its faces keep their places.
+fn as_records(s: &Session, body: &ModelBody, records: FrozenPayload) -> Frozen {
+    Frozen {
+        payload: records,
+        faces: (0..body.body.face_count()).map(Some).collect(),
+        names: solidcraft_doc::naming::face_names(body),
+        component: s.doc.model_body_component(body),
+    }
+}
+
+/// The records of a body its check fails (or SMLib refuses), saying so; `None` when they would not
+/// say it needs repair (its check passed, or was stopped before it could tell), or do not read back.
+fn flawed_records(s: &Session, body: &ModelBody) -> Option<FrozenPayload> {
+    let issues = super::component_link::record_issues(&s.model, &body.name, &body.body, true);
+    if !issues.iter().any(|issue| issue.kind == solidcraft_kernel::IssueKind::NeedsRepair) {
+        return None;
+    }
+    let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues };
+    let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
+    let imp = solidcraft_kernel::records_import(&records).ok()?;
+    (imp.bodies.len() == 1).then_some(FrozenPayload::Records(records))
+}
+
+/// The body through STEP, and as it reads back.
+fn freeze_step(s: &Session, body: &ModelBody) -> Result<(Frozen, solidcraft_kernel::Body)> {
     let exported = solidcraft_kernel::step_export_with_face_ids(&[&body.body], "SolidCraft base body")?;
     let step: std::sync::Arc<str> = exported.text.into();
     let imported = solidcraft_kernel::step_import_shared(&step)?;
@@ -98,7 +143,9 @@ pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
     let faces = (0..body.body.face_count())
         .map(|k| written.get(k).filter(|entity| **entity != 0).and_then(|entity| read_faces.get(entity)).copied().flatten())
         .collect();
-    Ok(Frozen { payload: FrozenPayload::Step(step), faces, names, component })
+    let names = solidcraft_doc::naming::face_names(body);
+    let component = s.doc.model_body_component(body);
+    Ok((Frozen { payload: FrozenPayload::Step(step), faces, names, component }, read.body.clone()))
 }
 
 /// The largest gap (mm) between an edge and its face that [`freeze_as_saved`] states in a record: a
@@ -167,7 +214,7 @@ struct Trial {
 
 /// A body's shape as the checks compare it: faces, edges, vertices, shells, volume, centroid, and bounds.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Shape {
+struct Shape {
     faces: usize,
     edges: usize,
     vertices: usize,
@@ -181,13 +228,17 @@ pub(super) struct Shape {
 /// No motion: [`solidcraft_doc::kernel::Body::is_moved_from`] by it reads two records as the same.
 const IDENTITY: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
-pub(super) fn shape(body: &ModelBody) -> Result<Shape> {
-    let m = solidcraft_kernel::measure(&body.body)?;
+fn shape(body: &ModelBody) -> Result<Shape> {
+    shape_of(&body.body)
+}
+
+fn shape_of(body: &solidcraft_kernel::Body) -> Result<Shape> {
+    let m = solidcraft_kernel::measure(body)?;
     Ok(Shape {
-        faces: body.body.face_count(),
-        edges: body.body.edge_count(),
-        vertices: body.body.vertex_count(),
-        shells: body.body.shell_count(),
+        faces: body.face_count(),
+        edges: body.edge_count(),
+        vertices: body.vertex_count(),
+        shells: body.shell_count(),
         volume: m.volume,
         centroid: [m.centroid.x, m.centroid.y, m.centroid.z],
         bbox_min: [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z],
@@ -216,7 +267,7 @@ fn same_coords(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
 }
 
 /// The same topology and, within the kernel's measuring accuracy, the same volume, centroid, and bounds.
-pub(super) fn same_shape(a: Shape, b: Shape) -> bool {
+fn same_shape(a: Shape, b: Shape) -> bool {
     let vol_tol = 1e-6 * a.volume.abs().max(b.volume.abs()).max(1.0);
     let len_tol = 1e-4 * shape_scale(a).max(shape_scale(b)).max(1.0);
     (a.faces, a.edges, a.vertices, a.shells) == (b.faces, b.edges, b.vertices, b.shells)
@@ -224,6 +275,14 @@ pub(super) fn same_shape(a: Shape, b: Shape) -> bool {
         && same_coords(a.centroid, b.centroid, len_tol)
         && same_coords(a.bbox_min, b.bbox_min, len_tol)
         && same_coords(a.bbox_max, b.bbox_max, len_tol)
+}
+
+/// Whether `now` is `was` built again. The very same kernel body (shared data) is unchanged by
+/// construction, and so is one whose record is the same, read without measuring (a pattern's
+/// copies built again from the base feature's record, a body the kernel cannot measure); only a
+/// body built again differently is measured.
+pub(super) fn unchanged(was: &ModelBody, now: &ModelBody) -> Result<bool> {
+    Ok(now.body.same_shape(&was.body) || now.body.is_moved_from(&was.body, &IDENTITY) || same_shape(shape(was)?, shape(now)?))
 }
 
 /// Each string in `v` that `f` rewrites, rewritten; whether any was.
@@ -656,11 +715,7 @@ fn trial(
     }
     for b in after.bodies.iter().filter(|b| b.name != name) {
         let Some((was, component)) = others.get(&b.name) else { continue };
-        // The very same kernel body (shared data) is unchanged by construction, and so is one
-        // whose record is the same, read without measuring (a pattern's copies built again from
-        // the base feature's record); only a body built again differently is measured.
-        let unchanged = b.body.same_shape(&was.body) || b.body.is_moved_from(&was.body, &IDENTITY) || same_shape(shape(was)?, shape(b)?);
-        if !unchanged || doc.model_body_component(b) != *component {
+        if !unchanged(was, b)? || doc.model_body_component(b) != *component {
             return Err(bad(CMD, format!("{} is built from {name}'s history, so it would change", b.name)));
         }
     }

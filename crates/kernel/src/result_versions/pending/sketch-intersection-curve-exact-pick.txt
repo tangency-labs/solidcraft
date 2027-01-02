@@ -1,0 +1,1 @@
+sketch: Intersection Curve finds a picked face by its distance to the exact faces: a point on a curved wall close to an edge is on that wall, where the display triangles gave the face across the edge (#40364)

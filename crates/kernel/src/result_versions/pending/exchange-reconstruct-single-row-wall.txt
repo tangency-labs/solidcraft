@@ -1,0 +1,1 @@
+exchange: Convert Mesh's Reconstruct reads a wall of one row of facets as the plane, cylinder or cone it is, not as a ball or ring through its two circles, says that a ring of two rows could also be two bands, and keeps a flat end whose triangles start from its rim (#39152)

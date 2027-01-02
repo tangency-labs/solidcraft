@@ -3816,6 +3816,8 @@ fn render_only_revisions_preserve_model_source_bindings() {
     setups::persist_editor(&mut h.app, &before).unwrap();
     assert_ne!(h.app.session.design_token(), token, "saved Render settings are a committed edit");
     assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "history tracking does not change derived geometry");
+    h.app.run("appearance.identification_color", json!({"body":"Target","color":"#ff0000"})).unwrap();
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "identification colours leave the rendered finish unchanged");
     h.app.run("appearance.assign", json!({"bodies":["Target"],"color":"#123456"})).unwrap();
     assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&source)), "material changes still invalidate the source");
 }
