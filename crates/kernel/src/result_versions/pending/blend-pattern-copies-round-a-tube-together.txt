@@ -1,0 +1,1 @@
+blend: a pattern's copies of a chamfer or round with two picks on one edge, or with looser rims, are blended in one call: the same shape, its faces can come in another order (#10810)
