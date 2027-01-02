@@ -1,0 +1,1 @@
+offset: a flat face moved until its edge has passed a hole or a boss that cut it gives the part made there, where a fin of the face beside it was left standing (#43401)

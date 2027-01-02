@@ -210,6 +210,7 @@ use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, 
 
 use self::sheet_shape::SheetShape;
 
+mod cut_edges;
 mod cut_rounds;
 mod edge_rests;
 mod holes;
@@ -224,6 +225,7 @@ pub use crate::error::offset::OffsetFacesRefusal;
 pub use edge_rests::{may_rest_on_edges, rounds_left_on_edges};
 pub use slide::{fillet_cut_free, slide_with_fillets};
 pub use through_holes::close_openings;
+use through_holes::Across;
 
 const OP: &str = "offset::offset_faces";
 
@@ -266,6 +268,9 @@ const MOVED_FACE_WITHOUT_SURFACE: &str = "a face to move onto a given surface ca
      the marks are copied to every piece of a face";
 /// Why a move that takes a boss's foot along is refused though it was made.
 const HOLE_GONE: &str = "a hole or a pin of the part could be gone after the move";
+/// Why a move past a hole or a boss that cuts an edge of the moved face is refused though it was made.
+const CORNER_LEFT: &str = "the move takes an edge of the face past a hole or a boss that cuts it, \
+     and part of the old edge would stay behind";
 /// Why a removal names no sharp edge ([`OffsetFacesExecutive::take_off`]).
 const REMOVAL_WITHOUT_SHARP_EDGE: &str = "a blend's removal reported success without the sharp \
      edge it replaced the blend with, which every removal that succeeds makes";
@@ -7486,16 +7491,36 @@ impl OffsetFacesExecutive {
             // 1. The blends that follow, and the picked rounds.
             return self.follow_with_picked(k, b, faces, picked, how, tol);
         }
+        // (not in the fork, tangency-labs/solidcraft#43401) a move that leaves a corner of an edge a
+        // hole or a boss cuts where it was is no answer (`cut_edges`). A surface body has no hole to
+        // fill and drill again, so none is looked for there
+        let solid: &[FaceId] = if self.sheet { &[] } else { faces };
+        let corners = cut_edges::cut_corners(k, b, solid)?;
         // (not in the fork) a move that is refused is made again from the body as it was, the
-        // holes through rounds filled first and drilled again after (`through_holes`)
+        // holes across an edge of the moved faces, or through rounds, filled first and drilled
+        // again after (`through_holes`)
         match b.with_rollback(
-            |b| self.move_past_plain_holes(k, b, faces, distance, tol),
+            |b| {
+                self.move_past_plain_holes(k, b, faces, distance, tol)?;
+                if corners.one_left(k, b, distance, self.followed > 0)? {
+                    return Err(self.refuse(OffsetFacesRefusal::NotPutBack, CORNER_LEFT, None));
+                }
+                Ok(())
+            },
             Result::is_ok,
         ) {
             // (not where rounds are left behind: with its hole filled the moved face would cut into a
             // round the lug's tip rule is not for)
             Err(e) if !e.is_unported_or_cancelled() && self.trimmed != TrimmedRounds::Stay => {
-                self.past_through_holes(k, b, distance, tol, e)
+                let first = if corners.is_empty() {
+                    e
+                } else {
+                    match self.past_holes(k, b, distance, tol, Across::Edge, e) {
+                        Err(e) if !e.is_unported_or_cancelled() => e,
+                        r => return r,
+                    }
+                };
+                self.past_holes(k, b, distance, tol, Across::Round, first)
             }
             r => r,
         }
