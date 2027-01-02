@@ -6,8 +6,9 @@
 # At midnight Eastern, changed main commits build and publish a nightly pre-release.
 # A version with a suffix (0.2.0-rc.1) is a pre-release.
 # The macOS app is signed and notarized when the APPLE_* secrets exist. The Windows binaries and
-# MSI are Authenticode-signed through SignPath Foundation when the SIGNPATH_API_TOKEN secret exists
-# (see the windows job). Nothing else is signed yet.
+# MSI are Authenticode-signed with the SSL.com eSigner certificate when the ES_CREDENTIAL_ID secret
+# exists (release-branch builds; see the windows job), else through SignPath Foundation when the
+# SIGNPATH_API_TOKEN secret exists and WINDOWS_SIGNING is not off. Nothing else is signed yet.
 #
 #   Linux x86_64, aarch64   AppImage (+ .zsync), .deb, .rpm, .flatpak, .snap, .tar.gz packaging/linux
 #   Arch Linux x86_64, aarch64  .pkg.tar.zst, repackaged from the .tar.gz         the arch job
@@ -548,7 +549,7 @@ jobs:
     needs: version
     if: needs.version.outputs.build == 'true'
     # Blacksmith, like every other job. SignPath only signs builds from GitHub-hosted runners, so
-    # its steps stay off (WINDOWS_SIGNING=off) until Azure Artifact Signing replaces it.
+    # its steps stay off (WINDOWS_SIGNING=off); the SSL.com eSigner path below signs from any runner.
     runs-on: blacksmith-16vcpu-windows-2025
     # The installer icon is the committed assets/icons/app/windows/exports/solidcraft.ico.
     # actions: read lets the SignPath action read this job's details and fetch the uploaded
@@ -566,13 +567,26 @@ jobs:
           - { arch: arm64, target: aarch64-pc-windows-msvc }
     env:
       SOLIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
+      # Authenticode signing with the SSL.com eSigner (cloud) certificate (docs/releasing.md,
+      # "Windows signing"). Only when the ES_CREDENTIAL_ID secret exists, so forks, the release gate
+      # (no secrets) and this repository until the certificate arrives build exactly as before.
+      # Every eSigner signature counts against the certificate's signing plan, so by default only
+      # pushes to `release` sign; the ESIGNER_SIGNING repository variable set to `all` also signs
+      # nightlies and dispatched dry runs, and `off` turns eSigner off while keeping the secrets.
+      # eSigner wins over SignPath when both could run.
+      ESIGNER_SIGN: >-
+        ${{ secrets.ES_CREDENTIAL_ID != '' && vars.ESIGNER_SIGNING != 'off'
+        && (vars.ESIGNER_SIGNING == 'all' || (github.event_name == 'push' && github.ref == 'refs/heads/release')) }}
       # Authenticode signing through SignPath Foundation (docs/releasing.md, "Windows signing").
       # Only when the API token secret exists: forks and repositories without it build unsigned,
       # exactly as before. `if:` can't read secrets, so the check goes through this variable.
       # The WINDOWS_SIGNING repository variable set to `off` builds unsigned even with the token:
       # releases ship unsigned rather than with the self-signed test certificate until the real
-      # signing (Azure Artifact Signing) is wired in.
-      SIGN_WINDOWS: ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.WINDOWS_SIGNING != 'off' }}
+      # signing is wired in. Off whenever eSigner signs (above).
+      SIGN_WINDOWS: >-
+        ${{ secrets.SIGNPATH_API_TOKEN != '' && vars.WINDOWS_SIGNING != 'off'
+        && !(secrets.ES_CREDENTIAL_ID != '' && vars.ESIGNER_SIGNING != 'off'
+        && (vars.ESIGNER_SIGNING == 'all' || (github.event_name == 'push' && github.ref == 'refs/heads/release'))) }}
       # The one switch between the self-signed test certificate (test-signing) and the real one
       # (release-signing): a dispatch input, else the SIGNPATH_SIGNING_POLICY repository variable,
       # else test-signing.
@@ -594,7 +608,7 @@ jobs:
           dotnet tool install --global wix --version 5.0.2
           wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
       - name: Build and package (msi, portable zip)
-        if: env.SIGN_WINDOWS != 'true'
+        if: env.SIGN_WINDOWS != 'true' && env.ESIGNER_SIGN != 'true'
         shell: pwsh
         run: ./packaging/windows/package.ps1 -Arch ${{ matrix.arch }}
 
@@ -686,10 +700,56 @@ jobs:
           Write-Output "$($msi.Name) signed by $($sig.SignerCertificate.Subject) (status: $($sig.Status))"
           Copy-Item -Force $signed $msi.FullName
           "Windows ${{ matrix.arch }}: Authenticode-signed through SignPath (policy $env:SIGNPATH_SIGNING_POLICY, $($sig.SignerCertificate.Subject))." >> $env:GITHUB_STEP_SUMMARY
-      - name: Note the unsigned build
-        if: env.SIGN_WINDOWS != 'true'
+
+      # ---- SSL.com eSigner path --------------------------------------------------------------------
+      # packaging/windows/esigner-sign.ps1 downloads SSL.com's CodeSignTool (pinned, checksummed),
+      # signs in the cloud (SHA-256, RFC 3161 timestamp) and checks every file with signtool verify.
+      # Two rounds, as above: the .exe files first, so the MSI, the portable zip and the CLI zip all
+      # carry signed binaries; then the MSI built from them.
+      - name: Build and stage the binaries for signing (eSigner)
+        if: env.ESIGNER_SIGN == 'true'
         shell: pwsh
-        run: '"Windows ${{ matrix.arch }}: unsigned (no SIGNPATH_API_TOKEN secret, or WINDOWS_SIGNING is off)." >> $env:GITHUB_STEP_SUMMARY'
+        run: ./packaging/windows/package.ps1 -Arch ${{ matrix.arch }} -Phase stage
+      - name: Sign the binaries (SSL.com eSigner)
+        if: env.ESIGNER_SIGN == 'true'
+        shell: pwsh
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "target/windows-package/${{ matrix.arch }}"
+          $signed = "target/windows-package/esigner-exes-${{ matrix.arch }}"
+          $exes = 'solidcraft.exe', 'solidcraft-cli.exe', 'solidcraft-cli-full.exe'
+          ./packaging/windows/esigner-sign.ps1 -Files ($exes | ForEach-Object { "$stage/$_" }) -OutDir $signed
+          foreach ($exe in $exes) { Copy-Item -Force "$signed/$exe" "$stage/$exe" }
+      - name: Package the signed binaries (msi, portable zip; eSigner)
+        if: env.ESIGNER_SIGN == 'true'
+        shell: pwsh
+        run: ./packaging/windows/package.ps1 -Arch ${{ matrix.arch }} -Phase package
+      - name: Sign the MSI (SSL.com eSigner)
+        if: env.ESIGNER_SIGN == 'true'
+        shell: pwsh
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = Get-Item "dist/release/*.msi"
+          $signed = "target/windows-package/esigner-msi-${{ matrix.arch }}"
+          ./packaging/windows/esigner-sign.ps1 -Files $msi.FullName -OutDir $signed
+          Copy-Item -Force "$signed/$($msi.Name)" $msi.FullName
+          $sig = Get-AuthenticodeSignature $msi.FullName
+          "Windows ${{ matrix.arch }}: Authenticode-signed with SSL.com eSigner ($($sig.SignerCertificate.Subject))." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Note the unsigned build
+        if: env.SIGN_WINDOWS != 'true' && env.ESIGNER_SIGN != 'true'
+        shell: pwsh
+        run: '"Windows ${{ matrix.arch }}: unsigned (no ES_CREDENTIAL_ID or SIGNPATH_API_TOKEN secret for this build, or signing is off)." >> $env:GITHUB_STEP_SUMMARY'
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
