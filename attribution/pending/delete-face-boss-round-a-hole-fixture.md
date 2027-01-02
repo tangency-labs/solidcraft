@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/delete-face-boss-round-a-hole-refused-0.70.0.sc | SolidCraft contributors | Original design saved with the SolidCraft 0.70.0 release: a plate with a boss, a hole through both, and a refused Delete Face on the boss; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

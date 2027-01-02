@@ -152,6 +152,7 @@ pub use solidcore::feature_simplify;
 pub use solidcore::form_symmetry;
 pub mod record_check;
 pub mod revolve_plane;
+pub mod rim_cut;
 pub mod round_end;
 pub mod ruled_strip;
 pub mod seam_ends;
