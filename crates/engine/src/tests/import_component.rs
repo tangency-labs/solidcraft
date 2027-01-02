@@ -1400,9 +1400,18 @@ fn step_component_export_refuses_to_drop_bodies_placements_or_flat_options() {
     let body = s.world_state().unwrap().bodies[0].name.clone();
     refuse(&mut s, json!({"bodies": [body]}));
     refuse(&mut s, json!({"pmi": true}));
-    refuse(&mut s, json!({"persistent_face_names": true}));
-    refuse(&mut s, json!({"face_names": {(body.as_str()): {"F2:top": "inlet"}}}));
-    refuse(&mut s, json!({"named_selections": true}));
+    // Named-face options are supported for an untransformed single component export.
+    for params in [
+        json!({"persistent_face_names": true}),
+        json!({"face_names": {(body.as_str()): {"F2:top": "inlet"}}}),
+        json!({"named_selections": true}),
+    ] {
+        std::fs::write(&path, "previous export").unwrap();
+        let mut params = params;
+        params["path"] = json!(&path);
+        params["structure"] = json!("component");
+        s.execute("file.export_step", &params).unwrap();
+    }
     for mut params in [json!({"translate": [1, 0, 0]}), json!({"axis": [0, 0, 1], "angle": "90 deg"})] {
         params["occurrence"] = part["occurrence"].clone();
         run(&mut s, "occurrence.move", params);

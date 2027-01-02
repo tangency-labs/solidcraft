@@ -3000,7 +3000,24 @@ pub fn export_step_products_with_curves(
     folders: &Folders,
     form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    step_in_folders(state, (bodies, curves), name, meta, folders, form, true)
+    step_in_folders(state, (bodies, curves), name, meta, folders, form, true, None)
+}
+
+/// Write one product per placed body, with face names resolved in the same world as a flat
+/// export.
+#[allow(clippy::too_many_arguments)]
+pub fn export_named_step_products_with_curves(
+    state: &ModelState,
+    bodies: &[String],
+    curves: &[CurveSet],
+    names: &StepFaceNames,
+    persistent: bool,
+    name: &str,
+    meta: &Metadata,
+    folders: &Folders,
+    form: StepForm,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    step_in_folders(state, (bodies, curves), name, meta, folders, form, true, Some((names, persistent)))
 }
 
 /// The folders of placed bodies, by body name: the names from the top level down.
@@ -3017,9 +3034,10 @@ pub fn export_step_in_folders(
     folders: &Folders,
     form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    step_in_folders(state, (bodies, curves), name, meta, folders, form, false)
+    step_in_folders(state, (bodies, curves), name, meta, folders, form, false, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_in_folders(
     state: &ModelState,
     (bodies, curves): (&[String], &[CurveSet]),
@@ -3028,6 +3046,7 @@ fn step_in_folders(
     folders: &Folders,
     form: StepForm,
     product_each: bool,
+    naming: Option<(&StepFaceNames, bool)>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, mut notes) = exact_bodies(&selected_beside(state, bodies, curves)?, "STEP", !curves.is_empty())?;
@@ -3042,7 +3061,9 @@ fn step_in_folders(
         ..unnumbered(name.to_string())
     }];
     let mut made = std::collections::HashMap::new();
-    for (b, body) in bodies.iter().zip(&exchange) {
+    let labels = naming.map(|(names, persistent)| body_face_labels(&bodies, names, persistent)).transpose()?;
+    let mut product_labels = StepProductLabels::new();
+    for (source, (b, body)) in bodies.iter().zip(&exchange).enumerate() {
         let mut at = in_folders(&mut products, &mut made, 0, folders.get(&b.name).cloned().unwrap_or_default());
         if product_each {
             let own = products.len();
@@ -3053,17 +3074,20 @@ fn step_in_folders(
             at = own;
         }
         if let Some(p) = products.get_mut(at) {
+            if let Some(labels) = labels.as_ref().and_then(|labels| labels.get(source)) {
+                product_labels.insert((at, p.bodies.len()), labels.clone());
+            }
             p.bodies.push(ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() });
         }
     }
     let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
-    Ok((solidcraft_kernel::step_export_products_with_curves(&products, &[curves.to_vec()], 0, &header)?.into_bytes(), notes))
+    Ok((write_step_products_with_names(&products, &[curves.to_vec()], 0, &header, &product_labels)?, notes))
 }
 
 /// Names for face-annotated STEP or grouped mesh export, by placed body name and persistent face reference.
 pub type FaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
-/// Names for flat STEP export by placed body name and persistent face reference.
+/// Names for STEP export by placed body name and persistent face reference.
 pub type StepFaceNames = FaceNames;
 
 /// Resolve face references on the exported bodies before writing anything. With `persistent`,
@@ -3167,6 +3191,63 @@ fn named_faces<'a>(bodies: &[&solidcraft_doc::ModelBody], names: &'a StepFaceNam
         }
     }
     Ok(resolved)
+}
+
+/// The effective labels of one exported body. Only explicitly named faces must be written:
+/// persistent names may also cover a face that no exported shell uses.
+#[derive(Clone, Default)]
+struct BodyFaceLabels {
+    labels: std::collections::BTreeMap<usize, String>,
+    explicit: std::collections::BTreeSet<usize>,
+}
+
+type StepProductLabels = std::collections::BTreeMap<(usize, usize), BodyFaceLabels>;
+
+fn body_face_labels(bodies: &[&solidcraft_doc::ModelBody], names: &StepFaceNames, persistent: bool) -> Result<Vec<BodyFaceLabels>> {
+    let resolved = named_faces(bodies, names)?;
+    let mut labels: Vec<_> = bodies
+        .iter()
+        .map(|body| BodyFaceLabels {
+            labels: if persistent {
+                solidcraft_doc::naming::face_names(body).iter().cloned().enumerate().filter(|(_, name)| !name.is_empty()).collect()
+            } else {
+                Default::default()
+            },
+            explicit: Default::default(),
+        })
+        .collect();
+    for ((body, face), label) in resolved {
+        let body = labels.get_mut(body).ok_or(IoError::Empty)?;
+        body.labels.insert(face, label.to_owned());
+        body.explicit.insert(face);
+    }
+    Ok(labels)
+}
+
+/// The same writer and fast path as an unnamed assembly, plus verification that each explicit
+/// label was written on a face belonging to an exported shell.
+fn write_step_products_with_names(
+    products: &[solidcraft_kernel::ExportProduct],
+    curves: &[Vec<CurveSet>],
+    root: usize,
+    header: &solidcraft_kernel::StepHeader,
+    labels: &StepProductLabels,
+) -> Result<Vec<u8>> {
+    if labels.values().all(|body| body.labels.is_empty()) {
+        return Ok(solidcraft_kernel::step_export_products_with_curves(products, curves, root, header)?.into_bytes());
+    }
+    let written = solidcraft_kernel::step_export_products_with_curves_and_face_names(products, curves, root, header, |product, body, face| {
+        labels.get(&(product, body)).and_then(|body| body.labels.get(&face)).cloned().unwrap_or_default()
+    })?;
+    for (&(product, body), names) in labels {
+        for face in &names.explicit {
+            if written.face_ids.get(product).and_then(|bodies| bodies.get(body)).and_then(|faces| faces.get(*face)).copied().unwrap_or(0) == 0 {
+                let label = names.labels.get(face).map(String::as_str).unwrap_or_default();
+                return Err(IoError::Invalid(format!("STEP face names: the face named {label} belongs to no exported shell")));
+            }
+        }
+    }
+    Ok(written.text.into_bytes())
 }
 
 fn export_step_bodies(
@@ -4218,6 +4299,21 @@ pub fn step_assembly_from(
     root: StepAssemblyRoot,
     options: StepAssemblyOptions,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    step_assembly_from_named(doc, local, curves, name, root, options, None)
+}
+
+/// [`step_assembly_from`] with face labels from the placed world. A component's occurrences
+/// must give its shared body the same effective labels.
+#[allow(clippy::too_many_arguments)]
+pub fn step_assembly_from_named(
+    doc: &Document,
+    local: &ModelState,
+    curves: &ComponentCurves,
+    name: &str,
+    root: StepAssemblyRoot,
+    options: StepAssemblyOptions,
+    naming: Option<(&ModelState, &StepFaceNames, bool)>,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly");
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -4320,7 +4416,86 @@ pub fn step_assembly_from(
             set.clone_from(own);
         }
     }
-    Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, start, &header)?.into_bytes(), notes))
+    let labels = match naming {
+        Some((placed, names, persistent)) => {
+            let shared = shared_step_face_labels(doc, local, placed, names, persistent)?;
+            labels_in_reached_products(&products, start, &shared)
+        }
+        None => StepProductLabels::new(),
+    };
+    Ok((write_step_products_with_names(&products, &sets, start, &header, &labels)?, notes))
+}
+
+/// Resolve each placed body's labels, then require equal effective labels wherever those
+/// placements share the same definition. Missing labels on one occurrence also differ.
+fn shared_step_face_labels(
+    doc: &Document,
+    local: &ModelState,
+    placed: &ModelState,
+    names: &StepFaceNames,
+    persistent: bool,
+) -> Result<std::collections::BTreeMap<String, BodyFaceLabels>> {
+    let bodies: Vec<_> = placed.bodies.iter().filter(|body| !body.body.is_mesh()).collect();
+    let labels = body_face_labels(&bodies, names, persistent)?;
+    let mut by_world: std::collections::BTreeMap<_, _> = bodies.iter().zip(labels).map(|(body, labels)| (body.name.as_str(), labels)).collect();
+    let owners = doc.model_body_components(local);
+    let mut by_component: std::collections::BTreeMap<u64, Vec<_>> = std::collections::BTreeMap::new();
+    for (body, component) in local.bodies.iter().zip(owners) {
+        if !body.body.is_mesh() {
+            by_component.entry(component).or_default().push(body);
+        }
+    }
+    let world_names = solidcraft_doc::WorldNames::new(doc, local);
+    let mut shared: std::collections::BTreeMap<String, BodyFaceLabels> = std::collections::BTreeMap::new();
+    for (component, path, _) in doc.placements() {
+        for body in by_component.get(&component).into_iter().flatten() {
+            let world = world_names.name(&body.name, component, &path);
+            let labels = by_world.remove(world.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: no placed body {world}")))?;
+            match shared.get_mut(&body.name) {
+                Some(previous) => {
+                    if previous.labels != labels.labels {
+                        return Err(IoError::Invalid(format!(
+                            "STEP face names: occurrences of {} have different face names; use structure: products for per-occurrence names",
+                            body.name
+                        )));
+                    }
+                    previous.explicit.extend(labels.explicit);
+                }
+                None => {
+                    shared.insert(body.name.clone(), labels);
+                }
+            }
+        }
+    }
+    if let Some((world, _)) = by_world.into_iter().next() {
+        return Err(IoError::Invalid(format!("STEP face names: body {world} is outside the assembly export")));
+    }
+    Ok(shared)
+}
+
+/// A posed occurrence can have its own product, while an unused shared product is not written.
+/// Attach the definition's resolved labels only to products reached from the exported root.
+fn labels_in_reached_products(
+    products: &[solidcraft_kernel::ExportProduct],
+    root: usize,
+    shared: &std::collections::BTreeMap<String, BodyFaceLabels>,
+) -> StepProductLabels {
+    let mut todo = vec![root];
+    let mut reached = std::collections::BTreeSet::new();
+    let mut labels = StepProductLabels::new();
+    while let Some(product) = todo.pop() {
+        if !reached.insert(product) {
+            continue;
+        }
+        let Some(p) = products.get(product) else { continue };
+        todo.extend(p.children.iter().map(|(child, _, _)| *child));
+        for (body, definition) in p.bodies.iter().enumerate() {
+            if let Some(names) = shared.get(&definition.name) {
+                labels.insert((product, body), names.clone());
+            }
+        }
+    }
+    labels
 }
 
 /// The components of `doc` that hold nothing but converted welds: they go in the welds' folder

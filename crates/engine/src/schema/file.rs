@@ -157,7 +157,8 @@ pub struct ExportStepParams {
     /// Per-export names by placed body and persistent face reference. Each name can appear on several faces.
     #[serde(default)]
     pub face_names: solidcraft_io::StepFaceNames,
-    /// Use the names of saved face-only selections as STEP face names in a flat export.
+    /// Use the names of saved face-only selections as STEP face names. Without `structure`,
+    /// write a flat export.
     /// Default: false. A face cannot have two different names.
     #[serde(default)]
     pub named_selections: Option<bool>,
@@ -199,8 +200,9 @@ pub struct ExportStepParams {
     /// `products` writes each placed body as a separate product named after it under one assembly.
     /// `component` exports the only top-level occurrence as the root. It must have no rotation
     /// or translation, the design must have no root bodies, no bodies may be selected, and with
-    /// `visible_only` no body may be hidden. Face names, named selections and PMI need a flat
-    /// export, so omit them with either choice.
+    /// `visible_only` no body may be hidden. Both structures preserve face names and named
+    /// selections; occurrences sharing a component must have identical effective labels with
+    /// `component`, or use `products`. PMI needs a flat export, so omit it with either choice.
     /// `instance_suffix: false` is refused with `products`.
     #[serde(default)]
     pub structure: Option<StepStructureParam>,

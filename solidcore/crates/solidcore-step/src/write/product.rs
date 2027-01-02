@@ -317,6 +317,20 @@ pub fn products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>]
     products_naming(products, curves, root, header, |_, _, _| String::new(), |_, _, _| false)
 }
 
+/// Like [`products_with_curves`], naming each face by product, body and record face index.
+///
+/// # Errors
+/// As [`products_with_curves`].
+pub fn products_with_curves_and_face_names(
+    products: &[ExportProduct],
+    curves: &[Vec<CurveSet>],
+    root: usize,
+    header: &Header,
+    face_name: impl Fn(usize, usize, usize) -> String,
+) -> Result<Exported> {
+    products_naming(products, curves, root, header, face_name, |_, _, _| false)
+}
+
 /// [`products_with_face_names`], writing as an EDGE_CURVE each edge `keep_edge` picks (by product,
 /// body and record edge index) because something added to the file refers to it: a whole sphere's
 /// seam is otherwise left out ([`topology`]). `curves` are the products' curves, as
@@ -1207,6 +1221,18 @@ mod tests {
         }
         assert_eq!(written.face_ids, *ids);
         assert_eq!(written.text, expected);
+
+        // Names and sketch curves can be written together without changing any other entity.
+        let curves = [vec![], vec![sketch_curves("Rim")]];
+        let unnamed = products_with_curves(&list, &curves, 0, &header).unwrap();
+        let named = products_with_curves_and_face_names(&list, &curves, 0, &header, |product, body, face| {
+            if (product, body, face) == (1, 0, 1) { "probe's face".into() } else { String::new() }
+        })
+        .unwrap();
+        let id = unnamed.face_ids[1][0][1];
+        assert_eq!(named.face_ids, unnamed.face_ids);
+        assert_eq!(named.text, unnamed.text.replace(&format!("#{id}=ADVANCED_FACE(''"), &format!("#{id}=ADVANCED_FACE('probe''s face'")));
+        assert_eq!(named.text.matches("=GEOMETRIC_CURVE_SET(").count(), 1);
     }
 
     #[test]

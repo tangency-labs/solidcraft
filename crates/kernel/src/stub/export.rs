@@ -4,7 +4,7 @@
 // The refusals answer without reading their arguments.
 #![allow(unused_variables)]
 
-use solidcraft_kernel_api::step_export::{CurveSet, RoundFeature, StepExport, StepHeader, StepPmi};
+use solidcraft_kernel_api::step_export::{CurveSet, RoundFeature, StepExport, StepHeader, StepPmi, StepProductExport};
 
 use super::NO_KERNEL;
 use crate::{Body, KernelError, Result};
@@ -58,6 +58,20 @@ pub fn step_export_bodies_with_curves(
 /// # Errors
 /// Always, in the stub build.
 pub fn step_export_products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &StepHeader) -> Result<String> {
+    refused("STEP export")
+}
+
+/// Structured STEP export with face labels.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn step_export_products_with_curves_and_face_names(
+    products: &[ExportProduct],
+    curves: &[Vec<CurveSet>],
+    root: usize,
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize, usize) -> String,
+) -> Result<StepProductExport> {
     refused("STEP export")
 }
 

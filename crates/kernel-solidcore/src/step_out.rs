@@ -19,7 +19,7 @@ pub use pmi::{
 pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
 pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
-pub use solidcraft_kernel_api::step_export::{Ap242Edition, CurveSet, LengthUnit, SetCurve, StepExport, StepHeader};
+pub use solidcraft_kernel_api::step_export::{Ap242Edition, CurveSet, LengthUnit, SetCurve, StepExport, StepHeader, StepProductExport};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -79,10 +79,31 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
 /// at each place its product is. A product may have curves and no body.
 pub fn step_export_products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &StepHeader) -> Result<String> {
     let _span = solidcraft_profile::span("kernel", "step_export_products");
+    let list = export_products(products)?;
+    product::products_with_curves(&list, curves, root, &product_header(header)).map(|written| written.text).map_err(kernel_error)
+}
+
+/// Structured STEP export with face labels and the written face ids, indexed by product, body
+/// and record face.
+pub fn step_export_products_with_curves_and_face_names(
+    products: &[ExportProduct],
+    curves: &[Vec<CurveSet>],
+    root: usize,
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize, usize) -> String,
+) -> Result<StepProductExport> {
+    let _span = solidcraft_profile::span("kernel", "step_export_products");
+    let list = export_products(products)?;
+    product::products_with_curves_and_face_names(&list, curves, root, &product_header(header), face_name)
+        .map(|written| StepProductExport { text: written.text, face_ids: written.face_ids })
+        .map_err(kernel_error)
+}
+
+fn export_products<'a>(products: &[ExportProduct<'a>]) -> Result<Vec<product::ExportProduct<'a>>> {
     for b in products.iter().flat_map(|p| &p.bodies) {
         b.body.require_brep("STEP export")?;
     }
-    let list: Vec<product::ExportProduct> = products
+    Ok(products
         .iter()
         .map(|p| product::ExportProduct {
             part_number: p.part_number.clone(),
@@ -91,8 +112,7 @@ pub fn step_export_products_with_curves(products: &[ExportProduct], curves: &[Ve
             bodies: p.bodies.iter().map(export_body).collect(),
             children: p.children.clone(),
         })
-        .collect();
-    product::products_with_curves(&list, curves, root, &product_header(header)).map(|written| written.text).map_err(kernel_error)
+        .collect())
 }
 
 /// STEP text for bodies of one part, named after the file.

@@ -13,9 +13,23 @@ Update a selection with missing faces or resolve conflicting names before export
 
 For the same operation in a script, pass `"named_selections": true` to `file.export_step`.
 With `bodies`, only faces on those bodies participate. An explicit `face_names` entry for the
-same face must agree with the selection name. Face names require a flat export. Combining
-`"named_selections": true` with `"structure": "products"` or `"component"` fails before writing
-the file.
+same face must agree with the selection name. Without a structure setting, named selections
+use a flat export. To retain assembly structure, use either option described below.
+
+## Preserve assembly structure
+
+In scripts, `file.export_step` also accepts face labels with these explicit structure settings:
+
+- `"structure": "products"`: each placed body has its own product, so different occurrences of
+  the same part may have different labels.
+- `"structure": "component"`: retain the component tree, with the sole top-level occurrence
+  as root. All occurrences sharing a component must have the same effective labels on its
+  faces (including unnamed faces). If they differ, export fails before replacing the file;
+  use `products` instead.
+
+Both settings accept `face_names`, `persistent_face_names` and `named_selections`. The other
+structure restrictions still apply, including the restriction on PMI. The default export and
+the UI checkbox behave as before.
 
 ## Name individual faces
 
