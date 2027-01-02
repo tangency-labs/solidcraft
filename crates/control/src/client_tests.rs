@@ -276,7 +276,7 @@ fn a_request_still_running_is_waited_for_through_pending() {
     let r = c.call(Request::new("solid.slow", json!({"n": 2}))).unwrap();
     assert_eq!(r, json!({"method": "solid.slow", "params": {"n": 2}}));
     assert!(!c.has_outstanding());
-    assert_eq!(c.pending(), json!({"pending": null}));
+    assert_eq!(c.pending().unwrap(), json!({"pending": null}));
 }
 
 /// Past the wait, the call says the request is still running, and `pending` later has its end.
@@ -291,9 +291,84 @@ fn a_request_still_running_past_the_wait_is_reported_and_its_end_kept() {
     let CallError::StillRunning(m) = &e else { panic!("{e:?}") };
     assert!(m.starts_with(STILL_RUNNING) && m.contains("`solid.slow` (now)") && m.contains("will still apply"), "{m}");
     assert!(c.has_outstanding());
-    let end = c.pending();
+    let end = c.pending().unwrap();
     assert_eq!(end["done"], json!(true), "{end}");
     assert_eq!(end["reply"]["result"]["method"], json!("solid.slow"), "{end}");
+}
+
+/// #46698: after a reconnect (a fresh connection with nothing outstanding of its own),
+/// `Connection::pending` still queries the app so requests left running by other or closed
+/// connections appear in `others` with their note and can be cancelled by `{connection, id}`.
+#[test]
+fn pending_on_a_fresh_connection_reports_other_connections_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = channel::<ControlRequest>();
+    let (started_tx, started_rx) = channel::<()>();
+    let (release_tx, release_rx) = channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let mut started = Some(started_tx);
+        let mut release = Some(release_rx);
+        for req in rx {
+            if !req.ticket.take() {
+                let _ = req.reply.send(json!({"ok": false, "cancelled": true, "error": "cancelled"}));
+                continue;
+            }
+            if req.method == "blocker"
+                && let Some(s) = started.take()
+                && let Some(r) = release.take()
+            {
+                let _ = s.send(());
+                let _ = r.recv();
+            }
+            let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+        }
+    });
+    let waits = ServerWaits { short: Duration::from_millis(40), long: Duration::from_millis(40), token: Duration::from_secs(5) };
+    let hub = Arc::new(Hub::new(Probe, || {}, 1 << 20).with_waits(waits));
+    let stop = hub.listen_stoppable(listener, TOKEN.into(), tx, false).unwrap();
+
+    // Connection A holds the worker with `blocker`.
+    let mut a = Connection::new(APP, &addr(port), Some(TOKEN));
+    a.set_waits(Waits { pending: Duration::from_millis(20), settle: Duration::from_secs(5), poll: Duration::from_millis(5) });
+    let err = a.call(Request::new("blocker", json!({}))).unwrap_err();
+    assert!(matches!(err, CallError::StillRunning(_)), "{err:?}");
+    started_rx.recv_timeout(Duration::from_secs(5)).expect("blocker started");
+
+    // Connection B queues a second request and then disconnects (simulating a timed-out client).
+    let mut b = Connection::new(APP, &addr(port), Some(TOKEN));
+    b.set_waits(Waits { pending: Duration::from_millis(20), settle: Duration::from_secs(5), poll: Duration::from_millis(5) });
+    let err = b.call(Request::new("queued.sweep", json!({}))).unwrap_err();
+    assert!(matches!(err, CallError::StillRunning(_)), "{err:?}");
+    drop(b);
+
+    // Fresh Connection C (never connected yet) asks `pending`: must see `others` and its note.
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    let p = c.pending().unwrap();
+    assert!(p["pending"].is_null(), "{p}");
+    let others = p["others"].as_array().cloned().unwrap_or_default();
+    let queued = others.iter().find(|r| r["method"] == "queued.sweep").unwrap_or_else(|| panic!("expected queued.sweep in others: {p}"));
+    assert!(p["note"].as_str().is_some_and(|n| n.contains("other connections")), "{p}");
+
+    // Cancel the orphaned queued request from Connection C using its connection & id.
+    let cancelled = c.cancel(json!({"connection": queued["connection"], "id": queued["id"]})).unwrap();
+    assert_eq!(cancelled["outcome"], "removed", "{cancelled}");
+
+    // Release the blocker, wait for a follow-up round-trip so the worker drains, then check idle.
+    release_tx.send(()).unwrap();
+    let _ = a.pending();
+    assert_eq!(c.call(Request::new("ping", json!({}))).unwrap()["method"], "ping");
+    let idle = c.pending().unwrap();
+    assert_eq!(idle, json!({"pending": null}), "{idle}");
+
+    // When no app listens, `pending` reports `NotRunning` rather than claiming nothing is running.
+    let mut offline = Connection::new(APP, &addr(NEVER_LISTENING_PORT), Some(TOKEN));
+    assert!(matches!(offline.pending(), Err(CallError::NotRunning(_))));
+
+    drop(a);
+    drop(c);
+    stop.stop();
+    worker.join().unwrap();
 }
 
 /// An attached progress sink receives monotonically increasing `WaitProgress` updates while
@@ -372,7 +447,7 @@ fn a_refused_cancellation_leaves_the_request_pending() {
     assert!(connection.has_outstanding());
     connection.set_cancel_flag(None);
     connection.set_progress_sink(None);
-    assert_eq!(connection.pending()["reply"]["result"], "finished");
+    assert_eq!(connection.pending().unwrap()["reply"]["result"], "finished");
     assert!(!connection.has_outstanding());
     worker.join().unwrap();
 }
@@ -455,7 +530,7 @@ fn read_only_request_skips_settle_earlier_when_outstanding() {
     assert!(c.has_outstanding(), "outstanding request stays tracked");
 
     gate_tx.send(()).unwrap();
-    let settled = c.pending();
+    let settled = c.pending().unwrap();
     assert_eq!((&settled["done"], &settled["reply"]["result"]["method"]), (&json!(true), &json!("slow")), "{settled}");
     assert!(!c.has_outstanding());
 }

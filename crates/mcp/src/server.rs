@@ -105,9 +105,9 @@ fn uri_affected_by_design_change(uri: &str) -> bool {
 /// read-only queries return `false` to avoid redundant `document.revision` polls.
 fn tool_may_change_design(name: &str, args: &Value) -> bool {
     match name {
-        "running" | "quit_app" | "find_commands" | "skill_reference" | "list_commands" | "describe_command" | "version" | "crash_reports"
-        | "preferences" | "agent_cursor" | "assistant_list" | "assistant_read" | "inspect_design" | "measure" | "body_topology" | "capture_views"
-        | "cross_section" | "checkpoint" | "conjure_mode" => false,
+        "running" | "pending" | "cancel" | "quit_app" | "find_commands" | "skill_reference" | "list_commands" | "describe_command" | "version"
+        | "crash_reports" | "preferences" | "agent_cursor" | "assistant_list" | "assistant_read" | "inspect_design" | "measure" | "body_topology"
+        | "capture_views" | "cross_section" | "checkpoint" | "conjure_mode" => false,
         "documents" => args.get("action").is_some_and(|a| !a.is_null() && a.as_str() != Some("list")),
         "execute" => args.get("command").and_then(Value::as_str).is_none_or(|cmd| !crate::tools::is_read_only_command(cmd)),
         "call_command" => args.get("id").and_then(Value::as_str).is_none_or(|cmd| !crate::tools::is_read_only_command(cmd)),
@@ -327,7 +327,7 @@ Python: where you can run Python, the solidcraft package from PyPI (`pip install
 drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
 separate calls. It needs an installed SolidCraft or downloads its CLI once.\n\n\
 The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
-A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result.";
+A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result, `running` lists active requests, and `cancel` stops one.";
 
 /// [`INSTRUCTIONS`] for the core tool listing ([`Options::core_tools`]): the same guidance, with
 /// commands found by `find_commands` and run by `call_command`, and only tools the listing has.
@@ -385,7 +385,7 @@ Python: where you can run Python, the solidcraft package from PyPI (`pip install
 drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
 separate calls. It needs an installed SolidCraft or downloads its CLI once.\n\n\
 The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
-A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result.\n\n\
+A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result, `running` lists active requests, and `cancel` stops one.\n\n\
 These are the core tools: every other SolidCraft action is a command, found with `find_commands` and run with `call_command` or \
 as a `batch` step.";
 
@@ -422,7 +422,7 @@ Verify & finalize: fillets and chamfers go last. Before finishing, compare every
 internal features with `cross_section`, verify hole/wall numbers, and finish with `finalize_part` — you are done only when \
 `finalize_part` returns `ok: true` with passing independent STEP round-trip verification.\n\n\
 The user's current selection comes with every reply when connected to the desktop app. A call whose error starts \
-`still running:` was not cancelled: wait for it with `pending`.";
+`still running:` was not cancelled: wait for it with `pending`, inspect active requests with `running`, or stop one with `cancel`.";
 
 /// The design files a call opens or saves (#7181): `open` and `save`, and the commands they run
 /// (`doc.open`, `file.save`, `file.save_as`) through `execute` or as `batch` steps. Each reads or
@@ -816,10 +816,10 @@ impl Agent {
     /// The selection block for a reply (`None` when nothing is selected or the backend cannot say),
     /// plus any piggybacked `(document_id, revision)` if the backend included them.
     fn selection(&mut self, tool: &str, result: &Value, document: Option<&Value>) -> (Option<String>, Option<DesignState>) {
-        // `running` and `pending` ask how an earlier request is getting on: they never wait for
-        // another question to the app. Neither does a reply that says a request is still running,
-        // or one that never reached the app.
-        if matches!(tool, "running" | "pending") || Self::result_unavailable(result) || result["isError"] == true {
+        // `running`, `pending` and `cancel` act on an earlier request while the app's window thread
+        // may be busy: they never wait for another question to the app. Neither does a reply that
+        // says a request is still running, or one that never reached the app.
+        if matches!(tool, "running" | "pending" | "cancel") || Self::result_unavailable(result) || result["isError"] == true {
             return (None, None);
         }
         let params = match document {
@@ -928,7 +928,11 @@ impl Tools for Agent {
     }
 
     fn definition(&mut self, name: &str) -> Option<Value> {
-        self.listed = self.options();
+        // `running`, `pending` and `cancel` answer from the control server while the app's window
+        // thread may be busy: asking `mcp.options` first would wait behind that work.
+        if !matches!(name, "running" | "pending" | "cancel") {
+            self.listed = self.options();
+        }
         if crate::plugin_tools::is_plugin_tool(name) {
             crate::plugin_tools::definition_for(self.backend.as_mut(), name)
         } else {
