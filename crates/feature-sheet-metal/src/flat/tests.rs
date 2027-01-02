@@ -2013,7 +2013,8 @@ fn slanted_overhang_unsupported_outside_band_is_trimmed_without_relief_slot() {
 
 /// An outline that a cut took back to an obround relief 8 wide and 2 deep, the relief with it: the
 /// slivers beside its half round run on past the bend's end at x = 50 by the relief's width. The
-/// bend trims them unless it keeps them, and lists the end either way.
+/// bend trims them unless it keeps them, and lists the end either way. So it is at an end of the
+/// bend that leans, which has the same relief in the plate (#46825).
 #[test]
 fn slivers_beside_a_relief_cut_into_the_outline_stay_where_the_bend_keeps_them() {
     let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
@@ -2026,7 +2027,8 @@ fn slivers_beside_a_relief_cut_into_the_outline_stay_where_the_bend_keeps_them()
         line((58.0, 40.0), (0.0, 40.0)),
         line((0.0, 40.0), (0.0, 0.0)),
     ];
-    for keeps in [false, true] {
+    let reliefs = [Relief::Obround { width: 8.0, depth: 2.0 }, Relief::Lean { width: 8.0, depth: 2.0, round: true }];
+    for (relief, keeps) in reliefs.into_iter().flat_map(|relief| [(relief, false), (relief, true)]) {
         let plate =
             Panel { name: "plate".into(), surface: Surface::Plane, region: Region2 { outer: Loop2 { segs: segs.clone() }, holes: Vec::new() } };
         let flange = Panel { name: "flange".into(), surface: Surface::Plane, region: rect(0.0, -12.0, 50.0, 0.0) };
@@ -2038,7 +2040,7 @@ fn slivers_beside_a_relief_cut_into_the_outline_stay_where_the_bend_keeps_them()
             length: 50.0,
             ends: ZoneEnds { near: (0.0, 50.0), far: (0.0, 50.0) },
             tails: (Tail::Keep, Tail::Keep),
-            relief: (Relief::Outline, Relief::Obround { width: 8.0, depth: 2.0 }),
+            relief: (Relief::Outline, relief),
             k_factor: None,
             keeps_overhang: [[false, keeps], [false; 2]],
         };
@@ -2054,12 +2056,15 @@ fn slivers_beside_a_relief_cut_into_the_outline_stay_where_the_bend_keeps_them()
             ..Sheet::default()
         };
         let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap();
-        assert_eq!(dev.narrow, [(0, 0, 1)], "keeps: {keeps}");
-        assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "keeps: {keeps}");
+        let what = format!("{relief:?}, keeps: {keeps}");
+        assert_eq!(dev.narrow, [(0, 0, 1)], "{what}");
+        assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "{what}");
         let trims: Vec<_> = dev.trims.iter().filter(|t| t.panel == 0).collect();
-        let [band] = trims.as_slice() else { panic!("keeps: {keeps}: the band alone, no slot: {trims:?}") };
+        let [band] = trims.as_slice() else { panic!("{what}: the band alone, no slot: {trims:?}") };
         let reaches = bounds(&band.region).max.x;
-        assert!(if keeps { (reaches - 50.0).abs() < 1e-9 } else { reaches > 58.0 }, "keeps: {keeps}: the band runs to {reaches}");
+        assert!(if keeps { (reaches - 50.0).abs() < 1e-9 } else { reaches > 58.0 }, "{what}: the band runs to {reaches}");
+        // What the bend keeps is no corner that it takes.
+        assert!(!keeps || dev.corners.is_empty(), "{what}: {:?}", dev.corners);
     }
 }
 

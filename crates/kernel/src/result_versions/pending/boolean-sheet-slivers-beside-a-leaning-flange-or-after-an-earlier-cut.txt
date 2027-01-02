@@ -1,0 +1,1 @@
+boolean: a cut in a sheet metal part beside a wide obround bend relief leaves the slivers beside its half round also where the flange's end leans out over the relief, and where an earlier cut ended on the bend's line (#46825)

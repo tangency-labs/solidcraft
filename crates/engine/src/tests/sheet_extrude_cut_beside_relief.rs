@@ -3,6 +3,7 @@
 //! rule of `sheet_cut_into_relief.rs` as well. All volumes are worked out by hand.
 
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::PI;
 
@@ -249,4 +250,203 @@ fn a_cut_beside_a_wide_relief_saved_by_0_77_0_opens_as_saved() {
     near(&mut s, 5558.725636, "kept as saved");
     run(&mut s, "timeline.use_rebuilt", json!({}));
     near(&mut s, 5540.460199, "rebuilt");
+}
+
+/// What an obround relief `width` wide and `depth` deep takes of the plate below, and what it leaves
+/// of the bend's band beside its half round, on each side (one sliver), both in mm². The relief
+/// lies from x = 6 (or 2) to x = 14 and the band from y = 0 to the bend's line at y = 4.
+///
+/// 8 wide and 2 deep: the half round, of radius 4, has its middle at (10, 2) and ends at y = 6.
+/// Below y = 2 the relief is 8 wide, and of the 8 x 4 above, the half round leaves 16 (1 - π/4)
+/// in each corner. Of the band's 4 x 2 on each side above y = 2, it takes what lies under the
+/// circle from y = 2 to 4, √12 + 8 asin(1/2) = 2 √3 + 4 π/3, and leaves 8 - 2 √3 - 4 π/3 = 0.3471:
+/// 0.6942 mm³ of the plate, as #43315 has it.
+///
+/// 12 wide and 1 deep: the circle, of radius 6, has its middle at (8, -1), outside the plate, and
+/// ends at y = 5. The relief is its segment above y = 0, 5 high: 36 acos(1/6) - √35 = 44.6044.
+/// Above the band it has the cap from y = 4 on, 1 high: 36 acos(5/6) - 5 √11 = 4.5016. So each side
+/// of the band's 12 x 4 keeps (48 - 44.6044 + 4.5016) / 2 = 3.9486: 7.8971 mm³ of the plate.
+fn relief_by_hand(width: f64, depth: f64) -> (f64, f64) {
+    if (width, depth) == (8.0, 2.0) {
+        (48.0 - 32.0 * (1.0 - PI / 4.0), 8.0 - 2.0 * 3.0_f64.sqrt() - 4.0 * PI / 3.0)
+    } else {
+        assert_eq!((width, depth), (12.0, 1.0), "worked out by hand for these two only");
+        let (segment, cap) = (36.0 * (1.0_f64 / 6.0).det_acos() - 35.0_f64.sqrt(), 36.0 * (5.0_f64 / 6.0).det_acos() - 5.0 * 11.0_f64.sqrt());
+        (segment, (48.0 - segment + cap) / 2.0)
+    }
+}
+
+/// A plate 60 x 40 x 2 with a flange 15 high on y = 0, 14 in from both ends, and obround reliefs
+/// `width` wide and `depth` deep. The bend takes the plate's 32 x 4 under it, so the plate ends at
+/// the bend's line, y = 4, between the reliefs. `lean`: the flange is drawn as a profile, whose end
+/// at x = 14 leans out over the relief, by that much at its top; the other end is square.
+/// Returns the part and what it weighs.
+///
+/// A flange that leans: its side is the line x = 14 - z lean/15. Its flat part, from z = 4 to 15,
+/// is 32 + z lean/15 long: 2 (32 x 11 + (225 - 16)/2 lean/15) = 2 (352 + 209 lean/30) mm³. Its
+/// bend tapers evenly from 32 at the plate to 32 + 4 lean/15 at the flange, 32 + 2 lean/15 on
+/// average, each millimetre π/4 (4² - 2²) = π/4 x 12.
+fn low_plate(width: f64, depth: f64, lean: Option<f64>) -> (Session, f64) {
+    let mut s = Session::default();
+    let rule = json!({
+        "name": "Q", "active": true, "thickness": 2, "k_factor": 0.44, "bend_radius": 2, "gap": 0.5,
+        "relief_width": width, "relief_depth": depth,
+    });
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    let bare = 2.0 * (60.0 * 40.0 - 32.0 * 4.0 - 2.0 * relief_by_hand(width, depth).0);
+    let Some(lean) = lean else {
+        let flange = json!({"edges": [[30, 0, 2]], "height": 15, "start_setback": 14, "end_setback": 14, "bend_relief_shape": "obround"});
+        run(&mut s, "sheet.flange", flange);
+        return (s, bare + 32.0 * FLANGE_MM);
+    };
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[14, 0], [46, 0], [46, 15], [14.0 - lean, 15]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"edges": [[30, 0, 2]], "height": 15, "profile": "Profile", "bend_relief_shape": "obround"}));
+    let flange = (32.0 + 2.0 * lean / 15.0) * (FLANGE_MM - 22.0) + 2.0 * (352.0 + 209.0 * lean / 30.0);
+    (s, bare + flange)
+}
+
+/// The box from (-5, -5, -5) to (`x`, `y`, 20), cut from the part: with a box, which is read off the
+/// cut body, or with an Extrude of its rectangle, which is read from the sketch. What the cut said
+/// where it was refused.
+fn corner_cut(s: &mut Session, x: f64, y: f64, by_box: bool) -> std::result::Result<(), String> {
+    let cut = if by_box {
+        s.execute("solid.box", &json!({"corner": [-5, -5, -5], "length": x + 5.0, "width": y + 5.0, "height": 25, "operation": "cut"}))
+    } else {
+        let name = format!("Cut to {y}");
+        run(s, "sketch.create", json!({"plane": "XY", "offset": -5, "name": name}));
+        run(s, "sketch.line", json!({"points": [[-5, -5], [x, -5], [x, y], [-5, y]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        s.execute("solid.extrude", &json!({"sketch": name, "distance": 25, "operation": "cut"}))
+    };
+    cut.map(|_| ()).map_err(|e| format!("refused: {e}"))
+}
+
+/// What is wrong with the part's volume, if it is not `want`.
+fn off(s: &mut Session, want: f64, what: &str) -> Option<String> {
+    let got = volume(s);
+    ((got - want).abs() >= 1e-3).then(|| format!("{what}: {got}, not {want}"))
+}
+
+/// The cuts `steps` in turn, each a box to (x, y) and what the part weighs after it: every one that
+/// is refused or leaves another weight, up to the first that is refused.
+fn cuts_off(s: &mut Session, by_box: bool, steps: &[(f64, f64, f64)], what: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for &(x, y, want) in steps {
+        let what = format!("{what}, cut to ({x}, {y})");
+        match corner_cut(s, x, y, by_box) {
+            Ok(()) => wrong.extend(off(s, want, &what)),
+            Err(e) => {
+                wrong.push(format!("{what}: {e}"));
+                break;
+            }
+        }
+    }
+    wrong
+}
+
+/// What the box to (`x`, `y`) takes of the plate with reliefs 8 wide and 2 deep, `y` at least 6:
+/// all of the ear up to the relief at x = 6; up to the relief's middle at x = 10, also what the
+/// plate has there beside the relief's half.
+fn corner_took(x: f64, y: f64) -> f64 {
+    2.0 * if x == 6.0 { 6.0 * y } else { 10.0 * y - relief_by_hand(8.0, 2.0).0 / 2.0 }
+}
+
+/// #46825: the flange's end leans out over the relief, by 1 and by 3 at its top, which stays clear
+/// of a box that ends at x = 6 or 10 (the side is no nearer than x = 11). The cut takes what the box
+/// holds of the plate and nothing else: the slivers beside the relief's half round stay, as beside a
+/// flange whose end is square (drawn as a profile too, leaning by nothing). They went with the cut,
+/// two of them at x = 6 and the one beside the bend at x = 10. Nor does anything of the relief come
+/// back under the leaning bend (#43134): in the flat the bend's end runs from (14, 4) out to
+/// x = 14 - 4 lean/15 where the flange starts, over the relief.
+#[test]
+fn a_cut_beside_a_wide_relief_keeps_its_slivers_where_the_flange_leans_out() {
+    let mut wrong = Vec::new();
+    for lean in [0.0, 1.0, 3.0] {
+        for (x, by_box) in [(6.0, true), (6.0, false), (10.0, true), (10.0, false)] {
+            let what = format!("leaning {lean}, by a box: {by_box}");
+            let (mut s, folded) = low_plate(8.0, 2.0, Some(lean));
+            wrong.extend(off(&mut s, folded, &format!("{what}, before the cut")));
+            wrong.extend(cuts_off(&mut s, by_box, &[(x, 9.0, folded - corner_took(x, 9.0))], &what));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// #46825: a first box that ends on the bend's line, y = 4, then one that goes on to y = 9. The
+/// second takes all that the first took, so the part is the one the second gives alone: the slivers
+/// beside the relief's half round stay, folded and flat, beside a straight flange and one that
+/// leans. After the first cut the plate's edge runs along the bend's line past the relief, and the
+/// slivers stand; the second took them, both at x = 6 and the one beside the bend at x = 10.
+#[test]
+fn a_second_cut_beside_a_wide_relief_keeps_the_slivers_the_first_left() {
+    // What the first box takes up to the relief's middle: 10 x 4, less the relief's half below
+    // y = 4, which is the band's 4 x 4 there less one sliver.
+    let first_middle = 2.0 * (10.0 * 4.0 - (16.0 - relief_by_hand(8.0, 2.0).1));
+    let mut wrong = Vec::new();
+    for lean in [None, Some(1.0), Some(3.0)] {
+        for (x, first, by_box) in [(6.0, 48.0, true), (6.0, 48.0, false), (10.0, first_middle, true), (10.0, first_middle, false)] {
+            let what = format!("leaning {lean:?}, by a box: {by_box}");
+            let (mut s, folded) = low_plate(8.0, 2.0, lean);
+            let both = folded - corner_took(x, 9.0);
+            let said = cuts_off(&mut s, by_box, &[(x, 4.0, folded - first), (x, 9.0, both)], &what);
+            if said.is_empty() && lean.is_none() {
+                run(&mut s, "sheet.unfold", json!({}));
+                let flat = both - 32.0 * FLANGE_MM + 32.0 * FLAT_FLANGE_MM;
+                wrong.extend(off(&mut s, flat, &format!("{what}, cut to x = {x} twice, unfolded")));
+            }
+            wrong.extend(said);
+        }
+    }
+    // First cuts that stop short of the bend's line or go past it were right, and stay so.
+    for y in [3.0, 5.0] {
+        let (mut s, folded) = low_plate(8.0, 2.0, None);
+        let steps = [(6.0, y, folded - 2.0 * 6.0 * y), (6.0, 9.0, folded - corner_took(6.0, 9.0))];
+        wrong.extend(cuts_off(&mut s, true, &steps, "a straight flange"));
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// #46825: reliefs 12 wide and 1 deep, from x = 2 to 14. Their round is a segment of a circle whose
+/// middle lies outside the plate, so what it leaves of the band is much more: 7.8971 mm³ on each
+/// side. Cut up to the relief at x = 2, first to the bend's line and then to y = 9, both stay
+/// (15.7942 mm³ went with the second cut); cut to the relief's middle at x = 8, the one beside the
+/// bend does.
+#[test]
+fn a_second_cut_beside_a_relief_wider_than_deep_keeps_what_the_round_leaves() {
+    let (relief, sliver) = relief_by_hand(12.0, 1.0);
+    // The box to the middle takes 8 wide up to `y`, less the ear-side half of the relief: below
+    // y = 4 that is the band's 6 x 4 less one sliver.
+    let middle = |y: f64| 2.0 * (8.0 * y - if y > 4.5 { relief / 2.0 } else { 24.0 - sliver });
+    let mut wrong = Vec::new();
+    for (x, first, both) in [(2.0, 2.0 * 2.0 * 4.0, 2.0 * 2.0 * 9.0), (8.0, middle(4.0), middle(9.0))] {
+        let (mut s, folded) = low_plate(12.0, 1.0, None);
+        wrong.extend(off(&mut s, folded, "before the cuts"));
+        wrong.extend(cuts_off(&mut s, true, &[(x, 4.0, folded - first), (x, 9.0, folded - both)], "12 wide and 1 deep"));
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// `two-cuts-beside-a-wide-bend-relief-0.80.0.sc` is the plate with reliefs 8 wide and 2 deep and a
+/// straight flange, cut to x = 6 up to the bend's line and then up to y = 9, saved by the 0.80.0
+/// release without the two slivers. It opens as saved and says so; built again, both slivers stay.
+#[test]
+fn two_cuts_beside_a_wide_relief_saved_by_0_80_0_open_as_saved() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/two-cuts-beside-a-wide-bend-relief-0.80.0.sc");
+    let (relief, sliver) = relief_by_hand(8.0, 2.0);
+    let rebuilt = 2.0 * (60.0 * 40.0 - 32.0 * 4.0 - 2.0 * relief) + 32.0 * FLANGE_MM - corner_took(6.0, 9.0);
+    let saved = rebuilt - 2.0 * 2.0 * sliver;
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    near(&mut s, saved, "opened as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said:?}");
+    near(&mut s, saved, "kept as saved");
+    run(&mut s, "timeline.use_rebuilt", json!({}));
+    near(&mut s, rebuilt, "rebuilt");
 }
