@@ -6897,7 +6897,7 @@ mod tests {
                 .map(|w| w[1] - w[0])
                 .filter(|span| *span > 0.0)
         };
-        let h = spans().next().unwrap().min(spans().last().unwrap());
+        let h = spans().next().unwrap().min(spans().next_back().unwrap());
         near.max(16.0 * f64::EPSILON * at.length() * 6.0 / (h * h))
     }
 
