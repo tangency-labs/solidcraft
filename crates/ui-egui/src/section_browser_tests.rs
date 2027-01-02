@@ -2070,6 +2070,48 @@ fn a_click_on_a_thin_rings_rim_takes_that_rim() {
     }
 }
 
+/// Selection distance (#42042) is how near the pointer must be to the edges and corners of a cut
+/// too, as it is for those of a body in the same view.
+#[test]
+fn the_edges_and_corners_of_a_cut_follow_the_selection_distance() {
+    use crate::viewport::{Hit, pick_cached, pick_rows, projection};
+    let mut h = block_cut_through_its_hole();
+    h.app.run("solid.box", json!({"length": 30, "width": 10, "height": 25, "corner": [80, 25, 0], "body_name": "Whole"})).unwrap();
+    h.call("ui.view", json!({"view": "front"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    for (n, x) in [(1, 11), (2, 49)] {
+        h.step(&json!({"move": {"world": [x, 20, 12]}})).unwrap();
+        wait(&mut h, "the cut face offers its border", |h| h.app.cut_faces.offered() == n);
+    }
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let screen = |x: f64, y: f64, z: f64| proj.to_screen(cad_values::Vec3::new(x, y, z)).unwrap();
+    // Off the cut's edge into the hole and off its corner below the block, off the whole body to its right.
+    let (right, down) = (egui::vec2(1.0, 0.0), egui::vec2(0.0, 1.0));
+    let cut = [(screen(22.0, 20.0, 12.0), right), (screen(22.0, 20.0, 0.0), down)];
+    let whole = [(screen(110.0, 25.0, 12.0), right), (screen(110.0, 25.0, 0.0), right)];
+    let edge = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::CutEdge { .. } | Hit::Edge { .. }));
+    let corner = |hits: &[Hit]| hits.iter().any(|hit| matches!(hit, Hit::CutVertex { .. } | Hit::Vertex { .. }));
+    for distance in [1.0, 6.0, 12.0, 20.0_f32] {
+        h.app.preferences.selection_distance = distance;
+        let mut hits = |(at, away): (egui::Pos2, egui::Vec2), pixels: f32| -> Vec<Hit> {
+            let hover = pick_cached(&mut h.app, &proj, at + away * pixels);
+            let listed = pick_rows(&h.app, &proj, at + away * pixels, false);
+            assert_eq!((edge(&hover), corner(&hover)), (edge(&listed), corner(&listed)), "Select Other lists what lights up");
+            hover
+        };
+        // A corner reaches 7 pixels where an edge reaches 6.
+        let reach = distance * 7.0 / 6.0;
+        for (what, [side, end]) in [("the cut", cut), ("a body", whole)] {
+            let off = [distance - 0.4, distance + 0.4].map(|pixels| edge(&hits(side, pixels)));
+            assert_eq!(off, [true, false], "an edge of {what} at {distance} pixels");
+            let off = [reach - 0.4, reach + 0.4].map(|pixels| corner(&hits(end, pixels)));
+            assert_eq!(off, [true, false], "a corner of {what} at {distance} pixels");
+        }
+        assert!(hits(cut[0], 0.0).iter().any(|hit| matches!(hit, Hit::CutEdge { .. })), "the edge is the cut's");
+        assert!(hits(cut[1], 0.0).iter().any(|hit| matches!(hit, Hit::CutVertex { .. })), "the corner is the cut's");
+    }
+}
+
 /// While a preview shows a part somewhere else, its cut face is measured there (#6620), by the
 /// readout and by Measure, and back in its place after. A 60 x 40 x 25 mm block cut through its
 /// ⌀16 mm hole has a face of 22 x 25 mm; shown 12 mm further back the cut misses the hole and is
