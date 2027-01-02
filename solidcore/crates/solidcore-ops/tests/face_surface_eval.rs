@@ -32,7 +32,7 @@ mod common;
 use common::{all_fixes, edge_at, vertex_at};
 use solidcore_ops::blend::{blend, fillet_variable, Blend, Corners};
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::face_surface::{Exact, FaceSurface};
+use solidcore_ops::face_surface::{support_plane, Analytic, Exact, FaceSurface};
 use solidcore_ops::session::certifying;
 use solidcore_ops::{make_box, make_cylinder, Body, BooleanOp, Error};
 use solidcore_record::brep::blend::{
@@ -437,6 +437,99 @@ fn a_point_on_a_cylinders_seam_is_its_own_nearest_from_the_middle() {
         assert!(
             (near.distance - (rho - 10.0_f64).abs()).abs() <= bound,
             "{q:?}: {near:?}"
+        );
+    }
+}
+
+/// The bilinear net over [0, 40] x [0, 30] in the plane through `o` along `u` and `v` (unit and
+/// square), its middle row and column in, and its middle point `bow` off the plane.
+fn flat_net(o: [f64; 3], u: [f64; 3], v: [f64; 3], bow: f64) -> Vec<Vec<[f64; 3]>> {
+    let n = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    let point = |i: usize, j: usize| {
+        let flat = add(o, add(scale(u, 20.0 * i as f64), scale(v, 15.0 * j as f64)));
+        add(flat, scale(n, if (i, j) == (1, 1) { bow } else { 0.0 }))
+    };
+    (0..3)
+        .map(|i| (0..3).map(|j| point(i, j)).collect())
+        .collect()
+}
+
+fn quadratic(points: Vec<Vec<[f64; 3]>>) -> Surface {
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    Surface::Spline {
+        u_knots: knots.clone(),
+        v_knots: knots,
+        points,
+    }
+}
+
+fn weighted(points: &[Vec<[f64; 3]>], middle: f64) -> Surface {
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let homogeneous = points.iter().enumerate().map(|(i, row)| {
+        let weigh = |(j, p): (usize, &[f64; 3])| {
+            let w = if (i, j) == (1, 1) { middle } else { 1.0 };
+            [p[0] * w, p[1] * w, p[2] * w, w]
+        };
+        row.iter().enumerate().map(weigh).collect()
+    });
+    Surface::RationalSpline {
+        u_knots: knots.clone(),
+        v_knots: knots,
+        homogeneous: homogeneous.collect(),
+    }
+}
+
+/// #44226: a spline whose control net lies in a plane is that plane; one bowed off it is not,
+/// however little past the rounding of its points.
+#[test]
+fn a_flat_spline_lies_in_the_plane_of_its_net() {
+    // square to the axes, and in the orthonormal frame of thirds away from the origin
+    let square = ([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let third = 1.0 / 3.0;
+    let askew = (
+        [158.8686, -121.3644, 83.927],
+        [third, 2.0 * third, 2.0 * third],
+        [2.0 * third, third, -2.0 * third],
+    );
+    for (o, u, v) in [square, askew] {
+        let flat = flat_net(o, u, v, 0.0);
+        for surface in [quadratic(flat.clone()), weighted(&flat, 3.0)] {
+            let Some(Analytic::Plane { point, normal }) = support_plane(&surface) else {
+                panic!("not a plane: {surface:?}");
+            };
+            let long = length(normal);
+            assert!((long - 1.0).abs() < TOL, "{normal:?}");
+            assert!(dot(normal, u).abs() < TOL && dot(normal, v).abs() < TOL);
+            assert!(dot(normal, sub(point, o)).abs() < 1e-10, "{point:?}");
+        }
+        for bow in [1e-9, 1e-3, -5.0] {
+            let bowed = flat_net(o, u, v, bow);
+            assert_eq!(support_plane(&quadratic(bowed.clone())), None, "{bow}");
+            assert_eq!(support_plane(&weighted(&bowed, 3.0)), None, "{bow}");
+        }
+        // a weight that is not positive, a net on one line, and no net
+        assert_eq!(support_plane(&weighted(&flat, -0.5)), None);
+        assert_eq!(support_plane(&weighted(&flat, 0.0)), None);
+        assert_eq!(support_plane(&weighted(&flat, f64::NAN)), None);
+        assert_eq!(support_plane(&quadratic(flat_net(o, u, u, 0.0))), None);
+        assert_eq!(support_plane(&quadratic(Vec::new())), None);
+        assert!(support_plane(&Surface::Plane {
+            origin: o,
+            u_axis: u,
+            v_axis: v
+        })
+        .is_some());
+        assert_eq!(
+            support_plane(&Surface::Plane {
+                origin: o,
+                u_axis: u,
+                v_axis: u
+            }),
+            None
         );
     }
 }
