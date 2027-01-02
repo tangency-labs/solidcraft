@@ -6166,6 +6166,8 @@ pub struct Model {
     /// What each feature changed of the bodies in the last evaluation's proof that it was
     /// placement-only, for the next one ([`placement_reuse::Owners`]).
     placement_diffs: placement_reuse::Diffs,
+    /// Face-body lookups cached for reused input states during timeline fingerprinting.
+    fingerprint_faces: KeptFingerprintFaces,
     /// What each state adds to the one before it, for the next [`StepEvaluationLedger`].
     ledger_steps: state_steps::Steps<state_steps::Added>,
     /// What each feature did to the bodies, for the next [`Model::body_steps`].
@@ -9137,7 +9139,7 @@ fn chain_fingerprint_unsalted(
     {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         fp.hash(&mut h);
-        if let Some(bodies) = finite_seed_body_reads(doc, f, st) {
+        if let Some(bodies) = finite_seed_body_reads(doc, f, st, components) {
             for body in bodies {
                 (body.key, &body.name).hash(&mut h);
             }
@@ -9910,23 +9912,23 @@ impl PlacementReads {
     /// finds a named face by its name ([`with_named_face_points`] fails a feature whose name finds
     /// none). Everything when a name is missing or empty, finds no one body, or `st` is `None`:
     /// the face is then found by its point, on whatever body lies there.
-    fn object_faces(&mut self, st: Option<&ModelState>, names: Option<&[String]>) {
-        let bodies: Option<Vec<&str>> = st.zip(names).and_then(|(st, names)| {
-            let first_of_its_name = |b: &&ModelBody| st.body(&b.name).is_some_and(|first| std::ptr::eq(first, *b));
-            names.iter().map(|n| crate::name_lookup::face_body(st, n).filter(first_of_its_name).map(|b| b.name.as_str())).collect()
-        });
+    fn object_faces(&mut self, st: Option<&ModelState>, names: Option<&[String]>, components: &FeatureComponents) {
+        let bodies: Option<Vec<&str>> =
+            st.zip(names).and_then(|(st, names)| names.iter().map(|n| components.first_face_body(st, n).map(|b| b.name.as_str())).collect());
         match bodies {
-            Some(bodies) => bodies.into_iter().for_each(|b| self.placed_body(st, b)),
+            Some(bodies) => bodies.into_iter().for_each(|b| {
+                self.bodies.insert(b.to_owned());
+            }),
             None => self.all = true,
         }
     }
 
     /// A named pattern end reads its target wherever the pattern can see that body.
     /// A point pick or an ambiguous name can instead read any placement near the pick.
-    fn pattern_end(&mut self, doc: &Document, st: Option<&ModelState>, component: u64, end: &crate::PatternEnd) {
+    fn pattern_end(&mut self, doc: &Document, st: Option<&ModelState>, component: u64, end: &crate::PatternEnd, components: &FeatureComponents) {
         use crate::construct::GeoRef;
         let body = match &end.target {
-            GeoRef::Face { name, .. } => st.zip(name.as_deref()).and_then(|(st, name)| crate::name_lookup::face_body(st, name)),
+            GeoRef::Face { name, .. } => st.zip(name.as_deref()).and_then(|(st, name)| components.first_face_body(st, name)),
             GeoRef::Edge { at, name } => st.zip(name.as_deref()).and_then(|(st, name)| {
                 let mut bodies = st.bodies.iter().filter(|b| crate::naming::locate_edge(b, name, *at).is_ok());
                 match (bodies.next(), bodies.next()) {
@@ -9942,8 +9944,14 @@ impl PlacementReads {
             }
             _ => return,
         };
-        if let Some(body) = body.filter(|body| st.and_then(|st| st.body(&body.name)).is_some_and(|first| std::ptr::eq(first, *body))) {
-            self.placed_body(st, &body.name);
+        if let Some(body) = body.filter(|body| {
+            matches!(&end.target, GeoRef::Face { .. }) || st.and_then(|st| st.body(&body.name)).is_some_and(|first| std::ptr::eq(first, *body))
+        }) {
+            if matches!(&end.target, GeoRef::Face { .. }) {
+                self.bodies.insert(body.name.clone());
+            } else {
+                self.placed_body(st, &body.name);
+            }
             let owner = doc.model_body_component(body);
             if component == 0 && owner != 0 && !doc.occurrences.is_empty() {
                 self.paths.extend(doc.placements().into_iter().filter_map(|(component, path, _)| (component == owner).then_some(path)));
@@ -12951,36 +12959,32 @@ fn hash_object_faces_pinned(
     h: &mut impl Hasher,
 ) -> bool {
     if pins.is_empty() {
-        reads.object_faces(st, names);
+        reads.object_faces(st, names, components);
         return false;
     }
     "pinned object faces".hash(h);
     crate::mat_inverse(&doc.component_transform(author)).is_some().hash(h);
-    let bodies: Option<Vec<&str>> = st.zip(names).and_then(|(st, names)| {
-        let first_of_its_name = |b: &&ModelBody| st.body(&b.name).is_some_and(|first| std::ptr::eq(first, *b));
-        names.iter().map(|n| crate::name_lookup::face_body(st, n).filter(first_of_its_name).map(|b| b.name.as_str())).collect()
-    });
+    let bodies: Option<Vec<&ModelBody>> = st.zip(names).and_then(|(st, names)| names.iter().map(|n| components.first_face_body(st, n)).collect());
     match bodies {
         Some(bodies) => {
-            for body_name in bodies {
-                if let Some(b) = st.and_then(|st| st.body(body_name)) {
-                    let c = doc.model_body_component(b);
-                    if c != author
-                        && let Some(pin) = pins.iter().find(|p| p.component == c)
-                    {
-                        (body_name, c, 1u8).hash(h);
-                        hash_placement(&pin.placement, h);
-                        match doc.model_body_offset(b) {
-                            Some(offset) => {
-                                1u8.hash(h);
-                                hash_placement(offset, h);
-                            }
-                            None => 0u8.hash(h),
+            for b in bodies {
+                let body_name = b.name.as_str();
+                let c = doc.model_body_component_with(b, |id| components.component(doc, id));
+                if c != author
+                    && let Some(pin) = pins.iter().find(|p| p.component == c)
+                {
+                    (body_name, c, 1u8).hash(h);
+                    hash_placement(&pin.placement, h);
+                    match doc.model_body_offset(b) {
+                        Some(offset) => {
+                            1u8.hash(h);
+                            hash_placement(offset, h);
                         }
-                        continue;
+                        None => 0u8.hash(h),
                     }
+                    continue;
                 }
-                reads.placed_body(st, body_name);
+                reads.bodies.insert(body_name.to_owned());
             }
         }
         None => {
@@ -13341,7 +13345,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     }
     if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { reference1, reference2, .. }, .. } = &f.kind {
         for end in reference1.iter().chain(reference2) {
-            reads.pattern_end(doc, st, f.component, end);
+            reads.pattern_end(doc, st, f.component, end, components);
         }
     }
     match &f.kind {
@@ -14294,6 +14298,36 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     h.finish() | 1
 }
 
+/// Cached result of [`crate::name_lookup::face_body_index`] for one face name in one state,
+/// together with whether that body is the first of its name in `state.bodies`.
+#[derive(Clone, Debug)]
+struct KeptFaceBody {
+    body: Option<(usize, bool)>,
+    used: bool,
+}
+
+/// Cached result of [`crate::name_lookup::is_exact_level_face_on_body`] for one face name and
+/// pick point in one state.
+#[derive(Clone, Debug)]
+struct KeptExactLevelFace {
+    body: Option<usize>,
+    used: bool,
+}
+
+/// Face-body lookups cached for one shared [`ModelState`] during timeline fingerprinting.
+#[derive(Clone, Debug)]
+struct KeptStateFaces {
+    _state: Arc<ModelState>,
+    by_name: std::collections::HashMap<String, KeptFaceBody>,
+    exact_level: std::collections::HashMap<(String, [u64; 3]), KeptExactLevelFace>,
+}
+
+/// Face-body lookups kept across evaluations for reused [`Arc<ModelState>`] instances.
+#[derive(Clone, Debug, Default)]
+struct KeptFingerprintFaces {
+    states: std::collections::HashMap<usize, KeptStateFaces>,
+}
+
 /// The component of each feature of one document, for finding the component of a body
 /// ([`Document::model_body_component_with`]) while walking its timeline. The timeline is mapped
 /// the first time a body needs it, and once for the whole walk: mapped for each feature that read
@@ -14304,11 +14338,116 @@ pub(crate) struct FeatureComponents<'a> {
     map: std::cell::OnceCell<std::collections::HashMap<u64, u64>>,
     /// `doc`'s body offsets as JSON, written the first time a feature's digest reads them.
     offsets: std::cell::OnceCell<String>,
+    /// Face-body lookups reused across evaluations for unchanged input states.
+    faces: std::cell::RefCell<KeptFingerprintFaces>,
+    /// The current feature's input state as a shared handle, when known.
+    at: std::cell::RefCell<Option<Arc<ModelState>>>,
 }
 
 impl<'a> FeatureComponents<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
-        FeatureComponents { doc, map: std::cell::OnceCell::new(), offsets: std::cell::OnceCell::new() }
+        Self::with_faces(doc, KeptFingerprintFaces::default())
+    }
+
+    fn with_faces(doc: &'a Document, faces: KeptFingerprintFaces) -> Self {
+        FeatureComponents {
+            doc,
+            map: std::cell::OnceCell::new(),
+            offsets: std::cell::OnceCell::new(),
+            faces: std::cell::RefCell::new(faces),
+            at: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn at(&self, state: &Arc<ModelState>) {
+        *self.at.borrow_mut() = Some(state.clone());
+    }
+
+    fn clear_at(&self) {
+        *self.at.borrow_mut() = None;
+    }
+
+    fn shared_state(&self, st: &ModelState) -> Option<Arc<ModelState>> {
+        self.at.borrow().as_ref().filter(|s| std::ptr::eq(Arc::as_ptr(s), st)).cloned()
+    }
+
+    fn face_body_entry(&self, st: &ModelState, name: &str) -> Option<(usize, bool)> {
+        let shared = self.shared_state(st);
+        if let Some(shared) = &shared
+            && let Some(entry) =
+                self.faces.borrow_mut().states.get_mut(&(Arc::as_ptr(shared) as usize)).and_then(|state_faces| state_faces.by_name.get_mut(name))
+        {
+            entry.used = true;
+            return entry.body;
+        }
+        #[cfg(test)]
+        cost_tests::count(|c| c.fingerprint_face_lookups += 1);
+        let entry = crate::name_lookup::face_body_index(st, name).map(|bi| {
+            let first = st.bodies.get(bi).is_some_and(|b| st.bodies.iter().take(bi).all(|other| other.name != b.name));
+            (bi, first)
+        });
+        if let Some(shared) = shared {
+            let key = Arc::as_ptr(&shared) as usize;
+            let mut faces = self.faces.borrow_mut();
+            let state_faces = faces.states.entry(key).or_insert_with(|| KeptStateFaces {
+                _state: shared,
+                by_name: std::collections::HashMap::new(),
+                exact_level: std::collections::HashMap::new(),
+            });
+            state_faces.by_name.insert(name.to_string(), KeptFaceBody { body: entry, used: true });
+        }
+        entry
+    }
+
+    fn first_face_body<'s>(&self, st: &'s ModelState, name: &str) -> Option<&'s ModelBody> {
+        let (bi, first) = self.face_body_entry(st, name)?;
+        first.then(|| st.bodies.get(bi)).flatten()
+    }
+
+    fn exact_level_face_body<'s>(&self, st: &'s ModelState, name: &str, p: Vec3) -> Option<&'s ModelBody> {
+        let bits = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let shared = self.shared_state(st);
+        if let Some(shared) = &shared
+            && let Some(entry) = self
+                .faces
+                .borrow_mut()
+                .states
+                .get_mut(&(Arc::as_ptr(shared) as usize))
+                .and_then(|state_faces| state_faces.exact_level.get_mut(&(name.to_string(), bits)))
+        {
+            entry.used = true;
+            return entry.body.and_then(|bi| st.bodies.get(bi));
+        }
+        let bi = self.face_body_entry(st, name).map(|(i, _)| i).filter(|&bi| crate::name_lookup::is_exact_level_face_on_body(st, bi, name, p));
+        if let Some(shared) = shared {
+            let key = Arc::as_ptr(&shared) as usize;
+            let mut faces = self.faces.borrow_mut();
+            let state_faces = faces.states.entry(key).or_insert_with(|| KeptStateFaces {
+                _state: shared,
+                by_name: std::collections::HashMap::new(),
+                exact_level: std::collections::HashMap::new(),
+            });
+            state_faces.exact_level.insert((name.to_string(), bits), KeptExactLevelFace { body: bi, used: true });
+        }
+        bi.and_then(|i| st.bodies.get(i))
+    }
+
+    fn finish_faces(self, keep_states: &[Arc<ModelState>]) -> KeptFingerprintFaces {
+        let mut kept = self.faces.into_inner();
+        for st in keep_states {
+            if let Some(state_faces) = kept.states.get_mut(&(Arc::as_ptr(st) as usize)) {
+                state_faces.by_name.values_mut().for_each(|v| v.used = true);
+                state_faces.exact_level.values_mut().for_each(|v| v.used = true);
+            }
+        }
+        kept.states.values_mut().for_each(|state_faces| {
+            state_faces.by_name.retain(|_, v| v.used);
+            state_faces.exact_level.retain(|_, v| v.used);
+            state_faces.by_name.values_mut().for_each(|v| v.used = false);
+            state_faces.exact_level.values_mut().for_each(|v| v.used = false);
+        });
+        kept.states.retain(|_, state_faces| !state_faces.by_name.is_empty() || !state_faces.exact_level.is_empty());
+        kept
     }
 
     /// Hashes `doc`'s body offsets written as JSON, the bytes [`placement_digest`] has always
@@ -15348,10 +15487,11 @@ impl Model {
                 }
             }
         }
-        let components = FeatureComponents::new(doc);
+        let components = FeatureComponents::with_faces(doc, self.fingerprint_faces.clone());
         let mut prev_fp = first.checked_sub(1).and_then(|i| self.results.get(i)).map_or(0, |r| r.fingerprint);
         for (i, f) in doc.features.iter().enumerate().skip(first) {
             let before = self.state_before(f.id);
+            components.at(&before);
             if let Some(s) = stepper.as_mut() {
                 s.flush_for_feature(f, &before);
             }
@@ -15457,7 +15597,7 @@ impl Model {
             if has_driven { evaluation_values_for_state(doc, 0, &self.empty, &param_defs, &driven_meta).0 } else { evaluation_values(doc).0 };
         // as the next evaluation would fingerprint them: under the preference as it is now
         let steps = ImportDigests::of(doc, &self.import_digests, kernel::heals_tolerance_defects());
-        let components = FeatureComponents::new(doc);
+        let components = FeatureComponents::with_faces(doc, self.fingerprint_faces.clone());
         let constructions = construction_indices(doc);
         let marker = doc.marker.unwrap_or(usize::MAX);
         let mut prev = 0;
@@ -15472,6 +15612,7 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &state, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
+            components.at(&state);
             prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &steps, Some(&state), &constructions, &components);
             let posed = !pose_only(f) || self.poses.get(&f.id) == Some(&placement_digest(eval_doc, f, Some(&state), &components));
             if !r.skipped {
@@ -15787,7 +15928,10 @@ impl Model {
         // The component envelopes' features: the bodies they made are marked after every feature.
         let envelopes: std::collections::HashSet<u64> =
             doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. })).map(|f| f.id).collect();
-        let components = FeatureComponents::new(doc);
+        let components = FeatureComponents::with_faces(
+            doc,
+            if self.no_cache { KeptFingerprintFaces::default() } else { std::mem::take(&mut self.fingerprint_faces) },
+        );
         let constructions = construction_indices(doc);
         let watched = crate::progress::begin(doc.features.len());
         let prefetch_limit = doc.features.len().min(marker).min(watched.hold_limit());
@@ -15915,6 +16059,10 @@ impl Model {
                 let mut prev = 0;
                 for (f, r) in doc.features.iter().zip(&out) {
                     let before = before_states.get(&f.id).cloned();
+                    match before.as_ref() {
+                        Some(b) => components.at(b),
+                        None => components.clear_at(),
+                    }
                     prev = chain_fingerprint(doc, &base_vals, f, prev, false, &self.import_digests, before.as_deref(), &constructions, &components);
                     debug_assert_eq!(prev, r.fingerprint, "#27041: feature {} would not be reused", f.name);
                 }
@@ -16011,6 +16159,7 @@ impl Model {
                 // Opening was cancelled: the rest is skipped and the result discarded.
                 let cancelled = watched.step(i);
                 opening_cancelled |= cancelled;
+                components.at(&state);
                 let mut fp =
                     chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions, &components);
                 prev_fp = fp;
@@ -17327,6 +17476,12 @@ impl Model {
         self.component_keys = component_keys;
         note_loose_letters(doc, &mut out);
         name_failed_makers(&mut out);
+        let keep_states: Vec<Arc<ModelState>> = if resumed_at > 0 {
+            std::iter::once(self.empty.clone()).chain(out.iter().take(resumed_at).map(|r| r.state.clone())).collect()
+        } else {
+            Vec::new()
+        };
+        self.fingerprint_faces = if self.no_cache { KeptFingerprintFaces::default() } else { components.finish_faces(&keep_states) };
         self.results = out;
         self.along = rows;
         self.settle_cavity_notes();
@@ -18604,7 +18759,7 @@ impl Model {
         let last = start.checked_sub(1).and_then(|i| self.results.get(i));
         let mut prev = last.map_or(0, |r| r.fingerprint);
         // Each feature's fingerprint reads the model it starts from, as evaluating does.
-        let components = FeatureComponents::new(doc);
+        let components = FeatureComponents::with_faces(doc, self.fingerprint_faces.clone());
         let mut before = last.map_or_else(|| Arc::new(ModelState::default()), |r| r.state.clone());
         for (i, (r, f)) in self.results.iter_mut().zip(&doc.features).enumerate().skip(start) {
             if let Some(s) = stepper.as_mut() {
@@ -18613,6 +18768,7 @@ impl Model {
             let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
             let step_vals = has_driven.then(|| evaluation_values_for_state(eval_doc, i, &before, &param_defs, &driven_meta).0);
             let vals = step_vals.as_ref().unwrap_or(&*base_vals);
+            components.at(&before);
             prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions, &components);
             r.refingerprint(prev, &mut self.import_layouts);
             // (a captured position evaluates in a context of its own: its changes keep their keys)
@@ -39576,7 +39732,7 @@ fn replays_finite_to_object(f: &Feature) -> bool {
 /// A new body with direct, unique object picks in its own frame reads just those bodies and
 /// its profile. Otherwise keep the wider dependency: point picks and recovered names can read
 /// neighbours, and a Join or Cut can fail on its application targets even with unchanged ends.
-fn finite_seed_body_reads<'a>(doc: &Document, f: &Feature, st: &'a ModelState) -> Option<Vec<&'a ModelBody>> {
+fn finite_seed_body_reads<'a>(doc: &Document, f: &Feature, st: &'a ModelState, components: &FeatureComponents) -> Option<Vec<&'a ModelBody>> {
     let FeatureKind::Extrude { extent, operation: Operation::NewBody, .. } = &f.kind else { return None };
     if extent.to_ref.is_some() || extent.from_ref.is_some() || extent.to2_ref.is_some() {
         return None;
@@ -39587,8 +39743,9 @@ fn finite_seed_body_reads<'a>(doc: &Document, f: &Feature, st: &'a ModelState) -
         .map(|(i, pick)| {
             // In-frame placement keeps each body's face names and order. A body in this
             // component with no offset also keeps its coordinates for the direct hit check.
-            let body = crate::name_lookup::exact_level_face_body(st, f.face_names.get(i)?, pick.0)?;
-            (doc.model_body_component(body) == f.component && doc.model_body_offset(body).is_none()).then_some(body)
+            let body = components.exact_level_face_body(st, f.face_names.get(i)?, pick.0)?;
+            (doc.model_body_component_with(body, |id| components.component(doc, id)) == f.component && doc.model_body_offset(body).is_none())
+                .then_some(body)
         })
         .collect()
 }
