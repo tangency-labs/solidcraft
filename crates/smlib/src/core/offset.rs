@@ -160,6 +160,13 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
     ops_as(CALL, &[], offset_error, || body.curved_wall_at_four_face_corner())
 }
 
+/// Whether a face of `body` may be the side of a round hole ([`solidcore_ops::Body::has_round_hole`]).
+pub(crate) fn has_round_hole(body: &Body) -> Result<bool> {
+    const CALL: &str = "has_round_hole";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.has_round_hole())
+}
+
 /// The parts of the flat ends a shell opens at the faces `open` of `body` (its own order) that are
 /// not open, and whether an inward wall of `wall` can hold no lid over them
 /// ([`solidcore_ops::Body::rest_of_flat_ends`]).

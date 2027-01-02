@@ -525,7 +525,6 @@ pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner
     };
     let attempt = |t: f64| by_other_rules(t, by(t, ShellRules::Usual), false);
     let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
-    let beside_a_hole = solidcore_ops::offset::shells_refused_beside_a_hole();
     let (first, turned_aside) = solidcore_ops::session::noting_meetings(|| by(thickness, ShellRules::Usual));
     let hair_left = solidcore_ops::offset::shells_leaving_a_closing_hair() != left;
     // Asked of a refused shell only: where the opened faces are parts of flat ends whose other
@@ -588,7 +587,8 @@ pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner
     // (#44084). Once, and not for the thinner walls a refusal tries; a fast run leaves it to the
     // certified run, as above.
     let past_holes = |first: std::result::Result<_, ShellRefusal>| {
-        if stands(&first) || solidcore_ops::offset::shells_refused_beside_a_hole() == beside_a_hole {
+        let thin = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(SmError::refused_for_a_thin_feature));
+        if !thin || stands(&first) || !tagged.has_round_hole().unwrap_or(false) {
             return first;
         }
         if crate::rigor::rigor() == crate::rigor::Rigor::Fast {

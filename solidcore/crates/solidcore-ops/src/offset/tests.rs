@@ -14111,6 +14111,62 @@ fn the_reports_cut_cover_thickens_at_3_2_as_at_3_and_3_3() {
     }
 }
 
+/// A refusal for a feature narrower than twice the wall is known by its type, just where the kernel
+/// counts it as one: a shell is made with its holes filled after such a refusal only.
+#[test]
+fn a_refusal_for_a_thin_feature_is_known_by_its_type() {
+    use solidcore::error::offset::OffsetFailure;
+    use solidcore::error::Failure;
+    use solidcore::offset::thin_features::refused_for_a_thin_feature;
+    use solidcore::FaceId;
+    let (face, distance) = (FaceId::from_index(3), -2.0);
+    let (largest, at) = (1.5, None);
+    for (reason, thin) in [
+        (
+            OffsetFailure::Folds {
+                face,
+                distance,
+                largest,
+                at,
+            },
+            true,
+        ),
+        (
+            OffsetFailure::EdgeVanishes {
+                edge: None,
+                face: None,
+            },
+            true,
+        ),
+        (
+            OffsetFailure::Collapses {
+                face,
+                distance,
+                radius: 1.5,
+            },
+            true,
+        ),
+        (OffsetFailure::NarrowerThanWall { face, distance }, true),
+        (
+            OffsetFailure::WallsMeetAcross {
+                face,
+                distance,
+                largest,
+            },
+            true,
+        ),
+        (OffsetFailure::NotCertified { face, distance }, true),
+        (OffsetFailure::SeamOpened { face }, false),
+        (OffsetFailure::ExactCurveUncut, false),
+    ] {
+        let e = Failure::new("test", reason).into_error();
+        assert_eq!(refused_for_a_thin_feature(&e), thin, "{e}");
+        let typed = super::status(e, &|_| None);
+        assert_eq!(typed.refused_for_a_thin_feature(), thin, "{typed}");
+    }
+    assert!(!Error::NoRoom.refused_for_a_thin_feature());
+}
+
 /// The offset statuses as the operations' errors: walls that touch, a wall that folds (with
 /// the largest that works), a vertex moved past an edge's other end; others as the kernel's.
 #[test]

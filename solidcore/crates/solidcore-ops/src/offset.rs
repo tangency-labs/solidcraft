@@ -63,7 +63,7 @@ use solidcore::offset::offset_faces::{
     OffsetFacesRefusal,
 };
 use solidcore::offset::offset_geometry_creation::faces_touch_at_edge_end;
-use solidcore::offset::thin_features::{refused_for_a_thin_feature, shell_brep_noted};
+use solidcore::offset::thin_features::shell_brep_noted;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
@@ -165,6 +165,15 @@ impl Body {
         read_body("curved_wall_at_four_face_corner", self, |_, b| {
             curved_wall_at_four_face_corner(b)
         })
+    }
+
+    /// Whether a face of this body may be the side of a round hole: only then can
+    /// [`ShellRules::FillingHoles`] shell it.
+    ///
+    /// # Errors
+    /// The kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+    pub fn has_round_hole(&self) -> Result<bool> {
+        read_body("has_round_hole", self, |k, b| has_round_hole(k, b))
     }
 
     /// Whether two faces of this body touch at an end of an edge they meet sharply along, as two
@@ -937,7 +946,6 @@ pub fn shell_with(
 ) -> Result<()> {
     let by = |rules| shell_noted(body, order, open, thickness, contract, rules).map(|_| ());
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
-    let beside_a_hole = shells_refused_beside_a_hole();
     let (first, turned_aside) = crate::session::noting_meetings(|| {
         let left = shells_leaving_a_closing_hair();
         let mut first = by(ShellRules::Usual);
@@ -956,23 +964,22 @@ pub fn shell_with(
     } else {
         first
     };
-    if shells_refused_beside_a_hole() == beside_a_hole {
+    let thin = |e: &Error| thickness < 0.0 && e.refused_for_a_thin_feature();
+    if !first.as_ref().err().is_some_and(thin) {
         return first;
     }
-    crate::session::settling_by(first, || by(ShellRules::FillingHoles), stands)
+    let filling_holes = || {
+        if body.has_round_hole()? {
+            by(ShellRules::FillingHoles)
+        } else {
+            Err(Error::Unsupported("a shell with holes filled: no hole"))
+        }
+    };
+    crate::session::settling_by(first, filling_holes, stands)
 }
 
 std::thread_local! {
     static LEFT_A_CLOSING_HAIR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static REFUSED_BESIDE_A_HOLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// How many inward shells this thread has asked for so far that were refused as for a part that
-/// stays solid, of a body with a round hole: the only ones [`ShellRules::FillingHoles`] can cure.
-/// Compared before and after a call, it says whether that call was one.
-#[must_use]
-pub fn shells_refused_beside_a_hole() -> u64 {
-    REFUSED_BESIDE_A_HOLE.with(std::cell::Cell::get)
 }
 
 /// How many shells this thread has asked for so far that left a hair of an offset closing to a
@@ -1001,8 +1008,9 @@ pub enum ShellRules {
     /// The usual rules, on the body with the round holes filled that have no hollow beside them, as
     /// one up into a narrow boss; the holes are cut out again after it ([`shell_filling_holes`],
     /// solidcraft#44084). It makes a whole shell or more, so it is for a shell refused by every
-    /// other way, and only one refused for a part that stays solid
-    /// ([`shells_refused_beside_a_hole`]).
+    /// other way, and only an inward one refused for a part that stays solid
+    /// ([`Error::refused_for_a_thin_feature`]), of a body with a round hole
+    /// ([`Body::has_round_hole`]).
     FillingHoles,
 }
 
@@ -1026,7 +1034,6 @@ pub fn shell_noted(
     }
     let mut notes = ShellNotes::default();
     let mut left = false;
-    let mut beside_a_hole = false;
     let touching = rules == ShellRules::TouchingWalls;
     let done = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
@@ -1118,19 +1125,11 @@ pub fn shell_noted(
                     Contract::Closed => replace_closed(k, b, s.made, expect),
                 }
             }
-            Err(e) => {
-                beside_a_hole = thickness < 0.0
-                    && refused_for_a_thin_feature(&e)
-                    && matches!(has_round_hole(k, b), Ok(true));
-                Ok(Err(status(e, &in_order(order))))
-            }
+            Err(e) => Ok(Err(status(e, &in_order(order)))),
         }
     });
     if left {
         LEFT_A_CLOSING_HAIR.with(|n| n.set(n.get().wrapping_add(1)));
-    }
-    if beside_a_hole {
-        REFUSED_BESIDE_A_HOLE.with(|n| n.set(n.get().wrapping_add(1)));
     }
     done??;
     Ok(notes)
