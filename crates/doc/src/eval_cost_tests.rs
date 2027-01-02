@@ -7991,6 +7991,27 @@ fn mesh_metadata_and_order_remain_part_of_the_fingerprint() {
     }
 }
 
+/// `-0.0 == 0.0`, so the text kept for a feature stands for one that differs only there (a saved
+/// plane's direction, written back with its zero's sign changed): the two are written alike, and a
+/// name that reads like such a number is left as it is.
+#[test]
+fn features_that_differ_in_a_zeros_sign_are_written_alike() {
+    let axis = |zero: f64| {
+        let mut doc = Document::new("zero sign");
+        let plane = |x: [f64; 3], y: [f64; 3]| serde_json::json!({"type": "plane", "plane": {"type": "custom", "plane": {"origin": [0.0, 0.0, 0.0], "x_dir": x, "y_dir": y}}});
+        let kind = serde_json::json!({"type": "construction_axis", "def": {"type": "two_planes",
+            "a": plane([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), "b": plane([-1.0, 0.0, 0.0], [-0.05, zero, 1.0])}});
+        let id = doc.add_feature(serde_json::from_value(kind).unwrap(), Some("at -0.0, \"-0.0\"")).unwrap();
+        doc.feature(id).unwrap().clone()
+    };
+    let (negative, positive) = (axis(-0.0), axis(0.0));
+    assert!(negative == positive);
+    let json = |f| super::feature_json(f, &super::ImportDigests::default());
+    assert_eq!(json(&negative), json(&positive));
+    assert!(json(&negative).contains("at -0.0, \\\"-0.0\\\""), "{}", json(&negative));
+    assert!(json(&negative).contains("-0.05"), "{}", json(&negative));
+}
+
 #[test]
 fn an_added_and_deleted_sketch_entity_keeps_its_fingerprint() {
     let mut doc = Document::new("sketch fingerprint");
