@@ -5167,24 +5167,20 @@ fn closed_space_points(
     curves: &[Vec<usize>],
     framed: &[Option<cad_geom::space_section::FramedSection>],
 ) -> Result<Vec<Vec<crate::LoftPoint>>> {
-    use solidcore_ops::sweep::{LoftSpaceSection, space_loft_curve_point, space_loft_section_point};
-    let point = |p: &SpaceLoftPoint, curves: &[usize], framed: Option<&cad_geom::space_section::FramedSection>| {
+    use solidcore_ops::sweep::{LoftSectionPoint, LoftSpaceSection, space_loft_section_point_meant};
+    let drawn: Vec<Option<LoftSpaceSection>> = framed.iter().map(|f| f.as_ref().map(|f| LoftSpaceSection { spans: f.spans.clone() })).collect();
+    let point = |p: &SpaceLoftPoint, curves: &[usize], drawn: Option<&LoftSpaceSection>| {
         let first = curves.iter().position(|c| *c == p.piece)?;
         let count = curves.iter().skip(first).take_while(|c| **c == p.piece).count();
         let along = p.fraction.clamp(0.0, 1.0) * count as f64;
         let i = (along.floor() as usize).min(count.saturating_sub(1));
-        let even = crate::LoftPoint { piece: first + i, fraction: (along - i as f64).clamp(0.0, 1.0) };
-        let Some(f) = framed else { return Some(even) };
+        let (piece, fraction) = (first + i, (along - i as f64).clamp(0.0, 1.0));
+        let Some(section) = drawn else { return Some(crate::LoftPoint { piece, fraction }) };
         // The curve's pieces take equal shares of its fraction, but one seen at a slant can run at
         // another speed between their ends: there the point itself says where on the curve it is.
-        let near = space_connector_gap(f.spans.iter().filter_map(crate::PathSeg::length).sum());
-        let there = f.spans.get(even.piece).and_then(|span| space_loft_curve_point(std::slice::from_ref(span), even.fraction));
-        if there.is_some_and(|q| Vec3::from(q).dist(p.at) <= near) {
-            return Some(even);
-        }
-        let own = LoftSpaceSection { spans: f.spans.get(first..first + count)?.to_vec() };
-        let (found, gap) = space_loft_section_point(&own, p.at.into()).ok()??;
-        (gap <= near).then_some(crate::LoftPoint { piece: first + found.piece, fraction: found.fraction })
+        let meant = Some(LoftSectionPoint { piece, fraction });
+        let found = space_loft_section_point_meant(section, first..first + count, meant, p.at.into(), solidcraft_kernel_api::PATH_JOIN).ok()??;
+        Some(crate::LoftPoint { piece: found.piece, fraction: found.fraction })
     };
     connectors
         .iter()
@@ -5192,9 +5188,9 @@ fn closed_space_points(
         .map(|(c, at)| {
             connector_on_each(c, at.len(), curves.len())?;
             at.iter()
-                .zip(curves.iter().zip(framed))
+                .zip(curves.iter().zip(&drawn))
                 .enumerate()
-                .map(|(s, (p, (curves, framed)))| point(p, curves, framed.as_ref()).ok_or_else(|| connector_off_section(c, s)))
+                .map(|(s, (p, (curves, drawn)))| point(p, curves, drawn.as_ref()).ok_or_else(|| connector_off_section(c, s)))
                 .collect()
         })
         .collect()
@@ -5934,13 +5930,6 @@ pub fn space_loft_curve_point(path: &crate::PointPath, fraction: f64) -> Result<
     Ok(solidcore_ops::sweep::space_loft_curve_point(&spans, fraction).map(Vec3::from))
 }
 
-/// How far from a section of total length `length` (mm) a loft connector's point may lie and
-/// still be on it: a millionth of the length, as on planar sections, and at least as far as a
-/// curve may be moved to meet the one before it ([`close_gaps`]).
-fn space_connector_gap(length: f64) -> f64 {
-    (1e-6 * length).max(solidcraft_kernel_api::PATH_JOIN)
-}
-
 /// Open 3D sections and the connectors on them as solidcore's match takes them.
 struct SpaceMatchInput {
     given: Vec<solidcore_ops::sweep::LoftSpaceSection>,
@@ -5975,22 +5964,13 @@ fn space_match_input(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connect
         let mut these = Vec::with_capacity(at.len());
         for (s, (p, (sec, places))) in at.iter().zip(given.iter().zip(&places)).enumerate() {
             let off = || connector_off_section(c, s);
-            let length: f64 = sec.spans.iter().filter_map(crate::PathSeg::length).sum();
-            let near = space_connector_gap(length);
-            // The place the point says it is at, where that is the point; else the nearest one.
-            if let Some(point) = space_span_point(places, &sec.spans, p.piece, p.fraction)
-                && let Some(span) = sec.spans.get(point.piece)
-                && let Some(there) = solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), point.fraction)
-                && Vec3::from(there).dist(p.at) <= near
-            {
-                these.push(point);
-                continue;
-            }
-            let found = solidcore_ops::sweep::space_loft_section_point(sec, p.at.into()).map_err(|_| off())?;
-            match found {
-                Some((point, gap)) if gap <= near => these.push(point),
-                _ => return Err(off()),
-            }
+            // The place the point says it is at, where that is the point; else the nearest one. It is
+            // on the section within as far as a curve may be moved to meet the one before it
+            // ([`close_gaps`]), or a millionth of the section's length, as on planar sections.
+            let meant = space_span_point(places, &sec.spans, p.piece, p.fraction);
+            let join = solidcraft_kernel_api::PATH_JOIN;
+            let found = solidcore_ops::sweep::space_loft_section_point_meant(sec, 0..sec.spans.len(), meant, p.at.into(), join);
+            these.push(found.ok().flatten().ok_or_else(off)?);
         }
         points.push(these);
     }
@@ -6189,7 +6169,7 @@ pub fn loft_space_paired(
 ///
 /// # Errors
 /// As [`loft_sheet_space_with_rails_joined`]; invalid input for a connector point off its section
-/// (further than [`space_connector_gap`] away) or with not one point a section; the connector refusals of planar
+/// (farther than `space_loft_section_point_meant` of solidcore allows) or with not one point a section; the connector refusals of planar
 /// sections (crossing, meeting on one section only) as sentences.
 pub fn loft_sheet_space_connected(
     sections: &[SpaceLoftSection],

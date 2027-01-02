@@ -2475,6 +2475,30 @@ pub fn space_loft_section_point(
         .map_err(argument_or_status)
 }
 
+/// Where on a loft section in space a connector's point `point` lies: at `meant` if the section
+/// passes through it there, else at the nearest place on the pieces `own`; `None` where it is
+/// farther off than a millionth of the section's length and than `join` (the kernel's
+/// `sweep::loft_sections::open::space_section_point_meant`).
+///
+/// # Errors
+/// As [`space_loft_section_point`].
+pub fn space_loft_section_point_meant(
+    section: &LoftSpaceSection,
+    own: std::ops::Range<usize>,
+    meant: Option<LoftSectionPoint>,
+    point: [f64; 3],
+    join: f64,
+) -> Result<Option<LoftSectionPoint>> {
+    solidcore::sweep::loft_sections::open::space_section_point_meant(
+        section,
+        own,
+        meant,
+        point.into(),
+        join,
+    )
+    .map_err(argument_or_status)
+}
+
 /// The point at `fraction` (0 to 1) of a curve drawn as the spans `spans`, each span taking the
 /// same part of the fraction at its own parameter, as a connector's point on a drawn curve is
 /// placed. `None` for no spans, a fraction that is not a number, or a span that does not

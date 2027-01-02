@@ -40,7 +40,8 @@ use crate::prism::profile::Seg2;
 mod space;
 pub use space::{
     match_open_space_loft_sections, space_curve_fraction, space_curve_point, space_paired_points,
-    space_section_point_nearest, SpaceLoftMatch, SpaceMatchedSection, SpaceSection,
+    space_section_point_meant, space_section_point_nearest, SpaceLoftMatch, SpaceMatchedSection,
+    SpaceSection,
 };
 
 /// A piece of an open section, as the match cuts, halves, turns and measures it: a planar
