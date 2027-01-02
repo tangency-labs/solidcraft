@@ -1225,7 +1225,12 @@ fn the_check_reads_the_occurrence_keys_as_the_handlers_do() {
         issues("occurrence.move", json!({"occurrence": 1, "translate": [true, "dy", 0]})),
         ["translate entries must be numbers or length expressions"]
     );
-    assert_eq!(issues("occurrence.copy", json!({"occurrence": 1, "translate": ["dy", 0, 0]})), ["translate must contain three finite numbers"]);
+    // `occurrence.copy` takes length text too.
+    assert_eq!(issues("occurrence.copy", json!({"occurrence": 1, "translate": ["1 in", 0, 0]})), none);
+    assert_eq!(
+        issues("occurrence.copy", json!({"occurrence": 1, "translate": [true, "1 in", 0]})),
+        ["translate entries must be numbers or length expressions"]
+    );
     assert_eq!(issues("occurrence.move", json!({"occurrence": 1, "origin": ["0 mm", "dy", 0]})), none);
     assert_eq!(
         issues("occurrence.move", json!({"occurrence": 1, "origin": [true, "dy", 0]})),
