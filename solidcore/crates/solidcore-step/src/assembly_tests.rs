@@ -3287,3 +3287,78 @@ fn a_coordinate_far_out_along_one_axis_does_not_make_a_wall_swept() {
         assert!(!is_swept_wall(&wall(x, 1e-3)), "{x}");
     }
 }
+
+/// The part of a ball of radius 12 mm about the origin above z = -2 mm as a producer gives it that
+/// states 1e-6 mm for the part: its top vertex is moved by `off` and states `own` for itself.
+fn dome_with_a_loose_top(off: [f64; 3], own: Option<f64>) -> R<Solid> {
+    let (r, rim): (f64, f64) = (12.0, 140.0_f64.sqrt());
+    let mut asm = Assembly::new(1e-6, None);
+    let top = asm.add_vertex([off[0], off[1], r + off[2]])?;
+    if let Some(own) = own {
+        asm.state_vertex_tolerance(top, own);
+    }
+    let low = asm.add_vertex([rim, 0.0, -2.0])?;
+    let circle = BCurve::Circle { frame: Frame { origin: [0.0, 0.0, -2.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: rim };
+    let (circle, _) = asm.add_edge(1, circle, [0.0, std::f64::consts::TAU], [low, low])?;
+    // The meridian at y = 0, its angle rising to +z; the top's is the one nearest its point.
+    let meridian = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.0, 1.0] }, radius: r };
+    let ends = [det::atan2(-2.0, rim), det::atan2(r + off[2], off[0])];
+    let (seam, _) = asm.add_edge(2, meridian, ends, [low, top])?;
+    let ball = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
+    asm.add_face(1, ball, vec![Bound::Edges(vec![(circle, true), (seam, true), (seam, false)])], Some(0), true)?;
+    let plane = BSurface::Plane { origin: [0.0, 0.0, -2.0], u_axis: [0.0, 1.0, 0.0], v_axis: [1.0, 0.0, 0.0] };
+    asm.add_face(2, plane, vec![Bound::Edges(vec![(circle, false)])], Some(0), true)?;
+    asm.finish(1, "dome".into(), vec![vec![(0, true), (1, true)]], Kind::Solid)
+}
+
+/// tangency-labs/solidcraft#46169: a producer that states a tolerance for each vertex, and a much
+/// finer one for the part, has a dome's top point beside the sphere's pole. Within the vertex's own
+/// tolerance across its edge, and as far again along it, the point is the pole, and the dome is the
+/// closed body of its formula. Farther off it is not, and neither is one that states nothing, or
+/// nothing that is a tolerance.
+#[test]
+fn a_vertex_within_its_own_tolerance_of_a_domes_pole_is_the_pole() {
+    let volume_by_formula = std::f64::consts::PI * 14.0 * 14.0 * 22.0 / 3.0;
+    let taken = |off: [f64; 3], own: Option<f64>| {
+        let Ok(s) = dome_with_a_loose_top(off, own) else { return false };
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        let on_pole = s.brep.vertices.iter().any(|v| v.point == [0.0, 0.0, 12.0]);
+        if on_pole {
+            let volume = body.mass_properties(1e-9).unwrap().volume;
+            assert!((volume - volume_by_formula).abs() < 1e-6, "{off:?} {own:?}: {volume}");
+            let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{off:?} {own:?}: {check}");
+        }
+        on_pole
+    };
+    for d in [1e-4, 5e-4, 2e-3] {
+        for off in [[d, 0.0, 0.0], [-d, 0.0, 0.0], [0.0, d, 0.0], [0.0, -d, 0.0], [0.0, 0.0, d], [0.0, 0.0, -d], [d, d, 0.0], [d, 0.0, -d]] {
+            assert!(taken(off, Some(d)), "{off:?}: within its tolerance across and along its edge");
+            // A point on the meridian itself is no case: the seam is run on to the pole from there.
+            if off[0] != 0.0 {
+                continue;
+            }
+            for own in [None, Some(0.6 * d), Some(0.0), Some(-1.0), Some(f64::NAN)] {
+                assert!(!taken(off, own), "{off:?} {own:?}: farther off than it states");
+            }
+        }
+    }
+    assert!(!taken([0.0, 2.0, 0.0], Some(1e9)), "no vertex stands for points farther off than a record's tolerance may be");
+}
+
+/// tangency-labs/solidcraft#46168, review: whether a closed edge lies all beside a pole is asked of the
+/// whole curve. A circle of radius 0.005 mm, its plane 0.012 mm from the pole: with its centre 0.002 mm
+/// off the pole's axis, across from where the edge starts and where it is half way round, those two
+/// are sqrt(0.012^2 + 0.005^2 + 0.002^2) away and its farthest point, at neither, hypot(0.012, 0.007).
+#[test]
+fn a_closed_edge_is_beside_a_pole_only_with_all_of_its_curve() {
+    let frame = Frame { origin: [0.0, 2e-3, 1.2e-2], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let circle = BCurve::Circle { frame, radius: 5e-3 };
+    let (seen, farthest) = (1.73e-4_f64.sqrt(), det::hypot(1.2e-2, 7e-3));
+    let stays = |reach: f64| closed_edge_stays_by([0.0; 3], &circle, [0.0, std::f64::consts::TAU], reach, 0.0);
+    assert!(seen < 0.0135 && !stays(0.0135), "the start and the middle are within it, the curve is not");
+    assert!(!stays(farthest - 1e-7) && stays(farthest + 1e-7), "up to {farthest}");
+    // The tolerance of the vertex itself reaches half as far again.
+    let own = |own: f64| closed_edge_stays_by([0.0; 3], &circle, [0.0, std::f64::consts::TAU], 0.0, own);
+    assert!(!own(farthest / 1.5 - 1e-7) && own(farthest / 1.5 + 1e-7));
+}

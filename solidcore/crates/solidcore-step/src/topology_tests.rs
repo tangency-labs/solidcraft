@@ -18460,3 +18460,292 @@ fn a_spline_edge_shorter_than_the_tolerance_reads_as_its_chord() {
         assert!((volume - whole).abs() < 1e-6, "{reversed}: {volume} vs {whole}");
     }
 }
+
+/// The round body's height over its flat (mm).
+const DOME_FLAT: f64 = -2.0;
+
+/// The part of a ball of radius 12 mm about the origin above z = [`DOME_FLAT`], as a file stating
+/// `uncertainty`: a round face bounded by the flat's rim and by the seam, a meridian from the rim
+/// at y = 0 up to the top and back, and the flat. Its `top` vertex and its `rim` vertex are moved by
+/// that much off their places; the curves and surfaces stay exact. By hand its volume is
+/// pi h^2 (3 r - h) / 3 with h = 14.
+fn dome(top: V, rim: V, uncertainty: f64) -> p21::Exchange {
+    let (r, x, z) = (12.0, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let add = |a: V, b: V| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let rim_radius = (r * r - DOME_FLAT * DOME_FLAT).sqrt();
+    let mut w = W::default();
+    let (vt, vr) = (w.vertex(add([0.0, 0.0, r], top)), w.vertex(add([rim_radius, 0.0, DOME_FLAT], rim)));
+    let circle = w.circle([0.0, 0.0, DOME_FLAT], z, x, rim_radius);
+    let rim = w.add(format!("EDGE_CURVE('',#{vr},#{vr},#{circle},.T.)"));
+    let meridian = w.circle([0.0; 3], [0.0, -1.0, 0.0], x, r);
+    let seam = w.add(format!("EDGE_CURVE('',#{vr},#{vt},#{meridian},.T.)"));
+    let around = [w.oe(rim, true), w.oe(seam, true), w.oe(seam, false)];
+    let bound = w.bound(&around, true, true);
+    let place = w.axis([0.0; 3], z, x);
+    let ball = w.add(format!("SPHERICAL_SURFACE('',#{place},{})", real(r)));
+    let round = w.face(&[bound], ball, true);
+    let back = w.oe(rim, false);
+    let bound = w.bound(&[back], true, true);
+    let plane = w.plane([0.0, 0.0, DOME_FLAT], [0.0, 0.0, -1.0], x);
+    let flat = w.face(&[bound], plane, true);
+    solid_of(w, &[round, flat], uncertainty)
+}
+
+/// A cone of radius 5 mm and height 10 mm standing on z = 0, its apex vertex moved by `apex` off
+/// its place, as a file stating `uncertainty`. Its volume is 250 pi / 3.
+fn pointed_cone(apex: V, uncertainty: f64) -> p21::Exchange {
+    let (x, z) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let mut w = W::default();
+    let (pa, pr) = ([apex[0], apex[1], 10.0 + apex[2]], [5.0, 0.0, 0.0]);
+    let (va, vr) = (w.vertex(pa), w.vertex(pr));
+    let circle = w.circle([0.0; 3], z, x, 5.0);
+    let rim = w.add(format!("EDGE_CURVE('',#{vr},#{vr},#{circle},.T.)"));
+    let seam = w.line_edge((vr, pr), (va, [0.0, 0.0, 10.0]), true, 1.0);
+    let around = [w.oe(rim, true), w.oe(seam, true), w.oe(seam, false)];
+    let bound = w.bound(&around, true, true);
+    // The surface opens along its axis, so that runs down.
+    let place = w.axis([0.0; 3], neg(z), x);
+    let cone = w.add(format!("CONICAL_SURFACE('',#{place},5.,{})", real(det::atan(0.5))));
+    let wall = w.face(&[bound], cone, true);
+    let back = w.oe(rim, false);
+    let bound = w.bound(&[back], true, true);
+    let plane = w.plane([0.0; 3], neg(z), x);
+    let flat = w.face(&[bound], plane, true);
+    solid_of(w, &[wall, flat], uncertainty)
+}
+
+fn solid_of(mut w: W, faces: &[u64], uncertainty: f64) -> p21::Exchange {
+    let shell = closed_shell(&mut w, faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    w.file_with_uncertainty(&[solid], uncertainty)
+}
+
+/// `length` along each axis, both ways, and along the diagonals of the three planes.
+fn directions(length: f64) -> Vec<V> {
+    let d = length * FRAC_1_SQRT_2;
+    let along = (0..3).flat_map(|i| [length, -length].map(|s| std::array::from_fn(|k| if k == i { s } else { 0.0 })));
+    along.chain([[d, d, 0.0], [-d, d, 0.0], [d, 0.0, -d], [0.0, -d, d]]).collect()
+}
+
+const DOME_VOLUME: f64 = PI * 14.0 * 14.0 * (36.0 - 14.0) / 3.0;
+
+/// tangency-labs/solidcraft#46165: the top point of a dome beside the pole of its sphere, within
+/// what the file states. The seam was looked for at that accuracy and the pcurves put at their own,
+/// finer one, so between the two both uses of the seam lay on one side: the round face was lost.
+/// Whichever way the point lies off and however far up to the stated accuracy, the body is the one
+/// with the point on the pole: closed, its volume the formula's, and the kernel's check takes it.
+#[test]
+fn a_point_beside_a_domes_pole_within_the_stated_accuracy_is_the_pole() {
+    for length in [1e-8, 1e-5, 1e-4, 5e-4, 1e-3, 2e-3, 4e-3, 4.99e-3] {
+        for top in directions(length) {
+            let s = one_solid(&dome(top, [0.0; 3], 0.005));
+            assert!(!s.sheet && s.notes.is_empty(), "{top:?}: {:?}", s.notes);
+            assert_eq!(counts(&s.brep), [2, 1, 2, 2, 2], "{top:?}");
+            assert!(s.brep.vertices.iter().any(|v| len3(sub3(v.point, [0.0, 0.0, 12.0])) < 2e-8), "{top:?}: {:?}", s.brep.vertices);
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - DOME_VOLUME).abs() < 1e-6, "{top:?}: {volume}, by formula {DOME_VOLUME}");
+            assert!(check.is_valid(), "{top:?}: {check}");
+        }
+    }
+}
+
+/// #46165: the accuracy is the file's own. A finer one reaches less far, and a point farther from
+/// the pole than it is not the pole: it stays where it is and the check names it.
+#[test]
+fn a_point_farther_from_a_domes_pole_than_the_stated_accuracy_stays_off_it() {
+    for (uncertainty, off) in [(0.005, 0.0051), (0.005, 0.02), (0.0005, 0.0006), (0.0005, 0.002)] {
+        for top in [[0.0, off, 0.0], [0.0, -off, 0.0], [0.0, 0.0, off], [0.0, 0.0, -off]] {
+            let r = read_solids(&dome(top, [0.0; 3], uncertainty));
+            let at = [top[0], top[1], 12.0 + top[2]];
+            let whole = r.solids.iter().any(|s| {
+                let unmoved = s.brep.vertices.iter().any(|v| len3(sub3(v.point, at)) < 1e-9);
+                assert!(unmoved || s.brep.faces.len() < 2, "{uncertainty} {top:?}: moved, {:?}", s.brep.vertices);
+                !s.sheet && s.notes.is_empty() && volume_and_check(s).1.is_valid()
+            });
+            assert!(!whole, "{uncertainty} {top:?}: taken with no word");
+        }
+    }
+}
+
+/// #46165: the other end of the seam, on the dome's rim, beside the seam, the rim and the flat
+/// within what the file states. The check took a vertex beside a seam that runs to a pole for a near
+/// miss (`SmFace` Test #36), and one over a quarter of the stated accuracy off its edge or face for
+/// one off them (`SmBrep` tests #0 to #3).
+#[test]
+fn a_domes_rim_point_within_the_stated_accuracy_of_its_seam_and_flat_passes_the_check() {
+    for length in [1e-5, 1e-3, 4.99e-3] {
+        for rim in directions(length) {
+            for top in [[0.0; 3], [0.0, 0.5 * length, 0.0]] {
+                let s = one_solid(&dome(top, rim, 0.005));
+                assert!(!s.sheet, "{rim:?} {top:?}: {:?}", s.notes);
+                let (volume, check) = volume_and_check(&s);
+                assert!((volume - DOME_VOLUME).abs() < 1e-6, "{rim:?} {top:?}: {volume}, by formula {DOME_VOLUME}");
+                assert!(check.is_valid(), "{rim:?} {top:?}: {check}");
+            }
+        }
+    }
+}
+
+/// #46165: a cone's apex is a pole as a ball's top is.
+#[test]
+fn a_point_beside_a_cones_apex_within_the_stated_accuracy_is_the_apex() {
+    for length in [1e-4, 1e-3, 4e-3] {
+        for apex in directions(length) {
+            let s = one_solid(&pointed_cone(apex, 0.005));
+            assert!(!s.sheet && s.notes.is_empty(), "{apex:?}: {:?}", s.notes);
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - 250.0 * PI / 3.0).abs() < 1e-6, "{apex:?}: {volume}");
+            assert!(check.is_valid(), "{apex:?}: {check}");
+        }
+    }
+}
+
+/// #46165: a dome whose seam has a vertex 0.0012 mm before the pole and another on it, in a file
+/// that states 0.005 mm. Both would be the pole, and the edge between them without length, so the
+/// first stays where it is and the dome is the closed body of its formula.
+#[test]
+fn a_vertex_beside_one_on_the_pole_stays_off_it() {
+    let (r, x, z, before) = (12.0, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.2e-3);
+    let rim_radius = (r * r - DOME_FLAT * DOME_FLAT).sqrt();
+    let beside = [r * det::sin(before / r), 0.0, r * det::cos(before / r)];
+    let mut w = W::default();
+    let (vt, vb, vr) = (w.vertex([0.0, 0.0, r]), w.vertex(beside), w.vertex([rim_radius, 0.0, DOME_FLAT]));
+    let circle = w.circle([0.0, 0.0, DOME_FLAT], z, x, rim_radius);
+    let rim = w.add(format!("EDGE_CURVE('',#{vr},#{vr},#{circle},.T.)"));
+    let meridian = w.circle([0.0; 3], [0.0, -1.0, 0.0], x, r);
+    let long = w.add(format!("EDGE_CURVE('',#{vr},#{vb},#{meridian},.T.)"));
+    let short = w.add(format!("EDGE_CURVE('',#{vb},#{vt},#{meridian},.T.)"));
+    let around = [w.oe(rim, true), w.oe(long, true), w.oe(short, true), w.oe(short, false), w.oe(long, false)];
+    let bound = w.bound(&around, true, true);
+    let place = w.axis([0.0; 3], z, x);
+    let ball = w.add(format!("SPHERICAL_SURFACE('',#{place},{})", real(r)));
+    let round = w.face(&[bound], ball, true);
+    let back = w.oe(rim, false);
+    let bound = w.bound(&[back], true, true);
+    let plane = w.plane([0.0, 0.0, DOME_FLAT], [0.0, 0.0, -1.0], x);
+    let flat = w.face(&[bound], plane, true);
+    let s = one_solid(&solid_of(w, &[round, flat], 0.005));
+    let at = |v: V| s.brep.vertices.iter().any(|x| len3(sub3(x.point, v)) < 1e-9);
+    assert!(at(beside) && at([0.0, 0.0, r]), "{:?}", s.brep.vertices);
+    let (volume, check) = volume_and_check(&s);
+    assert!(!s.sheet && check.is_valid(), "{:?} {check}", s.notes);
+    assert!((volume - DOME_VOLUME).abs() < 1e-6, "{volume}, by formula {DOME_VOLUME}");
+}
+
+/// A ball in two halves, each with its seam to its own pole, that meet at one vertex of the rim. The
+/// seams are drawn up to 0.0045 mm round from it, in a file that states 0.005 mm. On either seam the
+/// vertex could be 0.009 mm off the other, so where they end apart it stays where it is, as it does
+/// where one of them ends at it; where both end at one point it goes there. The ball is whole each
+/// time: 4 pi r^3 / 3.
+#[test]
+fn a_vertex_where_two_seams_end_apart_stays_between_them() {
+    let (r, z) = (12.0, [0.0, 0.0, 1.0]);
+    for off in [5e-4, 2e-3, 4.5e-3] {
+        for (upper, lower) in [(off, -off), (off, 0.0), (off, off)] {
+            let mut w = W::default();
+            let (top, low, side) = (w.vertex([0.0, 0.0, r]), w.vertex([0.0, 0.0, -r]), w.vertex([r, 0.0, 0.0]));
+            let circle = w.circle([0.0; 3], z, [1.0, 0.0, 0.0], r);
+            let rim = w.add(format!("EDGE_CURVE('',#{side},#{side},#{circle},.T.)"));
+            let turned = [(top, 1.0, upper / r), (low, -1.0, lower / r)];
+            let halves = turned.map(|(pole, up, angle)| {
+                let x = [det::cos(angle), det::sin(angle), 0.0];
+                let meridian = w.circle([0.0; 3], [up * x[1], -up * x[0], 0.0], x, r);
+                let seam = w.add(format!("EDGE_CURVE('',#{side},#{pole},#{meridian},.T.)"));
+                let around = [w.oe(rim, up > 0.0), w.oe(seam, true), w.oe(seam, false)];
+                let bound = w.bound(&around, true, true);
+                let place = w.axis([0.0; 3], z, [1.0, 0.0, 0.0]);
+                let ball = w.add(format!("SPHERICAL_SURFACE('',#{place},{})", real(r)));
+                w.face(&[bound], ball, true)
+            });
+            let s = one_solid(&solid_of(w, &halves, 0.005));
+            assert!(!s.sheet && s.brep.faces.len() == 2, "{upper} {lower}: {:?}", s.notes);
+            let to = if upper == lower { [r * det::cos(off / r), r * det::sin(off / r), 0.0] } else { [r, 0.0, 0.0] };
+            assert!(s.brep.vertices.iter().any(|v| len3(sub3(v.point, to)) < 1e-9), "{upper} {lower}: {:?}", s.brep.vertices);
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - 4.0 * PI * r * r * r / 3.0).abs() < 1e-6, "{upper} {lower}: {volume}");
+            assert!(check.is_valid(), "{upper} {lower}: {check}");
+        }
+    }
+}
+
+/// A cone of radius 10 mm and height 20 mm whose tip is cut flat at a radius of `tip`, in a file
+/// that states `uncertainty`.
+fn cut_cone(tip: f64, uncertainty: f64) -> p21::Exchange {
+    let (r, h, x, z) = (10.0, 20.0, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let mut w = W::default();
+    let (pl, pt) = ([r, 0.0, 0.0], [tip, 0.0, h]);
+    let (vl, vt) = (w.vertex(pl), w.vertex(pt));
+    let (low, top) = (w.circle([0.0; 3], z, x, r), w.circle([0.0, 0.0, h], z, x, tip));
+    let low = w.add(format!("EDGE_CURVE('',#{vl},#{vl},#{low},.T.)"));
+    let top = w.add(format!("EDGE_CURVE('',#{vt},#{vt},#{top},.T.)"));
+    let seam = w.line_edge((vl, pl), (vt, pt), true, 1.0);
+    let around = [w.oe(low, true), w.oe(seam, true), w.oe(top, false), w.oe(seam, false)];
+    let bound = w.bound(&around, true, true);
+    let place = w.axis([0.0; 3], neg(z), x);
+    let cone = w.add(format!("CONICAL_SURFACE('',#{place},{},{})", real(r), real(det::atan((r - tip) / h))));
+    let wall = w.face(&[bound], cone, true);
+    let ends = [(low, false, [0.0; 3], neg(z)), (top, true, [0.0, 0.0, h], z)].map(|(e, forward, at, normal)| {
+        let round = w.oe(e, forward);
+        let bound = w.bound(&[round], true, true);
+        let plane = w.plane(at, normal, x);
+        w.face(&[bound], plane, true)
+    });
+    solid_of(w, &[wall, ends[0], ends[1]], uncertainty)
+}
+
+/// tangency-labs/solidcraft#46168, review: a cone's tip is cut flat at a radius so small that the whole
+/// small face lies nearer the apex than the file's accuracy. Its rim is one closed edge, whose one
+/// vertex was put on the apex and left the rim behind it. The vertex stays where the file has it, and
+/// the body is the cut cone: pi h (R^2 + R r + r^2) / 3.
+#[test]
+fn the_rim_of_a_small_face_beside_a_cones_apex_keeps_its_vertex() {
+    for (uncertainty, tip) in [(0.01, 0.004), (0.005, 0.001), (0.005, 0.002), (0.01, 0.002), (0.05, 0.008), (0.05, 0.02)] {
+        let s = one_solid(&cut_cone(tip, uncertainty));
+        assert!(!s.sheet, "{tip} at {uncertainty}: {:?}", s.notes);
+        assert_eq!(s.brep.faces.len(), 3, "{tip} at {uncertainty}");
+        let (volume, check) = volume_and_check(&s);
+        assert!(check.is_valid(), "{tip} at {uncertainty}: {check}");
+        let by_formula = PI * 20.0 * (100.0 + 10.0 * tip + tip * tip) / 3.0;
+        assert!((volume - by_formula).abs() < 1e-6, "{tip} at {uncertainty}: {volume}, by formula {by_formula}");
+        assert!(s.brep.vertices.iter().any(|v| len3(sub3(v.point, [tip, 0.0, 20.0])) < 1e-9), "{tip}: {:?}", s.brep.vertices);
+    }
+}
+
+/// #46168, review: a closed edge may also pass through a pole. A ball of radius 12 mm is cut by a plane
+/// through its pole, 6 mm from its centre, along a circle whose one vertex is the pole, written beside
+/// it by no more than the 0.005 mm the file states. The circle reaches far from there, so the vertex is
+/// put on the pole: the cap above the plane is pi h^2 (3 r - h) / 3 with h = 6 mm.
+#[test]
+fn a_closed_edge_through_a_pole_has_its_vertex_put_on_it() {
+    let (r, x, z) = (12.0, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let (s60, c60) = (0.75_f64.sqrt(), 0.5);
+    let n = [s60, 0.0, c60];
+    for off in directions(2e-3).into_iter().chain([[0.0; 3]]) {
+        let mut w = W::default();
+        let v = w.vertex([off[0], off[1], r + off[2]]);
+        let centre = [6.0 * n[0], 0.0, 6.0 * n[2]];
+        // From the circle's centre to the pole.
+        let to = [-c60, 0.0, s60];
+        let circle = w.circle(centre, n, to, 108.0_f64.sqrt());
+        let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"));
+        let round = w.oe(rim, true);
+        let bound = w.bound(&[round], true, true);
+        let place = w.axis([0.0; 3], z, x);
+        let ball = w.add(format!("SPHERICAL_SURFACE('',#{place},{})", real(r)));
+        let cap = w.face(&[bound], ball, true);
+        let back = w.oe(rim, false);
+        let bound = w.bound(&[back], true, true);
+        let plane = w.plane(centre, neg(n), to);
+        let flat = w.face(&[bound], plane, true);
+        // The circle has no closed form on the ball: the kernel makes its pcurve, as it does for the app.
+        let read = read_solids_with(&solid_of(w, &[cap, flat], 0.005), &KernelTrims);
+        assert!(read.failures.is_empty() && read.solids.len() == 1, "{off:?}: {:?}", read.failures);
+        let s = read.solids.into_iter().next().unwrap();
+        assert!(!s.sheet, "{off:?}: {:?}", s.notes);
+        assert!(s.brep.vertices.iter().any(|v| len3(sub3(v.point, [0.0, 0.0, r])) < 1e-9), "{off:?}: {:?}", s.brep.vertices);
+        let (volume, check) = volume_and_check(&s);
+        assert!(check.is_valid(), "{off:?}: {check}");
+        // The made pcurve is a fit, so the volume is the formula's to that and not to rounding.
+        assert!((volume - PI * 36.0 * 30.0 / 3.0).abs() < 1e-4, "{off:?}: {volume}");
+    }
+}

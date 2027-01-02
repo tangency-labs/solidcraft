@@ -5,7 +5,7 @@
 //! shows one, and nothing is written as an exact shape.
 
 #[cfg(feature = "cadir")]
-pub(crate) use solidcore_cadir::{Written, read_bodies, restate_stretched_ellipses};
+pub(crate) use solidcore_cadir::{Written, read_bodies, restate_stretched_ellipses, seat_vertices_on_poles};
 
 /// `record` appended to `model` as one body named `name`, its ids `<id_prefix>:<kind>#<key>`
 /// (`solidcore-cadir`'s writer). A record CADIR cannot hold is refused with solidcore's words.
@@ -20,7 +20,7 @@ pub(crate) fn write_body(
 }
 
 #[cfg(not(feature = "cadir"))]
-pub(crate) use off::{Written, read_bodies, restate_stretched_ellipses, write_body};
+pub(crate) use off::{Written, read_bodies, restate_stretched_ellipses, seat_vertices_on_poles, write_body};
 
 /// The build without `cadir`: the shapes of solidcore-cadir's answers that this crate reads, and
 /// answers that read nothing and write nothing.
@@ -70,6 +70,9 @@ mod off {
 
     /// Nothing restated: the STEP writer leaves out the edges it has no form for, with a warning.
     pub(crate) fn restate_stretched_ellipses(_: &mut CadIr) {}
+
+    /// Nothing moved: the STEP file states the points as the model has them.
+    pub(crate) fn seat_vertices_on_poles(_: &mut CadIr) {}
 
     /// Nothing written: the caller writes the body's mesh, or says why it could not.
     pub(crate) fn write_body(_: &mut cadmpeg_ir::document::Topology, _: &Brep, _: &str, _: Option<&str>) -> Result<Written, String> {

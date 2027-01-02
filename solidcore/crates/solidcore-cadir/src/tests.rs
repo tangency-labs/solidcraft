@@ -2497,3 +2497,309 @@ fn a_region_its_counts_refuse_is_not_read_again_without_faces() {
         "a refused region's loops were walked"
     );
 }
+
+/// The part of a ball of radius 12 mm about the origin above z = -2 mm, written into a model whose
+/// top vertex is then moved by `off` and states `own` for itself. The model states 1e-6 mm.
+fn dome(off: [f64; 3], own: Option<f64>) -> CadIr {
+    let mut ir = CadIr::empty();
+    write_dome(&mut ir, "test:dome", 0.0, None);
+    ir.finalize();
+    let point = point_at_height(&ir, 12.0);
+    move_point(&mut ir, &point, [off[0], off[1], 12.0 + off[2]]);
+    state_tolerance(&mut ir, &point, own);
+    ir
+}
+
+/// The point of `ir` at height `z`, by id.
+fn point_at_height(ir: &CadIr, z: f64) -> cadmpeg_ir::ids::PointId {
+    let mut points = ir.geometry.points.iter();
+    let at = |p: &&cadmpeg_ir::topology::Point| (p.position().get().z - z).abs() < 1e-9;
+    points.find(at).unwrap().id.clone()
+}
+
+fn move_point(ir: &mut CadIr, id: &cadmpeg_ir::ids::PointId, [x, y, z]: [f64; 3]) {
+    let to = cadmpeg_ir::units::FinitePoint3::new(Point3::new(x, y, z)).unwrap();
+    let mut points = ir.geometry.points.iter_mut();
+    points.find(|p| p.id == *id).unwrap().set_position(to);
+}
+
+/// The vertices at point `id` state `own` for themselves.
+fn state_tolerance(ir: &mut CadIr, id: &cadmpeg_ir::ids::PointId, own: Option<f64>) {
+    for v in (ir.geometry.vertices.iter_mut()).filter(|v| v.point == *id) {
+        v.tolerance = own.map(|t| cadmpeg_ir::scalar::PositiveLength::new(t).unwrap());
+    }
+}
+
+/// Write the dome of [`dome`], raised by `lift`, its vertices in their places, into `ir`. With
+/// `split` its seam has a vertex that far (mm, along the ball) before the pole.
+fn write_dome(ir: &mut CadIr, id: &str, lift: f64, split: Option<f64>) {
+    use solidcore_record::brep::{Curve, Frame, Surface};
+    let (r, rim) = (12.0, 140.0_f64.sqrt());
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let frame = |origin: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3]| Frame {
+        origin,
+        x_axis,
+        y_axis,
+    };
+    let mut asm = Assembly::new(1e-6, None);
+    let top = asm.add_vertex([0.0, 0.0, lift + r]).unwrap();
+    let low = asm.add_vertex([rim, 0.0, lift - 2.0]).unwrap();
+    let circle = Curve::Circle {
+        frame: frame([0.0, 0.0, lift - 2.0], x, y),
+        radius: rim,
+    };
+    let (circle, _) = asm
+        .add_edge(1, circle, [0.0, 2.0 * PI], [low, low])
+        .unwrap();
+    let meridian = Curve::Circle {
+        frame: frame([0.0, 0.0, lift], x, z),
+        radius: r,
+    };
+    let mut up = vec![(low, det::atan2(-2.0, rim))];
+    if let Some(before) = split {
+        let angle = FRAC_PI_2 - before / r;
+        let at = [r * det::cos(angle), 0.0, lift + r * det::sin(angle)];
+        up.push((asm.add_vertex(at).unwrap(), angle));
+    }
+    up.push((top, FRAC_PI_2));
+    let mut around = vec![(circle, true)];
+    for (e, ends) in up.windows(2).enumerate() {
+        let (a, b) = (ends[0], ends[1]);
+        let (seam, _) = asm
+            .add_edge(2 + e as u64, meridian.clone(), [a.1, b.1], [a.0, b.0])
+            .unwrap();
+        around.push((seam, true));
+    }
+    around.extend(
+        (around[1..].iter().rev())
+            .map(|(e, _)| (*e, false))
+            .collect::<Vec<_>>(),
+    );
+    let ball = Surface::Sphere {
+        frame: frame([0.0, 0.0, lift], x, y),
+        radius: r,
+    };
+    let around = Bound::Edges(around);
+    asm.add_face(1, ball, vec![around], Some(0), true).unwrap();
+    let plane = Surface::Plane {
+        origin: [0.0, 0.0, lift - 2.0],
+        u_axis: y,
+        v_axis: x,
+    };
+    let back = Bound::Edges(vec![(circle, false)]);
+    asm.add_face(2, plane, vec![back], Some(0), true).unwrap();
+    let solid = asm
+        .finish(
+            1,
+            "dome".into(),
+            vec![vec![(0, true), (1, true)]],
+            Kind::Solid,
+        )
+        .unwrap();
+    write_body(&mut ir.geometry, &solid.brep, id, None).unwrap();
+}
+
+/// The highest point of a model's vertices.
+fn top_of(ir: &CadIr) -> [f64; 3] {
+    let p = (ir.geometry.points.iter())
+        .map(|p| p.position().get())
+        .max_by(|a, b| a.z.total_cmp(&b.z))
+        .unwrap();
+    [p.x, p.y, p.z]
+}
+
+/// tangency-labs/solidcraft#46169: a dome's top point beside its sphere's pole, by no more than the
+/// tolerance its vertex states across the seam and as far again along it, while the model states a
+/// thousandth of that. Read into a record it is the pole, and for a writer whose format has no
+/// place for a vertex's tolerance the point is put on it: pi h^2 (3 r - h) / 3 mm3 either way.
+#[test]
+fn a_vertex_within_its_own_tolerance_of_a_pole_is_the_pole() {
+    let by_formula = PI * 14.0 * 14.0 * 22.0 / 3.0;
+    for d in [1e-4, 1e-3, 4e-3] {
+        for off in [
+            [d, 0.0, 0.0],
+            [-d, 0.0, 0.0],
+            [0.0, d, 0.0],
+            [0.0, -d, 0.0],
+            [0.0, 0.0, d],
+            [0.0, 0.0, -d],
+            [d, d, 0.0],
+            [-d, d, 0.0],
+        ] {
+            let mut ir = dome(off, Some(d));
+            let s = one(&ir);
+            assert!(
+                !s.sheet && s.brep.faces.len() == 2,
+                "{off:?}: {:?}",
+                s.notes
+            );
+            assert!(
+                (volume(&s) - by_formula).abs() < 1e-6,
+                "{off:?}: {}",
+                volume(&s)
+            );
+            seat_vertices_on_poles(&mut ir);
+            assert_eq!(top_of(&ir), [0.0, 0.0, 12.0], "{off:?}");
+            let s = one(&ir);
+            assert!(
+                (volume(&s) - by_formula).abs() < 1e-6,
+                "{off:?}: {}",
+                volume(&s)
+            );
+        }
+    }
+}
+
+/// #46169: a vertex that states no tolerance, or one that does not reach the pole, stays where it
+/// is, and the dome is not taken for a sound body: a face is left out or the kernel's check names it.
+#[test]
+fn a_vertex_farther_from_a_pole_than_its_own_tolerance_stays_off_it() {
+    for off in [[0.0, 2e-3, 0.0], [0.0, -2e-3, 0.0], [0.0, 2e-3, 2e-3]] {
+        for own in [None, Some(1e-3)] {
+            let mut ir = dome(off, own);
+            let at = top_of(&ir);
+            seat_vertices_on_poles(&mut ir);
+            assert_eq!(top_of(&ir), at, "{off:?} {own:?}");
+            let whole = read_bodies(&ir, None).read.iter().any(|r| {
+                let (body, _) = solidcore_ops::Body::from_record(&r.solid.brep, true).unwrap();
+                let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+                !r.solid.sheet && r.solid.notes.is_empty() && check.is_valid()
+            });
+            assert!(!whole, "{off:?} {own:?}: taken with no word");
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#46169: the top vertices of two domes, 0.002 mm one above the other, are
+/// at one point between their poles, each within its own tolerance of its own. Put on either pole
+/// the point would be farther from the other than that vertex states, so it stays. Where both balls
+/// have one pole, it goes there.
+#[test]
+fn a_point_of_two_vertices_goes_only_to_a_pole_both_stand_for() {
+    for (lift, goes) in [(-2e-3, false), (2e-3, false), (0.0, true)] {
+        let mut ir = CadIr::empty();
+        write_dome(&mut ir, "test:one", 0.0, None);
+        let shared = point_at_height(&ir, 12.0);
+        write_dome(&mut ir, "test:two", lift, None);
+        let mut points = ir.geometry.points.iter();
+        let other = points
+            .rfind(|p| (p.position().get().z - 12.0 - lift).abs() < 1e-9)
+            .map(|p| p.id.clone())
+            .unwrap();
+        for v in (ir.geometry.vertices.iter_mut()).filter(|v| v.point == other) {
+            v.point = shared.clone();
+        }
+        ir.geometry.points.retain(|p| p.id != other);
+        ir.finalize();
+        let at = [0.0, 0.0, 12.0 + if goes { 1e-3 } else { 0.5 * lift }];
+        move_point(&mut ir, &shared, at);
+        state_tolerance(&mut ir, &shared, Some(1e-3));
+        seat_vertices_on_poles(&mut ir);
+        let to = if goes { [0.0, 0.0, 12.0] } else { at };
+        assert_eq!(top_of(&ir), to, "{lift}");
+    }
+}
+
+/// #46169: a dome's seam has a vertex 0.0012 mm before the pole and one at the pole, to the
+/// rounding of its coordinates, that states no tolerance. The first one's tolerance reaches the pole, but there the edge
+/// between them would have no length, so it stays.
+#[test]
+fn a_vertex_beside_one_at_the_pole_stays_off_it() {
+    for rounding in [0.0, 1e-13, -1e-13] {
+        let mut ir = CadIr::empty();
+        write_dome(&mut ir, "test:dome", 0.0, Some(1.2e-3));
+        ir.finalize();
+        let (top, angle) = (point_at_height(&ir, 12.0), 1.2e-3 / 12.0);
+        let beside = (ir.geometry.points.iter())
+            .find(|p| (p.position().get().x - 12.0 * det::sin(angle)).abs() < 1e-9)
+            .map(|p| (p.id.clone(), p.position().get()))
+            .unwrap();
+        assert_ne!(beside.0, top);
+        move_point(&mut ir, &top, [rounding, 0.0, 12.0]);
+        state_tolerance(&mut ir, &top, None);
+        state_tolerance(&mut ir, &beside.0, Some(2e-3));
+        seat_vertices_on_poles(&mut ir);
+        let mut points = ir.geometry.points.iter();
+        let after = points.find(|p| p.id == beside.0).unwrap();
+        assert_eq!(after.position().get(), beside.1, "{rounding}");
+    }
+}
+
+/// tangency-labs/solidcraft#46168, review: a cone of radius 10 mm and height 20 mm, its tip cut flat at a
+/// radius of 0.004 mm. The one vertex of that small rim is within its own tolerance of the apex, and so
+/// is all of the rim: on the apex it would go round nothing, so the vertex stays. The bottom's vertex
+/// states as much and is nowhere near.
+#[test]
+fn the_rim_of_a_small_face_beside_a_cones_apex_keeps_its_vertex() {
+    use solidcore_record::brep::{Curve, Frame, Surface};
+    let (r, h, tip) = (10.0, 20.0, 0.004);
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let mut asm = Assembly::new(1e-6, None);
+    let low = asm.add_vertex([r, 0.0, 0.0]).unwrap();
+    let top = asm.add_vertex([tip, 0.0, h]).unwrap();
+    let round = |z: f64, radius: f64| Curve::Circle {
+        frame: Frame {
+            origin: [0.0, 0.0, z],
+            x_axis: x,
+            y_axis: y,
+        },
+        radius,
+    };
+    let (rim, _) = asm
+        .add_edge(1, round(0.0, r), [0.0, 2.0 * PI], [low, low])
+        .unwrap();
+    let (small, _) = asm
+        .add_edge(2, round(h, tip), [0.0, 2.0 * PI], [top, top])
+        .unwrap();
+    let line = Curve::Line {
+        start: [r, 0.0, 0.0],
+        end: [tip, 0.0, h],
+    };
+    let (seam, _) = asm.add_edge(3, line, [0.0, 1.0], [low, top]).unwrap();
+    let down = Frame {
+        origin: [0.0; 3],
+        x_axis: x,
+        y_axis: [0.0, -1.0, 0.0],
+    };
+    let cone = Surface::Cone {
+        frame: down,
+        radius_at_origin: r,
+        half_angle: det::atan((r - tip) / h),
+    };
+    let around = vec![(rim, true), (seam, true), (small, false), (seam, false)];
+    asm.add_face(1, cone, vec![Bound::Edges(around)], Some(0), true)
+        .unwrap();
+    for (e, forward, z, u_axis, v_axis) in [(rim, false, 0.0, y, x), (small, true, h, x, y)] {
+        let origin = [0.0, 0.0, z];
+        let plane = Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        };
+        let bound = Bound::Edges(vec![(e, forward)]);
+        asm.add_face(2 + e as u64, plane, vec![bound], Some(0), true)
+            .unwrap();
+    }
+    let shell = vec![(0, true), (1, true), (2, true)];
+    let solid = asm
+        .finish(1, "cone".into(), vec![shell], Kind::Solid)
+        .unwrap();
+    let mut ir = CadIr::empty();
+    write_body(&mut ir.geometry, &solid.brep, "test:cone", None).unwrap();
+    ir.finalize();
+    for v in &mut ir.geometry.vertices {
+        v.tolerance = Some(cadmpeg_ir::scalar::PositiveLength::new(0.01).unwrap());
+    }
+    let by_formula = PI * h * (r * r + r * tip + tip * tip) / 3.0;
+    // Read into a record as it is, and after the points are put on their poles for a writer.
+    for _ in 0..2 {
+        let s = one(&ir);
+        assert!(!s.sheet && s.brep.faces.len() == 3, "{:?}", s.notes);
+        assert!((volume(&s) - by_formula).abs() < 1e-6, "{}", volume(&s));
+        let (body, _) = solidcore_ops::Body::from_record(&s.brep, true).unwrap();
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{check}");
+        seat_vertices_on_poles(&mut ir);
+        assert_eq!(top_of(&ir), [tip, 0.0, h]);
+    }
+}
