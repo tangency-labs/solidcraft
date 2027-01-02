@@ -1,1 +1,0 @@
-| assets/locales/pending/greek-new-messages.json | SolidCraft contributors | Original Greek translation of 367 newer messages, written with Claude Code from the meaning of each English string; no commercial CAD text used | MIT OR Apache-2.0 |

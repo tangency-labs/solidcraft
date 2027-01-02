@@ -67,7 +67,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::boss_over_edge::shell_hollowing_bosses;
-use crate::offset::broken_pocket::shell_growing_pockets;
+use crate::offset::broken_pocket::{shell_growing_pockets, shell_keeping_the_dome};
 use crate::offset::offset_executive::consumed::{
     beyond_shoulder, has_one_sided_tab, plane, within_width, Plane,
 };
@@ -1669,7 +1669,17 @@ fn shell_but_for_parted_rows(
         }
     }
     let inward = options.offset.distance < 0.0;
-    let refused = match shell_brep_simple_reporting(k, b, options, open) {
+    k.flat_rims.take();
+    let first = shell_brep_simple_reporting(k, b, options, open);
+    let flat = k.flat_rims.take();
+    // (solidcraft#46115) a dome left open whose rim was cut off flat beside a hole or a cut
+    if inward && flat {
+        let now = first.as_ref().ok().map(|made| &made.shell);
+        if let Some(made) = shell_keeping_the_dome(k, b, options, open, now)? {
+            return Ok(only_sharp_corners(made));
+        }
+    }
+    let refused = match first {
         Err(e) if inward && refused_for_a_thin_feature(&e) => {
             match shell_taking_off_thin_features(k, b, options, open, Some(&e))? {
                 Some(made) => return Ok(made),
