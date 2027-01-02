@@ -180,6 +180,11 @@ pub trait Backend {
     fn design_state_of(&mut self, _document: &Value) -> Option<DesignState> {
         self.design_state()
     }
+    /// Whether the requests name their design by its id, which it keeps while it is open. Where they
+    /// go by a title or a path, no match can also mean that it has another name now.
+    fn names_design_by_id(&self) -> bool {
+        false
+    }
     /// The design's revisions around the last [`Backend::call`], as the app said them with its
     /// reply. Nothing is known of a session in this process, which no one else edits.
     fn last_revisions(&self) -> Revisions {
