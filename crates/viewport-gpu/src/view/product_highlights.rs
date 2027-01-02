@@ -80,7 +80,8 @@ impl DepthPipelines {
         };
         // Whole-body feedback keeps its shared mesh and placements on the GPU.
         // Its palette may be translucent, unlike ordinary opaque model instances.
-        let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
+        let adapter = device.adapter_info();
+        let viewport = viewport_source(adapter.backend, section_trial(&adapter));
         let feedback_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sc_product_highlight_instanced"),
             source: wgpu::ShaderSource::Wgsl(format!("{viewport}\n{}", pbr::SOURCE).into()),
