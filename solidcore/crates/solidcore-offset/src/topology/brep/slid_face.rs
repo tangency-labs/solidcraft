@@ -142,8 +142,9 @@ pub fn slide_cone(
     if !made(k, b, face, &slide, false)? {
         return Ok(None);
     }
-    // (the walls ran on along their nets: a cylinder among them is one again, as after a face's
-    // move by the local operation, solidcraft#33860)
+    // (a cylinder that does not go all round its axis ran on round it too, where it has no
+    // parameters of its own: it is one again on the spans its face uses, as after a face's move by
+    // the local operation, solidcraft#33860)
     keep_analytic(k, b, &rounds).map(Some)
 }
 
@@ -159,6 +160,9 @@ fn made(k: &mut Kernel, b: &mut Brep, face: FaceId, slide: &Slide, smooth: bool)
             }
             let mut input = InputStanding::of(b)?;
             apply(k, b, face, slide)?;
+            if !smooth {
+                name_walls(k, b, &slide.walls)?;
+            }
             refuse_unsound(k, b, &mut input)?;
             runs_through(k, b, face, slide, !smooth).map(|through| !through)
         },
@@ -443,6 +447,31 @@ fn apply(k: &mut Kernel, b: &mut Brep, face: FaceId, slide: &Slide) -> Result<()
         }
         face_ops::set_uv_domain(b, face, &domain)
     })
+}
+
+/// Gives the `walls` of a slid cone, which [`apply`] ran on along their nets, their labels back,
+/// as the local operation does where it copies its result: a plane, or a cylinder as a cone of no
+/// angle, on the net's own parameters, so the trims hold on it as they are. Left without them, a
+/// groove's floor was no cylinder any more, its radius gone, as [`keep_analytic`] leaves a net that
+/// closes on itself alone, and a flat face beside the cone could not be moved after it
+/// (solidcraft#46300). A net that is neither to within the body's tolerance stays as it is.
+fn name_walls(k: &Kernel, b: &mut Brep, walls: &[FaceId]) -> Result<()> {
+    for &wall in walls {
+        let Some(net) = face_ops::surface(b, wall)? else {
+            continue;
+        };
+        let found = net.copy_and_add_analytics_within(k, b.tolerance())?;
+        let plane = matches!(
+            AnalyticSupport::of(&found),
+            Some(AnalyticSupport::Plane { .. })
+        );
+        if plane || cylinder_axis(&found).is_some() {
+            if let Some(named) = net.in_its_place(found) {
+                b.face_mut(wall)?.surface = Some(named);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether, after the slide, the moved face or a wall that got longer runs through another face, or

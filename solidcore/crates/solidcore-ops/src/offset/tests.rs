@@ -9492,15 +9492,18 @@ fn a_cone_to_its_tip_moves_along_the_walls_beside_it() {
     all_fixes();
     let groove = || block_with_turned(&POINTED_GROOVE, 0.0, crate::BooleanOp::Subtract);
     let moved = |cones: usize, d: f64| 10800.0 - 8.0 * PI * (12.0 - 1.25 * d * cones as f64);
-    let rounds = |b: &Body| {
+    // the planes, cylinders and cones
+    let kinds = |b: &Body| {
         use solidcore_record::brep::Surface;
         let faces = b.to_record().unwrap().0.faces;
         let count = |kind: fn(&Surface) -> bool| faces.iter().filter(|f| kind(&f.surface)).count();
-        (
+        [
+            count(|s| matches!(s, Surface::Plane { .. } | Surface::PlaneThrough { .. })),
             count(|s| matches!(s, Surface::Cylinder { .. })),
             count(|s| matches!(s, Surface::Cone { .. })),
-        )
+        ]
     };
+    assert_eq!(kinds(&groove()), [6, 1, 2]);
     for (cones, d) in [
         (&[LEFT_CONE][..], -1.0),
         (&[LEFT_CONE], -0.5),
@@ -9517,8 +9520,8 @@ fn a_cone_to_its_tip_moves_along_the_walls_beside_it() {
     ] {
         let b = groove();
         offsets(&b, cones, d, moved(cones.len(), d));
-        // the floor ran on or got shorter, and is a cylinder as before
-        assert_eq!(rounds(&b), (1, 2), "{cones:?} moved {d}");
+        // the floor and the top ran on or got shorter, and are a cylinder and a plane as before
+        assert_eq!(kinds(&b), [6, 1, 2], "{cones:?} moved {d}");
     }
     // turned about the axis, near the origin and far from it
     for base in [[0.0; 3], [2.0e3, -5.0e2, 7.0e2]] {
@@ -9528,6 +9531,7 @@ fn a_cone_to_its_tip_moves_along_the_walls_beside_it() {
             // the right cone's point is 13 further along the axis
             let right = [x + 13.0 * ux, y + 13.0 * uy, z + 13.0 * uz];
             offsets(&b, &[[x, y, z], right], d, moved(2, d));
+            assert_eq!(kinds(&b), [6, 1, 2], "{base:?} moved {d}");
         }
     }
     // the same outline as a boss on the block: moved out, a cone makes it longer
@@ -9638,6 +9642,7 @@ fn part_turns_with_cones_to_their_tips_move_them() {
 /// over 2 in length, so moved `d` along its normals it is the same taper `sqrt(5) d` further along
 /// the axis.
 #[test]
+#[allow(clippy::disallowed_methods)] // the closed forms the test checks against
 fn a_taper_between_two_cylinders_slides_where_its_offset_passes_the_axis() {
     all_fixes();
     let shaft = [

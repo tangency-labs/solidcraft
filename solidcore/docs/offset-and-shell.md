@@ -1096,11 +1096,12 @@ A cone that runs to its own tip slides so too where `offset_faces` moves it alon
 the general move refuses it. Each point moved along its own normal leaves the tip, so the offset is
 cut off short of it or opens round it, and the faces beside the cone no longer meet it there. The
 same cone moved `d / sin(a)` along its axis, `a` its half angle, holds that offset and its tip
-(`slide_cone`). Of two such cones at the ends of one groove the second finds the plane beside it
-without its label, as the first one's slide ran it on, so a wall is read by its form here. A
-distance that uses up a wall's straight edge is refused as that (`EdgeVanishes`). A cone beside a
-face across its axis, as a countersink in a flat face, has an edge that changes its size and does
-not slide (`a_cone_to_its_tip_moves_along_the_walls_beside_it` and
+(`slide_cone`). The planes and cylinders beside it run on along their nets and get their labels back
+(`name_walls`), so that a groove's floor is still a cylinder after the move and the faces beside the
+cone can be moved after it. The slide of a smooth face above leaves them without, so a wall is read
+by its form here. A distance that uses up a wall's straight edge is refused as that
+(`EdgeVanishes`). A cone beside a face across its axis, as a countersink in a flat face, has an edge
+that changes its size and does not slide (`a_cone_to_its_tip_moves_along_the_walls_beside_it` and
 `a_cone_to_its_tip_keeps_its_place_where_it_cannot_slide`, `solidcore-ops/src/offset/tests.rs`).
 The plane that the tip lies on closes over the place the cone leaves, so the walls that got
 shorter are asked too whether a face comes through them or lies on them (`faces_run_into`). A
