@@ -325,6 +325,8 @@ fn host_retains_the_existing_popped_assistant_window_path() {
             files: Vec::new(),
             quotes: Vec::new(),
             request: None,
+            from_control: false,
+            control_tab: None,
         });
         h.frames(2);
         let pending = h.app.agent_chat.pending.clone();
@@ -2075,6 +2077,33 @@ fn status_bar_names_what_is_edited_and_the_sketch_state() {
     let _ja = solidcraft_ui_text::scope("ja");
     assert_eq!(crate::status_bar::contents(&h.app).editing, Some(format!("編集中: {}", crate::i18n::tr_name("Extrude1"))));
     assert_eq!(crate::i18n::tr_name("Sketch1"), "スケッチ1");
+}
+
+/// W64: the bar names what is selected in the view by kind, and counts a weld picked in its folder; with nothing
+/// selected it shows neither.
+#[test]
+fn status_bar_counts_what_is_selected() {
+    use crate::scenario::handle_at;
+    let mut h = Harness::new();
+    h.call("ui.prefs", json!({"status_bar": true}));
+    let weld = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+    h.app.session.clear_selection();
+    h.settle();
+    assert_eq!(crate::status_bar::contents(&h.app).selected, 0);
+    assert!(handle_at("status/selection").is_none());
+    // the T joint's two parts
+    let bodies: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    h.app.session.selection = bodies.into_iter().map(|name| solidcraft_engine::Sel::Body { name }).collect();
+    h.settle();
+    assert_eq!(crate::status_bar::contents(&h.app).selected, 2);
+    assert!(painted_texts(&h).iter().any(|t| t == "2 bodies"), "{:?}", painted_texts(&h));
+    assert!(handle_at("status/selection").unwrap().x < handle_at("status:units").unwrap().x);
+    h.app.session.clear_selection();
+    crate::browser::pick_weld(&mut h.app, weld, false);
+    h.settle();
+    assert_eq!(crate::status_bar::contents(&h.app).selected, 1);
+    assert!(painted_texts(&h).iter().any(|t| t == "1 selected"), "{:?}", painted_texts(&h));
 }
 
 #[test]

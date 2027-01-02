@@ -1620,7 +1620,7 @@ pub(super) fn register_notification_brep(
 /// snapshot block, which the native purity bit compares, does not record them.
 fn purity_state(brep: &Brep) -> Result<String, SolidError> {
     let mut state = brep.clone_standing_for_self()?;
-    // nor the surfaces' caches: the standing copy shares the source's cache slots, so its
+    // nor the surfaces' caches: standing copies get private slots now, though old
     // Debug would show the caches the operation built (#2715); each surface gets a
     // value copy of its own
     let faces: Vec<_> = state.faces().ids().collect();
