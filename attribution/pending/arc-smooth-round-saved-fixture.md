@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/arc-smooth-round-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a half disc with a smooth round of five radii along its arc, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |
