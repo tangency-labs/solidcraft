@@ -621,12 +621,13 @@ impl Mo {
     }
 
     /// The dialog shows a table now, so its card takes the wide form: the configurations always,
-    /// a motion study once it has a key. A study with no key yet has no table and keeps a card's
-    /// width, so it does not cover the model it is about to move (#31525).
+    /// a motion study once it has a joint track. Without one it keeps a card's width, so it does
+    /// not cover the model it is about to move (#31525); configuration and parameter keys draw
+    /// no track.
     pub fn shows_table(&self) -> bool {
         match self {
             Mo::Configurations { .. } => true,
-            Mo::MotionStudy { tracks, configs, params, .. } => !(tracks.is_empty() && configs.is_empty() && params.is_empty()),
+            Mo::MotionStudy { tracks, .. } => !tracks.is_empty(),
             _ => false,
         }
     }
@@ -2859,6 +2860,32 @@ mod tests {
         h.frames(3);
         crate::scenario::check(&mut h, &json!({"dialog_docked": {"min": card * 3.0 - 4.0, "max": card * 3.0 + 2.0}}))
             .expect("the window is drawn in the wide form");
+    }
+
+    /// #46461: configuration and parameter keys draw no keyframe track, so a study made of them
+    /// alone opens at a card's width.
+    #[test]
+    fn a_motion_study_without_joint_keys_keeps_a_cards_width() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.add", json!({"name": "bar_length", "expression": "23 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": "bar_length", "width": 10, "height": 10})).unwrap();
+        h.app.run("config.configure", json!({"params": ["bar_length"]})).unwrap();
+        h.app.run("config.row", json!({"name": "Long", "values": {"param:bar_length": "57 mm"}})).unwrap();
+        let params = json!([{"name": "bar_length", "step": 0, "value": "23 mm"}, {"name": "bar_length", "step": 5, "value": "57 mm"}]);
+        h.app.run("motion.study", json!({"name": "Stretch", "steps": 5, "params": params})).unwrap();
+        h.app.run("motion.study", json!({"name": "Swap", "steps": 5, "configs": [{"step": 5, "config": "Long"}]})).unwrap();
+        let card = Tokens::get().form_card_width;
+        for study in ["Stretch", "Swap"] {
+            h.app.start("motion.study");
+            let Some(Kind::Motion(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+                panic!("no Motion Study dialog");
+            };
+            preset(&h.app.session, k, &json!({ "study": study })).unwrap();
+            h.frames(3);
+            let width = crate::dialogs::card_width(h.app.dialog.as_ref().expect("the Motion Study dialog"));
+            assert_eq!(width, card, "{study}: no joint track, a card's width");
+            crate::scenario::check(&mut h, &json!({"windows_fit": {"max_width": card * 1.5}})).expect("the window is drawn about a card wide");
+        }
     }
 
     #[test]
