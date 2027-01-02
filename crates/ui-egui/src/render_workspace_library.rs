@@ -400,8 +400,12 @@ pub(super) fn open_category(app: &mut SolveApp, kind: &str) {
     app.render_workspace.view.library_focus_pending = true;
 }
 pub(super) fn choose(app: &mut SolveApp, view: &mut View, kind: &str, id: &str) -> Result<(), String> {
-    switch_kind(view, kind);
     let detail = describe(app, view, kind, id)?;
+    switch_kind(view, kind);
+    if kind == "physical_profiles" && view.look_tab == 0 {
+        view.look_tab = 1;
+        view.collection = 0;
+    }
     let display = detail["resource"]["name"].as_str().or_else(|| detail["resource"]["designation"].as_str()).unwrap_or(id).to_string();
     let status = detail["projection"]["status"].as_str().unwrap_or("reference_only").to_string();
     view.details = Some(detail);
@@ -3240,6 +3244,26 @@ mod studio_browser_tests {
         assert_eq!(view.statuses.get(&native).map(String::as_str), Some("native_composition"));
         assert_eq!(h.app.session.doc.to_json(), before);
         assert!(h.app.session.undo.is_empty());
+    }
+    #[test]
+    fn selene_target_profile_stays_selected_on_the_next_look_frame() {
+        let mut h = Harness::new();
+        h.app.render_workspace.view.stage = super::super::Stage::Look;
+        let mut view = View { kind: "selene_appearances".into(), selected: Some("SELENE-AP-001".into()), collection: 1, ..Default::default() };
+
+        assert!(choose(&mut h.app, &mut view, "physical_profiles", "no-such-profile").is_err());
+        assert_eq!((view.look_tab, view.collection), (0, 1));
+        assert_eq!(view.kind, "selene_appearances");
+        assert_eq!(view.selected.as_deref(), Some("SELENE-AP-001"));
+
+        choose(&mut h.app, &mut view, "physical_profiles", "steel-304-plate").unwrap();
+        h.app.render_workspace.view.library = view;
+        prepare_look(&mut h.app);
+        let view = &h.app.render_workspace.view.library;
+        assert_eq!((view.look_tab, view.collection), (1, 0));
+        assert_eq!(view.kind, "physical_profiles");
+        assert_eq!(view.selected.as_deref(), Some("steel-304-plate"));
+        assert_eq!(view.details.as_ref().unwrap()["projection"]["finish"]["kind"], "physical_card");
     }
     #[test]
     fn physical_reference_navigation_uses_the_same_category_history() {

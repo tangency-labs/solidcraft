@@ -22,7 +22,13 @@ Original authoring manifests remain unchanged, including their `runtime_ready: f
 
 ## Check a finish on this computer
 
-Use [the editable light meter](../examples/render-finish-check.json) to compare the same parts. Its nine components open with uniform finishes even without the optional pack. They are illustrative. No swatch, reference card or recipe in this example is a measured scattering function.
+From the repository root, run the [light meter command script](../examples/render-finish-check.json) to build an editable design.
+
+```sh
+solidcraft-cli run examples/render-finish-check.json --save render-finish-check.sc
+```
+
+Open `render-finish-check.sc` in SolidCraft to compare the same parts. Its nine components open with uniform finishes even without the optional pack. They are illustrative. No swatch, reference card or recipe in this example is a measured scattering function.
 
 | Part | Recipe to start with | Comparison and limits |
 |---|---|---|
