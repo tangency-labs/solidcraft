@@ -470,7 +470,7 @@ mod tests {
             h.frames(3);
         };
         assert_eq!(length(&h), Ok(None), "nothing changed yet");
-        crate::dialogs_thread::tests::choose(&mut h, "Length", tr!("parts.length_other"));
+        crate::dialogs_thread::tests::choose_listed(&mut h, "Length", tr!("parts.length_other"));
         h.frames(3);
         for text in ["", "long", "0 mm", "2001 mm"] {
             write(&mut h, text);
@@ -482,11 +482,11 @@ mod tests {
         }
         let listed = editor(&h.app).lengths().unwrap();
         assert!(listed.contains(&20.0) && !listed.contains(&33.5), "the part's own length stays listed: {listed:?}");
-        crate::dialogs_thread::tests::choose(&mut h, "Length", "25 mm");
+        crate::dialogs_thread::tests::choose_listed(&mut h, "Length", "25 mm");
         h.frames(3);
         assert_eq!(length(&h), Ok(Some(json!(25.0))));
         assert!(editor(&h.app).typed_length.is_none());
-        crate::dialogs_thread::tests::choose(&mut h, "Length", tr!("parts.length_other"));
+        crate::dialogs_thread::tests::choose_listed(&mut h, "Length", tr!("parts.length_other"));
         h.frames(3);
         write(&mut h, "33.5");
         apply(&mut h.app);
