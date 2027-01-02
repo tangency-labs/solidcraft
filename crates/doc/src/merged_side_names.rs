@@ -55,6 +55,10 @@ pub(crate) fn retried<T>(
 /// point or no such side.
 fn renamed(doc: &Document, st: &ModelState, f: &Feature, lost: &str) -> Option<(Feature, bool)> {
     let (mut v, mut found, mut copied) = (serde_json::to_value(f).ok()?, Vec::new(), false);
+    // The faces kept around a pick have no point of their own: they stay with their pick below.
+    if let Some(fields) = v.as_object_mut() {
+        fields.remove("piece_bounds");
+    }
     crate::old_cap_names::each_picked_name(&mut v, f.kind.face_points(), &mut |name, at| {
         if name == lost {
             let now = at.and_then(|at| {
@@ -68,7 +72,18 @@ fn renamed(doc: &Document, st: &ModelState, f: &Feature, lost: &str) -> Option<(
             *name = now.unwrap_or_default();
         }
     });
-    if found.contains(&true) && !found.contains(&false) { Some((serde_json::from_value(v).ok()?, copied)) } else { None }
+    if !found.contains(&true) || found.contains(&false) {
+        return None;
+    }
+    let mut now: Feature = serde_json::from_value(v).ok()?;
+    now.piece_bounds = f.piece_bounds.clone();
+    for kept in &mut now.piece_bounds {
+        let pick = f.face_names.iter().position(|name| *name == kept.face);
+        if let Some(name) = pick.and_then(|k| now.face_names.get(k)) {
+            kept.face.clone_from(name);
+        }
+    }
+    Some((now, copied))
 }
 
 /// The name now of the face or edge `lost`, picked at `at`, with each of its sides that is gone named

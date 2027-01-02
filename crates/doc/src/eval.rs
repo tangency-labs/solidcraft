@@ -8054,6 +8054,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         plain_face_names,
         piece_face_names,
         sheet_by_order: _,
+        piece_bounds,
         old_cap_names,
         exact_box_pick,
         participants,
@@ -8116,6 +8117,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *piece_bounds == b.piece_bounds
         && *old_cap_names == b.old_cap_names
         && *exact_box_pick == b.exact_box_pick
         && *participants == b.participants
@@ -37346,19 +37348,30 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
         if n.is_empty() {
             continue;
         }
+        let kept = f.piece_bounds.iter().find(|w| w.face == *n);
+        // A pick of a face that was whole stands for its pieces in a list that names one piece too.
+        let whole_pick = kept.is_some_and(|w| w.bounds.is_empty());
+        let follows = follows_whole_faces || whole_pick;
         let from = if k == 0 { placed.unwrap_or(*p) } else { *p };
         let scoped = slot_body_state(doc, &fst, &f.kind, f.component, k)?;
         let input: &ModelState = scoped.as_ref().unwrap_or(&fst);
         // Several picks name one face: its pieces are looked up once, for the first.
-        if follows_whole_faces && whole.iter().any(|(slot, _)| f.face_names.get(*slot) == Some(n)) {
+        if follows && whole.iter().any(|(slot, _)| f.face_names.get(*slot) == Some(n)) {
             whole.push((k, Vec::new()));
             continue;
         }
-        if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, f.kind.face_body(), &f.face_names, n, from) {
+        let body = f.kind.face_slot_body(k).or_else(|| f.kind.face_body());
+        let pieces = if whole_pick {
+            crate::name_lookup::whole_pick_points(input, body, n, from)
+        } else if follows_whole_faces {
+            crate::name_lookup::whole_split_face_points(input, f.kind.face_body(), &f.face_names, n, from)
+        } else {
+            None
+        };
+        if let Some(pieces) = pieces {
             whole.push((k, pieces));
             continue;
         }
-        let body = f.kind.face_slot_body(k).or_else(|| f.kind.face_body());
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
         // A face changed in place (Transform Face, Convert to NURBS) is found only on its own body:
         // a name another body took over must not move the pick to a point that picks some other
@@ -37449,6 +37462,12 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
                 notes.extend(hit.as_ref().and_then(|hit| crate::name_lookup::moved_sheet_note(input, n, from, hit)));
                 hit
             }
+        };
+        // A later edit can give a split face's own name to another piece: the faces around the
+        // piece picked still tell it (#40984).
+        let hit = match kept {
+            Some(kept) if !kept.bounds.is_empty() => crate::name_lookup::piece_between(input, body, n, from, &kept.bounds, hit),
+            _ => hit,
         };
         match hit {
             // A vertex or an edge point saved with the name of a wall along the extrusion, before
@@ -41387,9 +41406,12 @@ fn replay_planned(
             let saved: Vec<Vec3> = crate::plain(faces);
             // A pick of every piece of a split face stands for the pieces the face has now, so the
             // original found more or fewer faces than it saved (`with_named_face_points`): the
-            // copies offset the faces it found, as it did (#29170).
+            // copies offset the faces it found, as it did (#29170). So do they where it found a
+            // piece by the faces around it, which the saved point may no longer lie on (#40984).
             let picked = match st.named_faces.get(&src.id) {
-                Some(found) if !src.plain_face_names && !src.piece_face_names && found.len() != saved.len() => found.clone(),
+                Some(found) if !src.plain_face_names && (!src.piece_bounds.is_empty() || !src.piece_face_names && found.len() != saved.len()) => {
+                    found.clone()
+                }
                 _ => saved,
             };
             let picks = PickFrames::new(doc, st, own, src);
@@ -50812,6 +50834,22 @@ pub fn offset_face_names_one_piece(st: &ModelState, kind: &FeatureKind, names: &
         return crate::name_lookup::names_one_piece(st, names);
     }
     crate::name_lookup::names_one_piece(&ModelState { bodies: own, ..ModelState::default() }, names)
+}
+
+/// What each pick of an Offset Face that means one piece by a split face's own name saves beside it
+/// ([`Feature::piece_bounds`]), as the model `st` before the feature has the faces. Nothing for any
+/// other list. The feature is of component `comp`.
+pub fn offset_face_piece_bounds(doc: &Document, st: &ModelState, kind: &FeatureKind, names: &[String], comp: u64) -> Vec<crate::PieceBounds> {
+    if !offset_face_names_one_piece(st, kind, names) {
+        return Vec::new();
+    }
+    let Ok(input) = face_point_state(doc, st, kind, comp) else { return Vec::new() };
+    let pick = |(slot, name): (usize, &String)| {
+        let body = kind.face_slot_body(slot).or_else(|| kind.face_body());
+        let bounds = crate::name_lookup::pick_bounds(&input, body, name)?;
+        Some(crate::PieceBounds { face: name.clone(), bounds })
+    };
+    names.iter().enumerate().filter_map(pick).collect()
 }
 
 /// The walls of each sheet of a Midsurface that `kind`'s face points pick ([`Feature::sheet_walls`]),

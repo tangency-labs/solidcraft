@@ -409,6 +409,7 @@ pub use eval::move_turn_point;
 pub use eval::new_setback_from;
 pub use eval::object_height;
 pub use eval::offset_face_names_one_piece;
+pub use eval::offset_face_piece_bounds;
 pub use eval::on_a_face_exactly;
 pub use eval::openscad::{ScadFile, ScadLeftOut, write_openscad};
 pub use eval::pattern_instance_markers;

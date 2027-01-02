@@ -7636,3 +7636,32 @@ fn made(s: &Session, reply: &Value) -> Vec<String> {
     let id = reply["feature"].as_u64().unwrap();
     s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect()
 }
+
+/// #40984: Offset Face on the face inside a groove of a linked part. Break Link gives the faces
+/// around it other names, so those saved with the pick go: the same face moves, found by its name.
+#[cfg(feature = "solidcore")]
+#[test]
+fn break_link_keeps_offset_face_on_its_piece_of_a_linked_face() {
+    let dir = folder("offset-face-piece");
+    let file = dir.join("plate.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"corner": [0, 0, 0], "length": 130, "width": 68, "height": 30, "body_name": "P"}));
+    run(&mut part, "solid.torus", json!({"center": [32, 34, 30], "major": 12, "minor": 2.4, "operation": "cut", "targets": ["P"]}));
+    run(&mut part, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    let component = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[32.5, 35, 30]], "distance": -0.767, "name": "Lower"}));
+    let volume = |s: &mut Session| {
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        solidcraft_kernel::measure(&s.model.state().body("P").unwrap().body).unwrap().volume
+    };
+    let kept = |s: &Session| s.doc.features.iter().find(|f| f.name == "Lower").unwrap().piece_bounds.len();
+    let before = volume(&mut s);
+    assert_eq!(kept(&s), 1);
+    let broken = run(&mut s, "component.break_link", json!({"component": component}));
+    assert_eq!(broken["history"], true, "{broken}");
+    assert_eq!(kept(&s), 0);
+    assert!((volume(&mut s) - before).abs() < 1e-3);
+    let _ = std::fs::remove_dir_all(dir);
+}

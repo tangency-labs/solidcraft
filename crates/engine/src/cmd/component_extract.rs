@@ -520,9 +520,17 @@ fn linked_rename(old: &ModelState, old_bodies: &[&ModelBody], new: &[&ModelBody]
 /// history that now builds the bodies does: the Import feature's face names (`F<import>:link:...`)
 /// do not exist once it is gone.
 /// `now`: those bodies as the history builds them, under the names of `old_bodies` and where
-/// those are.
-fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodies: &[&ModelBody], now: &[&ModelBody], ids: &BTreeSet<u64>) {
+/// those are. `gone`: the features that held the linked bodies.
+fn rename_picks_of_linked_bodies(
+    next: &mut Session,
+    old: &ModelState,
+    old_bodies: &[&ModelBody],
+    now: &[&ModelBody],
+    ids: &BTreeSet<u64>,
+    gone: &[u64],
+) {
     let mut features: Vec<(u64, Vec<String>, Vec<String>)> = Vec::new();
+    let mut unbound: BTreeSet<u64> = BTreeSet::new();
     for f in next.doc.features.iter().filter(|f| !ids.contains(&f.id)) {
         if f.face_names.is_empty() && f.edge_names.is_empty() {
             continue;
@@ -540,11 +548,23 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
             .collect();
         let edges: Vec<String> =
             f.edge_names.iter().enumerate().map(|(i, n)| linked_rename(old, old_bodies, now, n, near(i)).unwrap_or_else(|| n.clone())).collect();
+        // The faces saved around a picked piece (#40984) are not renamed: a pick on a linked body, or
+        // beside one of its faces, is found by its name alone from here on.
+        let linked = |n: &String| gone.iter().any(|id| n.contains(&format!("F{id}:")));
+        if !f.piece_bounds.is_empty()
+            && (f.kind.face_body().is_none_or(|n| old_bodies.iter().any(|b| b.name == n))
+                || f.piece_bounds.iter().any(|w| linked(&w.face) || w.bounds.iter().any(linked)))
+        {
+            unbound.insert(f.id);
+        }
         if faces != f.face_names || edges != f.edge_names {
             features.push((f.id, faces, edges));
         }
     }
     let d = next.doc_mut();
+    for f in d.features.iter_mut().filter(|f| unbound.contains(&f.id)) {
+        f.piece_bounds.clear();
+    }
     for (id, faces, edges) in features {
         if let Some(f) = d.features.iter_mut().find(|f| f.id == id) {
             f.face_names = faces;
@@ -3286,7 +3306,8 @@ fn history_brought_in(
             }
         }
     }
-    rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &now, &ids);
+    let gone: Vec<u64> = [Some(link.feature), mesh].into_iter().flatten().collect();
+    rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &now, &ids, &gone);
     // A measurement kept on a further placement is on the one body there is now, in that placement.
     rename_measured_bodies(&mut next, &old_state, &measured, &linked, &|b| ids.contains(&b.feature), &own, &LinkBodies::default());
     // What is projected from a further placement stays as it is: a projection is of a body where that

@@ -412,6 +412,7 @@ fn picks_by_point_where_lost(s: &mut Session, made: &[Pasted]) -> bool {
                 f.old_cap_names = Vec::new();
                 f.plain_face_names = false;
                 f.piece_face_names = false;
+                f.piece_bounds = Vec::new();
             }
         }
         s.refresh();
@@ -1008,6 +1009,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             if names.iter().all(String::is_empty) { Vec::new() } else { names }
         };
         let (face_names, edge_names) = (pasted_names(&f.face_names), pasted_names(&f.edge_names));
+        // The faces around a picked piece go with its name (#40984), each as the copies have it.
+        let copied = |n: &String| solidcraft_doc::copied_topology(n, &sketches, &bodies);
+        let pasted_bounds = |kept: &solidcraft_doc::PieceBounds| {
+            let face = on_copies.is_some_and(|names| names.contains(&kept.face)).then(|| copied(&kept.face)).flatten()?;
+            let mut bounds = kept.bounds.iter().map(copied).collect::<Option<Vec<String>>>()?;
+            bounds.sort_unstable();
+            Some(solidcraft_doc::PieceBounds { face, bounds })
+        };
+        let piece_bounds: Vec<_> = f.piece_bounds.iter().filter_map(pasted_bounds).collect();
         // The names are read as the original's are.
         let old_cap_names: Vec<String> = if face_names.is_empty() && edge_names.is_empty() {
             Vec::new()
@@ -1119,6 +1129,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.names_by_pick = f.names_by_pick;
             nf.plain_face_names = f.plain_face_names && !face_names.is_empty();
             nf.piece_face_names = f.piece_face_names && !face_names.is_empty();
+            nf.piece_bounds = piece_bounds;
             nf.face_names = face_names;
             nf.edge_names = edge_names;
             nf.old_cap_names = old_cap_names;
