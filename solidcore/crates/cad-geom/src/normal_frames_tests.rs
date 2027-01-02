@@ -339,6 +339,28 @@ fn a_path_along_a_border_is_followed_up_to_a_length() {
     assert!(on(&long(1e6), &[], 0.0, rim(0.005)).is_ok());
 }
 
+/// Repeated and out-of-order lookups on a multi-span path choose the same
+/// span and fraction as walking the run, including at a corner or a repeated mark.
+#[test]
+fn prepared_lengths_keep_each_runs_own_tangent_at_a_joint() {
+    let curve = crate::bezier::SpaceBezier::cubic([Vec3::ZERO, Vec3::X, v(1.0, 1.0, 0.0), Vec3::Y])
+        .unwrap();
+    let path = [
+        PathSpan::Bezier(curve),
+        line(Vec3::Y, Vec3::Y),
+        line(Vec3::Y, v(0.0, 1.0, 1.0)),
+    ];
+    let along = super::Along::new(&path).unwrap();
+    assert_eq!(along.curves.iter().flatten().count(), 1);
+    let joint = curve.length().unwrap();
+    for share in [1.0, 0.25, 0.0, 0.4, 0.25] {
+        let at = share * joint;
+        assert_eq!(along.at(&(0..3), at), curve.along(at / joint));
+    }
+    assert_eq!(along.at(&(2..3), joint), Some((Vec3::Y, Vec3::Z)));
+    assert_eq!(along.at(&(0..3), along.total()), path[2].along(1.0));
+}
+
 /// The most a span's direction turns, by its control polygon: none for a straight one, at least
 /// the quarter turn a circle's quarter makes, and less over a shorter stretch of it.
 #[test]
