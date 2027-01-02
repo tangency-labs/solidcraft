@@ -2102,14 +2102,21 @@ pub fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, height: f6
     .map(Body::new)
 }
 
-/// A ring torus about +Z, major radius > minor radius > 0 (`SmApiCreateTorus`).
+/// A torus about +Z: the solid a disc of `minor_radius` sweeps, its centre going round at
+/// `major_radius`. With a minor radius under the major one it is a ring (`SmApiCreateTorus`).
+/// Otherwise the disc reaches the axis and there is no hole: the solid is an apple with a dimple
+/// above and below ([`torus_without_hole`]).
 ///
 /// # Errors
-/// [`Error::Argument`] for a number out of range.
+/// [`Error::Argument`] for a number out of range; those of [`crate::sweep::revolve`] for a torus
+/// without a hole.
 pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Body> {
     let o = point(center)?;
-    if !(positive(minor_radius) && minor_radius < major_radius && major_radius.is_finite()) {
+    if !(positive(minor_radius) && positive(major_radius)) {
         return Err(Error::Argument);
+    }
+    if minor_radius >= major_radius {
+        return torus_without_hole(center, major_radius, minor_radius);
     }
     run("create_torus", |k| {
         primitives::create_torus(k, o, major_radius, minor_radius)
@@ -2124,6 +2131,33 @@ pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Res
             },
         )
     })
+}
+
+/// [`make_torus`] where the tube reaches the axis or crosses it (`minor >= major > 0`). The
+/// surface of such a torus crosses itself inside the solid, so only its outer part bounds it: the
+/// arc of the tube's circle on the far side of the axis, turned once round. The axis closes the
+/// profile, unless the circle only touches it.
+fn torus_without_hole(center: [f64; 3], major: f64, minor: f64) -> Result<Body> {
+    use crate::sweep::Curve;
+    let outer = primitives::torus_outer_arc(point(center)?, major, minor);
+    let array = |p: Vec3| [p.x, p.y, p.z];
+    let [start, end] = outer.angles;
+    let mut profile = vec![Curve::Arc {
+        center: array(outer.center),
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: minor,
+        start,
+        end,
+    }];
+    if let Some([top, bottom]) = outer.axis {
+        profile.push(Curve::Line {
+            start: array(top),
+            end: array(bottom),
+        });
+    }
+    let turn = std::f64::consts::TAU;
+    crate::sweep::revolve(&profile, center, [0.0, 0.0, 1.0], turn, true)
 }
 
 /// A standalone point body holding one vertex shell at `at` (#30918).

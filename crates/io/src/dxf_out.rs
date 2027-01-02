@@ -2650,6 +2650,17 @@ mod tests {
         );
     }
 
+    /// What is typed in a one-line text is the same after the way out and back into a sketch (#46151).
+    #[test]
+    fn a_sketch_gets_a_one_line_text_back_as_typed() {
+        for typed in ["B1 DOWN 90° R2.5", "⌀8 ±0.1, 50 %", "Größe 中", r"%%d %%c \P \U+0041 {x}"] {
+            let note = DxfShape::Text { at: Vec2::new(30.0, 12.0), height: 3.0, angle_deg: 0.0, text: typed.into() };
+            let dxf = write_dxf_drawing_units(&[DxfLayer::new("NOTES", 8)], &[DxfEntity { layer: "NOTES".into(), shape: note }], 4).unwrap();
+            let back = read_dxf(&dxf).unwrap();
+            assert!(matches!(&back[..], [Geom2::Text { text, .. }] if text == typed), "{typed}: {back:?}");
+        }
+    }
+
     #[test]
     fn two_lines_are_mtext_at_the_same_point_and_the_strict_reader_gets_them_back_as_typed() {
         let at = Vec2::new(30.0, 12.0);

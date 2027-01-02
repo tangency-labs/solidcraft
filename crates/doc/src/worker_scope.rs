@@ -13,10 +13,26 @@ use std::sync::{Arc, OnceLock};
 pub type Carried = Arc<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
 
 static CARRIER: OnceLock<fn() -> Carried> = OnceLock::new();
+static LATER: OnceLock<fn() -> Carried> = OnceLock::new();
 
 /// Set how the calling thread's file scope is captured for its workers. The first one set stays.
 pub fn set_carrier(capture: fn() -> Carried) {
     let _ = CARRIER.set(capture);
+}
+
+/// Set how the calling thread's file scope is captured for work that goes on beside it
+/// ([`carrying`]). The first one set stays.
+pub fn set_later_carrier(capture: fn() -> Carried) {
+    let _ = LATER.set(capture);
+}
+
+/// `f`, to be run on another thread, where it may outlast what started it: it reads files within
+/// the folders this thread may read now.
+pub fn carrying(f: impl FnOnce()) -> impl FnOnce() {
+    let carried = LATER.get().map(|capture| capture());
+    move || {
+        within(&carried, f);
+    }
 }
 
 /// The calling thread's scope, to run worker items in with [`within`].

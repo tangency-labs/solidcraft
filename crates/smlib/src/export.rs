@@ -79,7 +79,8 @@ impl Brep {
         r
     }
 
-    /// A ring torus about +Z: centre, major radius > minor radius > 0 (mm).
+    /// A torus about +Z: centre, major radius, minor radius, both positive (mm). Without a hole where
+    /// the minor radius is not under the major one.
     pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Brep> {
         let r = crate::core::make_torus(center, major_radius, minor_radius).map(Brep::made_core);
         crate::trace::made(

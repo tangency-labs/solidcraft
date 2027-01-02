@@ -1,1 +1,0 @@
-boolean: keep crossings between a plane and a spline face with long knot intervals (#41335)

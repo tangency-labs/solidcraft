@@ -1679,3 +1679,165 @@ fn a_right_click_on_an_unpicked_row_lets_go_of_the_picked_design_row() {
         }
     }
 }
+
+/// A design whose Browser is many times longer than its panel: 30 parts with a sketch and a body
+/// each, half of them with closed folders, in two groups, and sketches of the design in a group of
+/// their own. Returns the harness, the parts' sketches and bodies, and the design's own sketches.
+fn long_tree() -> (Harness, Vec<u64>, Vec<String>, Vec<u64>) {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    h.app.preferences.browser_bodies_folders = crate::prefs::BodiesFolders::Always;
+    let sketch = |h: &mut Harness, name: String| {
+        let id = h.app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        id["sketch"].as_u64().or_else(|| id["feature"].as_u64()).unwrap()
+    };
+    let own: Vec<u64> = (0..6).map(|i| sketch(&mut h, format!("Own{i}"))).collect();
+    h.app
+        .run("browser.group", json!({"component": 0, "folder": "sketches", "name": "Some", "items": [own[1].to_string(), own[4].to_string()]}))
+        .unwrap();
+    let (mut sketches, mut bodies, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..30 {
+        let part = h.app.run("component.create", json!({"name": format!("Part{i}")})).unwrap();
+        sketches.push(sketch(&mut h, format!("Drawn{i}")));
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10 * i, 0, 0], "body_name": format!("Plate{i}")})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        let occurrence = part["occurrence"].as_u64().unwrap();
+        let placed = super::model_placement(&mut h.app, &[occurrence]).unwrap();
+        bodies.push(placed.bodies[0].world.clone());
+        if i % 2 == 0 {
+            let scope = super::occurrence_key(&[occurrence]);
+            h.app.tree.collapsed.extend(["bodies", "sketches"].map(|folder| format!("{scope}/{folder}")));
+        }
+        parts.push(occurrence.to_string());
+    }
+    for (name, items) in [("Front", &parts[..3]), ("Back", &parts[25..])] {
+        h.app.run("browser.group", json!({"component": 0, "folder": "components", "name": name, "items": items})).unwrap();
+    }
+    h.app.session.selection.clear();
+    h.settle();
+    (h, sketches, bodies, own)
+}
+
+/// Turns the wheel over the Browser's rows.
+fn wheel(h: &mut Harness, y: f32) {
+    // One well inside the panel: the topmost can lie under its header.
+    let rows = crate::scenario::handles("fold:");
+    let row = rows.iter().find(|(_, at)| (300.0..600.0).contains(&at.y)).expect("a row with a fold").1;
+    h.frame_with(vec![
+        egui::Event::PointerMoved(row),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+            source: egui::MouseWheelSource::Unknown,
+        },
+    ]);
+    h.frames(30);
+    h.frame_with(vec![egui::Event::PointerGone]);
+}
+
+/// #46131: with something selected, only the folders in view are searched for it, each entry is
+/// looked up in the set of what is selected, and the lit features are collected once.
+#[test]
+fn only_folders_in_view_are_searched_for_something_lit() {
+    let (mut h, sketches, ..) = long_tree();
+    h.app.session.selection = sketches.iter().step_by(7).map(|id| Sel::Feature { id: *id }).collect();
+    h.settle();
+    for counter in [&super::FOLDERS_SEARCHED, &super::SELECTION_SEARCHED, &super::FEATURES_COLLECTED] {
+        counter.set(0);
+    }
+    h.frame();
+    let drawn = super::MARKS_DRAWN.with_borrow(Vec::len);
+    let item = |key: &str| key.rsplit('/').next().is_some_and(|last| last.starts_with("s:") || last.starts_with("b:"));
+    let items = super::MARKS_DRAWN.with_borrow(|marks| marks.iter().filter(|(key, _)| item(key)).count());
+    let (folders, entries) = (super::FOLDERS_SEARCHED.get(), super::SELECTION_SEARCHED.get());
+    assert!(drawn > 10 && drawn < 90, "{drawn} rows in view of a tree with more than 90 folders");
+    assert!(folders > 0 && folders <= drawn, "{folders} folders searched for {drawn} rows in view");
+    assert!(items > 0 && entries <= items, "{entries} searches of the whole selection for {items} sketches and bodies in view");
+    assert_eq!(super::FEATURES_COLLECTED.get(), 1, "the lit features, for every component together");
+}
+
+/// The marks of the rows in view are those found by searching every folder, entry by entry.
+/// Returns them by row.
+fn same_marks_as_searching_everything(h: &mut Harness, step: &str) -> Vec<(String, super::Mark)> {
+    h.settle();
+    h.frame();
+    let marks = super::MARKS_DRAWN.with_borrow(Clone::clone);
+    super::SEARCH_EVERY_FOLDER.set(true);
+    h.frame();
+    super::SEARCH_EVERY_FOLDER.set(false);
+    assert!(marks.len() > 10, "{step}: {} rows in view", marks.len());
+    super::MARKS_DRAWN.with_borrow(|all| assert_eq!(&marks, all, "{step}"));
+    marks
+}
+
+/// #46131: leaving out the folders out of view changes no mark of a row in view, wherever the tree
+/// is scrolled to, whatever is open and whatever is lit.
+#[test]
+fn folders_in_view_keep_their_marks() {
+    let (mut h, sketches, bodies, own) = long_tree();
+    let branches = |marks: &[(String, super::Mark)]| marks.iter().filter(|(_, mark)| *mark == super::Mark::Branch).count();
+    let marked = |marks: &[(String, super::Mark)], row: &str| marks.iter().any(|(key, mark)| key == row && *mark == super::Mark::Branch);
+    assert_eq!(branches(&same_marks_as_searching_everything(&mut h, "nothing lit")), 0);
+
+    h.app.session.selection = vec![Sel::Feature { id: own[1] }];
+    let marks = same_marks_as_searching_everything(&mut h, "a sketch in a group");
+    assert!(marked(&marks, "c0/sketches"), "{marks:?}");
+    assert!(marks.iter().any(|(key, mark)| key.starts_with("c0/") && key != "c0/sketches" && *mark == super::Mark::Branch), "its group: {marks:?}");
+
+    h.app.session.selection = sketches.iter().map(|id| Sel::Feature { id: *id }).collect();
+    h.app.session.selection.push(Sel::Body { name: bodies[4].clone() });
+    let top = same_marks_as_searching_everything(&mut h, "every part's sketch and a body");
+    assert!(!marked(&top, "c0/sketches"));
+    let mut seen = std::collections::BTreeSet::new();
+    for turn in 0..28 {
+        wheel(&mut h, if turn < 22 { -200.0 } else { 700.0 });
+        let marks = same_marks_as_searching_everything(&mut h, &format!("scrolled {turn}"));
+        assert!(branches(&marks) > 0, "scrolled {turn}");
+        seen.extend(marks.into_iter().filter(|(_, mark)| *mark == super::Mark::Branch).map(|(key, _)| key));
+    }
+    assert!(seen.iter().filter(|key| key.ends_with("/sketches")).count() > 20, "marked folders met: {seen:?}");
+
+    wheel(&mut h, 20_000.0);
+    wheel(&mut h, -500.0);
+    let before = same_marks_as_searching_everything(&mut h, "before the folds change");
+    for (key, _) in before.iter().filter(|(key, _)| key.ends_with("/sketches") || key.ends_with("/bodies")) {
+        if !h.app.tree.collapsed.remove(key) {
+            h.app.tree.collapsed.insert(key.clone());
+        }
+    }
+    assert_ne!(same_marks_as_searching_everything(&mut h, "folds changed"), before);
+    h.app.tree.expanded.extend(before.iter().filter(|(key, _)| key.ends_with("/features")).map(|(key, _)| key.clone()));
+    same_marks_as_searching_everything(&mut h, "features open");
+
+    wheel(&mut h, 20_000.0);
+    h.app.session.selection.clear();
+    assert_eq!(branches(&same_marks_as_searching_everything(&mut h, "nothing selected any more")), 0);
+    h.app.session.selection = vec![Sel::Face { body: bodies[0].clone(), index: 0, point: cad_values::Vec3::ZERO }];
+    let marks = same_marks_as_searching_everything(&mut h, "a face of a body");
+    assert!(marks.iter().any(|(key, mark)| key.ends_with("/bodies") && *mark == super::Mark::Branch), "its body's folder: {marks:?}");
+    h.app.session.selection.clear();
+    h.app.viewport.hover_feature = Some(own[4]);
+    h.frame();
+    super::MARKS_DRAWN.with_borrow(|marks| assert!(marked(marks, "c0/sketches"), "under the pointer: {marks:?}"));
+    h.app.viewport.hover_feature = None;
+    h.app.run("sketch.edit", json!({"sketch": own[4]})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: bodies[1].clone() }];
+    assert!(marked(&same_marks_as_searching_everything(&mut h, "the sketch being edited"), "c0/sketches"));
+    h.app.run("sketch.finish", json!({})).unwrap();
+
+    // What an open window took is lit too.
+    h.app.session.selection = vec![Sel::Body { name: bodies[0].clone() }, Sel::Body { name: bodies[2].clone() }];
+    h.step(&json!({"start": "solid.move"})).unwrap();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.items().is_empty()), "Move took the bodies");
+    wheel(&mut h, -300.0);
+    assert!(branches(&same_marks_as_searching_everything(&mut h, "bodies in Move")) > 0);
+    h.app.dialog = None;
+
+    h.app.preferences.history_in_browser = true;
+    h.app.session.selection = vec![Sel::Feature { id: sketches[1] }, Sel::Feature { id: own[0] }];
+    assert!(branches(&same_marks_as_searching_everything(&mut h, "with the history in the Browser")) > 0);
+}

@@ -62,16 +62,17 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_ends,
-    seam_turns_off_contacts, seam_turns_off_rolled_joins, seams_back, sphere_seam_turns_off_chain,
-    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
+    seam_ends_at_a_corner, seam_turns_for_open_round, seam_turns_off_chain,
+    seam_turns_off_chain_ends, seam_turns_off_contacts, seam_turns_off_rolled_joins, seams_back,
+    sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
+    turn_seams, turn_seams_for_good, TurnedSeam,
 };
 use solidcore::blend::chain_touches::{split_smooth_touches, touches_smooth_edges};
 use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
     wedge_at_middle,
 };
-use solidcore::blend::closed_rim::{turn_rim, RadiiLaw};
+use solidcore::blend::closed_rim::{smooth_quarter, start_rim_at, turn_rim, RadiiLaw, RimStart};
 use solidcore::blend::contact_crossings::{
     may_cross_seams, rolled_faces, split_at_contact_crossings, split_at_junction_crossings,
     SeamSplit as Split,
@@ -3770,7 +3771,71 @@ fn chained_to_one_of(
         .any(|&o| chain_of(o).is_some_and(|(_, chain)| chain == own)))
 }
 
-/// The original overflow split first, then, only if refused, the same construction
+/// The pairs of `edges` that must be built in one pass for the ball at a corner of `b`. A ball closes
+/// a corner where three or more edges meet, every one of them is in `edges` with one radius (`sizes`,
+/// one per edge), and all are convex or all concave. The pairs are each two edges at that corner. An
+/// asked edge that ends at one of these edges belongs to them too, and so on along the chain: built
+/// later, it would not meet the first rounds at an inside corner.
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+fn ball_pairs(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[f64],
+) -> solidcore::Result<Vec<[EdgeId; 2]>> {
+    let size = |e: EdgeId| {
+        edges
+            .iter()
+            .position(|&x| x == e)
+            .and_then(|i| sizes.get(i))
+    };
+    let mut corners: Vec<(Vec<EdgeId>, bool)> = Vec::new();
+    let mut seen = Vec::new();
+    for &e in edges {
+        for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+            if seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            let at = vertex::edges(b, v, None)?;
+            let picked: Vec<EdgeId> = at.iter().copied().filter(|x| edges.contains(x)).collect();
+            let mut ball = at.len() > 2
+                && picked.len() == at.len()
+                && picked
+                    .iter()
+                    .all(|&x| size(x).is_some() && size(x) == size(e));
+            if ball {
+                // an edge whose side cannot be told makes no ball here, and refuses nothing
+                let side = is_concave_edge(k, b, e).ok();
+                for &x in &picked {
+                    ball = ball && side.is_some() && is_concave_edge(k, b, x).ok() == side;
+                }
+            }
+            corners.push((picked, ball));
+        }
+    }
+    let mut kept: Vec<EdgeId> = Vec::new();
+    let mut pairs = Vec::new();
+    while let Some(i) = corners
+        .iter()
+        .position(|(picked, ball)| *ball || picked.iter().any(|e| kept.contains(e)))
+    {
+        let (picked, _) = corners.swap_remove(i);
+        pairs.extend(
+            picked
+                .windows(2)
+                .filter_map(|w| <[EdgeId; 2]>::try_from(w).ok()),
+        );
+        kept.extend(picked);
+    }
+    Ok(pairs)
+}
+
+/// The split of [`overflow_first_split`], tried in this order. First the rounds that share a
+/// corner's ball are kept together ([`ball_pairs`]), where there is such a corner. Then
+/// the original overflow split, then, only if refused, the same construction
 /// with fitting tangent joins coupled too. Both attempts keep mandatory pairs.
 /// A saved untouched input supplies the retry; a successful first result is returned
 /// immediately, and two refusals keep the first one's message and session notes.
@@ -3844,6 +3909,43 @@ fn overflow_first(
             Ok(made) => Ok(finish_under(k, made, expect, contract)?.map(|(made, _)| made)),
             Err(e) => Ok(Err(e)),
         }
+    };
+    // A round that goes first alone leaves the others no corner to close with a ball
+    // (tangency-labs/solidcraft#44355), so the rounds of a ball first go together. Where that does
+    // not build, everything below runs as it does without a ball.
+    let balls = if matches!(section(sizes), Section::Round(_)) {
+        ball_pairs(k, b, edges, sizes)?
+    } else {
+        Vec::new()
+    };
+    let before = if balls.is_empty() {
+        None
+    } else {
+        fresh.snapshot().ok().zip(b.snapshot().ok())
+    };
+    let fresh = if let Some((untouched, classified)) = before {
+        let mut joined = coupled.to_vec();
+        joined.extend(balls);
+        let kept = crate::attempts::run_nested("ops.session.overflow_with_balls", || {
+            run(k, b, fresh, &joined, dropped)
+        });
+        match kept {
+            Ok(Ok(made)) => return Ok(Ok(made)),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Ok(Err(e)),
+            Ok(Err(_)) | Err(_) => {}
+        }
+        k.blend_face_log.clone_from(&log);
+        crate::session::note_back(note);
+        crate::session::failure_back(failure.clone());
+        restore_notes(noted);
+        dropped.copy_from_slice(&dropped_before);
+        let mut again = Brep::default();
+        again.restore(untouched);
+        b.restore(classified);
+        again
+    } else {
+        fresh
     };
     let first = run(k, b, fresh, coupled, dropped);
     match &first {
@@ -5315,7 +5417,8 @@ impl NamedEdge {
 
 /// Whether a seam in the way of a blend can be behind its refusal `refused`
 /// ([`with_end_seams_turned`]): a size said not to fit where a contact line or a corner was not
-/// found, a step that failed, or a result that is no solid. A refusal that names what is wrong
+/// found, a step that failed, or a result that is no solid. A corner refused without a reason is
+/// one too, where a seam ends at a corner ([`turn_end_seams`]). A refusal that names what is wrong
 /// with the shape itself is not one: a hole or boss in the band, bands that overlap, a round that
 /// fades to nothing or anything else the kernel says it does not build.
 fn a_seam_can_refuse(refused: &Error) -> bool {
@@ -5325,6 +5428,7 @@ fn a_seam_can_refuse(refused: &Error) -> bool {
             ..
         } => false,
         Error::NotSolid | Error::NotSolidBecause(..) => true,
+        Error::CornerUnsupported { why, .. } => why.is_none(),
         Error::TooLarge { why, .. } => matches!(
             why,
             None | Some(
@@ -5378,7 +5482,8 @@ fn with_end_seams_turned(
             return Err(Error::ChangedMeanwhile);
         }
         let places: Vec<usize> = named.iter().map(|edge| edge.place).collect();
-        let Some(pieces) = turn_end_seams(&copy, &places, asked)? else {
+        let at_a_corner = matches!(refused, Error::CornerUnsupported { .. });
+        let Some(pieces) = turn_end_seams(&copy, &places, asked, at_a_corner)? else {
             return Ok(None);
         };
         let made = build(
@@ -5447,7 +5552,8 @@ struct TurnedPieces {
 /// Turns the seams of `copy` near the ends of its edges at `places`, the edges of `asked`, out of
 /// their way ([`seam_turns_off_chain_ends`]). `None` where there are none, or where two edges asked
 /// for between the same two faces ask for different blends: after the turn their pieces are told by
-/// their faces.
+/// their faces. `None` too where the blend was refused for a corner (`at_a_corner`) and no seam
+/// ends at one ([`seam_ends_at_a_corner`]): a seam elsewhere is not what a corner is refused for.
 ///
 /// # Errors
 /// Those of the turns.
@@ -5455,6 +5561,7 @@ fn turn_end_seams(
     copy: &Body,
     places: &[usize],
     asked: AskedPieces<'_>,
+    at_a_corner: bool,
 ) -> Result<Option<TurnedPieces>> {
     let faces_of = |b: &Brep, e: EdgeId| {
         let mut faces = edge::faces(b, e, None)?;
@@ -5474,11 +5581,14 @@ fn turn_end_seams(
             chain.push(e);
             between.push(faces_of(b, e)?);
         }
+        if at_a_corner && !seam_ends_at_a_corner(k, b, &chain)? {
+            return Ok(Ok(None));
+        }
         let turns = seam_turns_off_chain_ends(k, b, &chain)?;
         if turns.is_empty() {
             return Ok(Ok(None));
         }
-        turn_seams(k, b, turns)?;
+        turn_seams_for_good(k, b, turns)?;
         // a turn that joins two pieces may keep either one's edge for both
         let gone: Vec<usize> = (0..chain.len())
             .filter(|&i| chain.get(i).is_some_and(|e| !b.edge_list().contains(e)))
@@ -20307,11 +20417,16 @@ fn fillet_variable_run_on(
         Err(e) => {
             crate::session::note_back(note);
             crate::session::failure_back(failure);
-            // the corner's cause is the turned round's failure where the kernel states one
+            // the corner's cause is the turned round's failure where the kernel states one; on a
+            // rim turned for its start point the round as it closes is tried second, and its
+            // refusal of the round's size is the answer
             Err(match (&refused, e) {
                 (
                     Error::LawCornerWhereItCloses { .. },
-                    e @ Error::LawCornerWhereItCloses { .. },
+                    e @ (Error::LawCornerWhereItCloses { .. }
+                    | Error::NoRoom
+                    | Error::NoRoomBecause { .. }
+                    | Error::TooLarge { .. }),
                 ) => e,
                 _ => refused,
             })
@@ -20366,7 +20481,8 @@ fn or_with_wider_crossings<T>(
 /// How a try of [`fillet_variable_run_on`] takes a radius law's corner where its closed edge meets
 /// itself. Every try there is makes the round as the edge closes first, and only where all are
 /// refused is it tried with the rim turned (#29647): a round that built before stays the one it
-/// was, whichever try built it.
+/// was, whichever try built it. On a rim turned for its start point (`closed_rim::start_rim_at`),
+/// whose round no earlier version built, the order is the other way round.
 #[derive(Default)]
 struct ClosingCorner {
     /// The rim is turned, the round as it closes having been refused.
@@ -20755,6 +20871,42 @@ fn fillet_variable_once(
                             point_distance(hi, point)?.value < point_distance(lo, point)?.value
                         }
                     };
+                    // a closed edge's law starts at the edge's point nearest the start point, where
+                    // its seams are turned to put its vertex, and put back after the round; a refusal
+                    // names the edge by its place in the body as it came
+                    let named = Names::of(b).edge(e);
+                    let started = match start {
+                        VariableStart::Point([x, y, z]) => {
+                            let radii_law = RadiiLaw {
+                                degree,
+                                knots,
+                                radii,
+                                reversed,
+                            };
+                            start_rim_at(k, b, e, Vec3::new(x, y, z), radii_law)?
+                        }
+                        VariableStart::Vertex(_) => RimStart::AsLaid,
+                    };
+                    let (e, reversed) = match &started {
+                        RimStart::AsLaid => (e, reversed),
+                        RimStart::Turned(rim) => (rim.edge, rim.reversed),
+                        RimStart::Unturned => {
+                            return Ok(Err(Error::Unsupported(
+                                "a variable round of a closed edge whose start point is away from the edge's vertex, \
+                                 on a rim whose seam cannot be turned to start the radius there (give the start at the vertex)",
+                            )))
+                        }
+                    };
+                    let radii_law = RadiiLaw {
+                        degree,
+                        knots,
+                        radii,
+                        reversed,
+                    };
+                    // a rim turned for its start point whose law has a corner inside it, which the rim
+                    // can be turned on to by a quarter (`closed_rim`)
+                    let turned_for_its_start = matches!(started, RimStart::Turned(_))
+                        && smooth_quarter(radii_law)?.is_some();
                     // a law wider than its band's room is no refusal of its own: the round overflows
                     // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
                     // checks refuse what does not build (§3.3 to §3.5)
@@ -20876,6 +21028,10 @@ fn fillet_variable_once(
                             Err(e) => return Ok(Err(e)),
                         };
                         after(k, b)?;
+                        if let RimStart::Turned(rim) = &started {
+                            rim.seams_back(k, b)?;
+                            b.refresh_cached_topology();
+                        }
                         // (the blend's own check first: what it refuses is tried again as any blend is)
                         if let Err(e) = done(k, b, expect, contract)? {
                             return Ok(Err(e));
@@ -20890,12 +21046,19 @@ fn fillet_variable_once(
                     // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
                     // ends there are two circles of one ball, which the closed round joins only where they
                     // nearly coincide
-                    let corner = law_corner_where_it_closes(k, b, e, &law)?
-                        .and_then(|_| Names::of(b).edge(e));
+                    let corner = law_corner_where_it_closes(k, b, e, &law)?.and(named);
                     let Some(corner) = corner else {
                         let expect = blend_expect(k, b, contract)?;
                         return pass(k, b, expect, p, &|_, _| Ok(()));
                     };
+                    // The round is tried as it closes first, and with the rim turned on (by a quarter,
+                    // or half a turn for a law with no corner inside the rim) only where that fails, so
+                    // that what built before keeps its result (#29647). A rim turned for its start point
+                    // builds no round an earlier version built, so there the order is the other way
+                    // round: the corner where the rim closes is built inside the edge first, as the
+                    // law's other corners are, and joined as it closes only where that fails. Joined in
+                    // one section, the round builds at some places of a rim and not at others, and is
+                    // off its balls by up to some hundredths of a mm3.
                     let as_it_closes = |k: &mut Kernel, b: &mut Brep| {
                         let p = Pass {
                             laws: laws.clone(),
@@ -20937,19 +21100,15 @@ fn fillet_variable_once(
                             other => other,
                         })
                     };
-                    if !closing.turning {
+                    if closing.turning == turned_for_its_start {
                         return as_it_closes(k, b);
                     }
                     // (#29647) the round built with the rim's vertex moved off the corner, which then lies
                     // inside the edge as any other; the seams are put back after it
                     let left = (k.blend_face_log.clone(), trim.noted());
-                    let radii_law = RadiiLaw {
-                        degree,
-                        knots,
-                        radii,
-                        reversed,
-                    };
-                    let mut own = None;
+                    // (and the turned round's refusal of its size, which names no entity of the
+                    // turned body)
+                    let (mut own, mut room) = (None, None);
                     let turns = std::cell::Cell::new(true);
                     let built = kept_or_put_back(k, &mut Stopped::default(), trim, |k, _| {
                         let made = crate::attempts::run_nested(
@@ -20987,6 +21146,14 @@ fn fillet_variable_once(
                         if let Err(Some(e @ Error::BlendFailed { .. })) = &made {
                             own = Some(e.clone());
                         }
+                        if let Err(Some(
+                            e @ (Error::NoRoom
+                            | Error::NoRoomBecause { .. }
+                            | Error::TooLarge { .. }),
+                        )) = &made
+                        {
+                            room = Some(e.clone());
+                        }
                         Ok(made)
                     })?;
                     if built.is_some() {
@@ -20997,14 +21164,28 @@ fn fillet_variable_once(
                     // other error of the turned round may name its entities in the turned body.)
                     k.blend_face_log = left.0;
                     trim.note_back(left.1);
-                    if !turns.get() && closing.failed.borrow().is_none() {
-                        // a rim that has no turn, and the round not tried as it closes yet
+                    if !turns.get() && closing.failed.borrow().is_none() && !turned_for_its_start {
+                        // a rim that has no turn, and the round not tried as it closes yet (a rim
+                        // turned for its start point tries it next)
                         return as_it_closes(k, b);
                     }
-                    let cause = own.or_else(|| closing.failed.borrow().clone());
+                    let cause = own
+                        .or_else(|| closing.failed.borrow().clone())
+                        .unwrap_or(Error::NotSolid);
+                    // a rim turned for its start point is tried as it closes next; a refusal of the
+                    // round's size is passed on as it is, as the round as it closes passes it on
+                    if turned_for_its_start {
+                        closing
+                            .failed
+                            .borrow_mut()
+                            .get_or_insert_with(|| cause.clone());
+                        if let Some(room) = room {
+                            return Ok(Err(room));
+                        }
+                    }
                     Ok(Err(Error::LawCornerWhereItCloses {
                         edge: corner,
-                        cause: Box::new(cause.unwrap_or(Error::NotSolid)),
+                        cause: Box::new(cause),
                     }))
                 })?
             })

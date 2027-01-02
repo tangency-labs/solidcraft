@@ -138,6 +138,13 @@ pub(super) fn mtext_or_raw(value: &str) -> Option<String> {
     decode(value, true, value.len().saturating_mul(4)).ok()
 }
 
+/// TEXT as the sketch import reads it: each `\P` is a line break, and the rest is decoded like the
+/// layered reader does, else `None` as for [`mtext_or_raw`].
+pub(super) fn text_or_raw(value: &str) -> Option<String> {
+    let lines: Option<Vec<_>> = value.split(r"\P").map(|line| decode(line, false, line.len().saturating_mul(4)).ok()).collect();
+    Some(lines?.join("\n"))
+}
+
 /// TEXT's untrimmed group 1 value.
 pub(super) fn decode_text_value(value: &str, max_encoded_bytes: usize, max_decoded_bytes: usize) -> Result<String> {
     if value.len() > max_encoded_bytes {

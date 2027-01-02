@@ -10,8 +10,9 @@
 //!
 //! A sketch on such a face can read the link's bodies by name as well. The name of the body it is
 //! on means the placement it is on, and any other name the first placement of that body or the one
-//! the world calls so. A sketch that would read another placement than before is left as it was: it
-//! fails and is named, and is right again when the link is switched back.
+//! the world calls so. What it reads from another placement of its own body is given that placement.
+//! A sketch for which neither will do is left as it was: it fails and is named, and is right again
+//! when the link is switched back.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -19,7 +20,9 @@ use cad_values::{Plane, Vec3};
 use solidcraft_doc::config::FaceCertificate;
 use solidcraft_doc::naming::faces_with_stem;
 use solidcraft_doc::{Document, FaceAnchor, Feature, FeatureKind, Mat, ModelBody, ModelState, PlaneRef};
+use solidcraft_sketch::{Link, LinkSource};
 
+use super::copies::{Copies, Now, Switched, read_by_name};
 use super::extract::{attached_planes, face_anchors};
 use crate::Session;
 use crate::cmd::sketch::face::same_place;
@@ -33,6 +36,12 @@ pub(super) struct LinkFaces {
     attached: Vec<Attached>,
     /// The features that failed then: any other that fails once the link has changed is said.
     pub(super) failing: BTreeSet<u64>,
+    /// What the features warned of then: anything else they warn of once the link has changed is said.
+    pub(super) warned: HashMap<u64, String>,
+    /// The Import feature that makes the bodies.
+    link_feature: u64,
+    /// What is read from the bodies by name.
+    copies: Copies,
 }
 
 /// One attachment of a feature to a face of a body inside the linked component.
@@ -113,13 +122,27 @@ impl Placements {
     }
 }
 
-/// The bodies `f` reads by name alone, when it is a sketch: those of its links without a placement
-/// of their own, and those of the faces its 3D constraints hold to.
-fn read_by_name(f: &Feature) -> BTreeSet<&str> {
-    let FeatureKind::Sketch { sketch, .. } = &f.kind else { return BTreeSet::new() };
-    let links = sketch.links.iter().filter(|link| link.placement.is_none()).map(|link| &link.source);
-    let planes = sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()).map(|plane| &plane.source);
-    links.chain(planes).flat_map(|source| source.bodies()).filter(|name| !name.is_empty()).collect()
+/// How a sketch on a face is to read the other bodies of the link once the link has changed.
+struct Reads<'a> {
+    /// The names it reads, and what they are called now.
+    renames: HashMap<String, String>,
+    /// The placements of its own body that it reads, whose name there would mean the one it is on, and
+    /// where it saw them.
+    pinned: HashMap<&'a str, (&'a Now, &'a Mat)>,
+}
+
+impl Reads<'_> {
+    /// The links of sketch `f` that get a placement of their own, by their place in the list. `None`
+    /// when something it reads can't have one.
+    fn pin(&self, f: &Feature, author: &[u64]) -> Option<Vec<(usize, Link)>> {
+        let FeatureKind::Sketch { sketch, .. } = &f.kind else { return Some(Vec::new()) };
+        let pinned = |source: &LinkSource| source.bodies().into_iter().find_map(|name| self.pinned.get(name));
+        if sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()).any(|plane| pinned(&plane.source).is_some()) {
+            return None;
+        }
+        let links = sketch.links.iter().enumerate().filter(|(_, link)| link.placement.is_none());
+        links.filter_map(|(at, link)| pinned(&link.source).map(|(now, seen)| Some((at, now.pinned(link, seen, author)?)))).collect()
+    }
 }
 
 impl LinkFaces {
@@ -127,9 +150,12 @@ impl LinkFaces {
     pub(super) fn of(s: &Session, top: u64, feature: u64) -> Self {
         let d = &*s.doc;
         let failing = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
+        let warned = s.model.results.iter().filter_map(|r| Some((r.id, r.warning.clone()?))).collect();
         let tops: HashSet<u64> = d.occurrences.iter().filter(|o| o.component == top).map(|o| o.id).collect();
         let mut attached = Vec::new();
-        if let Some(made) = s.model.result(feature) {
+        let made = s.model.result(feature);
+        let copies = made.map_or_else(Copies::none, |made| Copies::of(d, &made.state, top, feature));
+        if let Some(made) = made {
             let placed = Placements::within(d, top);
             for f in &d.features {
                 for (nth, anchor) in face_anchors(f).into_iter().enumerate() {
@@ -139,15 +165,21 @@ impl LinkFaces {
                 }
             }
         }
-        Self { attached, failing }
+        Self { attached, failing, warned, link_feature: feature, copies }
     }
 
     /// Gives each attachment the names its face has in `d`, whose components are changed by now, and
-    /// in `state`, the bodies the link's Import makes now. One whose face is not where it was keeps
-    /// the names it had, and its feature fails; so does a sketch that would read another body.
-    pub(super) fn keep(&self, d: &mut Document, state: &ModelState, top: u64) {
+    /// in `state`, the bodies the link's Import makes now, and what reads those bodies by name the
+    /// names they have. An attachment whose face is not where it was keeps the names it had, and its
+    /// feature fails; so does a sketch that would read another body. Returns what else is no longer
+    /// there to read: the feature and the body's name.
+    pub(super) fn keep(&self, d: &mut Document, state: &ModelState, top: u64) -> Vec<(String, String)> {
+        let switched = self.copies.now(d, state, top, self.link_feature);
+        let is_sketch = |id: u64| d.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }));
+        let sketches: HashSet<u64> = self.attached.iter().map(|was| was.feature).filter(|id| is_sketch(*id)).collect();
+        let gone = switched.apply(d, &sketches);
         if self.attached.is_empty() {
-            return;
+            return gone;
         }
         let placed = Placements::within(d, top);
         for was in &self.attached {
@@ -155,16 +187,16 @@ impl LinkFaces {
                 continue;
             };
             let Some(found) = was.find(d, state, &placed, &anchor) else { continue };
-            let body = found.anchor.target.body.clone();
-            let as_before = |(name, at): &(String, Mat)| {
-                *name != body && placed.seen(d, state, &found.anchor, was.author, name).is_some_and(|now| same_place(&now, at))
-            };
-            if !was.reads.iter().all(as_before) {
-                continue;
-            }
+            let Some(reads) = was.reads_now(d, state, &placed, &switched, &anchor, &found) else { continue };
+            let Some(pinned) = d.feature(was.feature).and_then(|f| reads.pin(f, &found.anchor.author_path)) else { continue };
+            let renames = reads.renames;
             let Some(kind) = d.feature_mut(was.feature).map(|f| &mut f.kind) else { continue };
             if let FeatureKind::Sketch { sketch, .. } = kind {
-                let renames = HashMap::from([(anchor.target.body.clone(), body.clone()), (was.called.clone(), body)]);
+                for (at, link) in pinned {
+                    if let Some(read) = sketch.links.get_mut(at) {
+                        *read = link;
+                    }
+                }
                 for link in sketch.links.iter_mut().filter(|link| link.auto_face || link.placement.is_none()) {
                     // The outline of the face the sketch is on is read from the face it is attached to.
                     if rename_link_body(&mut link.source, &renames) && link.auto_face && link.face_name.is_some() && found.renamed.is_some() {
@@ -184,6 +216,7 @@ impl LinkFaces {
                 }
             }
         }
+        gone
     }
 }
 
@@ -219,7 +252,8 @@ impl Attached {
         };
         let component = d.placement_frame(&anchor.path).ok()?;
         let called = d.world_body_name(made, source.definition_name(), d.model_body_component(source), &anchor.path);
-        let reads = read_by_name(f)
+        let by_name = if matches!(f.kind, FeatureKind::Sketch { .. }) { read_by_name(f) } else { BTreeSet::new() };
+        let reads = by_name
             .into_iter()
             .filter(|name| *name != anchor.target.body && *name != called)
             .filter_map(|name| Some((name.to_string(), placed.seen(d, made, anchor, author, name)?)))
@@ -290,6 +324,37 @@ impl Attached {
         let (b, _) = known.filter(|_| face.alone && placed.showing(d, state, &target.name) == 1)?;
         let (below, _) = placed.of(d, b).first()?;
         Some(Found { anchor: self.moved(d, b, below, anchor.clone())?, renamed: None })
+    }
+
+    /// How the sketch is to read the link's bodies with its attachment, `anchor` so far, as `found`.
+    /// `None` when it would read one of them in another place than before.
+    fn reads_now<'a>(
+        &'a self,
+        d: &Document,
+        state: &ModelState,
+        placed: &Placements,
+        switched: &'a Switched,
+        anchor: &FaceAnchor,
+        found: &Found,
+    ) -> Option<Reads<'a>> {
+        let own = &found.anchor.target.body;
+        let renames = HashMap::from([(anchor.target.body.clone(), own.clone()), (self.called.clone(), own.clone())]);
+        let mut reads = Reads { renames, pinned: HashMap::new() };
+        for (name, at) in &self.reads {
+            let (called, there) = match switched.read(name, self.author, &anchor.author_path) {
+                Some((now, called)) if called == *own => {
+                    reads.pinned.insert(name, (now, at));
+                    continue;
+                }
+                Some((now, called)) => (called, solidcraft_doc::mat_mul(at, &solidcraft_doc::mat_inverse(&now.moved)?)),
+                None => (name.clone(), *at),
+            };
+            if called == *own || !same_place(&placed.seen(d, state, &found.anchor, self.author, &called)?, &there) {
+                return None;
+            }
+            reads.renames.insert(name.clone(), called);
+        }
+        Some(reads)
     }
 
     /// The way down to placement `below` of the linked component.

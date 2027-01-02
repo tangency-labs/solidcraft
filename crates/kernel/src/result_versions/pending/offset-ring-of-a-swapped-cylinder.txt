@@ -1,1 +1,0 @@
-offset: a hole or a boss on a part with a rounded or chamfered edge moves by one ring between its old and new walls, as on a part without one, and two such holes grown until they merge build instead of being refused

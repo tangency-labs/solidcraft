@@ -886,10 +886,17 @@ impl Document {
     /// its leader ends on the model when it ends on it: an edge's middle (or `along` it), the point of
     /// a face nearest the picked one. A face not found keeps the picked point.
     pub fn resolve_annotations(&self, model: &Model) -> BTreeMap<u64, (Status, Option<LeaderEnd>)> {
-        let all: Vec<(u64, &AnnotationPlane, &ModelControls)> = self
-            .annotations
-            .planes
-            .iter()
+        self.resolve_annotations_of(model, &self.annotations.planes)
+    }
+
+    /// [`Document::resolve_annotations`] for what is on `planes` only.
+    pub fn resolve_annotations_of<'a>(
+        &'a self,
+        model: &Model,
+        planes: impl IntoIterator<Item = &'a AnnotationPlane>,
+    ) -> BTreeMap<u64, (Status, Option<LeaderEnd>)> {
+        let all: Vec<(u64, &AnnotationPlane, &ModelControls)> = planes
+            .into_iter()
             .flat_map(|plane| {
                 let datums = plane.datums.iter().map(|d| (d.id, &d.controls));
                 datums.chain(plane.frames.iter().map(|f| (f.id, &f.controls))).map(move |(id, controls)| (id, plane, controls))

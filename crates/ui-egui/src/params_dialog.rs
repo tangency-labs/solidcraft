@@ -183,6 +183,9 @@ struct Row {
     favorite: bool,
     measures: String,
     readers: Vec<String>,
+    /// How many users the Used by column counts and its list shows: `readers`, with every drawing of
+    /// a shared name counted.
+    used_by: usize,
     reader_features: usize,
     /// A text parameter's text.
     text: Option<String>,
@@ -290,6 +293,7 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
                 component,
                 measures: measures.remove(&name).unwrap_or_else(|| solidcraft_ui_text::tr_label(&s(r, "input")).to_owned()),
                 readers: r.get("used_by").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+                used_by: 0,
                 reader_features: 0,
                 expression: s(r, "expression"),
                 unit: s(r, "unit"),
@@ -973,7 +977,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             VALUE => Cow::Owned(self.shown(r).0),
             COMMENT => Cow::Borrowed(self.d.comments.get(&r.name).unwrap_or(&r.comment)),
             redesign::MEASURES => Cow::Borrowed(&r.measures),
-            redesign::USED => Cow::Owned(r.readers.len().to_string()),
+            redesign::USED => Cow::Owned(r.used_by.to_string()),
             _ => Cow::Borrowed(""),
         }
     }
@@ -2733,11 +2737,16 @@ mod tests {
     fn used_by_lists_and_opens_a_drawing_whose_sheet_sketch_reads_the_parameter() {
         let mut h = redesign_model();
         h.app.run("parameters.add", json!({"name":"line_w","expression":"40 mm"})).unwrap();
-        let made = h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
-        h.app.run("drawing.sketch.create", json!({"owner":made["sheets"][0]["id"]})).unwrap();
-        let line = h.app.run("sketch.line", json!({"points":[[60,150],[140,150]],"infer":false})).unwrap();
-        h.app.run("sketch.dimension", json!({"entities":[line["curves"][0]],"value":"2 * line_w"})).unwrap();
-        h.app.run("sketch.finish", json!({})).unwrap();
+        // An earlier drawing of the same name doesn't read it.
+        h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
+        let reading = |h: &mut crate::scenario::Harness| {
+            let made = h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
+            h.app.run("drawing.sketch.create", json!({"owner":made["sheets"][0]["id"]})).unwrap();
+            let line = h.app.run("sketch.line", json!({"points":[[60,150],[140,150]],"infer":false})).unwrap();
+            h.app.run("sketch.dimension", json!({"entities":[line["curves"][0]],"value":"2 * line_w"})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+        };
+        reading(&mut h);
         // Another drawing is the open one, and the window shows the model.
         h.app.run("drawing.create", json!({"name":"Other"})).unwrap();
         crate::drawing_workspace::enter(&mut h.app, false).unwrap();
@@ -2746,7 +2755,7 @@ mod tests {
         let mut d = h.app.params.take().unwrap();
         let all = redesign::listed(&mut h.app, &mut d);
         let row = all.iter().find(|r| r.name == "line_w").unwrap();
-        assert_eq!(row.readers, ["Drawing:Plate"]);
+        assert_eq!((row.readers.as_slice(), row.used_by), (["Drawing:Plate".to_string()].as_slice(), 1));
         assert!(!redesign::unused(row));
         h.app.params = Some(d);
         assert!(!crate::drawing_workspace::active(&h.app));
@@ -2755,8 +2764,14 @@ mod tests {
         h.step(&json!({"click":{"handle":"param:reader:line_w:Drawing:Plate"}})).unwrap();
         h.frames(2);
         assert!(crate::drawing_workspace::active(&h.app));
-        let plate = h.app.session.doc.drawings.iter().find(|d| d.name == "Plate").map(|d| d.id);
-        assert_eq!(h.app.session.open_drawing, plate);
+        let reads = h.app.session.doc.drawings.iter().find(|d| !d.sketches.is_empty()).map(|d| d.id);
+        assert!(reads.is_some() && h.app.session.open_drawing == reads, "{:?}", h.app.session.open_drawing);
+
+        // A second drawing of that name that reads it is counted too.
+        reading(&mut h);
+        let mut d = h.app.params.take().unwrap();
+        let all = redesign::listed(&mut h.app, &mut d);
+        assert_eq!(all.iter().find(|r| r.name == "line_w").unwrap().used_by, 2);
     }
 
     #[test]

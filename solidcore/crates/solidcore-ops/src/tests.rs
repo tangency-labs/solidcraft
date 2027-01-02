@@ -93,6 +93,58 @@ fn a_volume_accuracy_is_the_kernels_to_refuse() {
     );
 }
 
+/// A torus whose tube reaches the axis or crosses it is the solid the tube's disc sweeps:
+/// one face on the tube's outer arc (tangency-labs/solidcraft#15325). With the arc's half angle `e`
+/// from the outside, `cos e = -major / minor`, Pappus gives the volume and the area.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms, not ops computing geometry
+fn a_torus_whose_tube_reaches_the_axis_has_no_hole() {
+    use solidcore::math::det;
+    use std::f64::consts::PI;
+    all_fixes();
+    for (major, minor) in [
+        (59.4_f64, 85.2_f64),
+        (1.0, 2.0),
+        (0.001, 10.0),
+        (9.999, 10.0),
+        (10.0, 10.0),
+        (400.0, 500.0),
+    ] {
+        let (sin, cos) = (
+            (1.0 - (major / minor) * (major / minor)).sqrt(),
+            -major / minor,
+        );
+        let e = det::atan2(sin, cos);
+        let segment = minor * minor * (e - sin * cos);
+        let volume = 2.0 * PI * (major * segment + 2.0 / 3.0 * det::powi(minor * sin, 3));
+        let area = 4.0 * PI * minor * (major * e + minor * sin);
+        let center = [12.0, -7.0, 3.0];
+        let apple = make_torus(center, major, minor).unwrap();
+        let report = apple.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{major} {minor}: {}", report.text);
+        assert_eq!(apple.counts().unwrap()[0], 1);
+        let measured = apple.mass_properties(1e-9).unwrap();
+        for (is, want) in [(measured.volume, volume), (measured.area, area)] {
+            assert!(
+                (is - want).abs() < 1e-8 * want,
+                "{major} {minor}: {is} {want}"
+            );
+        }
+        // on the axis: material at the centre, and none in the dimple under the top's height
+        let reach = minor * sin;
+        let found = |up: f64| {
+            let at = [center[0], center[1], center[2] + up];
+            apple.locate_points(&[at]).unwrap().remove(0).unwrap()
+        };
+        if reach > 0.0 {
+            assert_eq!(found(0.0), crate::PointLocation::Inside);
+        }
+        if minor - reach > 0.01 {
+            assert_eq!(found(0.5 * (reach + minor)), crate::PointLocation::Outside);
+        }
+    }
+}
+
 #[test]
 fn hostile_numbers_are_refused() {
     all_fixes();
@@ -112,7 +164,10 @@ fn hostile_numbers_are_refused() {
         make_cone([0.0; 3], 2.0, 2.0, 1.0).err(),
         Some(Error::Argument)
     );
-    assert_eq!(make_torus([0.0; 3], 1.0, 2.0).err(), Some(Error::Argument));
+    for (major, minor) in [(0.0, 2.0), (-1.0, 2.0), (1.0, 0.0), (f64::NAN, 2.0)] {
+        let made = make_torus([0.0; 3], major, minor);
+        assert_eq!(made.err(), Some(Error::Argument), "{major} {minor}");
+    }
     let b = make_box([0.0; 3], [1.0; 3]).unwrap();
     let mut m = IDENTITY;
     m[3][0] = f64::NAN;
