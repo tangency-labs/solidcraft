@@ -249,7 +249,8 @@ fn joints(b: &Body, open: &[usize], smooth: bool) -> std::result::Result<Vec<Joi
                 }
                 far => nearest(far, at),
             };
-            out.push(Joint { closed, opened, smooth, at, out: out_there, across, into, beside: way(at).cross(out_there) });
+            let beside = cad_geom::space_points::square_to_both(way(at), out_there).unwrap_or(Vec3::ZERO);
+            out.push(Joint { closed, opened, smooth, at, out: out_there, across, into, beside });
         }
     }
     Ok(out)
