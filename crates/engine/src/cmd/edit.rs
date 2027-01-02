@@ -997,6 +997,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // pending deferred edits before pinning surviving body names.
     if s.doc.marker.is_some() || s.deferred_dirty() {
         s.flush_deferred_edits_checked()?;
+        s.number_pieces_past_later_bodies();
     }
     let defer = s.defers_change_refresh() && s.doc.marker.is_none();
     // Features that work now; any of them failing after the delete is reported (a later
@@ -4164,7 +4165,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             },
         );
     }
-    s.finish_deferred_edits(None)?;
+    s.refresh();
+    s.number_pieces_past_later_bodies();
+    // The edits of its run before it are evaluated with it: one of them failing fails the run.
+    if let Some(e) = s.take_deferred_edit_error() {
+        return Err(EngineError::Other(e));
+    }
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
     }
@@ -8925,6 +8931,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     }
     s.model.keep(Some(shared));
     s.refresh();
+    s.number_pieces_past_later_bodies();
     s.model.keep(kept);
     let failure = s.model.result(id).and_then(|r| r.error.clone());
     if let Some(e) = failure.clone().filter(|_| !s.keep_failed_features) {
