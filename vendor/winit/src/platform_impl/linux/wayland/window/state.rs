@@ -19,13 +19,15 @@ use sctk::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_
 use sctk::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
 use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use sctk::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as XdgResizeEdge;
+use sctk::reexports::protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 
 use sctk::compositor::{CompositorState, Region, SurfaceData, SurfaceDataExt};
+use sctk::globals::GlobalData;
 use sctk::seat::pointer::{PointerDataExt, ThemedPointer};
 use sctk::shell::xdg::window::{DecorationMode, Window, WindowConfigure};
 use sctk::shell::xdg::XdgSurface;
 use sctk::shell::WaylandSurface;
-use sctk::shm::slot::SlotPool;
+use sctk::shm::slot::{Buffer, SlotPool};
 use sctk::shm::Shm;
 use sctk::subcompositor::SubcompositorState;
 
@@ -33,8 +35,9 @@ use crate::cursor::CustomCursor as RootCustomCursor;
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use crate::error::{ExternalError, NotSupportedError};
 use crate::platform_impl::wayland::logical_to_physical_rounded;
-use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
-use crate::platform_impl::{PlatformCustomCursor, WindowId};
+use crate::platform_impl::wayland::types::cursor::{image_to_buffer, CustomCursor, SelectedCursor};
+use crate::platform_impl::wayland::types::xdg_toplevel_icon_manager::is_valid_icon;
+use crate::platform_impl::{PlatformCustomCursor, PlatformIcon, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
 use crate::platform_impl::wayland::seat::{
@@ -58,8 +61,8 @@ pub struct WindowState {
     /// The `Shm` to set cursor.
     pub shm: WlShm,
 
-    // A shared pool where to allocate custom cursors.
-    custom_cursor_pool: Arc<Mutex<SlotPool>>,
+    // A shared pool where to allocate custom cursors and window icons.
+    image_pool: Arc<Mutex<SlotPool>>,
 
     /// The last received configure.
     pub last_configure: Option<WindowConfigure>,
@@ -83,6 +86,12 @@ pub struct WindowState {
 
     /// The current window title.
     title: String,
+
+    /// SolidCraft: the global that sets window icons.
+    xdg_toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
+
+    /// SolidCraft: the pixels of the current window icon, kept while the compositor may read them.
+    icon_buffer: Option<Buffer>,
 
     /// Whether the frame is resizable.
     resizable: bool,
@@ -204,13 +213,18 @@ impl WindowState {
             resizable: true,
             scale_factor: 1.,
             shm: winit_state.shm.wl_shm().clone(),
-            custom_cursor_pool: winit_state.custom_cursor_pool.clone(),
+            image_pool: winit_state.image_pool.clone(),
             size: initial_size.to_logical(1.),
             stateless_size: initial_size.to_logical(1.),
             initial_size: Some(initial_size),
             text_inputs: Vec::new(),
             theme,
             title: String::default(),
+            xdg_toplevel_icon_manager: winit_state
+                .xdg_toplevel_icon_manager
+                .as_ref()
+                .map(|state| state.global().clone()),
+            icon_buffer: None,
             transparent: false,
             viewport,
             window,
@@ -746,7 +760,7 @@ impl WindowState {
         };
 
         let cursor = {
-            let mut pool = self.custom_cursor_pool.lock().unwrap();
+            let mut pool = self.image_pool.lock().unwrap();
             CustomCursor::new(&mut pool, &cursor)
         };
 
@@ -1092,6 +1106,53 @@ impl WindowState {
 
         self.window.set_title(&title);
         self.title = title;
+    }
+
+    /// SolidCraft: set the window icon, or go back to the one of the desktop entry with `None`.
+    ///
+    /// With a `theme_name`, the compositor uses the icon installed under that name, which has every
+    /// size, and the pixels only when there is none.
+    pub(crate) fn set_window_icon(
+        &mut self,
+        icon: Option<PlatformIcon>,
+        theme_name: Option<&str>,
+    ) {
+        let Some(manager) = self.xdg_toplevel_icon_manager.as_ref() else {
+            return;
+        };
+
+        let Some(icon) = icon else {
+            manager.set_icon(self.window.xdg_toplevel(), None);
+            self.icon_buffer = None;
+            return;
+        };
+
+        if !is_valid_icon(&icon) {
+            warn!("Window icon ignored: {}x{} is not square", icon.width, icon.height);
+            return;
+        }
+
+        let buffer = {
+            let mut pool = self.image_pool.lock().unwrap();
+            image_to_buffer(&mut pool, icon.width as i32, icon.height as i32, &icon.rgba)
+        };
+        let buffer = match buffer {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                warn!("Failed to create the window icon's buffer: {err}");
+                return;
+            },
+        };
+
+        let toplevel_icon = manager.create_icon(&self.queue_handle, GlobalData);
+        if let Some(name) = theme_name.filter(|name| !name.is_empty()) {
+            toplevel_icon.set_name(name.to_owned());
+        }
+        toplevel_icon.add_buffer(buffer.wl_buffer(), 1);
+        manager.set_icon(self.window.xdg_toplevel(), Some(&toplevel_icon));
+        // The window keeps its icon when this object goes.
+        toplevel_icon.destroy();
+        self.icon_buffer = Some(buffer);
     }
 
     /// Mark the window as transparent.

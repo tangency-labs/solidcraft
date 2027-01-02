@@ -1,7 +1,7 @@
 use cursor_icon::CursorIcon;
 
 use sctk::reexports::client::protocol::wl_shm::Format;
-use sctk::shm::slot::{Buffer, SlotPool};
+use sctk::shm::slot::{Buffer, CreateBufferError, SlotPool};
 
 use crate::cursor::CursorImage;
 
@@ -28,25 +28,8 @@ pub struct CustomCursor {
 
 impl CustomCursor {
     pub(crate) fn new(pool: &mut SlotPool, image: &CursorImage) -> Self {
-        let (buffer, canvas) = pool
-            .create_buffer(
-                image.width as i32,
-                image.height as i32,
-                4 * (image.width as i32),
-                Format::Argb8888,
-            )
-            .unwrap();
-
-        for (canvas_chunk, rgba) in canvas.chunks_exact_mut(4).zip(image.rgba.chunks_exact(4)) {
-            // Alpha in buffer is premultiplied.
-            let alpha = rgba[3] as f32 / 255.;
-            let r = (rgba[0] as f32 * alpha) as u32;
-            let g = (rgba[1] as f32 * alpha) as u32;
-            let b = (rgba[2] as f32 * alpha) as u32;
-            let color = ((rgba[3] as u32) << 24) + (r << 16) + (g << 8) + b;
-            let array: &mut [u8; 4] = canvas_chunk.try_into().unwrap();
-            *array = color.to_le_bytes();
-        }
+        let buffer =
+            image_to_buffer(pool, image.width as i32, image.height as i32, &image.rgba).unwrap();
 
         CustomCursor {
             buffer,
@@ -56,4 +39,28 @@ impl CustomCursor {
             hotspot_y: image.hotspot_y as i32,
         }
     }
+}
+
+/// Copies RGBA pixels into a new `wl_buffer`. SolidCraft: split from `CustomCursor::new`, so that
+/// window icons use it too.
+pub(crate) fn image_to_buffer(
+    pool: &mut SlotPool,
+    width: i32,
+    height: i32,
+    rgba: &[u8],
+) -> Result<Buffer, CreateBufferError> {
+    let (buffer, canvas) = pool.create_buffer(width, height, 4 * width, Format::Argb8888)?;
+
+    for (canvas_chunk, rgba) in canvas.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+        // Alpha in buffer is premultiplied.
+        let alpha = rgba[3] as f32 / 255.;
+        let r = (rgba[0] as f32 * alpha) as u32;
+        let g = (rgba[1] as f32 * alpha) as u32;
+        let b = (rgba[2] as f32 * alpha) as u32;
+        let color = ((rgba[3] as u32) << 24) + (r << 16) + (g << 8) + b;
+        let array: &mut [u8; 4] = canvas_chunk.try_into().unwrap();
+        *array = color.to_le_bytes();
+    }
+
+    Ok(buffer)
 }

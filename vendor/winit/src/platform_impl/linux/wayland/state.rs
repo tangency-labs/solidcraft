@@ -32,6 +32,7 @@ use crate::platform_impl::wayland::seat::{
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
 use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
 use crate::platform_impl::wayland::types::xdg_activation::XdgActivationState;
+use crate::platform_impl::wayland::types::xdg_toplevel_icon_manager::XdgToplevelIconManagerState;
 use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
 use crate::platform_impl::wayland::{WaylandError, WindowId};
 use crate::platform_impl::OsError;
@@ -56,8 +57,8 @@ pub struct WinitState {
     /// The shm for software buffers, such as cursors.
     pub shm: Shm,
 
-    /// The pool where custom cursors are allocated.
-    pub custom_cursor_pool: Arc<Mutex<SlotPool>>,
+    /// The pool where custom cursors and window icons are allocated.
+    pub image_pool: Arc<Mutex<SlotPool>>,
 
     /// The XDG shell that is used for windows.
     pub xdg_shell: XdgShell,
@@ -92,6 +93,9 @@ pub struct WinitState {
 
     /// Xdg activation.
     pub xdg_activation: Option<XdgActivationState>,
+
+    /// SolidCraft: window icons.
+    pub xdg_toplevel_icon_manager: Option<XdgToplevelIconManagerState>,
 
     /// SolidCraft: touchpad pinch and rotation gestures.
     pub pointer_gestures: Option<PointerGesturesState>,
@@ -155,7 +159,7 @@ impl WinitState {
             };
 
         let shm = Shm::bind(globals, queue_handle).map_err(WaylandError::Bind)?;
-        let custom_cursor_pool = Arc::new(Mutex::new(SlotPool::new(2, &shm).unwrap()));
+        let image_pool = Arc::new(Mutex::new(SlotPool::new(2, &shm).unwrap()));
 
         Ok(Self {
             registry_state,
@@ -164,10 +168,13 @@ impl WinitState {
             output_state,
             seat_state,
             shm,
-            custom_cursor_pool,
+            image_pool,
 
             xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
             xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
+            // SolidCraft: bind xdg_toplevel_icon_manager_v1 when the compositor has it.
+            xdg_toplevel_icon_manager: XdgToplevelIconManagerState::bind(globals, queue_handle)
+                .ok(),
 
             // SolidCraft: bind zwp_pointer_gestures_v1 when the compositor has it.
             pointer_gestures: PointerGesturesState::new(globals, queue_handle).ok(),

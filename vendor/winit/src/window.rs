@@ -1206,12 +1206,16 @@ impl Window {
 
     /// Sets the window icon.
     ///
-    /// On Windows and X11, this is typically the small icon in the top-left
+    /// On Windows, Wayland and X11, this is typically the small icon in the top-left
     /// corner of the titlebar.
     ///
     /// ## Platform-specific
     ///
-    /// - **iOS / Android / Web / Wayland / macOS / Orbital:** Unsupported.
+    /// - **iOS / Android / Web / macOS / Orbital:** Unsupported.
+    ///
+    /// - **Wayland:** The compositor needs to implement `xdg_toplevel_icon_v1`, and the icon must be
+    ///   square. An icon given when the window is created is the fallback for the icon installed
+    ///   under the window's app_id.
     ///
     /// - **Windows:** Sets `ICON_SMALL`. The base size for a window icon is 16x16, but it's
     ///   recommended to account for screen scaling and pick a multiple of that, i.e. 32x32.
