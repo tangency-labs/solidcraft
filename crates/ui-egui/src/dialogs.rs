@@ -1203,6 +1203,13 @@ pub struct Dialog {
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
     pub(crate) missing_edges: Vec<Vec3>,
+    /// The edge that is now in the place of a missing one, by the missing one's saved point. Only
+    /// offered: it becomes a pick when the user asks ([`Dialog::use_edges_there`]).
+    edges_there: Vec<(Vec3, Sel)>,
+    /// The row of `missing_edges` under the pointer: its mark in the view stands out.
+    pub(crate) missing_hover: Option<usize>,
+    /// The row of `missing_edges` clicked, for the view to go to once the window is drawn.
+    locate_missing: Option<usize>,
     /// The bodies an edited pattern or Mirror copies that no longer exist (#37850). Held as an
     /// edited Fillet's missing edges are: not in `inputs[0]`, never sent, first in the Objects list.
     pub(crate) missing_bodies: Vec<String>,
@@ -1817,6 +1824,9 @@ impl Dialog {
             picked_edges: Vec::new(),
             sheet_corners: false,
             missing_edges: Vec::new(),
+            edges_there: Vec::new(),
+            missing_hover: None,
+            locate_missing: None,
             missing_bodies: Vec::new(),
             left_out_bodies: std::collections::BTreeMap::new(),
             chain_applied,
@@ -4822,6 +4832,7 @@ impl Dialog {
         if row < self.missing_rows(0) {
             if matches!(self.kind, Kind::Fillet { .. }) {
                 self.missing_edges.remove(row);
+                self.missing_hover = None;
             } else {
                 self.missing_bodies.remove(row);
             }
@@ -4829,6 +4840,30 @@ impl Dialog {
         if self.missing_rows(0) == 0 && matches!(self.error.as_deref(), Some(MISSING_EDGES | MISSING_BODIES)) {
             self.error = None;
             self.refused = None;
+        }
+    }
+
+    /// The rows of missing edges that have an edge in their place now, each with that edge. Not an
+    /// edge picked since, and none while the input takes no edges (a full round).
+    fn replaceable_edges(&self) -> Vec<(usize, &Sel)> {
+        let Some(input) = self.inputs.first() else { return Vec::new() };
+        let there = |p: &Vec3| self.edges_there.iter().find(|(at, _)| at == p).map(|(_, edge)| edge);
+        let free = |edge: &&Sel| fits(input.accept, edge) && !input.items.iter().any(|x| selection::same_item(x, edge));
+        self.missing_edges.iter().enumerate().filter_map(|(row, p)| Some((row, there(p).filter(free)?))).collect()
+    }
+
+    /// Pick the edges that are now in the place of missing ones; the rows of those go.
+    fn use_edges_there(&mut self, s: &Session) {
+        let swaps: Vec<(usize, Sel)> = self.replaceable_edges().into_iter().map(|(row, edge)| (row, edge.clone())).collect();
+        if swaps.is_empty() {
+            return;
+        }
+        self.active = 0;
+        self.take_box(s, swaps.iter().map(|(_, edge)| edge.clone()).collect(), true);
+        for (row, edge) in swaps.iter().rev() {
+            if self.inputs.first().is_some_and(|input| input.items.iter().any(|x| selection::same_item(x, edge))) {
+                self.remove_missing(*row);
+            }
         }
     }
 
@@ -7515,6 +7550,11 @@ struct PickEvents {
     remove: Option<(PickAt, usize, Sel)>,
     /// A row of the saved picks that no longer exist ([`Dialog::remove_missing`]).
     remove_missing: Option<usize>,
+    /// Pick the edges in the place of missing ones ([`Dialog::use_edges_there`]).
+    use_edges_there: bool,
+    /// A missing row under the pointer, and one clicked to see where it was.
+    hover_missing: Option<usize>,
+    locate_missing: Option<usize>,
     chain_set: Option<(PickAt, bool)>,
     /// A Path or Member Ends row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
     turn: Option<(PickAt, Sel, f64)>,
@@ -7557,6 +7597,8 @@ impl PickEvents {
         {
             self.turn = Some((at, item, degrees));
         }
+        self.hover_missing = outcome.hovered.filter(|&row| row < gone).or(self.hover_missing);
+        self.locate_missing = outcome.located.or(self.locate_missing);
         match outcome.removed {
             Some(row) if row < gone => self.remove_missing = Some(row),
             Some(row) => {
@@ -7593,6 +7635,14 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
         repaint = d.list_hover != hovered;
         d.list_hover = hovered;
     }
+    if drawn.contains(&0) && d.missing_hover != events.hover_missing {
+        d.missing_hover = events.hover_missing;
+        repaint = true;
+    }
+    if events.locate_missing.is_some() {
+        d.locate_missing = events.locate_missing;
+        repaint = true;
+    }
     if let Some(i) = events.toggle_list.and_then(|at| pick_index(d, at))
         && !crate::dialogs_frame::toggle_own_rows(&mut d.kind, i)
     {
@@ -7605,6 +7655,10 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
     }
     if let Some(row) = events.remove_missing {
         d.remove_missing(row);
+    }
+    if events.use_edges_there {
+        d.use_edges_there(s);
+        repaint = true;
     }
     if let Some((input, item, degrees)) = events.turn
         && let Some(input) = pick_index(d, input)
@@ -7748,6 +7802,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 detail: Some(&detail_at),
                 tone: Some(&tone_at),
                 missing: gone,
+                locates: fillet,
                 lit,
                 turn: Some(&turn_at),
                 flip: matches!(d.kind, Kind::EndPlate(_)),
@@ -7759,6 +7814,16 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
         let field = if let Some(tip) = inp.tip { field.with_help(solidcraft_ui_text::tr_by_id(tip)) } else { field };
         crate::tool_form::render(ui, [field]);
+        let replaceable = if i == 0 { d.replaceable_edges().len() } else { 0 };
+        if replaceable > 0 {
+            let label = tr!("ui.fillet_use_edges_there", count = &replaceable.to_string());
+            crate::tool_form::render(
+                ui,
+                [crate::tool_form::Field::action("use_edges_there", &label, true, &mut events.use_edges_there)
+                    .target("dialog:use_edges_there")
+                    .with_help(tr!("ui.fillet_use_edges_there_tip"))],
+            );
+        }
         if i == 0
             && let Some(total) = shell_count
         {
@@ -7822,6 +7887,7 @@ impl PickSlot {
                 detail: Some(&*self.list_detail),
                 tone: Some(&*self.list_tone),
                 missing: 0,
+                locates: false,
                 lit: None,
                 turn: Some(&*self.list_turn),
                 flip: self.flip,
@@ -10604,6 +10670,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::plugin_menu::settle_docked_card(ctx, grow_key, grow_key);
     cancel |= !keep;
+    if let Some(row) = d.locate_missing.take()
+        && !cancel
+    {
+        crate::lost_edges::zoom_to(app, &d, row);
+    }
     // A refused mesh goes to Convert Mesh: this dialog gives way to it.
     let convert_mesh = d.convert_mesh.take();
     cancel |= convert_mesh.is_some();
@@ -18493,7 +18564,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // not looked up by its point here: the nearest edge would stand in for it, at any
             // distance, and OK would round that one or be refused for all. It is listed apart, in
             // red, with its point, and the list opens to show it (#26245).
-            let lost = solidcraft_engine::doc::lost_blend_picks(&s.doc, &s.model.state_before(f.id), &f).unwrap_or_default();
+            let before = s.model.state_before(f.id);
+            let lost = solidcraft_engine::doc::lost_blend_picks(&s.doc, &before, &f).unwrap_or_default();
+            // Where an edge is in the same place now, the form offers it (`Dialog::use_edges_there`).
+            let there = solidcraft_engine::doc::edges_in_place_of_lost(&s.doc, &before, &f).unwrap_or_default();
+            let edge_there = |x: &solidcraft_engine::doc::EdgeInPlace| {
+                let p = edges.get(x.pick)?.0;
+                Some((p, world_sel(s, &before, before.bodies.get(x.body)?, x.edge, p, true)?))
+            };
+            d.edges_there = there.iter().filter_map(edge_there).collect();
             d.missing_edges = lost.iter().filter_map(|i| edges.get(*i).map(|p| p.0)).collect();
             if !d.missing_edges.is_empty() {
                 d.listed = Some(0);

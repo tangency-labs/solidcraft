@@ -506,6 +506,7 @@ pub struct ViewportState {
     physical_scale: f32,
     pub(crate) display: std::sync::Mutex<crate::sketch_display::DisplayCache>,
     failed_sketches: std::sync::Mutex<FailedSketches>,
+    pub(crate) lost_edges: std::sync::Mutex<crate::lost_edges::Cache>,
     /// The loose points of the finished sketches shown ([`standalone_sketch_points`]).
     loose_points: std::sync::Mutex<LoosePoints>,
     pub(crate) hl_slot: SceneSlot,
@@ -17212,6 +17213,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
     paint_lost_sources(app, &painter, &proj);
+    crate::lost_edges::paint(app, &painter, &proj);
     paint_joint_welds(app, &painter, &proj);
     overlays(app, &painter, &proj);
     crate::browser::dims_overlay(app, &painter, &proj);

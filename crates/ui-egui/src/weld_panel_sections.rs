@@ -336,6 +336,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                     detail: Some(&detail),
                     tone: Some(&tone),
                     missing: 0,
+                    locates: false,
                     lit: None,
                     turn: None,
                     flip: false,
