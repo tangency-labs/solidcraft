@@ -286,6 +286,33 @@ pub fn trying_sizes<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with this thread's calls on memos of their own ([`SharedMemos`]), empty at its start and
+/// dropped at its end. What the shared memos hold changes no answer, only the work, but it depends on
+/// the calls that ran before, so a limit on the polls of `f` would stop it at another place in a
+/// session than in a fresh one. Under this the same calls poll the same number of times.
+pub fn with_memos_of_its_own<R>(f: impl FnOnce() -> R) -> R {
+    with_own_memos(Some(SharedMemos::default()), f)
+}
+
+/// The memos of the work this thread runs on memos of its own ([`with_memos_of_its_own`]), for an
+/// application's own pool of kernels to share as this session's do; `None` outside such work.
+#[must_use]
+pub fn memos_of_its_own() -> Option<SharedMemos> {
+    OWN_MEMOS.with(|m| m.borrow().clone())
+}
+
+/// [`with_memos_of_its_own`] with the memos of the thread that hands this one its work.
+pub(crate) fn with_own_memos<R>(memos: Option<SharedMemos>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<SharedMemos>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OWN_MEMOS.with(|m| m.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(OWN_MEMOS.with(|m| m.replace(memos)));
+    f()
+}
+
 /// Whether this thread's calls only try sizes ([`trying_sizes`]).
 #[must_use]
 pub fn tries_sizes() -> bool {
@@ -1390,6 +1417,74 @@ pub fn settling_splits_held<T>(
     first
 }
 
+/// `attempt`, an operation on bodies read with a cylinder written on a face where the cylinder
+/// found in the face's NURBS form differs from it by rounding (tangency-labs/solidcraft#38997):
+/// far from the origin, some operations build only on the written cylinder (#29904) and others
+/// only on the found one, which every face was read on before. Where a body was read so in the
+/// operation ([`note_written_cylinder`]) or had been before (`kept_written`, for the bodies whose
+/// form was kept), and the first answer does not stand (`stands`), the operation runs once more
+/// with every such face read on the found cylinder ([`cylinders_as_found`]), and the second
+/// answer, `stands` asked of it in that reading too, is returned only where it stands; else the
+/// first, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`]. The tries that only a first try is given do not start again in the
+/// second ([`trying_again`]).
+///
+/// `stands` can cost a full check, so it is asked only of an operation with such a body.
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_cylinders<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    kept_written: impl FnOnce() -> bool,
+) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CYLINDERS_AS_FOUND.with(|c| c.set(self.0));
+        }
+    }
+    let noted = READ_WRITTEN.with(|c| c.replace(false));
+    let first = attempt();
+    let read_written = READ_WRITTEN.with(|c| c.replace(noted || c.get()));
+    if cylinders_as_found() || !(read_written || kept_written()) || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let (second, second_stands) = {
+        let _restore = Restore(CYLINDERS_AS_FOUND.with(|c| c.replace(true)));
+        let second = trying_again(&mut attempt);
+        let second_stands = stands(&second);
+        (second, second_stands)
+    };
+    if second_stands {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// Says that a body was read on this thread with a face on its written cylinder where the one found
+/// in the face's NURBS form differs, for the operation it was read for ([`settling_cylinders`]).
+pub fn note_written_cylinder() {
+    READ_WRITTEN.with(|c| c.set(true));
+}
+
+/// What `attempt` gives, and whether a body was read on a written cylinder in it
+/// ([`note_written_cylinder`]): for a first try made before [`settling_cylinders`], which is to be
+/// told of it.
+pub fn noting_written_cylinders<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
+    let noted = READ_WRITTEN.with(|c| c.replace(false));
+    let made = attempt();
+    let written = READ_WRITTEN.with(|c| c.replace(noted || c.get()));
+    (made, written)
+}
+
+/// Whether this thread reads a face written as a cylinder on the cylinder found in its NURBS
+/// form, as every face was read before #29904 ([`settling_cylinders`]).
+pub fn cylinders_as_found() -> bool {
+    CYLINDERS_AS_FOUND.with(Cell::get)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
@@ -1509,6 +1604,7 @@ where
     let (fixes, certify) = (current_fixes(), certifies());
     let (contacts, grazes) = (CONTACTS.with(|c| c.borrow().clone()), grazes());
     let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
+    let own_memos = memos_of_its_own();
     let run_loop = || loop {
         if stop.load(Ordering::Acquire) {
             break;
@@ -1529,15 +1625,17 @@ where
         }
     };
     let as_caller = || {
-        with_thread_fixes(Some(fixes), || {
-            certifying(certify, || {
-                let meetings = contacts.meetings().clone();
-                with_readings(ContactReadings::default().with_meetings(meetings), || {
-                    reading_contacts(contacts.clone(), || {
-                        holding_grazes(grazes.clone(), || {
-                            crate::fuel::within(fuel, || match &token {
-                                Some(t) => crate::cancel::within(t, run_loop),
-                                None => run_loop(),
+        with_own_memos(own_memos.clone(), || {
+            with_thread_fixes(Some(fixes), || {
+                certifying(certify, || {
+                    let meetings = contacts.meetings().clone();
+                    with_readings(ContactReadings::default().with_meetings(meetings), || {
+                        reading_contacts(contacts.clone(), || {
+                            holding_grazes(grazes.clone(), || {
+                                crate::fuel::within(fuel, || match &token {
+                                    Some(t) => crate::cancel::within(t, run_loop),
+                                    None => run_loop(),
+                                });
                             });
                         });
                     });
@@ -1683,6 +1781,7 @@ where
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
+        let on_own_memos = memos_of_its_own().is_some();
         let call = CURRENT.with(Cell::get);
         #[cfg(test)]
         let counter_fn = COUNTED.with(Cell::get).map(|(counter, _)| counter);
@@ -1743,7 +1842,7 @@ where
                     let unfit = stop.load(Ordering::Acquire)
                         || wk.cancel.as_ref().is_some_and(CancelToken::is_cancelled);
                     wk.cancel = None;
-                    if !unfit {
+                    if !unfit && !on_own_memos {
                         give_back(wk);
                     }
                     #[cfg(test)]
@@ -1812,6 +1911,9 @@ thread_local! {
     /// The memos this thread's calls share when the application names none ([`thread_memos`]).
     static THREAD_MEMOS: std::cell::RefCell<Option<SharedMemos>> =
         const { std::cell::RefCell::new(None) };
+    /// The memos of the work this thread runs on memos of its own ([`with_memos_of_its_own`]).
+    static OWN_MEMOS: std::cell::RefCell<Option<SharedMemos>> =
+        const { std::cell::RefCell::new(None) };
     /// This thread's own fixes, when it named some ([`set_thread_fixes`]).
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// Whether this thread's calls only try sizes ([`trying_sizes`]).
@@ -1826,6 +1928,10 @@ thread_local! {
     static COMBINING: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// Whether this thread reads written cylinders as found ([`settling_cylinders`]).
+    static CYLINDERS_AS_FOUND: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread read a body on a written cylinder ([`note_written_cylinder`]).
+    static READ_WRITTEN: Cell<bool> = const { Cell::new(false) };
     /// When this thread's shells close their narrow gaps, and whether one was refused with them
     /// left open ([`settling_narrow_gaps`]).
     static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };
@@ -2333,7 +2439,8 @@ fn run_work(
         || fuel_limit.is_some()
         || token.as_ref().is_some_and(|c| c.polls().is_some());
     let mut k = if counted { fresh() } else { take() };
-    if let Some(memos) = thread_memos() {
+    let own_memos = memos_of_its_own();
+    if let Some(memos) = own_memos.clone().or_else(thread_memos) {
         k.share_memos(&memos);
     }
     start_clean(&mut k);
@@ -2498,7 +2605,10 @@ fn run_work(
         Some((hook, why, code, inputs))
     });
     drop(depth);
-    give_back(k);
+    // a kernel on memos of this work's own is no use to the next call
+    if own_memos.is_none() {
+        give_back(k);
+    }
     if let Some((hook, why, code, inputs)) = report {
         IN_HOOK.with(|h| h.set(true));
         // A panicking callback loses nothing of the call's result.

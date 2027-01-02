@@ -95,3 +95,65 @@ fn a_designs_font_file_stays_inside_the_agents_folders() {
     });
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A design opened under a folder limit is built afresh.
+#[test]
+fn a_design_opened_under_a_folder_limit_is_built_afresh() {
+    opened_with_and_without_a_limit(false);
+}
+
+/// A design opened under a folder limit first is built whole when opened without one.
+#[test]
+fn a_design_built_under_a_folder_limit_is_not_kept() {
+    opened_with_and_without_a_limit(true);
+}
+
+fn opened_with_and_without_a_limit(limited_first: bool) {
+    let base = tempfile::tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+    let (root, out) = (base.path().join("root"), base.path().join("out"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let font = out.join("f.ttf");
+    std::fs::copy(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf"), &font).unwrap();
+    let mut s = Session::default();
+    s.execute("parameters.add", &json!({"name": "h", "expression": "10", "unit": "mm"})).unwrap();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    let sketch = s.active_sketch.unwrap();
+    s.execute("sketch.text", &json!({"text": "I", "at": [0, 0], "height": "h", "font": font.to_string_lossy()})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": sketch, "distance": 2})).unwrap();
+    // The file has the text at 10 mm and its height at 20 mm, so that an open sets it again in its font.
+    let mut doc = (*s.doc).clone();
+    doc.params.iter_mut().find(|p| p.name == "h").unwrap().expr = "20".into();
+    let bytes = solidcraft_io::write_design(&doc).unwrap();
+
+    let volume = |s: &Session| s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+    let warnings = |s: &Session| s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join("; ");
+    // The font's "I" is 17.6385 mm² at 10 mm (`sketch_modify_tests`).
+    let whole = 2.0 * 4.0 * 17.6385;
+    let design = root.join("text.solidcraft");
+    std::fs::write(&design, &bytes).unwrap();
+    let open = || {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": design.to_string_lossy()})).unwrap();
+        crate::wait_for_kept_designs();
+        s
+    };
+    let unlimited = |recomputed: bool| {
+        let s = open();
+        assert!((volume(&s) - whole).abs() < 1e-2 && warnings(&s).is_empty(), "{} {}", volume(&s), warnings(&s));
+        assert_eq!(s.model.recomputed > 0, recomputed, "without a limit the built model is kept");
+    };
+    let limited = || {
+        let s = scoped(Some(PathScope::new([root.clone()])), open);
+        assert!(s.model.recomputed > 0, "built afresh");
+        assert!(warnings(&s).contains("outside the folders this agent may use"), "{}", warnings(&s));
+        assert!((volume(&s) - whole).abs() > 1.0, "{}", volume(&s));
+    };
+    if limited_first {
+        limited();
+    }
+    unlimited(true);
+    limited();
+    unlimited(false);
+}

@@ -132,6 +132,7 @@ impl Model {
             assert_eq!(**known, afresh, "refingerprint_shared: the parameters changed since the evaluation");
         }
         self.refingerprint_with(doc, keep, known);
+        self.keep_tail_pinned(doc, keep);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
             self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
@@ -1393,6 +1394,14 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
 /// Every non-placement field is named, so a new input requires an explicit decision here.
 /// Assembly records do not feed any of the feature kinds accepted by `local_geometry`.
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
+    let (x, y) = (&a.features, &b.features);
+    same_beside_features(a, b) && (x.shared_with(y) || (x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| same_feature(x, y))))
+}
+
+/// [`same_geometry_inputs`] of all but the features. [`super::step_solves`] compares the inputs of
+/// the timeline's joint solves with it too: a field left out here must be one no joint solve reads,
+/// or one compared there (the occurrences, the assembly, the welds).
+pub(super) fn same_beside_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
         faces_renumbered: _,
@@ -1410,6 +1419,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         beads_rebuilt: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
+        body_origins: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,
@@ -1423,7 +1433,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         runs_on,
         metadata,
         params,
-        features,
+        features: _,
         marker,
         // `next_id` only hands out ids: every field whose values it numbers is compared here,
         // so a placement that takes an id leaves every evaluation input as it was (#1147).
@@ -1536,8 +1546,6 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params
-        && (features.shared_with(&b.features)
-            || (features.len() == b.features.len() && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))))
         && *marker == b.marker
         && *reserved_body_names == b.reserved_body_names
         && *first_box_picks == b.first_box_picks
@@ -1592,7 +1600,7 @@ fn same_eval_component(a: &crate::Component, b: &crate::Component) -> bool {
 
 /// Compare feature definitions without traversing immutable imported payloads. A replacement
 /// allocation conservatively evaluates again, even when it happens to contain equal bytes.
-fn same_feature(a: &Feature, b: &Feature) -> bool {
+pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
     let Feature {
         id,
         name,
@@ -1637,6 +1645,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         pattern_names_in_order,
         pattern_names_by_place,
         names_by_pick,
+        pieces_by_face,
         copy_places,
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
@@ -1646,6 +1655,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         require_sheet_faces,
         profile_frame,
         added_by_open,
+        material: _,         // No geometry reads it.
         scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         kind,
     } = a;
@@ -1692,6 +1702,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
         && *names_by_pick == b.names_by_pick
+        && *pieces_by_face == b.pieces_by_face
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces

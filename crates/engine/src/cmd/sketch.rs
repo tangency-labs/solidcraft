@@ -1654,13 +1654,25 @@ fn point_number_in(
             Ok((x, None))
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
+            // A coordinate typed as `x = 5 mm` defines the parameter `x` (#4071), which can't read a
+            // point's coordinate. A drawing sheet defines no parameters of the design.
+            let defines = solidcraft_doc::expr::definition(e.trim());
+            if defines.is_some() && paper {
+                return Err(bad(cmd, format!("{key}: a sheet sketch cannot define source parameters; give the coordinate alone")));
+            }
+            if let Some((name, rhs)) = defines
+                && !solidcraft_doc::expr::point_members(rhs).is_empty()
+            {
+                return Err(bad(cmd, format!("{key}: a parameter cannot read a point's coordinate; give `{rhs}` without `{name} =`")));
+            }
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), Kind::Length) };
             match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e)) {
                 Ok(x) => {
                     let x = crate::params::finite(x).ok_or_else(|| bad(cmd, must))?;
-                    // The expression is kept when it names a parameter or a point, so the point
-                    // follows them.
-                    let follows = !solidcraft_doc::expr::references(&e).is_empty() || !solidcraft_doc::expr::point_members(&e).is_empty();
+                    // The expression is kept when it names a parameter or a point, or defines a
+                    // parameter, so the point follows them.
+                    let follows =
+                        defines.is_some() || !solidcraft_doc::expr::references(&e).is_empty() || !solidcraft_doc::expr::point_members(&e).is_empty();
                     Ok((x, follows.then_some(e)))
                 }
                 // Say what is wrong with it (an unknown parameter, a length where an angle goes).
@@ -2216,7 +2228,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         let model = continuing.map_or_else(|| restore_marker.map(|_| s.model.state()), |entry| entry.model.clone());
         let mut entry = SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) };
         if let Some(first) = continuing {
-            entry.by_pick = first.by_pick.clone();
+            entry.name_marks = first.name_marks.clone();
         }
         s.sketch_entry = Some(entry);
         if restore_marker.is_some()
@@ -2251,7 +2263,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
-        by_pick: std::sync::Arc::new(s.counted_with_a_body_per_pick()),
+        name_marks: std::sync::Arc::new(s.name_marks()),
         warned: None,
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
@@ -2317,14 +2329,18 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         // After a cancel or an undo the design's id counter is behind the ids given out, and
         // Create Sketch raises it before the entry is taken: that step then holds the entry's
         // design with the older counter (#30199). In an older design Create Sketch also marks the
-        // features whose bodies are named by pick from then on (#42077).
+        // features whose bodies are named by pick or by face from then on (#42077, #46046).
         let entry_state = |doc: &std::sync::Arc<solidcraft_doc::Document>| {
             std::sync::Arc::ptr_eq(doc, &entry.doc)
                 || (doc.next_id <= entry.doc.next_id && {
                     let mut raised = (**doc).clone();
                     raised.next_id = entry.doc.next_id;
                     for f in &mut raised.features {
-                        f.names_by_pick |= entry.doc.feature(f.id).is_some_and(|marked| marked.names_by_pick);
+                        let Some(marked) = entry.doc.feature(f.id) else { continue };
+                        f.names_by_pick |= marked.names_by_pick;
+                        if f.pieces_by_face.is_empty() {
+                            f.pieces_by_face.clone_from(&marked.pieces_by_face);
+                        }
                     }
                     raised == *entry.doc
                 })
@@ -3373,22 +3389,40 @@ pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
 /// the design's parameters, which is then a driving dimension on the circle (the parameter
 /// `dN` holds the expression) so that the circle follows it. A bare number reads in the design's
 /// unit, and an expression naming no parameter is just the number it comes to. Returns the
-/// radius, and the expression with whether it is a diameter. `radius` wins over `diameter`.
+/// radius, and the expression with whether it is a diameter. `radius` wins over `diameter`, unless
+/// only the diameter follows or defines a parameter. A `diameter` that defines one (`d = 10 mm`) is
+/// never dropped: where the radius is to be used it is refused.
 fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String, bool)>)> {
     let radius_given = p.get("radius").is_some_and(|v| !v.is_null());
     let key = if radius_given { "radius" } else { "diameter" };
+    let defined = if radius_given { p.get("diameter").and_then(Value::as_str).and_then(solidcraft_doc::expr::definition) } else { None };
+    let dropped = |name: &str| {
+        bad(
+            cmd,
+            format!("give `radius` or `diameter`, not both: the shape can keep only one of them, and `{name}` in the `diameter` would not be made"),
+        )
+    };
     if !p.get(key).is_some_and(Value::is_string) {
+        if let Some((name, _)) = defined {
+            return Err(dropped(name));
+        }
         return Ok((radius_arg(p, cmd)?, None));
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
-    // A `diameter` typed as an expression beside a `radius` typed as one is dropped: both read in
-    // the design's unit, so they must say the same size. (A number beside an expression has no
+    let mut size = e.map(|e| (e, key == "diameter"));
+    // A `diameter` typed as an expression beside a `radius` typed as one: both read in the
+    // design's unit, so they must say the same size. (A number beside an expression has no
     // common unit to compare in here.)
     if radius_given && p.get("diameter").is_some_and(Value::is_string) {
-        let d = length_expr(s, p, "diameter", cmd)?.0;
+        let (d, by_diameter) = length_expr(s, p, "diameter", cmd)?;
         if !radius_and_diameter_agree(r, d) {
             return Err(radius_and_diameter_differ(cmd, r, d));
+        }
+        match (&size, defined) {
+            (Some(_), Some((name, _))) => return Err(dropped(name)),
+            (None, _) => size = by_diameter.map(|e| (e, true)),
+            (Some(_), None) => {}
         }
     }
     if r >= 1e8 {
@@ -3397,7 +3431,7 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     if r.is_nan() || r <= 1e-9 {
         return Err(bad(cmd, "radius must be positive"));
     }
-    Ok((r, e.map(|e| (e, key == "diameter"))))
+    Ok((r, size))
 }
 
 /// What `e` comes to as the sketch reads it when the design is rebuilt: a bare number beside a
@@ -4397,6 +4431,12 @@ fn apply_in_order_with_size(
     new: &[String],
     keep_size_first: bool,
 ) -> Result<()> {
+    // An offset's curve that only this constraint asks to move goes with its source (#45177).
+    let mut freed = (!sk.offsets.is_empty()).then(|| rep.clone());
+    if let Some(report) = &mut freed {
+        sk.free_offsets_for(new, report)?;
+    }
+    let rep = freed.as_ref().unwrap_or(rep);
     let second_locked = ent_locked(sk, rep, second);
     // (held geometry, temporary size constraints) to try in turn.
     let mut tries: Vec<(Hold, Vec<ConstraintKind>)> = Vec::new();
@@ -5467,6 +5507,9 @@ fn two_curves_or_axes(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<(usize, u
     Ok((line_or_axis_ref(sk, p.get("a"), cmd, "a")?, line_or_axis_ref(sk, p.get("b"), cmd, "b")?))
 }
 
+/// Tangent's refusal of two straight lines (#39496); the window shows it in its own language.
+pub const TANGENT_TWO_LINES: &str = "Tangent needs at least one circle, arc or other curve. For a circle that touches both lines use 2-Tangent Circle, for a rounded corner use Fillet.";
+
 fn c_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.tangent";
     if let Some(made) = super::sketch_3d::relation_3d(s, p, cmd)? {
@@ -5478,7 +5521,12 @@ fn c_tangent(s: &mut Session, p: &Value) -> Result<Value> {
         return tangent_at_end(s, p, cmd);
     }
     let made = constrain(s, p, cmd, |sk| {
-        two_curves_or_axes(sk, p, cmd).and_then(|ab| two_different(cmd, ab)).map(|(a, b)| ConstraintKind::Tangent { a, b })
+        let (a, b) = two_different(cmd, two_curves_or_axes(sk, p, cmd)?)?;
+        let is_line = |i: usize| matches!(sk.curves.get(i).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+        if is_line(a) && is_line(b) {
+            return Err(bad(cmd, TANGENT_TWO_LINES));
+        }
+        Ok(ConstraintKind::Tangent { a, b })
     })?;
     reply(cmd, TangentResult { made: TangentMade::Curves(made), param_warnings: Vec::new() })
 }

@@ -406,6 +406,40 @@ fn a_parameter_read_by_a_feature_placement_lists_the_feature_as_its_user() {
     assert!(users["users"].as_array().is_some_and(|u| u.iter().any(|x| x["name"] == "Pivot")), "{users}");
 }
 
+/// #39397: a sketch on a drawing sheet uses the design's parameters in its dimensions and point
+/// coordinates. Such a parameter looked unused, and deleting it left a drawing that can't be exported.
+#[test]
+fn a_parameter_read_by_a_sheet_sketch_lists_the_drawing_as_its_user_and_stays() {
+    let mut s = Session::default();
+    for (name, expression) in [("Width", "40 mm"), ("Up", "150 mm"), ("spare", "1 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+    }
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5}));
+    let made = run(&mut s, "drawing.create", json!({"name": "Plate"}));
+    let sheet_sketch = run(&mut s, "drawing.sketch.create", json!({"owner": made["sheets"][0]["id"]}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[60, "Up"], [140, "Up"]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": [line["curves"][0]], "value": "2 * Width"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let list = run(&mut s, "parameters.list", json!({"filter": "user"}));
+    let g = run(&mut s, "parameters.graph", json!({}));
+    for name in ["Width", "Up"] {
+        assert_eq!(row(&list, name)["used_by"], json!(["Drawing:Plate"]), "{list}");
+        assert!(g["edges"].as_array().unwrap().iter().any(|e| e[0] == "Drawing:Plate" && e[1] == name), "{g}");
+        let users = run(&mut s, "parameters.users", json!({"name": name}))["users"].clone();
+        assert_eq!(users.as_array().map(Vec::len), Some(1), "{users}");
+        assert_eq!(users[0]["type"], "sheet_sketch");
+        assert_eq!((&users[0]["drawing"], &users[0]["sketch"]), (&sheet_sketch["drawing"], &sheet_sketch["sketch"]), "{users}");
+        let why = err(&mut s, "parameters.delete", json!({"name": name}));
+        assert!(why.contains(&format!("`{name}` is used by sketch")) && why.contains("in drawing Plate"), "{why}");
+        assert!(s.doc.param(name).is_some());
+    }
+    assert_eq!(row(&list, "spare")["used_by"], json!([]), "{list}");
+    run(&mut s, "parameters.delete", json!({"name": "spare"}));
+    // Without the sketch, nothing holds the parameter any more.
+    run(&mut s, "drawing.delete", json!({"drawing": "Plate"}));
+    run(&mut s, "parameters.delete", json!({"name": "Width"}));
+}
+
 /// #4420: sheet metal and plastic rules and the plane of a canvas hold expressions too. Renaming a
 /// parameter they use renames it there, and they count as its users (so it can't be deleted).
 #[test]
@@ -759,6 +793,50 @@ fn favorites_survive_export_and_import() {
     let refused = err(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 6,maybe\n"}));
     assert!(refused.contains("favorite"), "{refused}");
     assert_eq!(s.doc.param("note").map(|p| p.expr.as_str()), Some("len / 5"));
+}
+
+/// An import sets values as `parameters.change` does, so the configuration rules apply to it too:
+/// a switch parameter switches its features, and a limit marked `enforce_on_edit` holds.
+#[test]
+fn an_import_follows_the_configuration_rules_as_a_change_does() {
+    // A 10 mm cube with a 4 mm hole that `Enable` = 0 switches off; `W` is held between 5 and 40 mm.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "W", "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 10], "diameter": 4, "name": "Hole"}));
+    let hole = s.doc.features.last().map_or(0, |f| f.id);
+    run(&mut s, "config.configure", json!({"params": ["Enable", "W"], "features": ["Hole"]}));
+    let off = json!({"type": "parameter", "parameter": "Enable", "operator": "eq", "expression": "0"});
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "off", "name": "Hole off", "enabled": true, "condition": off,
+            "effect": {"type": "drive_suppression", "feature": hole, "value": true}}}),
+    );
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "range", "name": "Width range", "enforce_on_edit": true, "condition": {"type": "always"},
+            "effect": {"type": "parameter_range", "parameter": "W", "minimum": "5 mm", "maximum": "40 mm"}}}),
+    );
+    let drilled = volume(&mut s);
+    assert!(drilled < 900.0, "the hole is cut: {drilled}");
+
+    // A value outside the limit refuses the whole table, as `parameters.change` refuses the edit.
+    let refused = err(&mut s, "parameters.import", json!({"text": "name,expression\nEnable,0\nW,90 mm\n"}));
+    assert!(refused.contains("Width range"), "{refused}");
+    assert!(refused.contains("W = 90 mm"), "{refused}");
+    assert_eq!((expr_of(&mut s, "Enable"), expr_of(&mut s, "W")), ("1".to_string(), "10 mm".to_string()));
+    assert!(rel(volume(&mut s), drilled) < 1e-9);
+
+    let r = run(&mut s, "parameters.import", json!({"text": "name,expression\nEnable,0\n"}));
+    assert_eq!(r["switched"], json!([{"feature": hole, "name": "Hole", "suppressed": true}]), "{r}");
+    assert!(rel(volume(&mut s), 1000.0) < 1e-9, "the hole is off: {}", volume(&mut s));
+    // One undo takes back the imported value and the switch.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(expr_of(&mut s, "Enable"), "1");
+    assert!(rel(volume(&mut s), drilled) < 1e-9);
 }
 
 /// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's

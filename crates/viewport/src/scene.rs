@@ -37,6 +37,9 @@ pub struct SceneMesh {
     /// The axes brushed faces are turned about, by B-rep face index: their grooves run around
     /// them. A brushed face without one takes a world axis.
     pub turns: Vec<(u32, Turn)>,
+    /// The cones faces lie on, by B-rep face index: the outline is drawn on them only where the
+    /// cone really turns away from the eye. A face without one takes the renderer's guess.
+    pub cones: Vec<(u32, Cone)>,
     /// How opaque the body is (an appearance's opacity): 1 is solid, below [`SEE_THROUGH`] it is
     /// drawn see-through, so what lies inside it shows, as the viewport draws glass. A body
     /// without an appearance of its own is solid.
@@ -66,6 +69,15 @@ pub struct Turn {
     pub sphere: bool,
 }
 
+/// The cone a face lies on, as far as its outline needs it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cone {
+    /// Its axis's direction, either way, in the scene's frame.
+    pub along: Vec3,
+    /// The angle between its axis and its side, in radians.
+    pub half_angle: f64,
+}
+
 impl SceneMesh {
     /// A solid body in `color`, with no face of its own look.
     pub fn solid(mesh: Arc<Mesh>, color: Rgb) -> SceneMesh {
@@ -75,6 +87,7 @@ impl SceneMesh {
             face_colors: Vec::new(),
             finish: None,
             turns: Vec::new(),
+            cones: Vec::new(),
             opacity: 1.0,
             shown: 1.0,
             closed: true,
