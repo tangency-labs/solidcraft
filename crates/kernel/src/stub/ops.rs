@@ -1063,6 +1063,33 @@ pub fn loft_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSe
     refused("loft along centerline")
 }
 
+/// Planes for matching a centerline loft.
+pub fn loft_centerline_planes(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg]) -> Result<Vec<Plane>> {
+    refused("centerline planes")
+}
+
+/// A solid loft with connectors along a centerline.
+pub fn loft_along_centerline_connected(
+    _sections: &[(Plane, Loop2)],
+    _centerline: &[PathSeg],
+    _homogeneous_spacing: bool,
+    _joins: &[bool],
+    _connectors: &[Vec<LoftPoint>],
+) -> Result<Body> {
+    refused("loft along centerline")
+}
+
+/// A surface loft with connectors along a centerline.
+pub fn loft_sheet_along_centerline_connected(
+    _sections: &[(Plane, Loop2)],
+    _centerline: &[PathSeg],
+    _homogeneous_spacing: bool,
+    _joins: &[bool],
+    _connectors: &[Vec<LoftPoint>],
+) -> Result<Body> {
+    refused("surface loft along centerline")
+}
+
 /// The surface of a loft along a centerline, without its ends.
 ///
 /// # Errors

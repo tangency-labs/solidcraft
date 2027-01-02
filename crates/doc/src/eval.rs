@@ -31397,16 +31397,16 @@ fn feature_tools_with_constructor(
                 }
                 _ => None,
             };
+            let shaped: Vec<loft_shape::ShapeSection> =
+                secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
             let body = if let Some(line) = centerline.as_ref().or(rail_centerline) {
                 // The loft follows the centerline between its sections like a sweep along its
                 // path (#20229). With guide rails too, and through sections with holes, it waits.
                 if rail_centerline.is_none() && !rails.is_empty() {
                     return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
                 }
-                if !connectors.is_empty() || crate::LoftEndLeave::any_set(leave) {
-                    return Err(DocError::Invalid(
-                        "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline".into(),
-                    ));
+                if crate::LoftEndLeave::any_set(leave) {
+                    return Err(DocError::Invalid(loft_shape::CENTERLINE_TAKES_NO_LEAVE.into()));
                 }
                 if *continuity != [kernel::Continuity::G0; 2] {
                     return Err(DocError::Invalid("not supported yet: a loft along a centerline whose ends are above g0".into()));
@@ -31418,7 +31418,10 @@ fn feature_tools_with_constructor(
                 // The centerline runs from its end nearest the first section.
                 let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
                 let path = |curves: SpaceCurves| centerline_segments(doc, st, line, f.component, start, curves);
-                let along = |path: &[kernel::PathSeg]| kernel::loft_along_centerline(&outlines, path, !*measured_spacing);
+                let shape = loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                let along = |path: &[kernel::PathSeg]| {
+                    kernel::loft_along_centerline_connected(&outlines, path, !*measured_spacing, &joins, &shape.connectors)
+                };
                 let exact = path(SpaceCurves::ExactOrPoints)?;
                 // The loft used to follow a spline of a 3D sketch as the lines between its display
                 // points. That is refused at once for their corners, unless the spline is straight:
@@ -31434,8 +31437,6 @@ fn feature_tools_with_constructor(
                 }
             } else {
                 // Connectors on the outlines, and how the loft leaves its ends (#16528).
-                let shaped: Vec<loft_shape::ShapeSection> =
-                    secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
                 // How smoothly it meets each end section's extrusion (#20545).
                 // Keep circle start points: off, each circle starts where the one before does. On,
                 // between whole circles with no connector given, a connector through each circle's

@@ -443,8 +443,21 @@ fn a_surface_loft_between_sections_on_one_plane_follows_a_half_circle() {
     assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
 }
 
+/// Fractions 0 and 1 are the same seam of each circle. Pinning them across
+/// the bend gives the walls of the same quarter torus.
+#[test]
+fn a_surface_loft_can_connect_the_seams_along_a_centerline() {
+    let mut s = setup();
+    let line = json!({"sketch": "Path", "curves": ["quarter"]});
+    let joined = json!({"centerline": line, "connectors": [[{"curve": "c", "at": 0}, {"curve": "c", "at": 1}]]});
+    surface_loft(&mut s, ["Start", "End"], "Duct", joined).unwrap();
+    let want = 100.0 * PI * PI;
+    let built = area(&s, "Duct");
+    assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
+}
+
 /// What a surface loft's centerline cannot yet be combined with is refused, saying so, and the
-/// design stays as it was: guide rails, an end above g0, and connectors.
+/// design stays as it was: guide rails, an end above g0, and a non-default end control.
 #[test]
 fn a_surface_loft_centerline_with_what_it_cannot_take_is_refused() {
     let mut s = setup();
@@ -455,8 +468,8 @@ fn a_surface_loft_centerline_with_what_it_cannot_take_is_refused() {
     assert!(railed.contains("both a centerline and guide rails"), "{railed}");
     let smooth = said(&mut s, json!({"centerline": line, "continuity": ["g1", "g0"]}));
     assert!(smooth.contains("whose ends are above g0"), "{smooth}");
-    let joined = said(&mut s, json!({"centerline": line, "connectors": [[{"curve": "c", "at": 0}, {"curve": "c", "at": 1}]]}));
-    assert!(joined.contains("takes no connectors"), "{joined}");
+    let leaving = said(&mut s, json!({"centerline": line, "leave": [{"strength": 1.5}, null]}));
+    assert!(leaving.contains("no end angle or strength"), "{leaving}");
     assert_eq!(s.doc.features.len(), before);
 }
 
@@ -482,11 +495,10 @@ fn a_surface_loft_along_a_centerline_is_not_kept_between_two_sections() {
     assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
 }
 
-/// A file edited by hand can hold both a centerline and a connector, which the command refuses.
-/// Such a loft is refused when it is built too, saying which to remove, not built without the
-/// connector.
+/// A connector in a saved design must still shape a loft with a centerline. A lost
+/// reference is refused on reopen rather than silently reverting to automatic matching.
 #[test]
-fn a_saved_surface_loft_with_a_centerline_and_a_connector_is_not_built_without_the_connector() {
+fn a_saved_surface_loft_along_a_centerline_resolves_its_connector_on_reopen() {
     fn add_centerline(v: &mut Value, line: &Value) -> usize {
         match v {
             Value::Object(o) => {
@@ -506,10 +518,16 @@ fn a_saved_surface_loft_with_a_centerline_and_a_connector_is_not_built_without_t
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     assert_eq!(add_centerline(&mut saved, &json!({"sketch": path, "curves": ["quarter"]})), 1);
     let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
-    assert!(reopened.world_state().unwrap().body("Duct").is_none(), "nothing is built in its place");
-    let said: Vec<&str> = reopened.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
-    let said = said.join("; ");
-    assert!(said.contains("takes no connectors"), "{said}");
+    let want = 100.0 * PI * PI;
+    assert!((area(&reopened, "Duct") - want).abs() < 1e-3 * want);
+    let mut broken = (*reopened.doc).clone();
+    let FeatureKind::SurfaceLoft { connectors, .. } = &mut broken.features.last_mut().unwrap().kind else { panic!("surface loft") };
+    assert_eq!(connectors.len(), 1);
+    connectors[0].points[1].curve = "gone".into();
+    let failed = crate::session_new(solidcraft_doc::Document::from_json(&broken.to_json()).unwrap());
+    assert!(failed.world_state().unwrap().body("Duct").is_none());
+    let errors: Vec<_> = failed.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(errors.iter().any(|e| e.contains("connector 1") && e.contains("section 2") && e.contains("gone")), "{errors:?}");
 }
 
 /// The same for a loft between two open lines in 3D sketches, which take a connector too (#34055).
@@ -545,7 +563,7 @@ fn a_saved_surface_loft_of_3d_lines_with_a_centerline_and_a_connector_is_not_bui
     assert!(reopened.world_state().unwrap().body("Duct").is_none(), "nothing is built in its place");
     let said: Vec<&str> = reopened.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
     let said = said.join("; ");
-    assert!(said.contains("takes no connectors"), "{said}");
+    assert!(said.contains("centerline on a surface loft through 3D sketch curves"), "{said}");
 }
 
 /// The quarter circle drawn instead as a 3D arc in a 3D sketch (`Space`), through the same three
@@ -653,4 +671,89 @@ fn a_loft_along_hairpins_saved_by_0_70_0_says_it_came_out_differently_on_open() 
     let want = PI * 0.038592 * 0.038592 * (5.0 * 66.217 + 4.0 * PI * 0.12864);
     let made = only(&opened);
     assert!((made - want).abs() < 1e-4 * want, "{made} vs {want}");
+}
+
+fn duct() -> Session {
+    let mut s = crate::session();
+    for (name, origin, x, w, h) in [("A", [20, 0, 0], [1, 0, 0], 4, 2), ("B", [0, 20, 0], [0, 1, 0], 3, 3)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x, "y_dir": [0,0,1]}}));
+        run(&mut s, "sketch.line", json!({"points":[[-w,-h],[w,-h],[w,h],[-w,h],[-w,-h]],"ids":["a","b","c","d"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create", json!({"name":"Path","plane":"XY"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start":[20,0],"end":[0,20],"through":[h,h],"id":"arc"}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+fn duct_params(command: &str) -> Value {
+    let mut p = json!({"name":"Turn","body_name":"Duct","sections":[{"sketch":"A"},{"sketch":"B"}],
+        "centerline":{"sketch":"Path","curves":["arc"]},"connectors":[[{"curve":"a","at":0},{"curve":"b","at":0}]]});
+    if command == "solid.loft" {
+        p["operation"] = json!("new");
+    }
+    p
+}
+
+#[test]
+fn the_duct_preview_build_and_reopened_feature_agree_on_the_turned_corner() {
+    for command in ["solid.loft", "surface.loft"] {
+        let mut s = duct();
+        let p = duct_params(command);
+        let before = s.doc.to_json();
+        let handles = format!("{command}.handles");
+        let preview = run(&mut s, &handles, json!({"params":p,"at":{"section":0,"curve":"a","fraction":0}}));
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(preview["problems"], json!([]));
+        assert_eq!(preview["proposed"]["points"][1]["at"], json!([0.0, 23.0, -3.0]));
+        run(&mut s, command, p);
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for session in [&mut s, &mut reopened] {
+            let shown = run(session, &handles, json!({"feature":"Turn"}));
+            assert_eq!(shown["connectors"], preview["connectors"]);
+            let stored = shown["connectors"].as_array().unwrap().iter().find(|c| c["stored"] == 0).unwrap();
+            assert_eq!(stored["points"][0]["at"], json!([16.0, 0.0, -2.0]));
+            assert_eq!(stored["points"][1]["at"], json!([0.0, 23.0, -3.0]));
+            let world = session.world_state().unwrap();
+            let body = &world.body("Duct").unwrap().body;
+            // The chosen corners interpolate in the turning frame, not along their chord.
+            let r = 19.5 * std::f64::consts::FRAC_1_SQRT_2;
+            assert!(!body.edges_within(solidcraft_kernel::api::record::Vec3::new(r, r, -2.5), 1e-4).unwrap().is_empty());
+        }
+        // Editing just the outlet pin on the reopened feature must rebuild the
+        // skin, including its middle, while leaving the path and sketches alone.
+        let mut edited = duct_params(command);
+        edited.as_object_mut().unwrap().remove("name");
+        edited["connectors"][0][1]["curve"] = json!("a");
+        run(&mut reopened, "timeline.redefine", json!({"feature":"Turn","command":command,"params":edited}));
+        let world = reopened.world_state().unwrap();
+        let body = &world.body("Duct").unwrap().body;
+        let edge_at = |radius: f64| {
+            let r = radius * std::f64::consts::FRAC_1_SQRT_2;
+            !body.edges_within(solidcraft_kernel::api::record::Vec3::new(r, r, -2.5), 1e-4).unwrap().is_empty()
+        };
+        assert!(edge_at(16.5));
+        assert!(!edge_at(19.5));
+    }
+}
+
+#[test]
+fn invalid_centerline_connections_never_fall_back_to_an_automatic_duct() {
+    for command in ["solid.loft", "surface.loft"] {
+        let mut s = duct();
+        let before = s.doc.to_json();
+        for (extra, why) in [
+            (json!({"connectors":[[{"curve":"a","at":0},{"curve":"missing","at":0}]]}), "missing"),
+            (json!({"connectors":[[{"curve":"a","at":0},{"curve":"b","at":0},{"curve":"c","at":0}]]}), "one on each"),
+            (json!({"connectors":[[{"curve":"a","at":0},{"curve":"b","at":0}],[{"curve":"a","at":0},{"curve":"c","at":0}]]}), "meet on section"),
+            (json!({"leave":[{"angle":10},null]}), "end angle"),
+        ] {
+            let mut params = duct_params(command);
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let err = s.execute(command, &params).unwrap_err().to_string();
+            assert!(err.contains(why), "{command}: {err}");
+            assert_eq!(s.doc.to_json(), before);
+        }
+    }
 }

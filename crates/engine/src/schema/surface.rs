@@ -1232,7 +1232,7 @@ pub struct SurfaceLoftParams {
     pub rail_fit: Option<RailFitParam>,
     /// The walls follow this chain between closed planar sketch sections, as `solid.loft`'s
     /// centerline: the walls of that solid loft without its two ends. Omit for rails, open or 3D
-    /// sections, body edges, connectors, `keep_between` or ends above g0.
+    /// sections, body edges, end angles or strengths, `keep_between` or ends above g0.
     #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_centerline_schema")]
     pub centerline: Option<Value>,
@@ -1492,7 +1492,7 @@ pub struct SolidLoftParams {
     #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_centerline_schema")]
     pub centerline: Option<Value>,
-    /// Pair points along the walls. Omit for sections with holes, an apex or a centerline.
+    /// Pair points along the walls, also along a centerline. Omit for sections with holes or an apex.
     #[serde(default, deserialize_with = "loft_connectors", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_connectors_schema")]
     pub connectors: Option<Value>,

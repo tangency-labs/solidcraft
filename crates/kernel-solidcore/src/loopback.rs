@@ -925,6 +925,20 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(made)
     }
 
+    fn loft_along_centerline_connected(
+        &self,
+        sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],
+        centerline: &[solidcraft_kernel_api::PathSpan],
+        homogeneous_spacing: bool,
+        joins: &[bool],
+        connectors: &[Vec<crate::LoftPoint>],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let made = crate::sweep_api::segs(centerline).and_then(|path| {
+            crate::held_kernel::bypassed(|| crate::loft_along_centerline_connected(sections, &path, homogeneous_spacing, joins, connectors))
+        });
+        Self::held(made)
+    }
+
     fn loft_shaped(
         &self,
         sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],

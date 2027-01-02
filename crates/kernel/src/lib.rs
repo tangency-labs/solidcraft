@@ -171,6 +171,8 @@ pub use unrouted::{
     split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_smooth, thicken_opposite_sides, thicken_tapered, touch_on_plane,
     trim_dropped_keep, trim_sheet_keep, untrim, wall_to_next,
 };
+#[cfg(feature = "solidcore")]
+pub use unrouted::{loft_along_centerline_connected, loft_sheet_along_centerline_connected};
 
 pub mod affine;
 #[cfg(feature = "solidcore")]

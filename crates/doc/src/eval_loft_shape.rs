@@ -647,6 +647,9 @@ impl LeaveRefused {
     }
 }
 
+pub(super) const CENTERLINE_TAKES_NO_LEAVE: &str =
+    "a loft along a centerline takes no end angle or strength: reset both ends or remove the centerline";
+
 /// The sentence a loft along rails is refused an end angle or strength with.
 const RAILS_TAKE_NO_LEAVE: &str = "a loft that follows guide rails takes no end angle or strength: remove the rails to set them";
 
@@ -683,6 +686,7 @@ type EndFrames<'a> = Box<dyn FnOnce(&kernel::LoftShape, &[(Plane, Vec<Seg2>)]) -
 /// [`kernel::LoftShape::steady_halves`].
 fn handles_of(
     sections: &[ShapeSection],
+    matching_planes: Option<&[Plane]>,
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     connectors: &[LoftConnector],
@@ -695,7 +699,13 @@ fn handles_of(
 ) -> Result<LoftHandles> {
     let (shape, places, mut problems) = kernel_shape_kept(connectors, leave, sections);
     let shape = kernel::LoftShape { steady_halves, ..shape };
-    let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
+    // Only the matcher sees straightened planes. Lookup below resolves its segment
+    // indices and fractions against the original sketches, also for a proposed point.
+    let secs: Vec<_> = sections
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (matching_planes.and_then(|planes| planes.get(i)).copied().unwrap_or(s.ss.plane), s.segs.to_vec()))
+        .collect();
     // A loft that does not match its sections with these connectors still shows them, as stored.
     let shown = kernel::loft_shown(&secs, joins, rails, &shape, ring).unwrap_or_else(|e| {
         problems.push(e.to_string());
@@ -758,6 +768,50 @@ fn handles_of(
     Ok(LoftHandles { sections: outlines, connectors, ends, proposed, problems })
 }
 
+/// Use the loft's travelling frame to match closed profiles, including two ends of
+/// a U bend in the same plane. A centerline has no end controls.
+fn centerline_handles(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    line: &crate::SweepRail,
+    rails: &[crate::SweepRail],
+    continuity: [kernel::Continuity; 2],
+    leave: &[Option<LoftEndLeave>; 2],
+    sections: &[ShapeSection],
+    joins: &[Vec<bool>],
+    connectors: &[LoftConnector],
+    curves: super::SpaceCurves,
+    at: Option<&LoftHandleAt>,
+) -> Result<LoftHandles> {
+    if !rails.is_empty() {
+        return Err(DocError::Invalid("not supported yet: a loft with both a centerline and guide rails".into()));
+    }
+    if continuity != [kernel::Continuity::G0; 2] {
+        return Err(DocError::Invalid("not supported yet: a loft along a centerline whose ends are above g0".into()));
+    }
+    if LoftEndLeave::any_set(leave) {
+        return Err(DocError::Invalid(CENTERLINE_TAKES_NO_LEAVE.into()));
+    }
+    let outlines: Vec<_> = sections.iter().map(|s| (s.ss.plane, Loop2 { segs: s.segs.to_vec() })).collect();
+    let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
+    let path = super::centerline_segments(doc, st, line, component, start, curves)?;
+    let planes = kernel::loft_centerline_planes(&outlines, &path)?;
+    handles_of(
+        sections,
+        Some(&planes),
+        joins,
+        &[],
+        connectors,
+        &[None, None],
+        Box::new(|_, _| None),
+        &LeaveRefused::both(CENTERLINE_TAKES_NO_LEAVE),
+        false,
+        false,
+        at,
+    )
+}
+
 /// The guide rails as the loft through `sections` follows them, so its handles show the pairing it
 /// is built with: chosen as the body's are ([`super::along_rails`]), by whether they meet the
 /// sections. Rails that miss a section either way, which the loft refuses, as they are sampled.
@@ -781,7 +835,7 @@ fn rails_as_built(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], c
 /// the kernel's matching, no mesh.
 ///
 /// # Errors
-/// A loft to a point or along a centerline, a surface loft through a body's edges, through closed
+/// A loft to a point, a surface loft through a body's edges, through closed
 /// 3D sketch sections, or through 3D sketch curves beside planar ones or with rails or ends above
 /// g0 (not supported yet), a section that is not one profile or chain, and whatever the loft
 /// itself refuses of its connectors.
@@ -791,9 +845,6 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
         FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, measured_spacing, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
                 return Err(DocError::Invalid("a loft to a point has no connectors or end arrows".into()));
-            }
-            if centerline.is_some() {
-                return Err(DocError::Invalid("not supported yet: connectors and end arrows on a loft along a centerline".into()));
             }
             if sections.iter().any(|s| !s.loop_3d.is_empty()) {
                 return Err(DocError::Invalid("not supported yet: connectors and end arrows on a loft through a 3D sketch loop".into()));
@@ -809,6 +860,25 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
+            if let Some(line) = centerline {
+                if holes {
+                    return Err(DocError::Invalid("not supported yet: a centerline on a loft whose sections have holes".into()));
+                }
+                return centerline_handles(
+                    doc,
+                    st,
+                    component,
+                    line,
+                    rails,
+                    *continuity,
+                    leave,
+                    &sections,
+                    &joins,
+                    connectors,
+                    super::SpaceCurves::ExactOrPoints,
+                    at,
+                );
+            }
             let rails = rails_as_built(doc, st, rails, component, &sections)?;
             // The frames of the loft as it is built: through the outlines, without rails (a loft
             // with holes or rails takes no end angle, and has none).
@@ -835,7 +905,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             } else {
                 <[LeaveRefused; 2]>::default()
             };
-            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, false, false, at)
+            handles_of(&sections, None, &joins, &rails, connectors, leave, frames, &refused, false, false, at)
         }
         FeatureKind::SurfaceLoft {
             sections,
@@ -850,12 +920,10 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             steady_halves,
             ..
         } => {
-            if centerline.is_some() {
-                return Err(DocError::Invalid("not supported yet: connectors and end arrows on a surface loft along a centerline".into()));
-            }
             // Open sections all drawn in 3D sketches, as the loft takes connectors on them
             // (#34055): both ends g0, no rails. Closed ones are refused below, as they take none.
-            if !sections.is_empty()
+            if centerline.is_none()
+                && !sections.is_empty()
                 && sections.iter().all(|s| super::surface::section_in_space(st, s) && s.profiles.is_none())
                 && rails.is_empty()
                 && *continuity == [kernel::Continuity::G0, kernel::Continuity::G0]
@@ -882,6 +950,25 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
+            if let Some(line) = centerline {
+                if sections.iter().any(|s| !kernel::loft_section_closed(s.segs)) {
+                    return Err(DocError::Invalid("not supported yet: an open section in a surface loft along a centerline".into()));
+                }
+                return centerline_handles(
+                    doc,
+                    st,
+                    component,
+                    line,
+                    rails,
+                    *continuity,
+                    leave,
+                    &sections,
+                    &joins,
+                    connectors,
+                    super::SpaceCurves::Exact,
+                    at,
+                );
+            }
             let rails = rails_as_built(doc, st, rails, component, &sections)?;
             // The frames of the sheet as it is built, through the same sections and rails.
             let fit = super::kernel_rail_fit(*rail_fit);
@@ -899,7 +986,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 <[LeaveRefused; 2]>::default()
             };
             let ring = *continuity == [kernel::Continuity::G0; 2];
-            handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, ring, *steady_halves, at)
+            handles_of(&sections, None, &joins, &rails, connectors, leave, frames, &refused, ring, *steady_halves, at)
         }
         _ => Err(DocError::Invalid("only a loft or a surface loft has connectors".into())),
     }

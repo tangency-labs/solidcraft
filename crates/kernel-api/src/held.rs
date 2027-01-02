@@ -1718,6 +1718,19 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// As [`HeldKernel::loft_along_centerline`], matching the drawn curve runs at explicit
+    /// connectors. An implementation without this operation must not drop the pairing.
+    fn loft_along_centerline_connected(
+        &self,
+        _sections: &[(crate::Plane, crate::Loop2)],
+        _centerline: &[crate::PathSpan],
+        _homogeneous_spacing: bool,
+        _joins: &[bool],
+        _connectors: &[Vec<crate::op_values::LoftPoint>],
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// [`HeldKernel::loft`] whose shape is set. `joins` has one entry a segment, through the
     /// sections in order: whether it comes from the same drawn curve as the segment before it (a
     /// loop's first segment as its last), so that the pieces of one curve are lofted as one.

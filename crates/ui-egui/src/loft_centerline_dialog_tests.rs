@@ -62,6 +62,34 @@ fn a_centerline_picked_in_the_loft_dialog_is_kept_through_an_edit() {
     assert_eq!(stored(&h), (centerline, Vec::new()));
 }
 
+/// The solid dialog previews the very same corner pairing it saves. A missing
+/// section point must reach validation rather than quietly clearing the pairing.
+#[test]
+fn the_solid_centerline_preview_keeps_manual_dots_and_rejects_a_short_pair() {
+    let mut h = Harness::new();
+    setup(&mut h);
+    let params = json!({"sections":[{"sketch":"Start","profiles":[0]},{"sketch":"End","profiles":[0]}],
+        "operation":"new","name":"Bend","centerline":{"sketch":"Path","curves":["bend"]}});
+    h.app.run("solid.loft", params).unwrap();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Bend"}})).unwrap();
+    h.frames(8);
+    let pair = json!([[{"curve":"c","at":0.25},{"curve":"c","at":0.25}]]);
+    h.app.dialog.as_mut().unwrap().extra.insert("connectors".into(), pair.clone());
+    h.step(&json!({"until":{"shown_handles":["loft.stored.0.0","loft.stored.0.1"]}})).unwrap();
+    let preview = |h: &Harness| crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    assert_eq!(preview(&h)["params"]["connectors"], pair);
+    let short = json!([[{"curve":"c","at":0.25}]]);
+    h.app.dialog.as_mut().unwrap().extra.insert("connectors".into(), short.clone());
+    let invalid = preview(&h);
+    assert_eq!(invalid["params"]["connectors"], short);
+    assert!(h.app.session.loft_handles("solid.loft", &invalid["params"]).is_err());
+    h.app.dialog.as_mut().unwrap().extra.insert("connectors".into(), pair.clone());
+    ok(&mut h);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Bend"}})).unwrap();
+    h.step(&json!({"until":{"shown_handles":["loft.stored.0.0","loft.stored.0.1"]}})).unwrap();
+    assert_eq!(preview(&h)["params"]["connectors"], pair);
+}
+
 /// A centerline is one chain: with the type set to Centerline and no curves picked, or curves in
 /// two rail rows, the inputs make no loft: OK is not offered, Enter says what to pick, and the
 /// dialog stays open with the design as it was.
@@ -126,10 +154,7 @@ fn a_centerline_picked_in_the_surface_loft_dialog_is_kept_through_an_edit() {
     assert_eq!(stored(&h), (centerline, Vec::new()));
 }
 
-/// A surface loft saved with a connector, edited to Rail Type Centerline: the dialog does not
-/// send the connector (a loft along a centerline takes none, and the canvas shows no handles to
-/// remove it with), so OK builds the walls along the centerline instead of being refused, and
-/// the feature keeps the centerline and no connector.
+/// Switching to Centerline keeps the stored connector and its handles through OK.
 #[test]
 fn a_surface_loft_with_a_connector_edited_to_a_centerline_builds() {
     let mut h = Harness::new();
@@ -153,8 +178,12 @@ fn a_surface_loft_with_a_connector_edited_to_a_centerline_builds() {
     d.inputs[1].items = vec![Sel::SketchCurve { id: "bend".into(), sketch: Some(path) }];
     let Kind::Surface(Surf::Loft { rail_type, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
     *rail_type = 1;
+    h.step(&json!({"until":{"shown_handles":["loft.stored.0.0","loft.stored.0.1"]}})).unwrap();
+    h.step(&json!({"expect":{"hidden_handles":["loft.angle.0","loft.strength.1"]}})).unwrap();
+    let preview = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(preview[0].1["params"]["connectors"], json!([[{"curve":"c","at":0.25},{"curve":"c","at":0.25}]]));
     ok(&mut h);
-    assert_eq!(stored(&h), (Some(SweepRail { sketch: SketchId(path), curves: vec!["bend".into()] }), 0));
+    assert_eq!(stored(&h), (Some(SweepRail { sketch: SketchId(path), curves: vec!["bend".into()] }), 1));
     // The walls of the quarter torus (by Pappus `2 pi 5 * pi 20 / 2 = 100 pi^2`, to the loft's
     // fitted circles), as the engine's centerline tests measure them.
     let world = h.app.session.world_state().unwrap();

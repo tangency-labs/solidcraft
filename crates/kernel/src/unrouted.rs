@@ -67,7 +67,36 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_along_centerline`], marking the Loft operation's family used.
 pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
-    let solid = loft_along_centerline(sections, centerline, homogeneous_spacing)?;
+    loft_sheet_along_centerline_connected(sections, centerline, homogeneous_spacing, &[], &[])
+}
+
+/// Match explicit connectors along a centerline. A backend that only understands the
+/// original operation must never build this loft without its connectors.
+pub fn loft_along_centerline_connected(
+    sections: &[(Plane, Loop2)],
+    centerline: &[PathSeg],
+    homogeneous_spacing: bool,
+    joins: &[bool],
+    connectors: &[Vec<LoftPoint>],
+) -> Result<Body> {
+    if connectors.is_empty() {
+        return loft_along_centerline(sections, centerline, homogeneous_spacing);
+    }
+    lofted(
+        |k| k.loft_along_centerline_connected(sections, &adopt::sweep_path(centerline), homogeneous_spacing, joins, connectors),
+        || solidcraft_kernel_solidcore::loft_along_centerline_connected(sections, centerline, homogeneous_spacing, joins, connectors),
+    )
+}
+
+/// The walls of the same matched solid, with their section history.
+pub fn loft_sheet_along_centerline_connected(
+    sections: &[(Plane, Loop2)],
+    centerline: &[PathSeg],
+    homogeneous_spacing: bool,
+    joins: &[bool],
+    connectors: &[Vec<LoftPoint>],
+) -> Result<Body> {
+    let solid = loft_along_centerline_connected(sections, centerline, homogeneous_spacing, joins, connectors)?;
     if by_its_kernel(&[&solid], OpKind::Loft)? {
         return solidcraft_kernel_solidcore::walls_of_loft(&solid, crate::remove_faces);
     }
