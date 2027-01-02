@@ -4052,7 +4052,8 @@ pub fn refresh_face_anchor_links(
 pub(crate) enum LostNames {
     /// The sketch fails, naming every such link ([`DocError::LostProjections`]). Only a link the
     /// design was saved with as lost already keeps the geometry it was saved with, and says so:
-    /// the features after it were built from that geometry (#11675).
+    /// the features after it were built from that geometry (#11675). So does a wrapped sketch that
+    /// is refused now, with the reason.
     Fail,
     /// The link is marked lost and keeps its last geometry, with a warning naming it.
     /// No other face or edge is taken for it. Only for a failed sketch built to be shown, or to
@@ -4819,9 +4820,11 @@ pub(crate) fn refresh_sketch_links_with(
         } else if matches!(source, LinkSource::WrappedOnFace { .. }) {
             match wrap::resolved(st, &source, WrapNames::of(l)) {
                 Ok(found) => Ok(found),
-                Err(wrap::WrapFailed::Refused(e)) => Err(e),
-                Err(asks) => {
-                    lost_by_name.extend(lose_wrap(doc, sk, l, &asks, lost_names, &mut warn));
+                Err(wrap::WrapFailed::Refused(e @ DocError::Kernel(solidcraft_kernel::api::KernelError::Stopped(_)))) => return Err(e),
+                // A pick that finds nothing, or a wrap refused as things are now: the curves it had
+                // are of another face or sketch, and the features after it are not built from them.
+                Err(why) => {
+                    lost_by_name.extend(lose_wrap(doc, sk, l, &why, lost_names, &mut warn));
                     continue;
                 }
             }
@@ -5181,7 +5184,7 @@ fn lose_named(doc: &Document, sk: &mut Sketch, l: &Link, name: &str, lost_names:
     mark_lost(sk, l, &lost, lost_names, warn).then_some(lost)
 }
 
-/// A wrapped sketch one of whose picks finds nothing, as [`lose_named`]; it says which.
+/// A wrapped sketch one of whose picks finds nothing, or that is refused, as [`lose_named`]; it says why.
 fn lose_wrap(
     doc: &Document,
     sk: &mut Sketch,
