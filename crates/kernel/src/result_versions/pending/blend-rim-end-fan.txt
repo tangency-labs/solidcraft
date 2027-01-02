@@ -1,0 +1,1 @@
+blend: a rail carried by a sharp rim meets a side edge at their common endpoint across the rim pipe's normal fan instead of using the old wall's UV trim (#42254)
