@@ -2225,10 +2225,14 @@ fn read_board(path: &str, options: &solidcraft_io::KicadOptions, paths: &KicadPa
 /// A KiCad board from the `bytes` of the `.kicad_pcb` at `board_path`, already read (and, for a
 /// link, already judged) by the caller: the board file is not opened again.
 fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io::KicadOptions, paths: &KicadPaths) -> Result<KicadRead> {
-    let model_dir = std::path::Path::new(&board_path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    // A script may name the board by a relative path. Its models are found, and judged, from the
+    // full one: `${KIPRJMOD}` stands for a folder, which a relative path would be joined to again.
+    // Kept as given where there is no current folder (the browser) or its name is not Unicode.
+    let full = std::path::absolute(&board_path).ok().and_then(|p| p.into_os_string().into_string().ok()).unwrap_or_else(|| board_path.clone());
+    let model_dir = std::path::Path::new(&full).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     let libraries = paths.libraries();
-    let paths = paths.for_board(&board_path);
-    let access = KicadModelAccess { board: board_path.as_str(), libraries: &libraries };
+    let paths = paths.for_board(&full);
+    let access = KicadModelAccess { board: &full, libraries: &libraries };
     // The folders of the models the agent's folders refused: the warning a model gets is a few
     // words, so the folders and how to allow them are told once, by the caller.
     let refused_folders = std::cell::RefCell::new(RefusedModels::default());
@@ -2252,8 +2256,7 @@ fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io:
             e.to_string()
         })
     };
-    let imported =
-        solidcraft_io::read_kicad(&bytes, &board_path, options, &mut load).map_err(|e| EngineError::Other(format!("{board_path}: {e}")))?;
+    let imported = solidcraft_io::read_kicad(&bytes, &full, options, &mut load).map_err(|e| EngineError::Other(format!("{board_path}: {e}")))?;
     Ok(KicadRead { imported, board_path, bytes, refused: refused_folders.take() })
 }
 
