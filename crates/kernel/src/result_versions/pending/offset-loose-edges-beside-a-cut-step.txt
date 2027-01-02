@@ -1,0 +1,1 @@
+offset: Offset Face moves a face of a part whose edges lie off their faces within their tolerance beside a step cut off it, where it was refused or built by extruding the face (#46418)

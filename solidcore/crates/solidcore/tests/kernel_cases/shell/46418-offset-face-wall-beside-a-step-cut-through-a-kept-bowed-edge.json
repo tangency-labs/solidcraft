@@ -1,0 +1,101 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b13": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b13"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b14"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b14"
+      ],
+      "op": "offset_faces",
+      "outputs": [
+        "b15"
+      ],
+      "params": {
+        "distance": 1.0,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 0
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "case": "46418-offset-face-wall-beside-a-step-cut-through-a-kept-bowed-edge",
+  "expected": {
+    "body_count": 1,
+    "faces": 8,
+    "method": "the block, 1000, less the step, 3 x 10 x 5 = 150, and the wall's 10 x 10 moved out 1: V = 950, the 8 faces of the stepped block",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#46418"
+    ],
+    "volume_mm3": 950.0,
+    "what": "Offset Face moves the wall x = 0 of an imported 10 mm block out 1 mm; its upright edge at x = y = 10 bows 0.045 off the side x = 10, in the plane of the back, and a step was cut off its top at x = 10 (x from 7, z from 5) before, which ends the edge at its middle, 0.045 from the step's corner"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 18,
+      "faces": 8,
+      "vertices": 12
+    }
+  },
+  "records": "46418-offset-face-wall-beside-a-step-cut-through-a-kept-bowed-edge.bodies.json.gz",
+  "result": [
+    {
+      "body": "A",
+      "made": "b15"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 610.075,
+      "body_count": 1,
+      "edges": 18,
+      "faces": 8,
+      "vertices": 12,
+      "volume_mm3": 949.9999999999997
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#46418"
+  ],
+  "traced_ops": [
+    "extrude",
+    "boolean_tagged",
+    "tagged",
+    "merge_faces_keeping_edges",
+    "tagged",
+    "offset_faces"
+  ],
+  "ungraded": [],
+  "what": "Offset Face moves the wall x = 0 of an imported 10 mm block out 1 mm; its upright edge at x = y = 10 bows 0.045 off the side x = 10, in the plane of the back, and a step was cut off its top at x = 10 (x from 7, z from 5) before, which ends the edge at its middle, 0.045 from the step's corner",
+  "why_not": []
+}

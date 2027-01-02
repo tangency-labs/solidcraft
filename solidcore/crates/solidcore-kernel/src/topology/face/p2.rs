@@ -3337,6 +3337,10 @@ pub struct FaceCurves {
     /// (not upstream) The edge of each curve of `curves_3d`, in the same order (filled
     /// only when 3D curves are asked for).
     pub edges: Vec<EdgeId>,
+    /// (not upstream) The edge use each curve of the loops stands for, in their order (the
+    /// order of `uv_curves`, and of `curves_3d` where that is asked for alone); `None` for a
+    /// gap-filling UV line.
+    pub uses: Vec<Option<EdgeuseId>>,
 }
 
 /// `CreateCurvesFromFace`: copies of the face's loop curves (3D and/or UV) of the face
@@ -3437,6 +3441,7 @@ pub fn create_curves_from_face(
                     out.filled_gaps.push(list.len());
                     list.push(Curve::from(line));
                 }
+                out.uses.push(None);
                 out.curve_orients.push(OrientType::Same);
                 if let Some(n) = out.curve_loops.last_mut() {
                     *n += 1;
@@ -3448,6 +3453,7 @@ pub fn create_curves_from_face(
 
             // put this curve's orientation into output
             out.curve_orients.push(eu1::orientation(b, eu)?);
+            out.uses.push(Some(eu));
 
             // when saving UVCurves
             if want_uv {
