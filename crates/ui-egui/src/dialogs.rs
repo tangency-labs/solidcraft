@@ -10808,9 +10808,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel, held);
     if ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;
-        if let Kind::EndPlate(k) = &mut d.kind {
-            crate::end_plate_canvas::split_starts(k, app.session.doc.next_id);
-        }
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
         let nothing_to_run = crate::dialogs_move::nothing_to_run(app, &d);
         // Saved picks that no longer exist are not dropped unasked (#26245, #37850).
@@ -11058,7 +11055,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
     let split = match &mut d.kind {
         Kind::EndPlate(k) => {
             let waits = app.applying.is_some() || crate::dialog_window::ok_waits(&app.dialog_window);
-            crate::end_plate_canvas::split_due(k, applied, waits)
+            crate::end_plate_canvas::split_due(k, applied, waits, &app.session.doc)
         }
         _ => None,
     };
