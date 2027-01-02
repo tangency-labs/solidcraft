@@ -167,6 +167,66 @@ fn revolved_sphere_shell_without_openings_leaves_a_closed_hollow_sphere() {
     assert!((body["volume_mm3"].as_f64().unwrap() - want).abs() < 1e-6 * want, "{body}");
 }
 
+// Refs #40836: a chamfer and the flat face beside it both picked as openings, with a wall as wide as the chamfer. The
+// inset of the wall behind the chamfer then runs exactly through the edge the two openings share, and the shell was
+// refused; a wall 0.001 mm thinner built. With a wall of 3 mm or more the 3 mm chamfer bounds no part of the cavity.
+fn chamfered_box(edges: serde_json::Value, open: serde_json::Value, wall: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 30}));
+    run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 3}));
+    run(&mut s, "solid.shell", json!({"faces": open, "thickness": wall, "tangent_chain": false}));
+    s
+}
+
+/// One chamfer along 40 mm takes 40 · 3² / 2 = 180 mm³ off the box, and the cavity is a box open at the top.
+#[test]
+fn a_wall_as_wide_as_a_chamfer_opened_with_the_top_builds() {
+    for wall in [2.999_f64, 3.0, 3.001, 4.0] {
+        let cavity = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (30.0 - wall);
+        // under 3 mm the chamfer still cuts a strip as wide as the difference off the cavity
+        let left = (3.0 - wall).max(0.0);
+        let cut = (40.0 - 2.0 * wall) * left * left / 2.0;
+        check(&chamfered_box(json!([[60, 20, 30]]), json!([[58.5, 20, 28.5], [30, 20, 30]]), wall), 72_000.0 - 180.0 - (cavity - cut));
+    }
+}
+
+/// The four chamfers round the top and the top itself: over the last 3 mm the section is (60 − 2s) · (40 − 2s), so the
+/// solid is 64800 + 6336 mm³. All four strips end on the opening's edge at once, with a corner between each two.
+#[test]
+fn a_wall_as_wide_as_four_chamfers_opened_with_the_top_builds() {
+    let edges = json!([[60, 20, 30], [0, 20, 30], [30, 0, 30], [30, 40, 30]]);
+    let open = json!([[58.5, 20, 28.5], [1.5, 20, 28.5], [30, 1.5, 28.5], [30, 38.5, 28.5], [30, 20, 30]]);
+    check(&chamfered_box(edges, open, 3.0), 71_136.0 - 54.0 * 34.0 * 27.0);
+}
+
+/// The three chamfers of one corner, opened with the top. `main` builds these walls, and so must the rule for a wall as wide
+/// as the chamfer: applied to every wider wall, it refused all three. The chamfers bound no part of the cavity.
+#[test]
+fn a_corner_of_three_chamfers_opened_with_the_top_keeps_the_walls_that_build() {
+    // the chamfers take 4.5 mm² along 40, 60 and 30 mm off the box, 585 mm³; at the corner they overlap in 20.25 of them
+    let edges = json!([[60, 20, 30], [30, 0, 30], [60, 0, 15]]);
+    let open = json!([[58.5, 20, 28.5], [30, 1.5, 28.5], [58.5, 1.5, 15], [30, 20, 30]]);
+    for wall in [3.05_f64, 3.5, 5.0] {
+        let cavity = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (30.0 - wall);
+        check(&chamfered_box(edges.clone(), open.clone(), wall), 71_435.25 - cavity);
+    }
+}
+
+/// The same round the end of a cylinder of 20 mm radius, where the chamfer is a cone: a frustum of
+/// π (20² + 20 · 17 + 17²) mm³ ends the solid, and the cavity is a cylinder. Walls thicker than the chamfer were refused
+/// here as well.
+#[test]
+fn a_wall_as_wide_as_a_cylinders_chamfer_opened_with_its_end_builds() {
+    for wall in [3.0_f64, 3.5, 5.0] {
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 30}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[20, 0, 30]], "distance": 3}));
+        run(&mut s, "solid.shell", json!({"faces": [[18.5, 0, 28.5], [0, 0, 30]], "thickness": wall, "tangent_chain": false}));
+        let solid = 400.0 * 27.0 + 400.0 + 340.0 + 289.0;
+        check(&s, std::f64::consts::PI * (solid - (20.0 - wall) * (20.0 - wall) * (30.0 - wall)));
+    }
+}
+
 /// #42230: walls to the outside and to both sides beside an opening. Opening a face takes away that
 /// face's own wall and nothing else: every closed face keeps its whole wall, so the opened face is
 /// covered one wall high at an inner corner. Each volume is the part grown by the wall outside, less

@@ -31929,6 +31929,81 @@ fn a_capsule_whose_rim_seams_split_in_three_keeps_the_dome_up_to_the_inner_wall(
     }
 }
 
+/// solidcraft#40836: a 60 x 40 x 30 block with 3 mm chamfers on one or both 40 mm edges of its
+/// top, and a cylinder (radius 20, 30 high) with one round its top, shelled open at the top and
+/// the chamfers. The inset of the wall behind a chamfer runs through the chamfer's edge with
+/// the top at a wall of 3, and past it at a thicker one. Such a shell was refused: at 3 on the
+/// block, from 3 up on the cylinder. The volumes are worked out by hand: under 3 mm the
+/// chamfer still cuts a strip as wide as the difference off the cavity.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_chamfer_no_wider_than_the_wall_opened_with_the_face_beside_it_bounds_no_cavity() {
+    use crate::sweep::{extrude, revolve, Curve, DraftCorner};
+    all_fixes();
+    let lines = |at: &[[f64; 3]]| -> Vec<Curve> {
+        at.iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(a, b)| Curve::Line { start: *a, end: *b })
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    let mut run = |what: String, b: &Body, open: &[[f64; 3]], t: f64, want: f64| {
+        let o = order(b);
+        let faces: Vec<_> = open.iter().map(|&p| through(b, &o, p)).collect();
+        match shell(b, &o, &faces, -t) {
+            Ok(()) if rel(volume(b), want) < 1e-9 => {
+                let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+                if failures != 0 {
+                    wrong.push(format!("{what} at {t}: {failures} failures"));
+                }
+            }
+            Ok(()) => wrong.push(format!("{what} at {t}: {} for {want}", volume(b))),
+            Err(e) => wrong.push(format!("{what} at {t}: {e:?}")),
+        }
+    };
+    for t in [2.999, 3.0, 3.001, 3.5, 5.0] {
+        let strip = (3.0_f64 - t).max(0.0).powi(2) / 2.0;
+        for both in [false, true] {
+            let mut at = vec![[0.0, 0.0, 0.0], [60.0, 0.0, 0.0], [60.0, 0.0, 27.0]];
+            at.push([57.0, 0.0, 30.0]);
+            let mut open = vec![[30.0, 20.0, 30.0], [58.5, 20.0, 28.5]];
+            if both {
+                at.extend([[3.0, 0.0, 30.0], [0.0, 0.0, 27.0]]);
+                open.push([1.5, 20.0, 28.5]);
+            } else {
+                at.push([0.0, 0.0, 30.0]);
+            }
+            let n = if both { 2.0 } else { 1.0 };
+            let up = [0.0, 1.0, 0.0];
+            let b = extrude(&lines(&at), up, 40.0, 0.0, DraftCorner::Curvature, true).unwrap();
+            let cavity = (40.0 - 2.0 * t) * ((60.0 - 2.0 * t) * (30.0 - t) - n * strip);
+            let want = 40.0 * (1800.0 - n * 4.5) - cavity;
+            run(format!("{n} chamfers"), &b, &open, t, want);
+        }
+        let at = [
+            [0.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [20.0, 0.0, 27.0],
+            [17.0, 0.0, 30.0],
+            [0.0, 0.0, 30.0],
+        ];
+        let b = revolve(&lines(&at), [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        // the frustum the chamfer leaves, and the ring it cuts off the cavity below 3 mm
+        let (r, c) = (20.0 - t, (3.0_f64 - t).max(0.0));
+        let ring = strip * 2.0 * (r - c / 3.0);
+        let cavity = r * r * (30.0 - t) - ring;
+        let want = PI * (400.0 * 27.0 + 400.0 + 340.0 + 289.0 - cavity);
+        run(
+            "cylinder".into(),
+            &b,
+            &[[5.0, 5.0, 30.0], [18.5, 0.0, 28.5]],
+            t,
+            want,
+        );
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// solidcraft#37821: a plate `height` high and `2 w` wide that narrows from x = `x0` to `2 f`
 /// wide at x = `x1`, and runs on to x = `x2`, shelled with one slanted side open. The flat past
 /// the opening is `L = x2 - x1` long, and the taper leaves x by `m = (x1 - x0) / (w - f)` for

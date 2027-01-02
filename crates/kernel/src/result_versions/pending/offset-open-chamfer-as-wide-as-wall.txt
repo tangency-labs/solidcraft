@@ -1,0 +1,1 @@
+offset: a chamfer opened together with the face beside it builds with a wall as wide as the chamfer, and round an axis with a wider one too, where the shell was refused (#40836)
