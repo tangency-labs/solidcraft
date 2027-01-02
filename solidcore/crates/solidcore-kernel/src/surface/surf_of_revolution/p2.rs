@@ -170,6 +170,42 @@ fn generatrix_side_between_crossings<O>(
     x_axis: crate::geom::vector3d::Vec3,
     tol: f64,
 ) -> Result<Option<Extent1d>> {
+    let Some(bounds) = stretch_bounds(k, curve, domain, crossings, tol)? else {
+        return Ok(None);
+    };
+    let mut kept = None;
+    for (&lo, &hi) in bounds.iter().zip(bounds.iter().skip(1)) {
+        let middle = curve.evaluate_point(k, 0.5 * (lo + hi))?;
+        if (middle - origin).dot(x_axis) > 0.0 {
+            if kept.is_some() {
+                return Ok(None);
+            }
+            kept = Some((lo, hi));
+        }
+    }
+    let Some((min, max)) = kept else {
+        return Ok(None);
+    };
+    let mut stretch = *domain;
+    stretch.set_min_max(min, max)?;
+    Ok(Some(stretch))
+}
+
+/// The bounds of the stretches the crossings `crossings` of the axis cut the offset generator
+/// `curve` over `domain` into, as [`generatrix_side_between_crossings`] reads them: the
+/// domain's ends and the crossings inside it, sorted, but for those within `tol` of an end of
+/// the curve. `None` where nothing is cut: no crossing inside, or one that runs along the axis.
+///
+/// # Errors
+///
+/// Those of the curve's evaluations and of the solutions' parameters.
+fn stretch_bounds<O>(
+    k: &Kernel,
+    curve: &Curve,
+    domain: &Extent1d,
+    crossings: &[Solution<O>],
+    tol: f64,
+) -> Result<Option<Vec<f64>>> {
     let ends = [
         curve.evaluate_point(k, domain.min())?,
         curve.evaluate_point(k, domain.max())?,
@@ -197,22 +233,116 @@ fn generatrix_side_between_crossings<O>(
     let mut bounds = vec![domain.min()];
     bounds.extend(cuts);
     bounds.push(domain.max());
-    let mut kept = None;
-    for (&lo, &hi) in bounds.iter().zip(bounds.iter().skip(1)) {
-        let middle = curve.evaluate_point(k, 0.5 * (lo + hi))?;
-        if (middle - origin).dot(x_axis) > 0.0 {
-            if kept.is_some() {
-                return Ok(None);
-            }
-            kept = Some((lo, hi));
+    Ok(Some(bounds))
+}
+
+/// Not upstream (#42739): the parameter of `curve`'s point nearest `point` (its natural, NURBS
+/// parameter, the one [`Curve::evaluate_point`] takes), and its distance: the nearest of
+/// [`NEAREST_SAMPLES`] points spread evenly over its natural interval, then
+/// [`NARROWING_STEPS`] steps of a golden-section search of the distance over the samples'
+/// interval on either side of it. Its use, a point at the offset distance from the curve (an
+/// offset generator's end of a stretch), has one nearest point, near which the distance has its
+/// one minimum; the caller checks the distance found is the offset distance.
+///
+/// # Errors
+///
+/// Those of the curve's evaluations.
+fn nearest_parameter(k: &Kernel, curve: &Curve, point: Point3) -> Result<(f64, f64)> {
+    let ivl = curve.natural_interval();
+    let (t0, t1) = (ivl.min(), ivl.max());
+    let span = t1 - t0;
+    let at = |i: usize| t0 + span * i as f64 / NEAREST_SAMPLES as f64;
+    let mut best = (0, f64::INFINITY);
+    for i in 0..=NEAREST_SAMPLES {
+        let d = curve.evaluate_point(k, at(i))?.distance(point);
+        if d < best.1 {
+            best = (i, d);
         }
     }
-    let Some((min, max)) = kept else {
-        return Ok(None);
+    let (mut a, mut b) = (
+        at(best.0.saturating_sub(1)),
+        at((best.0 + 1).min(NEAREST_SAMPLES)),
+    );
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = b - ratio * (b - a);
+    let mut d = a + ratio * (b - a);
+    let mut fc = curve.evaluate_point(k, c)?.distance(point);
+    let mut fd = curve.evaluate_point(k, d)?.distance(point);
+    for _ in 0..NARROWING_STEPS {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - ratio * (b - a);
+            fc = curve.evaluate_point(k, c)?.distance(point);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + ratio * (b - a);
+            fd = curve.evaluate_point(k, d)?.distance(point);
+        }
+    }
+    Ok(if fc < fd { (c, fc) } else { (d, fd) })
+}
+
+/// Not upstream (#42739): the stretch of the generator between the parameters of `ends` (each
+/// a parameter and its distance from an end of a stretch of the offset, [`nearest_parameter`]).
+/// An end of the offset lies at the offset `distance` from its point of the generator, within
+/// `slack`; a nearest point at any other distance is not that point (the search found another
+/// stretch of the generator, nearer or farther), and the stretch is then the generator's `whole`
+/// interval, so that a caller refuses every face of the surface rather than miss one.
+fn stretch_on_generator(
+    whole: Extent1d,
+    [(a, da), (b, db)]: [(f64, f64); 2],
+    distance: f64,
+    slack: f64,
+) -> Extent1d {
+    if (da - distance).abs() <= slack && (db - distance).abs() <= slack {
+        Extent1d::from_min_max(a.min(b), a.max(b))
+    } else {
+        whole
+    }
+}
+
+/// The samples [`nearest_parameter`] starts from.
+const NEAREST_SAMPLES: usize = 64;
+
+/// The golden-section steps of [`nearest_parameter`]: each shortens the bracket to 0.618 of its
+/// length, so 40 take the two sample intervals it starts from (1/32 of the curve's interval) to
+/// 4e-9 of them, and a distance at its least changes with the square of a step off it. A fixed
+/// count ends however large the parameters are, where rounding can keep the bracket from
+/// shrinking below a set fraction of the interval (as cad-geom's rolling circle narrows its
+/// bracket).
+const NARROWING_STEPS: usize = 40;
+
+/// Not upstream (#42739): the stretches between the crossings of the offset generator `curve`
+/// over `domain` (as [`stretch_bounds`] cuts it) that lie on the far side of the axis from the
+/// generatrix, read at their middles along `x_axis` from `origin`; empty where nothing is cut.
+///
+/// # Errors
+///
+/// Those of the curve's evaluations and of the solutions' parameters.
+fn stretches_past_axis<O>(
+    k: &Kernel,
+    curve: &Curve,
+    domain: &Extent1d,
+    crossings: &[Solution<O>],
+    origin: Point3,
+    x_axis: crate::geom::vector3d::Vec3,
+    tol: f64,
+) -> Result<Vec<(f64, f64)>> {
+    let Some(bounds) = stretch_bounds(k, curve, domain, crossings, tol)? else {
+        return Ok(Vec::new());
     };
-    let mut stretch = *domain;
-    stretch.set_min_max(min, max)?;
-    Ok(Some(stretch))
+    let mut past = Vec::new();
+    for (&lo, &hi) in bounds.iter().zip(bounds.iter().skip(1)) {
+        let middle = curve.evaluate_point(k, 0.5 * (lo + hi))?;
+        if (middle - origin).dot(x_axis) < 0.0 {
+            past.push((lo, hi));
+        }
+    }
+    Ok(past)
 }
 
 impl SurfOfRevolution {
@@ -878,6 +1008,13 @@ impl SurfOfRevolution {
     /// non-degenerate sweep circle of the surface. The offset surface has the STEP
     /// domain of this one with the offset generator's STEP interval.
     ///
+    /// Not upstream (#42739): where the offset generator crosses the axis twice or more and
+    /// no stretch between the crossings, or two or more, lie on the generatrix's side, nothing
+    /// is cut and the whole offset is returned, with the stretches past the axis (a negative
+    /// radius) in it. [`Self::offset_past_axis`] gives those stretches; a caller that builds a
+    /// face on this surface refuses a face whose own stretch of the generator reaches one (the
+    /// offset executive's face offset and solidcore-ops' in-memory face offset do).
+    ///
     /// Right only for a generator in the frame's x-z plane ([`Self::planar_generator`]): the
     /// surface's normal lies in the plane through the axis and the point.
     /// [`Surface::create_offset_surface`](crate::surface::surface::Surface::create_offset_surface)
@@ -921,6 +1058,241 @@ impl SurfOfRevolution {
             }
         }
 
+        let (off_curve, _) = self.offset_generator(k, signed_offset_distance, approx_tol_3d)?;
+
+        // The offset surface's V interval is the offset curve's STEP interval.
+        let mut offset_surf_domain = self.anal_uv_domain;
+        offset_surf_domain.set_v_interval(&gen_step_interval(&off_curve)?);
+
+        // create the new offset surface of revolution
+        let mut off_surf = Self::new(
+            k,
+            off_curve,
+            self.position.origin(),
+            self.position.x_axis(),
+            self.position.y_axis(),
+            offset_surf_domain,
+            self.swap_uv,
+        )?;
+
+        // rebuild the underlying Nurb Surface - with current parameterization
+        off_surf.make_nurb_with_sweep_params(k, sweep_curve.as_ref())?;
+        Ok(off_surf)
+    }
+
+    /// Not upstream (#42739): the stretches of this surface's generator, in its own (STEP)
+    /// parameters, whose offset by `signed_offset_distance` within `approx_tol_3d`
+    /// [`Self::create_offset_surface`] keeps on the far side of the axis, at a negative radius.
+    /// Empty where it cuts the offset at the axis or the offset does not cross it. Where the
+    /// offset crosses more than once and no stretch between the crossings, or two or more, lie
+    /// on the generatrix's side, nothing is cut and the stretches on the other side are kept:
+    /// one surface of revolution cannot hold two stretches apart. A face of this surface whose
+    /// own stretch of the generator reaches one of these has an offset that passes through
+    /// the axis, which the caller refuses. Each stretch's ends are the generator's points
+    /// nearest the offset's ends of it ([`nearest_parameter`], in its natural parameters),
+    /// converted to its STEP parameters ([`Curve::convert_t_from_nurbs_to_step`]: an ellipse's
+    /// angle, a line's mapped domain); where either nearest point is not at the offset distance
+    /// (within a thousandth of it and ten times `approx_tol_3d`), the stretch is the generator's
+    /// whole STEP interval.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::create_offset_surface`]'s generator offset and crossings, and of the
+    /// inversion onto the generator.
+    pub fn offset_past_axis(
+        &self,
+        k: &Kernel,
+        signed_offset_distance: f64,
+        approx_tol_3d: f64,
+    ) -> Result<Vec<Extent1d>> {
+        let (off_curve, past) = self.offset_generator(k, signed_offset_distance, approx_tol_3d)?;
+        let gen = self.gen()?;
+        let whole = gen_step_interval(gen)?;
+        let distance = signed_offset_distance.abs();
+        let slack = 1e-3 * distance + 10.0 * approx_tol_3d;
+        // the generator's point nearest an end of the offset's stretch, in STEP parameters
+        let end = |t: f64| -> Result<(f64, f64)> {
+            let (at, off) = nearest_parameter(k, gen, off_curve.evaluate_point(k, t)?)?;
+            Ok((gen.convert_t_from_nurbs_to_step(k, at)?, off))
+        };
+        let mut stretches = Vec::new();
+        for (lo, hi) in past {
+            stretches.push(stretch_on_generator(
+                whole,
+                [end(lo)?, end(hi)?],
+                distance,
+                slack,
+            ));
+        }
+        Ok(stretches)
+    }
+
+    /// Not upstream (#42739): the direction from the axis, in the generator's half plane, in which
+    /// this surface's generator lies: the frame's x axis, or its opposite for a generator behind
+    /// the axis ([`generator_side`], read from the generator's control points), as
+    /// [`Self::offset_generator`] reads it.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR_NULL_POINTER` without generator; those [`generator_side`] passes on.
+    pub fn generatrix_direction(&self, k: &Kernel) -> Result<crate::geom::vector3d::Vec3> {
+        let gen = self.gen()?;
+        let facing = generator_side(k, gen, self.position.origin(), self.position.x_axis())?;
+        Ok(self.position.x_axis() * facing)
+    }
+
+    /// Not upstream (#42739): whether this surface's generator may be read against the sides of
+    /// the axis of `source` ([`Self::generator_behind_axis`] with `source`'s
+    /// [`Self::generatrix_direction`]): the two sweep their generators about the same axis from
+    /// the same half plane. A surface of revolution is its generator turned about its axis by
+    /// the angles of its domain ([`Self::make_nurb_with_sweep_params`]), so where the axes are
+    /// one line pointing the same way, both generators lie on their frames' X/Z planes
+    /// ([`Self::planar_generator`], the constructor's own test) and the frames' X axes are one
+    /// direction, both generators turned by the same angle lie in the same half plane, and a
+    /// side of the axis read on one is that side on the other. Judged within `approx_tol_3d` at
+    /// the size of the generators (as far from the axis's origin as their ends and middles): the
+    /// axes by
+    /// [`Axis2Placement::are_coaxial`](crate::geom::axis2_placement::Axis2Placement::are_coaxial),
+    /// the directions by the points that far along them. [`Self::create_offset_surface`] keeps
+    /// `source`'s frame, so its surface passes; a surface recognised from a B-spline takes its
+    /// frame from its first circle and its generator from the B-spline's first iso curve, which
+    /// need not keep it.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR_NULL_POINTER` without a generator; those of the generators' evaluations.
+    pub fn sweeps_as(&self, k: &Kernel, source: &Self, approx_tol_3d: f64) -> Result<bool> {
+        if !(self.planar_generator && source.planar_generator) {
+            return Ok(false);
+        }
+        let origin = source.position.origin();
+        let mut size = 0.0_f64;
+        for gen in [self.gen()?, source.gen()?] {
+            let ivl = gen.natural_interval();
+            for t in [ivl.min(), 0.5 * (ivl.min() + ivl.max()), ivl.max()] {
+                size = size.max((gen.evaluate_point(k, t)? - origin).length());
+            }
+        }
+        let tol = crate::geom::tol::tol3d(approx_tol_3d);
+        let size = size.max(tol);
+        let along = |a: crate::geom::vector3d::Vec3, b: crate::geom::vector3d::Vec3| {
+            ((a - b) * size).length() <= tol
+        };
+        Ok(self
+            .position
+            .are_coaxial(&source.position, approx_tol_3d, size)
+            && along(self.position.z_axis(), source.position.z_axis())
+            && along(self.position.x_axis(), source.position.x_axis()))
+    }
+
+    /// Not upstream (#42739): the stretches of this surface's own generator, in its STEP
+    /// parameters (the surface's STEP V), that lie behind the axis from `toward`: of the
+    /// stretches between the generator's crossings of the axis within `approx_tol_3d` (found as
+    /// [`Self::offset_generator`] finds them), those whose middle lies on the far side. Read on a
+    /// surface [`Self::create_offset_surface`] made, with `toward` the
+    /// [`Self::generatrix_direction`] of the surface it offsets, these are the stretches its
+    /// offset generator keeps past the axis, read on the generator the offset surface carries
+    /// rather than on a second offset of the source. Where the generator crosses the axis nowhere
+    /// inside it (only at its ends, as an offset cut at the axis or a pole, or not at all), it
+    /// lies on one side: its whole interval where that is behind, read at its middle, else
+    /// nothing. Empty where it runs along the axis.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR_NULL_POINTER` without generator; those of the crossings, the generator's
+    /// evaluations and the parameter conversion.
+    pub fn generator_behind_axis(
+        &self,
+        k: &Kernel,
+        toward: crate::geom::vector3d::Vec3,
+        approx_tol_3d: f64,
+    ) -> Result<Vec<Extent1d>> {
+        let gen = self.gen()?;
+        let domain = gen.natural_interval();
+        let Some(crossings) = self.axis_crossings(k, gen, &domain, approx_tol_3d)? else {
+            return Ok(Vec::new());
+        };
+        let crossings = crossings.as_slice();
+        let origin = self.position.origin();
+        let past = if stretch_bounds(k, gen, &domain, crossings, approx_tol_3d)?.is_some() {
+            stretches_past_axis(k, gen, &domain, crossings, origin, toward, approx_tol_3d)?
+        } else if crossings
+            .iter()
+            .any(|c| c.solution_type == SolutionType::RangeOfValues)
+        {
+            Vec::new()
+        } else {
+            // crossed nowhere inside: on one side, read at the middle
+            let middle = gen.evaluate_point(k, 0.5 * (domain.min() + domain.max()))?;
+            if (middle - origin).dot(toward) < 0.0 {
+                vec![(domain.min(), domain.max())]
+            } else {
+                Vec::new()
+            }
+        };
+        let mut stretches = Vec::new();
+        for (lo, hi) in past {
+            let (a, b) = (
+                gen.convert_t_from_nurbs_to_step(k, lo)?,
+                gen.convert_t_from_nurbs_to_step(k, hi)?,
+            );
+            stretches.push(Extent1d::from_min_max(a.min(b), a.max(b)));
+        }
+        Ok(stretches)
+    }
+
+    /// Not upstream (#42739): the stretch of this surface's generator, in its STEP parameters,
+    /// whose offset is `stretch` (STEP parameters) of the generator of `offset`, a surface
+    /// [`Self::create_offset_surface`] made of this one by `distance` within `approx_tol_3d`:
+    /// between the generator's points nearest the ends of `stretch` ([`nearest_parameter`]), or
+    /// the generator's whole STEP interval where either nearest point is not at the offset
+    /// distance ([`stretch_on_generator`], with [`Self::offset_past_axis`]'s slack). It names
+    /// where a refusal's point lies; it decides nothing.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR_NULL_POINTER` without generator; those of the parameter conversions, the
+    /// evaluations and the inversion onto the generator.
+    pub fn stretch_under_offset(
+        &self,
+        k: &Kernel,
+        offset: &Self,
+        stretch: Extent1d,
+        distance: f64,
+        approx_tol_3d: f64,
+    ) -> Result<Extent1d> {
+        let gen = self.gen()?;
+        let off = offset.gen()?;
+        let whole = gen_step_interval(gen)?;
+        let distance = distance.abs();
+        let slack = 1e-3 * distance + 10.0 * approx_tol_3d;
+        let end = |step: f64| -> Result<(f64, f64)> {
+            let t = off.convert_t_from_step_to_nurbs(k, step)?;
+            let (at, gap) = nearest_parameter(k, gen, off.evaluate_point(k, t)?)?;
+            Ok((gen.convert_t_from_nurbs_to_step(k, at)?, gap))
+        };
+        Ok(stretch_on_generator(
+            whole,
+            [end(stretch.min())?, end(stretch.max())?],
+            distance,
+            slack,
+        ))
+    }
+
+    /// [`Self::create_offset_surface`]'s offset generator, trimmed where it cuts at the axis,
+    /// with the stretches of it (its own parameters) kept on the far side of the axis
+    /// ([`Self::offset_past_axis`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::create_offset_surface`] before the sweep.
+    fn offset_generator(
+        &self,
+        k: &Kernel,
+        signed_offset_distance: f64,
+        approx_tol_3d: f64,
+    ) -> Result<(Curve, Vec<(f64, f64)>)> {
+        let mut past = Vec::new();
         // Offset the genCurve.
 
         // Get the offset normal vector.
@@ -968,47 +1340,10 @@ impl SurfOfRevolution {
         base.remove_extra_knots(approx_tol_3d / 10.0)?;
 
         // Trim the offset curve with the axis of rev to avoid self intersecting results
-        let z_axis = self.position.z_axis();
         let mut domain = off_curve.natural_interval();
-        let boxes = ignored(off_curve.calculate_bounding_box(
-            k,
-            &domain,
-            BoundingBoxRequest {
-                normal: true,
-                ..BoundingBoxRequest::default()
-            },
-            true,
-        ))?;
-        let bbox = boxes.and_then(|b| b.normal).unwrap_or_default();
-        let height = bbox.max_dimension() * 1.5; // multiply max dimension by some factor to be sure
         let origin = self.position.origin();
-        // Not upstream (WR-343, tangency-labs/solidcore#973): the axis segment spans the
-        // offset curve's whole extent along the axis, on both sides of the frame's origin
-        // (upstream's runs from the origin along +z only and misses an offset crossing the
-        // axis below it), and the part kept is the one on the generatrix's side (positive
-        // radius).
-        let (mut axial_min, mut axial_max) = (BIG_DOUBLE, -BIG_DOUBLE);
-        for corner in bbox.corners() {
-            let axial = (corner - origin).dot(z_axis);
-            axial_min = axial_min.min(axial);
-            axial_max = axial_max.max(axial);
-        }
-        let axis_start = origin + (axial_min - height) * z_axis;
-        let axis_end = origin + (axial_max + height) * z_axis;
-        let axis_line = Curve::from(Line::create_line_segment(3, axis_start, axis_end, None)?);
-        let axis_ivl = axis_line.natural_interval();
-        let opts = CurveIntersectOptions {
-            handles: [Some(CurveHandle(domain)), Some(CurveHandle(axis_ivl))],
-            ..CurveIntersectOptions::default()
-        };
-        let solutions = ignored(off_curve.global_curve_intersect::<CurveHandle>(
-            k,
-            &domain,
-            &axis_line,
-            &axis_ivl,
-            approx_tol_3d,
-            &opts,
-        ))?;
+        let solutions = self.axis_crossings(k, &off_curve, &domain, approx_tol_3d)?;
+        // (WR-343) the part kept is the one on the generatrix's side (positive radius)
         if let Some(sols) = solutions {
             if sols.len() == 1 {
                 // if intersection is at endpoint, do not bother trimming
@@ -1047,27 +1382,77 @@ impl SurfOfRevolution {
                 // pole end and crosses it once more before the other; it is cut there too
                 domain = kept;
                 ignore_status(off_curve.trim(k, &mut domain, TrimMode::Notify))?;
+            } else {
+                // (not upstream, #42739) nothing is cut: no stretch, or two or more, lies
+                // on the generatrix's side; the stretches on the other side stay
+                past = stretches_past_axis(
+                    k,
+                    &off_curve,
+                    &domain,
+                    sols.as_slice(),
+                    origin,
+                    x_axis,
+                    approx_tol_3d,
+                )?;
             }
         }
 
-        // The offset surface's V interval is the offset curve's STEP interval.
-        let mut offset_surf_domain = self.anal_uv_domain;
-        offset_surf_domain.set_v_interval(&gen_step_interval(&off_curve)?);
+        Ok((off_curve, past))
+    }
 
-        // create the new offset surface of revolution
-        let mut off_surf = Self::new(
+    /// The crossings of `curve` over `domain` with this surface's axis, within `approx_tol_3d`
+    /// ([`Self::offset_generator`]'s, read out of it for [`Self::generator_behind_axis`]): the
+    /// axis segment spans the curve's whole extent along the axis, on both sides of the frame's
+    /// origin; `None` where the intersection passes nothing on.
+    ///
+    /// # Errors
+    ///
+    /// Those of the curve's bounding box, the axis segment and the intersection.
+    fn axis_crossings(
+        &self,
+        k: &Kernel,
+        curve: &Curve,
+        domain: &Extent1d,
+        approx_tol_3d: f64,
+    ) -> Result<Option<crate::geom::solution_array::SolutionArray<CurveHandle>>> {
+        let z_axis = self.position.z_axis();
+        let boxes = ignored(curve.calculate_bounding_box(
             k,
-            off_curve,
-            self.position.origin(),
-            self.position.x_axis(),
-            self.position.y_axis(),
-            offset_surf_domain,
-            self.swap_uv,
-        )?;
-
-        // rebuild the underlying Nurb Surface - with current parameterization
-        off_surf.make_nurb_with_sweep_params(k, sweep_curve.as_ref())?;
-        Ok(off_surf)
+            domain,
+            BoundingBoxRequest {
+                normal: true,
+                ..BoundingBoxRequest::default()
+            },
+            true,
+        ))?;
+        let bbox = boxes.and_then(|b| b.normal).unwrap_or_default();
+        let height = bbox.max_dimension() * 1.5; // multiply max dimension by some factor to be sure
+        let origin = self.position.origin();
+        // Not upstream (WR-343, tangency-labs/solidcore#973): the axis segment spans the
+        // curve's whole extent along the axis, on both sides of the frame's origin (upstream's
+        // runs from the origin along +z only and misses an offset crossing the axis below it).
+        let (mut axial_min, mut axial_max) = (BIG_DOUBLE, -BIG_DOUBLE);
+        for corner in bbox.corners() {
+            let axial = (corner - origin).dot(z_axis);
+            axial_min = axial_min.min(axial);
+            axial_max = axial_max.max(axial);
+        }
+        let axis_start = origin + (axial_min - height) * z_axis;
+        let axis_end = origin + (axial_max + height) * z_axis;
+        let axis_line = Curve::from(Line::create_line_segment(3, axis_start, axis_end, None)?);
+        let axis_ivl = axis_line.natural_interval();
+        let opts = CurveIntersectOptions {
+            handles: [Some(CurveHandle(*domain)), Some(CurveHandle(axis_ivl))],
+            ..CurveIntersectOptions::default()
+        };
+        ignored(curve.global_curve_intersect::<CurveHandle>(
+            k,
+            domain,
+            &axis_line,
+            &axis_ivl,
+            approx_tol_3d,
+            &opts,
+        ))
     }
 
     // ---- intersections --------------------------------------------------------------
@@ -1525,6 +1910,129 @@ mod tests {
         [ivl.min(), ivl.max()].map(|t| gen.evaluate_point(k, t).unwrap())
     }
 
+    /// #42739: [`SurfOfRevolution::generator_behind_axis`] read towards +x on surfaces about +z
+    /// whose generators, in the x-z plane, are (i) the cubic Bézier (1, 0, 0), (-1, 0, 1),
+    /// (-1, 0, 2), (1, 0, 3), whose x is 1 - 6t(1 - t), crossing the axis at
+    /// t(1 - t) = 1/6, t = (1 ± 1/sqrt(3))/2, behind it between; (ii) the line (-1, 0, 0) to
+    /// (-2, 0, 3), behind it all along, with no crossing: the whole interval; (iii) the line
+    /// (1, 0, 0) to (2, 0, 3), in front all along: nothing; (iv) the line (0, 0, 0) to (2, 0, 3),
+    /// a pole at its start and in front after it: nothing, the end on the axis no crossing.
+    #[test]
+    fn issue_42739_generator_behind_axis_reads_each_side_of_the_axis() {
+        let k = Kernel::default();
+        let surface = |points: &[[f64; 3]]| {
+            let degree = points.len() - 1;
+            let mut knots = vec![0.0; degree + 1];
+            knots.extend(vec![1.0; degree + 1]);
+            let gen = Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(
+                    points
+                        .iter()
+                        .map(|p| CPoint::new(p[0], p[1], p[2], NOW))
+                        .collect(),
+                    degree,
+                    knots,
+                )
+                .unwrap(),
+                3,
+                false,
+            ));
+            let mut s = SurfOfRevolution::new(
+                &k,
+                gen,
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0),
+                false,
+            )
+            .unwrap();
+            s.make_nurb(&k).unwrap();
+            s
+        };
+        let behind = |points: &[[f64; 3]]| -> Vec<(f64, f64)> {
+            surface(points)
+                .generator_behind_axis(&k, Vec3::new(1.0, 0.0, 0.0), 1e-9)
+                .unwrap()
+                .iter()
+                .map(|e| (e.min(), e.max()))
+                .collect()
+        };
+        let root = 0.5 * (1.0 - 1.0 / 3.0_f64.sqrt());
+        let twice = behind(&[
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 1.0],
+            [-1.0, 0.0, 2.0],
+            [1.0, 0.0, 3.0],
+        ]);
+        assert_eq!(twice.len(), 1, "{twice:?}");
+        assert!(
+            (twice[0].0 - root).abs() < 1e-7 && (twice[0].1 - (1.0 - root)).abs() < 1e-7,
+            "{twice:?}"
+        );
+        assert_eq!(
+            behind(&[[-1.0, 0.0, 0.0], [-2.0, 0.0, 3.0]]),
+            vec![(0.0, 1.0)]
+        );
+        assert!(behind(&[[1.0, 0.0, 0.0], [2.0, 0.0, 3.0]]).is_empty());
+        assert!(behind(&[[0.0, 0.0, 0.0], [2.0, 0.0, 3.0]]).is_empty());
+    }
+
+    /// #42739: [`SurfOfRevolution::sweeps_as`]: the offset
+    /// [`SurfOfRevolution::create_offset_surface`] makes of a barrel (the cubic Bézier
+    /// (5, 0, 0), (7, 0, 1), (7, 0, 2), (5, 0, 3) about +z) sweeps as the barrel, and so does
+    /// the barrel itself; the same barrel with its frame turned a quarter about the axis (its
+    /// generator on the y-z plane), about an axis 0.01 off, or about the axis pointing down (its
+    /// frame's y reversed) does not.
+    #[test]
+    fn issue_42739_a_revolution_sweeps_as_another_only_from_its_axis_and_half_plane() {
+        let k = Kernel::default();
+        let barrel = |origin: Vec3, x: Vec3, y: Vec3| {
+            let points: Vec<CPoint> = [5.0, 7.0, 7.0, 5.0]
+                .into_iter()
+                .zip([0.0, 1.0, 2.0, 3.0])
+                .map(|(r, z)| {
+                    let p = origin + x * r + x.cross(y) * z;
+                    CPoint::new(p.x, p.y, p.z, NOW)
+                })
+                .collect();
+            let gen = Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(points, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap(),
+                3,
+                false,
+            ));
+            let mut s = SurfOfRevolution::new(
+                &k,
+                gen,
+                origin,
+                x,
+                y,
+                Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0),
+                false,
+            )
+            .unwrap();
+            s.make_nurb(&k).unwrap();
+            s
+        };
+        let (o, x, y) = (
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let source = barrel(o, x, y);
+        let tol = 1e-6;
+        let offset = source.create_offset_surface(&k, -1.0, tol).unwrap();
+        assert!(offset.sweeps_as(&k, &source, tol).unwrap());
+        assert!(source.sweeps_as(&k, &source, tol).unwrap());
+        let turned = barrel(o, y, x * -1.0);
+        assert!(turned.planar_generator());
+        assert!(!turned.sweeps_as(&k, &source, tol).unwrap());
+        let off_axis = barrel(Vec3::new(0.01, 0.0, 0.0), x, y);
+        assert!(!off_axis.sweeps_as(&k, &source, tol).unwrap());
+        let down = barrel(o, x, y * -1.0);
+        assert!(!down.sweeps_as(&k, &source, tol).unwrap());
+    }
+
     /// tangency-labs/solidcore#973: a surface of revolution about +z through the origin
     /// whose generator (in the x-z plane, from the axis at z = -1 out to (4, 0, -5)) lies
     /// below the frame's origin. Offset to one side, the generator crosses the axis below
@@ -1656,6 +2164,201 @@ mod tests {
                 ends.iter().any(|e| e.distance(w) <= 1e-6),
                 "{w:?} is no end of {ends:?}"
             );
+        }
+        // cut at its one crossing besides the end's: nothing is left past the axis
+        for d in [1.0, -1.0] {
+            assert!(surface.offset_past_axis(&k, d, 1e-6).unwrap().is_empty());
+        }
+    }
+
+    /// solidcraft#42739: an hourglass, the cubic Bézier x = (1, c, c, 1), z = (0, 4/3, 8/3, 4)
+    /// in the x-z plane about +z, with c = (0.0035 - 1/4) / (3/4) so that its neck at t = 1/2
+    /// is 0.0035 from the axis. Offset by 0.1 towards the axis (-0.1: +0.1 moves it away, as
+    /// in the test above), it crosses the axis twice, above and below the neck, and the
+    /// stretch between the crossings lies past the axis with one stretch on the generator's
+    /// side on each end of it. One surface cannot hold those two apart, so nothing is cut,
+    /// and the stretch past the axis is reported: on the generator, between the parameters
+    /// where c(t) - 0.1 z'(t) / |c'(t)| = 0 (the offset's radius), found by bisection on
+    /// [0, 1/2] and [1/2, 1], 0.34791... and 0.65209... (symmetric about 1/2). Offset away
+    /// from the axis it never reaches the axis, and nothing is reported.
+    #[test]
+    fn issue_42739_offset_past_axis_between_two_crossings() {
+        let c = (0.0035 - 0.25) / 0.75;
+        let gen = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(1.0, 0.0, 0.0, NOW),
+                    CPoint::new(c, 0.0, 4.0 / 3.0, NOW),
+                    CPoint::new(c, 0.0, 8.0 / 3.0, NOW),
+                    CPoint::new(1.0, 0.0, 4.0, NOW),
+                ],
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let k = Kernel::default();
+        let mut surface = SurfOfRevolution::new(
+            &k,
+            gen,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0),
+            false,
+        )
+        .unwrap();
+        surface.make_nurb(&k).unwrap();
+        // the offset's radius at t: x(t) - 0.1 z'(t) / |c'(t)|
+        let radius = |t: f64| {
+            let u = 1.0 - t;
+            let x = u * u * u + 3.0 * c * t * u + t * t * t;
+            let dx = 3.0 * (c - 1.0) * (u * u - t * t);
+            let dz = 4.0;
+            x - 0.1 * dz / (dx * dx + dz * dz).sqrt()
+        };
+        let root = |mut out: f64, mut past: f64| {
+            for _ in 0..200 {
+                let mid = 0.5 * (out + past);
+                if radius(mid) > 0.0 {
+                    out = mid;
+                } else {
+                    past = mid;
+                }
+            }
+            0.5 * (out + past)
+        };
+        let want = [root(0.0, 0.5), root(1.0, 0.5)];
+        assert!(radius(0.5) < 0.0 && (want[0] - 0.34791).abs() < 1e-5);
+        assert!(surface.offset_past_axis(&k, 0.1, 1e-6).unwrap().is_empty());
+        let past = surface.offset_past_axis(&k, -0.1, 1e-6).unwrap();
+        assert_eq!(past.len(), 1, "{past:?}");
+        let got = [past[0].min(), past[0].max()];
+        for (g, w) in got.into_iter().zip(want) {
+            assert!((g - w).abs() <= 1e-5, "{got:?} against {want:?}");
+        }
+        // an end whose nearest point of the generator is not at the offset distance gives the
+        // whole generator, so that every face of the surface is refused
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        let ends = |d: f64| [(0.35, 0.1), (0.65, d)];
+        let kept = stretch_on_generator(whole, ends(0.1 + 1e-5), 0.1, 1e-4);
+        assert_eq!([kept.min(), kept.max()], [0.35, 0.65]);
+        for d in [0.05, 0.2] {
+            let kept = stretch_on_generator(whole, ends(d), 0.1, 1e-4);
+            assert_eq!([kept.min(), kept.max()], [0.0, 1.0], "{d}");
+        }
+    }
+
+    /// The hourglass of [`issue_42739_offset_past_axis_between_two_crossings`], its generator's
+    /// knots moved to `[t0, t0 + span]`.
+    fn hourglass(k: &Kernel, t0: f64, span: f64) -> SurfOfRevolution {
+        let c = (0.0035 - 0.25) / 0.75;
+        let gen = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(1.0, 0.0, 0.0, NOW),
+                    CPoint::new(c, 0.0, 4.0 / 3.0, NOW),
+                    CPoint::new(c, 0.0, 8.0 / 3.0, NOW),
+                    CPoint::new(1.0, 0.0, 4.0, NOW),
+                ],
+                3,
+                [[t0; 4], [t0 + span; 4]].concat(),
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let mut surface = SurfOfRevolution::new(
+            k,
+            gen,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, t0, 360.0, t0 + span),
+            false,
+        )
+        .unwrap();
+        surface.make_nurb(k).unwrap();
+        surface
+    }
+
+    /// solidcraft#42739: the stretch past the axis is given in the generator's STEP parameters,
+    /// the parameters a face's stretch of it is read in, also for a generator that is not a
+    /// B-spline. An hourglass whose wall is the half ellipse (1.0035 - cos a, 0, 2 + 2 sin a), a
+    /// in [-90, 90] degrees (the ellipse's STEP parameter), about +z: its neck at a = 0 is 0.0035
+    /// from the axis. Offset by 0.1 towards the axis it crosses the axis twice, and the stretch
+    /// between lies past it, at the angles where 1.0035 - cos a - 0.2 cos a / sqrt(4 cos^2 a +
+    /// sin^2 a) = 0 (the offset's radius), found by bisection: [-a0, a0] degrees. Offset away from
+    /// the axis it never reaches it.
+    #[test]
+    fn issue_42739_offset_past_axis_of_an_ellipse_in_its_step_parameters() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        let k = Kernel::default();
+        let gen = Curve::from(
+            Ellipse::new(
+                &k,
+                Point3::new(1.0035, 0.0, 2.0),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                Extent1d::from_min_max(-90.0, 90.0),
+                1.0,
+                2.0,
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let mut surface = SurfOfRevolution::new(
+            &k,
+            gen,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0),
+            false,
+        )
+        .unwrap();
+        surface.make_nurb(&k).unwrap();
+        let radius = |a: f64| {
+            let (s, c) = crate::math::det::sin_cos(a.to_radians());
+            1.0035 - c - 0.2 * c / (4.0 * c * c + s * s).sqrt()
+        };
+        let (mut past_it, mut out) = (0.0_f64, 90.0_f64);
+        for _ in 0..200 {
+            let mid = 0.5 * (past_it + out);
+            if radius(mid) < 0.0 {
+                past_it = mid;
+            } else {
+                out = mid;
+            }
+        }
+        let a0 = 0.5 * (past_it + out);
+        assert!(radius(0.0) < 0.0 && a0 > 10.0 && a0 < 30.0, "{a0}");
+        assert!(surface.offset_past_axis(&k, 0.1, 1e-6).unwrap().is_empty());
+        let past = surface.offset_past_axis(&k, -0.1, 1e-6).unwrap();
+        assert_eq!(past.len(), 1, "{past:?}");
+        let got = [past[0].min(), past[0].max()];
+        for (g, w) in got.into_iter().zip([-a0, a0]) {
+            assert!((g - w).abs() <= 1e-3, "{got:?} against [{}, {a0}]", -a0);
+        }
+    }
+
+    /// solidcraft#42739: the generator's points nearest the offset's ends are found with large
+    /// parameters: the hourglass with its generator's knots at [1e9, 1e9 + 1], where a step of
+    /// the parameter is 1.2e-7 of the interval. The stretch past the axis is the same fraction of
+    /// the interval as at [0, 1]: [0.34791, 0.65209] within 1e-5.
+    #[test]
+    fn issue_42739_offset_past_axis_with_large_parameters() {
+        let k = Kernel::default();
+        let (t0, span) = (1e9, 1.0);
+        let past = hourglass(&k, t0, span)
+            .offset_past_axis(&k, -0.1, 1e-6)
+            .unwrap();
+        assert_eq!(past.len(), 1, "{past:?}");
+        let got = [(past[0].min() - t0) / span, (past[0].max() - t0) / span];
+        for (g, w) in got.into_iter().zip([0.347_911_15, 0.652_088_85]) {
+            assert!((g - w).abs() <= 1e-5, "{got:?}");
         }
     }
 

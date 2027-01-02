@@ -215,6 +215,14 @@ pub mod ids {
     /// of the edge carries it, and read and removed after the move
     /// (`offset_faces::sheet_shape::FreeEdges`).
     pub const FREE_EDGE: u64 = 146;
+    /// Not upstream (#42739): temporary, on each face of an offset whose source face is a
+    /// surface of revolution, naming its sources (an index into the offset executive's list of
+    /// them), set just before the extended offset's `PiecewiseMerge` with `Behavior::Copy` so the
+    /// pieces a split leaves carry it to the axis check on the merged faces, and removed as soon
+    /// as the merge returns. The merge and the extension before it may change the face's surface
+    /// (a B-spline carried on past the face, recognised again as a revolution): the tag follows
+    /// the face whatever its surface is.
+    pub const OFFSET_REVOLVED_SOURCE: u64 = 148;
     /// `SM_AI_METRIC_BASE`: first of the ids used by metric attributes (150-199).
     pub const METRIC_BASE: u64 = 150;
     /// `SM_AI_MASS_PROPERTIES`.

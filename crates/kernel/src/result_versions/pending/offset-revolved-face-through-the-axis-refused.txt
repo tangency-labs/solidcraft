@@ -1,0 +1,1 @@
+offset: a revolved face whose offset, as the merge trims it, keeps a stretch behind the axis is refused, not built through the axis (#42739)

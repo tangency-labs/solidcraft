@@ -990,3 +990,174 @@ fn a_shell_keeps_a_g2_round_a_joined_box_does_not_hold() {
     let thick = shell(&joined, &open, 1.5).unwrap_err().to_string();
     assert!(!thick.contains("collapses"), "{thick}");
 }
+
+/// #42861's part: the cubic Bezier (8.10296242787002, 0), (a, 13.084311217820886), (a, 29.19404257183763),
+/// (8.10296242787002, 40) with a = -2.1124947085933585 (a neck of radius 0.441369575522486 at z = 20), and, given
+/// `upper`, a second such cubic from z 40 to 80 (a second neck at z 60), closed by the axis and revolved whole; cut below
+/// z = `lo` and, given, above z = `hi`.
+fn hourglass_42861(upper: bool, lo: f64, hi: Option<f64>) -> Body {
+    let p = Vec2::new;
+    let (r, a) = (8.10296242787002, -2.1124947085933585);
+    let neck = |z0: f64| Seg2::Cubic { p0: p(r, z0), p1: p(a, z0 + 13.084311217820886), p2: p(a, z0 + 29.19404257183763), p3: p(r, z0 + 40.0) };
+    let top = if upper { 80.0 } else { 40.0 };
+    let mut segs = vec![neck(0.0)];
+    if upper {
+        segs.push(neck(40.0));
+    }
+    segs.extend([
+        Seg2::Line { a: p(r, top), b: p(0.0, top) },
+        Seg2::Line { a: p(0.0, top), b: Vec2::ZERO },
+        Seg2::Line { a: Vec2::ZERO, b: p(r, 0.0) },
+    ]);
+    let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+    let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    let whole = build::revolve_whole_sides(&plane, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI, &|_, _| false).unwrap().pop().unwrap();
+    let e = 20.0;
+    let below = box_solid(Vec3::new(-e, -e, -1.0), Vec3::new(e, e, lo)).unwrap();
+    let mut part = boolean(&whole, &below, BoolOp::Cut).unwrap().unwrap();
+    if let Some(hi) = hi {
+        let above = box_solid(Vec3::new(-e, -e, hi), Vec3::new(e, e, top + 1.0)).unwrap();
+        part = boolean(&part, &above, BoolOp::Cut).unwrap().unwrap();
+    }
+    part
+}
+
+/// The largest body tolerance the volumes below are bounded with (mm): the shells keep 2e-5, and a looser one fails, so
+/// the bound cannot loosen unseen.
+const TOLERANCE_42861: f64 = 2e-5;
+
+/// `body` is a valid solid whose volume is `want` within its tolerance over `area`, an upper bound on the area of its
+/// cavity's revolved wall (the offset surface, the one surface made within the tolerance). The bound is what the
+/// tolerance allows, about 3.8e-3 mm^3 at the largest area here; the errors measured are far under it: 9.1e-6 (the
+/// hourglass cut at 28 and 29), 5e-6 (the dome) and 3e-10 (the stem).
+fn assert_volume_42861(what: &str, body: &Body, want: f64, area: f64) {
+    assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+    let t = body.tolerance();
+    assert!(t <= TOLERANCE_42861, "{what}: tolerance {t}");
+    let v = measure(body).unwrap().volume;
+    assert!((v - want).abs() <= t * area, "{what}: {v} against {want}");
+}
+
+/// The wall is refused for passing the axis, naming a point and the least radius `limit` of the face on the displaced
+/// side over the stretch its offset keeps behind the axis (the radius is found by sampling: within 1e-3).
+fn assert_passes_axis_42861(what: &str, made: Result<Body>, limit: f64) {
+    match made {
+        Err(KernelError::WallFolds { largest: Some(largest), at: Some(_), .. }) => {
+            assert!((largest - limit).abs() < 1e-3, "{what}: names {largest}, not {limit}");
+        }
+        other => panic!("{what}: {:?}", other.map(|b| measure(&b).map(|m| m.volume))),
+    }
+}
+
+#[test]
+fn issue_42861_a_cut_hourglass_shell_is_decided_on_the_wall_as_the_merge_trims_it() {
+    let top = Vec3::new(3.0964222709432168, 0.9578356525012872, 40.0);
+    // cut at z 28 and 29, shelled 1.726 with the top open: the offset of the wall crosses the axis twice, between z 11.920
+    // and 29.518, and the cavity's floor (z 29.726, 30.726) trims it clear of that stretch. Closed forms: the solid of
+    // revolution less the cavity, pi r^2 integrated along the profile and its offset (Gauss-Legendre, 20 points on 256
+    // pieces); the cavity's revolved wall has an area of 191.755 and 190.238
+    for (cut, want, area) in [(28.0, 481.0339406207, 192.0), (29.0, 474.1326559901, 191.0)] {
+        let shelled = shell(&hourglass_42861(false, cut, None), &[top], 1.726).unwrap();
+        assert_volume_42861(&format!("cut {cut}"), &shelled, want, area);
+    }
+    // cut at 27: a wall of 1.40 is trimmed clear (the floor's offset point reaches the axis at a wall of 1.424892); 1.726
+    // keeps the stretch from the floor at z 28.726 to the crossing at 29.518, behind the axis, and 1.48 the stretch from
+    // 28.48 to 28.636: refused, naming the least radius r / n_r over the source under that stretch (at its floor end,
+    // z 28.268 and 28.096 on the source)
+    let cut27 = hourglass_42861(false, 27.0, None);
+    assert_volume_42861("cut 27, wall 1.40", &shell(&cut27, &[top], 1.40).unwrap(), 418.3545511989, 223.0);
+    assert_passes_axis_42861("cut 27, wall 1.726", shell(&cut27, &[top], 1.726), 1.487088);
+    assert_passes_axis_42861("cut 27, wall 1.48", shell(&cut27, &[top], 1.48), 1.436205);
+    // the waist alone, kept between z 16 and 26, shelled 0.6 with its top open: the offset passes the axis around the neck
+    // (the smallest r / n_r, 0.441370, at z 20)
+    let waist = hourglass_42861(false, 16.0, Some(26.0));
+    assert_passes_axis_42861("waist, wall 0.6", shell(&waist, &[Vec3::new(-0.1, 0.0, 26.0)], 0.6), 0.441370);
+    // two necks, cut at 28 and shelled 1.726 with the top at z 80 open: the upper face's offset keeps the stretch round
+    // its neck (z 60) behind the axis, inside the stretch the lower faces' offsets leave it
+    let two = hourglass_42861(true, 28.0, None);
+    assert_passes_axis_42861("two necks", shell(&two, &[Vec3::new(3.0964222709432168, 0.9578356525012872, 80.0)], 1.726), 0.441370);
+}
+
+#[test]
+fn issue_42861_the_neck_alone_thickened_both_ways_past_the_axis_is_refused() {
+    // the neck's cubic of hourglass_42861 alone, revolved whole into a sheet (radius 0.441369575522486 at z 20, where its
+    // tangent runs along the axis), thickened 1.726 both ways: the inner wall is the sheet's offset by 0.863, which at the
+    // neck stands 0.863 - 0.441369575522486 = 0.421630 behind the axis, so it passes through the axis all round. Refused,
+    // naming the neck's least radius r / n_r, 0.441370. Main builds a solid here whose inner wall passes the axis by
+    // that 0.421630 on every meridian
+    let p = Vec2::new;
+    let (r, a) = (8.10296242787002, -2.1124947085933585);
+    let neck = Seg2::Cubic { p0: p(r, 0.0), p1: p(a, 13.084311217820886), p2: p(a, 29.19404257183763), p3: p(r, 40.0) };
+    let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    let sheet = surfaces::revolve_sheet_whole_curves(&plane, &[vec![neck]], Vec2::ZERO, Vec2::Y, 0.0, 2.0 * PI, &|_, _| false).unwrap();
+    assert_passes_axis_42861("neck, 1.726 both ways", thicken(&sheet, 1.726, true), 0.441370);
+}
+
+/// #42861's stem part: a disc of radius 10 from z 0 to 5 and on it a stem from z 5 to 15 whose side is the cubic Bezier
+/// (e, 5), (a, 25/3), (a, 35/3), (e, 15), closed by the axis and revolved whole, each segment its own face. The thin stem:
+/// e 0.5, a 0.45 (radius 0.5 - 0.15 t(1 - t), 0.4625 at z 10); the waisted stem: e 1, a 1/15 (radius 1 - 2.8 t(1 - t),
+/// 0.3 at z 10).
+fn pin_42861(e: f64, a: f64) -> Body {
+    let p = Vec2::new;
+    let segs = vec![
+        Seg2::Line { a: Vec2::ZERO, b: p(10.0, 0.0) },
+        Seg2::Line { a: p(10.0, 0.0), b: p(10.0, 5.0) },
+        Seg2::Line { a: p(10.0, 5.0), b: p(e, 5.0) },
+        Seg2::Cubic { p0: p(e, 5.0), p1: p(a, 25.0 / 3.0), p2: p(a, 35.0 / 3.0), p3: p(e, 15.0) },
+        Seg2::Line { a: p(e, 15.0), b: p(0.0, 15.0) },
+        Seg2::Line { a: p(0.0, 15.0), b: Vec2::ZERO },
+    ];
+    let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+    let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    build::revolve_whole_sides(&plane, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI, &|_, _| false).unwrap().pop().unwrap()
+}
+
+#[test]
+fn issue_42861_a_stem_thinner_than_the_wall_is_decided_after_the_merge() {
+    // the thin stem shelled 0.55, over its radius everywhere: the stem's offset lies wholly behind the axis. The merge
+    // recognises it as a revolution with a frame of its own, whose generator's sides are not the source's: a whole turn
+    // of a generator behind the axis is the same surface as one in front, so which it is cannot be read on it. With the
+    // stem's top open, refused as not certified (the stem's offset generator has a stretch behind the axis)
+    let thin = pin_42861(0.5, 0.45);
+    let top_open = shell(&thin, &[Vec3::new(0.1, 0.1, 15.0)], 0.55).unwrap_err().to_string();
+    assert!(top_open.contains("could not tell whether"), "{top_open}");
+    // with the disc's bottom open, the stem stays solid and the cavity is the disc inset by the wall: pi (500 + 2.2575 -
+    // 9.45^2 4.45), the stem's volume 2.2575 pi exactly; the cavity's walls have an area under 600. This body comes from
+    // the shell's retry that takes a feature narrower than two walls off and joins it back solid (solidcore's
+    // thin_features), after the first try is refused at the axis: a change to that retry moves this assertion
+    let open = shell(&thin, &[Vec3::new(3.0, 1.0, 0.0)], 0.55).unwrap();
+    assert_volume_42861("thin stem, bottom open", &open, PI * (500.0 + 2.2575 - 9.45 * 9.45 * 4.45), 600.0);
+    // the waisted stem shelled 0.55, under its ends' radius and over its waist's: the wall's offset crosses the axis twice,
+    // and is carried on past the stem's ends to meet the disc's offset as a B-spline, whose kept stretch is not read; the
+    // offset of the stem's side has a stretch behind the axis, so whether the face passes it is not certified
+    let waisted = pin_42861(1.0, 1.0 / 15.0);
+    let refused = shell(&waisted, &[Vec3::new(3.0, 1.0, 0.0)], 0.55).unwrap_err().to_string();
+    assert!(refused.contains("could not tell whether"), "{refused}");
+}
+
+/// #42861's dome: the cubic Bezier (0, 10), (4, 10), (10, 4), (10, 0), from the axis (square to it, the pole) out to
+/// the rim, closed by the flat bottom z = 0 and the axis, revolved whole. Its least radius of curvature is 4, at the pole.
+fn dome_42861() -> Body {
+    let p = Vec2::new;
+    let segs = vec![
+        Seg2::Cubic { p0: p(0.0, 10.0), p1: p(4.0, 10.0), p2: p(10.0, 4.0), p3: p(10.0, 0.0) },
+        Seg2::Line { a: p(10.0, 0.0), b: Vec2::ZERO },
+        Seg2::Line { a: Vec2::ZERO, b: p(0.0, 10.0) },
+    ];
+    let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+    let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    build::revolve_whole_sides(&plane, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI, &|_, _| false).unwrap().pop().unwrap()
+}
+
+#[test]
+fn issue_42861_a_dome_shelled_from_its_pole_keeps_no_stretch_behind_the_axis() {
+    // shelled 2, under the least radius: the offset of the wall starts on the axis at the pole and leaves it at once, so
+    // the decision after the merge finds nothing behind the axis and the shell builds, with the bottom open and closed
+    // (as on main). Closed forms: the solid of revolution less the cavity, pi r^2 integrated along the profile and its
+    // offset by 2 (Gauss-Legendre, 20 points on 256 pieces); the cavity's revolved wall has an area of 357.800 and 254.949
+    let dome = dome_42861();
+    let open = shell(&dome, &[Vec3::new(3.0, 1.0, 0.0)], 2.0).unwrap();
+    assert_volume_42861("dome, bottom open", &open, 922.9850027244, 358.0);
+    let closed = shell(&dome, &[], 2.0).unwrap();
+    assert_volume_42861("dome, closed", &closed, 1303.5724228572, 255.0);
+}

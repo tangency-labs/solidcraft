@@ -376,6 +376,7 @@ const OP_SOLID: &str = "offset::offset_executive::p2::do_solid_offset";
 const OP_EXTENDED: &str = "offset::offset_executive::p2::do_extended_offset";
 const OP_API_SHELL: &str = "offset::offset_executive::p2::api_shell_brep_full";
 const OP_API_OFFSET: &str = "offset::offset_executive::p2::api_offset_brep_full";
+const OP_TRIM_BOX: &str = "offset::offset_executive::p2::own_trim_box";
 
 /// Caller-owned notification capability for an offset operation.
 ///
@@ -894,6 +895,484 @@ pub(crate) fn inset_face_folds(
     let region = region.as_ref().map(|r| r as _);
     let found = certify_regular_in_full(kernel, base, distance, Some(uv_box), region)?;
     Ok(matches!(found, Regularity::Folds { .. }))
+}
+
+/// Not upstream (#42739): refuses the offset of `face`, through its use `faceuse`, by the
+/// unsigned `distance` within `approx_tol_3d` (the distance signed and the tolerance as
+/// [`crate::offset::offset_geometry_creation::OffsetGeometryCreation`] offsets the face's
+/// surface), where the face is a surface of revolution whose offset generator keeps a stretch
+/// past the axis ([`SurfOfRevolution::offset_past_axis`]) inside the face's own stretch of the
+/// generator: the offset face would pass through the axis, a surface of revolution with a
+/// negative radius. The face's own stretch is the generator's span of the boxes holding its
+/// loops' trims ([`crate::query::r#loop::trim_boxes`]), or the whole surface where they cannot
+/// be bounded. A face trimmed clear of that stretch is offset as before, and so is any face
+/// whose generator the offset cuts at the axis (an apex, a pole, a profile from the axis to the
+/// axis). The refusal is [`OffsetFailure::Folds`], naming the least radius of curvature on the
+/// displaced side over the face's own box
+/// ([`crate::offset::construction::sheets::least_wall_at`], sampled) as the largest wall that
+/// works; [`OffsetFailure::NotCertified`] where that search names none under the distance.
+/// The test is [`offset_past_axis_fold`]'s.
+///
+/// [`SurfOfRevolution::offset_past_axis`]: crate::surface::surf_of_revolution::SurfOfRevolution::offset_past_axis
+///
+/// # Errors
+///
+/// The refusal; those of the offset generator, the face's trims and the parameter conversion.
+pub(crate) fn refuse_offset_past_axis(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    faceuse: FaceuseId,
+    distance: f64,
+    approx_tol_3d: f64,
+    operation: &'static str,
+) -> Result<()> {
+    let Some((signed, fold)) =
+        offset_past_axis_fold(kernel, original, face, faceuse, distance, approx_tol_3d)?
+    else {
+        return Ok(());
+    };
+    let reason = match fold {
+        Some((largest, at)) => OffsetFailure::Folds {
+            face,
+            distance: signed,
+            largest,
+            at,
+        },
+        None => OffsetFailure::NotCertified {
+            face,
+            distance: signed,
+        },
+    };
+    Err(Failure::new(operation, reason).into_error())
+}
+
+/// Not upstream (#42739): the box, in the NURBS parameters of `face` of `brep`, of the boxes
+/// holding its loops' trims ([`crate::query::r#loop::trim_boxes`], each at most a 512th of the
+/// surface domain's narrower side across), and that domain; the box is the whole domain where a
+/// loop's trims cannot be bounded or the box is not finite. A coordinate's extremes over the
+/// trimmed region lie on its boundary, so the box holds the whole region.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] where the face's domain is not finite, or a side of it runs
+/// backwards; those of the face's domain, loops and trims.
+fn own_trim_box(kernel: &Kernel, brep: &Brep, face: FaceId) -> Result<([f64; 4], [f64; 4])> {
+    let domain = crate::topology::face::p2::uv_domain(brep, face)?;
+    let whole = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+    if !(whole.iter().all(|x| x.is_finite()) && whole[0] <= whole[1] && whole[2] <= whole[3]) {
+        return Err(SolidError::invalid_input(
+            OP_TRIM_BOX,
+            "the face's parameter domain is not finite and ordered",
+        ));
+    }
+    // the boxes at most a 512th of the box's narrower side across, so that each is that close
+    // to the trims in either parameter
+    let size = (whole[1] - whole[0]).abs().min((whole[3] - whole[2]).abs());
+    let mut own = [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut bounded = size.is_finite() && size > 0.0;
+    if bounded {
+        for l in crate::topology::face::p2::loops(brep, face, false, None)? {
+            match crate::query::r#loop::trim_boxes(kernel, brep, l, size / 512.0)? {
+                Some(boxes) => {
+                    for [u0, u1, v0, v1] in boxes {
+                        own = [
+                            own[0].min(u0),
+                            own[1].max(u1),
+                            own[2].min(v0),
+                            own[3].max(v1),
+                        ];
+                    }
+                }
+                None => bounded = false,
+            }
+        }
+    }
+    if !bounded || !own.iter().all(|x| x.is_finite()) {
+        own = whole;
+    }
+    Ok((own, whole))
+}
+
+/// `own` clamped to `whole` (boxes as [`own_trim_box`] gives them, which refuses a `whole` that
+/// is not finite and ordered): for such a `whole` the same as `f64::clamp`, without its panic.
+fn clamp_box(own: [f64; 4], whole: [f64; 4]) -> [f64; 4] {
+    [
+        own[0].max(whole[0]).min(whole[1]),
+        own[1].max(whole[0]).min(whole[1]),
+        own[2].max(whole[2]).min(whole[3]),
+        own[3].max(whole[2]).min(whole[3]),
+    ]
+}
+
+/// Not upstream (#42739): the stretch of `rev`'s generator, in its STEP parameters (the
+/// surface's STEP V), that the box `own` in the surface's NURBS parameters spans: its corners,
+/// clamped to `whole`, converted ([`SurfOfRevolution::convert_uv_from_nurbs_to_step`]).
+///
+/// [`SurfOfRevolution::convert_uv_from_nurbs_to_step`]: crate::surface::surf_of_revolution::SurfOfRevolution::convert_uv_from_nurbs_to_step
+///
+/// # Errors
+///
+/// Those of the conversion.
+fn generator_stretch(
+    kernel: &Kernel,
+    rev: &crate::surface::surf_of_revolution::SurfOfRevolution,
+    own: [f64; 4],
+    whole: [f64; 4],
+) -> Result<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let [u0, u1, v0, v1] = clamp_box(own, whole);
+    for (u, v) in [(u0, v0), (u0, v1), (u1, v0), (u1, v1)] {
+        let step = rev.convert_uv_from_nurbs_to_step(kernel, crate::math::Point2::new(u, v))?;
+        lo = lo.min(step.y);
+        hi = hi.max(step.y);
+    }
+    Ok((lo, hi))
+}
+
+/// Not upstream (#42739): refuses the offset where a revolved face's offset, as the offsets of
+/// the faces around it have trimmed it, keeps a stretch of its generator past the axis: the
+/// offset face would pass through the axis, a surface of revolution with a negative radius.
+/// `built` is the merged offset ([`OffsetExecutive::piecewise_merge`]): only the merge trims
+/// each offset face by its neighbours, before it the faces' loops still run over their whole
+/// offset surfaces. `offsets` holds each face of `original` with its use and the faces of
+/// `built` that offset it ([`OffsetExecutive::refuse_kept_past_axis_of_result`] ties them);
+/// `distance` is unsigned, signed here by each use's orientation as the face's surface was
+/// offset; `approx_tol_3d` is the tolerance it was offset within.
+///
+/// The decision is read on each merged face: the stretches of its own surface's generator
+/// behind the axis from the generator of the face it offsets
+/// ([`SurfOfRevolution::generator_behind_axis`], on the generator the face carries, not on a
+/// second offset of the source), against the stretch of that generator its trimmed loops span
+/// ([`own_trim_box`], [`generator_stretch`]), both in the generator's STEP parameters. Before
+/// merging, the merge trims each surface to its face's domain (`shrink_geometry`): the
+/// generator a merged face carries is the offset generator cut to the face's own stretch, the
+/// same curve over less of it, so the stretches behind the axis are read within that stretch
+/// and may start at its end. A face whose whole stretch lies behind the axis has such a
+/// stretch with no crossing of the axis in it, and is refused as well. A face trimmed clear of
+/// every such stretch is offset; a face whose trims cannot be bounded spans its whole surface,
+/// so it is refused whenever its surface has such a stretch.
+///
+/// A merged face whose surface is no revolution has no generator to read its kept stretch on:
+/// the extension before the merge ([`OffsetExecutive::extend_result_faces_prefix`]) carries an
+/// offset revolution on past the face as a B-spline, which the merge may leave so. Nor has a
+/// revolution the merge recognised about another axis, or from another half plane, than the
+/// source's ([`SurfOfRevolution::sweeps_as`]): its generator's sides are not the source's. Its
+/// source is then refused as not certified where the source's own offset generator (as
+/// [`SurfOfRevolution::create_offset_surface`] makes it of a planar generator) keeps a stretch
+/// behind the axis anywhere on its domain, and passed where it keeps none; as before, the
+/// extension past the generator's own domain is not examined. A source whose generator is not
+/// planar is offset as an offset surface, whose fold [`refuse_singular_or_folding_offset`]
+/// decides before the extension.
+///
+/// The refusal is [`OffsetFailure::Folds`] for the face naming the least wall: over the
+/// stretches kept past the axis, mapped back onto each source face
+/// ([`SurfOfRevolution::stretch_under_offset`], which only names the place), the least radius
+/// of curvature on the displaced side ([`crate::offset::construction::sheets::least_wall_at`],
+/// sampled) and its point. What that wall means, and no more: a wall of it or more passes the
+/// axis at the point named, which the trim keeps at the wall asked for. The neighbours' trim
+/// moves with the wall, so a thinner wall can still be refused at another point; it is not a
+/// wall under which the offset builds. [`OffsetFailure::NotCertified`] where the search names
+/// no wall under the distance, or the kept stretch is not read.
+///
+/// [`SurfOfRevolution::generator_behind_axis`]: crate::surface::surf_of_revolution::SurfOfRevolution::generator_behind_axis
+/// [`SurfOfRevolution::create_offset_surface`]: crate::surface::surf_of_revolution::SurfOfRevolution::create_offset_surface
+/// [`SurfOfRevolution::stretch_under_offset`]: crate::surface::surf_of_revolution::SurfOfRevolution::stretch_under_offset
+/// [`SurfOfRevolution::sweeps_as`]: crate::surface::surf_of_revolution::SurfOfRevolution::sweeps_as
+///
+/// # Errors
+///
+/// The refusal; those of the surfaces' generators, the faces' trims, the parameter conversions
+/// and the wall search.
+pub(crate) fn refuse_kept_past_axis(
+    kernel: &Kernel,
+    original: &Brep,
+    built: &Brep,
+    offsets: &[(FaceId, FaceuseId, Vec<FaceId>)],
+    distance: f64,
+    approx_tol_3d: f64,
+    operation: &'static str,
+) -> Result<()> {
+    // the face refused, its signed distance and fold; the least wall named wins, the first of
+    // equals kept, and a named wall over none
+    let mut refused: Option<(FaceId, f64, FaceFold)> = None;
+    for (face, faceuse, made) in offsets {
+        kernel.check_cancelled(operation)?;
+        let Some((signed, fold)) = kept_past_axis_fold(
+            kernel,
+            original,
+            built,
+            *face,
+            *faceuse,
+            made,
+            distance,
+            approx_tol_3d,
+        )?
+        else {
+            continue;
+        };
+        let better = match (&refused, &fold) {
+            (None, _) | (Some((_, _, None)), Some(_)) => true,
+            (Some((_, _, Some((least, _)))), Some((wall, _))) => wall < least,
+            _ => false,
+        };
+        if better {
+            refused = Some((*face, signed, fold));
+        }
+    }
+    let Some((face, signed, fold)) = refused else {
+        return Ok(());
+    };
+    let reason = match fold {
+        Some((largest, at)) => OffsetFailure::Folds {
+            face,
+            distance: signed,
+            largest,
+            at,
+        },
+        None => OffsetFailure::NotCertified {
+            face,
+            distance: signed,
+        },
+    };
+    Err(Failure::new(operation, reason).into_error())
+}
+
+/// What [`refuse_kept_past_axis`] finds of `face` of `original`, through its use `faceuse`,
+/// whose offset faces in `built` are `made`: `None` where none keeps a stretch past the axis,
+/// and, where the kept stretch of one is not read (its surface is no revolution, or does not
+/// sweep as the source's), the source's offset generator keeps none;
+/// else the signed distance and the fold, the least wall over the source's stretches under
+/// the kept ones and its point, or `None` for a wall the search does not name or not read.
+///
+/// # Errors
+///
+/// Those of [`refuse_kept_past_axis`].
+#[allow(clippy::too_many_arguments)]
+fn kept_past_axis_fold(
+    kernel: &Kernel,
+    original: &Brep,
+    built: &Brep,
+    face: FaceId,
+    faceuse: FaceuseId,
+    made: &[FaceId],
+    distance: f64,
+    approx_tol_3d: f64,
+) -> Result<Option<(f64, FaceFold)>> {
+    use crate::offset::construction::sheets::least_wall_at;
+    use crate::surface::surface::SurfaceKind;
+    let Some(surface) = original.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::SurfOfRevolution(rev) = surface.kind() else {
+        return Ok(None);
+    };
+    let toward = rev.generatrix_direction(kernel)?;
+    let sense = if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
+        -1.0
+    } else {
+        1.0
+    };
+    let signed = sense * distance;
+    // the box, in the source face's NURBS parameters, of its stretches under the kept ones
+    let mut under: Option<[f64; 4]> = None;
+    let mut source: Option<([f64; 4], [f64; 4])> = None;
+    // a face made whose surface is no revolution: its kept stretch is not read
+    let mut unread = false;
+    for &m in made {
+        let Some(made_surface) = built.face(m)?.surface.as_ref() else {
+            continue;
+        };
+        let SurfaceKind::SurfOfRevolution(off) = made_surface.kind() else {
+            unread = true;
+            continue;
+        };
+        // a revolution about another axis or from another half plane: the source's side means
+        // nothing on its generator
+        if !off.sweeps_as(kernel, rev, approx_tol_3d)? {
+            unread = true;
+            continue;
+        }
+        let past = off.generator_behind_axis(kernel, toward, approx_tol_3d)?;
+        if past.is_empty() {
+            continue;
+        }
+        let (own, whole) = own_trim_box(kernel, built, m)?;
+        let (lo, hi) = generator_stretch(kernel, off, own, whole)?;
+        for p in past {
+            let (a, b) = (p.min().max(lo), p.max().min(hi));
+            if a >= b {
+                continue;
+            }
+            let src = rev.stretch_under_offset(
+                kernel,
+                off,
+                crate::geom::extent1d::Extent1d::from_min_max(a, b),
+                distance,
+                approx_tol_3d,
+            )?;
+            let (src_own, src_whole) = if let Some(found) = source {
+                found
+            } else {
+                let found = own_trim_box(kernel, original, face)?;
+                source = Some(found);
+                found
+            };
+            let bx = box_on_stretch(kernel, rev, src_own, src_whole, src)?;
+            under = Some(match under {
+                Some(u) => [
+                    u[0].min(bx[0]),
+                    u[1].max(bx[1]),
+                    u[2].min(bx[2]),
+                    u[3].max(bx[3]),
+                ],
+                None => bx,
+            });
+        }
+    }
+    let Some(under) = under else {
+        // the source's offset generator, over its whole domain, behind the axis: not certified
+        if unread
+            && rev.planar_generator()
+            && !rev
+                .create_offset_surface(kernel, signed, approx_tol_3d)?
+                .generator_behind_axis(kernel, toward, approx_tol_3d)?
+                .is_empty()
+        {
+            return Ok(Some((signed, None)));
+        }
+        return Ok(None);
+    };
+    let least = match crate::topology::brep::p3::with_nurb(kernel, surface)? {
+        Some(nurb) => match nurb.gw_nurb() {
+            Some(base) => least_wall_at(kernel, base, signed, Some(under))?,
+            None => None,
+        },
+        None => None,
+    };
+    let fold = least
+        .filter(|l| l.radius.is_finite() && l.radius < distance)
+        .map(|l| {
+            let at = surface
+                .evaluate_point(kernel, crate::math::Point2::new(l.at[0], l.at[1]))
+                .ok()
+                .map(|p| [p.x, p.y, p.z]);
+            (l.radius, at)
+        });
+    Ok(Some((signed, fold)))
+}
+
+/// The box, in `rev`'s NURBS parameters, of the part of the box `own` (a face's trims,
+/// [`own_trim_box`], within `whole`) over the stretch `stretch` of the generator (STEP
+/// parameters): the STEP box of `own`'s turn by the stretch (narrowed to `own`'s where they
+/// overlap), its corners converted back and clamped to `whole`.
+///
+/// # Errors
+///
+/// Those of the conversions.
+fn box_on_stretch(
+    kernel: &Kernel,
+    rev: &crate::surface::surf_of_revolution::SurfOfRevolution,
+    own: [f64; 4],
+    whole: [f64; 4],
+    stretch: crate::geom::extent1d::Extent1d,
+) -> Result<[f64; 4]> {
+    use crate::math::Point2;
+    let [u0, u1, v0, v1] = clamp_box(own, whole);
+    let (mut su, mut sv) = (
+        [f64::INFINITY, f64::NEG_INFINITY],
+        [f64::INFINITY, f64::NEG_INFINITY],
+    );
+    for (u, v) in [(u0, v0), (u0, v1), (u1, v0), (u1, v1)] {
+        let step = rev.convert_uv_from_nurbs_to_step(kernel, Point2::new(u, v))?;
+        su = [su[0].min(step.x), su[1].max(step.x)];
+        sv = [sv[0].min(step.y), sv[1].max(step.y)];
+    }
+    let (a, b) = (stretch.min().max(sv[0]), stretch.max().min(sv[1]));
+    let (a, b) = if a < b {
+        (a, b)
+    } else {
+        (stretch.min(), stretch.max())
+    };
+    let mut bx = [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for (u, v) in [(su[0], a), (su[0], b), (su[1], a), (su[1], b)] {
+        let nurbs = rev.convert_uv_from_step_to_nurbs(kernel, Point2::new(u, v))?;
+        bx = [
+            bx[0].min(nurbs.x),
+            bx[1].max(nurbs.x),
+            bx[2].min(nurbs.y),
+            bx[3].max(nurbs.y),
+        ];
+    }
+    Ok(clamp_box(bx, whole))
+}
+
+/// Not upstream (#42739): what [`refuse_offset_past_axis`] finds of `face`: `None` where it is
+/// not refused; else the signed distance and the fold it is refused for, the largest wall that
+/// works and the point where it folds, or `None` for a wall the search does not name.
+///
+/// # Errors
+///
+/// Those of the offset generator, the face's trims and the parameter conversion.
+pub(crate) fn offset_past_axis_fold(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    faceuse: FaceuseId,
+    distance: f64,
+    approx_tol_3d: f64,
+) -> Result<Option<(f64, FaceFold)>> {
+    use crate::offset::construction::sheets::least_wall_at;
+    use crate::surface::surface::SurfaceKind;
+    let Some(surface) = original.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::SurfOfRevolution(rev) = surface.kind() else {
+        return Ok(None);
+    };
+    let sense = if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
+        -1.0
+    } else {
+        1.0
+    };
+    let signed = sense * distance;
+    let past = rev.offset_past_axis(kernel, signed, approx_tol_3d)?;
+    if past.is_empty() {
+        return Ok(None);
+    }
+    let (own, whole) = own_trim_box(kernel, original, face)?;
+    let (lo, hi) = generator_stretch(kernel, rev, own, whole)?;
+    if !past.iter().any(|p| p.min().max(lo) < p.max().min(hi)) {
+        return Ok(None);
+    }
+    let clamped = clamp_box(own, whole);
+    let least = match crate::topology::brep::p3::with_nurb(kernel, surface)? {
+        Some(nurb) => match nurb.gw_nurb() {
+            Some(base) => least_wall_at(kernel, base, signed, Some(clamped))?,
+            None => None,
+        },
+        None => None,
+    };
+    let fold = least
+        .filter(|l| l.radius.is_finite() && l.radius < distance)
+        .map(|l| {
+            let at = surface
+                .evaluate_point(kernel, crate::math::Point2::new(l.at[0], l.at[1]))
+                .ok()
+                .map(|p| [p.x, p.y, p.z]);
+            (l.radius, at)
+        });
+    Ok(Some((signed, fold)))
 }
 
 /// A face's fold ([`face_fold`]): the largest wall that works on it and the point where it folds.
@@ -3306,6 +3785,8 @@ impl OffsetExecutive {
                 _ => None,
             };
             let mut result = self.piecewise_merge(kernel, original, Some(&mut *notifications))?;
+            // Not upstream (#42739): decided on the faces as the merge trimmed them
+            self.refuse_kept_past_axis_of_result(kernel, original, &result, OP_EXTENDED)?;
             let made_by_merge = match before_merge {
                 Some(before) => vertices_made(&result, &before)?,
                 None => Vec::new(),
@@ -4769,6 +5250,57 @@ impl OffsetExecutive {
             }
         }
         Ok(true)
+    }
+
+    /// Not upstream (#42739): [`refuse_kept_past_axis`] over the faces of `result`, the merged
+    /// extended offset, that offset faces of `original` on surfaces of revolution; nothing for a
+    /// local operation (its faces' surfaces are given). The rounded offset
+    /// ([`Self::do_solid_offset`]) does not call it: there a face is not extended, so its offset
+    /// spans the face's own area, and a stretch of it past the axis is a fold that
+    /// [`refuse_singular_or_folding_offset`] already refuses in [`Self::offset_face_prefix`] over
+    /// that area.
+    ///
+    /// Each face is tied to the faces it offsets by a tag the merge carries
+    /// ([`ids::OFFSET_REVOLVED_SOURCE`], read into [`OffsetExecutive::revolved_of_result`]), not
+    /// by its surface: the faceuse-to-faces relation is cleared before the merge, and neither the
+    /// surface's kind nor its content survives the way there. The extension before the merge
+    /// carries an offset revolution on past the face as a B-spline, and the merge may recognise
+    /// that as a revolution again, a new surface. Every source a face is tied to is decided, and
+    /// the least wall over them all is named. A face of revolution with no tag is not decided
+    /// here: it offsets no face on a surface of revolution.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`refuse_kept_past_axis`].
+    fn refuse_kept_past_axis_of_result(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        result: &Brep,
+        operation: &'static str,
+    ) -> Result<()> {
+        if !self.local_faces.is_empty() {
+            return Ok(());
+        }
+        let mut offsets: Vec<(FaceId, FaceuseId, Vec<FaceId>)> = Vec::new();
+        for (f, sources) in &self.revolved_of_result {
+            for &(face, faceuse) in sources {
+                match offsets.iter_mut().find(|(_, u, _)| *u == faceuse) {
+                    Some((_, _, made)) if made.contains(f) => {}
+                    Some((_, _, made)) => made.push(*f),
+                    None => offsets.push((face, faceuse, vec![*f])),
+                }
+            }
+        }
+        refuse_kept_past_axis(
+            kernel,
+            original,
+            result,
+            &offsets,
+            self.offset_distance(),
+            self.approximation_tol_3d() / 10.0,
+            operation,
+        )
     }
 
     /// Not upstream (T-5017): `refused`, the fold refusal of face `id`'s offset, naming the
@@ -11667,6 +12199,94 @@ mod tests {
         crate::topology::brep::p4::stitch_faces(k, &mut sheet, 1.0e-5, None, false).unwrap();
         sheet.set_key(original_key(EntityRef::Brep(BrepId::from_index(0))).key);
         sheet
+    }
+
+    /// #42739: the tag naming a revolved face's sources is carried to both faces a split of the
+    /// face leaves (as the merge splits a face, [`AttributeStore::split`]), read back from each
+    /// with the sources it names, and removed from every face.
+    #[test]
+    fn issue_42739_the_revolved_source_tag_follows_a_split_face_and_is_cleared() {
+        use super::super::p1::{
+            clear_revolved_sources, read_revolved_sources, tag_revolved_sources,
+        };
+        use crate::geom::attribute::ids;
+        let mut kernel = Kernel::default();
+        let sheet = two_square_sheet(&mut kernel);
+        let (a, b) = (sheet.face_list()[0], sheet.face_list()[1]);
+        let source = (a, FaceuseId::from_index(0));
+        let revolved = vec![(a, vec![source])];
+        let mut fixture = NotificationFixture::new(&sheet);
+        let mut n = fixture.context();
+        tag_revolved_sources(&sheet, &revolved, &mut n).unwrap();
+        assert_eq!(
+            read_revolved_sources(&sheet, &revolved, &n),
+            vec![(a, vec![source])]
+        );
+        let key = |f: FaceId| result_key(EntityRef::Face(f)).key;
+        let tag = n
+            .attributes
+            .find_attribute(key(a), ids::OFFSET_REVOLVED_SOURCE)
+            .unwrap();
+        n.attributes.split(tag, key(a), key(a), key(b)).unwrap();
+        assert_eq!(
+            read_revolved_sources(&sheet, &revolved, &n),
+            vec![(a, vec![source]), (b, vec![source])]
+        );
+        clear_revolved_sources(n.attributes).unwrap();
+        assert!(read_revolved_sources(&sheet, &revolved, &n).is_empty());
+        for f in [a, b] {
+            assert!(n
+                .attributes
+                .find_attribute(key(f), ids::OFFSET_REVOLVED_SOURCE)
+                .is_none());
+        }
+    }
+
+    /// #42739: a merge that fails after copying the tag onto a face it made, a face of no B-rep
+    /// it returns, leaves no tag for the next merge of the same store: the tag is removed from the
+    /// whole store on every path out of the merge. Else the next merge's face of that id would
+    /// read the stale index against the next merge's sources.
+    #[test]
+    fn issue_42739_a_failed_merge_leaves_no_revolved_source_tag_for_the_next() {
+        use super::super::p1::{
+            clear_revolved_sources, read_revolved_sources, tag_revolved_sources,
+        };
+        use crate::geom::attribute::ids;
+        let mut kernel = Kernel::default();
+        let sheet = two_square_sheet(&mut kernel);
+        let (a, b) = (sheet.face_list()[0], sheet.face_list()[1]);
+        let made = FaceId::from_index(99);
+        assert!(!sheet.face_list().contains(&made));
+        let key = |f: FaceId| result_key(EntityRef::Face(f)).key;
+        let mut fixture = NotificationFixture::new(&sheet);
+        let mut n = fixture.context();
+        // the first merge: a's offset tagged, the tag copied onto a face the merge made, and
+        // the merge fails, handing back no result
+        let first = vec![(a, vec![(a, FaceuseId::from_index(0))])];
+        tag_revolved_sources(&sheet, &first, &mut n).unwrap();
+        let tag = n
+            .attributes
+            .find_attribute(key(a), ids::OFFSET_REVOLVED_SOURCE)
+            .unwrap();
+        n.attributes.copy(tag, key(a), key(made)).unwrap();
+        clear_revolved_sources(n.attributes).unwrap();
+        for k in n.attributes.attributed_objects() {
+            assert!(n
+                .attributes
+                .find_attribute(k, ids::OFFSET_REVOLVED_SOURCE)
+                .is_none());
+        }
+        // the next merge, of an offset without that face: index 0 now names b's source
+        let next = vec![(b, vec![(b, FaceuseId::from_index(1))])];
+        tag_revolved_sources(&sheet, &next, &mut n).unwrap();
+        assert!(n
+            .attributes
+            .find_attribute(key(made), ids::OFFSET_REVOLVED_SOURCE)
+            .is_none());
+        assert_eq!(
+            read_revolved_sources(&sheet, &next, &n),
+            vec![(b, vec![(b, FaceuseId::from_index(1))])]
+        );
     }
 
     /// tangency-labs/solidcore#978: thickening a sheet makes one side wall per lamina

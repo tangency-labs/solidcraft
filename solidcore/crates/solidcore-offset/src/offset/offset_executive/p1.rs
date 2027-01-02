@@ -111,7 +111,7 @@ use crate::error::{
     ignore_status, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
 use crate::geom::assert_array::ObjectKey as AssertKey;
-use crate::geom::attribute::{ids, Attribute, Behavior};
+use crate::geom::attribute::{ids, Attribute, AttributeStore, Behavior};
 use crate::geom::context::{Context, MarkType};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -280,6 +280,13 @@ pub struct OffsetExecutive {
     pub(super) loop_gaps: super::step_gaps::LoopGaps,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
+    /// Not upstream (#42739): for each face of the last merged offset
+    /// ([`Self::piecewise_merge`]) that offsets a face of the input on a surface of revolution,
+    /// the faces of the input on such surfaces and their uses it offsets, as the faceuse-to-faces
+    /// relation named them before the merge cleared it. The merge carries each offset face's
+    /// [`ids::OFFSET_REVOLVED_SOURCE`] tag to the faces it leaves of it, and the tags are read
+    /// into this and removed as soon as it returns.
+    pub(super) revolved_of_result: Vec<RevolvedSources>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
     pub(super) edgeuse_to_edgeuses: Relation<EdgeuseId, EdgeuseId>,
     /// Not upstream (tangency-labs/solidcore#3411): for an original edge use and the offset use
@@ -654,6 +661,7 @@ impl OffsetExecutive {
             loop_gaps: super::step_gaps::LoopGaps::default(),
             offset_brep: None,
             closing_faces: Vec::new(),
+            revolved_of_result: Vec::new(),
             faceuse_to_faces: Relation::default(),
             edgeuse_to_edgeuses: Relation::default(),
             matched_ends: BTreeMap::new(),
@@ -3424,6 +3432,10 @@ impl OffsetExecutive {
         mut notifications: Option<&mut OffsetNotifications<'_>>,
     ) -> Result<Brep> {
         self.mark_offset_roles(original, notifications.as_deref_mut())?;
+        // (not upstream, #42739) which revolved faces each offset face offsets, before the
+        // relations go
+        self.revolved_of_result.clear();
+        let revolved = self.revolved_offset_sources(original)?;
         if !self.merge_results {
             let pairs = self.kept_edge_pairs(original)?;
             return self.stitch_assembled_offset(
@@ -3616,6 +3628,11 @@ impl OffsetExecutive {
             SolidError::invalid_input(OP, "a merging PiecewiseMerge needs notification stores")
         })?;
         let offset = present(self.offset_brep.take(), NO_OFFSET)?;
+        // (not upstream, #42739) tagged just before the merge, so no other path carries the tag
+        if let Err(e) = tag_revolved_sources(&offset, &revolved, notifications) {
+            clear_revolved_sources(notifications.attributes)?;
+            return Err(e);
+        }
         let (result, offset) = super::merge::merge_offset(
             kernel,
             offset,
@@ -3625,7 +3642,48 @@ impl OffsetExecutive {
             notifications,
         );
         self.offset_brep = offset;
+        // read before any is removed; then removed from the whole store, whether the merge
+        // succeeded or not: a failed merge leaves the tags it copied on faces of no B-rep
+        // returned, under keys a later merge's faces may have (`result_key_of` keys a face by
+        // its id alone)
+        if let Ok(merged) = result.as_ref() {
+            self.revolved_of_result = read_revolved_sources(merged, &revolved, notifications);
+        }
+        clear_revolved_sources(notifications.attributes)?;
         result
+    }
+
+    /// Not upstream (#42739): each face of the offset that offsets a face of `original` on a
+    /// surface of revolution, with those faces and their uses, as the faceuse-to-faces relation
+    /// names them; a face whose sources are on no such surface is left out, whatever its own
+    /// surface is.
+    ///
+    /// # Errors
+    ///
+    /// Those of the faces and their uses.
+    fn revolved_offset_sources(&self, original: &Brep) -> Result<Vec<RevolvedSources>> {
+        let Some(offset) = self.offset_brep.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut found = Vec::new();
+        for f in bp1::faces(offset, None)? {
+            let mut sources = Vec::new();
+            for faceuse in self.faceuse_to_faces.firsts(f) {
+                let face = input_faceuse_face(original, faceuse)?;
+                let revolved = original
+                    .face(face)?
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::SurfOfRevolution(_)));
+                if revolved {
+                    sources.push((face, faceuse));
+                }
+            }
+            if !sources.is_empty() {
+                found.push((f, sources));
+            }
+        }
+        Ok(found)
     }
 
     /// (not upstream, solidcraft#35983) The pairs of face uses that meet only at an end of
@@ -6132,6 +6190,80 @@ fn removed_faces_edgeuses(result: &Brep, faces: &[FaceId]) -> Result<BTreeSet<Ed
         }
     }
     Ok(gone)
+}
+
+/// Not upstream (#42739): a face of the offset that offsets faces of the input on surfaces of
+/// revolution, with those faces and their uses.
+pub(super) type RevolvedSources = (FaceId, Vec<(FaceId, FaceuseId)>);
+
+/// Not upstream (#42739): tags each face of `offset` in `revolved`
+/// ([`OffsetExecutive::revolved_offset_sources`]) with [`ids::OFFSET_REVOLVED_SOURCE`], its
+/// index there, with `Behavior::Copy`, so every face the merge leaves of it carries it.
+///
+/// # Errors
+///
+/// Those of the attribute store.
+pub(super) fn tag_revolved_sources(
+    offset: &Brep,
+    revolved: &[RevolvedSources],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<()> {
+    clear_revolved_sources(notifications.attributes)?;
+    let live: BTreeSet<FaceId> = offset.face_list().iter().copied().collect();
+    for (index, (f, _)) in revolved.iter().enumerate() {
+        let (true, Ok(value)) = (live.contains(f), i64::try_from(index)) else {
+            continue;
+        };
+        let key = (notifications.result_key_of)(EntityRef::Face(*f)).key;
+        let attr = Attribute::long(ids::OFFSET_REVOLVED_SOURCE, value, Behavior::Copy);
+        let handle = notifications.attributes.insert(attr)?;
+        notifications.attributes.add_attribute(key, handle)?;
+    }
+    Ok(())
+}
+
+/// Not upstream (#42739): each face of `brep` carrying an [`ids::OFFSET_REVOLVED_SOURCE`] tag,
+/// with the sources in `revolved` the tag names.
+pub(super) fn read_revolved_sources(
+    brep: &Brep,
+    revolved: &[RevolvedSources],
+    notifications: &OffsetNotifications<'_>,
+) -> Vec<RevolvedSources> {
+    let mut found = Vec::new();
+    for &f in brep.face_list() {
+        let key = (notifications.result_key_of)(EntityRef::Face(f)).key;
+        let Some(handle) = notifications
+            .attributes
+            .find_attribute(key, ids::OFFSET_REVOLVED_SOURCE)
+        else {
+            continue;
+        };
+        let index = notifications
+            .attributes
+            .get(handle)
+            .and_then(Attribute::long_value)
+            .and_then(|v| usize::try_from(v).ok());
+        if let Some((_, sources)) = index.and_then(|i| revolved.get(i)) {
+            found.push((f, sources.clone()));
+        }
+    }
+    found
+}
+
+/// Not upstream (#42739): removes every [`ids::OFFSET_REVOLVED_SOURCE`] tag in `attributes`,
+/// on whatever object it is: those on faces of the merged result and of the offset handed
+/// back, and those a failed merge left on faces it made and did not return.
+///
+/// # Errors
+///
+/// Those of the attribute store.
+pub(super) fn clear_revolved_sources(attributes: &mut AttributeStore) -> Result<()> {
+    for key in attributes.attributed_objects() {
+        while let Some(h) = attributes.find_attribute(key, ids::OFFSET_REVOLVED_SOURCE) {
+            attributes.remove_attribute(key, h, false)?;
+        }
+    }
+    Ok(())
 }
 
 /// Every [`ids::OFFSET_ROLE`] on the faces of `b` removed.
