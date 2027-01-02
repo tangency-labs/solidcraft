@@ -120,3 +120,45 @@ fn points_whose_axis_rays_graze_a_cylinder_classify_by_where_they_are() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A plate whose notch has a round on its bottom edge and one on its upright edge: the spline
+/// patch between them runs out to a point, where whole leaves of its subdivision lie within the
+/// edges' tolerance. A +x ray through the plate beside its rim leaves through that patch
+/// (SolidCraft #45733: the patch was taken as outside its own face, so the ray met nothing and
+/// the points were outside the plate).
+#[test]
+fn points_whose_ray_leaves_through_a_patch_running_out_to_a_point_classify_by_where_they_are() {
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/kernel_cases/fillets/",
+        "45733-rim-round-beside-a-patch-running-out-to-a-point.bodies.json.gz"
+    );
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap()),
+        &mut text,
+    )
+    .unwrap();
+    let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let record: Record = serde_json::from_value(records["b1"].clone()).unwrap();
+    let plate = Body::from_record(&record, true).unwrap().0;
+    let mut wrong = Vec::new();
+    for (p, want) in [
+        // in the plate, 0 < x < 64.4 and y, z > 0, on lines that end on the patch
+        ([25.0, 0.38, 0.38], PointClass::Inside),
+        ([60.0, 0.3, 0.4], PointClass::Inside),
+        ([25.0, 0.5, 0.5], PointClass::Inside),
+        ([10.0, 1.0, 1.0], PointClass::Inside),
+        // past the patch: the upright round, 1.6 about (67.6, 1.6), has y < 0.051 at x = 67.2
+        ([67.2, 0.3, 0.1], PointClass::Outside),
+        // below the plate and beside it
+        ([25.0, 0.38, -0.38], PointClass::Outside),
+        ([25.0, -0.38, 0.38], PointClass::Outside),
+    ] {
+        let got = plate.classify_point(p).unwrap();
+        if got != want {
+            wrong.push(format!("{p:?}: {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -1,0 +1,110 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b1": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b1"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b2"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 26
+      },
+      {
+       "at": [],
+       "index": 31
+      },
+      {
+       "at": [],
+       "index": 21
+      },
+      {
+       "at": [],
+       "index": 30
+      },
+      {
+       "at": [],
+       "index": 25
+      },
+      {
+       "at": [],
+       "index": 13
+      },
+      {
+       "at": [],
+       "index": 14
+      },
+      {
+       "at": [],
+       "index": 15
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     1.3,
+     1.3,
+     1.3,
+     1.3,
+     1.3,
+     1.3,
+     1.3,
+     1.3
+    ],
+    "turn": "mitre_first"
+   }
+  }
+ ],
+ "case": "45733-rim-round-beside-a-patch-running-out-to-a-point",
+ "expected": {
+  "body_count": 1,
+  "method": "The plate before the 1.3 mm round: its outline, 1657.75 mm^2 by 9 mm, less 4.5 * 9 - pi * 4.5^2 / 2 along the 23 mm and the 6.5 mm end, plus 9 (21 t - a 21^2 / 2) in the bend, a = atan(6.5 / 11), t = 21 tan(a / 2), less q = (1 - pi / 4) 1.6^2 along 21.4 mm of the notch's bottom edge, plus q along 7.4 mm of its upright edge: 14681.541443. Where those two rounds meet, in the last 1.6 mm of each, the patch between them takes off at most 1.6 q or adds at most 1.6 q (0.879009). The 1.3 mm round touches neither. With A = (1 - pi / 4) 1.3^2 and M = 1.3^3 (5 / 6 - pi / 4), the area it takes of a section and that area's moment about the edge, it takes along the bottom and the top rim each A (45.5 - 2 t + sqrt(11^2 + 6.5^2)) on the straight edges, M / tan(a) at the slanted end and a (21 A + M) round the bend, and pi (4.5 A - M) round the end: 47.338018 in all.",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#45733"
+  ],
+  "volume_mm3": [
+   14633.324416,
+   14635.082434
+  ]
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "45733-rim-round-beside-a-patch-running-out-to-a-point.bodies.json.gz",
+ "result": [
+  {
+   "body": "A",
+   "made": "b3"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#45733"
+ ],
+ "what": "a 1.3 mm round along a tangent chain round the bottom, end and top of a plate that has a 21 mm round in its bend and two 1.6 mm rounds in a notch, whose patch runs out to a point: every ray that left the plate through that patch missed it, so the round was refused as cutting the plate into pieces",
+ "why_not": []
+}
