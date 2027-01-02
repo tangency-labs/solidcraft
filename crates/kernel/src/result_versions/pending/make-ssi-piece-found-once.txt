@@ -1,0 +1,1 @@
+make: a crossing of two surfaces that touch along it is found once, cut where they touch, instead of up to five times, so a shell whose walls touch along a crease builds (#36413)

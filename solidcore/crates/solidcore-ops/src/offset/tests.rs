@@ -15141,6 +15141,180 @@ fn faces_moved_under_closed_give_the_proved_body() {
     same_body(&closed, &proved);
 }
 
+/// solidcraft#36413: a loft (degree 2) from a 20 x 20 square at z = 0 through a circle r 8 at
+/// `z_mid` to a circle r 15 at z = 30, shelled `t` inward with its round end open; the crease
+/// between two sides is convex below the middle circle and concave above it, so the offsets of
+/// the sides touch where they meet at its height.
+///
+/// Outside are the floor and 4 sides, inside as many, and the rim: 11 faces; 12 edges and 8
+/// corners each: 24 and 16. `volume` is the independent one: the loft's own section and the
+/// section of its exact offset (the points `S + t n`, their crease on the diagonals), each
+/// integrated over its height (200 Gauss points, 1,500 across a side), one less the other. The
+/// shell's walls are fitted to 2e-5 over some 2,000 mm^2.
+fn assert_necked_loft_shells(z_mid: f64, t: f64, volume: f64) {
+    use crate::sweep::Curve;
+    all_fixes();
+    let corners = [
+        [10.0, -10.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [-10.0, 10.0, 0.0],
+        [-10.0, -10.0, 0.0],
+    ];
+    let square = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let circle = |radius: f64, z: f64| -> Vec<Curve> {
+        (0..4)
+            .map(|i| Curve::Arc {
+                center: [0.0, 0.0, z],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start: (f64::from(i) - 0.5) * PI / 2.0,
+                end: (f64::from(i) + 0.5) * PI / 2.0,
+            })
+            .collect()
+    };
+    let b = crate::sweep::loft(&[square, circle(8.0, z_mid), circle(15.0, 30.0)], 2, true).unwrap();
+    let o = order(&b);
+    shell(&b, &o, &[through(&b, &o, [0.0, 0.0, 30.0])], -t).unwrap();
+    assert_eq!(b.counts().unwrap(), [11, 24, 16]);
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+    let got = b.volume(1e-8).unwrap();
+    assert!((got - volume).abs() < 0.01, "{got} vs {volume}");
+}
+
+/// See [`assert_necked_loft_shells`]: the report's loft and wall.
+#[test]
+fn a_loft_through_a_small_circle_shells() {
+    assert_necked_loft_shells(15.0, 1.0, 2220.2869);
+}
+
+/// See [`assert_necked_loft_shells`]: a wall at which one trace of the crease strays 3.5e-4.
+#[test]
+fn a_loft_through_a_small_circle_shells_with_a_thick_wall() {
+    assert_necked_loft_shells(15.0, 2.0, 4035.8549);
+}
+
+/// See [`assert_necked_loft_shells`]: a crease whose traces turn at the touching point.
+#[test]
+fn a_loft_through_a_small_circle_near_its_end_shells() {
+    assert_necked_loft_shells(21.0, 1.0, 2128.4708);
+}
+
+/// solidcraft#36413: the loft (degree 2) of a circle r 10.854865651507716 on z = 0, a slot
+/// (half length 10.495196064510841, half width 6.122197704297989) at z = 11.676442639503 and an
+/// octagon (corners 12.16796493382849 from its centre) at z = 23.3528852790062, its flat top
+/// moved in. Beside the corner of the slot at (-4.373, 6.122) the walls' surfaces cross along
+/// three curves that meet there and two of which meet again at the circle, 1.2 apart between;
+/// the trace of one of them turned at the corner, and the edge below it was joined on along the
+/// wrong one: 0.146 mm^3 short, in a closed solid.
+///
+/// The volumes are the loft's own below the moved plane, each side's height solved on its
+/// quadratic rulings: the section's area by Green's theorem over 400 and 800 chords a knot span
+/// (extrapolated), integrated over the height at 24 Gauss points.
+#[test]
+fn the_flat_top_of_a_loft_moves_in_beside_a_corner_where_three_curves_meet() {
+    all_fixes();
+    let record: solidcore_record::brep::Brep = serde_json::from_str(include_str!(
+        "../../tests/data/issue_36413_circle_slot_octagon_loft.record.json"
+    ))
+    .unwrap();
+    for (inward, expected) in [
+        (0.5, 6291.527184),
+        (0.6, 6251.653129),
+        (0.9, 6134.103234),
+        (0.99, 6099.430956),
+        (1.0, 6095.595058),
+        (1.005, 6093.678346),
+    ] {
+        let (b, o) = Body::from_record(&record, true).unwrap();
+        let top = through(&b, &o, [-2.0, -2.0, 23.3528852790062]);
+        offset_faces_with(&b, &o, &[top], -inward, Contract::Closed).unwrap();
+        assert_eq!(b.counts().unwrap(), [10, 24, 16], "{inward} in");
+        b.check_solid().unwrap();
+        let got = b.volume(1e-9).unwrap();
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "{inward} in: {got}, not {expected}"
+        );
+    }
+}
+
+/// The loft `record`, closed, with its floor at z = 0 open and walls `t` thick inside, as the Shell
+/// tool tries it; `None` where that is refused. The solid is checked.
+fn shelled_from_below(record: &str, t: f64) -> Option<f64> {
+    let record: solidcore_record::brep::Brep = serde_json::from_str(record).unwrap();
+    let made = session::settling_node_ends(
+        || {
+            let (b, o) = Body::from_record(&record, true).unwrap();
+            let floor = through(&b, &o, [0.0, 0.0, 0.0]);
+            shell_with(&b, &o, &[floor], -t, Contract::Closed).ok()?;
+            Some(b)
+        },
+        Option::is_some,
+    )?;
+    assert!(made.is_manifold_solid().unwrap(), "{t}");
+    made.check_solid().unwrap();
+    Some(made.volume(1e-9).unwrap())
+}
+
+/// solidcraft#36413: the loft (degree 2) of a circle r 12.494299533194031 on z = 0, a circle
+/// r 7.8907163890908745 about x = -1.5487563508443947 at z = 7.674834210050006 and a hexagon
+/// (corners 19.009267847251383 from its centre, y = -2.8035362273839137) at
+/// z = 15.349668420100013, open at the bottom. Copies of a corner's curve that ended 1e-4 apart at
+/// a point where branches cross, or that no solve split there, kept its halves from being joined,
+/// and the wall ended on another branch: 0.070 mm^3 too much at 0.975, in a closed solid.
+///
+/// The volumes are the loft's own less the cavity's, whose section at a height is bounded by the
+/// walls' exact offsets (the points `S + t n` of each side's rational quadratic), cut where two of
+/// them meet nearest the loft's own corner: Green's theorem at 40 Gauss points a side, over the
+/// height at 20.
+#[test]
+fn a_loft_of_two_circles_and_a_hexagon_shells_from_below() {
+    all_fixes();
+    let record =
+        include_str!("../../tests/data/issue_36413_circle_circle_hexagon_loft.record.json");
+    for (t, expected) in [
+        (0.95, 1821.210619),
+        (0.975, 1858.165478),
+        (1.4, 2424.853255),
+        (1.65, 2711.282674),
+    ] {
+        let got = shelled_from_below(record, t).unwrap();
+        assert!((got - expected).abs() < 2e-3, "{t}: {got}, not {expected}");
+    }
+}
+
+/// solidcraft#36413: the loft (degree 2) of a circle r 12.54 on z = 0, a circle r 7.85 about
+/// x = 1.945 at z = 6.96 and an octagon at z = 15.456, open at the bottom. Two branches of a
+/// corner's curve run 2e-3 apart below the floor. One trace stepped across between them, and was
+/// split there and not at the point where they cross; and a gap below the point where branches
+/// cross was closed along another branch than the one the corner's edge comes along: 0.037 mm^3
+/// too much at 1.41. Such a gap is refused; a wall that is built has the volume computed as in
+/// [`a_loft_of_two_circles_and_a_hexagon_shells_from_below`].
+#[test]
+fn a_loft_of_two_circles_and_an_octagon_shells_right_or_not_at_all() {
+    all_fixes();
+    let record =
+        include_str!("../../tests/data/issue_36413_circle_circle_octagon_loft.record.json");
+    for (t, expected, must_build) in [
+        (1.41, 1909.408770, false),
+        (1.548, 2051.669554, false),
+        (2.163, 2610.304519, true),
+    ] {
+        let got = shelled_from_below(record, t);
+        assert!(got.is_some() || !must_build, "{t} refused");
+        if let Some(got) = got {
+            assert!((got - expected).abs() < 2e-3, "{t}: {got}, not {expected}");
+        }
+    }
+}
+
 /// A 90.5 x 52 x 50 box less a tunnel lofted (degree 2) from a circle r 16 about (4, -5) on its
 /// floor, through a circle r 13.5 on the plane through its edges x = 69, z = 0 and
 /// x = -21.5, z = 50, to a circle r 11.07 about y = -4.5, z = 34 on its side x = 69: the body

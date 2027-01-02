@@ -44,6 +44,11 @@
 //! from a station further back, to where the trace was heading on that side ([`side_ahead`]), under
 //! the same measurement and check. Any other end is left as it is.
 //!
+//! A trace that turned at a node from one branch onto another is split there
+//! (`super::singular_splits`), and each piece keeps the one tangent the trace had at the node over
+//! its last span. [`straighten_hook`] draws that span along the piece's own branch, whatever the
+//! caller's [`NodeEnds`]: the two pieces are not one curve through the node (solidcraft#36413).
+//!
 //! Two surfaces that miss touching by a gap within the trace's tolerance (#7039) have no node
 //! their curves meet at: the branches turn off just before it, and where it lies on a side of a
 //! surface's domain (a turned face's rim), each runs into that side beside it, square to its
@@ -98,6 +103,17 @@ const CRAWL_SHARE: f64 = 1e-3;
 
 /// How many stations before the last long span's end [`settled_end`] tries to start from.
 const STATIONS_BACK: usize = 6;
+
+/// How many stations before a piece's end [`straighten_hook`] looks for the first one on the piece's
+/// own branch: the marcher's steps are shortest at a node, and a trace can hold on to the branch it
+/// came by for a dozen of them.
+const STATIONS_PAST_TURN: usize = 24;
+
+/// How many times [`laid_along`] halves the way from that station to the node.
+const HALVINGS: usize = 6;
+
+/// How far the branch may turn, as a sine, between that station and the node in [`laid_along`].
+const LEAVES: f64 = 0.1;
 
 /// The sine of the angle between two surfaces' normals under which [`side_ahead`] reads a trace's
 /// end as beside a point where they touch.
@@ -172,6 +188,38 @@ impl Pieces {
 }
 
 impl Pieces {
+    /// The curve without its run at the end `start` names, up to the station at knot `m`.
+    fn kept(&self, m: usize, start: bool) -> Option<Self> {
+        let (knots, points) = if start {
+            (self.knots.get(m..)?, self.points.get(3 * m..)?)
+        } else {
+            (self.knots.get(..=m)?, self.points.get(..=3 * m)?)
+        };
+        (knots.len() > 1).then(|| Self {
+            knots: knots.to_vec(),
+            points: points.to_vec(),
+        })
+    }
+
+    /// The curve's derivative at the end `start` names.
+    fn derivative(&self, start: bool) -> Option<Vec3> {
+        if start {
+            let (&[a, b], &[p, q]) = (self.knots.get(..2)?, self.points.get(..2)?) else {
+                return None;
+            };
+            Some((q - p) * (3.0 / (b - a)))
+        } else {
+            let (knots, points) = (self.knots.len(), self.points.len());
+            let (&[a, b], &[p, q]) = (
+                self.knots.get(knots.checked_sub(2)?..)?,
+                self.points.get(points.checked_sub(2)?..)?,
+            ) else {
+                return None;
+            };
+            Some((q - p) * (3.0 / (b - a)))
+        }
+    }
+
     /// The curve with one more station, at `at` in its span `i`: through `p` with the derivative
     /// `d`. The span's own ends keep their points and derivatives.
     fn with_station(&self, i: usize, at: f64, p: Point3, d: Vec3) -> Option<Self> {
@@ -776,7 +824,7 @@ fn drop_items<T>(from: &mut Vec<T>, gone: &[usize]) {
 /// # Errors
 ///
 /// Those of the curve evaluations, of [`singular_point`] and of [`branch_lines`].
-fn near_node(
+pub(super) fn near_node(
     k: &Kernel,
     tracer: &mut TangentTracer<'_>,
     [srf1, srf2]: [&Surface; 2],
@@ -1171,6 +1219,290 @@ fn settled_end(
         );
         if let Some(made) = soft(made)?.flatten() {
             return Ok(Some(made));
+        }
+    }
+    Ok(None)
+}
+
+/// The end `start` names of a piece that a split left at a node
+/// (`super::singular_splits::split_curves_at_singular_points`), where the trace turned there from
+/// one branch onto another (solidcraft#36413): the piece's three curves `curves` with its end span
+/// drawn along its own branch, and the deviation measured on it. `None` where the end is not such
+/// a hook.
+///
+/// A trace has one tangent at a point it runs through. Where it came in on one branch and left on
+/// another, that tangent lies between them, and each piece keeps it at its end over its last span:
+/// the two pieces read as one smooth curve through the node, and an offset joined the edge of a
+/// loft's wall to the branch beside its own. The stations of the trace are on the branch all the
+/// same, but for the few the marcher took within the turn. So an end is a hook where the chord from
+/// one of the last [`STATIONS_PAST_TURN`] stations and the trace's direction there agree within
+/// [`RUNS_ON`], the end's own direction leaves them by more than that and twice what the branch
+/// itself curves there, and the control point beside it is off the branch by more than `tol_3d` may
+/// hide; the nearest such station is where the new span starts. The new span ([`span_from`]) must
+/// also lie nearer both surfaces than the traced one: a bend that the surfaces have at the node,
+/// where two patches of one join, is no hook. Where no one span does, stations are solved between
+/// ([`laid_along`]), also from a station that only heads for the branch, within [`LEAVES`].
+///
+/// # Errors
+///
+/// A cancellation, and an evaluation's failure.
+pub(super) fn straighten_hook(
+    k: &Kernel,
+    tracer: &TangentTracer<'_>,
+    surfaces: [&Surface; 2],
+    tol_3d: f64,
+    curves: [&Curve; 3],
+    start: bool,
+) -> Result<Option<([Curve; 3], f64)>> {
+    let [srf1, srf2] = surfaces;
+    let [c3, u1, u2] = curves;
+    let (Some(p3), Some(q1), Some(q2)) = (pieces(c3)?, pieces(u1)?, pieces(u2)?) else {
+        return Ok(None);
+    };
+    // (a span is kept beside the new one)
+    let n = p3.knots.len();
+    if n < 3 || p3.knots != q1.knots || p3.knots != q2.knots {
+        return Ok(None);
+    }
+    let (Some(end3), Some(e1), Some(e2), Some(t)) = (
+        p3.end(start),
+        q1.end(start),
+        q2.end(start),
+        p3.end_knot(start),
+    ) else {
+        return Ok(None);
+    };
+    // the end's own direction, from the control point beside it
+    let beside = if start {
+        p3.points.get(1)
+    } else {
+        p3.points.iter().rev().nth(1)
+    };
+    let Some((length, bent)) = beside
+        .map(|&b| if start { b - end3 } else { end3 - b })
+        .and_then(Vec3::length_and_unit)
+    else {
+        return Ok(None);
+    };
+    let to = Target {
+        t,
+        ends: [end3, e1, e2],
+        arriving: None,
+    };
+    // the nearest station that is on the branch, past those within the turn; where the branch
+    // itself curves before the turn has faded, one that only heads for it
+    let stations = 1..=STATIONS_PAST_TURN.min(n - 2);
+    let tries = [RUNS_ON, LEAVES].map(|most| stations.clone().map(move |back| (most, back)));
+    for (most, back) in tries.into_iter().flatten() {
+        let m = if start { back } else { n - 1 - back };
+        let Some(&t0) = p3.knots.get(m) else {
+            return Ok(None);
+        };
+        let (station, along) = point_and_tangent(k, c3, t0, start)?;
+        let chord = if start {
+            station - end3
+        } else {
+            end3 - station
+        };
+        let (Some((_, along)), Some((_, chord))) =
+            (along.length_and_unit(), chord.length_and_unit())
+        else {
+            return Ok(None);
+        };
+        let curves_by = chord.cross(along).length();
+        let bend = chord.cross(bent).length();
+        // (a cubic Bézier piece moves by 4/9 of its second control point's move)
+        let hook = chord.dot(along) > 0.0
+            && chord.dot(bent) > 0.0
+            && curves_by <= most
+            && bend > RUNS_ON + 2.0 * curves_by
+            && bend * length * (4.0 / 9.0) > tol_3d;
+        if !hook {
+            continue;
+        }
+        let made = if most > RUNS_ON {
+            None
+        } else {
+            span_from(
+                k,
+                srf1,
+                srf2,
+                tol_3d,
+                (c3, u1, u2),
+                [&p3, &q1, &q2],
+                &[],
+                0,
+                start,
+                m,
+                &to,
+            )?
+        };
+        let was = off_the_surfaces(k, surfaces, curves, t0.min(t), t0.max(t))?;
+        let Some(was) = was else {
+            continue;
+        };
+        if let Some((c3n, u1n, u2n, off)) = made {
+            if off < was {
+                return Ok(Some(([c3n, u1n, u2n], off)));
+            }
+        }
+        let laid = laid_along(
+            k,
+            tracer,
+            surfaces,
+            tol_3d.max(was),
+            curves,
+            [&p3, &q1, &q2],
+            start,
+            m,
+        )?;
+        if laid.is_some() {
+            return Ok(laid);
+        }
+    }
+    Ok(None)
+}
+
+/// The curves of [`straighten_hook`] with the run at the end `start` names, from the station at knot
+/// `m` on, laid along its branch, and the deviation measured on it. The marcher can run on along
+/// the branch it came by for some way past a node before it turns, so the first station on the
+/// other branch can be too far from the node for one span: stations are solved between the two, on
+/// both surfaces in planes square to the way there, each at half the distance from the node of the
+/// one before, at least one and as few as bring every span within `within` of the surfaces. A station
+/// that solves there shows the branch between the two. `None` where one does not, or leaves that
+/// way by more than [`LEAVES`] (it found another branch), and where the check refuses
+/// a curve that it accepts as traced.
+///
+/// # Errors
+///
+/// A cancellation, and an evaluation's failure.
+#[allow(clippy::too_many_arguments)] // the intersector's curve arrays
+fn laid_along(
+    k: &Kernel,
+    tracer: &TangentTracer<'_>,
+    surfaces: [&Surface; 2],
+    within: f64,
+    [c3, u1, u2]: [&Curve; 3],
+    [p3, q1, q2]: [&Pieces; 3],
+    start: bool,
+    m: usize,
+) -> Result<Option<([Curve; 3], f64)>> {
+    let (Some(end3), Some(e1), Some(e2), Some(t), Some(&t0)) = (
+        p3.end(start),
+        q1.end(start),
+        q2.end(start),
+        p3.end_knot(start),
+        p3.knots.get(m),
+    ) else {
+        return Ok(None);
+    };
+    let (mut station, d) = point_and_tangent(k, c3, t0, start)?;
+    let (mut a, mut b) = (u1.evaluate_point(k, t0)?, u2.evaluate_point(k, t0)?);
+    let Some((speed, _)) = d.length_and_unit() else {
+        return Ok(None);
+    };
+    let length = station.distance(end3);
+    // the run is as long as its chord, not as the way round the turn
+    let t = t0 + (t - t0).signum() * (length / speed);
+    let mut crossing = tracer.clone();
+    crossing.tangent = false;
+    let mut pieces = [p3.kept(m, start), q1.kept(m, start), q2.kept(m, start)];
+    let mut share = 1.0;
+    let mut worst = 0.0_f64;
+    for _ in 0..HALVINGS {
+        // the last span as it would be, a parabola to the node
+        let [Some(l3), Some(l1), Some(l2)] = &pieces else {
+            return Ok(None);
+        };
+        let last = if start { 0 } else { l3.knots.len() - 1 };
+        let Some(&from) = l3.knots.get(last) else {
+            return Ok(None);
+        };
+        let ends = [(l3, end3), (l1, e1), (l2, e2)].map(|(p, end)| {
+            let d = p.derivative(start)?;
+            with_end_span(p, last, start, d, end, None, t, None)
+        });
+        let [Some(n3), Some(n1), Some(n2)] = ends else {
+            return Ok(None);
+        };
+        let made = [
+            curve_of(3, &n3.knots, &n3.points)?,
+            curve_of(2, &n1.knots, &n1.points)?,
+            curve_of(2, &n2.knots, &n2.points)?,
+        ];
+        let off = off_the_surfaces(
+            k,
+            surfaces,
+            [&made[0], &made[1], &made[2]],
+            t.min(from),
+            t.max(from),
+        )?;
+        if share < 1.0 && off.is_some_and(|off| off.max(worst) <= within) {
+            let sound = |[c, a, b]: [&Curve; 3]| -> Result<bool> {
+                Ok(passes(k, c, None)?
+                    && passes(k, a, Some(surfaces[0]))?
+                    && passes(k, b, Some(surfaces[1]))?)
+            };
+            let holds = sound([&made[0], &made[1], &made[2]])? || !sound([c3, u1, u2])?;
+            return Ok(holds.then_some((made, off.unwrap_or(worst).max(worst))));
+        }
+        // a station half as far from the node
+        share *= 0.5;
+        let at = t + (t0 - t) * share;
+        let half = |end: Point3, far: Point3| end + (far - end) * 0.5;
+        let (ga, gb) = (half(e1, a), half(e2, b));
+        let mut x = [ga.x, ga.y, gb.x, gb.y];
+        let q = half(end3, station);
+        // the way the curve runs, whichever end this is
+        let way = if start { q - end3 } else { end3 - q };
+        let Some((away, way)) = way.length_and_unit() else {
+            return Ok(None);
+        };
+        let Some(new) = crossing.solve(k, &mut x, SolveMode::Plane, q, way, None, 0.0)? else {
+            return Ok(None);
+        };
+        let Some((_, line)) = new.n.cross(new.n2).length_and_unit() else {
+            return Ok(None);
+        };
+        let line = if line.dot(way) < 0.0 { -line } else { line };
+        if line.cross(way).length() > LEAVES || new.p.distance(q) > LEAVES * away {
+            return Ok(None);
+        }
+        let d3 = line * speed;
+        let Some([du1, dv1, du2, dv2]) = crossing.drop_dir(k, &new.x, d3)? else {
+            return Ok(None);
+        };
+        let [ua, va, ub, vb] = new.x;
+        (station, a, b) = (new.p, Point3::new(ua, va, 0.0), Point3::new(ub, vb, 0.0));
+        let stations = [
+            (new.p, d3),
+            (a, Vec3::new(du1, dv1, 0.0)),
+            (b, Vec3::new(du2, dv2, 0.0)),
+        ];
+        for (p, (point, rate)) in pieces.iter_mut().zip(stations) {
+            *p = p.as_ref().and_then(|p| {
+                let d = p.derivative(start)?;
+                with_end_span(p, last, start, d, point, None, at, Some(rate))
+            });
+        }
+        let [Some(n3), Some(n1), Some(n2)] = &pieces else {
+            return Ok(None);
+        };
+        let made = [
+            curve_of(3, &n3.knots, &n3.points)?,
+            curve_of(2, &n1.knots, &n1.points)?,
+            curve_of(2, &n2.knots, &n2.points)?,
+        ];
+        let off = off_the_surfaces(
+            k,
+            surfaces,
+            [&made[0], &made[1], &made[2]],
+            at.min(from),
+            at.max(from),
+        )?;
+        match off {
+            Some(off) if off <= within => worst = worst.max(off),
+            _ => return Ok(None),
         }
     }
     Ok(None)
