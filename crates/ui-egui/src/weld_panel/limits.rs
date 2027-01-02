@@ -160,6 +160,7 @@ pub(super) fn ends(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
                 detail: None,
                 tone: None,
                 missing: usize::from(end.lost),
+                locates: false,
                 lit: None,
                 turn: None,
                 flip: false,
