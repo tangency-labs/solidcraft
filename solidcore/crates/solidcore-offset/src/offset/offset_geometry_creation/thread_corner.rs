@@ -9,16 +9,19 @@ use crate::curve::ellipse::Ellipse;
 use crate::error::Result;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3};
 use crate::surface::cone::Cone;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::procedural_blend::exact::circle_round_torus;
 use crate::surface::procedural_sweep::section_order::{
-    parallel_cylinder_band, slab_cylinder_band, thread_cap_corner,
+    parallel_cylinder_band, slab_cylinder_band, thread_cap_corner, thread_cap_corner_at,
 };
-use crate::surface::procedural_sweep::ScrewMotion;
+use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
 use crate::surface::surface::{Surface, SurfaceKind};
 use solidcore_kernel::blend::fillet_section::interval::box3::{boxed, dot, norm};
 use solidcore_kernel::blend::fillet_section::interval::Ivl;
+use std::f64::consts::TAU;
 
 /// A shifted tangent circle is trimmed at the intersections with the screw
 /// flanks. Reserve half the quarter-zone endpoint budget for locating those
@@ -172,6 +175,117 @@ impl TangentCircle {
         }
         Some(moved.center + radial * (moved.radius.mid() / length))
     }
+}
+
+/// The plane square to the screw's axis in which a coaxial cone meets a cylinder of
+/// `radius` about that axis: there the cone is a flat end. A cone axis `e` beside the
+/// screw's or tilted by `s` moves the height of that rim (`e / tan` and `s` times its reach),
+/// and a helix's end moves along the helix by `sqrt(radius^2 + lead^2) / lead` times that,
+/// which must stay within `tolerance`.
+fn cone_rim(
+    cone: &Implicit,
+    radius: f64,
+    motion: &ScrewMotion,
+    tolerance: f64,
+) -> Option<Axis2Placement> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius: base,
+        tan_angle,
+    } = *cone
+    else {
+        return None;
+    };
+    let screw = motion.axis();
+    let lead = motion.pitch().abs() / TAU;
+    let length = axis.length();
+    if tan_angle == 0.0 || lead <= 0.0 || length <= 0.0 {
+        return None;
+    }
+    let height = (radius - base) / tan_angle;
+    let from = origin - motion.origin();
+    let tilt = axis.cross(screw).length() / length;
+    let beside = (from - screw * from.dot(screw)).length() + tilt * height.abs();
+    let along = (radius * radius + lead * lead).sqrt() / lead;
+    let shift = (beside / tan_angle.abs() + tilt * (radius + height.abs())) * along;
+    if !(shift.is_finite() && shift <= tolerance) {
+        return None;
+    }
+    let centre = origin + axis * (height / length);
+    if !(centre.x.is_finite() && centre.y.is_finite() && centre.z.is_finite()) {
+        return None;
+    }
+    let [radial, across] = square_to(screw)?;
+    Some(Axis2Placement::new(centre, radial, across))
+}
+
+/// Two unit directions square to the unit `axis` and each other, right-handed about it. An
+/// axis along a coordinate gives coordinate directions exactly.
+fn square_to(axis: Vec3) -> Option<[Vec3; 2]> {
+    let least = [Vec3::X, Vec3::Y, Vec3::Z]
+        .into_iter()
+        .min_by(|a, b| axis.dot(*a).abs().total_cmp(&axis.dot(*b).abs()))?;
+    let radial = axis.cross(least).unitize().ok()?;
+    Some([radial, axis.cross(radial)])
+}
+
+/// `angle` less its whole turns, within half a turn of zero.
+fn wrapped(angle: f64) -> f64 {
+    angle - TAU * (angle / TAU).round()
+}
+
+/// Turns about a screw's axis.
+struct Turning {
+    origin: Point3,
+    axis: Vec3,
+    frame: [Vec3; 2],
+    /// The rise per radian, signed.
+    lead: f64,
+}
+
+impl Turning {
+    fn of(motion: &ScrewMotion) -> Option<Self> {
+        Some(Self {
+            origin: motion.origin(),
+            axis: motion.axis(),
+            frame: square_to(motion.axis())?,
+            lead: motion.pitch() / TAU,
+        })
+    }
+
+    fn azimuth(&self, point: Point3) -> f64 {
+        let from = point - self.origin;
+        let [x, y] = self.frame;
+        det::atan2(from.dot(y), from.dot(x))
+    }
+
+    /// How far a corner turns when it moves from `old` to `new` along its helix. Its azimuths
+    /// give that but for whole turns, and its climb those, as the flank's own move is less
+    /// than half a turn's rise; `None` where the two leave the turn in doubt.
+    fn travel(&self, old: Point3, new: Point3) -> Option<f64> {
+        let climb = (new - old).dot(self.axis) / self.lead;
+        let turn = wrapped(self.azimuth(new) - self.azimuth(old));
+        let travel = turn + TAU * ((climb - turn) / TAU).round();
+        ((travel - climb).abs() <= 2.5).then_some(travel)
+    }
+}
+
+/// Whether a corner that turns by `travel` stays `margin` short of a point `ahead` of it, both
+/// signed from where it starts.
+fn stops_short_of(travel: f64, ahead: f64, margin: f64) -> bool {
+    if ahead < 0.0 {
+        travel - margin > ahead
+    } else {
+        travel + margin < ahead
+    }
+}
+
+/// Whether a corner at azimuth `from` that turns by `travel` stays `margin` clear of the
+/// azimuth `seam`, on either side of it.
+fn stays_clear_of_seam(from: f64, travel: f64, seam: f64, margin: f64) -> bool {
+    let after = (seam - from).rem_euclid(TAU);
+    stops_short_of(travel, after, margin) && stops_short_of(travel, after - TAU, margin)
 }
 
 fn two_distinct_faces<F: Copy + PartialEq>(faces: &[F]) -> Option<[F; 2]> {
@@ -360,6 +474,231 @@ impl OffsetGeometryCreation {
         Self::project_thread_endpoint(k, brep, curve, point, tolerance, tolerance / 4.0)
     }
 
+    /// The faces at `vertex`, each with the face its offset lies on.
+    fn mapped_corner<O: ClassObject + SolutionObject>(
+        brep: &impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        vertex: O,
+    ) -> Result<Vec<(O, Option<O>)>> {
+        let mut faces: Vec<(O, Option<O>)> = Vec::new();
+        for edge in brep.vertex_edges(vertex)? {
+            for edgeuse in brep.edge_edgeuses(edge)? {
+                let Some(face) = brep.edgeuse_face(edgeuse)? else {
+                    continue;
+                };
+                let target = match executive.offset_edgeuse(edgeuse) {
+                    Some(target) => brep.edgeuse_face(target)?,
+                    None => None,
+                };
+                match faces.iter_mut().find(|(source, _)| *source == face) {
+                    Some((_, mapped @ None)) => *mapped = target,
+                    Some(_) => {}
+                    None => faces.push((face, target)),
+                }
+            }
+        }
+        Ok(faces)
+    }
+
+    /// The surfaces of an offset flank, a cylindrical land and a flat or conical end that the
+    /// three faces at a corner are mapped to, in that order; `None` for any other corner.
+    fn end_supports<O: ClassObject + SolutionObject>(
+        brep: &impl OffsetBrep<O>,
+        faces: &[(O, Option<O>)],
+    ) -> Result<Option<[O; 3]>> {
+        let [(_, Some(a)), (_, Some(b)), (_, Some(c))] = faces else {
+            return Ok(None);
+        };
+        let (mut wall, mut land, mut end) = (None, None, None);
+        for face in [*a, *b, *c] {
+            let Some(id) = brep.face_surface(face)? else {
+                return Ok(None);
+            };
+            let surface = surface_of(brep, id)?;
+            let slot = if surface
+                .kept_sweep()
+                .is_some_and(|sweep| sweep.normal_offset_source().is_some())
+            {
+                &mut wall
+            } else {
+                match surface.kind() {
+                    SurfaceKind::Cone(cone) if cone.is_cylinder() => &mut land,
+                    SurfaceKind::Cone(_) | SurfaceKind::Plane(_) => &mut end,
+                    _ => return Ok(None),
+                }
+            };
+            if slot.replace(id).is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(match (wall, land, end) {
+            (Some(wall), Some(land), Some(end)) => Some([wall, land, end]),
+            _ => None,
+        })
+    }
+
+    /// How far `edge` turns from its end at `from` to its other end; `None` where that cannot
+    /// be followed.
+    fn edge_turn<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        edge: O,
+        from: Point3,
+        turning: &Turning,
+    ) -> Result<Option<f64>> {
+        const STEPS: u32 = 64;
+        let Some(curve) = brep.edge_curve(edge)? else {
+            return Ok(None);
+        };
+        let curve = curve_of(brep, curve)?;
+        let span = brep.edge_interval(edge)?;
+        let first = curve.evaluate_point(k, span.min())?;
+        let (mut last, mut turn) = (first, 0.0);
+        for i in 1..=STEPS {
+            let at = span.evaluate(f64::from(i) / f64::from(STEPS));
+            let point = curve.evaluate_point(k, at)?;
+            let step = wrapped(turning.azimuth(point) - turning.azimuth(last));
+            // (a step this long may be one of another turn)
+            if step.abs() > 1.0 {
+                return Ok(None);
+            }
+            turn += step;
+            last = point;
+        }
+        Ok(Some(if first.distance(from) <= last.distance(from) {
+            turn
+        } else {
+            -turn
+        }))
+    }
+
+    /// Whether the end corner that moves from `vertex` to `corner` stays on the pieces of the
+    /// three edges it ends: short of the split at the far end of each, and of the cone's seam.
+    /// Past one, the pieces beyond hold the same flank, land and cone, so the corner would lie
+    /// on their surfaces and curves, but on another piece's edge. A split keeps its turn on
+    /// the flank and its meridian on a land, so it moves by no more than `margin`; an edge's
+    /// far end that is itself such an end corner moves with the thread, whose certified order
+    /// keeps the two apart.
+    #[allow(clippy::too_many_arguments)]
+    fn end_corner_keeps_its_pieces<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        vertex: O,
+        corner: Point3,
+        end: &Surface,
+        turning: &Turning,
+        margin: f64,
+    ) -> Result<bool> {
+        let base = brep.vertex_point(vertex)?;
+        let Some(travel) = turning.travel(base, corner) else {
+            return Ok(false);
+        };
+        if travel.abs() + margin >= TAU {
+            return Ok(false);
+        }
+        if matches!(end.kind(), SurfaceKind::Cone(_)) {
+            let seam = end.evaluate_point(k, end.natural_uv_domain_with_nurb(k)?.min())?;
+            let seam = turning.azimuth(seam);
+            if !stays_clear_of_seam(turning.azimuth(base), travel, seam, margin) {
+                return Ok(false);
+            }
+        }
+        for edge in brep.vertex_edges(vertex)? {
+            let Some(other) = brep.edge_other_vertex(edge, vertex)? else {
+                return Ok(false);
+            };
+            let there = Self::mapped_corner(brep, executive, other)?;
+            if Self::end_supports(brep, &there)?.is_some() {
+                continue;
+            }
+            let Some(ahead) = Self::edge_turn(k, brep, edge, base, turning)? else {
+                return Ok(false);
+            };
+            if !stops_short_of(travel, ahead, margin) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The corner of an offset flank, a coaxial land and a flat or conical end, taken from
+    /// the flank's section ([`thread_cap_corner`]) instead of cutting the edge's whole curve
+    /// with the third surface. A helix crosses such an end once, so the corner is the end of
+    /// all three edges that meet there. It must stay on those edges' own pieces
+    /// ([`Self::end_corner_keeps_its_pieces`]) and lie on this edge's own curve within a
+    /// quarter of the tolerance. `None` where any of that is not so: the general cut then
+    /// decides.
+    pub(super) fn thread_end_corner_parameter<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        vertex: O,
+        curve: O,
+        tolerance: f64,
+    ) -> Result<Option<f64>> {
+        let faces = Self::mapped_corner(brep, executive, vertex)?;
+        let Some([wall, land, end]) = Self::end_supports(brep, &faces)? else {
+            return Ok(None);
+        };
+        // the distance the flank stood at before
+        let mut before = 0.0;
+        for (face, _) in &faces {
+            if let Some(id) = brep.face_surface(*face)? {
+                if let Some(source) = surface_of(brep, id)?
+                    .kept_sweep()
+                    .and_then(ProceduralSweep::normal_offset_source)
+                {
+                    before = source.distance;
+                }
+            }
+        }
+        // The moved corner can lie past the turns the flank's own support covers.
+        let (wall, _) = executive.get_create_extended_surface(k, brep, wall)?;
+        let net = surface_of(brep, wall)?;
+        let Some(wall) = net.kept_sweep() else {
+            return Ok(None);
+        };
+        let round = surface_of(brep, land)?;
+        let (Some(motion), SurfaceKind::Cone(land)) = (wall.screw(), round.kind()) else {
+            return Ok(None);
+        };
+        let end = surface_of(brep, end)?;
+        let budget = tolerance / 64.0;
+        let cap = match end.kind() {
+            SurfaceKind::Plane(plane) => Some(*plane.position()),
+            _ => AnalyticSupport::of(end).and_then(|cone| {
+                cone_rim(&cone.implicit(), land.canonical().radius, motion, budget)
+            }),
+        };
+        let Some(cap) = cap else {
+            return Ok(None);
+        };
+        let Some((_, near)) =
+            super::ignore_soft(thread_cap_corner_at(k, wall, land, &cap, budget))?.flatten()
+        else {
+            return Ok(None);
+        };
+        // The three edges lie on the flank's net, so their corner is taken there.
+        let Some(corner) = net.offset_screw_corner(near, round, end, budget)? else {
+            return Ok(None);
+        };
+        let (Some(turning), Some(source)) = (Turning::of(motion), wall.normal_offset_source())
+        else {
+            return Ok(None);
+        };
+        // A flank's point moved by `d` turns by at most about `d` over its radius: twice that
+        // covers a split's own turn.
+        let moved = (source.distance - before).abs();
+        let margin = (2.0 * moved + tolerance) / land.canonical().radius;
+        if !Self::end_corner_keeps_its_pieces(
+            k, brep, executive, vertex, corner, end, &turning, margin,
+        )? {
+            return Ok(None);
+        }
+        Self::project_thread_endpoint(k, brep, curve, corner, tolerance, tolerance / 4.0)
+    }
+
     /// The cylinder and torus are tangent on their outer rail. Use the rail's
     /// perpendicular plane to isolate the screw corner, then prove the
     /// resulting point belongs to the actual edge curve.
@@ -377,23 +716,7 @@ impl OffsetGeometryCreation {
         {
             return Ok(ThreadCornerEnd::Parameter(root));
         }
-        let mut faces = Vec::new();
-        for edge in brep.vertex_edges(vertex)? {
-            for edgeuse in brep.edge_edgeuses(edge)? {
-                let Some(face) = brep.edgeuse_face(edgeuse)? else {
-                    continue;
-                };
-                let target = match executive.offset_edgeuse(edgeuse) {
-                    Some(target) => brep.edgeuse_face(target)?,
-                    None => None,
-                };
-                match faces.iter_mut().find(|(source, _)| *source == face) {
-                    Some((_, mapped @ None)) => *mapped = target,
-                    Some(_) => {}
-                    None => faces.push((face, target)),
-                }
-            }
-        }
+        let faces = Self::mapped_corner(brep, executive, vertex)?;
         let [(a, Some(x)), (b, Some(y)), (c, Some(z))] = faces.as_slice() else {
             return Ok(ThreadCornerEnd::Ordinary);
         };
@@ -598,6 +921,105 @@ mod tests {
                 allowed
             );
         }
+    }
+
+    #[test]
+    fn a_coaxial_cone_is_a_flat_end_at_its_land() {
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 1.5, None).unwrap();
+        // a chamfer r = 5 - (z - 1), narrowing upwards
+        let cone = |origin| Implicit::Cone {
+            origin,
+            axis: Vec3::Z,
+            radius: 5.0,
+            tan_angle: -1.0,
+        };
+        let rim = cone_rim(&cone(Vec3::Z), 4.25, &motion, 1e-7).unwrap();
+        assert_eq!(rim.origin(), Vec3::new(0.0, 0.0, 1.75));
+        assert_eq!(rim.z_axis().cross(Vec3::Z), Vec3::ZERO);
+        // 1e-8 beside the axis moves a helix's end by about 18 times that
+        let beside = cone(Vec3::new(1e-8, 0.0, 1.0));
+        assert!(cone_rim(&beside, 4.25, &motion, 1e-7).is_none());
+        assert!(cone_rim(&beside, 4.25, &motion, 2e-7).is_some());
+        // a cylinder has no rim, and a tilted cone no flat one
+        let mut other = cone(Vec3::Z);
+        if let Implicit::Cone { tan_angle, .. } = &mut other {
+            *tan_angle = 0.0;
+        }
+        assert!(cone_rim(&other, 4.25, &motion, 1e-7).is_none());
+        // a tilt of a rounding is allowed for, a real one refused
+        for (tilt, flat) in [(1.8e-16, true), (1e-7, false)] {
+            if let Implicit::Cone {
+                tan_angle, axis, ..
+            } = &mut other
+            {
+                *tan_angle = -1.0;
+                *axis = Vec3::new(tilt, 0.0, 1.0);
+            }
+            assert_eq!(cone_rim(&other, 4.25, &motion, 1e-7).is_some(), flat);
+        }
+    }
+
+    #[test]
+    fn a_rim_square_to_any_axis_and_its_frame_are_right_handed() {
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z, -Vec3::Z] {
+            let [x, y] = square_to(axis).unwrap();
+            assert_eq!(x.dot(axis), 0.0);
+            assert_eq!(x.cross(y), axis);
+        }
+        let axis = Vec3::new(1.0, 2.0, 2.0) * (1.0 / 3.0);
+        let motion = ScrewMotion::new(Vec3::ZERO, axis, 1.5, None).unwrap();
+        let cone = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: motion.axis(),
+            radius: 5.0,
+            tan_angle: -1.0,
+        };
+        let rim = cone_rim(&cone, 4.0, &motion, 1e-7).unwrap();
+        assert!(rim.z_axis().distance(axis) <= 1e-14);
+        assert!(rim.x_axis().dot(axis).abs() <= 1e-14);
+        assert!(rim.origin().distance(axis) <= 1e-14);
+    }
+
+    #[test]
+    fn an_end_corner_is_followed_over_more_than_half_a_turn() {
+        for pitch in [1.5, -1.5] {
+            let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, pitch, None).unwrap();
+            let turning = Turning::of(&motion).unwrap();
+            let on_helix = |angle: f64, lifted: f64| {
+                let [x, y] = turning.frame;
+                (x * det::cos(angle) + y * det::sin(angle)) * 5.0
+                    + Vec3::Z * (pitch * angle / TAU + lifted)
+            };
+            // the flank's own move lifts the helix by a fifth of a turn's rise
+            for turn in [-4.0, -1.0, 0.0, 2.0, 4.0] {
+                let travel = turning
+                    .travel(on_helix(1.0, 0.0), on_helix(1.0 + turn, 0.3))
+                    .unwrap();
+                assert!((travel - turn).abs() <= 1e-12, "{travel} is not {turn}");
+            }
+            // half a turn's rise leaves the turn in doubt
+            assert!(turning
+                .travel(on_helix(1.0, 0.0), on_helix(1.0, 0.74))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn an_end_corner_stops_short_of_a_split_ahead_and_of_a_seam_either_side() {
+        // a split 2 radians ahead, either way round
+        for side in [1.0, -1.0] {
+            assert!(stops_short_of(side * 1.8, side * 2.0, 0.1));
+            assert!(!stops_short_of(side * 1.95, side * 2.0, 0.1));
+            assert!(!stops_short_of(side * 3.0, side * 2.0, 0.1));
+            // moving away from it is never held up
+            assert!(stops_short_of(-side * 5.0, side * 2.0, 0.1));
+        }
+        // from azimuth 3 a seam at -3 is 0.28 ahead, across the half turn
+        assert!(stays_clear_of_seam(3.0, 0.2, -3.0, 0.01));
+        assert!(!stays_clear_of_seam(3.0, 0.3, -3.0, 0.01));
+        assert!(stays_clear_of_seam(3.0, -5.9, -3.0, 0.01));
+        assert!(!stays_clear_of_seam(3.0, -6.0, -3.0, 0.01));
+        assert!(!stays_clear_of_seam(-3.0, 0.0, -3.0, 0.01));
     }
 
     #[test]

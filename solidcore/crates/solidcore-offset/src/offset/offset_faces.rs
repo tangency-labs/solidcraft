@@ -181,6 +181,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::offset::offset_executive::consumed;
+use crate::offset::offset_executive::p1::ThreadEnds;
 use crate::offset::offset_executive::p2::{
     local_operation_simple, local_operation_simple_swallowing,
 };
@@ -198,8 +199,8 @@ use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::local_operation;
 use crate::topology::brep::p5::{
-    remove_splits_of_one_surface, remove_topological_edges_and_vertices, stitch_and_orient,
-    StitchAndOrientOptions,
+    remove_splits_of_one_surface, remove_topological_edges_and_vertices,
+    remove_topological_joins_between_curves, stitch_and_orient, StitchAndOrientOptions,
 };
 use crate::topology::brep::seam_turn::{join_across_seam, seam_split};
 use crate::topology::brep::validation::assert_valid;
@@ -2311,6 +2312,43 @@ fn ordinary_face_offset(
         .into_iter()
         .nth(i)
         .ok_or_else(|| defect(MOVED_SURFACE_NOT_STORED, SM_ERR))
+}
+
+/// The vertices that only split an edge between two faces beside the thread whose walls are among
+/// `replacements`: a land's rim in its end, or a chamfer's. No wall has them.
+pub(super) fn thread_rim_splits(
+    b: &Brep,
+    replacements: &[(FaceId, Surface)],
+) -> Result<Vec<VertexId>> {
+    let walls: BTreeSet<FaceId> = replacements
+        .iter()
+        .filter(|(_, surface)| surface.kept_sweep().is_some())
+        .map(|&(face, _)| face)
+        .collect();
+    let mut beside = BTreeSet::new();
+    for &wall in &walls {
+        for e in face_edges(b, wall)? {
+            beside.extend(edge::faces(b, e, None)?);
+        }
+    }
+    beside.retain(|face| !walls.contains(face));
+    let mut splits = BTreeSet::new();
+    for &face in &beside {
+        for e in face_edges(b, face)? {
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            for v in [start, end].into_iter().flatten() {
+                let [one, other] = *vertex::edges(b, v, None)? else {
+                    continue;
+                };
+                let (one, other) = (edge::faces(b, one, None)?, edge::faces(b, other, None)?);
+                let of_one = one.len() == 2 && one.iter().all(|f| beside.contains(f));
+                if of_one && other.len() == 2 && other.iter().all(|f| one.contains(f)) {
+                    splits.insert(v);
+                }
+            }
+        }
+    }
+    Ok(splits.into_iter().collect())
 }
 
 /// Whether face `f` lies on one of `targets` (the fork marks the target surfaces and
@@ -5216,9 +5254,34 @@ impl OffsetFacesExecutive {
     ) -> Result<bool> {
         let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
         let make = &geometry;
-        let exact = super::screw_reach::prepare_offset(k, b, moved, distance, |id| {
-            ordinary_face_offset(k, b, make, id, distance)
-        });
+        let mut slides = super::screw_reach::ChamferSlides::default();
+        let exact = super::screw_reach::prepare_offset(
+            k,
+            b,
+            moved,
+            distance,
+            |id| ordinary_face_offset(k, b, make, id, distance),
+            &mut slides,
+        );
+        // (the pieces a chamfer's corner leaves are joined first; that failing, the ordinary
+        // offset takes the body as it was)
+        if matches!(exact, Ok(None)) && !slides.is_empty() {
+            let (refusal, reason) = (self.refusal, self.reason.clone());
+            let seam = super::screw_reach::rounded_seam::RoundedSeam::Slides(slides);
+            let rejoined = b.with_rollback(
+                |body| self.offset_across_rounded_seam(k, body, seam, moved, distance, tol),
+                |result| matches!(result, Ok(true)),
+            );
+            return match rejoined {
+                Ok(true) => Ok(true),
+                Err(e) if super::screw_reach::refuses_move(&e) => Err(e),
+                Ok(false) | Err(_) => {
+                    self.refusal = refusal;
+                    self.reason = reason;
+                    Ok(false)
+                }
+            };
+        }
         match exact {
             Ok(Some(replacements)) => {
                 let seam =
@@ -5249,16 +5312,36 @@ impl OffsetFacesExecutive {
                         }
                     }
                 }
-                let result = b.with_rollback(
-                    |body| self.apply_prepared_screw(k, body, replacements, moved, tol, false),
-                    Result::is_ok,
-                );
-                match result {
-                    Ok(()) => return Ok(true),
-                    Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-                    Err(_) => {
-                        self.refusal = refusal;
-                        self.reason = reason;
+                // Marched ends are the second try: they still build where a corner slides past
+                // the split of an edge at the thread's end, which the explicit ones do not follow.
+                for ends in [ThreadEnds::Explicit, ThreadEnds::Marched] {
+                    let given = replacements.clone();
+                    let result = b.with_rollback(
+                        |body| self.apply_prepared_screw(k, body, given, moved, tol, ends),
+                        Result::is_ok,
+                    );
+                    match result {
+                        Ok(()) => return Ok(true),
+                        Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
+                        Err(_) => {
+                            self.refusal = refusal;
+                            self.reason.clone_from(&reason);
+                        }
+                    }
+                }
+                // Last, with such splits joined first: the thread then keeps its edges, and is
+                // moved in place.
+                let splits = thread_rim_splits(b, &replacements)?;
+                if !splits.is_empty() {
+                    let joined = b.with_rollback(
+                        |body| {
+                            remove_topological_joins_between_curves(k, body, &splits)?;
+                            super::thread_in_place::offset(k, body, &replacements, moved)
+                        },
+                        |result| matches!(result, Ok(true)),
+                    );
+                    if crate::error::ignored(joined)? == Some(true) {
+                        return Ok(true);
                     }
                 }
             }
@@ -5305,16 +5388,25 @@ impl OffsetFacesExecutive {
             }
         }
         let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
-        let Some(replacements) =
-            super::screw_reach::prepare_offset(k, body, &selected, distance, |id| {
-                ordinary_face_offset(k, body, &geometry, id, distance)
-            })?
+        let Some(replacements) = super::screw_reach::prepare_offset(
+            k,
+            body,
+            &selected,
+            distance,
+            |id| ordinary_face_offset(k, body, &geometry, id, distance),
+            &mut super::screw_reach::ChamferSlides::default(),
+        )?
         else {
             return Err(failed(OffsetFailure::ReachUncertified {
                 face: first_moved,
             }));
         };
-        self.apply_prepared_screw(k, body, replacements, &selected, tol, joined)?;
+        let ends = if joined {
+            ThreadEnds::RoundedSeamJoined
+        } else {
+            ThreadEnds::Explicit
+        };
+        self.apply_prepared_screw(k, body, replacements, &selected, tol, ends)?;
         Ok(true)
     }
 
@@ -5325,8 +5417,14 @@ impl OffsetFacesExecutive {
         replacements: Vec<(FaceId, Surface)>,
         moved: &[FaceId],
         tol: f64,
-        rounded_seam_joined: bool,
+        ends: ThreadEnds,
     ) -> Result<()> {
+        // (a thread that keeps its faces, edges and vertices gets new geometry on them)
+        if ends == ThreadEnds::Explicit
+            && super::thread_in_place::offset(k, body, &replacements, moved)?
+        {
+            return Ok(());
+        }
         let targets = replacements
             .iter()
             .filter(|(id, _)| moved.contains(id))
@@ -5339,7 +5437,7 @@ impl OffsetFacesExecutive {
             &faces,
             surfaces,
             local_operation::Moves {
-                rounded_seam_joined,
+                ends,
                 ..local_operation::Moves::default()
             },
         )?;
@@ -6748,9 +6846,7 @@ impl OffsetFacesExecutive {
             // place of a round beside it is one edge again: put back, that round ends where the
             // two pieces meet
             if !run_on.is_empty() {
-                let joined = crate::topology::brep::p5::remove_topological_joins_between_curves(
-                    k, b, &run_on,
-                );
+                let joined = remove_topological_joins_between_curves(k, b, &run_on);
                 crate::error::ignored(joined)?;
                 b.refresh_cached_topology();
             }

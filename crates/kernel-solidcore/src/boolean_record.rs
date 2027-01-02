@@ -42,7 +42,7 @@ pub(crate) fn operand(body: &Body, operand: usize, counts: &[(usize, usize)]) ->
 /// ([`crate::heal::heal`]), each face keeping the construction source its faces shared and the
 /// body its regularization protection.
 pub(crate) fn healed(body: &Body) -> Result<Body> {
-    let healed = crate::heal::heal(body, body.split_keep())?;
+    let healed = crate::validation::healed_once(body, || crate::heal::heal(body, body.split_keep()))?;
     let sources = healed.history().map(|h| std::sync::Arc::new(h.face_sources(&[body])));
     Ok(healed.with_face_sources(sources).inherit_regularization_protection(body))
 }

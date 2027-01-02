@@ -635,6 +635,15 @@ enum KeepOld {
     /// intersection, keeps an offset edge only where it is proved on both surfaces; see
     /// [`OffsetGeometryCreation::replace_edge_curves_in`]).
     Decided(bool),
+    /// As `Decided(keep)`, for a thread's certified section: its UV curve lifts within
+    /// `trim_gap` of its 3D curve at equal parameters, so the edge covers it without another
+    /// proof.
+    Section {
+        /// Whether the old edge is kept.
+        keep: bool,
+        /// The certified distance.
+        trim_gap: f64,
+    },
 }
 
 /// A dereference of a null pointer or a cast that fails upstream (undefined
@@ -1071,6 +1080,12 @@ pub trait OffsetExecutive<O> {
     }
     /// Whether the executive has certified an exact thread move.
     fn refines_thread_corners(&self) -> bool {
+        false
+    }
+
+    /// Whether a thread's curves and corners on its flat or conical ends are taken from the
+    /// flank's section.
+    fn explicit_thread_ends(&self) -> bool {
         false
     }
 
@@ -6368,7 +6383,7 @@ impl OffsetGeometryCreation {
             let keep_old = |_: &mut _| -> Result<bool> {
                 Ok(match keep {
                     KeepOld::OnMatchingEnds => true,
-                    KeepOld::Decided(keep) => keep,
+                    KeepOld::Decided(keep) | KeepOld::Section { keep, .. } => keep,
                 })
             };
 
@@ -6492,7 +6507,11 @@ impl OffsetGeometryCreation {
         // when the faces were stitched (a top face 0.00002 wide).
         let edge_tol = brep.edge_tolerance(edge)?;
         let mut gap = edge_tol;
-        if let (Some(c3), Some(uv)) = (curve_3d, uv_curve) {
+        if let KeepOld::Section { trim_gap, .. } = keep {
+            // both curves are trimmed to one interval and turned round together, so the bound
+            // over the whole section holds for its piece
+            gap = trim_gap.min(edge_tol);
+        } else if let (Some(c3), Some(uv)) = (curve_3d, uv_curve) {
             let surface = match brep.edgeuse_face(edgeuse)? {
                 Some(face) => brep.face_surface(face)?,
                 None => None,
@@ -7928,6 +7947,20 @@ impl OffsetGeometryCreation {
                         ThreadCornerEnd::Ordinary => None,
                         ThreadCornerEnd::BranchMissesCorner => return Ok(None),
                         ThreadCornerEnd::Parameter(parameter) => Some(parameter),
+                    };
+                    // A flat or conical end's corner is explicit from the flank's section. (A
+                    // rejoined round keeps its own alternatives below.)
+                    let corner = if corner.is_none() && executive.explicit_thread_ends() {
+                        Self::thread_end_corner_parameter(
+                            k,
+                            brep,
+                            executive,
+                            base_vertex,
+                            curve_3d,
+                            tolerance,
+                        )?
+                    } else {
+                        corner
                     };
                     // Even an unsplit round ends where the offset flank meets its
                     // tangent land circle. Only the rejoined chart needs the
@@ -9370,6 +9403,24 @@ impl OffsetGeometryCreation {
                 // length, and which arc the edge runs is left to its middle below. The
                 // test is on the base edge, so it holds at any offset distance.
                 let other_len = nat_ivl.length() - trim_ivl.length();
+                // The base edge's length, as a part of the whole closed curve. Its own curve does not
+                // tell the part: it can be an arc no longer than the edge. (Only a thread's move asks.)
+                let base = if executive.refines_thread_corners() {
+                    brep.edge_curve(base_edge)?
+                } else {
+                    None
+                };
+                let own_share = match base {
+                    Some(base) => {
+                        let span = brep.edge_interval(base_edge)?;
+                        let (own, _) =
+                            curve_of(brep, base)?.approximate_length(k, &span, 64, false)?;
+                        let (whole, _) =
+                            curve_of(brep, curve_3d)?.approximate_length(k, &nat_ivl, 64, false)?;
+                        own / whole
+                    }
+                    None => 1.0,
+                };
                 let other_arc = distance(out_mid, hi) > tol
                     || (other_len > seam_tol
                         && !open_edge_ends_apart(brep, base_edge, 10.0 * tol)?);
@@ -9428,6 +9479,15 @@ impl OffsetGeometryCreation {
                     }
                     None => None,
                 };
+                // Nor is an arc the edge where a thread's move has taken one end of a short edge past
+                // the other (#42106): the edge has turned over, and runs against its order. Its ends then
+                // slid round the curve by the edge's own share and the arc left out, together, which is
+                // under half a turn; to make the arc told they would have slid the rest of the turn.
+                let told = told.filter(|&outer| {
+                    let left_out = if outer { trim_ivl.length() } else { other_len };
+                    !executive.refines_thread_corners()
+                        || own_share + left_out / nat_ivl.length() >= 0.5
+                });
                 let outside = told
                     .unwrap_or_else(|| distance(out_mid, base_mid) < distance(in_mid, base_mid));
                 if other_arc && outside {
@@ -12296,7 +12356,8 @@ impl OffsetGeometryCreation {
         let (ext_surface2, domain2) = executive.get_create_extended_surface(k, brep, surf2)?;
 
         // locals for surf/surf intersection
-        let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
+        let edge_tol = brep.brep_tolerance(edge)?;
+        let ssi_tol = edge_tol / 4.0;
         let mut march_tol = ssi_tol;
         if executive.refines_thread_corners() {
             let supports = [surface_of(brep, surf1)?, surface_of(brep, surf2)?];
@@ -12357,6 +12418,25 @@ impl OffsetGeometryCreation {
         } else {
             None
         };
+        // The flank's curve on a flat or conical end is explicit too. (A rejoined round keeps
+        // the marched curves its own corner alternatives were proved on.)
+        let section = if section.is_none()
+            && executive.refines_thread_corners()
+            && executive.explicit_thread_ends()
+        {
+            let within = [march_tol, edge_tol];
+            if extension1.kept_sweep().is_some() {
+                let end = surface_of(brep, surf2)?;
+                extension1
+                    .offset_screw_end_section(k, &domain1, end, other, &domain2, within, true)?
+            } else {
+                let end = surface_of(brep, surf1)?;
+                extension2
+                    .offset_screw_end_section(k, &domain2, end, &s1, &domain1, within, false)?
+            }
+        } else {
+            section
+        };
         // Not upstream: the executive may have worked this intersection out ahead, on a
         // worker, from these faces' extended surfaces as they were then
         // ([`MateSsiAhead`]); it is taken only where the mate's own inputs read exactly
@@ -12376,6 +12456,7 @@ impl OffsetGeometryCreation {
             _ => None,
         };
         let from_ahead = made.is_some();
+        let from_section = section.is_some();
         let mut ssi = match made {
             Some(ssi) => ssi,
             None => mate_intersection(
@@ -12399,6 +12480,10 @@ impl OffsetGeometryCreation {
         let analytic2 = create_analytic_extension(k, surface_of(brep, surf2)?, margin2)?;
         let tol = brep.brep_tolerance(edge)?;
         let tangency = self.tangency_tol_radians();
+        // A thread section keeps its certified distances only while its curves stay as they are:
+        // two analytic faces, or a join, would replace them.
+        let certified = (from_section && (analytic1.is_none() || analytic2.is_none()))
+            .then_some(ssi.curves_3d.len());
         let finished = match ahead.as_mut() {
             Some(a) if from_ahead => a.take_finished(k, [&analytic1, &analytic2], tol, tangency),
             _ => None,
@@ -12416,6 +12501,11 @@ impl OffsetGeometryCreation {
                 tangency,
             )?,
         }
+        let section_gaps = if certified == Some(ssi.curves_3d.len()) {
+            core::mem::take(&mut ssi.deviations)
+        } else {
+            Vec::new()
+        };
 
         // (not upstream, #40910) the exact arcs of one conic through a point where the offsets
         // touch are one arc where the edge itself runs on through its faces' touching point.
@@ -12914,6 +13004,17 @@ impl OffsetGeometryCreation {
             crate::surface::surface::exact_pieces::trim_unsnapped(k, c, ti, OP_MATE)?;
         }
 
+        // (a curve started again at another seam has a handle of its own, and no certified gap)
+        let trim_gap = curves_3d
+            .iter()
+            .position(|&c| c == curve_3d_found)
+            .and_then(|i| section_gaps.get(i).copied())
+            .filter(|gap| gap.is_finite() && *gap >= 0.0);
+        let decided = |keep| match trim_gap {
+            Some(trim_gap) => KeepOld::Section { keep, trim_gap },
+            None => KeepOld::Decided(keep),
+        };
+
         // Replace Curve of edge and set its new domain.
         let copy_3d = curve_of(brep, curve_3d_found)?.copy(k)?;
         let copy_3d_h = store_curve(brep, copy_3d)?;
@@ -12922,7 +13023,7 @@ impl OffsetGeometryCreation {
         // edge whose ends match is kept only when proved on both extended surfaces, see
         // `replace_edge_curves_in`; an inverted edge never keeps its curve, so it is not
         // checked)
-        let keep = KeepOld::Decided(
+        let keep = decided(
             !inverted && Self::keeps_old_edge(k, brep, offset_edgeuse, curve_3d_found, [&s1, &s2])?,
         );
         Self::replace_edge_curves_in(
@@ -12940,7 +13041,7 @@ impl OffsetGeometryCreation {
         // when appropriate - change the pOtherOffsetEdgeuse geometry
         // GWC:BUG?? These two Edgeuses point to the same edge - these two calls should
         //           have the same 3DCurve. It's ok: At this point they do not (yet) point to the same edge.
-        let keep = KeepOld::Decided(
+        let keep = decided(
             !inverted
                 && Self::keeps_old_edge(k, brep, other_offset_edgeuse, copy_3d_h, [&s1, &s2])?,
         );

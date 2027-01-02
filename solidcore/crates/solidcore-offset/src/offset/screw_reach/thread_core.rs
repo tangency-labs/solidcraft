@@ -372,9 +372,14 @@ pub(super) fn wall_sections(
     t: f64,
 ) -> Result<Option<[(FaceId, Wall); 2]>> {
     let (ids, surfaces): (Vec<_>, Vec<_>) = walls.into_iter().unzip();
-    let Some(families) = family::collect(k, body, &ids, &surfaces, motion)? else {
+    let Some(families) = family::collect(k, body, &ids, &surfaces, motion, 0.0)? else {
         return Ok(None);
     };
+    // (the sections below are those of walls that keep their place along the axis)
+    let kept = Ivl::from(0.0);
+    if families.iter().any(|family| family.shift.along != kept) {
+        return Ok(None);
+    }
     let [first, second] = families.as_slice() else {
         return Ok(None);
     };
@@ -518,6 +523,7 @@ fn consumed_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Core>> {
         return Ok(None);
     };
     let radii = [inner.radius, outer.radius];
+    let sections = sections.map(|(points, before, after)| (points, [before, after], None));
     let band = section_band(k, motion, sections, radii, (radial, away))?;
     if !band.closed_at_inner_land(1.0)? {
         return Ok(None);

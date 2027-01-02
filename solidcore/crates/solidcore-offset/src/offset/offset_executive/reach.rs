@@ -4817,6 +4817,26 @@ fn cylinder_section(
     Ok(along_line(radical.quadric(), &line).map(|along| (axis, line, along)))
 }
 
+/// Newton's start for a piece of a moved thread flank's edge on a plane ([`EdgeBounds::start_at_foot`]):
+/// the parameters of the edge's point at the piece's middle, `at`, on the net ([`net::Net::foot`];
+/// `foot` carries them from piece to piece), as [`net::section_quadric_meets`] starts. A flank winds
+/// several turns and meets the plane on each: started from the last piece's meeting, the pieces
+/// after one that found another turn's stayed on that one, the bound was of a meeting far away, and
+/// which it was depended on the order of the pieces.
+///
+/// # Errors
+///
+/// A cancel.
+fn start_at_foot(
+    net: &net::Net,
+    at: Dv,
+    foot: &std::cell::Cell<Option<[f64; 2]>>,
+) -> Result<Option<[f64; 3]>> {
+    let at = Vec3::new(at.x.v.mid(), at.y.v.mid(), at.z.v.mid());
+    foot.set(net.foot(at, foot.get())?);
+    Ok(foot.get().map(|[u, v]| [u, v, 0.0]))
+}
+
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
 /// net meet in the edge's normal sections ([`local_extension_reach`]): the plane's trace
 /// `x0(s) + τ u(s)` there meets the net (or its extension) at a `τ` proved for every section
@@ -5538,7 +5558,20 @@ pub struct EdgeBounds {
     held: BTreeMap<(crate::topology::EdgeId, EdgeQuantity), EdgeBound>,
     covered_edges: BTreeSet<crate::topology::EdgeId>,
     covered_vertices: BTreeSet<crate::topology::VertexId>,
+    /// The one edge to bound, where the bounds are found ahead ([`Self::of_edge`]).
+    only: Option<crate::topology::EdgeId>,
+    /// Whether a moved net's meeting much farther away than the net is large is given up
+    /// ([`Self::keep_near`]).
+    near: bool,
+    /// Whether a moved net's meeting with a plane is looked for from the edge's own place on the net
+    /// ([`Self::start_at_foot`]).
+    at_foot: bool,
 }
+
+/// How many times its own size a carried net may reach ([`EdgeBounds::keep_near`]). A flank of an
+/// M20 hole moved back by half its move reaches 1.15 times; those that meet nothing near by pass
+/// every size, over 800 times when they were stopped.
+const FARTHEST: f64 = 4.0;
 
 impl EdgeBounds {
     /// Forgets every bound and every covered edge and vertex.
@@ -5546,6 +5579,20 @@ impl EdgeBounds {
         self.held.clear();
         self.covered_edges.clear();
         self.covered_vertices.clear();
+    }
+
+    /// Gives up a moved net's reach once it is [`FARTHEST`] times as long as the net is large.
+    /// Past its sides a net's end spans are continued: a thread's flank carried past the thread's
+    /// end met the end's plane 137 m away, and the reach took minutes to bound.
+    pub(crate) fn keep_near(&mut self) {
+        self.near = true;
+        self.at_foot = true;
+    }
+
+    /// Looks for a moved net's meeting with a plane from the edge's own place on the net
+    /// ([`start_at_foot`]).
+    pub(crate) fn start_at_foot(&mut self) {
+        self.at_foot = true;
     }
 
     /// (solidcraft#18252) Notes `edges` and `vertices` as covered by the move: they have no
@@ -5557,6 +5604,58 @@ impl EdgeBounds {
     ) {
         self.covered_edges.extend(edges);
         self.covered_vertices.extend(vertices);
+    }
+
+    /// The bounds the reach of `faceuse`'s face asks of its edge `e` alone, found ahead of
+    /// that reach, as [`local_extension_reach_across`] finds and records them there. A refusal
+    /// is left to the reach itself, which meets it again; what was bounded before it is
+    /// recorded. `not_followed` is that reach's own set: a bound says nothing of the set it was
+    /// found with.
+    #[allow(clippy::too_many_arguments)] // those of `local_extension_reach_across`
+    pub(super) fn of_edge(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        (faceuse, e): (FaceuseId, crate::topology::EdgeId),
+        moved: &[(FaceId, &Surface)],
+        kept: &[(FaceId, &Surface)],
+        bands: &[(FaceId, [FaceId; 2])],
+        tangency_tol_radians: f64,
+        round: &Rounds,
+        tori: bool,
+        turned_over: bool,
+        not_followed: &BTreeSet<crate::topology::EdgeId>,
+    ) -> Self {
+        let mut bounds = Self {
+            held: BTreeMap::new(),
+            covered_edges: self.covered_edges.clone(),
+            covered_vertices: self.covered_vertices.clone(),
+            only: Some(e),
+            near: self.near,
+            at_foot: self.at_foot,
+        };
+        let _ = local_extension_reach_across(
+            k,
+            b,
+            faceuse,
+            moved,
+            kept,
+            bands,
+            tangency_tol_radians,
+            &mut bounds,
+            round,
+            tori,
+            turned_over,
+            not_followed,
+        );
+        bounds
+    }
+
+    /// Takes over the bounds of `ahead` ([`Self::of_edge`]) that are not held yet.
+    pub(super) fn take(&mut self, ahead: Self) {
+        for (of, bound) in ahead.held {
+            self.held.entry(of).or_insert(bound);
+        }
     }
 
     /// Whether edge `e` is covered by the move ([`Self::cover`]).
@@ -7042,7 +7141,9 @@ pub fn local_extension_reach_across(
     // which is not its neighbour grows onto that face between its edges, which no edge's
     // bound sees. Its new surface is proved clear of every such face's surface
     // ([`moved_face_clear`]), or the move stays refused, as it was.
-    if let Some((own, s)) = own_face.and_then(|face| moved.iter().find(|(f, _)| *f == face)) {
+    // (once, by the reach itself, not for each edge bounded ahead of it)
+    let own_new = own_face.and_then(|face| moved.iter().find(|(f, _)| *f == face));
+    if let (Some((own, s)), None) = (own_new, bounds.only) {
         if let Some(new @ (Exact::Torus(_) | Exact::Quadric(Implicit::Sphere { .. }))) =
             exact_class(k, s, tolerance)?
         {
@@ -7073,6 +7174,9 @@ pub fn local_extension_reach_across(
             let Some(e) = eu::edge(b, edgeuse)? else {
                 continue;
             };
+            if bounds.only.is_some_and(|only| only != e) {
+                continue;
+            }
             // the corner at the edge use's start (the loop closes: every vertex once)
             let start = match eu::vertexuse(b, edgeuse)? {
                 Some(vu) => crate::topology::vertexuse::vertex(b, vu)?,
@@ -7080,7 +7184,8 @@ pub fn local_extension_reach_across(
             };
             // (solidcraft#18252) a corner of a recess the move covers has no image
             let start = start.filter(|v| !bounds.covers_vertex(*v));
-            if let Some(vertex) = start {
+            // (no corner's bound is recorded, so none is found ahead)
+            if let Some(vertex) = start.filter(|_| bounds.only.is_none()) {
                 let at = Corner {
                     vertex,
                     own: own_face,
@@ -7343,6 +7448,20 @@ pub fn local_extension_reach_across(
                     },
                 })
             };
+            // how far a moved net may reach ([`EdgeBounds::keep_near`])
+            let near = bounds.near && net_moved;
+            let at_foot = bounds.at_foot && net_moved;
+            let farthest = |net: &net::Net| {
+                if near {
+                    FARTHEST * net.size()
+                } else {
+                    f64::INFINITY
+                }
+            };
+            let near_enough = |found: PieceBound, farthest: f64| match found {
+                PieceBound::Value { lower, .. } if lower > farthest => Err(uncertified()),
+                found => Ok(found),
+            };
             let (reach, apart, crosses) = match (&own, &other) {
                 (&Exact::Plane(a), &Exact::Plane(c)) => {
                     match plane_pair(a, c, tangent_sine, tolerance) {
@@ -7548,6 +7667,7 @@ pub fn local_extension_reach_across(
                     } else {
                         (c, a)
                     };
+                    let farthest = farthest(first).max(farthest(second));
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         let found = net_pair_piece(over, mid, dt, first, second, &guess)?;
                         // offset nets share no stored row (a helical wall in half-turn
@@ -7555,7 +7675,7 @@ pub fn local_extension_reach_across(
                         if !(matches!(found, PieceBound::Unknown)
                             && (first.is_offset() || second.is_offset()))
                         {
-                            return Ok(found);
+                            return near_enough(found, farthest);
                         }
                         let nets = (&**first, &**second);
                         let joined = joined_nets_piece(k, over, mid, dt, nets, &rows, tolerance)?;
@@ -7580,9 +7700,15 @@ pub fn local_extension_reach_across(
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
+                    let foot = std::cell::Cell::new(None);
                     let followed = n.is_closed() || !not_followed.contains(&e);
+                    let farthest = farthest(n);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_net_piece(over, mid, dt, plane, n, &guess, followed))
+                        if at_foot {
+                            guess.set(start_at_foot(n, mid.0, &foot)?);
+                        }
+                        let found = plane_net_piece(over, mid, dt, plane, n, &guess, followed);
+                        near_enough(found, farthest)
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -7615,9 +7741,12 @@ pub fn local_extension_reach_across(
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
                     let boundary_sides = std::cell::Cell::new(None);
+                    let farthest = farthest(n);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         k.work_counters.add_reach_net_section();
-                        quadric_net_piece(over, mid, dt, q, n, &guess, &boundary_sides)
+                        let found =
+                            quadric_net_piece(over, mid, dt, q, n, &guess, &boundary_sides)?;
+                        near_enough(found, farthest)
                     };
                     // recorded under the quadric's bits and the net's ([`net::Net::bits`]),
                     // the same from either face: the second face takes the first's bound
@@ -13222,6 +13351,62 @@ mod tests {
             "{} < {farthest}",
             within(centre)
         );
+    }
+
+    /// Bounds found ahead edge by edge ([`EdgeBounds::of_edge`]) are the ones the reach finds
+    /// itself: it takes them, bounds nothing more, and comes out the same.
+    #[test]
+    fn edge_bounds_found_ahead_give_the_same_reach() {
+        let mut k = Kernel::default();
+        let (b, round, _, bottom) = rounded_cube(&mut k);
+        let net = bare_net(&k, &b, round);
+        let moved_bottom = Surface::from(crate::surface::plane::Plane::from_normal(
+            Point3::new(0.0, 0.0, -2.0),
+            Vec3::Z,
+        ));
+        let moved = [(bottom, &moved_bottom)];
+        let kept = [(round, &net)];
+        let reaches = |held: &mut EdgeBounds| {
+            [round, bottom].map(|f| {
+                local_extension_reach(&k, &b, faceuse_of(&b, f), &moved, &kept, 1e-3, held)
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let mut itself = EdgeBounds::default();
+        let expected = reaches(&mut itself);
+
+        let mut ahead = EdgeBounds::default();
+        for f in [round, bottom] {
+            for e in crate::topology::topology_traverser::face_edges(&b, f).unwrap() {
+                let edge = (faceuse_of(&b, f), e);
+                let round = &Rounds::ALL;
+                let found = ahead.of_edge(
+                    &k,
+                    &b,
+                    edge,
+                    &moved,
+                    &kept,
+                    &[],
+                    1e-3,
+                    round,
+                    false,
+                    false,
+                    &BTreeSet::new(),
+                );
+                ahead.take(found);
+            }
+        }
+        assert!(itself.held() > 0);
+        // on the same inputs, bit for bit, so the reach takes each one
+        let inputs = |held: &EdgeBounds| {
+            let each = held.held.iter();
+            each.map(|(key, bound)| (*key, bound.on.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(inputs(&ahead), inputs(&itself));
+        assert_eq!(reaches(&mut ahead), expected);
+        assert_eq!(ahead.held(), itself.held(), "nothing was bounded again");
     }
 
     /// #22808: `(Exact::Plane, Exact::Net)` edge bounds are cached in [`EdgeBounds`] across

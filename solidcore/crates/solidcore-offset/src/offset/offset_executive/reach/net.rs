@@ -1535,6 +1535,24 @@ impl Net {
         Ok(false)
     }
 
+    /// The diagonal of the box about the control points; infinite where a weight is not positive.
+    pub(super) fn size(&self) -> f64 {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for at in self.cn.pw.chunks_exact(4) {
+            let &[x, y, z, w] = at else {
+                return f64::INFINITY;
+            };
+            if w <= 0.0 {
+                return f64::INFINITY;
+            }
+            for ((lo, hi), c) in lo.iter_mut().zip(&mut hi).zip([x, y, z]) {
+                *lo = lo.min(c / w);
+                *hi = hi.max(c / w);
+            }
+        }
+        (Vec3::from(hi) - Vec3::from(lo)).length()
+    }
+
     /// Whether the net is taken offset from its stored control net.
     pub(super) fn is_offset(&self) -> bool {
         self.offset.is_some()

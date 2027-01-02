@@ -32,6 +32,8 @@ mod inner_rail;
 
 pub(in crate::offset) enum RoundedSeam {
     Join(SplitRound),
+    /// Not a round: a chamfer whose corners slide past a piece's end or a seam.
+    Slides(super::ChamferSlides),
     Turn {
         seam: EdgeId,
         owner: FaceId,
@@ -60,6 +62,7 @@ impl RoundedSeam {
     pub(in crate::offset) fn rechart(self, k: &mut Kernel, body: &mut Brep) -> Result<bool> {
         match self {
             Self::Join(split) => split.join(k, body).map(|()| true),
+            Self::Slides(slides) => slides.rechart(k, body),
             Self::Turn {
                 seam,
                 owner,

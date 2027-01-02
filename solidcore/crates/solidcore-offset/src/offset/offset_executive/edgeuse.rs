@@ -1489,6 +1489,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.refined_rounded_thread_corners()
     }
 
+    fn explicit_thread_ends(&self) -> bool {
+        self.inner.explicit_thread_ends()
+    }
+
     fn moves_open_sheet(&self) -> bool {
         self.inner.moves_open_sheet()
     }

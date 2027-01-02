@@ -2426,9 +2426,8 @@ fn note_past_loop(warning: &mut Option<String>, what: &str, report: &kernel::Pat
 
 /// Offset Face's move of the faces at `faces` by `d` ([`kernel::offset_faces`]), done by the
 /// feature itself and by a pattern or mirror that repeats it. A thread's flank is moved exactly,
-/// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
-/// (#14683). Any other swept face is moved as a spline fitted to its offset, and so fewer faces are
-/// sweeps: `warning` then says so, once.
+/// as a sweep (#14683). A swept face the exact move does not fit is moved as a spline fitted to its
+/// offset, and so fewer faces are sweeps: `warning` then says so, once.
 /// `before` is [`before_this`] of `mb`.
 fn offset_faces_noting(
     by: MovedBy<'_>,
@@ -2442,12 +2441,7 @@ fn offset_faces_noting(
     refuse_round_left_on_edge(by, before.unwrap_or(mb), before.map(|_| mb.traced()).as_ref(), faces, None)?;
     let moved = kernel::offset_faces(body, faces, d)?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
-        append_warning(
-            warning,
-            format!(
-                "{APPROXIMATE_FLANK}: Offset Face moves a thread's flank exactly only when the thread runs along a world axis and its groove starts in a world plane (XY, YZ or ZX)"
-            ),
-        );
+        append_warning(warning, APPROXIMATE_FLANK.to_owned());
     }
     Ok(moved)
 }
@@ -2609,7 +2603,7 @@ fn work_stopped(e: &kernel::KernelError) -> bool {
 const ROUND_LEFT_ON_EDGE: &str =
     "the fillet beside this face rests on an edge, so it cannot follow the face: move the face first, then make the fillet";
 
-/// The start of [`offset_faces_noting`]'s warning.
+/// [`offset_faces_noting`]'s warning.
 const APPROXIMATE_FLANK: &str = "a swept face, such as a thread's flank, was moved approximately, as a spline fitted to its offset";
 
 /// Warn of a modelled thread depth that ran past its wall, given as (depth, wall length) (#30844).
@@ -37631,6 +37625,12 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
     // before that (`piece_face_names`), or the plain way, keeps meaning the one piece it found.
     let follows_whole_faces = matches!(f.kind, FeatureKind::OffsetFace { .. }) && !f.plain_face_names && !f.piece_face_names;
     let mut whole: Vec<(usize, Vec<(usize, usize, Vec3)>)> = Vec::new();
+    // Many faces moved at once (a thread's) are each a search on the exact face.
+    if matches!(f.kind, FeatureKind::OffsetFace { .. }) && f.face_names.len() > 1 {
+        let picks = g.kind.face_points();
+        let picks: Vec<(Vec3, &str)> = picks.into_iter().zip(f.face_names.iter().map(String::as_str)).collect();
+        crate::name_lookup::warm_pick_points(&fst, f.kind.face_body(), &picks, follows_whole_faces);
+    }
     for (k, (p, n)) in g.kind.face_points_mut().into_iter().zip(&f.face_names).enumerate() {
         if n.is_empty() {
             continue;

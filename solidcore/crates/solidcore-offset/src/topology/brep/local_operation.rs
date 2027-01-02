@@ -88,7 +88,9 @@ use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
-use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
+use crate::offset::offset_executive::p1::{
+    EliminatedBand, OffsetExecutive, OffsetOperation, ThreadEnds,
+};
 use crate::offset::offset_executive::p2::OffsetNotifications;
 use crate::offset::offset_executive::reach::{
     edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
@@ -2288,9 +2290,8 @@ pub fn local_operation(
 /// What the caller of a local operation knows of its new surfaces.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Moves {
-    /// A rounded thread's adjacent support charts were joined before
-    /// ([`OffsetExecutive::set_thread_reach`]).
-    pub rounded_seam_joined: bool,
+    /// How a thread's ends are made ([`OffsetExecutive::set_thread_reach`]).
+    pub ends: ThreadEnds,
     /// [`MovedSupport::turned_over`] of one of them.
     pub turned_over: bool,
     /// Each is its face's own support moved as a whole ([`MovedSupport`]).
@@ -2335,6 +2336,9 @@ pub(crate) fn local_operation_for_thread(
     // (not upstream, tangency-labs/solidcraft#36673) moved edges end on the kept edge of two
     // faces that meet nearly tangentially first; refused so, the operation is tried as it was
     // before, and its result or refusal is the one given.
+    // (a thread's flanks only carried elsewhere, tangency-labs/solidcraft#42106, are tried once: a
+    // refusal there costs seconds, and the other ways end in the same one)
+    let once = carries_offset_flanks(b, faces, &surfaces)?;
     let blunt_end = Cell::new(false);
     let closed_a_recess = Cell::new(false);
     let how = How {
@@ -2345,7 +2349,7 @@ pub(crate) fn local_operation_for_thread(
     let before = surfaces.clone();
     let last = surfaces.clone();
     let first = match attempted(k, b, faces, surfaces, notifications, how) {
-        Err(e) if blunt_end.get() && !e.is_cancelled() => {
+        Err(e) if blunt_end.get() && !once && !e.is_cancelled() => {
             let how = How {
                 attempt: Attempt::AsGiven,
                 ..how
@@ -2361,7 +2365,7 @@ pub(crate) fn local_operation_for_thread(
                 "unturned local_operation_on returned None without cone-seam clearing",
             ));
         }
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(e) if once || e.is_unported_or_cancelled() => return Err(e),
         Err(e) => e,
     };
     let seam_opened = matches!(
@@ -2591,6 +2595,84 @@ fn away_from_axis(
     let w = p - placement.origin();
     let side = n.dot(w - z * w.dot(z));
     Ok((side.abs() > 0.5 * radius.abs() * n.length()).then_some(side > 0.0))
+}
+
+/// Whether some of `faces` are screw flanks that are another's normal offset, and the operation onto
+/// `surfaces` only carries them ([`only_carries_flanks`]).
+fn carries_offset_flanks(b: &Brep, faces: &[FaceId], surfaces: &[Surface]) -> Result<bool> {
+    let offset = |new: &Surface| {
+        new.kept_sweep()
+            .is_some_and(|definition| definition.normal_offset_source().is_some())
+    };
+    Ok(surfaces.iter().any(offset) && only_carries_flanks(b, faces, surfaces, faces)?)
+}
+
+/// Whether one of `faces` may be a thread's flank that an earlier move left without its definition: a
+/// net beside two cylinders of different radii about one axis, the thread's lands.
+fn any_bare_flank(b: &Brep, faces: &[FaceId]) -> Result<bool> {
+    for &face in faces {
+        let bare = face_ops::surface(b, face)?.is_some_and(|own| {
+            own.kept_sweep().is_none() && matches!(own.kind(), SurfaceKind::BSpline(_))
+        });
+        if !bare {
+            continue;
+        }
+        let mut lands: Vec<(Axis2Placement, f64)> = Vec::new();
+        for e in face4::edges(b, face, None, false, None)? {
+            for other in crate::topology::edge::faces(b, e, None)? {
+                if other != face {
+                    lands.extend(face_ops::surface(b, other)?.and_then(cylinder_axis));
+                }
+            }
+        }
+        let Some((first, radius)) = lands.pop() else {
+            continue;
+        };
+        let (at, axis) = (first.origin(), first.z_axis());
+        let other_land = lands.iter().any(|(placement, r)| {
+            let off = placement.origin() - at;
+            placement.z_axis().cross(axis).length() < EFF_ZERO_SQRT
+                && off.cross(axis).length() < b.tolerance()
+                && (r.abs() - radius.abs()).abs() > b.tolerance()
+        });
+        if other_land {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether every moved screw flank that is another's normal offset keeps its offset and its pitch,
+/// so that the operation carries it by a rigid motion and does not offset it further.
+fn only_carries_flanks(
+    b: &Brep,
+    faces: &[FaceId],
+    surfaces: &[Surface],
+    moved: &[FaceId],
+) -> Result<bool> {
+    let offset_of = |surface: &Surface| {
+        let definition = surface.kept_sweep()?;
+        let source = definition.normal_offset_source()?;
+        Some((
+            source.distance,
+            source.parameters,
+            definition.screw()?.pitch(),
+        ))
+    };
+    for (&face, new) in faces.iter().zip(surfaces) {
+        if !moved.contains(&face)
+            || new
+                .kept_sweep()
+                .is_none_or(|definition| definition.normal_offset_source().is_none())
+        {
+            continue;
+        }
+        let before = face_ops::surface(b, face)?.and_then(offset_of);
+        if before.is_none() || before != offset_of(new) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
@@ -2858,16 +2940,37 @@ fn local_operation_on(
                 .kept_sweep()
                 .is_some_and(|definition| definition.normal_offset_source().is_some())
     }) {
-        let reach = crate::offset::screw_reach::thread_extension_reach(
-            k, b, &all_faces, &new_list, &moved,
-        )?
-        .ok_or_else(|| {
-            SolidError::invalid_input(
-                OP,
-                "the screw offset's adjacent supports do not have a certified reach",
-            )
-        })?;
-        executive.set_thread_reach(reach, how.moves.rounded_seam_joined);
+        // Flanks an earlier offset moved, now only carried elsewhere, that could not be moved in
+        // place (`thread_in_place::carry`), are taken as the nets they are stored as, with the
+        // reach every other face takes: an exact offset is continued only with a thread's own
+        // reach.
+        if only_carries_flanks(b, &all_faces, &new_list, &moved)? {
+            executive.set_carried_flanks();
+            for (&face, new) in all_faces.iter().zip(&mut new_list) {
+                let own = b.face_mut(face)?.surface.as_mut();
+                for surface in own.into_iter().chain([new]) {
+                    if surface
+                        .kept_sweep()
+                        .is_some_and(|sweep| sweep.normal_offset_source().is_some())
+                    {
+                        surface.clear_definition();
+                    }
+                }
+            }
+        } else {
+            let reach = crate::offset::screw_reach::thread_extension_reach(
+                k, b, &all_faces, &new_list, &moved,
+            )?;
+            let Some(reach) = reach else {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "the screw offset's adjacent supports do not have a certified reach",
+                ));
+            };
+            executive.set_thread_reach(reach, how.moves.ends);
+        }
+    } else if how.moves.rigid && !how.moves.turned_over && any_bare_flank(b, &moved)? {
+        executive.set_carries_bare_flank();
     }
     if drop_swallowed {
         executive.set_drop_swallowed();
@@ -3092,6 +3195,21 @@ pub(super) fn refuse_unsound(
     b: &mut Brep,
     input: &mut InputStanding,
 ) -> Result<()> {
+    refuse_unsound_facing(k, b, input, false)
+}
+
+/// [`refuse_unsound`], where the caller may have shown that `b` faces out (`faces_out`): its volume
+/// is then not measured, if it is a manifold solid.
+///
+/// # Errors
+///
+/// Those of [`refuse_unsound`].
+pub(crate) fn refuse_unsound_facing(
+    k: &mut Kernel,
+    b: &mut Brep,
+    input: &mut InputStanding,
+    faces_out: bool,
+) -> Result<()> {
     use crate::error::offset::Unsoundness;
     let (mut copy, mut found, mut added) = measure_result(k, b, input)?;
     // (not upstream, #37554) a vertex that misses its tolerance by the rounding of a second
@@ -3126,7 +3244,7 @@ pub(super) fn refuse_unsound(
         lost
     } else if adds_self_crossing_loop(k, &mut copy, input)? {
         Unsoundness::LoopCrossesItself
-    } else if found.manifold {
+    } else if found.manifold && !faces_out {
         match validation::volume_sign(k, &mut copy)? {
             VolumeSign::Positive(_) => return Ok(()),
             VolumeSign::Negative(_) => Unsoundness::VolumeNotPositive,
@@ -3200,6 +3318,20 @@ type MeasuredResult = (Brep, validation::Standing, Vec<(FailureClass, usize)>);
 /// Those of the copy and the measurements.
 fn measure_result(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result<MeasuredResult> {
     let mut copy = b.clone_standing_for_self()?;
+    // The check reads its edge/face gap samples from the memo: taken beside each other first. One
+    // that fails is left to the check.
+    if !solidcore_kernel::works_alone(k) {
+        let level = validation::CheckLevel::Level2.code();
+        let samples = crate::topology::edgeuse::p1::blend_gap_samples(k, &copy, level, false);
+        if let Some(samples) = crate::error::ignored(samples)? {
+            let taken = solidcore_kernel::work_out_beside(k, samples.len(), |k, i| {
+                samples.get(i).map_or(Ok(()), |sample| sample.take(k))
+            });
+            for sample in taken.into_iter().flatten() {
+                crate::error::ignored(sample.take(k))?;
+            }
+        }
+    }
     let found = validation::standing(k, &mut copy)?;
     // (not upstream) a check that finds nothing adds nothing, whatever the input's: the
     // input is measured only where the body fails something
@@ -3358,7 +3490,7 @@ impl Meridian {
     }
 
     /// Where two meridians cross, `None` where they are parallel.
-    fn meet(self, other: Self) -> Option<(f64, f64)> {
+    pub(crate) fn meet(self, other: Self) -> Option<(f64, f64)> {
         let det = self.n.0 * other.n.1 - self.n.1 * other.n.0;
         if det.abs() <= EFF_ZERO {
             return None;

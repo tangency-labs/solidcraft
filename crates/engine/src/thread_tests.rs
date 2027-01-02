@@ -7650,33 +7650,34 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
     }
 }
 
-/// #16875 and #14683: Offset Face moves a thread's flank exactly, as a sweep, only when the thread
-/// runs along a world axis and its groove starts in a world plane. An M10 rod turned 30° about its
-/// axis and then threaded (its groove started on the rod's own frame), or threaded and then
-/// turned, has its flank moved as a spline fitted to the offset, with a warning saying so. It takes
-/// the exact offset's volume within 1e-4 of it. Unturned, or turned and threaded with the older
-/// start (`start_on_face: false`), the flank stays exact and nothing is said.
+/// #16875 and #14683: Offset Face moves a thread's flank exactly, as a sweep, however the thread
+/// lies: an M10 rod unturned, turned 30° about its axis and then threaded (its groove started on
+/// the rod's own frame, or with the older start, `start_on_face: false`), threaded and then turned,
+/// or threaded and then tilted off the world axes. Each loses the volume the unturned one loses,
+/// within 1e-4 of it, and no warning says the flank was moved approximately.
 #[cfg(feature = "solidcore")]
 #[test]
-fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
+fn offset_face_moves_a_turned_or_tilted_threads_flank_exactly() {
     use solidcraft_kernel::api::record::brep::Surface;
-    // (what, turned before the thread, turned after it, start_on_face, moved exactly)
+    // (what, turned before the thread, the axis it is turned about after it, start_on_face)
     let cases = [
-        ("unturned", false, false, None, true),
-        ("turned 30° and then threaded", true, false, None, false),
-        ("turned 30° and then threaded with the older start", true, false, Some(false), true),
-        ("threaded and then turned 30°", false, true, None, false),
+        ("unturned", false, None, None),
+        ("turned 30° and then threaded", true, None, None),
+        ("turned 30° and then threaded with the older start", true, None, Some(false)),
+        ("threaded and then turned 30°", false, Some([0.0, 0.0, 1.0]), None),
+        ("threaded and then tilted 30° about X", false, Some([1.0, 0.0, 0.0]), None),
+        ("threaded and then tilted 30° about a skew axis", false, Some([1.0, 2.0, 0.5]), None),
     ];
     let mut exact_lost = None;
-    for (what, before, after, start_on_face, exact) in cases {
+    for (what, before, after, start_on_face) in cases {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "body_name": "Rod"}));
-        let turn = |s: &mut Session| {
-            run(s, "solid.move", json!({"bodies": ["Rod"], "axis": [0, 0, 1], "angle": "30 deg"}));
+        let turn = |s: &mut Session, axis: [f64; 3]| {
+            run(s, "solid.move", json!({"bodies": ["Rod"], "axis": axis, "angle": "30 deg"}));
         };
         let mut p = json!({"face": [5, 0, 3], "designation": "M10", "modeled": true});
         if before {
-            turn(&mut s);
+            turn(&mut s, [0.0, 0.0, 1.0]);
             let a = 30f64.to_radians();
             p["face"] = json!([5.0 * a.det_cos(), 5.0 * a.det_sin(), 3.0]);
         }
@@ -7684,8 +7685,8 @@ fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
             p["start_on_face"] = json!(on);
         }
         run(&mut s, "solid.thread", p);
-        if after {
-            turn(&mut s);
+        if let Some(axis) = after {
+            turn(&mut s, axis);
         }
         // The rod's first flank, by its name.
         let flank = {
@@ -7699,7 +7700,7 @@ fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
         let lost = volume - exact_volume(&s, "Rod");
         let warned =
             s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("such as a thread's flank, was moved approximately"));
-        assert_eq!(warned, !exact, "{what}: warned {warned}");
+        assert!(!warned, "{what}: warned");
         let state = s.model.state();
         let kept = state
             .body("Rod")
@@ -7709,18 +7710,376 @@ fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
             .faces
             .iter()
             .any(|f| matches!(&f.surface, Surface::Sweep { definition } if definition.normal_offset.is_some()));
-        assert_eq!(kept, exact, "{what}: the moved flank kept its exact definition: {kept}");
+        assert!(kept, "{what}: the moved flank lost its exact definition");
         let exact_lost = *exact_lost.get_or_insert(lost);
         assert!((lost - exact_lost).abs() <= 1e-4 * exact_lost, "{what}: lost {lost} mm³, exactly {exact_lost} mm³");
     }
+}
+
+/// The flanks of a thread move a second time, on the surfaces the first move left: out and part of the
+/// way back, as when the first clearance was too much. The second move was refused with
+/// "no room could be shown inside the body behind it", as those surfaces have more patches than a
+/// distance bound was allowed to make (8480 on the M100).
+///
+/// The volumes are by hand. A thread's axial profile turns about the axis, so a rod of length `h` has
+/// `h / P` times one pitch's `pi r^2 dz`: the crest `P / 8` wide at the radius `R`, the root at
+/// `R1 = R - 5 sqrt(3) / 16 P` and two flanks of slope `k = tan(30°)`. A flank moved by `d` along its normal
+/// moves `d sqrt(1 + k^2 + (c / r)^2)` along the axis at the radius `r`, `c = P / (2 pi)`, so both flanks add
+/// `2 (h / P) 2 pi d` times the integral of `sqrt((1 + k^2) r^2 + c^2) dr` from `R1` to `R`. What that leaves
+/// out grows with `d^3` and is under 1e-8 of the volume here.
+#[test]
+fn offset_face_moves_a_threads_flanks_a_second_time() {
+    for (what, radius, height, designation, before, moves) in [
+        ("M100x6", 50.0, 26.998, "M100x6", 196_957.715_353, [(0.223, 199_245.533_938), (-0.1727, 197_473.756_944)]),
+        ("M30x3.5", 15.0, 14.0, "M30x3.5", 8_562.314_463, [(0.04, 8_624.158_301), (-0.0127, 8_604.522_882)]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "body_name": "Rod"}));
+        run(&mut s, "solid.thread", json!({"face": [radius, 0, height / 2.0], "designation": designation, "modeled": true}));
+        let made = exact_volume(&s, "Rod");
+        assert!((made - before).abs() < 1e-8 * before, "{what}: {made} for {before}");
+        for (distance, want) in moves {
+            let flanks: Vec<String> = {
+                let state = s.model.state();
+                let rod = state.body("Rod").unwrap();
+                let names = solidcraft_doc::naming::face_names(rod);
+                let faces = &rod.body.record().faces;
+                (0..faces.len()).filter(|&i| matches!(faces[i].surface, Surface::Sweep { .. })).map(|i| names[i].clone()).collect()
+            };
+            assert_eq!(flanks.len(), 2, "{what}: {flanks:?}");
+            run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": flanks, "distance": distance}));
+            let got = exact_volume(&s, "Rod");
+            assert!((got - want).abs() < 1e-8 * want, "{what}, moved by {distance}: {got} for {want}");
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{what}: {:?}", s.model.results);
+    }
+}
+
+/// One flank of a threaded M12x1.75 hole, 8.841 deep, moves into the hole by 0.0191. The hole's end is so
+/// near a split of its rim that the flank's corner slides past it, which the explicit ends of a moved
+/// thread don't follow: the move was refused, though the marched ends build it.
+///
+/// By hand, as in [`offset_face_moves_a_threads_flanks_a_second_time`], for one flank: the 28 x 28 block less the hole's
+/// thread is 6097.612 732 6, and the flank adds 3.668 180 0.
+#[test]
+fn offset_face_moves_a_flank_whose_corner_passes_a_split_of_the_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 28, "width": 28, "height": 8.841, "corner": [-14, -14, 0], "body_name": "Nut"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 8.841], "diameter": 10.1056}));
+    run(&mut s, "solid.thread", json!({"face": [5.0528, 0, 4.4205], "designation": "M12x1.75", "modeled": true}));
+    let made = exact_volume(&s, "Nut");
+    assert!((made - 6_097.612_732_6).abs() < 1e-8 * made, "{made}");
+    // the flank whose corner slides past the split is one of the two, so each is moved on its own
+    let flanks: Vec<String> = {
+        let state = s.model.state();
+        let nut = state.body("Nut").unwrap();
+        let names = solidcraft_doc::naming::face_names(nut);
+        let faces = &nut.body.record().faces;
+        (0..faces.len()).filter(|&i| matches!(faces[i].surface, Surface::Sweep { .. })).map(|i| names[i].clone()).collect()
+    };
+    assert_eq!(flanks.len(), 2, "{flanks:?}");
+    for flank in flanks {
+        run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [flank], "distance": 0.0191}));
+        let got = exact_volume(&s, "Nut");
+        assert!((got - 6_101.280_912_6).abs() < 1e-8 * got, "{flank}: {got}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// The nut of [`offset_face_moves_a_flank_whose_corner_passes_a_split_of_the_rim`] as high as leaves
+/// its thread's last edge half a turn long: counted from the bottom at 8.702, from the top at 8.889.
+/// The other half turn of the same helix runs the opposite way in its middle, so which of the two is
+/// the edge moved is not told by comparing the middles.
+///
+/// By hand: every level section of the nut is the same one turned, before the move and after it, so
+/// both volumes go with the height: 6097.612 732 6 and 6101.280 912 6 at 8.841.
+#[test]
+fn offset_face_moves_a_flank_whose_last_edge_is_half_a_turn() {
+    for height in [8.702, 8.889] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 28, "width": 28, "height": height, "corner": [-14, -14, 0], "body_name": "Nut"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, height], "diameter": 10.1056}));
+        run(&mut s, "solid.thread", json!({"face": [5.0528, 0, height / 2.0], "designation": "M12x1.75", "modeled": true}));
+        let [made, moved] = [6_097.612_732_6, 6_101.280_912_6].map(|v| v * height / 8.841);
+        let got = exact_volume(&s, "Nut");
+        assert!((got - made).abs() < 1e-8 * made, "{height}: {got} for {made}");
+        let flanks: Vec<String> = {
+            let state = s.model.state();
+            let nut = state.body("Nut").unwrap();
+            let names = solidcraft_doc::naming::face_names(nut);
+            let faces = &nut.body.record().faces;
+            (0..faces.len()).filter(|&i| matches!(faces[i].surface, Surface::Sweep { .. })).map(|i| names[i].clone()).collect()
+        };
+        assert_eq!(flanks.len(), 2, "{height}: {flanks:?}");
+        for flank in flanks {
+            run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [flank], "distance": 0.0191}));
+            let got = exact_volume(&s, "Nut");
+            assert!((got - moved).abs() < 1e-8 * moved, "{height}, {flank}: {got} for {moved}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+}
+
+/// A flank of a threaded M6x1 hole, 5.805 deep, offset and then carried along the axis, where its corner
+/// slides past a point that only splits the rim of the hole's end. The move was refused, as the corner has no
+/// place on the piece of the rim it bounds; the pieces are joined first now, as Offset Face joins them.
+///
+/// By hand, as in [`offset_face_moves_a_threads_flanks_a_second_time`] for one flank and
+/// [`move_face_carries_a_flank_that_offset_face_moved`] for the move: the 11.6 x 11.6 block less the hole's thread is
+/// 647.854 231, the offset of 0.0314 adds 1.956 178, and a millimetre along the axis is worth
+/// `pi (R^2 - R1^2) h / P = 53.883 362`.
+#[test]
+fn move_face_carries_an_offset_flank_past_a_split_of_the_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 11.6, "width": 11.6, "height": 5.805, "corner": [-5.8, -5.8, 0], "body_name": "Nut"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, -1], "radius": 2.458_734_122_634_726, "height": 7.805, "axis": [0, 0, 1], "operation": "cut", "targets": ["Nut"]}),
+    );
+    run(&mut s, "solid.thread", json!({"face": [2.458_734_122_634_726, 0, 2.9025], "designation": "M6x1", "modeled": true}));
+    let made = exact_volume(&s, "Nut");
+    assert!((made - 647.854_231).abs() < 1e-8 * made, "{made}");
+    let flank = |s: &Session| {
+        let state = s.model.state();
+        let nut = state.body("Nut").unwrap();
+        let i = nut.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+        solidcraft_doc::naming::face_names(nut)[i].clone()
+    };
+    let picked = flank(&s);
+    run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [&picked], "distance": 0.0314}));
+    let got = exact_volume(&s, "Nut");
+    assert!((got - 649.810_409).abs() < 1e-7 * got, "offset: {got}");
+    run(&mut s, "solid.transform_face", json!({"body": "Nut", "face": picked, "translate": [0, 0, 0.0416]}));
+    let got = exact_volume(&s, "Nut");
+    assert!((got - 652.051_957).abs() < 1e-7 * got, "moved: {got}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+}
+
+/// Each flank of a rod's thread of few turns, M64x6 and 31.306 long, offset and then carried along the
+/// axis twice, there and part of the way back. A flank winds several turns and meets the rod's end on
+/// each; the second move was refused, for the one flank at once and for the other after nine minutes, as the
+/// search for its edge there went from one turn to another. The same on the left-hand thread, which is its
+/// mirror image and so has the same volumes. As the application does, without "Certify geometry".
+///
+/// By hand, as in [`offset_face_moves_a_threads_flanks_a_second_time`] for one flank and, for the moves,
+/// as in [`move_face_carries_a_flank_that_offset_face_moved`]: 89688.024 563 as made, 267.482 276 less
+/// offset by -0.0716, then `pi (R^2 - R1^2) h / P = 3234.086 085` for each millimetre along the axis, more
+/// where the flank moves out of the ridge and less where it moves into it.
+#[test]
+fn move_face_carries_an_offset_flank_of_a_rod_there_and_back() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        for (designation, second) in [("M64x6", false), ("M64x6", true), ("M64x6 LH", false)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 31.306, "body_name": "Rod"}));
+            run(&mut s, "solid.thread", json!({"face": [32, 0, 15.653], "designation": designation, "modeled": true}));
+            let made = exact_volume(&s, "Rod");
+            assert!((made - 89_688.024_563).abs() < 1e-8 * made, "{designation}: {made}");
+            let picked = {
+                let state = s.model.state();
+                let rod = state.body("Rod").unwrap();
+                let mut flanks = rod.body.record().faces.iter().enumerate().filter(|(_, f)| matches!(f.surface, Surface::Sweep { .. }));
+                let (i, _) = flanks.nth(usize::from(second)).unwrap();
+                solidcraft_doc::naming::face_names(rod)[i].clone()
+            };
+            run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [&picked], "distance": -0.0716}));
+            let offset = exact_volume(&s, "Rod");
+            assert!((offset - 89_420.542_286).abs() < 1e-8 * offset, "{designation}, offset: {offset}");
+            let out = if second { -3_234.086_085 } else { 3_234.086_085 };
+            let mut carried = 0.0;
+            for rise in [-0.1815, 0.0629] {
+                run(&mut s, "solid.transform_face", json!({"body": "Rod", "face": picked, "translate": [0, 0, rise]}));
+                carried += rise;
+                let (got, want) = (exact_volume(&s, "Rod"), 89_420.542_286 + out * carried);
+                assert!((got - want).abs() < 1e-7 * want, "{designation}, moved by {rise}: {got} for {want}");
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{designation}: {:?}", s.model.results);
+        }
+    });
+}
+
+/// A flank that Offset Face has moved is carried along the axis up to where the flat beside it closes: 1 %
+/// short of that it is built, and 1 % past it the move is refused and the rod stays as it was. Such moves were
+/// refused only after all the rod's faces had been intersected, half a minute and more.
+///
+/// By hand, for M6x1: an offset by `d` moves the flank at radius `r` by `d sqrt(1 + tan^2 30 + (P / 2 pi r)^2)`
+/// along the axis, out of the ridge. With `d` 0.0063 mm the crest's flat, P/8 at 3 mm, is then 0.132282 mm
+/// wide, and the root's, P/4 at 2.458734 mm, 0.242714 mm. The offset rod holds 256.381 315 mm3, and a
+/// millimetre along the axis is worth `pi (R^2 - R1^2) h / P = 103.357 664`.
+#[test]
+fn move_face_carries_an_offset_flank_until_the_flat_beside_it_closes() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        for (rise, room) in [(0.2403, 0.242_714), (0.2451, 0.242_714), (-0.1309, 0.132_282), (-0.1336, 0.132_282_f64)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 11.135, "body_name": "Rod"}));
+            run(&mut s, "solid.thread", json!({"face": [3, 0, 5.5675], "designation": "M6x1", "modeled": true}));
+            let face = {
+                let state = s.model.state();
+                let rod = state.body("Rod").unwrap();
+                let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+                solidcraft_doc::naming::face_names(rod)[i].clone()
+            };
+            run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [&face], "distance": 0.0063}));
+            let offset = exact_volume(&s, "Rod");
+            assert!((offset - 256.381_315).abs() < 1e-7 * offset, "{offset}");
+            let moved = s.execute("solid.transform_face", &json!({"body": "Rod", "face": face, "translate": [0, 0, rise]}));
+            if f64::abs(rise) < room {
+                moved.unwrap();
+                let (got, want) = (exact_volume(&s, "Rod"), 256.381_315 + 103.357_664 * rise);
+                assert!((got - want).abs() < 2e-7 * want, "{rise}: {got} for {want}");
+            } else {
+                let error = moved.unwrap_err().to_string();
+                assert!(error.contains("the flat of the thread beside it would close on the way"), "{rise}: {error}");
+                assert_eq!(exact_volume(&s, "Rod"), offset, "{rise}");
+            }
+        }
+    });
+}
+
+/// Move Face takes a thread's flank along the axis after Offset Face has moved it. The offset flank
+/// keeps its exact definition, and the move was refused with "the screw offset's adjacent supports do
+/// not have a certified reach", as the thread's two flanks then turn about origins that differ.
+///
+/// By hand, for the block less the hole: the offset as in [`offset_face_moves_a_threads_flanks_a_second_time`],
+/// for one flank. A flank carried by `z` along the axis then takes or gives `pi (R^2 - R1^2) z` in each
+/// of the `h / P` turns; here the first flank gives it. The nut with chamfered ends is summed over the
+/// chamfers' height instead, with the thread's profile cut off at the cone's radius. Each volume is over
+/// 5e-4 of itself away from the one before the move.
+///
+/// A second Offset Face of the carried flank comes last. An offset and a move along the axis commute, so
+/// the volume is that of one flank offset by both distances and carried by the same `z`. Then both
+/// flanks are offset at once, by one more distance each. On the M20 nut the second offset takes the flank's
+/// foot past the middle the thread's root flat had, and the flank's whole length counts there too.
+#[test]
+fn move_face_carries_a_flank_that_offset_face_moved() {
+    for (designation, width, height, radius, chamfer, distance, rise, want, again, last, both, end) in [
+        ("M20x2.5", 34.0, 15.28, 8.646_835, 0.0, 0.0274, 0.0792, 13_607.514_30, 0.05, 13_635.505_75, -0.02, 13_613.112_52),
+        ("M64x6", 104.4, 40.744, 28.752_405, 0.0, -0.0564, 0.2553, 328_157.094_80, 0.12, 328_740.538_96, -0.05, 328_254.335_42),
+        ("M16x2", 27.6, 8.377, 6.917_468, 1.642, -0.0145, 0.0136, 4_865.438_82, 0.04, 4_872.709_77, -0.02, 4_865.438_82),
+    ] {
+        let mut s = Session::default();
+        let half = width / 2.0;
+        run(&mut s, "solid.box", json!({"length": width, "width": width, "height": height, "corner": [-half, -half, 0], "body_name": "Nut"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, -1], "radius": radius, "height": height + 2.0, "axis": [0, 0, 1], "operation": "cut", "targets": ["Nut"]}),
+        );
+        if chamfer > 0.0 {
+            run(&mut s, "solid.chamfer", json!({"edges": [[radius, 0, 0], [radius, 0, height]], "distance": chamfer}));
+        }
+        run(&mut s, "solid.thread", json!({"face": [radius, 0, height / 2.0], "designation": designation, "modeled": true}));
+        let flank = |s: &Session| {
+            let state = s.model.state();
+            let nut = state.body("Nut").unwrap();
+            let i = nut.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(nut)[i].clone()
+        };
+        // the same flank both times, by its name: the first swept face may be the other one by then
+        let face = flank(&s);
+        run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [face], "distance": distance}));
+        run(&mut s, "solid.transform_face", json!({"body": "Nut", "face": face, "translate": [0, 0, rise]}));
+        let got = exact_volume(&s, "Nut");
+        assert!((got - want).abs() < 5e-7 * want, "{designation}: {got} for {want}");
+        run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [face], "distance": again}));
+        let got = exact_volume(&s, "Nut");
+        assert!((got - last).abs() < 5e-7 * last, "{designation}, offset again: {got} for {last}");
+        let flanks: Vec<String> = {
+            let state = s.model.state();
+            let nut = state.body("Nut").unwrap();
+            let names = solidcraft_doc::naming::face_names(nut);
+            let faces = &nut.body.record().faces;
+            (0..faces.len()).filter(|&i| matches!(faces[i].surface, Surface::Sweep { .. })).map(|i| names[i].clone()).collect()
+        };
+        assert_eq!(flanks.len(), 2, "{designation}: {flanks:?}");
+        run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": flanks, "distance": both}));
+        let got = exact_volume(&s, "Nut");
+        assert!((got - end).abs() < 5e-7 * end, "{designation}, both flanks: {got} for {end}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{designation}: {:?}", s.model.results);
+    }
+}
+
+/// The corner of a carried flank on a chamfered end slides past the end of the land's piece it bounds: the
+/// pieces are joined first. The move was refused, though it is a 25th of the pitch.
+///
+/// By hand, summed over the height as in [`move_face_carries_a_flank_that_offset_face_moved`]: 429.522 55 mm3
+/// for the rod, 424.513 78 with one flank offset. That flank carried by 0.0596 along the axis gives
+/// 419.439 81 one way and 429.587 75 the other, so the same move of the two flanks gives one each.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_carried_flanks_corner_slides_past_the_end_of_its_piece() {
+    let mut got = Vec::new();
+    for pick in 0..2 {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "radius": 5, "height": 6.797, "axis": [0, 0, 1], "operation": "new", "body_name": "Rod"}),
+        );
+        run(&mut s, "solid.chamfer", json!({"edges": [[5, 0, 0], [5, 0, 6.797]], "distance": 1.068}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 3.3985], "designation": "M10x1.5", "modeled": true}));
+        let face = {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let faces = &rod.body.record().faces;
+            let i = (0..faces.len()).filter(|&i| matches!(faces[i].surface, Surface::Sweep { .. })).nth(pick).unwrap();
+            solidcraft_doc::naming::face_names(rod)[i].clone()
+        };
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [face], "distance": -0.0509}));
+        run(&mut s, "solid.transform_face", json!({"body": "Rod", "face": face, "translate": [0, 0, -0.0596]}));
+        got.push(exact_volume(&s, "Rod"));
+    }
+    got.sort_by(f64::total_cmp);
+    for (got, want) in got.iter().zip([419.439_81, 429.587_75]) {
+        assert!((got - want).abs() < 1e-6 * want, "{got} for {want}");
+    }
+}
+
+/// A flank that Offset Face has moved, carried 3/8 of the pitch and so past where the flat beside it closes, is
+/// refused with little work and the rod left as it was. The end's plane meets the flank's surface, continued,
+/// 137 m away there, and bounding that took over 400 s, some 75 checks for a stop in each. The refusal takes
+/// fewer than 1,000 checks. A carry of 0.15 mm is built, and cancelled in the middle of its work it ends there:
+/// it is not tried in another way, and the rod is left as it was then too. As the application does, without
+/// "Certify geometry".
+///
+/// By hand, as in [`move_face_carries_an_offset_flank_until_the_flat_beside_it_closes`]: the offset rod holds
+/// 4369.455 157 mm3, and a millimetre along the axis is worth 518.073 203.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_flank_carried_past_the_rods_end_is_refused_with_little_work() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 16.339, "body_name": "Rod"}));
+        run(&mut s, "solid.thread", json!({"face": [10, 0, 8.1695], "designation": "M20x2.5", "modeled": true}));
+        let face = {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(rod)[i].clone()
+        };
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [face], "distance": -0.0422}));
+        let before = exact_volume(&s, "Rod");
+        assert!((before - 4_369.455_157).abs() < 1e-7 * before, "{before}");
+        let carry = |rise: f64| json!({"body": "Rod", "face": face, "translate": [0, 0, rise]});
+        let (carried, stopped) = solidcraft_kernel::within_polls(1_000, || s.execute("solid.transform_face", &carry(0.9375)));
+        assert!(!stopped, "far more work than a refusal takes");
+        assert!(carried.is_err(), "{carried:?}");
+        assert_eq!(exact_volume(&s, "Rod"), before);
+        let (cancelled, stopped) = solidcraft_kernel::within_polls(500, || s.execute("solid.transform_face", &carry(0.15)));
+        assert!(stopped && cancelled.is_err(), "{cancelled:?}");
+        assert_eq!(exact_volume(&s, "Rod"), before);
+        run(&mut s, "solid.transform_face", carry(0.15));
+        let got = exact_volume(&s, "Rod");
+        assert!((got - 4_447.166_138).abs() < 1e-7 * got, "{got}");
+    });
 }
 
 /// #16875: a pattern that repeats an Offset Face moves the copied faces as Offset Face does, and
 /// says so in the same way when a copy's flank is moved approximately. An M10 rod threaded along
 /// Z is copied as a body by a first pattern. An Offset Face moves the rod's first flank exactly,
 /// and a second pattern, the same as the first, repeats the Offset Face on the copy's flank. Turned
-/// 30° about an axis beside the rod, the copy's groove starts off the world planes, its flank is
-/// moved as a spline, and the second pattern warns. Whatever the copy, the second pattern warns
+/// 30° about an axis beside the rod, the copy's groove starts off the world planes, and its flank
+/// is moved exactly all the same. Whatever the copy, the second pattern warns
 /// exactly when the copy's flank lost its sweep, and takes the copy the volume the first took.
 #[cfg(feature = "solidcore")]
 #[test]
@@ -7732,7 +8091,7 @@ fn a_pattern_of_an_offset_face_warns_when_it_moves_a_copied_flank_approximately(
             "turned 30° about an axis beside the rod",
             "solid.pattern.circular",
             json!({"axis": {"origin": [30, 0, 0], "dir": [0, 0, 1]}, "count": 2, "angle": "30 deg"}),
-            Some(true),
+            Some(false),
         ),
         ("moved 20 mm along x", "solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": 20}), None),
     ];
