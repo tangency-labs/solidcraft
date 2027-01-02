@@ -5915,6 +5915,11 @@ pub struct FeatureResult {
     /// certified preview or OK run may still build the feature (#29568).
     #[serde(skip)]
     pub unretried: bool,
+    /// A fast-preview refusal that no later run changes, but that left out the search for a size it
+    /// can name ([`kernel::rigor::SizesLeft`]): the preview at rest ([`Model::set_preview_at_rest`])
+    /// and OK search.
+    #[serde(skip)]
+    pub size_unsearched: bool,
     /// Its whole state was charged to the shared cache when it was built (a full walk's row, or a
     /// resumed pass's checkpoint): a full walk that reuses it continues the charges from it, and
     /// one that reuses any other row does not (#34422 review).
@@ -14624,6 +14629,9 @@ enum PreviewRigor {
     /// Live preview's certified pass after a `FastOnly` unretried refusal (#29568): runs
     /// straight at `Rigor::Certified` without repeating the failed fast pass.
     CertifiedDirect,
+    /// Live preview's pass at rest after a `FastOnly` refusal that is final but for the size it can
+    /// name (#36093): runs as `Off` does, so that it says what OK says.
+    AtRest,
 }
 
 impl Model {
@@ -14665,6 +14673,18 @@ impl Model {
     /// Whether this model is configured for a live preview's certified pass (#29568).
     pub fn is_preview_certified(&self) -> bool {
         self.preview == PreviewRigor::CertifiedDirect
+    }
+
+    /// Evaluate a live preview as OK evaluates it, the search for a size a refusal can name included:
+    /// the pass once the inputs stand still, after a first pass that left that search out
+    /// ([`FeatureResult::size_unsearched`]).
+    pub fn set_preview_at_rest(&mut self, on: bool) {
+        self.preview = if on { PreviewRigor::AtRest } else { PreviewRigor::Off };
+    }
+
+    /// Whether this model is configured for a live preview's second pass, certified or at rest.
+    pub fn is_preview_second_pass(&self) -> bool {
+        matches!(self.preview, PreviewRigor::CertifiedDirect | PreviewRigor::AtRest)
     }
 
     /// Under `Validation::Off`, build the rounds and chamfers as `each_feature` builds them, with
@@ -16008,7 +16028,7 @@ impl Model {
                         // (`an_evaluation_cancelled_while_opening_keeps_no_tail`).
                         && (!self.cut_short || !old.skipped || f.suppressed || rolled_back)
                         && posed
-                        && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                        && !((old.unretried || old.size_unsearched) && self.preview != PreviewRigor::FastOnly)
                 };
                 // A state the saved model did not keep is evaluated again from the one before it; the
                 // results after it that the model did keep still stand (#3220).
@@ -16119,6 +16139,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: None,
                         unretried: false,
+                        size_unsearched: false,
                         charged: false,
                     });
                     continue;
@@ -16155,6 +16176,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: None,
                         unretried: false,
+                        size_unsearched: false,
                         charged: false,
                     });
                     continue;
@@ -16328,6 +16350,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: c.unchecked,
                         unretried: false,
+                        size_unsearched: false,
                         charged: charged_here,
                     });
                     if ok && let (Some(s), Some(before_cache)) = (stepper.as_mut(), before_cache.as_ref()) {
@@ -16472,6 +16495,7 @@ impl Model {
                             state: state.clone(),
                             unchecked: None,
                             unretried: false,
+                            size_unsearched: false,
                             charged: charged_here,
                         });
                         if let (Some(s), Some(before_taken)) = (stepper.as_mut(), before_taken.as_ref()) {
@@ -16660,6 +16684,7 @@ impl Model {
                 // A fast run's refusal a preview did not run again certified, or one worded without
                 // the tries it leaves to a later run (`surface::Wording`): not cached.
                 let mut unretried = false;
+                let mut size_unsearched = false;
                 let mut tries_cut = cached.as_ref().is_some_and(|c| c.tries_cut);
                 // A live preview recorded for an `each_feature` evaluation
                 // to take and only check ([`UncheckedBuild`]), and what its steps left.
@@ -16692,7 +16717,7 @@ impl Model {
                         // A fast preview shows the fast run's refusal ([`Model::set_preview`]);
                         // a certified preview skips the failed fast pass ([`Model::set_preview_certified`]).
                         let (retry, start_at) = match (first, self.preview) {
-                            (kernel::rigor::Rigor::Fast, PreviewRigor::Off) => (Some(warning.clone()), first),
+                            (kernel::rigor::Rigor::Fast, PreviewRigor::Off | PreviewRigor::AtRest) => (Some(warning.clone()), first),
                             (kernel::rigor::Rigor::Fast, PreviewRigor::FastOnly) => (None, first),
                             (kernel::rigor::Rigor::Fast, PreviewRigor::CertifiedDirect) => (None, kernel::rigor::Rigor::Certified),
                             (rigor, _) => (None, rigor),
@@ -16712,6 +16737,7 @@ impl Model {
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).
                             let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some() || at != feature_rigor(doc, f));
                             let wording = surface::Wording::left_to_a_later_run(self.preview == PreviewRigor::FastOnly);
+                            let sizes = kernel::rigor::SizesLeft::to_a_later_run(self.preview == PreviewRigor::FastOnly);
                             // The run failed in a way its certified run gives again word for word.
                             let mut settled = false;
                             // The kernel stopped the run before it answered (`Stopped`: cancelled,
@@ -16860,8 +16886,9 @@ impl Model {
                             let settled = settled && !retried.worded_by_rigor();
                             drop(retried);
                             let left_out = r.is_err() && wording.left_out();
+                            let size_left = r.is_err() && sizes.left_out();
                             tries_cut |= r.is_err() && wording.cut_short();
-                            drop(wording);
+                            drop((wording, sizes));
                             let again = r.is_err()
                                 && !settled
                                 && at == kernel::rigor::Rigor::Fast
@@ -16893,6 +16920,7 @@ impl Model {
                                     // A preview's refusal that the certified run would give again
                                     // is the feature's result: cached as any other.
                                     unretried = (unretried && !settled) || left_out;
+                                    size_unsearched = size_left && !unretried;
                                     // A certified run that fails without listing faces says less
                                     // than the fast run's refusal that listed them (a facts query
                                     // the proofs can't finish, C30): that refusal is the result.
@@ -17106,7 +17134,7 @@ impl Model {
                     && !watched.cancelled()
                     && !cut_short
                     && !internal
-                    && !(unretried && error.is_some())
+                    && !((unretried || size_unsearched) && error.is_some())
                     && (!replayed || self.kept.0.is_some())
                 {
                     let whole = CachedEval {
@@ -17162,6 +17190,7 @@ impl Model {
                 }
                 component_keys.insert(f.id, key.reached);
                 let unretried = unretried && error.is_some();
+                let size_unsearched = size_unsearched && error.is_some();
                 let tries_cut = tries_cut && error.is_some();
                 out.push(FeatureResult {
                     id: f.id,
@@ -17187,6 +17216,7 @@ impl Model {
                     state: state.clone(),
                     unchecked,
                     unretried,
+                    size_unsearched,
                     charged: charged_row,
                 });
             }
@@ -24931,6 +24961,8 @@ fn with_failing_edge_hint(
         _ => return DocError::Kernel(failed),
     };
     let deadline = now() + FAILING_PICK_BUDGET;
+    // The probes' refusals are thrown away, so they search for no size to name.
+    let _unsaid = kernel::rigor::SizesLeft::to_a_later_run(true);
     let found = bisect_failing_pick(
         picked_edges.len(),
         FAILING_PICK_MAX_PROBES,
@@ -45559,6 +45591,8 @@ fn eval_feature_on_any(
                     &sides,
                 )
             };
+            // Its refusal is thrown away, so it searches for no size to name.
+            let _unsaid = kernel::rigor::SizesLeft::to_a_later_run(true);
             let made = kernel::held_kernel::instead(attempt, Result::is_ok);
             made.ok().map(|()| (again_st, again_warning))
         };

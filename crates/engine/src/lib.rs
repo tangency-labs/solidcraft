@@ -262,13 +262,21 @@ impl EngineError {
                     faces: faces.clone(),
                     code: r.error_code.clone(),
                     unretried: r.unretried,
+                    size_unsearched: r.size_unsearched,
                 }))
             }
             Some(code) => {
                 failure_codes::note(&error, code);
-                EngineError::Feature(Box::new(FeatureFailure { error, code: Some(code.clone()), unretried: r.unretried }))
+                EngineError::Feature(Box::new(FeatureFailure {
+                    error,
+                    code: Some(code.clone()),
+                    unretried: r.unretried,
+                    size_unsearched: r.size_unsearched,
+                }))
             }
-            None if r.unretried => EngineError::Feature(Box::new(FeatureFailure { error, code: None, unretried: true })),
+            None if r.unretried || r.size_unsearched => {
+                EngineError::Feature(Box::new(FeatureFailure { error, code: None, unretried: r.unretried, size_unsearched: r.size_unsearched }))
+            }
             None => EngineError::Other(error),
         }
     }
@@ -296,6 +304,15 @@ impl EngineError {
             _ => false,
         }
     }
+    /// Whether this refusal of a live preview's first pass is final, but left out the search for a
+    /// size it can name: the preview at rest and OK search (#36093).
+    pub fn is_size_unsearched(&self) -> bool {
+        match self {
+            EngineError::Feature(f) => f.size_unsearched,
+            EngineError::RefusedFaces(f) => f.size_unsearched,
+            _ => false,
+        }
+    }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
     /// the backend reported one (#10849). None where the refusal only names a size at which the
     /// blend stays on its faces: larger ones may build (#36093 review).
@@ -319,6 +336,8 @@ pub struct RefusedFailure {
     pub code: Option<solidcraft_kernel::ErrorCode>,
     /// Whether this refusal came from a fast preview run that was not retried certified (#29568).
     pub unretried: bool,
+    /// Whether it is final but for a size it can name ([`EngineError::is_size_unsearched`]).
+    pub size_unsearched: bool,
 }
 
 /// A feature that failed with a kernel call's error or an unretried fast preview refusal ([`EngineError::Feature`]).
@@ -330,6 +349,8 @@ pub struct FeatureFailure {
     pub code: Option<solidcraft_kernel::ErrorCode>,
     /// Whether this refusal came from a fast preview run that was not retried certified (#29568).
     pub unretried: bool,
+    /// Whether it is final but for a size it can name ([`EngineError::is_size_unsearched`]).
+    pub size_unsearched: bool,
 }
 impl From<serde_json::Error> for EngineError {
     fn from(e: serde_json::Error) -> Self {
@@ -10870,7 +10891,7 @@ impl Session {
     ///   what it refuses as before (#27101).
     fn preview_scratch(&self) -> Session {
         let mut scratch = self.scratch();
-        if !scratch.model.is_preview_certified() {
+        if !scratch.model.is_preview_second_pass() {
             scratch.model.set_preview(true);
         }
         scratch.model.set_validation(solidcraft_kernel::Validation::Off);
