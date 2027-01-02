@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.delete_rounds": "Rounds",
+    "ui.delete_rounds_radius": "Largest radius",
+    "ui.delete_rounds_radius_tip": "Every round of the body of this radius or less comes off, inner and outer, with the corners between them. They are found again when the design changes."
+  },
+  "ar": {
+    "ui.delete_rounds": "التدويرات",
+    "ui.delete_rounds_radius": "أكبر نصف قطر",
+    "ui.delete_rounds_radius_tip": "تُزال كل تدويرات الجسم التي نصف قطرها بهذا المقدار أو أقل، الداخلية والخارجية، مع الزوايا التي بينها. ويُعاد البحث عنها عندما يتغير التصميم."
+  },
+  "de": {
+    "ui.delete_rounds": "Rundungen",
+    "ui.delete_rounds_radius": "Größter Radius",
+    "ui.delete_rounds_radius_tip": "Alle Rundungen des Körpers bis zu diesem Radius werden entfernt, innen und außen, mit den Ecken dazwischen. Sie werden neu gesucht, wenn sich die Konstruktion ändert."
+  },
+  "he": {
+    "ui.delete_rounds": "עיגולים",
+    "ui.delete_rounds_radius": "הרדיוס הגדול ביותר",
+    "ui.delete_rounds_radius_tip": "כל העיגולים של הגוף ברדיוס הזה או קטן ממנו מוסרים, פנימיים וחיצוניים, עם הפינות שביניהם. הם מאותרים מחדש כשהתכנון משתנה."
+  },
+  "ja": {
+    "ui.delete_rounds": "丸み",
+    "ui.delete_rounds_radius": "最大半径",
+    "ui.delete_rounds_radius_tip": "ボディにあるこの半径以下の丸みを、内側も外側も、間のコーナーごとすべて取り除きます。デザインが変わると探し直します。"
+  },
+  "ko": {
+    "ui.delete_rounds": "라운드",
+    "ui.delete_rounds_radius": "최대 반지름",
+    "ui.delete_rounds_radius_tip": "바디에서 이 반지름 이하인 안쪽과 바깥쪽 라운드를 그 사이의 코너와 함께 모두 제거합니다. 디자인이 바뀌면 다시 찾습니다."
+  },
+  "vi": {
+    "ui.delete_rounds": "Góc bo",
+    "ui.delete_rounds_radius": "Bán kính lớn nhất",
+    "ui.delete_rounds_radius_tip": "Mọi góc bo của thân khối có bán kính này trở xuống đều được gỡ, cả trong và ngoài, cùng các góc nối giữa chúng. Chúng được tìm lại khi thiết kế thay đổi."
+  },
+  "zh": {
+    "ui.delete_rounds": "圆角",
+    "ui.delete_rounds_radius": "最大半径",
+    "ui.delete_rounds_radius_tip": "移除实体上半径不大于此值的所有圆角，包括内侧和外侧以及它们之间的拐角。设计更改时会重新查找。"
+  }
+}

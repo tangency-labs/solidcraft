@@ -335,6 +335,8 @@ mod blend_arrow_tests;
 mod blend_dialog_tests;
 #[cfg(test)]
 mod boundary_dialog_tests;
+#[cfg(test)]
+mod delete_rounds_dialog_tests;
 pub(crate) mod display_lod;
 mod drawing_balloon_tool_panel;
 mod drawing_center_line_tool_panel;

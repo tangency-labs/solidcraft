@@ -162,7 +162,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::ConstructAuto { command, .. } => Some(command),
         Kind::PathPlane { .. } => Some("construct.plane.along_path"),
         Kind::Split { .. } => Some("solid.split_body"),
-        Kind::DeleteFaces { .. } => Some("face.delete"),
+        Kind::DeleteFaces { .. } | Kind::DeleteRounds { .. } => Some("face.delete"),
         Kind::Move { .. } => Some("solid.move"),
         Kind::TransformFace { .. } => Some("solid.transform_face"),
         Kind::Thread { .. } => Some("solid.thread"),
@@ -840,33 +840,46 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     }
 }
 
-/// Delete's two modes, side by side at the top of Remove and Delete Face (#22513): Bodies removes
-/// whole bodies, Faces takes faces out and heals the gap. Choosing the other mode turns the dialog
-/// into the other command, its picks starting again, and Repeat then repeats that command. An edit
-/// of either feature keeps its command.
+/// What Delete takes, in the order of its choice.
+const DELETE_MODES: [&str; 3] = ["Bodies", "Faces", "ui.delete_rounds"];
+
+/// Delete's modes, side by side at the top of Remove and Delete Face (#22513): Bodies removes
+/// whole bodies, Faces takes faces out and heals the gap, and Rounds takes every round of a body up
+/// to a radius (#38613). Choosing between Bodies and the others turns the dialog into the other
+/// command, its picks starting again, and Repeat then repeats that command. Faces and Rounds are
+/// one command: each keeps its picks and values while the other shows. An edit of either feature
+/// keeps its command, so an edited Delete Face offers those two.
 fn delete_mode_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
-    let faces = match d.kind {
-        Kind::Remove => false,
-        Kind::DeleteFaces { .. } => true,
+    let now = match d.kind {
+        Kind::Remove => 0,
+        Kind::DeleteFaces { .. } => 1,
+        Kind::DeleteRounds { .. } => 2,
         _ => return,
     };
-    if d.editing.is_some() {
+    let first = usize::from(d.editing.is_some());
+    let Some(before) = now.checked_sub(first) else { return };
+    let mut selected = before;
+    render(host, [Field::segments("delete_mode", "ui.delete_mode", &mut selected, DELETE_MODES.get(first..).unwrap_or_default(), &[])]);
+    if selected == before {
         return;
     }
-    let mut selected = usize::from(faces);
-    render(host, [Field::segments("delete_mode", "ui.delete_mode", &mut selected, &["Bodies", "Faces"], &[])]);
-    if selected == usize::from(faces) {
+    let selected = selected + first;
+    d.active = 0;
+    d.error = None;
+    if now > 0 && selected > 0 {
+        let (kind, inputs) = d.mode_drafts.delete.take().unwrap_or_else(|| {
+            if selected == 1 { super::delete_faces_start() } else { super::delete_rounds_start(&app.session, selection::items(&d.inputs, 0)) }
+        });
+        d.mode_drafts.delete = Some((std::mem::replace(&mut d.kind, kind), std::mem::replace(&mut d.inputs, inputs)));
         return;
     }
-    let command = if selected == 1 { "face.delete" } else { "solid.remove" };
+    let command = if selected > 0 { "face.delete" } else { "solid.remove" };
     let Some(other) = Dialog::for_command(app, command) else { return };
     if let Some(spec) = solidcraft_engine::find_command(command) {
         app.last_command = Some((spec.id.to_string(), spec.label.to_string()));
     }
-    d.kind = other.kind;
-    d.inputs = other.inputs;
-    d.active = 0;
-    d.error = None;
+    (d.kind, d.inputs) = if selected == 2 { super::delete_rounds_start(&app.session, &[]) } else { (other.kind, other.inputs) };
+    d.mode_drafts.delete = None;
 }
 
 /// Variable and spline radii have separate field and parameter identities.
@@ -2404,6 +2417,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         {
             let notice = crate::i18n::tr_diagnostic(&grown.notice());
             render(host, [Field::warning("delete_face_grown", &notice)]);
+        }
+        // The rounds that stay, and why, or that there are none so small: said before OK too, under
+        // every row, so that none moves.
+        if matches!(d.kind, Kind::DeleteRounds { .. })
+            && let Some(warning) = app.preview.warning.as_deref()
+        {
+            render(host, [Field::warning("delete_rounds_left", &crate::i18n::tr_diagnostic(warning))]);
         }
         return enter;
     }

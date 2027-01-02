@@ -603,6 +603,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// Delete picked faces, optionally healing the gap left behind.
             DeleteFaces { heal: bool },
+            /// Delete Face by a rule: every round of a body of `radius` or less (`rounds_up_to`, #38613).
+            DeleteRounds { radius: String },
             ReplaceFace,
             /// Boundary Fill: the cells the tool bodies make (a point inside, a description, filled
             /// or not), found again when the tools change.
@@ -1995,7 +1997,10 @@ impl Dialog {
                 vec![SelInput::new("Curves", CURVES, true)],
             ),
             "solid.replace_face" => Dialog::new(Kind::ReplaceFace, vec![SelInput::new("Faces", PLANAR_FACES, true), SelInput::plane("Target")]),
-            "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true).chains()]),
+            "face.delete" => {
+                let (kind, inputs) = delete_faces_start();
+                Dialog::new(kind, inputs)
+            }
             "solid.boundary_fill" => Dialog::new(
                 Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None },
                 vec![SelInput::new("Tools", FILL_TOOLS, true)],
@@ -2987,6 +2992,7 @@ impl Dialog {
                 | Kind::Emboss { .. }
                 | Kind::ReplaceFace
                 | Kind::DeleteFaces { .. }
+                | Kind::DeleteRounds { .. }
                 | Kind::Align { .. }
                 | Kind::ScanAlign(_)
                 | Kind::Remove
@@ -6036,7 +6042,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Rib { web: false, .. } => "RIB",
         Kind::Rib { web: true, .. } => "WEB",
         Kind::ReplaceFace => "REPLACE FACE",
-        Kind::DeleteFaces { .. } => "DELETE FACE",
+        Kind::DeleteFaces { .. } | Kind::DeleteRounds { .. } => "DELETE FACE",
         Kind::Align { .. } => "ALIGN",
         Kind::ScanAlign(_) => "scan_align.title",
         Kind::BoundaryFill { .. } => "BOUNDARY FILL",
@@ -11057,6 +11063,8 @@ pub(crate) fn to_object_on(inputs: &[SelInput]) -> bool {
 /// Values and geometry belonging to inactive modes live only for this editing session.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ModeDrafts {
+    /// Delete Face: the form not shown, Faces or Rounds, with its picks.
+    delete: Option<(Kind, Vec<SelInput>)>,
     picks: std::collections::BTreeMap<&'static str, SelInput>,
     extend_to_face: Option<Value>,
     second_to_object: bool,
@@ -11947,6 +11955,23 @@ fn single_body(picks: &[Sel]) -> Option<String> {
         _ => None,
     });
     bodies.next().filter(|first| bodies.all(|b| b == *first)).cloned()
+}
+
+/// Delete Face as it opens, on picked faces.
+pub(crate) fn delete_faces_start() -> (Kind, Vec<SelInput>) {
+    (Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true).chains()])
+}
+
+/// Delete Face by radius, started from the window on faces: on the body of the faces picked there.
+pub(crate) fn delete_rounds_start(s: &Session, faces: &[Sel]) -> (Kind, Vec<SelInput>) {
+    (Kind::DeleteRounds { radius: length_default(s, "2") }, vec![delete_rounds_body(single_body(faces))])
+}
+
+/// The pick box of Delete Face by radius, holding `body`.
+fn delete_rounds_body(body: Option<String>) -> SelInput {
+    let mut input = SelInput::new("Body", BODIES, false);
+    input.items = body.into_iter().map(|name| Sel::Body { name }).collect();
+    input
 }
 
 /// `p` with the picked faces' or edges' body named ([`single_body`]).
@@ -14402,6 +14427,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::DeleteFaces { heal } => {
             need(0, "faces")?;
             ("face.delete", with_single_body(json!({"faces": face_points(0), "heal": heal}), sels(d, 0)))
+        }
+        Kind::DeleteRounds { radius } => {
+            need(0, "the body")?;
+            // An edit without one would keep the radius saved, not the empty box shown.
+            if radius.trim().is_empty() {
+                return Err("enter the largest radius".into());
+            }
+            ("face.delete", json!({"body": sels(d, 0).body_names().first(), "rounds_up_to": radius}))
         }
         Kind::Align { .. } => crate::dialogs_align::command(app, d)?,
         Kind::ScanAlign(form) => crate::dialogs_scan_align::command(app, d, form)?,
@@ -19393,6 +19426,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(b) = body {
                 d.extra.insert("body".into(), json!(b));
             }
+            d
+        }
+        FeatureKind::DeleteFace { rounds_up_to: Some(limit), body, .. } => {
+            let mut d = start("face.delete")?;
+            d.kind = Kind::DeleteRounds { radius: limit.to_string() };
+            d.inputs = vec![delete_rounds_body(body.as_ref().map(ToString::to_string))];
             d
         }
         FeatureKind::DeleteFace { faces, body, heal, .. } => {

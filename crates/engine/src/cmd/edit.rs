@@ -7297,8 +7297,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("fixed").or_insert_with(|| json!(fixed));
     }
     // An edit keeps the stored `grow`, and the rule of one that takes rounds up to a radius unless
-    // it gives faces instead (the window has no row for the radius); faces that are no list are the
-    // command's to refuse.
+    // it gives faces instead; faces that are no list are the command's to refuse.
     if let FeatureKind::DeleteFace { grow, rounds_up_to, body, .. } = &old.kind
         && cid == "face.delete"
         && let Some(parameters) = params.as_object_mut()
