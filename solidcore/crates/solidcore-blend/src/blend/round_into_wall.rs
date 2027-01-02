@@ -2656,7 +2656,8 @@ fn linked_groups(
 /// walls edges that do not meet are parted wherever the other lies, also where a third one picked
 /// between them (the upright at the plate's corner) meets both in mitres: the walls are then carried
 /// on for the lower edge, and would count at the upper one's end too, each on its own, where the
-/// blend alone stops on the corner they make.
+/// blend alone stops on the corner they make. Where more picked edges meet in those corners than a
+/// mitre's two (the whole end of the plate), the sets share edges instead ([`sets_shared`]).
 ///
 /// `None` where no column reaches another set's edge, and where one is of another kind than a wall
 /// loop or an open run of planes with a leaning one ([`WallColumn::told_apart`]).
@@ -2682,11 +2683,66 @@ pub fn sets_apart(
         return Ok(Some(sets));
     }
     let corners = mitres(k, b, picked, &ends_of)?;
-    if corners.is_empty() {
-        return Ok(None);
+    if !corners.is_empty() {
+        let parted = linked_groups(&ends_of, |v| corners.contains(&v));
+        if let Some(sets) = sets_of(k, b, picked, columns, size, &ends_of, &parted)? {
+            return Ok(Some(sets));
+        }
     }
-    let parted = linked_groups(&ends_of, |v| corners.contains(&v));
-    sets_of(k, b, picked, columns, size, &ends_of, &parted)
+    sets_shared(k, b, picked, columns, &ends_of)
+}
+
+/// [`sets_apart`] in two sets that share edges, beside an open run of walls: the edges on its face
+/// with every picked edge that meets one of them, and all but the edges on its face. Each corner is
+/// whole in one of the two, and what the other blends there is part of it, all edges being convex.
+/// Only where every edge at a corner of the edges on the face is straight, and none concave.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+fn sets_shared(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    columns: &[WallColumn],
+    ends_of: &[Option<[VertexId; 2]>],
+) -> Result<Option<Vec<Vec<usize>>>> {
+    'columns: for column in columns.iter().filter(|c| c.open()) {
+        let (mut near, mut others, mut corners) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, (&e, vs)) in picked.iter().zip(ends_of).enumerate() {
+            if edge::faces(b, e, None)?.contains(&column.face) {
+                near.push(i);
+                corners.extend(vs.iter().flatten().copied());
+            } else {
+                others.push(i);
+            }
+        }
+        let meets = |&i: &usize| {
+            let vs = ends_of.get(i).copied().flatten();
+            vs.iter().flatten().any(|v| corners.contains(v))
+        };
+        let meeting: Vec<usize> = others.iter().copied().filter(meets).collect();
+        if near.is_empty() || meeting.len() == others.len() {
+            continue;
+        }
+        near.extend(meeting);
+        for &v in &corners {
+            let at = vertex::edges(b, v, None)?;
+            if !at
+                .iter()
+                .any(|e| others.iter().any(|&i| picked.get(i) == Some(e)))
+            {
+                continue;
+            }
+            for &e in &at {
+                if !straight(k, b, e)? || (!picked.contains(&e) && is_concave_edge(k, b, e)?) {
+                    continue 'columns;
+                }
+            }
+        }
+        near.sort_unstable();
+        return Ok(Some(vec![near, others]));
+    }
+    Ok(None)
 }
 
 /// [`sets_apart`] for the edges in the groups `group`.
