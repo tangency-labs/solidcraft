@@ -27,7 +27,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet; with order mirror by default `body` itself); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3|mirror (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam; mirror: the edge chain lies in a mirror plane, which the rebuilt face leaves at a right angle, so that its mirror image carries on from it smoothly, whatever the target does there); plane?: XY|XZ|YZ, a construction plane, a planar face or {origin, normal} (with order mirror: the mirror plane; left out, it is found from the edges, which must then not be straight); sides?: [{target, edges, order?}] (in place of target, edges and order: one to four sides of the face, each with its own, order here g0|g1|g2|g3, matched together so that all of them hold, at the corners they share too, which sides matched one after another do not; each entry is for the side nearest its edges. Targets whose edges end apart, or whose tangent planes differ, at a shared corner are refused with the size of the difference; where they only curve differently there, the face is built as close as it goes and the warning gives what each side still misses. The sides not listed keep their place, and the face must be cut along its surface's own sides; holes stay). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target's surface does, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; where the match closes the sheet, all its faces face outwards instead, the rebuilt one too, and a target turned over by surface.reverse_normal is not followed: where the rebuilt face so faces the other way than the target, the warning says it; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet; with order mirror by default `body` itself); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3|mirror (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam; mirror: the edge chain lies in a mirror plane, which the rebuilt face leaves at a right angle, so that its mirror image carries on from it smoothly, whatever the target does there); plane?: XY|XZ|YZ, a construction plane, a planar face or {origin, normal} (with order mirror: the mirror plane; left out, it is found from the edges, which must then not be straight); sides?: [{target, edges, order?}] (in place of target, edges and order: one to four sides of the face, each with its own, order here g0|g1|g2|g3, matched together so that all of them hold, at the corners they share too, which sides matched one after another do not; each entry is for the side nearest its edges. Targets whose edges end apart, or whose tangent planes differ, at a shared corner are refused with the size of the difference; where they only curve differently there, the face is built as close as it goes and the warning gives what each side still misses. The corner between two sides not listed stays, and a side not listed follows a corner it shares with a listed one, keeping its tangent plane where the side opposite it is listed; the face must be cut along its surface's own sides; holes stay. One entry is the same match as its target, edges and order without sides, so with order g1|g2|g3). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), the body's other faces stay as they are, joined to the rebuilt face wherever it still runs along the edge they shared (the reply's warning says where one no longer is, or where the rebuilt face crosses one; the rebuilt face faces as the target's surface does, and where that is against the sheet the faces joined to it are turned over with it, which the warning says: an Offset or a Thicken made on one of them goes to its other side; where the match closes the sheet, all its faces face outwards instead, the rebuilt one too, and a target turned over by surface.reverse_normal is not followed: where the rebuilt face so faces the other way than the target, the warning says it; a match saved before they were kept leaves the rebuilt face alone, also when it is edited, until an edit gives keep_other_faces: true), and the body keeps its name; keep_other_faces?: bool (default true; timeline.redefine without it keeps what the match has; false leaves the rebuilt face alone in the body, and of several faces on one surface rebuilds the first, not the picked one; with the others kept, a face whose curved far side one of them shares can have more control points, so giving true to a saved match can change the net an Edit Face was made on: that Edit Face then keeps its shape on the new net and its warning says so, or it is refused and asks to be edited again)",
         ),
 ];
 
@@ -103,14 +103,11 @@ fn picked_faces(p: &Value, cmd: &str) -> Result<Vec<solidcraft_kernel::api::reco
 }
 
 /// `surface.match` with `sides`: each side of the face moved to its own target, all together
-/// (#46636). One side alone is the match it is without `sides`.
+/// (#46636). One entry is the match its `target`, `edges` and `order` make without `sides`.
 fn match_sides(s: &mut Session, p: &Value, body: String) -> Result<Value> {
     let cmd = "surface.match";
     if let Some(key) = ["target", "edges", "order", "plane"].into_iter().find(|key| p.get(*key).is_some()) {
         return Err(bad(cmd, format!("give either `sides` or `{key}`: with `sides` each entry has its own `target`, `edges` and `order`")));
-    }
-    if !keep_other_faces(p, cmd)? {
-        return Err(bad(cmd, "with `sides` the body's other faces always stay: leave out `keep_other_faces`"));
     }
     let sides: MatchSides = p
         .get("sides")
@@ -118,6 +115,15 @@ fn match_sides(s: &mut Session, p: &Value, body: String) -> Result<Value> {
         .map(serde_json::from_value)
         .and_then(std::result::Result::ok)
         .ok_or_else(|| bad(cmd, "`sides` must list 1 to 4 sides, each {target, edges, order}"))?;
+    if let (Some([Value::Object(one)]), Value::Object(all)) = (p.get("sides").and_then(Value::as_array).map(Vec::as_slice), p) {
+        let mut alone = all.clone();
+        alone.remove("sides");
+        alone.extend(one.iter().filter(|(_, v)| !v.is_null()).map(|(key, v)| (key.clone(), v.clone())));
+        return match_surface(s, &Value::Object(alone));
+    }
+    if !keep_other_faces(p, cmd)? {
+        return Err(bad(cmd, "with several `sides` the body's other faces always stay: leave out `keep_other_faces`"));
+    }
     let mut faces = picked_faces(p, cmd)?;
     // As one side's picks, each operand's are stored in that operand's own frame (#36313).
     if let Some(m) = pick_on_body(s, &body, cmd)? {
@@ -145,9 +151,6 @@ fn match_sides(s: &mut Session, p: &Value, body: String) -> Result<Value> {
     let mut kept = kept.into_iter();
     let first = kept.next().ok_or_else(|| bad(cmd, "`sides` must list 1 to 4 sides, each {target, edges, order}"))?;
     let also: Vec<_> = kept.collect();
-    if also.is_empty() && first.order == Continuity::G0 {
-        return Err(bad(cmd, "one side alone is matched with g1, g2 or g3"));
-    }
     let kind = FeatureKind::SurfaceMatch {
         body: BodyName::from(body),
         faces: faces.into_iter().map(FacePick).collect(),

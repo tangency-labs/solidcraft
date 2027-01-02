@@ -29,8 +29,9 @@
 //! ```
 //! 2. Row k moves by a spline on the surface's own knots that makes this up at those places. Its
 //!    control points move along one direction for the whole surface where every target normal is
-//!    within 60 degrees of it, so a target that is a polynomial graph gives a polynomial face, and
-//!    each along the target's normal beside it otherwise. Control points that a stage before, on a
+//!    within 60 degrees of it and it takes no side much of its way on from its target (below), so a
+//!    target that is a polynomial graph gives a polynomial face, and each along the target's normal
+//!    beside it otherwise. Control points that a stage before, on a
 //!    side that meets this one, has set are held. The one both sides set in this stage, `(k, k)`,
 //!    moves along one direction for both and takes the mean of their answers, which are equal where
 //!    the targets agree at the corner.
@@ -39,9 +40,10 @@
 //!    halved, wherever row 0 moves along the target and not only off it): the moved rows spread
 //!    along u, and along v, each with the least bending over that direction's abscissae
 //!    ([`Axis::spread`]), less the product of both. It repeats every moved row exactly, because the
-//!    rows agree in the corner blocks. The side opposite a matched one keeps its place and as many
-//!    rows as the matched side's order fixes, unless it is matched too; only a corner that a matched
-//!    side takes along moves, the kept side bending evenly to its other end.
+//!    rows agree in the corner blocks. The side opposite a matched one, unless it is matched too,
+//!    keeps its two outermost rows, its place and its tangent planes, whatever the order of the
+//!    matched one, as in a match of one side; only a corner that a matched side takes along moves,
+//!    and those rows follow it with the least bending.
 //! 4. The seams are measured, between those places too. Where one misses, the spans along it are
 //!    halved and everything starts again from the surface as it was.
 //!
@@ -58,8 +60,15 @@
 //!
 //! **The way a side leaves.** A stage takes from a section only what stands off the target's tangent
 //! plane, so a surface that starts back over its target would be laid flat on it, a cusp at the
-//! seam. A side of order 1 or more whose surface, put in position, leaves towards the target's own
-//! face, or square to its tangent plane, is refused ([`SidesRefused::Back`]).
+//! seam. So row 1 of a side of order 1 or more that, in position, leaves towards the target's own
+//! face, or close to square to it, is first moved along the target's tangent plane, square to the
+//! edge, until at least half of every section's speed goes on from the target ([`turned`]); a match
+//! of one side turns such a surface too. Row 1 then moves along one direction only where that leaves
+//! every section at least [`KEEPS`] of its way on, since a direction that leans against a target's
+//! normal trades one for the other. The finished surface is checked with its sign at every place the
+//! seams are measured at, and refused where a side still starts back ([`SidesRefused::Back`]). One
+//! thing no turn can help: where two sides meet, the edge of one is how the other leaves, so an edge
+//! that runs back over the other's target is refused before anything is built.
 //!
 //! Bounded: [`HALVINGS`] halvings, [`MAX_COUNT`] control points each way; no recursion.
 
@@ -110,6 +119,20 @@ const GAIN: f64 = 3.0;
 /// The least part of the way a side leaves that must lie in the target's tangent plane, square to the
 /// edge and away from the target's face: a little over 1 degree from square.
 const ONWARD: f64 = 0.02;
+
+/// That part after a side that had less somewhere has been turned.
+const TURNED: f64 = 0.5;
+
+/// The least share of a section's way on from its target that moving row 1 along one direction for
+/// all sides must leave, to be taken instead of each target's own normal, which leaves all of it.
+const KEEPS: f64 = 0.5;
+
+/// The speed across a side, as a share of the surface's size, under which the surface has no width
+/// there: the side beside it closes to a point.
+const NARROW: f64 = 1e-6;
+
+/// The rows kept at a side because the one opposite it is matched: its place and its tangent planes.
+const KEPT: usize = 2;
 
 /// The share of the caller's limits aimed at, so that what is reported as held is held well.
 const AIM: f64 = 0.2;
@@ -181,7 +204,8 @@ pub struct SideAsk<'a> {
     pub carried: Option<Carried>,
     /// Whether the boundary of the target's face, which runs counter-clockwise about the normal
     /// `S_u x S_v`, runs the chain's way: it tells the side of the chain the face lies on. `None`
-    /// where that does not matter (another face goes on smoothly there) or is not known.
+    /// where that does not matter (another face goes on smoothly there) or is not known: the matched
+    /// surface then goes on to the side it mostly leaves for.
     pub runs_along: Option<bool>,
 }
 
@@ -299,12 +323,20 @@ pub enum SidesRefused {
         /// The angle between them, radians.
         angle: f64,
     },
-    /// A side to be smooth with its target leaves it back over the target's own face, or square to
-    /// it.
+    /// A side to be smooth with its target can only leave it back over the target's own face, or
+    /// square to it.
     Back {
         /// The entry.
         side: usize,
         /// Where on the side.
+        at: Vec3,
+    },
+    /// A side to be smooth with its target runs into a point, where the surface has no width and so
+    /// no tangent plane.
+    Narrow {
+        /// The entry.
+        side: usize,
+        /// The point.
         at: Vec3,
     },
 }
@@ -652,6 +684,15 @@ impl Target<'_> {
         self.chain.at(f)
     }
 
+    /// The unit vector square to the edge at the place (point, derivative) in the tangent plane of
+    /// normal `n`, away from the target's face where [`SideAsk::runs_along`] tells it; `None` where
+    /// the edge stands still.
+    fn past(&self, (_, run): (Vec3, Vec3), n: Vec3) -> Option<Vec3> {
+        let past = run.cross(n).unitize().ok()?;
+        let turned = self.chain.reversed != (self.ask.runs_along == Some(false));
+        Some(if turned { past * -1.0 } else { past })
+    }
+
     /// The target's surface there, for a surface leaving along `leave`.
     fn jet(&self, (point, run): (Vec3, Vec3), leave: Vec3) -> Result<Jet> {
         let run = if self.chain.reversed { run * -1.0 } else { run };
@@ -758,7 +799,7 @@ pub fn match_sides(
     let size = size(srf)?;
     let mut base = prepared(srf, &targets)?;
     let at_conflict = |i: usize| conflicts.iter().any(|c| c.sides.contains(&i));
-    let mut best: Option<(Misses, Surface, Vec<SideSeam>)> = None;
+    let mut best: Option<(Misses, Surface, Vec<Measured>)> = None;
     for halving in 0..=HALVINGS {
         let made = match built(&base, &targets, poll)? {
             Ok(made) => made,
@@ -773,7 +814,14 @@ pub fn match_sides(
             .iter()
             .zip(&seams)
             .enumerate()
-            .map(|(i, (t, s))| {
+            .map(|(i, (t, (s, back)))| {
+                // Starting back over the target is no smaller miss for being smooth.
+                if back.is_some() {
+                    return Misses {
+                        all: f64::INFINITY,
+                        clear: f64::INFINITY,
+                    };
+                }
                 let all = s.worst_share(t.ask.order, limits) / AIM;
                 let clear = if at_conflict(i) {
                     s.worst_share(0, limits) / AIM
@@ -790,9 +838,16 @@ pub fn match_sides(
         // Whether this step helps the sides at such a corner enough to go on for them.
         let before = best.as_ref().map(|(w, ..)| *w);
         let gained = before.is_none_or(|b| worst.all < b.all / GAIN);
-        let better = before.is_none_or(|b| {
-            let cleared = b.clear > 1.0 && worst.clear < b.clear;
-            cleared || (gained && worst.clear <= b.clear.max(1.0))
+        // One that brings every side within the limits is kept however little it gained, and not
+        // given up again for one that does not.
+        let holds = |m: Misses| m.all * AIM <= 1.0;
+        let better = before.is_none_or(|b| match (holds(b), holds(worst)) {
+            (false, true) => true,
+            (true, false) => false,
+            _ => {
+                let cleared = b.clear > 1.0 && worst.clear < b.clear;
+                cleared || (gained && worst.clear <= b.clear.max(1.0))
+            }
         });
         if better {
             best = Some((worst, made, seams));
@@ -818,6 +873,12 @@ pub fn match_sides(
         base = finer;
     }
     let (_, surface, seams) = best.ok_or_else(|| invalid("no surface was built"))?;
+    for (side, (_, back)) in seams.iter().enumerate() {
+        if let Some(at) = *back {
+            return Ok(Err(SidesRefused::Back { side, at }));
+        }
+    }
+    let seams = seams.into_iter().map(|(seam, _)| seam).collect();
     let folds = folds(&surface)?;
     Ok(Ok(SidesMatched {
         surface,
@@ -911,6 +972,20 @@ fn corners(
             if !(angle <= PLANES) {
                 return Ok(Err(SidesRefused::Planes { sides, at, angle }));
             }
+            // Each edge is how the other side leaves there.
+            let into = |w: Vec3, t: &Target<'_>| if at_end(t.ask.side) { w * -1.0 } else { w };
+            for (side, t, jet, place, leave) in
+                [(i, a, &ja, pa, into(eu, a)), (j, b, &jb, pb, into(ev, b))]
+            {
+                let past = jet.as_ref().and_then(|jet| t.past(place, jet.n));
+                let onward = past.map(|past| match t.ask.runs_along {
+                    Some(_) => leave.dot(past),
+                    None => leave.dot(past).abs(),
+                });
+                if onward.is_some_and(|onward| !(onward > ONWARD)) {
+                    return Ok(Err(SidesRefused::Back { side, at }));
+                }
+            }
             // How much the two would have the surface turn along the edges: a difference of
             // curvature times a length.
             let (la, lb) = (a.chain.length(), b.chain.length());
@@ -953,13 +1028,14 @@ fn order_of(targets: &[Target<'_>], side: Boundary) -> Option<usize> {
 }
 
 /// The rows held or moved at `side` in stage `k`: a matched side's up to row `k` and its own order
-/// (the rows behind them follow, so that the surface keeps its pace across the side), and on a side
-/// kept because the one opposite is matched as many as that one's order fixes. 0 where neither is
-/// matched.
+/// (the rows behind them follow, so that the surface keeps its pace across the side), and [`KEPT`] on
+/// a side kept because the one opposite is matched. 0 where neither is matched.
 fn rows_at(targets: &[Target<'_>], side: Boundary, k: usize) -> usize {
-    let own = order_of(targets, side).map(|order| order.min(k));
-    let order = own.or_else(|| order_of(targets, opposite(side)));
-    order.map_or(0, |k| k.saturating_add(1))
+    match order_of(targets, side) {
+        Some(order) => order.min(k).saturating_add(1),
+        None if order_of(targets, opposite(side)).is_some() => KEPT,
+        None => 0,
+    }
 }
 
 /// `srf` with degrees, knots and rows enough for the sides; its shape is the same.
@@ -1046,10 +1122,11 @@ fn knots_to_carry(axis: &Axis, along: &[&Target<'_>]) -> Vec<f64> {
     }
 }
 
-/// `s` with every span halved along u, along v or both; `None` where that would be more than
-/// [`MAX_COUNT`] control points.
+/// `s` with every span halved along u, along v or both, but not along one that would then have more
+/// than [`MAX_COUNT`] control points; `None` where neither is halved.
 fn halved(s: &Surface, [u, v]: [bool; 2]) -> Result<Option<Surface>> {
     let mut s = s.clone();
+    let mut any = false;
     for (dir, on) in [(Direction::U, u), (Direction::V, v)] {
         if !on {
             continue;
@@ -1064,17 +1141,20 @@ fn halved(s: &Surface, [u, v]: [bool; 2]) -> Result<Option<Surface>> {
             })
             .collect();
         if middles.is_empty() || axis.count + middles.len() > MAX_COUNT {
-            return Ok(None);
+            continue;
         }
         s = insert_knots(&s, &middles, dir)?;
+        any = true;
     }
-    Ok(Some(s))
+    Ok(any.then_some(s))
 }
 
-/// The one direction every control point of row k moves along, or each its own.
+/// The one direction every control point of row k moves along, or each the target's normal beside it,
+/// or freely by what is given for each place of each side that moves, as in stage 0.
 enum Ways {
     One(Vec3),
     Own,
+    Free(Vec<Option<Vec<Vec3>>>),
 }
 
 /// What a side's row solve knows of the side: its rows' places and the target's normals there.
@@ -1087,36 +1167,137 @@ struct Places {
     basis: Vec<Vec<f64>>,
 }
 
-/// The first side of order 1 or more that `s`, in position, leaves back over its target's face or
-/// square to it, and where ([`ONWARD`]).
-fn back(s: &Surface, targets: &[Target<'_>], places: &[Places]) -> Result<Option<SidesRefused>> {
+/// How a surface leaves a side at one place.
+struct Leaving {
+    /// The surface's derivative inwards.
+    across: Vec3,
+    /// The target's normal there.
+    n: Vec3,
+    /// The way on from the target ([`Target::past`]).
+    past: Vec3,
+}
+
+impl Leaving {
+    /// How far the derivative goes on from the target; negative back over it.
+    fn onward(&self) -> f64 {
+        self.across.dot(self.past)
+    }
+
+    /// That as a share of its length.
+    fn share(&self) -> f64 {
+        self.onward() / self.across.length().max(f64::MIN_POSITIVE)
+    }
+}
+
+/// Per side and place how a surface leaves it; `None` where the target's edge stands still.
+type Leaves = Vec<Vec<Option<Leaving>>>;
+
+/// How `s`, in position and of the size `size`, leaves each side of order 1 or more at its places
+/// (the places beside one where the edge stands still tell of it), nothing for the other sides. Where the side of the edge the target's face lies on is not known, the way on is the
+/// one `s` leaves for: at the corners another side sets, or else in the sum of all places.
+fn leaving(
+    s: &Surface,
+    targets: &[Target<'_>],
+    places: &[Places],
+    size: f64,
+) -> Result<std::result::Result<Leaves, SidesRefused>> {
+    let mut out = Vec::new();
     for (side, (t, at)) in targets.iter().zip(places).enumerate() {
-        if t.ask.order == 0 {
-            continue;
-        }
-        for (place, f) in at.points.iter().zip(&at.shares) {
-            let ([p, leave, ..], _) = section(s, t.ask.side, *f)?;
-            let n = t.jet(*place, leave)?.n;
-            let edge = if t.chain.reversed {
-                place.1 * -1.0
-            } else {
-                place.1
-            };
-            // Where the edge stands still, the places beside it tell.
-            let Ok(past) = edge.cross(n).unitize() else {
-                continue;
-            };
-            let onward = match t.ask.runs_along {
-                Some(true) => leave.dot(past),
-                Some(false) => -leave.dot(past),
-                None => leave.dot(past).abs(),
-            };
-            if !(onward > ONWARD * leave.length()) {
-                return Ok(Some(SidesRefused::Back { side, at: p }));
+        let mut ways: Vec<Option<Leaving>> = Vec::new();
+        if t.ask.order > 0 {
+            for (place, f) in at.points.iter().zip(&at.shares) {
+                let ([p, across, ..], _) = section(s, t.ask.side, *f)?;
+                if !(across.length() > NARROW * size) {
+                    return Ok(Err(SidesRefused::Narrow { side, at: p }));
+                }
+                let n = t.jet(*place, across)?.n;
+                let past = t.past(*place, n);
+                ways.push(past.map(|past| Leaving { across, n, past }));
+            }
+            if t.ask.runs_along.is_none() {
+                let [first, last] = beside(t.ask.side).map(|b| order_of(targets, b).is_some());
+                let end = ways.len().saturating_sub(1);
+                let sets = |i: usize| (first && i == 0) || (last && i == end);
+                let (mut on, mut length) = (0.0, 0.0);
+                for (_, l) in ways
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| sets(*i) || !(first || last))
+                {
+                    on += l.as_ref().map_or(0.0, Leaving::onward);
+                    length += l.as_ref().map_or(0.0, |l| l.across.length());
+                }
+                if !(on.abs() > ONWARD * length) {
+                    let ([at, ..], _) = section(s, t.ask.side, 0.5)?;
+                    return Ok(Err(SidesRefused::Back { side, at }));
+                }
+                if on < 0.0 {
+                    for l in ways.iter_mut().flatten() {
+                        l.past *= -1.0;
+                    }
+                }
             }
         }
+        out.push(ways);
     }
-    Ok(None)
+    Ok(Ok(out))
+}
+
+/// How far the section at each place of the side of `t`, which leaves as `ways`, has to move along its
+/// target for [`TURNED`] of its speed to go on from it, or as much as at a corner that another side
+/// sets, if that is less: those stay as they are.
+fn turn(t: &Target<'_>, targets: &[Target<'_>], ways: &[Option<Leaving>]) -> Vec<Vec3> {
+    let corners = [ways.first(), ways.last()].into_iter();
+    let least = corners
+        .zip(beside(t.ask.side))
+        .filter(|(_, side)| order_of(targets, *side).is_some())
+        .filter_map(|(l, _)| l?.as_ref())
+        .fold(TURNED, |least, l| least.min(l.share()));
+    let by = |l: &Leaving| l.past * ((least - l.share()).max(0.0) * l.across.length());
+    ways.iter()
+        .map(|l| l.as_ref().map_or(Vec3::ZERO, by))
+        .collect()
+}
+
+/// Turns the sides that `s`, in position, leaves back over their targets or square to them (the
+/// module notes), and gives how it leaves all sides then. A turn may bend the surface back at another
+/// side, so that is looked at again, at most once for each side.
+fn turned(
+    s: &mut Surface,
+    targets: &[Target<'_>],
+    places: &[Places],
+    axes: &[Axis; 2],
+    size: f64,
+) -> Result<std::result::Result<Leaves, SidesRefused>> {
+    let mut turning: Vec<bool> = repeat_n(false, targets.len()).collect();
+    for _ in targets {
+        let ways = match leaving(s, targets, places, size)? {
+            Ok(ways) => ways,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        let mut any = false;
+        for (on, ways) in turning.iter_mut().zip(&ways) {
+            let back = ways.iter().flatten().any(|l| !(l.share() > ONWARD));
+            any |= back;
+            *on |= back;
+        }
+        if !any {
+            return Ok(Ok(ways));
+        }
+        let by = targets
+            .iter()
+            .zip(&ways)
+            .zip(&turning)
+            .map(|((t, ways), on)| on.then(|| turn(t, targets, ways)))
+            .collect();
+        let moved = rows(s, targets, places, axes, 1, &Ways::Free(by))?;
+        let turns = |side: Boundary| {
+            let mut sides = targets.iter().zip(&turning);
+            sides.any(|(t, on)| *on && t.ask.side == side)
+        };
+        shift(s, targets, axes, 1, moved, &|side| usize::from(turns(side)))?;
+    }
+    leaving(s, targets, places, size)
 }
 
 /// `base` with every stage built (the module notes' 1 to 3).
@@ -1143,11 +1324,40 @@ fn built(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let given = |axis: &Axis, sides: [Boundary; 2], k: usize| -> Result<Given> {
+    let size = size(base)?;
+    let mut s = base.clone();
+    let stages = targets.iter().map(|t| t.ask.order).max().unwrap_or(0);
+    let mut ways = Ways::Own;
+    for k in 0..=stages {
+        poll()?;
+        if k == 1 {
+            let leaves = match turned(&mut s, targets, &places, &axes, size)? {
+                Ok(leaves) => leaves,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            ways = one_way(base, &s, targets, &places, &leaves)?;
+        }
+        let moved = rows(&s, targets, &places, &axes, k, &ways)?;
+        shift(&mut s, targets, &axes, k, moved, &|_| k)?;
+    }
+    Ok(Ok(s))
+}
+
+/// Moves row `k` of every side by `moved` and the rest of `s` after it (the module notes' 3), each
+/// matched side's rows up to `upto` that side being given.
+fn shift(
+    s: &mut Surface,
+    targets: &[Target<'_>],
+    [au, av]: &[Axis; 2],
+    k: usize,
+    moved: Vec<Option<Vec<Vec3>>>,
+    upto: &dyn Fn(Boundary) -> usize,
+) -> Result<()> {
+    let given = |axis: &Axis, sides: [Boundary; 2]| -> Result<Given> {
         let mut rows = Vec::new();
         let mut moved = Vec::new();
         for side in sides {
-            for row in 0..rows_at(targets, side, k) {
+            for row in 0..rows_at(targets, side, upto(side)) {
                 rows.push(
                     counted(row, axis.count, at_end(side))
                         .filter(|i| !rows.contains(i))
@@ -1163,38 +1373,23 @@ fn built(
         };
         Ok((rows, moved, weights))
     };
-    let mut s = base.clone();
-    let stages = targets.iter().map(|t| t.ask.order).max().unwrap_or(0);
-    let mut ways = Ways::Own;
-    for k in 0..=stages {
-        poll()?;
-        if k == 1 {
-            if let Some(refused) = back(&s, targets, &places)? {
-                return Ok(Err(refused));
-            }
-            ways = one_way(base, &s, targets, &places)?;
-        }
-        let mut moves = Grid::zero(au.count, av.count);
-        for (t, row) in targets
-            .iter()
-            .zip(rows(&s, targets, &places, &axes, k, &ways)?)
-        {
-            for (j, d) in row.into_iter().flatten().enumerate() {
-                let (i, j) = cell(t.ask.side, k, j, au.count, av.count)?;
-                moves.set(i, j, d)?;
-            }
-        }
-        let over_u = given(au, [Boundary::Left, Boundary::Right], k)?;
-        let over_v = given(av, [Boundary::Bottom, Boundary::Top], k)?;
-        boolean_sum(&mut moves, &over_u, &over_v)?;
-        for i in 0..au.count {
-            for j in 0..av.count {
-                let p = s.cpt_mut(i, j)?;
-                *p = CPoint::from_point(p.to_euclid() + moves.at(i, j)?);
-            }
+    let mut moves = Grid::zero(au.count, av.count);
+    for (t, row) in targets.iter().zip(moved) {
+        for (j, d) in row.into_iter().flatten().enumerate() {
+            let (i, j) = cell(t.ask.side, k, j, au.count, av.count)?;
+            moves.set(i, j, d)?;
         }
     }
-    Ok(Ok(s))
+    let over_u = given(au, [Boundary::Left, Boundary::Right])?;
+    let over_v = given(av, [Boundary::Bottom, Boundary::Top])?;
+    boolean_sum(&mut moves, &over_u, &over_v)?;
+    for i in 0..au.count {
+        for j in 0..av.count {
+            let p = s.cpt_mut(i, j)?;
+            *p = CPoint::from_point(p.to_euclid() + moves.at(i, j)?);
+        }
+    }
+    Ok(())
 }
 
 /// The control point `j` of row `k` of `side`.
@@ -1212,8 +1407,16 @@ fn cell(side: Boundary, k: usize, j: usize, rows: usize, cols: usize) -> Result<
 /// the surface as it was (`base`) lie nearest to, or else the mean of the targets' normals, each
 /// turned to the surface's own side; the first that every one of them is within 60 degrees of.
 /// That of the corners comes first because a face is mostly drawn over a plane, and a neighbour that
-/// is a polynomial graph over the same plane is then met by a polynomial.
-fn one_way(base: &Surface, s: &Surface, targets: &[Target<'_>], places: &[Places]) -> Result<Ways> {
+/// is a polynomial graph over the same plane is then met by a polynomial. Either must also leave every
+/// section [`KEEPS`] of its way on: `s` leaves the sides as `leaves`, and a section c moved along w
+/// into the plane of normal n is `c - w (c . n) / (w . n)`.
+fn one_way(
+    base: &Surface,
+    s: &Surface,
+    targets: &[Target<'_>],
+    places: &[Places],
+    leaves: &[Vec<Option<Leaving>>],
+) -> Result<Ways> {
     let mut normals = Vec::new();
     for (t, at) in targets.iter().zip(places).filter(|(t, _)| t.ask.order > 0) {
         for (place, f) in at.points.iter().zip(&at.shares) {
@@ -1241,11 +1444,19 @@ fn one_way(base: &Surface, s: &Surface, targets: &[Target<'_>], places: &[Places
     let way = [plane, mean]
         .into_iter()
         .filter_map(|w| w.unitize().ok())
-        .find(|w| normals.iter().all(|n| n.dot(*w) >= ONE_WAY));
+        .filter(|w| normals.iter().all(|n| n.dot(*w) >= ONE_WAY))
+        .find(|w| {
+            let keeps = |l: &Leaving| {
+                let after = l.onward() - l.across.dot(l.n) / w.dot(l.n) * w.dot(l.past);
+                after >= KEEPS * l.onward()
+            };
+            leaves.iter().flatten().flatten().all(keeps)
+        });
     Ok(way.map_or(Ways::Own, Ways::One))
 }
 
-/// How far each control point of row `k` of every side moves; `None` for a side of a lower order.
+/// How far each control point of row `k` of every side moves; `None` for a side of a lower order, or
+/// for one that [`Ways::Free`] gives nothing for.
 fn rows(
     s: &Surface,
     targets: &[Target<'_>],
@@ -1255,10 +1466,11 @@ fn rows(
     ways: &Ways,
 ) -> Result<Vec<Option<Vec<Vec3>>>> {
     /// A side's equations: each place's basis functions and what is missing there, with the
-    /// direction every control point moves along (`None` in stage 0: freely).
+    /// direction every control point moves along (`None`: freely).
     struct Row<'r> {
         basis: &'r [Vec<f64>],
-        /// The vector to the target's point (stage 0), or the target's normal and the length along it.
+        /// The vector asked for (freely: in stage 0 that to the target's point), or the target's normal
+        /// and the length along it.
         miss: Vec<(Vec3, f64)>,
         ways: Option<Vec<Vec3>>,
         /// The control points held still, and the one each side beside it sets too.
@@ -1266,8 +1478,12 @@ fn rows(
         shared: [Option<usize>; 2],
     }
     let mut systems: Vec<Option<Row<'_>>> = Vec::new();
-    for (t, at) in targets.iter().zip(places) {
-        if t.ask.order < k {
+    for (i, (t, at)) in targets.iter().zip(places).enumerate() {
+        let free = match ways {
+            Ways::Free(by) => by.get(i).and_then(Option::as_ref),
+            _ => None,
+        };
+        if t.ask.order < k || (matches!(ways, Ways::Free(_)) && free.is_none()) {
             systems.push(None);
             continue;
         }
@@ -1283,12 +1499,15 @@ fn rows(
             let [now, leave, ..] = c;
             if k == 0 {
                 miss.push((place.0 - now, 0.0));
-            } else {
+            } else if free.is_none() {
                 let jet = t.jet(*place, leave)?;
                 let (w, _) = normal_miss(&jet, &c, k)?;
                 miss.push((jet.n, w / lead));
                 normals.push(jet.n);
             }
+        }
+        if let Some(by) = free {
+            miss.extend(by.iter().map(|d| (*d * (1.0 / lead), 0.0)));
         }
         let mut held = Vec::new();
         let mut shared = [None; 2];
@@ -1303,6 +1522,7 @@ fn rows(
             }
         }
         let own = match ways {
+            Ways::Free(_) => None,
             _ if k == 0 => None,
             Ways::One(way) => Some(repeat_n(*way, along.count).collect()),
             Ways::Own => {
@@ -1477,8 +1697,13 @@ fn boolean_sum(moves: &mut Grid, over_u: &Given, over_v: &Given) -> Result<()> {
 
 // ---- measures ------------------------------------------------------------------------------------
 
-/// The seam of `s` with one target, at every knot along it and at [`BETWEEN`] inside every span.
-fn measured(s: &Surface, t: &Target<'_>, size: f64) -> Result<SideSeam> {
+/// A side's seam, and a place where the side starts back over its target.
+type Measured = (SideSeam, Option<Vec3>);
+
+/// The seam of `s` with one target, at every knot along it and at [`BETWEEN`] inside every span; and
+/// the first of these places where a side of order 1 or more leaves it back over the target's face or
+/// square to it, or, where the face's side is not known, not to the side it mostly leaves for.
+fn measured(s: &Surface, t: &Target<'_>, size: f64) -> Result<Measured> {
     let axis = Axis::of(s, !pins_u(t.ask.side));
     let mut places = vec![0.0, 1.0];
     for w in axis.knots.windows(2) {
@@ -1489,6 +1714,7 @@ fn measured(s: &Surface, t: &Target<'_>, size: f64) -> Result<SideSeam> {
         }
     }
     let mut out = SideSeam::default();
+    let mut shares: Vec<(f64, Vec3)> = Vec::new();
     let none = || invalid("the surface has no tangent plane at a matched side");
     for f in places {
         let (c, along) = section(s, t.ask.side, f)?;
@@ -1499,7 +1725,20 @@ fn measured(s: &Surface, t: &Target<'_>, size: f64) -> Result<SideSeam> {
             continue;
         }
         let jet = t.jet(place, c1)?;
-        let n = c1.cross(along).unitize().map_err(|_| none())?;
+        if let Some(past) = t.past(place, jet.n) {
+            let way = Leaving {
+                across: c1,
+                n: jet.n,
+                past,
+            };
+            shares.push((way.share(), p));
+        }
+        let n = match c1.cross(along).unitize() {
+            Ok(n) => n,
+            // No way on at all, which the share says.
+            Err(_) if !(c1.length() > NARROW * size) => continue,
+            Err(_) => return Err(none()),
+        };
         let angle = det::atan2(n.cross(jet.n).length(), n.dot(jet.n).abs());
         if out.worst.is_none() || angle > out.angle {
             (out.angle, out.worst) = (angle, Some(p));
@@ -1522,7 +1761,10 @@ fn measured(s: &Surface, t: &Target<'_>, size: f64) -> Result<SideSeam> {
         out.change = out.change.max(miss);
         out.change_share = out.change_share.max(miss / want.max(miss).max(bend / size));
     }
-    Ok(out)
+    let against = t.ask.runs_along.is_none() && shares.iter().map(|x| x.0).sum::<f64>() < 0.0;
+    let way = if against { -1.0 } else { 1.0 };
+    let back = shares.iter().find(|(share, _)| !(share * way > ONWARD));
+    Ok((out, back.map(|(_, p)| *p)))
 }
 
 /// Whether the normal turns over between two neighbours of a grid of places on `s`.

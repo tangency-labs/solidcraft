@@ -49,13 +49,15 @@ pub struct MatchSurfaceParams {
     /// In place of `target`, `edges` and `order`: one to four sides of the face, each with its own,
     /// matched together so that all of them hold, at the corners they share too. Each entry is for
     /// the side nearest its edges; the order of the entries does not matter. Sides matched one after
-    /// another undo each other where they share a corner.
+    /// another undo each other where they share a corner. The corner between two sides not listed
+    /// stays; a side not listed follows a corner it shares with a listed one. One entry is the same
+    /// match as its `target`, `edges` and `order` without `sides`.
     #[serde(default)]
     pub sides: Option<MatchSides>,
     /// Whether the body's other faces stay, joined to the rebuilt one. Default: true;
     /// `timeline.redefine` without it keeps what the match has. False leaves the rebuilt face alone in
     /// the body, and of several faces on one surface rebuilds the first, not the picked one, as
-    /// matches saved before the others were kept do. With the others kept, a face whose curved far
+    /// matches saved before the others were kept do; several `sides` always keep them. With the others kept, a face whose curved far
     /// side one of them shares can have more control points: an Edit Face made on it before then keeps
     /// its shape on the new net and says so, or is refused and asks to be edited again. Where the target
     /// faces against the sheet, the faces joined to the rebuilt one are turned over with it; where the

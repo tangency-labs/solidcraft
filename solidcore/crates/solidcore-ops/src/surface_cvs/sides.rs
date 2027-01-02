@@ -42,7 +42,7 @@ pub struct TargetSide<'a> {
     /// surface with a knot along the chain is then read on the face's side of it.
     pub runs_along: Option<bool>,
     /// Which way that face's boundary runs, as [`Self::runs_along`], where past the chain nothing
-    /// goes on smoothly from the face: a side that leaves over the face is then refused.
+    /// goes on smoothly from the face: a side that leaves over the face is then turned.
     pub ends_along: Option<bool>,
     /// How far the chain may lie off the surface.
     pub reach: f64,

@@ -4,7 +4,9 @@
 //! One side alone is [`super::match_surface_with_warning`]. Matched one after another, two sides
 //! that share a corner undo each other, because each match rebuilds the sides beside the one it
 //! moves. Here the face is read as the control net of one surface ([`patch`]) and every side's rows
-//! are found together ([`solidcore_ops::surface_cvs::sides`]); the other sides keep their place.
+//! are found together ([`solidcore_ops::surface_cvs::sides`]). A side no entry is for keeps its place and
+//! its tangent planes, as the far side of a match of one does, where the side opposite it is matched, and
+//! follows the corners it shares with a matched side; a corner between two such sides stays.
 //!
 //! What is the same as for one side is the same code: which side a chain is for, which face of the
 //! target it goes on from and how smooth that face is there, the holes, and the other faces of the
@@ -58,8 +60,8 @@ struct Seam<'a> {
 }
 
 /// The face of `body` picked by `faces` with the side nearest each of `sides` moved to that one's
-/// edges and continuing the target there, all sides together. The sides no entry is for keep their
-/// place, but for a corner a matched side takes along. The holes of the face are cut again where
+/// edges and continuing the target there, all sides together. The sides no entry is for follow the
+/// corners they share with a matched one, and the corner between two of them stays. The holes of the face are cut again where
 /// they were, and the body's other faces stay, joined where the boundary still runs along the edges
 /// they shared. The history is over `body` and the targets, in order. With it comes a warning that
 /// says what an entry asked for and does not get, and where two targets disagree.
@@ -69,7 +71,8 @@ struct Seam<'a> {
 /// # Errors
 /// [`KernelError::Invalid`] for one entry or more than [`MAX_SIDES`], two entries for one side, two
 /// targets whose edges end apart or whose tangent planes differ at the corner their sides share, a
-/// side to be smooth that starts back over its target, a closed face or chain, a face whose
+/// side to be smooth that can only start back over its target (one that just starts so is turned, as a
+/// match of one side turns it) or that runs into a point, a closed face or chain, a face whose
 /// boundary leaves the sides of its surface, and everything one side is refused for.
 pub fn match_sides_with_warning(body: &Body, faces: &[Vec3], sides: &[SideTarget<'_>]) -> Result<(Body, Option<String>)> {
     if !(1..=MAX_SIDES).contains(&sides.len()) {
@@ -334,9 +337,10 @@ fn built(body: &Body, sheet: &b::Brep, seams: &[Seam<'_>]) -> Result<ops::SidesM
                 format!("sides {} and {} are both for one side of the face: pick edges nearer the side each is for", a + 1, z + 1)
             }
             SidesRefused::Apart { sides: [a, z], at, distance } => format!(
-                "the edges picked for sides {} and {} do not meet at the corner the two share: they end {distance:.3} mm apart, near {}. Extend or trim the targets until they meet",
+                "the edges picked for sides {} and {} do not meet at the corner the two share: they end {} mm apart, near {}. Extend or trim the targets until they meet",
                 a + 1,
                 z + 1,
+                apart(distance),
                 place([at.x, at.y, at.z])
             ),
             SidesRefused::Planes { sides: [a, z], at, angle } => format!(
@@ -347,12 +351,22 @@ fn built(body: &Body, sheet: &b::Brep, seams: &[Seam<'_>]) -> Result<ops::SidesM
                 angle.to_degrees()
             ),
             SidesRefused::Back { side, at } => format!(
-                "side {} cannot be smooth with its target: near {} the face starts back over the target's own face, or square to it. Match that side alone, which turns it, or use g0 for it",
+                "side {} cannot be smooth with its target: near {} the face, as the other sides set it, can only start back over the target's own face, or square to it. Match that side alone, or use g0 for it",
+                side + 1,
+                place([at.x, at.y, at.z])
+            ),
+            SidesRefused::Narrow { side, at } => format!(
+                "side {} cannot be smooth with its target: the face closes to a point at {}, where it has no tangent plane. Use g0 for that side",
                 side + 1,
                 place([at.x, at.y, at.z])
             ),
         })
     })
+}
+
+/// A distance that is too large, in mm: never rounded to nothing.
+fn apart(distance: f64) -> String {
+    if distance < 1e-3 { format!("{distance:.1e}") } else { format!("{distance:.3}") }
 }
 
 /// A failure of solidcore's as this kernel's: what it refuses in words, the words.
